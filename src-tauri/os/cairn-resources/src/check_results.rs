@@ -5,7 +5,7 @@
 
 use cairn_common::query::{encode_query_params, QueryParam};
 use cairn_core::internal::execution::cache::{
-    get_check_result_observation, get_check_result_observation_by_handle,
+    get_check_result_observation_at_revision, get_check_result_observation_by_handle,
     get_check_result_observation_by_id, CheckResultObservationProjection,
 };
 use cairn_core::internal::execution::checks::requests;
@@ -476,9 +476,6 @@ pub(super) async fn read_project_check_results_page(
         &project_id,
     )
     .await?;
-    if context.is_workspace() {
-        return Err("Workspace check execution and verdicts are unavailable in S2; stored definitions remain editable settings. S3 will add Workspace verdict provenance.".into());
-    }
 
     let resolution = resolve_for_read(orch, request, revision)
         .await
@@ -487,19 +484,43 @@ pub(super) async fn read_project_check_results_page(
         return Err(format!("Requested revision '{revision}' resolved in a different project; refusing to substitute that commit"));
     }
     let mut query = query;
+    // Pin Workspace HEAD once for both environment selection and alias lookup.
+    let resolved_config = if context.is_workspace() || query.environment == "current" {
+        Some(
+            cairn_core::config::project_source::resolve(
+                &context.source(),
+                cairn_core::config::project_source::Revision::At {
+                    commit: &resolution.commit_id,
+                    reader: &cairn_core::config::tree_readers::ObjectRepoTree {
+                        repo: resolution.object_repository_path.clone(),
+                    },
+                },
+            )
+            .map_err(|error| {
+                format!(
+                    "Unable to resolve suite '{}' at requested revision '{revision}': {error}",
+                    query.suite
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+    let governing = if context.is_workspace() {
+        resolved_config
+            .as_ref()
+            .expect("Workspace configuration resolved above")
+            .governing
+            .clone()
+    } else {
+        cairn_core::config::project_source::ConfigRevision::InTreeCommit(
+            resolution.commit_id.clone(),
+        )
+    };
     if query.environment == "current" {
-        let config = match cairn_core::config::project_source::resolve(
-            &context.source(),
-            cairn_core::config::project_source::Revision::At {
-                commit: &resolution.commit_id,
-                reader: &cairn_core::config::tree_readers::ObjectRepoTree { repo: resolution.object_repository_path.clone() },
-            },
-        ).map(|resolved| resolved.bytes) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => return Err(format!("Unable to resolve suite '{}' at requested revision '{revision}': {} is unavailable", query.suite, cairn_core::config::project_source::CONFIG_REL_PATH)),
-            Err(error) => return Err(format!("Unable to resolve suite '{}' at requested revision '{revision}': {error}", query.suite)),
-        };
-        let settings: cairn_core::config::project_settings::ProjectSettingsFile = match serde_yaml::from_slice(&config) {
+        let config = resolved_config.as_ref().and_then(|resolved| resolved.bytes.as_ref())
+            .ok_or_else(|| format!("Unable to resolve suite '{}' at requested revision '{revision}': {} is unavailable", query.suite, cairn_core::config::project_source::CONFIG_REL_PATH))?;
+        let settings: cairn_core::config::project_settings::ProjectSettingsFile = match serde_yaml::from_slice(config) {
             Ok(settings) => settings,
             Err(error) => return Err(format!("Unable to resolve suite '{}' at requested revision '{revision}': invalid {}: {error}", query.suite, cairn_core::config::project_source::CONFIG_REL_PATH)),
         };
@@ -520,13 +541,14 @@ pub(super) async fn read_project_check_results_page(
             .fingerprint;
     }
 
-    match get_check_result_observation(
+    match get_check_result_observation_at_revision(
         db,
         &project_id,
         &resolution.commit_id,
         &query.suite,
         &query.environment_fingerprint,
         RESULT_SCHEMA_VERSION,
+        Some(&governing),
         query.status.as_deref(),
         query.name.as_deref(),
         query.limit,
@@ -715,6 +737,19 @@ fn plan_audit_lines(observation: &CheckResultObservationProjection) -> Vec<Strin
 
 /// An observation as a page of its tests: the observation's facts, then one
 /// line per test on this page, then the retained output tail.
+fn governing_revision_label(
+    revision: Option<&cairn_config::project_source::ConfigRevision>,
+) -> String {
+    use cairn_config::project_source::ConfigRevision;
+    match revision {
+        Some(ConfigRevision::InTreeCommit(sha)) => format!("InTree commit `{sha}`"),
+        Some(ConfigRevision::WorkspaceCommit { project_id, sha }) => {
+            format!("Workspace project `{project_id}` store `{sha}`")
+        }
+        _ => "unknown (legacy provenance unavailable)".into(),
+    }
+}
+
 fn render_observation_page(
     project: &str,
     revision: &str,
@@ -763,17 +798,24 @@ fn render_observation_page(
         format!("- Project: {project}"),
         format!("- Requested revision: {revision}"),
         format!("- Resolved commit: {commit}"),
-        // Three distinct commits, never collapsed into one line: the commit that
-        // was evaluated, the commit whose `.cairn/config.yaml` declared the check
-        // at that coordinate, and the commit the reused verdict was produced at.
-        // A definition arriving from a tree other than the evaluated one is
-        // exactly the shape CAIRN-3333 made invisible.
+        // Evaluated code, target configuration and source execution are distinct
+        // coordinates. An alias must never relabel the source's configuration.
         format!(
             "- Defined by commit: {}",
-            observation
-                .defined_by_commit_sha
-                .as_deref()
-                .unwrap_or("unrecorded (legacy row)")
+            observation.defined_by_commit_sha.as_deref().unwrap_or(
+                if matches!(
+                    observation.governing_revision,
+                    Some(cairn_config::project_source::ConfigRevision::WorkspaceCommit { .. })
+                ) {
+                    "not applicable (Workspace configuration)"
+                } else {
+                    "unrecorded (legacy row)"
+                }
+            )
+        ),
+        format!(
+            "- Governing configuration: {}",
+            governing_revision_label(observation.governing_revision.as_ref())
         ),
         format!("- Evaluated tree: {}", observation.evaluated_tree_hash),
         format!("- Content hash: {}", observation.evaluated_input_hash),
@@ -788,7 +830,20 @@ fn render_observation_page(
             observation
                 .source_defined_by_commit_sha
                 .as_deref()
-                .unwrap_or("unrecorded (legacy row)")
+                .unwrap_or(
+                    if matches!(
+                        observation.source_governing_revision,
+                        Some(cairn_config::project_source::ConfigRevision::WorkspaceCommit { .. })
+                    ) {
+                        "not applicable (Workspace configuration)"
+                    } else {
+                        "unrecorded (legacy row)"
+                    }
+                )
+        ),
+        format!(
+            "- Source governing configuration: {}",
+            governing_revision_label(observation.source_governing_revision.as_ref())
         ),
         format!("- Source tree: {}", observation.source_tree_hash),
         format!("- Source content hash: {}", observation.source_input_hash),
@@ -1762,6 +1817,12 @@ mod tests {
         CheckResultObservationProjection {
             executor_protocol_version: None,
             disposition: "cached".into(),
+            governing_revision: Some(cairn_config::project_source::ConfigRevision::InTreeCommit(
+                "target-commit".into(),
+            )),
+            source_governing_revision: Some(
+                cairn_config::project_source::ConfigRevision::InTreeCommit("source-commit".into()),
+            ),
             defined_by_commit_sha: Some("target-commit".into()),
             source_defined_by_commit_sha: Some("source-commit".into()),
             evaluated_tree_hash: "target-tree".into(),
@@ -1998,6 +2059,39 @@ mod tests {
             assert!(body.contains(expected), "missing {expected:?} from {body}");
         }
         assert!(!body.contains("obs-1"), "internal UUID/key leaked: {body}");
+        let mut workspace = observation;
+        workspace.governing_revision = Some(
+            cairn_config::project_source::ConfigRevision::WorkspaceCommit {
+                project_id: "p".into(),
+                sha: "target-store".into(),
+            },
+        );
+        workspace.source_governing_revision = Some(
+            cairn_config::project_source::ConfigRevision::WorkspaceCommit {
+                project_id: "p".into(),
+                sha: "source-store".into(),
+            },
+        );
+        let render = |observation: &CheckResultObservationProjection| {
+            render_observation(
+                "cairn",
+                "main",
+                "target-commit",
+                &query,
+                observation,
+                None,
+                None,
+            )
+        };
+        let page = render(&workspace);
+        assert!(
+            page.contains("- Governing configuration: Workspace project `p` store `target-store`")
+        );
+        assert!(page.contains(
+            "- Source governing configuration: Workspace project `p` store `source-store`"
+        ));
+        workspace.source_governing_revision = None;
+        assert!(render(&workspace).contains("- Source governing configuration: unknown"));
     }
 
     /// The runtime the row was produced under is named right under its

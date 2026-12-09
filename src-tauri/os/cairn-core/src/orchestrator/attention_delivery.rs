@@ -550,6 +550,7 @@ mod tests {
                       a check key this build understands";
         let plan = crate::execution::checks_turn_end::WavePlan {
             capture: None,
+            governing_revision: None,
             head: "head-h2".to_string(),
             base: "base".to_string(),
             tree_hash: "tree-h2".to_string(),

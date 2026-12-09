@@ -5,8 +5,9 @@
 //! - `cairn://p/PROJECT/settings` patch routes each field to its store:
 //!   the checkout's `.cairn/config.yaml` (setup/terminal commands, worktree
 //!   populate, default branch, references), the projects DB row (default branch,
-//!   name, hidden), and the per-project identity overrides store. `checks` is
-//!   refused: see [`checks_settings_refusal`].
+//!   name, hidden), and the per-project identity overrides store. Workspace
+//!   checks publish through the selected config store; InTree checks require a
+//!   committed tree edit: see [`checks_settings_refusal`].
 
 use cairn_core::internal::resource_support::values::ProjectCrossing;
 use serde_json::{json, Value};
@@ -55,12 +56,21 @@ const CHECK_OPTIONAL_KEYS: &[&str] = &[
 
 /// The refusal for a project-settings patch carrying `checks`.
 ///
-/// Every check cadence, `cairn check run` included, reads check declarations
+/// For InTree projects every cadence reads check declarations
 /// from the tree of the commit it evaluates. A settings patch can only edit the
 /// operator checkout's uncommitted `.cairn/config.yaml`, which no branch or
 /// merge carries, so accepting it would report success for a declaration that
 /// never takes effect.
-pub(crate) fn checks_settings_refusal(payload: Option<&Value>) -> Option<String> {
+pub(crate) fn checks_settings_refusal(
+    payload: Option<&Value>,
+    source: &cairn_config::project_source::ProjectConfigSource<'_>,
+) -> Option<String> {
+    if matches!(
+        source,
+        cairn_config::project_source::ProjectConfigSource::Workspace { .. }
+    ) {
+        return None;
+    }
     payload?.get("checks")?;
     Some(format!(
         "`checks` cannot be set through project settings: checks are declared in the committed \
@@ -1063,6 +1073,9 @@ pub(super) async fn apply_project_settings_patch(
     let (db, id, repo_path, _db_default_branch) = resolve_project(orch, project_key).await?;
     let repo = Path::new(&repo_path);
     let context = ProjectSourceContext::load_in(&db, &orch.config_dir, &id).await?;
+    if let Some(refusal) = checks_settings_refusal(Some(payload), &context.source()) {
+        return Err(refusal);
+    }
     if context.is_workspace() {
         return apply_workspace_settings_patch(
             orch, &db, &context, payload, dry_run, held_store, principal,
@@ -1082,9 +1095,6 @@ pub(super) async fn apply_project_settings_patch(
                 .map_err(|error| format!("invalid terminalCommands: {error}"))
         })
         .transpose()?;
-    if let Some(refusal) = checks_settings_refusal(Some(payload)) {
-        return Err(refusal);
-    }
     let populate = first_value(
         payload,
         &["materializationPopulate", "materialization_populate"],
@@ -1280,8 +1290,7 @@ mod tests {
             .unwrap();
         let snapshot = store.snapshot().unwrap();
         assert_ne!(snapshot.sha(), before);
-        // A no-op planned on a superseded commit is carried onto the current
-        // one: nothing is published, and the default column follows what is.
+        // A stale no-op follows the current publication without overwriting it.
         cairn_core::projects::default_branch::write_workspace_settings_document(
             orch,
             &orch.db.local,
@@ -1386,14 +1395,17 @@ mod tests {
 
     #[test]
     fn a_settings_patch_naming_checks_is_refused_toward_a_commit() {
-        assert_eq!(checks_settings_refusal(None), None);
+        let source = cairn_config::project_source::ProjectConfigSource::InTree {
+            checkout: Path::new("."),
+        };
+        assert_eq!(checks_settings_refusal(None, &source), None);
         assert_eq!(
-            checks_settings_refusal(Some(&json!({"setupCommands": ["bun install"]}))),
+            checks_settings_refusal(Some(&json!({"setupCommands": ["bun install"]})), &source),
             None
         );
         // An empty map once meant "clear all"; it is just as unreachable.
         for checks in [json!({}), json!({"typecheck": {"command": "bunx tsc"}})] {
-            checks_settings_refusal(Some(&json!({ "checks": checks }))).unwrap();
+            checks_settings_refusal(Some(&json!({ "checks": checks })), &source).unwrap();
         }
     }
 

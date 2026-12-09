@@ -63,8 +63,8 @@ use serde_json::Value;
 use crate::config::project_settings::CheckResourceClass;
 use crate::execution::cache::InfraScopes;
 use crate::execution::checks::{
-    submit_planned_check, CheckExecutionFailure, PlannedCheckBatchItem, PlannedCheckBatchOutcome,
-    PlannedCheckRequest,
+    seal_workspace_command, submit_planned_check, CheckExecutionFailure, PlannedCheckBatchItem,
+    PlannedCheckBatchOutcome, PlannedCheckRequest,
 };
 use crate::execution::wire::CheckResourceIdentityInput;
 use crate::fleet::{CellPriority, KnownMachinePlatform};
@@ -704,9 +704,26 @@ struct FleetPlacer(Orchestrator);
 impl LegPlacer for FleetPlacer {
     fn place(
         &self,
-        request: PlannedCheckRequest,
+        mut request: PlannedCheckRequest,
     ) -> futures_util::future::BoxFuture<'_, Result<PlannedCheckBatchOutcome, String>> {
-        Box::pin(submit_planned_check(&self.0, request))
+        Box::pin(async move {
+            // A Workspace project's leg runs under one sealed store snapshot,
+            // as its checks do; dispatch refuses a Workspace check-class cell
+            // without one.
+            let db =
+                crate::execution::routing::owning_db_for_project(&self.0.db, &request.project_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            request.item.sealed_workspace_check = seal_workspace_command(
+                &self.0,
+                &db,
+                &request.project_id,
+                &request.store_dir,
+                &request.sealed_commit,
+            )
+            .await?;
+            submit_planned_check(&self.0, request).await
+        })
     }
 }
 
@@ -1432,6 +1449,7 @@ async fn place_leg(
             env: Vec::new(),
             item: PlannedCheckBatchItem {
                 recording_plan: None,
+                sealed_workspace_check: None,
                 index: 0,
                 name: name.clone(),
                 input_hash: format!("{}:{}:{}:{commit}", publication.id, spec.target, spec.leg),

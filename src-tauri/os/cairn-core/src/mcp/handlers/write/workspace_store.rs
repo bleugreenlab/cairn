@@ -152,7 +152,12 @@ async fn publish(
     if sha != plan.sha {
         // Services reconcile from the new commit without waiting for a code
         // merge; settings and library views re-read on the change event.
-        crate::project_services::supervisor::note_config_commit(orch, &plan.project_id);
+        crate::execution::checks_main::config_publication::published(
+            orch,
+            &plan.project_id,
+            &plan.sha,
+            &sha,
+        );
         let _ = orch.services.emitter.emit(
             "config-changed",
             serde_json::json!({

@@ -1129,9 +1129,9 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
         })
         .await
         .expect("the re-driven request settles");
-        executor.await.unwrap();
         let recorded = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
         assert_eq!(recorded.state, "recorded", "{:?}", recorded.evidence);
+        executor.await.unwrap();
         assert_eq!(recorded.commit_sha, queued.commit_sha, "the same commit");
         let observation = recorded.observation_id.clone().expect("its observation");
         assert_eq!(

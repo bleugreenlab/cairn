@@ -2090,20 +2090,44 @@ async fn regeneration_refusal(db: &LocalDb, home: &Path, project_id: &str) -> Op
 
 async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcome {
     let row = &job.row;
-    let refusal =
-        match crate::execution::routing::owning_db_for_project(&orch.db, &row.project_id).await {
-            Ok(db) => regeneration_refusal(&db, &orch.config_dir, &row.project_id).await,
-            Err(error) => Some(format!(
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &row.project_id).await;
+    let db = match db {
+        Ok(db) => db,
+        Err(error) => {
+            let reason = format!(
                 "its regeneration rule did not run: the project's database is unavailable: {error}"
-            )),
-        };
-    if let Some(reason) = refusal {
+            );
+            return BatchOutcome::NotRun { reason };
+        }
+    };
+    if let Some(reason) = regeneration_refusal(&db, &orch.config_dir, &row.project_id).await {
         return BatchOutcome::NotRun { reason };
     }
     let requester = batch_job_id(row.id);
     let head = row.installed_head.clone();
+    // A Workspace project's lease runs under one sealed store snapshot, as its
+    // checks do; dispatch refuses a Workspace check-class cell without one.
+    let sealed_workspace_check = match crate::execution::checks::seal_workspace_command(
+        orch,
+        &db,
+        &row.project_id,
+        &job.store,
+        &head,
+    )
+    .await
+    {
+        Ok(sealed) => sealed,
+        Err(error) => {
+            return BatchOutcome::NotRun {
+                reason: format!(
+                    "its regeneration rule did not run: its Workspace configuration could not be sealed: {error}"
+                ),
+            }
+        }
+    };
     let timeout_ms = u64::try_from(row.command_timeout().as_millis()).unwrap_or(u64::MAX);
     let item = |index: usize, name: &str, command: &str| PlannedCheckBatchItem {
+        sealed_workspace_check: sealed_workspace_check.clone(),
         recording_plan: None,
         index,
         name: name.to_string(),

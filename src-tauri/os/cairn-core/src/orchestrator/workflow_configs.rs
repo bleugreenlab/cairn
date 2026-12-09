@@ -124,13 +124,14 @@ impl Orchestrator {
                 "Changing project {project_id}'s workspace-held config needs an authenticated caller to author the commit; no project config was changed."
             )
         })?;
-        ProjectConfigStore::open(&self.config_dir, project_id)?.publish_file_effects(
-            snapshot,
-            principal,
-            message,
-            effects.to_vec(),
-        )?;
-        crate::project_services::supervisor::note_config_commit(self, project_id);
+        let publication = ProjectConfigStore::open(&self.config_dir, project_id)?
+            .publish_file_effects(snapshot, principal, message, effects.to_vec())?;
+        crate::execution::checks_main::config_publication::published(
+            self,
+            project_id,
+            &publication.before,
+            publication.after.sha(),
+        );
         Ok(())
     }
 

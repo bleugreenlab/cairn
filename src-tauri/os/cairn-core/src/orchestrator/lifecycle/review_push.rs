@@ -1174,9 +1174,6 @@ pub(super) async fn bounded_candidate_is_due(
         &coords.project_id,
     )
     .await?;
-    if crate::execution::checks::ensure_check_execution_source(&config.source()).is_err() {
-        return Ok(false);
-    }
     let store_dir = crate::jj::project_store_dir(&orch.config_dir, &repo_root);
     let logical_repository = if crate::jj::is_jj_dir(&store_dir) {
         store_dir
@@ -1224,10 +1221,17 @@ pub(super) async fn bounded_candidate_is_due(
     if candidate.failure_kind
         == crate::execution::checks::CheckFailureKind::ConfigUnreadable.as_str()
     {
-        // Read the selected live policy, as execution preparation does.
+        // A Workspace contract loads only with its sealed policy, so its
+        // presence already answers; InTree reads the live policy, as its
+        // execution preparation does.
         return Ok(check.is_some()
-            && crate::config::project_settings::load_execution_project_policy(&config.source())
-                .is_ok());
+            && (loaded
+                .as_ref()
+                .is_some_and(|loaded| loaded.workspace_policy.is_some())
+                || crate::config::project_settings::load_execution_project_policy(
+                    &config.source(),
+                )
+                .is_ok()));
     }
     if candidate.failure_kind == crate::execution::checks::CheckFailureKind::NotPlaceable.as_str() {
         // A check the commit no longer declares has nothing for a wave to run.
@@ -1245,6 +1249,11 @@ pub(super) async fn bounded_candidate_is_due(
         return Ok(false);
     };
     let question = crate::execution::checks_turn_end::review_check_placement_question(Some(check));
+    // Placement is asked under the policy sealed with this contract, as the
+    // wave the re-arm would launch asks it.
+    let workspace_policy = loaded
+        .as_ref()
+        .and_then(|loaded| loaded.workspace_policy.as_ref());
     let capacity =
         candidate.failure_kind == crate::execution::checks::CheckFailureKind::Capacity.as_str();
     let occupancy = capacity.then(|| {
@@ -1252,6 +1261,7 @@ pub(super) async fn bounded_candidate_is_due(
             orch,
             &coords.project_id,
             &coords.repository_path,
+            workspace_policy,
             &question,
         )
     });
@@ -1261,6 +1271,7 @@ pub(super) async fn bounded_candidate_is_due(
         &candidate.job_id,
         &sealed_commit,
         &coords.repository_path,
+        workspace_policy,
         &[question],
     )
     .await

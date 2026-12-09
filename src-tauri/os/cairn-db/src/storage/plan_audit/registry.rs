@@ -148,6 +148,15 @@ const TOOL_ANALYTICS: &str = "upserts the invocation's hour bucket by its id and
 
 /// Every trigger the migrations create.
 pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
+    trigger("check_result_cache_config_revision_insert", "check_result_cache", ROW_CHECK),
+    trigger("check_result_cache_config_revision_update", "check_result_cache", ROW_CHECK),
+    trigger("check_result_observations_config_revision_insert", "check_result_observations", ROW_CHECK),
+    trigger("check_result_observations_config_revision_update", "check_result_observations", ROW_CHECK),
+    trigger("check_result_workspace_aliases_immutable", "check_result_workspace_aliases", IMMUTABLE),
+    trigger("check_result_workspace_aliases_source", "check_result_workspace_aliases",
+        "probes the source observation by its id primary key before validating source and coordinate"),
+    trigger("check_result_commit_aliases_source", "check_result_commit_aliases",
+        "probes the source observation by its id primary key to reject known Workspace evidence"),
     trigger("branch_conflict_episode_consumed", "attention_pushes",
         "updates the consumed or reverted conflict episode by its unique message_key index"),
     trigger("check_requests_number", "check_requests", ADDRESS_NUMBER),

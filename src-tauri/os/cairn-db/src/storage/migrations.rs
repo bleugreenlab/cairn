@@ -2295,10 +2295,56 @@ mod tests {
         let db = LocalDb::open_unsynced_for_test(temp.path().join("private.turso.db"))
             .await
             .unwrap();
-        let applied = MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
+        let provenance = TURSO_MIGRATIONS
+            .iter()
+            .position(|m| m.name() == "check_config_revision")
+            .unwrap();
+        let mut applied = MigrationRunner::new(TURSO_MIGRATIONS[..provenance].to_vec())
             .run(&db)
             .await
             .unwrap();
+        db.execute_script("INSERT INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at)
+            VALUES ('provenance','default','Provenance','PROV','/repo',1,1);
+            INSERT INTO check_result_observations
+              (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,exit_code,verdict,
+               complete,reusable,parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail,defined_by_commit_sha)
+            VALUES ('known','provenance','code','tree','known','known','env',0,'passed',1,1,1,1,1,1,'write','ok','config'),
+                   ('unknown','provenance','code','tree','unknown','unknown','env',0,'passed',1,1,1,1,1,1,'write','ok',NULL),
+                   ('empty','provenance','code','tree','empty','empty','env',0,'passed',1,1,1,1,1,1,'write','ok','');
+            INSERT INTO check_result_cache (project_id,tree_hash,input_hash,check_name,exit_code,passed,output_tail,duration_ms,ran_at,defined_by_commit_sha)
+                SELECT project_id,tree_hash,input_hash,check_name,exit_code,1,output_tail,duration_ms,ran_at,defined_by_commit_sha
+                FROM check_result_observations WHERE project_id='provenance';
+            INSERT INTO check_result_commit_aliases (project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,
+                source_observation_id,tree_hash,input_hash,disposition,evaluated_at,defined_by_commit_sha)
+                SELECT project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,id,tree_hash,input_hash,'fresh',1,defined_by_commit_sha
+                FROM check_result_observations WHERE project_id='provenance';").await.unwrap();
+        applied.extend(
+            MigrationRunner::new(TURSO_MIGRATIONS[provenance..].to_vec())
+                .run(&db)
+                .await
+                .unwrap(),
+        );
+        for table in ["check_result_observations", "check_result_cache"] {
+            assert_eq!(db.query_text(format!("SELECT config_source || ':' || defined_by_commit_sha FROM {table} WHERE project_id='provenance' AND check_name='known'"), ()).await.unwrap().as_deref(), Some("in_tree:config"));
+            assert_eq!(db.query_text(format!("SELECT CAST(COUNT(*) AS TEXT) FROM {table} WHERE project_id='provenance' AND check_name IN ('unknown','empty') AND config_source IS NULL AND defined_by_commit_sha IS NULL"), ()).await.unwrap().as_deref(), Some("2"));
+            assert!(db.execute(format!("UPDATE {table} SET config_source='workspace', config_project_id='another-project', config_store_sha='store' WHERE project_id='provenance' AND check_name='known'"), ()).await.is_err());
+        }
+        assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM check_result_commit_aliases WHERE project_id='provenance' AND check_name IN ('unknown','empty') AND defined_by_commit_sha IS NULL").await.unwrap(), 2);
+        assert!(db.execute("INSERT INTO check_result_workspace_aliases (project_id,commit_sha,config_store_sha,check_name,environment_fingerprint,result_schema_version,source_observation_id,tree_hash,input_hash,disposition,evaluated_at)
+            VALUES ('provenance','code','store','known','env',1,'known','tree','known','cached',2)", ()).await.is_err());
+        for (source, commit, project, store) in [
+            ("workspace", "'config'", "'provenance'", "'store'"),
+            ("workspace", "NULL", "'other-project'", "'store'"),
+            ("in_tree", "'config'", "NULL", "'store'"),
+            ("unknown-source", "NULL", "NULL", "NULL"),
+        ] {
+            assert!(db.execute(format!("INSERT INTO check_result_observations
+                (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,exit_code,verdict,
+                 complete,reusable,parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail,
+                 config_source,defined_by_commit_sha,config_project_id,config_store_sha)
+                VALUES ('bad','provenance','code','tree','bad','bad','env',0,'passed',1,1,1,1,1,1,'write','ok',
+                  '{source}',{commit},{project},{store})"), ()).await.is_err());
+        }
         assert_lineage_pin(
             "private",
             &applied,

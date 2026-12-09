@@ -224,6 +224,7 @@ const OPERATIONAL: &[&str] = &[
     "check_result_cache",
     "check_result_commit_aliases",
     "check_result_observations",
+    "check_result_workspace_aliases",
     "check_test_results",
     "check_test_roster",
     "checkpoint_command_cache",
@@ -368,6 +369,8 @@ const OPERATIONAL: &[&str] = &[
     "workflow_journal",
     "workflow_progress",
     "workflow_run",
+    "workspace_config_cadence",
+    "workspace_config_cadence_passes",
     "write_check_waves",
     "write_replay_ledger",
 ];

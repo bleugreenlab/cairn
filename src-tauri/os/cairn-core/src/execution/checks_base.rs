@@ -1676,6 +1676,8 @@ pub(crate) mod tests {
             id: "obs-main".to_string(),
             reference: "cairn://p/cairn/check-observations/e884003b".to_string(),
             commit: commit.to_string(),
+            governing_revision: None,
+            input_hash: "input".into(),
             cadence: "main".to_string(),
             platform: "linux".to_string(),
             executor_id: None,
@@ -2128,6 +2130,7 @@ pub(crate) mod tests {
             executor_finished_at_unix_ms: None,
             toolchain_fingerprint: None,
             defined_by_commit_sha: None,
+            governing_revision: None,
         };
         assert_eq!(
             failing_tests(&row("nextest", false, None)),

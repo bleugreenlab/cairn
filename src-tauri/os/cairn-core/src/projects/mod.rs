@@ -10,15 +10,26 @@ pub mod remote;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+use cairn_config::project_source::ConfigRevision;
+
 use crate::config::project_settings::{CheckCommand, UnsupportedCheck};
 use crate::orchestrator::Orchestrator;
+
+/// Why a Workspace project's declarations are never compared with a checkout.
+const WORKSPACE_HAS_NO_CHECKOUT_DECLARATIONS: &str =
+    "this project's checks are stored in its Workspace configuration, not in a checkout file";
 
 /// The declarations in force at one resolved default-branch tip, never a checkout edit.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeclaredProjectChecks {
     pub branch: String,
+    /// The code commit the branch resolved to.
     pub commit: String,
+    /// The configuration revision that declared these checks for that commit:
+    /// the commit itself for InTree, a store revision for Workspace. `None`
+    /// when nothing is declared.
+    pub governing_revision: Option<ConfigRevision>,
     pub checks: HashMap<String, CheckCommand>,
     pub unsupported_checks: BTreeMap<String, UnsupportedCheck>,
     pub unsupported_declarations: BTreeMap<String, serde_json::Value>,
@@ -27,6 +38,8 @@ pub struct DeclaredProjectChecks {
     pub local_error: Option<String>,
 }
 
+/// The checks a run at `branch`'s tip would execute, acquired exactly as every
+/// check run acquires its contract, from whichever source the project selects.
 pub async fn declared_checks_at_branch(
     orch: &Orchestrator,
     project_id: &str,
@@ -38,63 +51,26 @@ pub async fn declared_checks_at_branch(
     let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())?;
-    let context = crate::config::project_source_context::ProjectSourceContext::load_in(
-        &db,
-        &orch.config_dir,
-        project_id,
-    )
-    .await?;
-    if let Some(snapshot) = &context.workspace {
-        let (settings, _) =
-            crate::config::project_settings::load_project_settings_strict(&context.source())
-                .or_else(|error| match error {
-                    crate::config::project_settings::ProjectConfigError::Missing { .. } => Ok((
-                        Default::default(),
-                        crate::config::project_settings::ProjectConfigMigration::Current,
-                    )),
-                    other => Err(other),
-                })
-                .map_err(|e| e.to_string())?;
-        let contract =
-            crate::config::project_settings::checks_contract_from(settings).unwrap_or_default();
-        let unsupported_declarations = contract
-            .unsupported
-            .iter()
-            .map(|(name, check)| {
-                serde_json::to_value(&check.declared)
-                    .map(|v| (name.clone(), v))
-                    .map_err(|e| e.to_string())
-            })
-            .collect::<Result<_, _>>()?;
-        return Ok(DeclaredProjectChecks {
-            branch: branch.into(),
-            commit: snapshot.sha().into(),
-            checks: contract.checks,
-            unsupported_checks: contract.unsupported,
-            unsupported_declarations,
-            local_unsupported_declarations: None,
-            local_error: Some(crate::execution::checks::WORKSPACE_CHECKS_DISABLED.into()),
-        });
-    }
     let store = crate::jj::project_store_dir(&orch.config_dir, repo);
     let commit = cairn_vcs::resolve_coordinate(&store, branch)
         .await
         .map_err(|error| format!("Unavailable: `{branch}` did not resolve: {error}"))?;
-    let contract = match crate::execution::checks::load_checks_contract_at_commit_detailed(
-        &db,
-        &orch.config_dir,
-        project_id,
-        repo,
-        &commit,
-    )
-    .await
-    {
-        Ok(loaded) => loaded.contract,
-        Err(CommitChecksContractError::Missing | CommitChecksContractError::NoChecks) => {
-            Default::default()
-        }
-        Err(error) => return Err(error.manual_diagnostic(&commit)),
-    };
+    let (contract, governing_revision) =
+        match crate::execution::checks::load_checks_contract_at_commit_detailed(
+            &db,
+            &orch.config_dir,
+            project_id,
+            repo,
+            &commit,
+        )
+        .await
+        {
+            Ok(loaded) => (loaded.contract, Some(loaded.governing_revision)),
+            Err(CommitChecksContractError::Missing | CommitChecksContractError::NoChecks) => {
+                (Default::default(), None)
+            }
+            Err(error) => return Err(error.manual_diagnostic(&commit)),
+        };
     let unsupported_declarations = contract
         .unsupported
         .iter()
@@ -109,6 +85,7 @@ pub async fn declared_checks_at_branch(
     Ok(DeclaredProjectChecks {
         branch: branch.to_string(),
         commit,
+        governing_revision,
         checks: contract.checks,
         unsupported_checks: contract.unsupported,
         unsupported_declarations,
@@ -134,13 +111,15 @@ pub async fn declared_checks(
     )
     .await?;
     if context.is_workspace() {
-        return declared_checks_at_branch(
+        let mut declared = declared_checks_at_branch(
             orch,
             project_id,
             &project.local_repo_path,
             &project.default_branch,
         )
-        .await;
+        .await?;
+        declared.local_error = Some(WORKSPACE_HAS_NO_CHECKOUT_DECLARATIONS.into());
+        return Ok(declared);
     }
     let config =
         match crate::config::project_settings::load_project_settings_strict(&context.source()) {

@@ -189,6 +189,17 @@ pub(crate) fn build_check_batch_wire(
     verdict_platforms: Vec<String>,
     avoided_executor_ids: Vec<String>,
 ) -> CheckBatchWire {
+    let sealed = batch
+        .items
+        .first()
+        .and_then(|item| item.sealed_workspace_check.as_ref());
+    assert!(
+        batch
+            .items
+            .iter()
+            .all(|item| item.sealed_workspace_check.as_ref() == sealed),
+        "one batch cannot mix sealed configurations"
+    );
     let timeout_ms = batch
         .items
         .iter()
@@ -227,6 +238,10 @@ pub(crate) fn build_check_batch_wire(
         placement_mobility: batch_placement_mobility(&batch.mutation_policy),
         verdict_platforms,
         avoided_executor_ids: avoided_executor_ids.clone(),
+        sealed_workspace_check: batch
+            .items
+            .first()
+            .and_then(|item| item.sealed_workspace_check.clone()),
         project_requirements: Default::default(),
         command_resource_identity: None,
         resource_reservation: declared_batch_reservation(&batch.items),
@@ -254,12 +269,20 @@ pub(crate) fn build_check_batch_wire(
                 execution: ProcessBatchExecution::Direct,
                 program: "bash".into(),
                 args: vec!["-c".into(), item.command.clone()],
-                env: item
-                    .env
-                    .iter()
-                    .cloned()
-                    .chain(memory_class_hint(&item.resource_identity))
-                    .collect(),
+                env: {
+                    let mut env = item.env.clone();
+                    if let Some(sealed) = &item.sealed_workspace_check {
+                        env.retain(|(key, _)| {
+                            key != crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV
+                        });
+                        env.push((
+                            crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV.into(),
+                            sealed.runner_inputs.clone(),
+                        ));
+                    }
+                    env.extend(memory_class_hint(&item.resource_identity));
+                    env
+                },
                 stdin: None,
                 timeout_ms: item.timeout_ms,
                 // Set by the fleet when it shapes the batch, per cadence.
@@ -328,6 +351,7 @@ pub(crate) fn build_review_check_request(input: ReviewCheckWireInput) -> CellReq
         // reservation, so no avoid set has been computed for it. Claiming one
         // here would be inventing a placement constraint from nothing.
         avoided_executor_ids: Vec::new(),
+        sealed_workspace_check: None,
         project_requirements: Default::default(),
         command_resource_identity: Some(resource_identity(&input.resource_identity)),
         resource_reservation: declared_check_reservation(input.resource_class),

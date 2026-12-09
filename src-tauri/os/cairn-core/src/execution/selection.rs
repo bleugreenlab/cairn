@@ -169,6 +169,9 @@ impl MemoryClass {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckPlan {
+    /// Mutable populated inputs cannot vouch for another execution.
+    #[serde(default = "workspace_reuse_default")]
+    pub(crate) workspace_inputs_reusable: bool,
     /// The check's name (its key in the `checks` map).
     pub(crate) name: String,
     /// Whether this check applies to the change set. A check that does not apply
@@ -220,6 +223,20 @@ pub struct CheckPlan {
     /// `{changedFiles}` run its check's `narrowMemoryClass` proves small.
     #[serde(default)]
     pub(crate) memory_class: MemoryClass,
+}
+
+fn workspace_reuse_default() -> bool {
+    true
+}
+
+/// Workspace configuration is an input even when no code path changed. Reconsider
+/// every cadence candidate and let its sealed effective-input reuse key answer
+/// whether execution is needed. A code-excluded plan already carries its honest
+/// whole-suite command and Full scope; never fabricate a selective empty run.
+pub(crate) fn consider_workspace_inputs(plans: &mut [CheckPlan]) {
+    for plan in plans {
+        plan.applies = true;
+    }
 }
 
 /// Plan every check against a change set.
@@ -283,6 +300,7 @@ fn unexpandable_plan(
     );
     log::warn!("{error}");
     CheckPlan {
+        workspace_inputs_reusable: true,
         name: name.to_string(),
         applies: true,
         command: check.command.clone(),
@@ -336,6 +354,7 @@ fn plan_one(
             }
         };
         CheckPlan {
+            workspace_inputs_reusable: true,
             name: name.to_string(),
             applies,
             command,
@@ -399,6 +418,7 @@ fn plan_one(
             &join_args_encoded(matched.iter().map(String::as_str), encode_path_token),
         );
         CheckPlan {
+            workspace_inputs_reusable: true,
             name: name.to_string(),
             applies: true,
             command,
@@ -433,6 +453,7 @@ fn plan_one(
                 );
                 let command = substitute(&check.command, TARGETS_PLACEHOLDER, &args);
                 CheckPlan {
+                    workspace_inputs_reusable: true,
                     name: name.to_string(),
                     applies: true,
                     command,
@@ -452,6 +473,7 @@ fn plan_one(
                     .trim()
                     .to_string();
                 CheckPlan {
+                    workspace_inputs_reusable: true,
                     name: name.to_string(),
                     applies: true,
                     command,
@@ -872,6 +894,11 @@ mod tests {
         assert!(!plan.applies);
         assert_eq!(plan.command, "bun run test:rust:full");
         assert!(plan.config_error.is_none());
+        let mut workspace = vec![plan];
+        consider_workspace_inputs(&mut workspace);
+        assert!(workspace[0].applies);
+        assert_eq!(workspace[0].scope, CheckScope::Full);
+        assert_eq!(workspace[0].command, "bun run test:rust:full");
 
         let derived = check("bun run test:rust {changedFiles}", Some(&["src-tauri/**"]));
         let plan = plan_for(derived, &[]);

@@ -2098,10 +2098,22 @@ async fn render_declared_checks(
         };
     let commit = &declared.commit;
     let short = &commit[..commit.len().min(12)];
-    out.push_str(&format!(
-        "Read-only, as declared by `.cairn/config.yaml` at `{branch}` tip `{short}`. \
-         To change them, commit that file on a branch and merge it (docs/checks.md).\n\n"
-    ));
+    match declared
+        .governing_revision
+        .as_ref()
+        .and_then(|revision| revision.workspace_commit())
+    {
+        Some((_, store)) => out.push_str(&format!(
+            "Read-only here, as stored in the project's Workspace configuration at revision \
+             `{}`, in force for `{branch}` tip `{short}`. To change them, patch the project's \
+             checks settings (docs/checks.md).\n\n",
+            &store[..store.len().min(12)]
+        )),
+        None => out.push_str(&format!(
+            "Read-only, as declared by `.cairn/config.yaml` at `{branch}` tip `{short}`. \
+             To change them, commit that file on a branch and merge it (docs/checks.md).\n\n"
+        )),
+    }
     let mut names: Vec<_> = declared.checks.keys().collect();
     names.sort();
     for name in names {

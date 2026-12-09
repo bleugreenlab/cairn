@@ -187,11 +187,16 @@ impl StoreStaging {
     pub(crate) fn commit(self, orch: &Orchestrator, message: &str) -> Result<bool, String> {
         let effects = self.effects()?;
         let project_id = self.snapshot.project_id();
-        let changed = ProjectConfigStore::open(&orch.config_dir, project_id)?
-            .publish_file_effects(&self.snapshot, &self.principal, message, effects)?
-            .changed();
+        let publication = ProjectConfigStore::open(&orch.config_dir, project_id)?
+            .publish_file_effects(&self.snapshot, &self.principal, message, effects)?;
+        let changed = publication.changed();
         if changed {
-            crate::project_services::supervisor::note_config_commit(orch, project_id);
+            crate::execution::checks_main::config_publication::published(
+                orch,
+                project_id,
+                &publication.before,
+                publication.after.sha(),
+            );
         }
         Ok(changed)
     }

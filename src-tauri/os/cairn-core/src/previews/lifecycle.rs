@@ -2583,6 +2583,7 @@ async fn run_batch(orch: &Orchestrator, spec: BatchSpec<'_>) -> BatchOutcome {
         verdict_platforms: Vec::new(),
         avoided_executor_ids: Vec::new(),
         project_requirements: Default::default(),
+        sealed_workspace_check: None,
         command_resource_identity: None,
         resource_reservation: Default::default(),
         learned_estimate: None,

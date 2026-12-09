@@ -518,10 +518,11 @@ impl Boundary {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         observation.commit_sha = head.clone();
-        observation.defined_by_commit_sha = head.clone();
+        observation.governing_revision =
+            cairn_config::project_source::ConfigRevision::InTreeCommit(head.clone());
         observation.sealed_coordinate = SealedCheckCoordinate::new(
             head.clone(),
-            head,
+            cairn_config::project_source::ConfigRevision::InTreeCommit(head),
             observation.tree_hash.clone(),
             observation.input_hash.clone(),
         );
@@ -640,6 +641,7 @@ fn plan(member: &str, head: &str) -> (CheckPlan, String) {
         serde_yaml::from_str("command: 'true'").expect("check command parses");
     (
         CheckPlan {
+            workspace_inputs_reusable: true,
             name: member.to_string(),
             applies: true,
             command: "true".into(),
@@ -893,12 +895,19 @@ impl Harness {
             job_id: JOB.into(),
             attempt_id: attempt.clone(),
             evaluated: head.clone(),
-            defined_by: head.clone(),
+            governing_revision: cairn_config::project_source::ConfigRevision::InTreeCommit(
+                head.clone(),
+            ),
             tree_hash: tree_hash(&head),
             sealed_coordinates: plans
                 .iter()
                 .map(|(_, input)| {
-                    SealedCheckCoordinate::new(&head, &head, tree_hash(&head), input.clone())
+                    SealedCheckCoordinate::new(
+                        &head,
+                        cairn_config::project_source::ConfigRevision::InTreeCommit(head.clone()),
+                        tree_hash(&head),
+                        input.clone(),
+                    )
                 })
                 .collect(),
             infra_scopes: plans
@@ -1213,6 +1222,7 @@ impl Harness {
                 if let Some(reused) = crate::execution::checks::reusable_verdict_for_plan(
                     self.observer.clone(),
                     PROJECT,
+                    &cairn_config::project_source::ConfigRevision::InTreeCommit(head.to_string()),
                     &plan,
                     &input,
                     TURN_END_EFFECTIVE_ENV,

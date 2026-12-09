@@ -375,6 +375,16 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
         "cleared when the executor prepares",
     ),
     owned_by(
+        "workspace_config_cadence_passes",
+        "cairn-core execution::checks_main::config_publication",
+        "retained config transition evidence for incident replay; removed with project",
+    ),
+    owned_by(
+        "workspace_config_cadence",
+        "cairn-core execution::checks_main::config_publication",
+        "one cursor per project, removed with its project",
+    ),
+    owned_by(
         "main_cadence_interruptions",
         "cairn-core execution::checks_main",
         "cleared when the cadence resumes",
@@ -463,6 +473,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("check_deferred_tests", "check_result_observations"),
     owned("check_audit_findings", "check_result_observations"),
     owned("check_result_commit_aliases", "check_result_observations"),
+    owned("check_result_workspace_aliases", "check_result_observations"),
     owned("check_observation_relabels", "check_result_observations"),
     undecided(
         "runtime_admission_requests",

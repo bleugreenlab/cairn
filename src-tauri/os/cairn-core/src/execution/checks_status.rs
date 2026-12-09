@@ -1,6 +1,4 @@
-use crate::config::project_settings::{
-    CheckCommand, CheckPolicy, CheckWhen, ChecksContract, UnsupportedCheck,
-};
+use crate::config::project_settings::{CheckCommand, CheckPolicy, CheckWhen, UnsupportedCheck};
 use crate::execution::cache::{CheckResultCacheEntry, HeadVerdictKeys, OwnedHeadVerdictKeys};
 use crate::execution::check_evidence::{
     reconcile_evidence, EvidenceInputs, EvidenceReconciliation,
@@ -11,8 +9,8 @@ use crate::execution::check_parsers::{
     VerdictFacts, MAX_FAILURE_NAMES, PLAN_AUDIT_FAILURE_PREFIX,
 };
 use crate::execution::checks::{
-    check_input_hashes, head_verdicts, head_verdicts_conn, load_checks_contract_at_commit,
-    ChangeBasis, CheckFailureKind,
+    check_input_hashes, head_verdicts, head_verdicts_conn, load_checks_contract_at_revision,
+    ChangeBasis, CheckFailureKind, CommitChecksContract,
 };
 use crate::execution::checks_base::{
     attribute_lanes, failing_tests, recorded_base, BaseAttribution,
@@ -29,6 +27,7 @@ use crate::mcp::handlers::run::CheckStatusEntry;
 use crate::orchestrator::generation_cache::GenerationCache;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{LocalDb, RowExt};
+use cairn_config::project_source::ConfigRevision;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
@@ -48,7 +47,7 @@ use std::time::{Duration, Instant};
 /// Two things are layered on top of the primitive here: a job-to-project map, so
 /// a check result recorded for a project can invalidate every job of that project
 /// without the caller having to enumerate them; and a memo of the checks
-/// contract each commit declares.
+/// contract each governing revision declares for a code commit.
 ///
 /// While a wave is in flight the same cache serves the live projection through
 /// [`LIVE_CHECK_POLL_WINDOW`], so every observer of one job shares one
@@ -57,7 +56,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct NodeCheckStatusCache {
     cache: GenerationCache<Vec<NodeCheckStatus>>,
     projects: Mutex<HashMap<String, String>>,
-    contracts: Mutex<HashMap<String, Arc<ChecksContract>>>,
+    contracts: Mutex<HashMap<(ConfigRevision, String), Arc<CommitChecksContract>>>,
     settled_projection_reads: AtomicU64,
     live_window_reads: AtomicU64,
 }
@@ -511,11 +510,16 @@ impl NodeCheckStatusCache {
         );
     }
 
-    /// The checks contract `commit` declares, read once per commit.
+    /// The checks contract that governs `commit` under the project's selected
+    /// source, with the typed revision and sealed Workspace policy it was read at.
     ///
-    /// A commit is immutable and so is the contract it declares, so the memo
-    /// needs no invalidation. A read that finds no contract is not remembered:
-    /// absence can be a read that failed.
+    /// One source acquisition decides the governing revision: the commit itself
+    /// for InTree, the store HEAD captured now for Workspace. The contract is
+    /// then read at exactly that revision, never re-resolved against a later
+    /// HEAD. The memo is keyed by revision and code commit together, because a
+    /// Workspace publication changes the contract at unchanged code. Both halves
+    /// are immutable, so the memo needs no invalidation. A read that finds no
+    /// contract is not remembered: absence can be a read that failed.
     async fn contract_at_commit(
         &self,
         db: &LocalDb,
@@ -523,31 +527,47 @@ impl NodeCheckStatusCache {
         project_id: &str,
         object_repository: &Path,
         commit: &str,
-    ) -> Option<Arc<ChecksContract>> {
-        if !crate::execution::checks::check_execution_enabled(db, home, project_id)
-            .await
-            .ok()?
-        {
-            return None;
-        }
+    ) -> Option<Arc<CommitChecksContract>> {
+        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+            db, home, project_id,
+        )
+        .await
+        .map_err(|error| log::debug!("check status: config source unreadable: {error}"))
+        .ok()?;
+        let revision = match &context.workspace {
+            Some(snapshot) => ConfigRevision::WorkspaceCommit {
+                project_id: project_id.to_string(),
+                sha: snapshot.sha().to_string(),
+            },
+            None => ConfigRevision::InTreeCommit(commit.to_string()),
+        };
+        let key = (revision, commit.to_string());
         if let Some(contract) = self
             .contracts
             .lock()
             .ok()
-            .and_then(|memo| memo.get(commit).cloned())
+            .and_then(|memo| memo.get(&key).cloned())
         {
             return Some(contract);
         }
         let contract = Arc::new(
-            load_checks_contract_at_commit(db, home, project_id, object_repository, commit)
-                .await?
-                .contract,
+            load_checks_contract_at_revision(
+                db,
+                home,
+                project_id,
+                object_repository,
+                commit,
+                &key.0,
+            )
+            .await
+            .map_err(|error| log::debug!("checks: {}", error.manual_diagnostic(commit)))
+            .ok()?,
         );
         if let Ok(mut memo) = self.contracts.lock() {
             if memo.len() >= CONTRACT_MEMO_LIMIT {
                 memo.clear();
             }
-            memo.insert(commit.to_string(), contract.clone());
+            memo.insert(key, contract.clone());
         }
         Some(contract)
     }
@@ -1212,23 +1232,6 @@ pub async fn node_check_statuses(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Option<Vec<NodeCheckStatus>> {
-    let source_db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
-        .await
-        .ok()?;
-    let source_coords = resolve_job_coords(&source_db, job_id)
-        .await
-        .ok()
-        .flatten()?;
-    if !crate::execution::checks::check_execution_enabled(
-        &source_db,
-        &orch.config_dir,
-        &source_coords.project_id,
-    )
-    .await
-    .ok()?
-    {
-        return Some(Vec::new());
-    }
     // Retirement changes the coordinate being answered: the live branch may
     // already be gone, and its cached applicability is not evidence about the
     // last recorded head. Both the page and wait must read that head directly.
@@ -1500,7 +1503,7 @@ async fn live_statuses(
         let statuses = assemble_statuses(
             orch,
             job_id,
-            &contract.checks,
+            &contract.contract.checks,
             LaneVerdicts {
                 handoff: Some(handoff),
                 ..LaneVerdicts::default()
@@ -1513,7 +1516,7 @@ async fn live_statuses(
         return Some(with_unsupported_lanes(
             statuses,
             job_id,
-            &contract.unsupported,
+            &contract.contract.unsupported,
         ));
     };
     let plan = &status.plan;
@@ -1587,6 +1590,12 @@ async fn plan_verdict_rows(
         job_id: job_id.to_string(),
         commit_sha: plan.head.clone(),
         expected_toolchain: plan.expected_toolchain.clone(),
+        // A plan recorded without provenance predates Workspace execution, so
+        // its own head declared the contract it planned.
+        governing_revision: plan
+            .governing_revision
+            .clone()
+            .unwrap_or_else(|| ConfigRevision::InTreeCommit(plan.head.clone())),
     };
     db.read(move |conn| {
         Box::pin(async move {
@@ -1748,14 +1757,21 @@ fn recorded_lanes(
 }
 
 /// The checks that apply to a change: the impact and scope selection, over
-/// every configured check whatever its cadence.
+/// every configured check whatever its cadence. Under Workspace configuration
+/// every check is reconsidered, as the cadences reconsider it, because a
+/// published configuration change is an input no code diff shows.
 fn applicable_check_names(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
     changed: &[crate::jj::GraphFileChange],
     project_root: &Path,
+    workspace: bool,
 ) -> HashSet<String> {
-    plan_checks(checks, inputs, changed, project_root)
+    let mut plans = plan_checks(checks, inputs, changed, project_root);
+    if workspace {
+        crate::execution::selection::consider_workspace_inputs(&mut plans);
+    }
+    plans
         .into_iter()
         .filter(|plan| plan.applies)
         .map(|plan| plan.name)
@@ -1794,7 +1810,7 @@ pub(crate) async fn declared_and_applicable_at(
         Some(base) => applicable_names_at(orch, coords, head, &base).await,
         None => None,
     };
-    Some((contract.checks.clone(), applicable))
+    Some((contract.contract.checks.clone(), applicable))
 }
 
 /// Which of the checks `head` declares apply to its change from `base`, as
@@ -1829,7 +1845,7 @@ pub(crate) async fn applicable_names_at(
             .pin_immutable_read(&repository, &[head.as_str(), base.as_str()])
             .inspect_err(|error| log::debug!("check applicability read unavailable: {error}"))
             .ok()?;
-        let checks = &contract.checks;
+        let checks = &contract.contract.checks;
         let entries = if any_check_declares_inputs(checks.values()) {
             crate::jj::tree_entries(&jj, &repository, &head).ok()
         } else {
@@ -1840,7 +1856,7 @@ pub(crate) async fn applicable_names_at(
             repository: &repository,
         };
         let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
-        let inputs = ResolvedInputs::resolve(checks, &contract.extra_inputs, &snapshot);
+        let inputs = ResolvedInputs::resolve(checks, &contract.contract.extra_inputs, &snapshot);
         let changed = logical_changed_files(&jj, &repository, &base, &head)
             .inspect_err(|error| {
                 log::debug!(
@@ -1853,6 +1869,7 @@ pub(crate) async fn applicable_names_at(
             &inputs,
             &changed,
             &project_root,
+            contract.workspace_policy.is_some(),
         ))
     })
     .await
@@ -1952,12 +1969,6 @@ pub(crate) async fn node_check_statuses_at_head(
         .await
         .ok()?;
     let coords = resolve_job_coords(&db, job_id).await.ok().flatten()?;
-    if !crate::execution::checks::check_execution_enabled(&db, &orch.config_dir, &coords.project_id)
-        .await
-        .ok()?
-    {
-        return Some(Vec::new());
-    }
     let cadence = WaveCadence::of(orch, job_id);
     let wave = orch
         .turn_end_check_runtime_status(job_id)
@@ -2055,8 +2066,8 @@ async fn statuses_at_range(
         )
         .await?;
     clock.lap("contract");
-    if contract.checks.is_empty() {
-        return Some(unsupported_lanes(job_id, &contract.unsupported).collect());
+    if contract.contract.checks.is_empty() {
+        return Some(unsupported_lanes(job_id, &contract.contract.unsupported).collect());
     }
 
     // Status resolution waits on jj, cargo metadata, and the synchronous cache
@@ -2068,7 +2079,7 @@ async fn statuses_at_range(
     let status_project_id = coords.project_id.clone();
     let status_contract = contract.clone();
     let status_jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let (rows_by_name, applicable_names, verdicts_elapsed) =
+    let (rows_by_name, applicable_names, verdicts_elapsed, runner_refusal) =
         tokio::task::spawn_blocking(move || {
             let mut commits = vec![logical_head.as_str()];
             if let Some(base) = &base {
@@ -2080,11 +2091,15 @@ async fn statuses_at_range(
                     log::debug!("check status immutable read unavailable: {error}")
                 })
                 .ok()?;
-            let checks = &status_contract.checks;
+            let checks = &status_contract.contract.checks;
+            let extra_inputs = &status_contract.contract.extra_inputs;
             // The projection must answer both "does this check apply" and "which
             // verdict answers it" exactly as the runners do, so it resolves each
             // check's inputs against the same sealed tree they key by, once.
-            let entries = if any_check_declares_inputs(checks.values()) {
+            // Workspace always lists the tree: runner support is verified
+            // against the evaluated code, as the cadences verify it.
+            let workspace = status_contract.workspace_policy.is_some();
+            let entries = if workspace || any_check_declares_inputs(checks.values()) {
                 crate::jj::tree_entries(&status_jj, &logical_repository, &logical_head).ok()
             } else {
                 None
@@ -2094,7 +2109,19 @@ async fn statuses_at_range(
                 repository: &logical_repository,
             };
             let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
-            let inputs = ResolvedInputs::resolve(checks, &status_contract.extra_inputs, &snapshot);
+            // A tree whose runner cannot consume the sealed declarations is
+            // refused by every Workspace cadence, so no verdict may be shown as
+            // answering its lanes, borrowed or otherwise.
+            let runner_refusal = workspace
+                .then(|| {
+                    checks.keys().next().and_then(|name| {
+                        crate::execution::inputs::workspace_runner_support(&snapshot)
+                            .err()
+                            .map(|error| format!("Workspace check {name:?} cannot run here: {error}"))
+                    })
+                })
+                .flatten();
+            let inputs = ResolvedInputs::resolve(checks, extra_inputs, &snapshot);
             let mut verdicts_elapsed = Duration::ZERO;
             let head_tree = logical_tree_hash(&status_jj, &logical_repository, &logical_head).ok();
             let changed = base.as_ref().and_then(|base| {
@@ -2124,6 +2151,12 @@ async fn statuses_at_range(
             let base_findings = base.as_ref().and_then(|base| {
                 crate::execution::lint_baseline::lint_baseline_for(
                     &crate::execution::lint_baseline::LintBaselineSource {
+                        governing: &crate::execution::lint_baseline::BaselineGoverning::sealed(
+                            &status_contract.governing_revision,
+                            checks,
+                            extra_inputs,
+                            status_contract.workspace_policy.as_ref(),
+                        ),
                         jj: &status_jj,
                         object_repository: &project_root,
                         repository: &logical_repository,
@@ -2144,9 +2177,22 @@ async fn statuses_at_range(
                 },
                 None => ChangeBasis::Unknown,
             };
-            let live_rows = head_tree.as_deref().map(|tree_hash| {
-                let input_hashes =
+            let live_rows = head_tree.as_deref().filter(|_| runner_refusal.is_none()).map(|tree_hash| {
+                let mut input_hashes =
                     check_input_hashes(checks, &inputs, entries.as_deref(), tree_hash, basis);
+                // Workspace lanes are keyed by the sealed effective policy and
+                // runner declarations the review wave keys them by; the store
+                // revision itself is deliberately not part of the key.
+                if let Some(policy) = &status_contract.workspace_policy {
+                    for (name, hash) in &mut input_hashes {
+                        *hash = crate::execution::check_identity::workspace_input_hash(
+                            hash,
+                            &checks[name],
+                            policy,
+                            extra_inputs,
+                        );
+                    }
+                }
                 // What a wave planned at this checkout would expect, so the
                 // projection borrows exactly the verdicts the wave would.
                 let expected_toolchain =
@@ -2162,6 +2208,7 @@ async fn statuses_at_range(
                         job_id: &status_job_id,
                         commit_sha: &logical_head,
                         expected_toolchain: &expected_toolchain,
+                        governing_revision: &status_contract.governing_revision,
                     }),
                 );
                 verdicts_elapsed = verdicts_started.elapsed();
@@ -2171,10 +2218,10 @@ async fn statuses_at_range(
             // job's history: those rows may judge different inputs in either
             // direction. Historical observations remain available in the ledger.
             let rows = live_rows.unwrap_or_default();
-            let applicable_names = changed
-                .as_ref()
-                .map(|changed| applicable_check_names(checks, &inputs, changed, &project_root));
-            Some((rows_by_name(rows), applicable_names, verdicts_elapsed))
+            let applicable_names = changed.as_ref().map(|changed| {
+                applicable_check_names(checks, &inputs, changed, &project_root, workspace)
+            });
+            Some((rows_by_name(rows), applicable_names, verdicts_elapsed, runner_refusal))
         })
         .await
         .ok()??;
@@ -2206,10 +2253,10 @@ async fn statuses_at_range(
             &recent_request_ids
         }
     };
-    let statuses = assemble_statuses(
+    let mut statuses = assemble_statuses(
         orch,
         job_id,
-        &contract.checks,
+        &contract.contract.checks,
         LaneVerdicts {
             rows: rows_by_name,
             verified_on: HashMap::new(),
@@ -2221,10 +2268,15 @@ async fn statuses_at_range(
         cadence,
         wave.and_then(|wave| wave.board.as_ref()),
     );
+    if let Some(refusal) = &runner_refusal {
+        for status in &mut statuses {
+            append_notice(status, refusal);
+        }
+    }
     Some(with_unsupported_lanes(
         statuses,
         job_id,
-        &contract.unsupported,
+        &contract.contract.unsupported,
     ))
 }
 
@@ -3810,6 +3862,7 @@ mod tests {
         };
         let plan = WavePlan {
             capture: None,
+            governing_revision: None,
             head: "head".to_string(),
             base: "base".to_string(),
             tree_hash: "tree".to_string(),
@@ -4066,6 +4119,7 @@ mod tests {
             executor_finished_at_unix_ms: None,
             toolchain_fingerprint: None,
             defined_by_commit_sha: Some("commit-a".to_string()),
+            governing_revision: Some(ConfigRevision::InTreeCommit("commit-a".to_string())),
         }
     }
 
@@ -4673,6 +4727,7 @@ mod tests {
             executor_finished_at_unix_ms: None,
             toolchain_fingerprint: None,
             defined_by_commit_sha: Some("commit-a".to_string()),
+            governing_revision: Some(ConfigRevision::InTreeCommit("commit-a".to_string())),
         };
         assert_eq!(
             status_from_row(
@@ -4925,6 +4980,7 @@ pub(crate) mod complete_input_projection_tests {
                 ),
                 job_id: "job-a".into(),
                 commit_sha: head.into(),
+                governing_revision: ConfigRevision::InTreeCommit(head.into()),
                 expected_toolchain: self.tools.clone(),
             }
         }
@@ -4946,13 +5002,18 @@ pub(crate) mod complete_input_projection_tests {
                 executor_protocol_version: None,
                 manual_handle: None,
                 publication_id: None,
-                sealed_coordinate: SealedCheckCoordinate::new(&head.commit_sha, &head.commit_sha, &head.tree_hash, input),
+                sealed_coordinate: SealedCheckCoordinate::new(
+                    &head.commit_sha,
+                    head.governing_revision.clone(),
+                    &head.tree_hash,
+                    input,
+                ),
                 id: id.into(),
                 public_handle: format!("{id:0<24}"),
                 nested_sandbox_lane: None,
                 project_id: "project-a".into(),
                 commit_sha: head.commit_sha.clone(),
-                defined_by_commit_sha: head.commit_sha.clone(),
+                governing_revision: head.governing_revision.clone(),
                 tree_hash: head.tree_hash.clone(),
                 check_name: self.name.clone(),
                 input_hash: input.clone(),
@@ -5045,6 +5106,7 @@ pub(crate) mod complete_input_projection_tests {
                     project_id: "project-a".into(),
                     check_name: self.name.clone(),
                     input_hash: head.input_hashes[&self.name].clone(),
+                    governing_revision: head.governing_revision.clone(),
                     verdict_platforms: crate::execution::check_identity::verdict_platforms(
                         &self.checks[&self.name],
                     ),
@@ -5185,6 +5247,7 @@ pub(crate) mod complete_input_projection_tests {
                 let configured = &f.checks[name];
                 (
                     crate::execution::selection::CheckPlan {
+                        workspace_inputs_reusable: true,
                         name: name.to_string(),
                         applies: true,
                         command: configured.command.clone(),
@@ -5765,6 +5828,7 @@ mod moved_wave_projection_tests {
         let judged = captured_keys(&f, &jj, &store, &head, &base);
         let plan = Arc::new(WavePlan {
             capture: None,
+            governing_revision: None,
             head: head.clone(),
             base: base.clone(),
             tree_hash: judged.tree_hash.clone(),
@@ -5966,6 +6030,7 @@ mod moved_wave_projection_tests {
         let judged = captured_keys(&f, &jj, &store, &head, &base);
         let plan = WavePlan {
             capture: None,
+            governing_revision: None,
             head: head.clone(),
             base: base.clone(),
             tree_hash: judged.tree_hash.clone(),
@@ -6105,6 +6170,7 @@ mod moved_wave_projection_tests {
         // The head declares four lanes; the change selected two of them.
         let plan = WavePlan {
             capture: None,
+            governing_revision: None,
             head: head.clone(),
             base: base.clone(),
             tree_hash: judged.tree_hash.clone(),
@@ -6244,6 +6310,7 @@ mod moved_wave_projection_tests {
             input_hashes,
             job_id: "job-a".into(),
             commit_sha: head.into(),
+            governing_revision: ConfigRevision::InTreeCommit(head.into()),
             expected_toolchain: f.tools.clone(),
         }
     }
@@ -6257,6 +6324,7 @@ mod capture_provenance_tests {
     fn plan() -> WavePlan {
         WavePlan {
             head: "judged-original-head".into(),
+            governing_revision: None,
             tree_hash: "original-logical-hash".into(),
             base: "original-fork".into(),
             checks: HashMap::new(),

@@ -1,7 +1,8 @@
 //! Append-only project configuration, independent of the project's code repository.
 //!
 //! The store's Git history is the record check verdicts cite: nothing here
-//! rewrites, prunes or garbage-collects it. Publication is a compare-and-swap
+//! rewrites, prunes or garbage-collects it. A SHA named by a check observation
+//! must remain available for immutable replay. Publication is a compare-and-swap
 //! ref update, so a stale caller re-reads and re-plans
 //! ([`ProjectConfigStore::publish_replanning`]) and never overwrites a
 //! concurrent change.

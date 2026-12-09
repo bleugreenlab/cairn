@@ -150,6 +150,7 @@ fn contradictory_selectors_within_a_group_refuse_before_dispatch() {
 }
 
 use super::*;
+use cairn_config::project_source::ConfigRevision;
 
 /// Every check's selector, resolved with NO tree in hand. Glob and
 /// no-input checks resolve exactly as they do in production; a `scope:`
@@ -194,8 +195,12 @@ fn manual_contract_snapshot_refuses_command_changed_at_execution_seam() {
 #[test]
 fn manual_producer_uses_the_same_observation_shape_with_manual_provenance() {
     let plan = plan("rust-tests", "bun run test:rust");
-    let coordinate =
-        crate::execution::cache::SealedCheckCoordinate::new("commit", "commit", "tree", "input");
+    let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
+        "commit",
+        ConfigRevision::InTreeCommit(("commit").into()),
+        "tree",
+        "input",
+    );
     let write = fresh_observation_write(
         "project",
         &coordinate,
@@ -229,8 +234,12 @@ fn manual_producer_uses_the_same_observation_shape_with_manual_provenance() {
 #[test]
 fn every_producer_records_the_executor_protocol_its_work_was_placed_at() {
     let plan = plan("rust-tests", "bun run test:rust");
-    let coordinate =
-        crate::execution::cache::SealedCheckCoordinate::new("commit", "commit", "tree", "input");
+    let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
+        "commit",
+        ConfigRevision::InTreeCommit(("commit").into()),
+        "tree",
+        "input",
+    );
     let mut provenance = exec_on_executor(Some(0), "ok", "bglab-ub", "remote-environment")
         .unwrap()
         .provenance
@@ -1416,7 +1425,8 @@ async fn dirty_checkout_cannot_change_a_sealed_check_coordinate() {
                     extra_inputs,
                     ..
                 },
-            defined_by_commit,
+            governing_revision,
+            ..
         } = checks_contract_at_commit_detailed(
             &ProjectConfigSource::InTree { checkout: repo },
             repo,
@@ -1442,7 +1452,15 @@ async fn dirty_checkout_cannot_change_a_sealed_check_coordinate() {
             None,
         )
         .expect("sealed check is planned from the sealed contract");
-        (defined_by_commit, tree_hash, input_hash, plan)
+        (
+            governing_revision
+                .in_tree_commit()
+                .expect("in-tree fixture")
+                .to_owned(),
+            tree_hash,
+            input_hash,
+            plan,
+        )
     }
 
     let clean = identity(&jj, &repo, &sealed_commit).await;
@@ -1467,7 +1485,7 @@ async fn dirty_checkout_cannot_change_a_sealed_check_coordinate() {
     let plans = vec![(clean.3.clone(), clean.2.clone())];
     let coordinates = vec![crate::execution::cache::SealedCheckCoordinate::new(
         &sealed_commit,
-        &clean.0,
+        ConfigRevision::InTreeCommit((&clean.0).into()),
         &clean.1,
         &clean.2,
     )];
@@ -1476,7 +1494,7 @@ async fn dirty_checkout_cannot_change_a_sealed_check_coordinate() {
         "project-a",
         CheckRunCommit {
             evaluated: &sealed_commit,
-            defined_by: &clean.0,
+            governing_revision: &ConfigRevision::InTreeCommit((&clean.0).into()),
         },
         &clean.1,
         "job-a",
@@ -1591,7 +1609,8 @@ async fn manual_selector_check_executes_its_whole_suite_with_nonzero_tests() {
                 extra_inputs,
                 ..
             },
-        defined_by_commit,
+        governing_revision,
+        ..
     } = checks_contract_at_commit(
         &ProjectConfigSource::InTree { checkout: &repo },
         &repo,
@@ -1621,7 +1640,7 @@ async fn manual_selector_check_executes_its_whole_suite_with_nonzero_tests() {
     let db = cache_db().await;
     let coordinates = vec![crate::execution::cache::SealedCheckCoordinate::new(
         &commit,
-        &defined_by_commit,
+        governing_revision.clone(),
         &tree_hash,
         &key,
     )];
@@ -1632,7 +1651,7 @@ async fn manual_selector_check_executes_its_whole_suite_with_nonzero_tests() {
         "project-a",
         CheckRunCommit {
             evaluated: &commit,
-            defined_by: &defined_by_commit,
+            governing_revision: &governing_revision.clone(),
         },
         &tree_hash,
         "job-a",
@@ -2900,6 +2919,7 @@ fn main_health_full_tree_planning_uses_explicit_full_command() {
     let planned = CheckPlan {
         name: "rust-tests".to_string(),
         applies: true,
+        workspace_inputs_reusable: true,
         command: "bun run test:rust src-tauri/os/cairn-core/src/lib.rs".to_string(),
         scope: CheckScope::Partial,
         resource_class: CheckResourceClass::Shared,
@@ -3098,6 +3118,7 @@ fn cache_entry(check_name: &str, tree_hash: &str, passed: bool) -> CheckResultCa
         executor_finished_at_unix_ms: None,
         toolchain_fingerprint: None,
         defined_by_commit_sha: Some(format!("commit-{tree_hash}")),
+        governing_revision: Some(ConfigRevision::InTreeCommit(format!("commit-{tree_hash}"))),
     }
 }
 
@@ -3230,7 +3251,8 @@ fn a_commit_declares_its_own_checks_and_only_its_own() {
         )
         .unwrap_or_else(|| panic!("commit {commit} declares {own}"));
         assert_eq!(
-            loaded.defined_by_commit, *commit,
+            loaded.governing_revision,
+            ConfigRevision::InTreeCommit((*commit).clone()),
             "the contract records the commit that declared it"
         );
         let names: Vec<&str> = loaded.contract.checks.keys().map(String::as_str).collect();
@@ -4162,7 +4184,8 @@ fn write_checks_pinned_to_different_machines_are_separate_requests() {
         store_dir: PathBuf::from("/store"),
         checks: checks.clone(),
         timeouts: vec![600_000; 2],
-        defined_by_commit: "sealed".into(),
+        governing_revision: ConfigRevision::InTreeCommit("sealed".into()),
+        sealed_workspace_check: None,
         cell_env: Vec::new(),
         tool_use_id: "tool".into(),
         board: CheckStatusBoard::for_review_wave(&keyed, || {}),
@@ -5306,7 +5329,7 @@ async fn three_macos_stalls_leave_a_linux_request_runnable() {
     let plans = vec![(lane.clone(), "ih-rust".to_string())];
     let commit = CheckRunCommit {
         evaluated: "commit-a",
-        defined_by: "commit-a",
+        governing_revision: &ConfigRevision::InTreeCommit(("commit-a").into()),
     };
     let platforms = vec!["linux".to_string(), "macos".to_string()];
     let scopes = InfraScopes {
@@ -6280,6 +6303,7 @@ async fn remote_executor_without_environment_identity_is_not_reusable() {
         get_reusable_check_result(
             db,
             ReusableCheckLookup {
+                governing_revision: &ConfigRevision::InTreeCommit("commit-source".into()),
                 project_id: "project-a",
                 check_name: "rust",
                 input_hash: "input-provenance",
@@ -6370,7 +6394,7 @@ fn adoption_recording_plan_never_serializes_process_credentials() {
         &selected,
         &crate::execution::cache::SealedCheckCoordinate::new(
             "commit",
-            "definition",
+            ConfigRevision::InTreeCommit(("definition").into()),
             "tree",
             "input",
         ),
@@ -6713,6 +6737,7 @@ fn plan(name: &str, command: &str) -> CheckPlan {
     CheckPlan {
         name: name.to_string(),
         applies: true,
+        workspace_inputs_reusable: true,
         command: command.to_string(),
         scope: CheckScope::Full,
         resource_class: CheckResourceClass::Shared,
@@ -6785,6 +6810,7 @@ fn test_verdict_environment(declared: &str) -> String {
 fn batch_item(command: &str, resource_class: CheckResourceClass) -> PlannedCheckBatchItem {
     PlannedCheckBatchItem {
         recording_plan: None,
+        sealed_workspace_check: None,
         index: 0,
         name: "check".into(),
         input_hash: "hash".into(),
@@ -6842,7 +6868,7 @@ fn reusable_observation_for(
         publication_id: None,
         sealed_coordinate: crate::execution::cache::SealedCheckCoordinate::new(
             "commit-source",
-            "commit-source",
+            ConfigRevision::InTreeCommit(("commit-source").into()),
             "tree-source",
             input_hash,
         ),
@@ -6864,7 +6890,7 @@ fn reusable_observation_for(
         build_jobs: None,
         project_id: "project-a".to_string(),
         commit_sha: "commit-source".to_string(),
-        defined_by_commit_sha: "commit-source".to_string(),
+        governing_revision: ConfigRevision::InTreeCommit("commit-source".into()),
         tree_hash: "tree-source".to_string(),
         check_name: check_name.to_string(),
         input_hash: input_hash.to_string(),
@@ -6986,7 +7012,7 @@ async fn a_remotely_executed_check_returns_the_observation_it_recorded() {
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-a",
@@ -7094,7 +7120,7 @@ async fn matching_remote_environment_is_reused_without_running_again() {
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-a",
@@ -7124,7 +7150,7 @@ async fn matching_remote_environment_is_reused_without_running_again() {
         "project-a",
         CheckRunCommit {
             evaluated: "commit-next",
-            defined_by: "commit-next",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-next").into()),
         },
         "tree-next",
         "job-b",
@@ -7216,7 +7242,7 @@ async fn run_rust_lint(
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-a",
@@ -7363,7 +7389,7 @@ async fn run_external_host(db: Arc<LocalDb>, input_hash: &str, body: String) -> 
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-a",
@@ -7488,7 +7514,7 @@ async fn a_vite_build_without_test_counts_is_a_verified_manual_pass() {
     let outcome = run_planned_checks_at_commit(
         db.clone(),
         "project-a",
-        CheckRunCommit { evaluated: "commit-target", defined_by: "commit-target" },
+        CheckRunCommit { evaluated: "commit-target", governing_revision: &ConfigRevision::InTreeCommit(("commit-target" ).into())},
         "tree-target",
         "job-a",
         &plans,
@@ -7559,7 +7585,7 @@ async fn run_parse_less_green(
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-a",
@@ -7752,7 +7778,7 @@ async fn an_infrastructure_failure_reports_its_substrate_cause() {
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-a",
@@ -7825,7 +7851,7 @@ async fn a_runner_stop_is_a_cancellation_that_records_nothing() {
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-a",
@@ -8059,6 +8085,7 @@ fn answered_by(db: &Arc<LocalDb>, yaml: &str, expected: &str) -> Option<String> 
     reusable_verdict_for_plan(
         db.clone(),
         "project-a",
+        &ConfigRevision::InTreeCommit("commit-source".into()),
         &runtime_plan(yaml, expected),
         "input-runtime",
         &[],
@@ -8142,6 +8169,7 @@ async fn the_head_listing_and_commit_alias_borrow_only_same_runtime_verdicts() {
                 input_hashes: &input_hashes,
                 job_id: "job-other",
                 commit_sha: "commit-other",
+                governing_revision: &ConfigRevision::InTreeCommit("commit-other".into()),
                 expected_toolchain: expected,
             },
         )
@@ -8162,7 +8190,7 @@ async fn the_head_listing_and_commit_alias_borrow_only_same_runtime_verdicts() {
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-target",
@@ -8213,6 +8241,7 @@ async fn configured_verdict_environment_requires_an_exact_cache_hit() {
     assert!(!needs_execution(
         db.clone(),
         "project-a",
+        &ConfigRevision::InTreeCommit("commit-source".into()),
         &rust,
         "input-env",
         &[],
@@ -8222,6 +8251,7 @@ async fn configured_verdict_environment_requires_an_exact_cache_hit() {
     assert!(needs_execution(
         db.clone(),
         "project-a",
+        &ConfigRevision::InTreeCommit("commit-source".into()),
         &rust,
         "input-env",
         &[]
@@ -8231,6 +8261,7 @@ async fn configured_verdict_environment_requires_an_exact_cache_hit() {
     assert!(needs_execution(
         db.clone(),
         "project-a",
+        &ConfigRevision::InTreeCommit("commit-source".into()),
         &rust,
         "input-env",
         &[]
@@ -8269,7 +8300,7 @@ async fn a_verdict_carrying_its_executor_protocol_is_reused_like_any_other() {
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-a",
@@ -8331,7 +8362,7 @@ async fn manual_observation_is_reused_by_review_without_spawning() {
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-a",
@@ -8385,7 +8416,7 @@ async fn manual_observation_is_reused_by_review_without_spawning() {
         "project-a",
         CheckRunCommit {
             evaluated: "commit-review",
-            defined_by: "commit-review",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-review").into()),
         },
         "tree-review",
         "job-a",
@@ -8423,7 +8454,7 @@ async fn turn_end_reuses_a_genuine_red_without_dispatching() {
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-a",
@@ -8467,7 +8498,7 @@ async fn an_alias_only_reuse_is_visible_to_the_head_that_reused_it() {
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-a",
@@ -8516,6 +8547,7 @@ fn frontend_head_verdicts(
             input_hashes: &input_hashes,
             job_id,
             commit_sha,
+            governing_revision: &ConfigRevision::InTreeCommit(commit_sha.into()),
             expected_toolchain: test_expected_toolchain(),
         },
     )
@@ -8667,11 +8699,11 @@ async fn retry_bypasses_a_reusable_verdict_and_dispatches() {
     let environment = current_check_environment_fingerprint();
     let mut original = reusable_observation(environment.clone());
     original.commit_sha = "commit-target".to_string();
-    original.defined_by_commit_sha = "commit-target".to_string();
+    original.governing_revision = ConfigRevision::InTreeCommit("commit-target".to_string());
     original.tree_hash = "tree-target".to_string();
     original.sealed_coordinate = crate::execution::cache::SealedCheckCoordinate::new(
         "commit-target",
-        "commit-target",
+        ConfigRevision::InTreeCommit(("commit-target").into()),
         "tree-target",
         "ih-frontend",
     );
@@ -8683,7 +8715,7 @@ async fn retry_bypasses_a_reusable_verdict_and_dispatches() {
     let coordinates = sealed_coordinates(
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         &plans,
@@ -8693,7 +8725,7 @@ async fn retry_bypasses_a_reusable_verdict_and_dispatches() {
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-a",
@@ -8730,6 +8762,7 @@ async fn retry_bypasses_a_reusable_verdict_and_dispatches() {
     let reused = get_reusable_check_result(
         db,
         ReusableCheckLookup {
+            governing_revision: &ConfigRevision::InTreeCommit("commit-source".into()),
             project_id: "project-a",
             check_name: "frontend",
             input_hash: "ih-frontend",
@@ -8800,7 +8833,7 @@ async fn a_lane_no_known_machine_can_take_is_recorded_once_per_commit_until_one_
         async move {
             let commit = CheckRunCommit {
                 evaluated: commit,
-                defined_by: commit,
+                governing_revision: &ConfigRevision::InTreeCommit((commit).into()),
             };
             let coordinates = sealed_coordinates(commit, "tree-target", &plans);
             run_planned_checks_with_board(
@@ -8910,7 +8943,7 @@ async fn a_bounded_fleet_suppression_yields_to_not_placeable_without_losing_its_
     let plans = vec![(lane.clone(), "ih-windows".to_string())];
     let commit = CheckRunCommit {
         evaluated: "commit-a",
-        defined_by: "commit-a",
+        governing_revision: &ConfigRevision::InTreeCommit(("commit-a").into()),
     };
     let scopes = InfraScopes {
         head: infra_suppression_scope("job-a", "commit-a"),
@@ -9036,7 +9069,7 @@ async fn run_cache_boundary_case(
     let coordinates = sealed_coordinates(
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         &plans,
@@ -9046,7 +9079,7 @@ async fn run_cache_boundary_case(
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-a",
@@ -9143,7 +9176,7 @@ async fn fleet_backed_execution_reuses_declared_trust_hit_without_launching() {
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-a",
@@ -9191,7 +9224,7 @@ async fn provenance_fingerprint_mismatch_does_not_narrow_declared_trust() {
         "project-a",
         CheckRunCommit {
             evaluated: "commit-target",
-            defined_by: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
         },
         "tree-target",
         "job-a",
@@ -9239,6 +9272,7 @@ async fn evaluate_infra_suite(
         .enumerate()
         .map(|(index, (plan, input_hash))| PlannedCheckBatchItem {
             recording_plan: None,
+            sealed_workspace_check: None,
             index,
             name: plan.name.clone(),
             input_hash: input_hash.clone(),
@@ -9284,7 +9318,7 @@ async fn evaluate_infra_suite(
         "project-a",
         CheckRunCommit {
             evaluated: "commit-test",
-            defined_by: "commit-test",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-test").into()),
         },
         tree,
         "job-test",
@@ -9384,6 +9418,7 @@ async fn concurrent_submissions_admit_the_item_to_only_one_batch() {
 
     let item = PlannedCheckBatchItem {
         recording_plan: None,
+        sealed_workspace_check: None,
         index: 0,
         name: "rust".to_string(),
         input_hash: "ih-rust".to_string(),
@@ -9462,6 +9497,7 @@ async fn a_genuine_verdict_restores_execution() {
                 executor_finished_at_unix_ms: None,
                 toolchain_fingerprint: None,
                 defined_by_commit_sha: Some("commit-a".to_string()),
+
                 environment_fingerprint: infra_suppression_scope("job-a", "commit-a"),
                 verdict_platform: None,
                 verdict_arch: None,
@@ -9498,6 +9534,7 @@ async fn a_genuine_verdict_restores_execution() {
             executor_finished_at_unix_ms: None,
             toolchain_fingerprint: None,
             defined_by_commit_sha: Some("commit-a".to_string()),
+
             environment_fingerprint: String::new(),
             verdict_platform: None,
             verdict_arch: None,
@@ -9726,11 +9763,11 @@ async fn a_fold_onto_a_moved_head_reuses_the_heads_own_verdict_instead_of_runnin
         let mut observation = reusable_observation_for("migrations", "IH2", environment.clone());
         observation.id = "obs-h2".into();
         observation.commit_sha = "commit-h2".into();
-        observation.defined_by_commit_sha = "commit-h2".into();
+        observation.governing_revision = ConfigRevision::InTreeCommit("commit-h2".into());
         observation.tree_hash = "tree-h2".into();
         observation.sealed_coordinate = crate::execution::cache::SealedCheckCoordinate::new(
             "commit-h2",
-            "commit-h2",
+            ConfigRevision::InTreeCommit(("commit-h2").into()),
             "tree-h2",
             "IH2",
         );
@@ -9746,7 +9783,10 @@ async fn a_fold_onto_a_moved_head_reuses_the_heads_own_verdict_instead_of_runnin
         let (left, answered) = lanes_left_to_run(
             db.clone(),
             &mut fold,
-            "project-a",
+            CheckReuseScope {
+                project_id: "project-a",
+                governing_revision: &ConfigRevision::InTreeCommit("commit-source".into()),
+            },
             &keyed,
             &[0],
             &[],
@@ -9774,7 +9814,7 @@ async fn a_fold_onto_a_moved_head_reuses_the_heads_own_verdict_instead_of_runnin
             "project-a",
             CheckRunCommit {
                 evaluated: fix_commit,
-                defined_by: fix_commit,
+                governing_revision: &ConfigRevision::InTreeCommit((fix_commit).into()),
             },
             fix_tree,
             "job-a",
@@ -9843,7 +9883,10 @@ async fn a_fold_runs_the_lane_another_wave_left_without_a_verdict() {
     let (left, answered) = lanes_left_to_run(
         db,
         &mut fold,
-        "project-a",
+        CheckReuseScope {
+            project_id: "project-a",
+            governing_revision: &ConfigRevision::InTreeCommit("commit-source".into()),
+        },
         &keyed,
         &[0],
         &[],
@@ -11009,6 +11052,7 @@ fn vitest_exiting_without_a_report_is_named_a_runner_error() {
 fn review_batch_selectors_union_toolchains_and_reject_scalar_conflicts() {
     let item = |index, executor| PlannedCheckBatchItem {
         recording_plan: None,
+        sealed_workspace_check: None,
         index,
         name: format!("check-{index}"),
         input_hash: format!("hash-{index}"),
@@ -11096,6 +11140,7 @@ fn review_batch_selectors_union_toolchains_and_reject_scalar_conflicts() {
 fn a_batch_with_no_common_machine_refuses_rather_than_placing() {
     let item = |index: usize, avoid: &str| PlannedCheckBatchItem {
         recording_plan: None,
+        sealed_workspace_check: None,
         index,
         name: format!("check-{index}"),
         input_hash: format!("hash-{index}"),
@@ -11272,55 +11317,143 @@ fn complete_genuine_verdicts_reuse_but_infrastructure_never_does() {
     );
 }
 
-/// S2 must refuse both stored definitions and planted code-tree checks before
-/// consulting either set of bytes. The invalid repository/commit makes tree
-/// access observable as a different error; snapshot access panics outright.
-#[test]
-fn workspace_has_no_executable_contract_before_any_config_read() {
-    struct UnreadSnapshot;
-    impl crate::config::project_source::WorkspaceSnapshotAccess for UnreadSnapshot {
-        fn project_id(&self) -> &str {
-            "workspace-project"
-        }
-        fn sha(&self) -> &str {
-            "store-head"
-        }
-        fn file(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
-            panic!("S2 check acquisition must not read Workspace definitions")
-        }
-        fn definitions_root(&self) -> &Path {
-            panic!("no library reads for check acquisition")
-        }
-    }
+/// A Workspace contract comes from one store snapshot, never from checks planted
+/// in the code tree: sealing names that snapshot's revision and policy, recovery
+/// reads the recorded revision even after a later publication, and a malformed
+/// HEAD fails the next load without affecting recovery.
+#[tokio::test]
+async fn workspace_contract_seals_one_snapshot_and_recovery_never_uses_head_or_checkout() {
+    use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
+    use cairn_config::project_source::ConfigRevision;
     let temp = tempfile::tempdir().unwrap();
-    let (repo, planted, _) = sibling_definitions(&temp);
-    let source = ProjectConfigSource::Workspace {
-        snapshot: &UnreadSnapshot,
-    };
-    assert!(matches!(
-        checks_contract_at_commit_detailed(&source, &repo, &planted),
-        Err(CommitChecksContractError::WorkspaceDisabled)
-    ));
-    assert!(checks_contract_at_commit(&source, &repo, &planted).is_none());
-    let error = checks_contract_at_commit_detailed(
-        &source,
-        Path::new("/unreadable-check-object-store"),
-        "not-a-commit",
+    let repo = temp.path().join("planted-checkout");
+    std::fs::create_dir_all(&repo).unwrap();
+    write_checks_config(&repo, "planted");
+    let db = cache_db().await;
+    db.execute(
+        "UPDATE projects SET repo_path=?1,config_source='workspace' WHERE id='project-a'",
+        (repo.to_string_lossy().into_owned(),),
     )
-    .unwrap_err();
-    assert!(matches!(
-        error,
-        CommitChecksContractError::WorkspaceDisabled
-    ));
-    assert!(error
-        .manual_diagnostic("not-a-commit")
-        .contains("unavailable in S2"));
-    // The identical planted tree remains executable for an explicitly InTree project.
-    let in_tree = checks_contract_at_commit(
-        &ProjectConfigSource::InTree { checkout: &repo },
-        &repo,
-        &planted,
-    )
+    .await
     .unwrap();
-    assert!(in_tree.contract.checks.contains_key("check-a"));
+    let principal = cairn_common::identity::PrincipalRef::Machine {
+        device_id: "seal-test".into(),
+    };
+    let store = ProjectConfigStore::initialize(temp.path(), "project-a", &principal).unwrap();
+    let empty = store.snapshot().unwrap();
+    assert!(matches!(
+        load_checks_contract_at_commit_detailed(&db, temp.path(), "project-a", &repo, "code").await,
+        Err(CommitChecksContractError::Missing)
+    ));
+    let write = |bytes: &[u8]| StoreEffect::Write {
+        path: "config.yaml".into(),
+        bytes: bytes.to_vec(),
+    };
+    let first = store.transaction(empty.sha(), &principal, "first", &[write(
+        b"setupCommands: [echo first]\nchecks:\n  stored:\n    command: echo first\n    when: write\n")]).unwrap();
+    let sealed =
+        load_checks_contract_at_commit_detailed(&db, temp.path(), "project-a", &repo, "code")
+            .await
+            .unwrap();
+    let revision = ConfigRevision::WorkspaceCommit {
+        project_id: "project-a".into(),
+        sha: first.sha().into(),
+    };
+    assert_eq!(sealed.governing_revision, revision);
+    assert_eq!(sealed.contract.checks["stored"].command, "echo first");
+    assert!(!sealed.contract.checks.contains_key("planted"));
+    assert_eq!(
+        sealed.workspace_policy.as_ref().unwrap().setup_commands,
+        vec!["echo first"]
+    );
+    let second = store.transaction(first.sha(), &principal, "second", &[write(
+        b"setupCommands: [echo second]\nchecks:\n  stored:\n    command: echo second\n    when: write\n")]).unwrap();
+    let recovered =
+        load_checks_contract_at_revision(&db, temp.path(), "project-a", &repo, "code", &revision)
+            .await
+            .unwrap();
+    assert_eq!(recovered.governing_revision, revision);
+    assert_eq!(
+        recovered.workspace_check_config(),
+        sealed.workspace_check_config()
+    );
+    assert_eq!(recovered.contract.checks["stored"].command, "echo first");
+    let latest =
+        load_checks_contract_at_commit_detailed(&db, temp.path(), "project-a", &repo, "code")
+            .await
+            .unwrap();
+    assert_eq!(latest.contract.checks["stored"].command, "echo second");
+    store
+        .transaction(
+            second.sha(),
+            &principal,
+            "malformed",
+            &[write(b"checks: [")],
+        )
+        .unwrap();
+    assert!(
+        load_checks_contract_at_commit_detailed(&db, temp.path(), "project-a", &repo, "code")
+            .await
+            .is_err()
+    );
+    assert!(load_checks_contract_at_revision(
+        &db,
+        temp.path(),
+        "project-a",
+        &repo,
+        "code",
+        &revision
+    )
+    .await
+    .is_ok());
+    let missing = ConfigRevision::WorkspaceCommit {
+        project_id: "project-a".into(),
+        sha: "f".repeat(40),
+    };
+    assert!(load_checks_contract_at_revision(
+        &db,
+        temp.path(),
+        "project-a",
+        &repo,
+        "code",
+        &missing
+    )
+    .await
+    .is_err());
+}
+
+#[test]
+fn retained_recording_requires_known_immutable_governing_revision() {
+    use cairn_config::project_source::ConfigRevision;
+    let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
+        "code",
+        ConfigRevision::InTreeCommit("definition".into()),
+        "tree",
+        "input",
+    );
+    let recording = CheckAdoptionRecordingPlan::new(
+        &plan("unit", "true"),
+        &coordinate,
+        "job",
+        "tool",
+        &[],
+        &CheckProducer::new(CheckConsumer::Write, "wave"),
+    );
+    let mut stored = serde_json::to_value(&recording).unwrap();
+    let typed = serde_json::from_value::<CheckAdoptionRecordingPlan>(stored.clone()).unwrap();
+    assert_eq!(typed.governing_revision, recording.governing_revision);
+    stored.as_object_mut().unwrap().remove("governing_revision");
+    assert!(serde_json::from_value::<CheckAdoptionRecordingPlan>(stored.clone()).is_err());
+    stored["defined_by_commit"] = serde_json::json!("definition");
+    let legacy = serde_json::from_value::<CheckAdoptionRecordingPlan>(stored.clone()).unwrap();
+    assert_eq!(legacy.governing_revision, recording.governing_revision);
+    stored["governing_revision"] = serde_json::to_value(ConfigRevision::WorkspaceCommit {
+        project_id: "project".into(),
+        sha: "store".into(),
+    })
+    .unwrap();
+    assert!(serde_json::from_value::<CheckAdoptionRecordingPlan>(stored.clone()).is_err());
+    stored.as_object_mut().unwrap().remove("defined_by_commit");
+    stored["governing_revision"] = serde_json::to_value(ConfigRevision::InTreeCheckout).unwrap();
+    assert!(serde_json::from_value::<CheckAdoptionRecordingPlan>(stored).is_err());
 }

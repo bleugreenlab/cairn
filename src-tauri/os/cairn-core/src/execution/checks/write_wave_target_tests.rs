@@ -83,8 +83,10 @@ async fn a_sealed_write_plans_its_checks_against_the_commit_it_sealed() {
             head,
         )
         .expect("fmt is declared");
-        assert_eq!(contract.defined_by_commit, head);
+        assert_eq!(contract.governing_revision.in_tree_commit(), Some(head));
         let planning = WriteWavePlanning {
+            governing_revision: contract.governing_revision.clone(),
+            workspace_policy: None,
             jj: jj.clone(),
             repository: coordinates.clone(),
             object_repository: repo.clone(),
@@ -137,6 +139,56 @@ async fn a_sealed_write_plans_its_checks_against_the_commit_it_sealed() {
         stale.keyed[0].1, wave.keyed[0].1,
         "fmt's key moves with the edit"
     );
+
+    let planning = |policy: Option<crate::config::project_settings::ExecutionProjectPolicy>| {
+        WriteWavePlanning {
+        governing_revision: match policy {
+            Some(_) => cairn_config::project_source::ConfigRevision::WorkspaceCommit {
+                project_id: "project".into(),
+                sha: "store".into(),
+            },
+            None => cairn_config::project_source::ConfigRevision::InTreeCommit(sealed.clone()),
+        },
+        workspace_policy: policy,
+        jj: jj.clone(), repository: coordinates.clone(), object_repository: repo.clone(),
+        head: sealed.clone(), base: sealed.clone(),
+        contract: parse_commit_checks_contract(
+            b"checks:\n  stored:\n    command: echo selected {changedFiles}\n    fullCommand: echo whole-suite\n    impact: [elsewhere/**]\n    when: write\n  main-only:\n    command: echo main\n    when: main\n    mainCadence: {platforms: [linux], notify: testing}\n".to_vec(), &sealed,
+        ).unwrap().contract,
+        db: db.clone(), project_id: "project".into(), job_id: "job".into(),
+    }
+    };
+    let in_tree = planning(None);
+    assert!(
+        tokio::task::spawn_blocking(move || plan_write_wave(in_tree))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let policy = crate::config::project_settings::ExecutionProjectPolicy {
+        setup_commands: vec!["echo setup-one".into()],
+        populate: Default::default(),
+        requires: Vec::new(),
+    };
+    let workspace = planning(Some(policy.clone()));
+    let config_only = tokio::task::spawn_blocking(move || plan_write_wave(workspace))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(config_only.keyed.len(), 1);
+    assert_eq!(config_only.keyed[0].0.name, "stored");
+    assert!(config_only.keyed[0].0.applies);
+    assert_eq!(config_only.keyed[0].0.command, "echo whole-suite");
+    let mut changed_policy = policy;
+    changed_policy.setup_commands = vec!["echo setup-two".into()];
+    let workspace = planning(Some(changed_policy));
+    let changed_config = tokio::task::spawn_blocking(move || plan_write_wave(workspace))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_ne!(config_only.keyed[0].1, changed_config.keyed[0].1);
 }
 
 const MIGRATIONS_CONFIG: &str = "checks:\n  migrations:\n    command: bun run check:migrations\n    baseRelative: true\n    impact:\n      - src-tauri/turso_migrations/**\n  fmt:\n    command: cargo fmt --check\n    fixes: true\n    impact:\n      - src/**\n";
@@ -164,6 +216,10 @@ fn wave_planning(
     head: &str,
 ) -> WriteWavePlanning {
     WriteWavePlanning {
+        governing_revision: cairn_config::project_source::ConfigRevision::InTreeCommit(
+            head.to_string(),
+        ),
+        workspace_policy: None,
         jj: jj.clone(),
         repository: coordinates.to_path_buf(),
         object_repository: repo.to_path_buf(),
@@ -361,6 +417,10 @@ async fn a_fix_landing_on_a_moved_head_re_verifies_with_that_heads_change() {
     .contract
     .checks;
     let replanning = FixReplanning {
+        governing_revision: cairn_config::project_source::ConfigRevision::InTreeCommit(
+            fixed.clone(),
+        ),
+        workspace_policy: None,
         jj: jj.clone(),
         repository: coordinates.clone(),
         object_repository: repo.clone(),
@@ -489,6 +549,7 @@ async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses
         input_hashes: HashMap::from([("migrations".into(), a_key.clone())]),
         job_id: "job-a".into(),
         commit_sha: head.into(),
+        governing_revision: cairn_config::project_source::ConfigRevision::InTreeCommit(head.into()),
         expected_toolchain: String::new(),
     };
     let mut original = coordinate(&a, &at_a.tree_hash);
@@ -515,7 +576,16 @@ async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses
     current.expected_toolchain = f.tools.clone();
     // The same predicate that filters write requests decides whether to execute.
     // A genuine miss is completed here with a synthetic passing runner result.
-    if reusable_verdict_for_plan(f.db.clone(), "project-a", plan, input, &[]).is_none() {
+    if reusable_verdict_for_plan(
+        f.db.clone(),
+        "project-a",
+        &cairn_config::project_source::ConfigRevision::InTreeCommit(b.clone()),
+        plan,
+        input,
+        &[],
+    )
+    .is_none()
+    {
         f.observe(&current, true, "current-pass");
     }
     let snapshot = f.snapshot(Some(&current), false);

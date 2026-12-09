@@ -636,6 +636,7 @@ pub(super) async fn file(
         || persisted.write_lane.sealed_commit != snapshot.sealed_commit
         || persisted.write_lane.item.command != snapshot.item.command
         || persisted.write_lane.item.input_hash != snapshot.item.input_hash
+        || persisted.write_lane.item.sealed_workspace_check != snapshot.item.sealed_workspace_check
     {
         return Err("stable write phase was retried with different execution coordinates".into());
     }
@@ -841,6 +842,38 @@ async fn drive_inner(
     request.requesting_job_id = c.write_lane.requesting_job_id.clone();
     request.owner.project_id = row.project_id.clone();
     request.owner.job_id = row.subject_job_id.clone();
+    let recording = request
+        .item
+        .recording_plan
+        .as_ref()
+        .ok_or("write request lost its sealed revision")?;
+    recording
+        .governing_revision
+        .validate_for_project(&row.project_id)?;
+    // Workspace recovery verifies the retained store object. InTree keeps its
+    // existing durable-plan replay semantics and Live preparation policy.
+    if matches!(
+        &recording.governing_revision,
+        cairn_config::project_source::ConfigRevision::WorkspaceCommit { .. }
+    ) {
+        let sealed = super::super::load_checks_contract_at_revision(
+            &db,
+            &orch.config_dir,
+            &row.project_id,
+            std::path::Path::new(&request.repository),
+            &recording.evaluated_commit,
+            &recording.governing_revision,
+        )
+        .await
+        .map_err(|error| error.manual_diagnostic(&recording.evaluated_commit))?;
+        if request.item.sealed_workspace_check != sealed.workspace_check_config() {
+            return Err(
+                "write request preparation disagrees with its immutable configuration".into(),
+            );
+        }
+    } else if request.item.sealed_workspace_check.is_some() {
+        return Err("InTree request carries a Workspace preparation seal".into());
+    }
     if c.returned.is_none() {
         // A claim whose lane does not run this suite is a sibling's lane the
         // row was mistakenly bound to: it is no grant of this request's.
@@ -984,7 +1017,7 @@ async fn drive_inner(
         .ok_or("missing write recording plan")?;
     let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
         &recording.evaluated_commit,
-        &recording.defined_by_commit,
+        recording.governing_revision.clone(),
         &recording.tree_hash,
         &recording.input_hash,
     );
@@ -997,7 +1030,7 @@ async fn drive_inner(
         &row.project_id,
         CheckRunCommit {
             evaluated: &recording.evaluated_commit,
-            defined_by: &recording.defined_by_commit,
+            governing_revision: &recording.governing_revision,
         },
         &recording.tree_hash,
         &recording.job_id,
@@ -1241,13 +1274,13 @@ pub(crate) async fn finalize_planned_check_request(
         .clone()
         .ok_or("final coordinate lacks its recording proof")?;
     if recording.plan.name != c.write_lane.item.name
-        || recording.defined_by_commit
+        || recording.governing_revision
             != c.write_lane
                 .item
                 .recording_plan
                 .as_ref()
                 .unwrap()
-                .defined_by_commit
+                .governing_revision
     {
         return Err("final recording proof names a different suite or definition".into());
     }
@@ -1394,6 +1427,7 @@ pub(crate) async fn install_granted_write_for_test(
         serde_json::from_value(claim.recording_plans[0].clone()).unwrap();
     let plan = &recording.plan;
     let item = PlannedCheckBatchItem {
+        sealed_workspace_check: None,
         recording_plan: Some(recording.clone()),
         index: 0,
         name: plan.name.clone(),

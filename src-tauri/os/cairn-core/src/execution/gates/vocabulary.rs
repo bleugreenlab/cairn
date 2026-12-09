@@ -42,6 +42,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use cairn_config::project_source::ConfigRevision;
 use cairn_db::turso::params;
 use serde_json::Value;
 
@@ -50,7 +51,8 @@ use crate::execution::cache::{
     get_reusable_check_result, CheckResultCacheEntry, ReusableCheckLookup,
 };
 use crate::execution::check_identity::{
-    verdict_environment_names, verdict_platforms, CHECK_RESULT_SCHEMA_VERSION,
+    verdict_environment_names, verdict_platforms, workspace_input_hash, workspace_inputs_reusable,
+    CHECK_RESULT_SCHEMA_VERSION,
 };
 use crate::execution::check_parsers::ParsedCheckResult;
 use crate::execution::checks::{
@@ -1617,11 +1619,18 @@ impl GateFact for CheckVerdictFact {
 pub(crate) struct CheckVerdictCoordinate {
     pub project_id: String,
     pub check_name: String,
-    /// Computed from the GATED REF'S OWN check definition. This is how
-    /// `defined_by_commit_sha` participates without being compared directly: a
-    /// verdict produced under a sibling branch's definition of the check hashes
-    /// differently and simply does not match.
+    /// Computed from the definition that governs the gated ref. This is how the
+    /// definition participates without its revision being compared directly: an
+    /// InTree verdict produced under a sibling branch's definition hashes
+    /// differently, and a Workspace verdict produced under different effective
+    /// inputs (the check, setup, requires, populate, runner declarations) folds
+    /// a different projection, so neither matches.
     pub input_hash: String,
+    /// The configuration revision that governs the gated ref. It selects which
+    /// provenance family may answer, never an equal store revision: a Workspace
+    /// verdict reused across store revisions with the same projection is still
+    /// evidence about this ref.
+    pub governing_revision: ConfigRevision,
     pub verdict_platforms: Vec<String>,
     pub verdict_environment_hash: String,
 }
@@ -1643,9 +1652,10 @@ pub(crate) struct CheckVerdictCoordinate {
 /// `input_hash` IS the content identity: [`check_result_key`] hashes the
 /// check's impact-matched tree entries, its command, platform, and toolchain,
 /// falling back to whole-tree keying for a check that declares no inputs. It is
-/// computed here from the GATED REF'S OWN definition, which is how
-/// `defined_by_commit_sha` participates — a verdict produced under a sibling
-/// branch's definition of the check hashes differently and cannot match.
+/// computed here from the definition governing the gated ref (its own commit's
+/// for InTree, the selected store revision's for Workspace), which is how the
+/// definition participates — a verdict produced under another definition of the
+/// check hashes differently and cannot match.
 /// Matching it survives a rebase, and also survives a commit that touched none
 /// of the check's inputs, which is the whole reason input-hash keying exists.
 ///
@@ -1675,6 +1685,7 @@ pub(crate) fn check_verdict_evidence(
             implementation_identity: cairn_checkenv::implementation_identity(),
             verdict_environment_hash: &coordinate.verdict_environment_hash,
             result_schema_version: CHECK_RESULT_SCHEMA_VERSION as i64,
+            governing_revision: &coordinate.governing_revision,
         },
     )?
     else {
@@ -1740,16 +1751,6 @@ async fn check_verdict_coordinate(
     let (project_id, repository, branch, integration_target) =
         gated_ref(ctx, issue_uri).await.ok().flatten()?;
     let source_db = ctx.db_for_issue(issue_uri).await;
-    if !crate::execution::checks::check_execution_enabled(
-        &source_db,
-        &ctx.orch().config_dir,
-        &project_id,
-    )
-    .await
-    .ok()?
-    {
-        return None;
-    }
     let repository = PathBuf::from(repository);
     let jj_binary_path = ctx.orch().jj_binary_path.clone();
     let config_dir = ctx.orch().config_dir.clone();
@@ -1768,6 +1769,9 @@ async fn check_verdict_coordinate(
     let commit = cairn_vcs::resolve_coordinate(&coordinate_repository, &branch)
         .await
         .ok()?;
+    // The loader resolves the project's selected source once and is where the
+    // execution gate lives: a project whose checks may not execute declares
+    // none here. Revision, contract and policy all come from that one read.
     let CommitChecksContract {
         contract:
             ChecksContract {
@@ -1775,6 +1779,8 @@ async fn check_verdict_coordinate(
                 extra_inputs,
                 ..
             },
+        governing_revision,
+        workspace_policy,
         ..
     } = load_checks_contract_at_commit(
         &source_db,
@@ -1785,6 +1791,14 @@ async fn check_verdict_coordinate(
     )
     .await?;
     let check = checks.get(check_name)?;
+    // A Workspace lane that populates mutable checkout content records no
+    // reusable verdict, so nothing in the store can answer for this ref.
+    if workspace_policy
+        .as_ref()
+        .is_some_and(|policy| !workspace_inputs_reusable(policy))
+    {
+        return None;
+    }
 
     let jj = JjEnv::resolve(&jj_binary_path, &config_dir);
     let tree_hash = crate::jj::logical_tree_hash(&jj, &repository, &commit).ok()?;
@@ -1794,6 +1808,13 @@ async fn check_verdict_coordinate(
         repository: &repository,
     };
     let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
+    // A Workspace verdict answers only for code whose runner honours the sealed
+    // declarations; this ref's evaluated tree is asked, as its lanes were.
+    if workspace_policy.is_some()
+        && crate::execution::inputs::workspace_runner_support(&snapshot).is_err()
+    {
+        return None;
+    }
     let inputs = ResolvedInputs::resolve(&checks, &extra_inputs, &snapshot);
     // A base-relative verdict answers for its tree measured against one change,
     // so the coordinate names the change the branch's own cadences measure: its
@@ -1833,9 +1854,16 @@ async fn check_verdict_coordinate(
                     project_id.clone(),
                 );
                 let db = ctx.db_for_issue(issue_uri).await;
+                let governing = crate::execution::lint_baseline::BaselineGoverning::sealed(
+                    &governing_revision,
+                    &checks,
+                    &extra_inputs,
+                    workspace_policy.as_ref(),
+                );
                 base_findings = tokio::task::spawn_blocking(move || {
                     crate::execution::lint_baseline::lint_baseline_for(
                         &crate::execution::lint_baseline::LintBaselineSource {
+                            governing: &governing,
                             jj: &jj,
                             object_repository: &object_repository,
                             repository: &repository,
@@ -1876,11 +1904,17 @@ async fn check_verdict_coordinate(
             basis,
         },
     );
+    // The same fold the write, review and status paths key Workspace lanes by.
+    let input_hash = match &workspace_policy {
+        Some(policy) => workspace_input_hash(&input_hash, check, policy, &extra_inputs),
+        None => input_hash,
+    };
     let expected_toolchain = cairn_checkenv::expected_toolchain_identity_in(&repository);
     Some(CheckVerdictCoordinate {
         project_id,
         check_name: check_name.to_string(),
         input_hash,
+        governing_revision,
         verdict_platforms: verdict_platforms(check),
         verdict_environment_hash: cairn_checkenv::verdict_environment_with_runtime(
             &cairn_checkenv::verdict_environment_hash(verdict_environment_names(check), |name| {
@@ -1957,7 +1991,7 @@ pub(crate) mod test_support {
             publication_id: None,
             sealed_coordinate: SealedCheckCoordinate::new(
                 "commit-gated",
-                "commit-gated",
+                ConfigRevision::InTreeCommit("commit-gated".to_string()),
                 tree,
                 input,
             ),
@@ -1979,7 +2013,7 @@ pub(crate) mod test_support {
             build_jobs: None,
             project_id: project_id.to_string(),
             commit_sha: "commit-gated".to_string(),
-            defined_by_commit_sha: "commit-gated".to_string(),
+            governing_revision: ConfigRevision::InTreeCommit("commit-gated".to_string()),
             tree_hash: tree.to_string(),
             check_name: "rust-fmt".to_string(),
             input_hash: input.to_string(),
@@ -2621,7 +2655,7 @@ mod tests {
     fn reseal(mut observation: FreshCheckObservationWrite) -> FreshCheckObservationWrite {
         observation.sealed_coordinate = SealedCheckCoordinate::new(
             observation.commit_sha.clone(),
-            observation.defined_by_commit_sha.clone(),
+            observation.governing_revision.clone(),
             observation.tree_hash.clone(),
             observation.input_hash.clone(),
         );
@@ -2633,6 +2667,7 @@ mod tests {
             project_id: "p1".to_string(),
             check_name: "rust-fmt".to_string(),
             input_hash: input.to_string(),
+            governing_revision: ConfigRevision::InTreeCommit("commit-gated".to_string()),
             verdict_platforms: vec!["linux".to_string()],
             verdict_environment_hash: ENVIRONMENT.to_string(),
         }
@@ -2755,7 +2790,7 @@ mod tests {
         let mut later = observation("obs-elsewhere", INPUT);
         later.tree_hash = "tree-doc-only-commit".to_string();
         later.commit_sha = "commit-doc-only".to_string();
-        later.defined_by_commit_sha = "commit-doc-only".to_string();
+        later.governing_revision = ConfigRevision::InTreeCommit("commit-doc-only".to_string());
         later.ran_at = 900;
         record_fresh_check_observation(db.clone(), reseal(later)).unwrap();
 

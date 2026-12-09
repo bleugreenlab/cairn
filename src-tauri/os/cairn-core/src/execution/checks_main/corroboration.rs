@@ -160,7 +160,7 @@ pub(super) async fn sightings(
     use cairn_db::sql::{placeholders, IN_LIST_CHUNK};
     use cairn_db::turso::Value as SqlValue;
 
-    let fixed = vec![
+    let mut fixed = vec![
         SqlValue::Text(project.to_string()),
         SqlValue::Text(check.to_string()),
         SqlValue::Text(platform.to_string()),
@@ -168,6 +168,15 @@ pub(super) async fn sightings(
         SqlValue::Text(row.commit.clone()),
         SqlValue::Integer(row.ran_at_ms),
     ];
+    let configuration_filter = if let Some(ConfigRevision::WorkspaceCommit { project_id, sha }) =
+        &row.governing_revision
+    {
+        fixed.push(SqlValue::Text(project_id.clone()));
+        fixed.push(SqlValue::Text(sha.clone()));
+        "o.config_source = 'workspace' AND o.config_project_id = ?7 AND o.config_store_sha = ?8"
+    } else {
+        "1"
+    };
     let mut found: HashMap<String, Vec<Sighting>> = HashMap::new();
     for chunk in tests.chunks(IN_LIST_CHUNK - fixed.len()) {
         let mut bound = fixed.clone();
@@ -181,6 +190,7 @@ pub(super) async fn sightings(
                        JOIN check_test_results r ON r.observation_id = o.id
                       WHERE o.project_id = ?1 AND o.check_name = ?2 AND o.verdict_platform = ?3
                         AND o.id != ?4 AND o.complete = 1 AND o.failure_kind IS NULL
+                        AND {configuration_filter}
                         AND {PER_TEST_WHOLE_SUITE}
                         AND (o.commit_sha = ?5 OR (o.cadence = 'main' AND o.ran_at > ?6))
                         AND r.status IN ('passed', 'failed')
@@ -223,6 +233,7 @@ pub(super) async fn sightings(
                    FROM check_result_observations o
                   WHERE o.project_id = ?1 AND o.check_name = ?2 AND o.verdict_platform = ?3
                     AND o.id != ?4 AND o.complete = 1 AND o.failure_kind IS NULL
+                        AND {configuration_filter}
                     AND {PER_TEST_WHOLE_SUITE}
                     AND (o.commit_sha = ?5 OR (o.cadence = 'main' AND o.ran_at > ?6))
                     AND EXISTS (SELECT 1 FROM check_observation_passes p
@@ -449,6 +460,8 @@ mod tests {
             id: "held".into(),
             reference: "cairn://p/cairn/check-observations/held".into(),
             commit: "c1".into(),
+            governing_revision: None,
+            input_hash: "input".into(),
             cadence: "main".into(),
             platform: "linux".into(),
             executor_id: Some("fedora-id".into()),

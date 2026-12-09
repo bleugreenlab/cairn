@@ -41,11 +41,64 @@ pub enum Revision<'a> {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ConfigRevision {
     InTreeCommit(String),
     InTreeCheckout,
     WorkspaceCommit { project_id: String, sha: String },
+}
+
+impl ConfigRevision {
+    /// Only immutable, project-scoped configuration can govern durable evidence.
+    pub fn validate_for_project(&self, project: &str) -> Result<(), String> {
+        match self {
+            Self::InTreeCommit(sha) if !sha.is_empty() => Ok(()),
+            Self::WorkspaceCommit { project_id, sha }
+                if project_id == project && !project_id.is_empty() && !sha.is_empty() =>
+            {
+                Ok(())
+            }
+            _ => Err("check provenance must name an immutable revision of this project".into()),
+        }
+    }
+
+    pub fn in_tree_commit(&self) -> Option<&str> {
+        match self {
+            Self::InTreeCommit(sha) => Some(sha),
+            _ => None,
+        }
+    }
+
+    pub fn workspace_commit(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::WorkspaceCommit { project_id, sha } => Some((project_id, sha)),
+            _ => None,
+        }
+    }
+
+    /// Decode explicit storage coordinates. Missing legacy provenance stays unknown.
+    pub fn from_storage(
+        source: Option<&str>,
+        commit: Option<&str>,
+        project: Option<&str>,
+        store: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        match (source, commit, project, store) {
+            (None, None, None, None) => Ok(None),
+            (Some("in_tree"), Some(sha), None, None) if !sha.is_empty() => {
+                Ok(Some(Self::InTreeCommit(sha.into())))
+            }
+            (Some("workspace"), None, Some(project_id), Some(sha))
+                if !project_id.is_empty() && !sha.is_empty() =>
+            {
+                Ok(Some(Self::WorkspaceCommit {
+                    project_id: project_id.into(),
+                    sha: sha.into(),
+                }))
+            }
+            _ => Err("invalid stored check configuration revision".into()),
+        }
+    }
 }
 
 pub struct Resolved {
@@ -140,6 +193,40 @@ mod tests {
 
     #[test]
     fn workspace_pins_provenance_for_live_and_code_revisions() {
+        assert_eq!(
+            ConfigRevision::from_storage(None, None, None, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            ConfigRevision::from_storage(Some("in_tree"), Some("code"), None, None).unwrap(),
+            Some(ConfigRevision::InTreeCommit("code".into()))
+        );
+        assert_eq!(
+            ConfigRevision::from_storage(Some("workspace"), None, Some("project"), Some("store"))
+                .unwrap(),
+            Some(ConfigRevision::WorkspaceCommit {
+                project_id: "project".into(),
+                sha: "store".into()
+            })
+        );
+        for columns in [
+            (None, Some("code"), None, None),
+            (Some("in_tree"), Some(""), None, None),
+            (
+                Some("workspace"),
+                Some("code"),
+                Some("project"),
+                Some("store"),
+            ),
+            (Some("workspace"), None, Some("project"), None),
+        ] {
+            assert!(
+                ConfigRevision::from_storage(columns.0, columns.1, columns.2, columns.3).is_err()
+            );
+        }
+        assert!(ConfigRevision::InTreeCheckout
+            .validate_for_project("project")
+            .is_err());
         struct Snapshot {
             bytes: Option<Vec<u8>>,
             fail: bool,

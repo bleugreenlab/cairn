@@ -14,7 +14,7 @@ use super::*;
 use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
 use crate::config::project_source_context::ProjectSourceContext;
 use crate::execution::checks::{
-    check_execution_enabled, checks_contract_at_commit, load_checks_contract_at_commit,
+    checks_contract_at_commit, load_checks_contract_at_commit,
     load_checks_contract_at_commit_detailed, CommitChecksContractError,
 };
 use crate::project_services::supervisor::{OwnerSources, SourceProvider};
@@ -171,6 +171,7 @@ fn colocated_request(id: &str, checkout: &Path, base: &str) -> CellRequest {
         verdict_platforms: Vec::new(),
         avoided_executor_ids: Vec::new(),
         project_requirements: Default::default(),
+        sealed_workspace_check: None,
         command_resource_identity: None,
         resource_reservation: Default::default(),
         learned_estimate: None,
@@ -267,22 +268,33 @@ async fn listed_ids(
     (recipes, workflows, services)
 }
 
-/// No check contract is acquired for a Workspace project through the
-/// automatic or manual helpers, and the refusal precedes any code-tree read:
-/// an object repository that does not exist would otherwise surface as a
-/// read error rather than the S2 refusal.
-async fn assert_no_check_contract(orch: &Orchestrator, id: &str, checkout: &Path, commit: &str) {
+/// Every acquisition uses the selected snapshot, including when no code object
+/// repository is available. An empty store never borrows planted tree checks.
+async fn assert_store_check_contract(orch: &Orchestrator, id: &str, checkout: &Path, commit: &str) {
     let context = ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, id)
         .await
         .unwrap();
+    let expected = crate::config::project_settings::load_checks_contract(&context.source());
     let absent_repository = orch.config_dir.join("no-object-repository");
-    assert!(checks_contract_at_commit(&context.source(), checkout, commit).is_none());
-    assert!(checks_contract_at_commit(&context.source(), &absent_repository, commit).is_none());
-    assert!(
-        !check_execution_enabled(&orch.db.local, &orch.config_dir, id)
-            .await
-            .unwrap()
-    );
+    for objects in [checkout, absent_repository.as_path()] {
+        let loaded = checks_contract_at_commit(&context.source(), objects, commit);
+        assert_eq!(loaded.is_some(), expected.is_some());
+        if let Some(loaded) = loaded {
+            assert_eq!(
+                loaded.governing_revision,
+                cairn_config::project_source::ConfigRevision::WorkspaceCommit {
+                    project_id: id.into(),
+                    sha: context.workspace.as_ref().unwrap().sha().into(),
+                }
+            );
+            let mut names = loaded.contract.checks.keys().collect::<Vec<_>>();
+            names.sort();
+            let mut wanted = expected.as_ref().unwrap().checks.keys().collect::<Vec<_>>();
+            wanted.sort();
+            assert_eq!(names, wanted);
+            assert!(!loaded.contract.checks.contains_key("tree-check"));
+        }
+    }
     let manual = load_checks_contract_at_commit_detailed(
         &orch.db.local,
         &orch.config_dir,
@@ -291,20 +303,23 @@ async fn assert_no_check_contract(orch: &Orchestrator, id: &str, checkout: &Path
         commit,
     )
     .await;
-    assert!(
-        matches!(manual, Err(CommitChecksContractError::WorkspaceDisabled)),
-        "manual acquisition must refuse before reading any tree: {}",
-        match &manual {
-            Ok(_) => "a contract was acquired".to_string(),
-            Err(error) => error.manual_diagnostic(commit),
-        }
-    );
-    assert!(
+    if expected.is_some() {
+        let loaded = manual.unwrap();
+        assert!(loaded.workspace_policy.is_some());
+        assert!(loaded.contract.checks.contains_key("store-check"));
+    } else {
+        assert!(matches!(
+            manual,
+            Err(CommitChecksContractError::Missing | CommitChecksContractError::NoChecks)
+        ));
+    }
+    assert_eq!(
         load_checks_contract_at_commit(&orch.db.local, &orch.config_dir, id, checkout, commit)
             .await
-            .is_none()
+            .is_some(),
+        expected.is_some()
     );
-    // Nor does the code tree's package.json sanction an unfenced run.
+    // The code tree's package.json still does not sanction an unfenced run.
     assert!(
         !crate::mcp::handlers::run::is_declared_check(
             orch,
@@ -396,7 +411,7 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
         Some(checkout.to_str().unwrap())
     );
 
-    assert_no_check_contract(&orch, "ws", &checkout, &commit).await;
+    assert_store_check_contract(&orch, "ws", &checkout, &commit).await;
     let (recipes, workflows, services) = listed_ids(&orch, "ws").await;
     assert_eq!(
         recipes,
@@ -421,7 +436,7 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
         .unwrap_or_else(|outcome| panic!("dispatch refused an empty store: {outcome:?}"));
     assert!(bare_prepared.executor_config.setup_commands.is_empty());
     assert!(bare_prepared.executor_config.populate.is_empty());
-    assert_no_check_contract(&orch, "bare", &bare_checkout, &bare_commit).await;
+    assert_store_check_contract(&orch, "bare", &bare_checkout, &bare_commit).await;
     let (recipes, workflows, services) = listed_ids(&orch, "bare").await;
     assert!(recipes.is_empty(), "{recipes:?}");
     assert!(workflows.is_empty(), "{workflows:?}");
@@ -453,4 +468,283 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
     for marker in ["store-check", "tree-check"] {
         assert!(!markers.join(marker).exists(), "{marker} ran");
     }
+}
+
+/// Publication after sealing must not alter preparation, while ordinary batches
+/// continue to read Live policy. Both still populate code from the checkout.
+#[tokio::test]
+async fn queued_workspace_check_keeps_its_sealed_preparation_after_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let orch = Arc::new(test_orchestrator(&home).await);
+    let (checkout, code) = plant_checkout(temp.path(), temp.path());
+    register_workspace_project(&orch, "sealed", &checkout).await;
+    let store = ProjectConfigStore::initialize(&home, "sealed", &creator()).unwrap();
+    let initial = store.snapshot().unwrap();
+    store.transaction(initial.sha(), &creator(), "first", &[StoreEffect::Write {
+        path: "config.yaml".into(),
+        bytes: b"setupCommands: ['printf old > old-setup-ran']\nrequires: [github-credential]\nextraInputs: {rust: ['store-only/**']}\nchecks: {unit: {command: 'true'}}\n".to_vec(),
+    }]).unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let source = cairn_config::project_source::ProjectConfigSource::Workspace {
+        snapshot: &snapshot,
+    };
+    let policy = crate::config::project_settings::load_execution_project_policy(&source).unwrap();
+    let mut request = colocated_request("sealed", &checkout, &code);
+    request.sealed_workspace_check = Some(cairn_common::executor_protocol::WorkspaceCheckConfig {
+        project_id: "sealed".into(),
+        sha: snapshot.sha().into(),
+        setup_commands: policy.setup_commands.clone(),
+        populate: policy.populate.clone(),
+        requires: policy.requires.clone(),
+        runner_inputs: crate::execution::check_identity::runner_inputs_json(
+            &std::collections::HashMap::from([("rust".into(), vec!["store-only/**".into()])]),
+        ),
+    });
+    store
+        .transaction(
+            snapshot.sha(),
+            &creator(),
+            "second",
+            &[StoreEffect::Write {
+                path: "config.yaml".into(),
+                bytes: b"setupCommands: ['printf new > new-setup-ran']\n".to_vec(),
+            }],
+        )
+        .unwrap();
+    let fleet = Fleet::default();
+    let prepared = fleet.prepare_execution(&orch, &mut request).await.unwrap();
+    assert_eq!(
+        prepared.executor_config.setup_commands,
+        policy.setup_commands
+    );
+    assert_eq!(
+        prepared.executor_config.population_source_root.as_deref(),
+        checkout.to_str()
+    );
+    assert!(request
+        .project_requirements
+        .capabilities
+        .contains(&cairn_common::executor_protocol::ProjectCapability::GithubCredential));
+    let payload = request
+        .env
+        .iter()
+        .find(|(key, _)| key == crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV)
+        .unwrap();
+    assert!(payload.1.contains("store-only/**"));
+    assert!(!payload.1.contains("tree"));
+    let mut live = colocated_request("sealed", &checkout, &code);
+    let current = fleet.prepare_execution(&orch, &mut live).await.unwrap();
+    assert_eq!(
+        current.executor_config.setup_commands,
+        ["printf new > new-setup-ran"]
+    );
+    assert!(current.executor_config.populate.is_empty());
+    assert!(!live
+        .env
+        .iter()
+        .any(|(key, _)| key == crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV));
+    // Deleting a derived view is not losing a retained snapshot.
+    std::fs::remove_dir_all(snapshot.definitions_root()).unwrap();
+    let rebuilt = store.snapshot_at(snapshot.sha()).unwrap();
+    assert_eq!(
+        rebuilt.file("config.yaml").unwrap(),
+        snapshot.file("config.yaml").unwrap()
+    );
+}
+
+/// Run the repository's real runner helper, `loadExtraInputs`, the way a
+/// scoped runner in a checkpoint's command does: against `checkout`, with the
+/// cell's sealed declarations when it has them. Returns the declared globs.
+fn runner_helper_reads(checkout: &Path, sealed: Option<&str>) -> String {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut command = std::process::Command::new(crate::env::resolve_sidecar("bun"));
+    command
+        .arg("-e")
+        .arg(
+            "const { loadExtraInputs } = await import(process.env.HELPER);\n\
+             const inputs = loadExtraInputs(process.env.CHECKOUT, 'rust');\n\
+             console.log(JSON.stringify(Object.fromEntries(inputs)));",
+        )
+        .current_dir(&repo)
+        .env("HELPER", repo.join("scripts/lib/extra-inputs.ts"))
+        .env("CHECKOUT", checkout)
+        .env_remove(crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV);
+    if let Some(sealed) = sealed {
+        command.env(
+            crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV,
+            sealed,
+        );
+    }
+    let output = command.output().expect("bun runs the runner helper");
+    assert!(
+        output.status.success(),
+        "runner helper failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// A workflow checkpoint is a verdict like any configured lane: in a Workspace
+/// project it is sealed through the same seal, so the checkout's planted
+/// `extraInputs` never reach the real runner helper its command may invoke, a
+/// later store publication does not reach its queued cell, and dispatch
+/// refuses that cell once the seal is taken off it.
+#[tokio::test]
+async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inputs() {
+    use crate::execution::check_identity::{runner_inputs_json, CHECK_RUNNER_INPUTS_ENV};
+    use crate::execution::checks::{job_verdict_request, JobVerdictTarget};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let orch = Arc::new(test_orchestrator(&home).await);
+    let (checkout, _) = plant_checkout(temp.path(), temp.path());
+    let mut planted = std::fs::read_to_string(checkout.join(".cairn/config.yaml")).unwrap();
+    planted.push_str("extraInputs:\n  rust:planted-crate:\n    - tree-planted/**\n");
+    write(&checkout, ".cairn/config.yaml", &planted);
+    // The evaluated tree carries the real helper, which speaks the protocol.
+    let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/lib/extra-inputs.ts");
+    write(
+        &checkout,
+        "scripts/lib/extra-inputs.ts",
+        &std::fs::read_to_string(helper).unwrap(),
+    );
+    // Positive control: unsealed, the helper reads the planted declaration.
+    let unsealed_reads = runner_helper_reads(&checkout, None);
+    assert!(
+        unsealed_reads.contains("tree-planted/**"),
+        "{unsealed_reads}"
+    );
+    git(&checkout, &["add", "-A"]);
+    git(&checkout, &["commit", "-qm", "plant extraInputs"]);
+    let code = git(&checkout, &["rev-parse", "HEAD"]);
+    register_workspace_project(&orch, "gate", &checkout).await;
+    let store = ProjectConfigStore::initialize(&home, "gate", &creator()).unwrap();
+    let checkpoint = |coordinate: &str| {
+        job_verdict_request(
+            &orch,
+            &orch.db.local,
+            JobVerdictTarget {
+                project_id: "gate".into(),
+                project_key: "gate".into(),
+                repository: checkout.to_string_lossy().into_owned(),
+                store_dir: checkout.clone(),
+                coordinate: coordinate.into(),
+            },
+            "job",
+            "verify",
+            "bun scripts/check-rust.ts",
+        )
+    };
+
+    // A store that declares nothing seals an empty set, never the checkout's.
+    let empty = checkpoint(&code).await.unwrap();
+    let empty = empty.item.sealed_workspace_check.unwrap();
+    assert_eq!(empty.sha, store.snapshot().unwrap().sha());
+    assert_eq!(
+        empty.runner_inputs,
+        runner_inputs_json(&std::collections::HashMap::new())
+    );
+    assert!(empty.setup_commands.is_empty());
+    assert_eq!(
+        runner_helper_reads(&checkout, Some(&empty.runner_inputs)).trim(),
+        "{}"
+    );
+
+    // A store with preparation and declarations but no checks still seals.
+    let initial = store.snapshot().unwrap();
+    store
+        .transaction(
+            initial.sha(),
+            &creator(),
+            "declare",
+            &[StoreEffect::Write {
+                path: "config.yaml".into(),
+                bytes: b"setupCommands: ['printf store > store-setup-ran']\nextraInputs: {'rust:store-crate': ['store-only/**']}\n".to_vec(),
+            }],
+        )
+        .unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let request = checkpoint(&code).await.unwrap();
+    let seal = request.item.sealed_workspace_check.clone().unwrap();
+    assert_eq!(seal.sha, snapshot.sha());
+    assert_eq!(seal.setup_commands, ["printf store > store-setup-ran"]);
+    assert!(seal.runner_inputs.contains("store-only/**"));
+    assert!(!seal.runner_inputs.contains("tree-planted"));
+
+    // Published after sealing: must reach neither preparation nor runners.
+    store
+        .transaction(
+            snapshot.sha(),
+            &creator(),
+            "republish",
+            &[StoreEffect::Write {
+                path: "config.yaml".into(),
+                bytes: b"setupCommands: ['printf new > new-setup-ran']\nextraInputs: {'rust:newer-crate': ['newer/**']}\n".to_vec(),
+            }],
+        )
+        .unwrap();
+    let wire = crate::execution::wire::build_check_batch_wire(
+        &request.into_batch(MutationPolicy::PureVerdict),
+        "checkpoint-request".into(),
+        "attempt".into(),
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    let process_inputs = &wire.items[0]
+        .process
+        .env
+        .iter()
+        .find(|(key, _)| key == CHECK_RUNNER_INPUTS_ENV)
+        .expect("the checkpoint's process carries its sealed declarations")
+        .1;
+    assert_eq!(process_inputs, &seal.runner_inputs);
+    let fleet = Fleet::default();
+    let mut cell = wire.request;
+    let unsealed = CellRequest {
+        sealed_workspace_check: None,
+        ..cell.clone()
+    };
+    let prepared = fleet.prepare_execution(&orch, &mut cell).await.unwrap();
+    assert_eq!(
+        prepared.executor_config.setup_commands,
+        ["printf store > store-setup-ran"]
+    );
+    let cell_inputs = cell
+        .env
+        .iter()
+        .filter(|(key, _)| key == CHECK_RUNNER_INPUTS_ENV)
+        .map(|(_, value)| value)
+        .collect::<Vec<_>>();
+    assert_eq!(cell_inputs, [&seal.runner_inputs]);
+    // What the cell hands the helper is the store's, over the planted file.
+    let sealed_reads = runner_helper_reads(&checkout, Some(cell_inputs[0]));
+    assert_eq!(sealed_reads.trim(), r#"{"store-crate":["store-only/**"]}"#);
+
+    // The same verdict cell without its seal is refused, not prepared from HEAD.
+    match fleet.prepare_execution(&orch, &mut unsealed.clone()).await {
+        Err(CellOutcome::Unavailable { diagnostic, .. }) => {
+            assert_eq!(diagnostic, Fleet::UNSEALED_WORKSPACE_CHECK)
+        }
+        Err(other) => panic!("unexpected refusal: {other:?}"),
+        Ok(_) => panic!("an unsealed Workspace check was prepared"),
+    }
+
+    // An evaluated runner helper that predates sealed declarations would read
+    // the checkout's file instead, so the checkpoint fails closed.
+    write(
+        &checkout,
+        "scripts/lib/extra-inputs.ts",
+        "export function loadExtraInputs() { return checkoutConfig; }\n",
+    );
+    git(&checkout, &["commit", "-qam", "old helper"]);
+    let old = git(&checkout, &["rev-parse", "HEAD"]);
+    let refused = checkpoint(&old).await.err().unwrap();
+    assert!(
+        refused.contains("sealed runner-input protocol v1"),
+        "{refused}"
+    );
 }

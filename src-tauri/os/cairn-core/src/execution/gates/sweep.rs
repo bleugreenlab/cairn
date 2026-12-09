@@ -2279,6 +2279,9 @@ pub(crate) mod tests {
             project_id: "p".to_string(),
             check_name: "rust-fmt".to_string(),
             input_hash: "input-gated".to_string(),
+            governing_revision: cairn_config::project_source::ConfigRevision::InTreeCommit(
+                "commit-gated".to_string(),
+            ),
             verdict_platforms: vec!["linux".to_string()],
             verdict_environment_hash: "env-gated".to_string(),
         })));

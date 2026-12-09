@@ -1564,7 +1564,7 @@ fn build_project_checks_section(
 
     let mut out = String::from("## Project checks\n\n");
     out.push_str(
-        "Configured checks from `.cairn/config.yaml`, run automatically on a cadence:\n\n\
+        "Configured checks from the selected project configuration, run automatically on a cadence:\n\n\
          - `when: write` checks run right after each source-touching commit; their verdicts \
          (with test counts) are appended to the committing tool result.\n\
          - `when: review` checks run in the background at every turn-end, re-running the \
@@ -1615,32 +1615,6 @@ fn build_project_checks_section(
             check.policy.as_str(),
             check.when.as_str()
         ));
-    }
-    Some(out)
-}
-
-/// The `## Project checks` section for a project whose configuration is held in
-/// the workspace store. Such checks are stored settings only: no cadence, check
-/// request or gate runs them yet, so the section says so instead of promising
-/// verdicts an agent would otherwise wait for.
-fn build_workspace_checks_section(
-    checks: &std::collections::HashMap<String, crate::config::project_settings::CheckCommand>,
-) -> Option<String> {
-    if checks.is_empty() {
-        return None;
-    }
-    let mut entries: Vec<_> = checks.iter().collect();
-    entries.sort_by_key(|(name, _)| *name);
-    let mut out = String::from("## Project checks\n\n");
-    out.push_str(
-        "This project's configuration is held in the workspace config store, and checks \
-         declared there do not execute yet: no write, review, main or handoff cadence, check \
-         request or gate runs them, so no verdict will be appended to your tool results or wake \
-         you. They are listed for reference; where a change needs evidence, run the relevant \
-         command yourself and cite its output.\n\n",
-    );
-    for (name, check) in entries {
-        out.push_str(&format!("- **{}**: `{}`\n", name, check.command));
     }
     Some(out)
 }
@@ -3098,19 +3072,11 @@ pub fn start_agent_session(
             if let Some(source) = source.as_ref() {
                 let proj_config =
                     crate::config::project_settings::load_project_settings_in_force(source);
-                let workspace_held = matches!(
-                    source,
-                    crate::config::project_source::ProjectConfigSource::Workspace { .. }
-                );
 
                 // A reading role never commits, so the check cadence and the
                 // project's shortcut terminals are not its concern.
                 if let Some(checks) = proj_config.checks.as_ref().filter(|_| authoring) {
-                    let section = if workspace_held {
-                        build_workspace_checks_section(checks)
-                    } else {
-                        build_project_checks_section(checks)
-                    };
+                    let section = build_project_checks_section(checks);
                     if let Some(section) = section {
                         if !content.is_empty() {
                             content.push_str("\n\n");
@@ -3591,21 +3557,6 @@ mod tests {
         let section = build_project_checks_section(&checks).unwrap();
         assert!(section.contains("**frontend**: `vitest run`"));
         assert!(section.contains("**rust**: `cargo test {targets}`"));
-
-        // Workspace-held checks do not run yet: the section lists them but
-        // promises no cadence, verdict or check request an agent would wait on.
-        let held = build_workspace_checks_section(&checks).unwrap();
-        assert!(held.contains("**frontend**: `vitest run`"));
-        assert!(held.contains("do not execute yet"));
-        for promise in [
-            "Trust the cadence",
-            "cairn:~/checks",
-            "policy:",
-            "wakes this session",
-        ] {
-            assert!(!held.contains(promise), "{promise}");
-        }
-        assert!(build_workspace_checks_section(&Default::default()).is_none());
     }
 
     #[test]

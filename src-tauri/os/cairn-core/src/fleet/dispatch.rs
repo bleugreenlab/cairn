@@ -3359,6 +3359,10 @@ impl Fleet {
         self.execute_prepared(orch, request, batch, prepared).await
     }
 
+    /// Why dispatch refuses a Workspace check-class cell that carries no seal.
+    pub(crate) const UNSEALED_WORKSPACE_CHECK: &'static str =
+        "a Workspace check reached dispatch without its sealed configuration";
+
     /// Resolve what running `request` needs from this runner, and stamp the
     /// project's placement requirements onto it so every placement of it (and
     /// of every copy made from it) asks the same eligibility question.
@@ -3421,22 +3425,59 @@ impl Fleet {
         let project_path = project_path.as_str();
         // Policy identity is independent of the code population root. Relative populate
         // inputs still belong to the checkout, never to the local configuration store.
-        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
-            &orch.db.local,
-            &orch.config_dir,
-            &request.project_id,
-        )
-        .await
-        .map_err(|error| CellOutcome::Unavailable {
-            reason: CellUnavailableReason::Preparation,
-            diagnostic: project_config_refusal(&error),
-        })?;
-        let project_policy =
+        let project_policy = if let Some(sealed) = &request.sealed_workspace_check {
+            if sealed.project_id != request.project_id || sealed.sha.is_empty() {
+                return Err(CellOutcome::Unavailable {
+                    reason: CellUnavailableReason::Preparation,
+                    diagnostic: "invalid sealed Workspace check configuration coordinates".into(),
+                });
+            }
+            // The same payload reached selectors and placement before queueing.
+            // Never reload HEAD after a check's configuration has been sealed.
+            request.env.retain(|(key, _)| {
+                key != crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV
+            });
+            request.env.push((
+                crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV.into(),
+                sealed.runner_inputs.clone(),
+            ));
+            crate::config::project_settings::ExecutionProjectPolicy {
+                setup_commands: sealed.setup_commands.clone(),
+                populate: sealed.populate.clone(),
+                requires: sealed.requires.clone(),
+            }
+        } else {
+            let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+                &orch.db.local,
+                &orch.config_dir,
+                &request.project_id,
+            )
+            .await
+            .map_err(|error| CellOutcome::Unavailable {
+                reason: CellUnavailableReason::Preparation,
+                diagnostic: project_config_refusal(&error),
+            })?;
+            // Check-class cells are verdicts. A Workspace verdict runs under
+            // the snapshot sealed when it was planned, so one arriving without
+            // a seal is refused rather than prepared from today's HEAD with
+            // runners free to read the checkout's declarations.
+            if context.is_workspace()
+                && matches!(
+                    request.placement_work_class,
+                    PlacementWorkClass::ReviewChecks | PlacementWorkClass::WriteChecks
+                )
+            {
+                return Err(CellOutcome::Unavailable {
+                    reason: CellUnavailableReason::Preparation,
+                    diagnostic: Self::UNSEALED_WORKSPACE_CHECK.into(),
+                });
+            }
             crate::config::project_settings::load_execution_project_policy(&context.source())
                 .map_err(|error| CellOutcome::Unavailable {
                     reason: CellUnavailableReason::Preparation,
                     diagnostic: project_config_refusal(&error),
-                })?;
+                })?
+        };
         self.stamp_project_requirements(
             request,
             &project_policy.setup_commands,

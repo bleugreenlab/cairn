@@ -166,7 +166,7 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
         },
         sealed_coordinate: crate::execution::cache::SealedCheckCoordinate::new(
             "original-commit",
-            "original-commit",
+            cairn_config::project_source::ConfigRevision::InTreeCommit("original-commit".into()),
             "original-tree",
             "original-input",
         ),
@@ -181,7 +181,11 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
             base_entries: None,
             base_findings: None,
         },
-        defined_by_commit: "original-commit".into(),
+        governing_revision: cairn_config::project_source::ConfigRevision::InTreeCommit(
+            "original-commit".into(),
+        ),
+        workspace_policy: None,
+        sealed_workspace_check: None,
         configured_check: configured,
         placement: EffectiveCheckPlacement {
             selector: None,
@@ -190,6 +194,7 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
             note: None,
         },
         plan: CheckPlan {
+            workspace_inputs_reusable: true,
             name: "smoke".into(),
             applies: true,
             command: "echo smoke".into(),
@@ -1341,6 +1346,7 @@ fn recording_plan(
     producer: &CheckProducer,
 ) -> serde_json::Value {
     let plan = CheckPlan {
+        workspace_inputs_reusable: true,
         name: name.into(),
         applies: true,
         command: format!("echo {name}"),
@@ -1355,7 +1361,7 @@ fn recording_plan(
     };
     let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
         "original-commit",
-        "original-commit",
+        cairn_config::project_source::ConfigRevision::InTreeCommit("original-commit".into()),
         "original-tree",
         input,
     );
@@ -2418,6 +2424,7 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
     // after the wave's miss filter and before the engine's cache phase.
     let configured: CheckCommand = serde_yaml::from_str("command: \"echo smoke\"\n").unwrap();
     let plan = CheckPlan {
+        workspace_inputs_reusable: true,
         name: "smoke".into(),
         applies: true,
         command: "echo smoke".into(),
@@ -2575,7 +2582,7 @@ fn reusable_smoke_observation(input_hash: &str, environment: String) -> FreshChe
         publication_id: None,
         sealed_coordinate: crate::execution::cache::SealedCheckCoordinate::new(
             "commit-source",
-            "commit-source",
+            cairn_config::project_source::ConfigRevision::InTreeCommit("commit-source".into()),
             "tree-source",
             input_hash,
         ),
@@ -2597,7 +2604,9 @@ fn reusable_smoke_observation(input_hash: &str, environment: String) -> FreshChe
         build_jobs: None,
         project_id: "p".into(),
         commit_sha: "commit-source".into(),
-        defined_by_commit_sha: "commit-source".into(),
+        governing_revision: cairn_config::project_source::ConfigRevision::InTreeCommit(
+            "commit-source".into(),
+        ),
         tree_hash: "tree-source".into(),
         check_name: "smoke".into(),
         input_hash: input_hash.into(),
@@ -2677,7 +2686,7 @@ async fn explicit_turn_end_producer_ignores_a_misleading_requested_stream_label(
         serde_json::from_value(physical.recording_plans[0].clone()).unwrap();
     let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
         "head",
-        "head",
+        cairn_config::project_source::ConfigRevision::InTreeCommit("head".into()),
         "tree",
         "explicit-turn-end-input",
     );
@@ -2687,7 +2696,9 @@ async fn explicit_turn_end_producer_ignores_a_misleading_requested_stream_label(
         "project-a",
         CheckRunCommit {
             evaluated: "head",
-            defined_by: "head",
+            governing_revision: &cairn_config::project_source::ConfigRevision::InTreeCommit(
+                "head".into(),
+            ),
         },
         "tree",
         "job",

@@ -11180,6 +11180,12 @@ pub struct LearnedResourceEstimate {
 /// work is placed on the colocated executor alone, and there only when that
 /// peer supports the gate. An older runner never sends the variants.
 /// Older executors: gated by [`PeerFeature::BranchPreviewResidency`].
+///
+/// cairn/8583 does not move the number. CellRequest carries optional runner-side
+/// sealed Workspace preparation metadata. Preparation resolves it before dispatch
+/// into the existing ExecutorConfig and process environment. Older executors
+/// ignore the optional metadata and receive the same setup, population and
+/// environment fields; no executor obligation or frame variant changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 197;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -14291,6 +14297,18 @@ impl ProjectPlacementRequirements {
     }
 }
 
+/// Preparation sealed with a Workspace check, independent of evaluated code.
+/// This is runner-owned metadata, not an executor-local configuration path.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceCheckConfig {
+    pub project_id: String,
+    pub sha: String,
+    pub setup_commands: Vec<String>,
+    pub populate: cairn_cell::PopulateConfig,
+    pub requires: Vec<ProjectCapability>,
+    pub runner_inputs: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CellRequest {
@@ -14413,6 +14431,8 @@ pub struct CellRequest {
         skip_serializing_if = "ProjectPlacementRequirements::is_empty_boxed"
     )]
     pub project_requirements: Box<ProjectPlacementRequirements>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_workspace_check: Option<WorkspaceCheckConfig>,
     /// Where this batch must run because its working tree already lives there.
     ///
     /// Not a selector and never settable by a requester: a job's execution home
@@ -34173,6 +34193,7 @@ mod tests {
             verdict_platforms: Vec::new(),
             avoided_executor_ids: Vec::new(),
             project_requirements: Default::default(),
+            sealed_workspace_check: None,
             pinned_executor_id: None,
             command_resource_identity: Some(CommandResourceIdentity {
                 version: COMMAND_RESOURCE_IDENTITY_VERSION,

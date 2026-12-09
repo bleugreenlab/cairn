@@ -1959,6 +1959,7 @@ mod tests {
                 .unwrap();
         let plan = crate::execution::checks_turn_end::WavePlan {
             capture: None,
+            governing_revision: None,
             head: "feedfacecafe0123".to_string(),
             base: "base".to_string(),
             tree_hash: "tree-at-merge".to_string(),

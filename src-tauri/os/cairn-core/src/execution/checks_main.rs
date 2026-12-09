@@ -72,6 +72,7 @@
 //! no movement and no merge list.
 
 mod bouts;
+pub(crate) mod config_publication;
 mod corroboration;
 mod incident_sources;
 mod incidents;
@@ -83,6 +84,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use cairn_common::executor_protocol::{CheckSelectorSource, ExecutorSelector};
+use cairn_config::project_source::ConfigRevision;
 use regex::Regex;
 
 use crate::config::project_settings::CheckCommand;
@@ -91,11 +93,9 @@ use crate::execution::check_parsers::{
 };
 use crate::execution::check_placement::CheckPlacementOverride;
 use crate::execution::checks::{
-    execute_adopted_check_item, execute_check_contract, host_ended_compile,
-    load_checks_contract_at_commit_detailed, resolve_check_contract_at_commit,
-    CheckContractSnapshot, CheckFailureKind, CheckRunProducer, CheckRunTarget,
-    CommitChecksContract, CommitChecksContractError, HostEnding, MAIN_CADENCE_STREAM_PREFIX,
-    NO_VERDICT_SUPPRESSED,
+    execute_adopted_check_item, execute_check_contract, host_ended_compile, CheckContractSnapshot,
+    CheckFailureKind, CheckRunProducer, CheckRunTarget, CommitChecksContract,
+    CommitChecksContractError, HostEnding, MAIN_CADENCE_STREAM_PREFIX, NO_VERDICT_SUPPRESSED,
 };
 use crate::fleet::PURPOSE_OWES_DEATH;
 use crate::orchestrator::Orchestrator;
@@ -181,6 +181,8 @@ pub(crate) enum Trigger {
     DebtSettled,
     /// An observed advance of the default branch.
     Merge,
+    /// A published Workspace preparation or checks change, even at unchanged code.
+    ConfigChanged,
 }
 
 /// A lane within a project: its check and platform.
@@ -230,6 +232,7 @@ pub(crate) struct Tip {
     default_branch: String,
     repository: PathBuf,
     commit: String,
+    governing_revision: ConfigRevision,
 }
 
 impl Tip {
@@ -241,6 +244,7 @@ impl Tip {
             default_branch: &self.default_branch,
             repository: &self.repository,
             commit: &self.commit,
+            governing_revision: &self.governing_revision,
             trigger,
         }
     }
@@ -257,6 +261,7 @@ struct Arming {
 /// One lane's run in flight, and at most one successor.
 struct LaneRun {
     adopted: Option<AdoptedLane>,
+    governing_revision: Option<ConfigRevision>,
     commit: String,
     armed_at_unix_ms: i64,
     queued: Option<(Trigger, Tip)>,
@@ -497,6 +502,16 @@ impl CadenceSlots {
                     adopted_at_unix_ms: boot_at,
                     awaiting_report: true,
                 }),
+                governing_revision: claim
+                    .recording_plans
+                    .get(item_index)
+                    .and_then(|plan| {
+                        serde_json::from_value::<
+                                crate::execution::checks::CheckAdoptionRecordingPlan,
+                            >(plan.clone())
+                            .ok()
+                    })
+                    .map(|plan| plan.governing_revision),
                 commit: claim.commit_sha.clone(),
                 armed_at_unix_ms: claim.granted_at_ms,
                 queued: None,
@@ -746,6 +761,20 @@ impl CadenceSlots {
     /// enters into it. Either way the lane is armed into its thread's bout,
     /// which a busy lane's queued run keeps open.
     fn offer(&mut self, lane: &CadenceLane, tip: &Tip, trigger: Trigger, now: i64) -> bool {
+        if matches!(
+            tip.governing_revision,
+            ConfigRevision::WorkspaceCommit { .. }
+        ) {
+            if let Some(run) = self.lanes.get(&(tip.project_id.clone(), lane.key())) {
+                if run.queued.as_ref().is_some_and(|(_, queued)| queued == tip)
+                    || (run.queued.is_none()
+                        && run.commit == tip.commit
+                        && run.governing_revision.as_ref() == Some(&tip.governing_revision))
+                {
+                    return false;
+                }
+            }
+        }
         self.bouts
             .armed(&tip.project_id, &lane.notify, lane.key(), &tip.commit);
         let key = (tip.project_id.clone(), lane.key());
@@ -763,6 +792,7 @@ impl CadenceSlots {
                     key,
                     LaneRun {
                         adopted: None,
+                        governing_revision: Some(tip.governing_revision.clone()),
                         commit: tip.commit.clone(),
                         armed_at_unix_ms: now,
                         queued: None,
@@ -796,6 +826,7 @@ impl CadenceSlots {
             Some((trigger, tip)) => {
                 run.adopted = None;
                 run.commit = tip.commit.clone();
+                run.governing_revision = Some(tip.governing_revision.clone());
                 run.armed_at_unix_ms = now;
                 Some((trigger, tip))
             }
@@ -1121,7 +1152,36 @@ pub(crate) async fn spawn_all_current(orch: &Orchestrator, trigger: Trigger) {
         match projects {
             Ok(projects) => {
                 for (project_id, repo_path, default_branch) in projects {
-                    spawn(orch, project_id, repo_path, default_branch, trigger);
+                    let selected =
+                        match crate::config::project_source_context::ProjectSourceContext::load_in(
+                            &db,
+                            &orch.config_dir,
+                            &project_id,
+                        )
+                        .await
+                        {
+                            Ok(context) if context.is_workspace() => {
+                                match config_publication::reconcile(orch, &db, &project_id).await {
+                                    Ok(Some(_)) => Trigger::ConfigChanged,
+                                    Ok(None) => trigger,
+                                    Err(error) => {
+                                        log::error!("Workspace cadence reconciliation failed for {project_id}: {error}");
+                                        // The normal pass strictly reloads selected HEAD and
+                                        // announces failure. No cursor is consumed and no
+                                        // last-good configuration becomes an execution source.
+                                        trigger
+                                    }
+                                }
+                            }
+                            Ok(_) => trigger,
+                            Err(error) => {
+                                log::error!(
+                                    "Cadence config source unavailable for {project_id}: {error}"
+                                );
+                                trigger
+                            }
+                        };
+                    spawn(orch, project_id, repo_path, default_branch, selected);
                 }
             }
             Err(error) => log::warn!("main cadence project scan failed: {error}"),
@@ -1285,20 +1345,28 @@ async fn adoption_tip(
         .into_iter()
         .next()
         .ok_or_else(|| format!("adoption project {} no longer exists", claim.project_id))?;
-    let declared = tip_lanes(
-        &orch.main_cadence,
-        &claim.project_id,
-        &claim.commit_sha,
-        || {
-            load_checks_contract_at_commit_detailed(
-                &db,
-                &orch.config_dir,
-                &claim.project_id,
-                Path::new(&repo_path),
-                &claim.commit_sha,
-            )
-        },
-    )
+    let recording = claim
+        .recording_plans
+        .get(index)
+        .ok_or("cadence adoption has no recording plan")?;
+    let recording: crate::execution::checks::CheckAdoptionRecordingPlan =
+        serde_json::from_value(recording.clone())
+            .map_err(|e| format!("invalid cadence recording plan: {e}"))?;
+    let governing_revision = recording.governing_revision;
+    let question = match &governing_revision {
+        ConfigRevision::WorkspaceCommit { sha, .. } => format!("{}:{sha}", claim.commit_sha),
+        _ => claim.commit_sha.clone(),
+    };
+    let declared = tip_lanes(&orch.main_cadence, &claim.project_id, &question, || {
+        crate::execution::checks::load_checks_contract_at_revision(
+            &db,
+            &orch.config_dir,
+            &claim.project_id,
+            Path::new(&repo_path),
+            &claim.commit_sha,
+            &governing_revision,
+        )
+    })
     .await?;
     let lane = declared
         .into_iter()
@@ -1320,6 +1388,7 @@ async fn adoption_tip(
             default_branch,
             repository,
             commit: claim.commit_sha.clone(),
+            governing_revision,
         },
         lane,
     ))
@@ -1819,6 +1888,7 @@ struct PassContext<'a> {
     default_branch: &'a str,
     repository: &'a Path,
     commit: &'a str,
+    governing_revision: &'a ConfigRevision,
     trigger: Trigger,
 }
 
@@ -1925,13 +1995,59 @@ async fn run_pass(
         project_id,
     )
     .await?;
-    if context.is_workspace() {
-        return Ok(());
-    }
+    // Workspace discovery reads this pinned snapshot, never planted checkout
+    // configuration. The contract loader retains the global execution gate.
+    let workspace_revision =
+        context
+            .workspace
+            .as_ref()
+            .map(|snapshot| ConfigRevision::WorkspaceCommit {
+                project_id: project_id.to_string(),
+                sha: snapshot.sha().to_string(),
+            });
     let repo_root = PathBuf::from(repo_path);
     let repository = crate::jj::project_store_dir(&orch.config_dir, &repo_root);
-    let checkout_declares = checkout_declares_lanes(&context.source(), scope);
+    let checkout_declares = if context.is_workspace() {
+        match crate::config::project_settings::load_project_settings_strict(&context.source()) {
+            Ok((settings, _)) => settings.checks.as_ref().is_some_and(|checks| {
+                cadence_lanes(checks)
+                    .iter()
+                    .any(|lane| scope.includes(lane))
+            }),
+            Err(crate::config::project_settings::ProjectConfigError::Missing { .. }) => false,
+            Err(error) => return Err(error.to_string().into()),
+        }
+    } else {
+        checkout_declares_lanes(&context.source(), scope)
+    };
     if nothing_to_attest(checkout_declares, &repository) {
+        if let Some(ConfigRevision::WorkspaceCommit { sha, .. }) = &workspace_revision {
+            if matches!(scope, LaneScope::All) {
+                // No code store is created for an empty cadence. A committed
+                // checkout default can still establish the initial code/config
+                // transition baseline without running a lane.
+                let reader = orch.clone();
+                let root = repo_root.clone();
+                let coordinate = format!("refs/heads/{default_branch}^{{commit}}");
+                match tokio::task::spawn_blocking(move || {
+                    reader
+                        .services
+                        .git
+                        .rev_parse(&root, vec!["--verify".into(), coordinate])
+                })
+                .await
+                {
+                    Ok(Ok(code)) => {
+                        config_publication::record_pass(&source_db, project_id, code.trim(), sha)
+                            .await?
+                    }
+                    error => log::debug!(
+                        "No code baseline for empty Workspace cadence {project_id}: {error:?}"
+                    ),
+                }
+                config_publication::acknowledge(&source_db, project_id, sha).await?;
+            }
+        }
         return Ok(());
     }
     let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
@@ -1970,17 +2086,35 @@ async fn run_pass(
     else {
         return Ok(());
     };
-    let declared = tip_lanes(&orch.main_cadence, project_id, &commit, || {
-        load_checks_contract_at_commit_detailed(
+    let governing_revision =
+        workspace_revision.unwrap_or_else(|| ConfigRevision::InTreeCommit(commit.clone()));
+    // A bad Workspace revision must not suppress a later fix at unchanged code.
+    let question = match &governing_revision {
+        ConfigRevision::WorkspaceCommit { sha, .. } => format!("{commit}:{sha}"),
+        _ => commit.clone(),
+    };
+    let declared = tip_lanes(&orch.main_cadence, project_id, &question, || {
+        crate::execution::checks::load_checks_contract_at_revision(
             &db,
             &orch.config_dir,
             project_id,
             &repo_root,
             &commit,
+            &governing_revision,
         )
     })
     .await?;
+    if let ConfigRevision::WorkspaceCommit { sha, .. } = &governing_revision {
+        if matches!(scope, LaneScope::All) {
+            config_publication::record_pass(&db, project_id, &commit, sha).await?;
+        }
+    }
     if declared.is_empty() {
+        if let ConfigRevision::WorkspaceCommit { sha, .. } = &governing_revision {
+            if matches!(scope, LaneScope::All) {
+                config_publication::acknowledge(&db, project_id, sha).await?;
+            }
+        }
         return Ok(());
     }
     {
@@ -1996,6 +2130,15 @@ async fn run_pass(
     if lanes.is_empty() {
         return Ok(());
     }
+    if let ConfigRevision::WorkspaceCommit { sha, .. } = &governing_revision {
+        if matches!(scope, LaneScope::All) {
+            let expected: Vec<_> = lanes.iter().map(|lane| lane.key()).collect();
+            config_publication::prepare_lanes(&db, project_id, sha, &commit, &expected).await?;
+            if config_publication::settle(orch, &db, project_id).await? {
+                return Ok(());
+            }
+        }
+    }
     let tip = Tip {
         project_id: project_id.to_string(),
         project_key: project_key(&db, project_id).await?,
@@ -2003,6 +2146,7 @@ async fn run_pass(
         default_branch: default_branch.to_string(),
         repository,
         commit,
+        governing_revision,
     };
     // Each lane runs on its own slot, so the arm ends here: a lane still
     // running from an earlier tip takes this one as its queued successor and
@@ -2195,6 +2339,17 @@ async fn run_resolved_lane(
     contract: Result<CheckContractSnapshot, String>,
 ) {
     let attempt = attempt_lane(orch, db.clone(), context, lane, contract).await;
+    if matches!(
+        context.governing_revision,
+        ConfigRevision::WorkspaceCommit { .. }
+    ) && matches!(
+        &attempt,
+        LaneAttempt::Covered(_) | LaneAttempt::Verdict(CadenceVerdict::Complete(_), _)
+    ) {
+        if let Err(error) = config_publication::settle(orch, &db, context.project_id).await {
+            log::error!("Workspace main result recorded but scheduling intent retained: {error}");
+        }
+    }
     if matches!(attempt, LaneAttempt::Deferred) {
         if context.trigger == Trigger::Heartbeat {
             tell_overdue_lane(orch, &db, context, lane).await;
@@ -2466,7 +2621,7 @@ async fn resolve_lane_contract(
             lane.platform
         )
     })?;
-    resolve_check_contract_at_commit(
+    crate::execution::checks::resolve_check_contract_at_revision(
         orch,
         db,
         CheckRunTarget {
@@ -2478,6 +2633,7 @@ async fn resolve_lane_contract(
             attribution_commit: None,
         },
         context.commit.to_string(),
+        Some(context.governing_revision),
         &lane.check,
         Some(&placement),
         // Main's row is the whole suite: the baseline every branch reads against.
@@ -2629,6 +2785,101 @@ async fn accepted_cadence_observations(
         .map_err(|error| error.to_string())
 }
 
+/// One admission rule for coverage, config-only reuse, and durable settlement.
+/// Target provenance narrows eligible sources; an alias never grants authority.
+#[derive(Clone, Copy)]
+enum WorkspaceEvidence {
+    Reuse,
+    Completion,
+}
+
+async fn workspace_complete_row(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    context: &PassContext<'_>,
+    lane: &CadenceLane,
+    input_hash: Option<&str>,
+    target_sha: Option<&str>,
+    evidence: WorkspaceEvidence,
+) -> Result<Option<CadenceRow>, String> {
+    let input_hash = match evidence {
+        WorkspaceEvidence::Reuse => Some(input_hash.ok_or("reuse requires sealed inputs")?),
+        WorkspaceEvidence::Completion => {
+            if target_sha.is_none() {
+                return Err("completion requires an exact target".into());
+            }
+            None
+        }
+    };
+    let chain = match main_chain(orch, context.repository, context.commit) {
+        Ok(chain) => chain,
+        Err(error) if matches!(evidence, WorkspaceEvidence::Completion) => return Err(error),
+        Err(_) => MainChain::from_log(context.commit),
+    };
+    let adopted = accepted_cadence_observations(orch, context.project_id, lane).await?;
+    latest_complete_row(
+        db,
+        context.project_id,
+        context.project_key,
+        lane,
+        RowFilter {
+            input_hash,
+            workspace_project: Some(context.project_id),
+            workspace_target: target_sha.map(|sha| (context.commit, sha)),
+            workspace_completion: matches!(evidence, WorkspaceEvidence::Completion),
+            main_chain: Some(&chain),
+            adopted_observations: Some(&adopted),
+            ..Default::default()
+        },
+        &|executor| orch.fleet.executor_name_for_text(executor),
+    )
+    .await
+}
+
+/// Coverage follows effective inputs, not the store commit containing them.
+/// Persist the evaluated coordinate without rewriting the source verdict's provenance.
+async fn record_workspace_coverage(
+    db: &Arc<LocalDb>,
+    context: &PassContext<'_>,
+    lane: &CadenceLane,
+    inputs: &crate::execution::checks::ManualCheckCacheContext,
+    row: &CadenceRow,
+) -> Result<bool, String> {
+    let source = db
+        .query_opt(
+            "SELECT environment_fingerprint,result_schema_version FROM check_result_observations
+         WHERE id=?1 AND reusable=1 AND result_schema_version=?2",
+            (
+                row.id.clone(),
+                crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
+            ),
+            |row| Ok((row.text(0)?, row.i64(1)?)),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some((environment_fingerprint, result_schema_version)) = source else {
+        return Ok(false);
+    };
+    crate::execution::cache::record_cached_check_observation(
+        db.clone(),
+        crate::execution::cache::CachedCheckObservationWrite {
+            manual_handle: None,
+            project_id: context.project_id.to_string(),
+            commit_sha: context.commit.to_string(),
+            governing_revision: context.governing_revision.clone(),
+            tree_hash: inputs.tree_hash.clone(),
+            check_name: lane.check.clone(),
+            input_hash: inputs.input_hash.clone(),
+            environment_fingerprint,
+            result_schema_version,
+            source_observation_id: row.id.clone(),
+            evaluated_at: chrono::Utc::now().timestamp_millis(),
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
 async fn attempt_lane(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -2664,8 +2915,22 @@ async fn attempt_lane(
         );
         MainChain::from_log(context.commit)
     });
-    let coverage_read = {
-        match latest_complete_row(
+    let coverage = if matches!(
+        context.governing_revision,
+        ConfigRevision::WorkspaceCommit { .. }
+    ) {
+        workspace_complete_row(
+            orch,
+            &db,
+            context,
+            lane,
+            Some(&contract.context.input_hash),
+            None,
+            WorkspaceEvidence::Reuse,
+        )
+        .await
+    } else {
+        latest_complete_row(
             &db,
             context.project_id,
             context.project_key,
@@ -2674,13 +2939,37 @@ async fn attempt_lane(
                 input_hash: Some(&contract.context.input_hash),
                 main_chain: Some(&chain),
                 adopted_observations: Some(&adopted),
-                ..RowFilter::default()
+                ..Default::default()
             },
             &names,
         )
         .await
-        {
-            Ok(Some(row)) => return LaneAttempt::Covered(row),
+    };
+    let coverage_read = {
+        match coverage {
+            Ok(Some(row)) => {
+                if matches!(
+                    context.governing_revision,
+                    ConfigRevision::WorkspaceCommit { .. }
+                ) {
+                    if contract.cadence_inputs_reusable() {
+                        match record_workspace_coverage(&db, context, lane, &contract.context, &row)
+                            .await
+                        {
+                            Ok(true) => return LaneAttempt::Covered(row),
+                            Ok(false) => {}
+                            Err(error) => log::warn!(
+                                "Workspace main coverage alias could not be recorded; executing instead: {error}"
+                            ),
+                        }
+                    }
+                } else if context.trigger != Trigger::ConfigChanged
+                    || row.governing_revision.as_ref() == Some(context.governing_revision)
+                {
+                    return LaneAttempt::Covered(row);
+                }
+                true
+            }
             Ok(None) => true,
             Err(error) => {
                 log::warn!(
@@ -2716,6 +3005,18 @@ async fn attempt_lane(
     };
     let short = short_commit(context.commit);
     let placement = contract.cadence_placement();
+    // Configuration publication may reuse an unchanged sealed projection; ordinary
+    // detector passes still require a fresh answer. Never consult live source state.
+    let retry = !contract.cadence_inputs_reusable()
+        || !config_publication::config_only_reuse(
+            orch,
+            &db,
+            context,
+            lane,
+            &contract.context.input_hash,
+        )
+        .await
+        .unwrap_or(false);
     let result = match execute_check_contract(
         orch,
         db.clone(),
@@ -2746,8 +3047,7 @@ async fn attempt_lane(
                 standing_from_unix_ms,
             },
         },
-        // A detector never answers with a verdict another run produced.
-        true,
+        retry,
         Arc::new(|_| {}),
     )
     .await
@@ -3285,6 +3585,7 @@ async fn incident_note(
                 authorship,
                 delivery,
                 &names,
+                Some(&orch.config_dir),
             )
             .await
         }
@@ -3538,6 +3839,13 @@ fn row_movement(kind: LaneVerdict, row: &CadenceRow, comparison: &Comparison) ->
         });
         return movement;
     };
+    if previous.governing_revision != row.governing_revision {
+        movement.moves.push(format!(
+            "governing configuration changed from {} to {}",
+            revision_label(previous.governing_revision.as_ref()),
+            revision_label(row.governing_revision.as_ref())
+        ));
+    }
     match kind {
         LaneVerdict::Exit => match (previous.verdict_passed, row.verdict_passed) {
             (true, true) => {}
@@ -4218,6 +4526,8 @@ pub(crate) struct CadenceRow {
     /// Canonical citation: `cairn://p/{key}/check-observations/{handle}`.
     pub(crate) reference: String,
     pub(crate) commit: String,
+    pub(crate) governing_revision: Option<ConfigRevision>,
+    pub(crate) input_hash: String,
     /// How the row was armed: `main` for the cadence's own, otherwise the
     /// producer's cadence (`manual`, `review`, `write`).
     pub(crate) cadence: String,
@@ -4679,6 +4989,34 @@ async fn take_interruptions(db: &LocalDb) -> Result<Vec<(String, Interruption)>,
 /// Resolves a recorded executor identity to its public name.
 pub(crate) type ExecutorNames<'a> = &'a (dyn Fn(&str) -> String + Sync);
 
+async fn observation_revision(db: &LocalDb, id: &str) -> Result<Option<ConfigRevision>, String> {
+    let (project, source, commit, owner, store) = db.query_one(
+        "SELECT project_id, config_source, defined_by_commit_sha, config_project_id, config_store_sha FROM check_result_observations WHERE id=?1",
+        (id.to_string(),),
+        |r| Ok((r.text(0)?, r.opt_text(1)?, r.opt_text(2)?, r.opt_text(3)?, r.opt_text(4)?)),
+    ).await.map_err(|error| error.to_string())?;
+    let revision = ConfigRevision::from_storage(
+        source.as_deref(),
+        commit.as_deref(),
+        owner.as_deref(),
+        store.as_deref(),
+    )?;
+    if let Some(revision) = &revision {
+        revision.validate_for_project(&project)?;
+    }
+    Ok(revision)
+}
+
+fn revision_label(revision: Option<&ConfigRevision>) -> String {
+    match revision {
+        Some(ConfigRevision::InTreeCommit(sha)) => format!("InTree commit `{sha}`"),
+        Some(ConfigRevision::WorkspaceCommit { project_id, sha }) => {
+            format!("Workspace project `{project_id}` store `{sha}`")
+        }
+        _ => "unknown (legacy provenance unavailable)".into(),
+    }
+}
+
 async fn load_row(
     db: &LocalDb,
     project_key: &str,
@@ -4691,7 +5029,7 @@ async fn load_row(
                     executor_id, ran_at, verdict, exit_code, complete, output_tail, cadence,
                     selection,
                     CASE WHEN phase_origin = 'executor' THEN executor_started_at_unix_ms END,
-                    plan_audit_state, plan_audit_note, failure_kind
+                    plan_audit_state, plan_audit_note, failure_kind, input_hash
                FROM check_result_observations WHERE id = ?1",
             (observation_id.to_string(),),
             |row| {
@@ -4712,6 +5050,7 @@ async fn load_row(
                     row.opt_text(13)?,
                     row.opt_text(14)?,
                     row.opt_text(15)?,
+                    row.text(16)?,
                 ))
             },
         )
@@ -4735,6 +5074,7 @@ async fn load_row(
         plan_audit_state,
         plan_audit_note,
         failure_kind,
+        input_hash,
     ) = head;
     let plan_audit = match plan_audit_state {
         None => None,
@@ -4810,6 +5150,8 @@ async fn load_row(
     );
     Ok(CadenceRow {
         reference: format!("cairn://p/{project_key}/check-observations/{handle}"),
+        governing_revision: observation_revision(db, &id).await?,
+        input_hash,
         id,
         commit,
         cadence,
@@ -4921,6 +5263,12 @@ fn tree_order(chain: Option<&MainChain>, row: &CadenceRow) -> (usize, std::cmp::
 struct RowFilter<'a> {
     /// Only rows recorded for this input key.
     input_hash: Option<&'a str>,
+    /// Workspace coverage admits known reusable provenance from this project.
+    workspace_project: Option<&'a str>,
+    /// Require a direct observation or validated alias at this exact Workspace target.
+    workspace_target: Option<(&'a str, &'a str)>,
+    /// Fresh exact-target completion may finish intent without granting reuse.
+    workspace_completion: bool,
     /// Only rows recorded on this executor.
     executor_id: Option<&'a str>,
     /// Never this row.
@@ -5032,6 +5380,46 @@ async fn latest_complete_row(
             params.push(SqlValue::Text(value.to_string()));
         }
     }
+    if let Some(project) = filter.workspace_project {
+        narrowing.push_str(" AND config_source='workspace' AND config_project_id=? AND config_store_sha IS NOT NULL AND config_store_sha!='' AND defined_by_commit_sha IS NULL AND result_schema_version=?");
+        params.push(SqlValue::Text(project.to_string()));
+        params.push(SqlValue::Integer(
+            crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
+        ));
+    }
+    if filter.workspace_project.is_some() {
+        if let Some((code, sha)) = filter
+            .workspace_target
+            .filter(|_| filter.workspace_completion)
+        {
+            narrowing.push_str(" AND (reusable=1 OR (commit_sha=? AND config_store_sha=?))");
+            params.extend(
+                [code, sha]
+                    .into_iter()
+                    .map(|value| SqlValue::Text(value.to_string())),
+            );
+        } else {
+            narrowing.push_str(" AND reusable=1");
+        }
+    }
+    if let Some((code, sha)) = filter.workspace_target {
+        narrowing.push_str(
+            " AND ((commit_sha=? AND config_store_sha=?) OR EXISTS (
+            SELECT 1 FROM check_result_workspace_aliases a
+            WHERE check_result_observations.reusable=1 AND a.project_id=check_result_observations.project_id
+              AND a.source_observation_id=check_result_observations.id
+              AND a.check_name=check_result_observations.check_name
+              AND a.commit_sha=? AND a.config_store_sha=?
+              AND a.input_hash=check_result_observations.input_hash
+              AND a.environment_fingerprint=check_result_observations.environment_fingerprint
+              AND a.result_schema_version=check_result_observations.result_schema_version))",
+        );
+        params.extend(
+            [code, sha, code, sha]
+                .into_iter()
+                .map(|value| SqlValue::Text(value.to_string())),
+        );
+    }
     let scan = if filter.chain_only {
         BASE_CANDIDATE_SCAN
     } else {
@@ -5073,13 +5461,20 @@ async fn latest_complete_row(
             found.extend(rows);
         }
     }
+    if filter.workspace_project.is_some() && !adopted.is_empty() && !filter.chain_only {
+        let mut bound = params.clone();
+        bound.extend(adopted.iter().cloned().map(SqlValue::Text));
+        found.extend(read(format!("id IN ({})", placeholders(adopted.len())), bound).await?);
+    }
     let mut seen = HashSet::new();
     let mut candidates: Vec<(String, (usize, std::cmp::Reverse<i64>))> = found
         .into_iter()
         .filter(|(id, ..)| seen.insert(id.clone()))
         .filter_map(|(id, commit, cadence, ran_at)| {
             let depth = filter.main_chain.and_then(|chain| chain.depth(&commit));
-            if depth.is_none() && (filter.chain_only || cadence != "main") {
+            let accepted_workspace = filter.workspace_project.is_some() && adopted.contains(&id);
+            if depth.is_none() && (filter.chain_only || (cadence != "main" && !accepted_workspace))
+            {
                 return None;
             }
             Some((id, (depth.unwrap_or(usize::MAX), std::cmp::Reverse(ran_at))))
@@ -6132,6 +6527,10 @@ fn row_identity(out: &mut String, row: &CadenceRow, kind: LaneVerdict) {
         row.reference,
         totals(row, kind)
     ));
+    out.push_str(&format!(
+        "- Governing configuration: {}\n",
+        revision_label(row.governing_revision.as_ref())
+    ));
 }
 
 fn render_output_tail(out: &mut String, row: &CadenceRow) {
@@ -6557,6 +6956,13 @@ fn failed_on(row: &CadenceRow, test: &str, condition: &HostCondition) -> bool {
 /// window's other host or the same tree's peer failed, since the other host
 /// may have failed them too. Either way a failure already red at the compared
 /// row is never held under a host label: it is still red.
+fn same_configuration_for_host_inference(current: &CadenceRow, other: &CadenceRow) -> bool {
+    !matches!(
+        current.governing_revision,
+        Some(ConfigRevision::WorkspaceCommit { .. })
+    ) || current.governing_revision == other.governing_revision
+}
+
 fn row_diff<'a>(current: &'a CadenceRow, comparison: &'a Comparison) -> RowDiff<'a> {
     let previous = comparison.previous();
     let (same_host, neighbour, peer, others_read) = match comparison {
@@ -6573,8 +6979,22 @@ fn row_diff<'a>(current: &'a CadenceRow, comparison: &'a Comparison) -> RowDiff<
         ),
         _ => (None, None, None, false),
     };
-    let red_before =
-        |test: &str| previous.is_some_and(|previous| passed_in(previous, test) == Some(false));
+    // A Workspace configuration change can explain host differences as well as
+    // changed code can. Never turn that into a host-only or intermittent claim.
+    let compatible = |row: &&CadenceRow| same_configuration_for_host_inference(current, row);
+    let others_read = others_read
+        && same_host.is_none_or(|row| same_configuration_for_host_inference(current, row))
+        && neighbour.is_none_or(|row| same_configuration_for_host_inference(current, row))
+        && peer.is_none_or(|row| same_configuration_for_host_inference(current, row));
+    let same_host = same_host.filter(compatible);
+    let neighbour = neighbour.filter(compatible);
+    let peer = peer.filter(compatible);
+    let red_before = |test: &str| {
+        previous.is_some_and(|previous| {
+            same_configuration_for_host_inference(current, previous)
+                && passed_in(previous, test) == Some(false)
+        })
+    };
     let mut diff = RowDiff::default();
     let mut faces: BTreeMap<&'static str, (&'static HostCondition, Vec<&str>)> = BTreeMap::new();
     for (test, outcome) in &current.tests {
@@ -6721,6 +7141,11 @@ fn host_census<'a>(
     peer: &CadenceRow,
 ) -> HostCensus<'a> {
     let mut census = HostCensus::default();
+    if !same_configuration_for_host_inference(current, previous)
+        || !same_configuration_for_host_inference(current, peer)
+    {
+        return census;
+    }
     for test in current.tests.keys() {
         let Some(here) = passed_in(current, test) else {
             continue;
@@ -6960,6 +7385,9 @@ fn render_basis(out: &mut String, report: &CadenceReport<'_>, row: &CadenceRow) 
         }
     };
     out.push_str(&format!("- Compared with: {line}\n"));
+    if let Some(previous) = report.comparison.previous() {
+        out.push_str(&format!("- Governing configuration: {} → {}. {}\n", revision_label(previous.governing_revision.as_ref()), revision_label(row.governing_revision.as_ref()), if previous.governing_revision.is_none() || row.governing_revision.is_none() { "Definition continuity is unknown." } else if previous.governing_revision != row.governing_revision { if !matches!(row.governing_revision, Some(ConfigRevision::WorkspaceCommit { .. })) { "The governing definition changed; verdict movement is not necessarily a code regression." } else if previous.input_hash == row.input_hash { "The store revision changed; this lane’s effective inputs are unchanged." } else if previous.commit == row.commit { "The measured input hash changed at unchanged code; a changed lane definition requires exact-snapshot evidence." } else { "Code and governing revision changed; effective-input movement does not establish a unique configuration cause." } } else { "The governing revision is unchanged." }));
+    }
 }
 
 /// The "Same tree on another host" line: the row host claims compare with,
@@ -6989,6 +7417,10 @@ fn render_peer(out: &mut String, report: &CadenceReport<'_>, row: &CadenceRow, r
         return;
     }
     if let Some(peer) = peer {
+        if !same_configuration_for_host_inference(row, peer) {
+            out.push_str(&format!("- Same code on another host: {}, governed by {} rather than {}. Host-only attribution is unavailable across configurations.\n", peer.reference, revision_label(peer.governing_revision.as_ref()), revision_label(row.governing_revision.as_ref())));
+            return;
+        }
         out.push_str(&format!(
             "- Same tree on another host: {}, the {} (ran {} earlier). Host differences below are measured against it.\n",
             peer.reference,
@@ -7127,6 +7559,8 @@ fn render_complete(out: &mut String, report: &CadenceReport<'_>, row: &CadenceRo
             (None, None, None)
         }
     };
+    let peer = peer.filter(|peer| same_configuration_for_host_inference(row, peer));
+    let neighbour = neighbour.filter(|other| same_configuration_for_host_inference(row, other));
     let diff = row_diff(row, report.comparison);
     let newly_red = group_size(&diff.newly_red);
     let first_red = group_size(&diff.first_red);
@@ -7616,6 +8050,8 @@ mod tests {
             id: id.to_string(),
             reference: format!("cairn://p/cairn/check-observations/{id}"),
             commit: commit.to_string(),
+            governing_revision: None,
+            input_hash: "input".into(),
             cadence: "main".to_string(),
             platform: "linux".to_string(),
             executor_id: Some("bbs".to_string()),
@@ -7822,6 +8258,7 @@ mod tests {
             default_branch: "main".into(),
             repository: PathBuf::from("/tmp/store"),
             commit: commit.into(),
+            governing_revision: ConfigRevision::InTreeCommit(commit.into()),
         }
     }
 
@@ -7830,6 +8267,47 @@ mod tests {
         slots
             .in_flight(project_id)
             .and_then(|in_flight| in_flight.resolving)
+    }
+
+    #[test]
+    fn config_publications_coalesce_without_replacing_the_running_revision() {
+        let mut slots = CadenceSlots::default();
+        let lane = linux_lane();
+        let mut first = tip("p", "same-code");
+        first.governing_revision = ConfigRevision::WorkspaceCommit {
+            project_id: "p".into(),
+            sha: "one".into(),
+        };
+        let mut second = first.clone();
+        second.governing_revision = ConfigRevision::WorkspaceCommit {
+            project_id: "p".into(),
+            sha: "two".into(),
+        };
+        let mut latest = second.clone();
+        latest.governing_revision = ConfigRevision::WorkspaceCommit {
+            project_id: "p".into(),
+            sha: "three".into(),
+        };
+        assert!(slots.offer(&lane, &first, Trigger::Startup, 1));
+        assert!(!slots.offer(&lane, &first, Trigger::ConfigChanged, 1));
+        assert!(slots
+            .lanes
+            .get(&(first.project_id.clone(), lane.key()))
+            .unwrap()
+            .queued
+            .is_none());
+        assert!(!slots.offer(&lane, &second, Trigger::ConfigChanged, 2));
+        assert!(!slots.offer(&lane, &latest, Trigger::Heartbeat, 3));
+        assert!(!slots.offer(&lane, &latest, Trigger::ConfigChanged, 3));
+        assert_eq!(
+            first.context(Trigger::Startup).governing_revision,
+            &first.governing_revision
+        );
+        assert_eq!(
+            slots.lane_finished("p", &lane, 4),
+            Some((Trigger::ConfigChanged, latest))
+        );
+        assert_eq!(slots.lane_finished("p", &lane, 5), None);
     }
 
     #[test]
@@ -8761,6 +9239,7 @@ mod tests {
         .unwrap();
         let mut claim = adoption_claim("awaiting_adoption");
         let plan = CheckPlan {
+            workspace_inputs_reusable: true,
             name: "rust-tests".into(),
             applies: true,
             command: "echo passed".into(),
@@ -8775,7 +9254,7 @@ mod tests {
         };
         let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
             &claim.commit_sha,
-            &claim.commit_sha,
+            ConfigRevision::InTreeCommit(claim.commit_sha.clone()),
             "original-tree",
             &claim.input_hashes[0],
         );
@@ -10760,16 +11239,23 @@ mod tests {
         let db = cadence_db(&temp).await;
         let names = |executor: &str| executor.to_string();
         let insert = |id: &str, check: &str, ran_at: i64, cadence: &str, selection: &str| {
+            let reusable = i64::from(id == "main-green");
+            let schema = crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION;
+            let provenance = match id {
+                "main-green" => "'workspace','p','prior-store',NULL",
+                "manual-green" => "'in_tree',NULL,NULL,'code'",
+                _ => "NULL,NULL,NULL,NULL",
+            };
             format!(
                 "INSERT INTO check_result_observations
                    (id, project_id, commit_sha, tree_hash, check_name, input_hash,
                     environment_fingerprint, exit_code, verdict, complete, reusable,
                     parser_version, result_schema_version, ran_at, duration_ms, job_id,
                     cadence, output_tail, executor_id, verdict_platform, public_handle,
-                    selection, deferred_count)
-                 VALUES('{id}','p','c-{id}','t','{check}','i-{id}','env',0,'passed',1,0,
-                        1,1,{ran_at},5,'main:p','{cadence}','','bbs','linux','h-{id}',
-                        '{selection}',0);"
+                    selection, deferred_count,config_source,config_project_id,config_store_sha,defined_by_commit_sha)
+                 VALUES('{id}','p','c-{id}','t','{check}','i-{id}','env',0,'passed',1,{reusable},
+                        1,{schema},{ran_at},5,'main:p','{cadence}','','bbs','linux','h-{id}',
+                        '{selection}',0,{provenance});"
             )
         };
         let script = [
@@ -10803,6 +11289,37 @@ mod tests {
         .unwrap()
         .expect("a whole-command row on main qualifies");
         assert_eq!(newest.id, "manual-green");
+        let workspace = latest_complete_row(
+            &db,
+            "p",
+            "cairn",
+            &typecheck_lane(),
+            RowFilter {
+                main_chain: Some(&chain),
+                workspace_project: Some("p"),
+                ..RowFilter::default()
+            },
+            &names,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(workspace.id, "main-green");
+        assert!(latest_complete_row(
+            &db,
+            "p",
+            "cairn",
+            &typecheck_lane(),
+            RowFilter {
+                main_chain: Some(&chain),
+                workspace_project: Some("other-project"),
+                ..RowFilter::default()
+            },
+            &names,
+        )
+        .await
+        .unwrap()
+        .is_none());
 
         // This review execution also served a cadence waiter, whose durable
         // acceptance proves it answered the whole-command question.

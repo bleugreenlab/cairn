@@ -221,7 +221,7 @@ pub(crate) async fn lane_trip_conn(
                     duration_ms, ran_at, job_id, failure_kind, executor_id, executor_device_id,
                     executor_connection_generation, executor_slot_id, executor_lease_epoch,
                     executor_started_at_unix_ms, executor_finished_at_unix_ms,
-                    toolchain_fingerprint, defined_by_commit_sha
+                    toolchain_fingerprint, defined_by_commit_sha, config_source, config_project_id, config_store_sha
                FROM check_result_observations
               INDEXED BY idx_check_result_observations_reusable_lookup
               WHERE project_id=?1 AND check_name=?2 AND input_hash=?3
@@ -268,6 +268,13 @@ pub(crate) async fn lane_trip_conn(
         executor_finished_at_unix_ms: row.opt_i64(16)?,
         toolchain_fingerprint: row.opt_text(17)?,
         defined_by_commit_sha: row.opt_text(18)?,
+        governing_revision: cairn_config::project_source::ConfigRevision::from_storage(
+            row.opt_text(19)?.as_deref(),
+            row.opt_text(18)?.as_deref(),
+            row.opt_text(20)?.as_deref(),
+            row.opt_text(21)?.as_deref(),
+        )
+        .map_err(crate::storage::DbError::internal)?,
     };
     Ok(Some(SuppressedCheck {
         domain: crate::execution::cache::InfraRepairDomain::Lane,

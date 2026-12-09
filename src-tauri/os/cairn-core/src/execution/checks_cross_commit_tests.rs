@@ -476,7 +476,9 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
             "p",
             CheckRunCommit {
                 evaluated: &a,
-                defined_by: &a,
+                governing_revision: &cairn_config::project_source::ConfigRevision::InTreeCommit(
+                    a.clone(),
+                ),
             },
             &ca.context.tree_hash,
             "manual-a",

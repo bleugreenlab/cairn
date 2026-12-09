@@ -163,6 +163,13 @@ fn disk_full(excerpt: &str) -> bool {
         || lower.contains("storagefull")
 }
 
+fn incident_time(unix_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(unix_ms).map_or_else(
+        || "unavailable (out-of-range timestamp)".into(),
+        |at| at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+    )
+}
+
 async fn observation_context(
     db: &LocalDb,
     project: &str,
@@ -176,11 +183,11 @@ async fn observation_context(
            FROM check_result_observations WHERE project_id=?1 AND id=?2",
         (project.to_string(), row.id.clone()),
         move |r| Ok((format!(
-            "- Observation: {}\n- Actual commit: `{}`\n- Actual tree: `{}`\n- Platform/architecture: `{}` / `{}`\n- Environment class: `{}`\n- Runtime/toolchain: `{}`\n- Runner build: `{}`\n- Executor: `{}`\n- Ran at (Unix ms): {}\n- Duration (ms): {}\n",
+            "- Observation: {}\n- Actual commit: `{}`\n- Actual tree: `{}`\n- Platform/architecture: `{}` / `{}`\n- Environment class: `{}`\n- Runtime/toolchain: `{}`\n- Runner build: `{}`\n- Executor: `{}`\n- Ran at: {}\n- Duration (ms): {}\n",
             row.reference, row.commit, r.text(0)?, row.platform, r.opt_text(3)?.unwrap_or_else(|| "unavailable".into()),
             r.text(1)?, r.opt_text(2)?.unwrap_or_else(|| "unavailable".into()),
             r.opt_text(4)?.unwrap_or_else(|| "unavailable".into()),
-            row.executor_id.as_deref().unwrap_or("unavailable"), row.ran_at_ms, r.i64(5)?
+            row.executor_id.as_deref().unwrap_or("unavailable"), incident_time(row.ran_at_ms), r.i64(5)?
         ), r.text(1)?)),
     ).await?.ok_or_else(|| DbError::Row(format!("incident observation {observation_id} is unavailable")))
 }
@@ -373,6 +380,145 @@ async fn existing_issue(
     })
 }
 
+fn configuration_change(report: &CadenceReport<'_>) -> Option<(bool, String)> {
+    let current = report.verdict.row()?;
+    let previous = report.comparison.previous()?;
+    let (Some(before), Some(after)) = (&previous.governing_revision, &current.governing_revision)
+    else {
+        return None;
+    };
+    if before == after || !matches!(after, ConfigRevision::WorkspaceCommit { .. }) {
+        return None;
+    }
+    let same_code = previous.commit == current.commit;
+    Some((
+        same_code && previous.input_hash != current.input_hash,
+        format!(
+            "Governing revision changed from {} to {}. {} Previous observation: {}.",
+            revision_label(Some(before)),
+            revision_label(Some(after)),
+            if previous.input_hash == current.input_hash {
+                "The store revision changed; this lane’s effective inputs are unchanged."
+            } else if same_code {
+                "Code is unchanged. The measured input hash changed; configuration causation requires exact-snapshot lane-definition evidence."
+            } else {
+                "Both code and configuration changed; neither is a uniquely established cause."
+            },
+            previous.reference
+        ),
+    ))
+}
+
+fn newly_observed_red(report: &CadenceReport<'_>, test: Option<&str>) -> bool {
+    let Some(previous) = report.comparison.previous() else {
+        return matches!(report.comparison, Comparison::Baseline);
+    };
+    let Some(current) = report.verdict.row() else {
+        return false;
+    };
+    if !previous.complete || previous.commit != current.commit {
+        return false;
+    }
+    match test {
+        Some(test) => matches!(previous.tests.get(test), None | Some(TestOutcome::Passed)),
+        None => previous.verdict_passed,
+    }
+}
+
+async fn configuration_attribution(
+    db: &LocalDb,
+    project: &str,
+    report: &CadenceReport<'_>,
+    home: Option<&Path>,
+) -> DbResult<Option<(bool, String)>> {
+    let compared_change = configuration_change(report);
+    let Some(row) = report.verdict.row() else {
+        return Ok(None);
+    };
+    let Some(ConfigRevision::WorkspaceCommit { sha, .. }) = &row.governing_revision else {
+        return Ok(None);
+    };
+    let Some(home) = home else {
+        return Ok(compared_change.map(|(_, note)| (false, note)));
+    };
+    let (code, config) = if let Some(previous) = report.comparison.previous() {
+        let Some(ConfigRevision::WorkspaceCommit { sha: config, .. }) =
+            &previous.governing_revision
+        else {
+            return Ok(None);
+        };
+        (previous.commit.clone(), config.clone())
+    } else {
+        let prior = db.query_opt(
+            "SELECT previous_code_sha, previous_config_sha FROM workspace_config_cadence_passes WHERE project_id=?1 AND code_sha=?2 AND config_sha=?3",
+            (project.to_string(), row.commit.clone(), sha.clone()),
+            |r| Ok((r.opt_text(0)?, r.opt_text(1)?)),
+        ).await?;
+        let Some((Some(code), Some(config))) = prior else {
+            return Ok(None);
+        };
+        (code, config)
+    };
+    if config == *sha {
+        return Ok(None);
+    }
+    let home = home.to_path_buf();
+    let project = project.to_string();
+    let check = report.check.to_string();
+    let current_sha = sha.clone();
+    let previous_sha = config.clone();
+    // Compare the configuration-only projection, not the full hash (which also
+    // contains code inputs). Snapshot lookup never consults current store HEAD.
+    let changed = tokio::task::spawn_blocking(move || {
+        use crate::config::project_config_store::{ProjectConfigStore, WorkspaceSnapshot};
+        fn projection(snapshot: &WorkspaceSnapshot, check: &str) -> Result<Option<String>, String> {
+            let Some(bytes) = snapshot.file("config.yaml")? else {
+                return Ok(None);
+            };
+            let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+            let (settings, _) = crate::config::project_settings::parse_project_settings(text)?;
+            if settings.unsupported_checks.contains_key(check) {
+                return Err("selected check definition is unsupported".into());
+            }
+            let Some(contract) = crate::config::project_settings::checks_contract_from(settings)
+            else {
+                return Ok(None);
+            };
+            let Some(entry) = contract.checks.get(check) else {
+                return Ok(None);
+            };
+            let source = cairn_config::project_source::ProjectConfigSource::Workspace { snapshot };
+            let policy = crate::config::project_settings::load_execution_project_policy(&source)?;
+            Ok(Some(
+                crate::execution::check_identity::workspace_input_hash(
+                    "",
+                    entry,
+                    &policy,
+                    &contract.extra_inputs,
+                ),
+            ))
+        }
+        let store = ProjectConfigStore::open(&home, &project)?;
+        let before = projection(&store.snapshot_at(&previous_sha)?, &check)?;
+        let after = projection(&store.snapshot_at(&current_sha)?, &check)?;
+        Ok::<_, String>(after.is_some() && before != after)
+    })
+    .await;
+    let continuity_known = matches!(&changed, Ok(Ok(_)));
+    let proven_change = matches!(changed, Ok(Ok(true)));
+    let measured_change = report
+        .comparison
+        .previous()
+        .is_none_or(|previous| previous.input_hash != row.input_hash);
+    Ok(Some((code == row.commit && proven_change && measured_change, format!(
+        "Main pass configuration transition: Workspace store `{config}` → `{sha}`; evaluated code `{code}` → `{}`. {} This transition alone does not establish a previous passing result.", row.commit,
+        if proven_change && code == row.commit { "Code is unchanged. The exact snapshots establish a changed or newly added lane definition." }
+        else if proven_change { "Both code and lane configuration changed; neither is a uniquely established cause." }
+        else if continuity_known { "The exact snapshots establish unchanged lane configuration; store revision movement alone does not establish configuration causation." }
+        else { "Definition continuity is unknown: an exact governing snapshot is unavailable, malformed, or unsupported. Configuration causation is not established." }
+    ))))
+}
+
 async fn bracket_owner(
     db: &LocalDb,
     project: &str,
@@ -440,7 +586,7 @@ fn comparable_note(report: &CadenceReport<'_>, test: Option<&str>) -> String {
                 "Last comparison: {} at commit `{}`, ran at {}: {status}. {} {}",
                 previous.reference,
                 previous.commit,
-                previous.ran_at_ms,
+                incident_time(previous.ran_at_ms),
                 if report.now_ms - previous.ran_at_ms > SILENCE_BOUND_MS {
                     "Coverage was formerly observed and is now stale, not never observed."
                 } else {
@@ -465,7 +611,7 @@ fn evidence_body(
 ) -> String {
     let mut body = format!(
         "Main-cadence incident evidence (fingerprint schema v1).\n\nIdentity: `{identity}`\n\n{context}\n{attribution}\n\n{}\n\n",
-        comparable_note(report, Some(identity))
+        comparable_note(report, (report.kind == LaneVerdict::PerTest).then_some(identity))
     );
     if let Some(row) = report.verdict.row() {
         body.push_str(&format!(
@@ -518,6 +664,7 @@ pub(super) async fn record(
     authorship: IssueAuthorship,
     delivery: Option<(&str, i64)>,
     names: ExecutorNames<'_>,
+    home: Option<&Path>,
 ) -> DbResult<Recorded> {
     if matches!(
         report.verdict,
@@ -526,6 +673,7 @@ pub(super) async fn record(
         return Ok(Recorded::default());
     }
     let row = report.verdict.row();
+    let config_change = configuration_attribution(db, project, report, home).await?;
     let (context, environment) = match row {
         Some(row) => observation_context(db, project, row).await?,
         None => (format!(
@@ -661,7 +809,23 @@ pub(super) async fn record(
         ]
         .iter()
         .any(|word| excerpt.to_lowercase().contains(word));
-        let class = if signature.is_empty() || !diagnostic_known {
+        let config_caused = config_change
+            .as_ref()
+            .is_some_and(|(same_code, _)| *same_code)
+            && newly_observed_red(report, Some(test));
+        let class = if config_caused {
+            "configuration-failure"
+        } else if signature.is_empty()
+            || !diagnostic_known
+            || (!config_caused
+                && row.is_some_and(|r| {
+                    matches!(
+                        r.governing_revision,
+                        Some(ConfigRevision::WorkspaceCommit { .. })
+                    )
+                })
+                && report.comparison.previous().is_none())
+        {
             "evidence-gap"
         } else {
             "test-failure"
@@ -677,18 +841,38 @@ pub(super) async fn record(
             Some(observed_at),
         )
         .await?;
-        let suspect = if known.is_none() {
+        let suspect = if known.is_none() && !config_caused {
             bracket_owner(db, project, key, report, test, &environment).await?
         } else {
             None
         };
-        let attribution = if let Some(issue) = &known {
+        let attribution = if let Some((_, change)) = &config_change {
+            format!(
+                "{change} {} {}",
+                if config_caused {
+                    "This newly observed failure is attributed to the configuration write, not a tree test failure."
+                } else {
+                    "This failure is not established as introduced by the configuration write."
+                },
+                known
+                    .as_ref()
+                    .map(|issue| format!(
+                        "Established incident: {issue}; existing issue ownership is retained."
+                    ))
+                    .unwrap_or_default()
+            )
+        } else if let Some(issue) = &known {
             format!("Established incident: {issue}; existing issue ownership is retained.")
         } else if suspect.is_some() {
             format!("Bracket-derived suspected introduction: {}. Exactly one merge follows a comparable passing row; this is not proven causation.",
                 report.bracket.merges[0].issue.as_deref().unwrap_or("unknown"))
         } else {
             "Attribution unavailable. No unique existing issue or single comparable introduction bracket establishes ownership.".into()
+        };
+        let attribution = if config_change.is_some() && suspect.is_some() {
+            format!("{attribution} Bracket-derived suspected introduction: {}. Exactly one merge follows a comparable passing row; this is not proven causation.", report.bracket.merges[0].issue.as_deref().unwrap_or("unknown"))
+        } else {
+            attribution
         };
         let mut body = evidence_body(report, &context, test, excerpt, &attribution);
         let mut title = format!("Main {class}: {}", truncate(test, 180));
@@ -760,6 +944,16 @@ pub(super) async fn record(
         _ => None,
     };
     if let Some((class, cause)) = lane_failure {
+        let class = if config_change
+            .as_ref()
+            .is_some_and(|(same_code, _)| *same_code)
+            && class == "lane-failure"
+            && newly_observed_red(report, None)
+        {
+            "configuration-failure"
+        } else {
+            class
+        };
         let identity = format!("{}:{}", report.check, report.platform);
         let diagnostic = format!(
             "{cause}\n{}",
@@ -801,14 +995,23 @@ pub(super) async fn record(
                 report,
                 &context,
                 &identity,
-                &diagnostic,
+                &if matches!(report.verdict, CadenceVerdict::Complete(_)) {
+                    cause.to_string()
+                } else {
+                    diagnostic.clone()
+                },
                 &format!(
                     "Lane incident; no unreported test is charged. {} Attribution is {}.",
-                    comparable_note(report, None),
-                    if class == "infrastructure" {
+                    config_change
+                        .as_ref()
+                        .map(|(_, note)| note.as_str())
+                        .unwrap_or(""),
+                    if class == "configuration-failure" {
+                        "to the configuration write, not the tree"
+                    } else if class == "infrastructure" {
                         "infrastructure classification, routed to execution when available"
                     } else {
-                        "unavailable; notify-thread diagnosis"
+                        "unavailable; further diagnosis is needed"
                     }
                 ),
             ),
@@ -963,6 +1166,7 @@ mod tests {
             crate::issues::crud::installation_machine_authorship("fixture-device", 1).unwrap(),
             None,
             &names,
+            None,
         )
         .await
     }
@@ -972,6 +1176,16 @@ mod tests {
         verdict: &CadenceVerdict,
         comparison: &Comparison,
         bracket: &Bracket,
+    ) -> DbResult<String> {
+        record_verdict_in_home(db, verdict, comparison, bracket, None).await
+    }
+
+    async fn record_verdict_in_home(
+        db: &LocalDb,
+        verdict: &CadenceVerdict,
+        comparison: &Comparison,
+        bracket: &Bracket,
+        home: Option<&Path>,
     ) -> DbResult<String> {
         let report = CadenceReport {
             check: "rust-tests",
@@ -993,6 +1207,7 @@ mod tests {
             crate::issues::crud::installation_machine_authorship("fixture-device", 1).unwrap(),
             None,
             &names,
+            home,
         )
         .await
         .map(|recorded| recorded.note)
@@ -1012,6 +1227,406 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn workspace_config_red_is_not_a_tree_failure_without_a_prior_green() {
+        let (_temp, db) = fixture().await;
+        use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
+        let home = tempfile::tempdir().unwrap();
+        let principal = cairn_common::identity::PrincipalRef::Machine {
+            device_id: "fixture-device".into(),
+        };
+        let store = ProjectConfigStore::initialize(home.path(), "p", &principal).unwrap();
+        let initial = store.snapshot().unwrap();
+        let old = store
+            .transaction(
+                initial.sha(),
+                &principal,
+                "initial config",
+                &[StoreEffect::Write {
+                    path: "config.yaml".into(),
+                    bytes: b"checks:\n  other:\n    command: 'true'\n  rust-tests:\n    command: 'true'\n  exit-check:\n    command: 'true'\n".to_vec(),
+                }],
+            )
+            .unwrap();
+        let added = store.transaction(old.sha(), &principal, "add rust check", &[StoreEffect::Write { path: "config.yaml".into(), bytes: b"checks:\n  other:\n    command: 'true'\n  rust-tests:\n    command: 'false'\n  exit-check:\n    command: 'false'\n".to_vec() }]).unwrap();
+        let unrelated = store.transaction(added.sha(), &principal, "change other check", &[StoreEffect::Write { path: "config.yaml".into(), bytes: b"checks:\n  other:\n    command: 'false'\n  rust-tests:\n    command: 'false'\n  exit-check:\n    command: 'false'\n".to_vec() }]).unwrap();
+        let recipe = store
+            .transaction(
+                unrelated.sha(),
+                &principal,
+                "add recipe",
+                &[StoreEffect::Write {
+                    path: "recipes/example.yaml".into(),
+                    bytes: b"name: example\n".to_vec(),
+                }],
+            )
+            .unwrap();
+
+        let mut before = observation(
+            &db,
+            "before-config",
+            "host",
+            &[("binary$older-test", "failed", "assertion failed: older")],
+        )
+        .await;
+        record_verdict_in_home(
+            &db,
+            &CadenceVerdict::Complete(before.clone()),
+            &Comparison::Baseline,
+            &Bracket::default(),
+            Some(home.path()),
+        )
+        .await
+        .unwrap();
+        before.governing_revision = Some(ConfigRevision::WorkspaceCommit {
+            project_id: "p".into(),
+            sha: old.sha().into(),
+        });
+        let mut after = observation_at(
+            &db,
+            "after-config",
+            "host",
+            &before.commit,
+            &[(
+                "binary$new-test",
+                "failed",
+                "assertion failed: newly configured",
+                None,
+            )],
+        )
+        .await;
+        after.input_hash = "changed-effective-inputs".into();
+        after.governing_revision = Some(ConfigRevision::WorkspaceCommit {
+            project_id: "p".into(),
+            sha: added.sha().into(),
+        });
+        assert!(!same_configuration_for_host_inference(&after, &before));
+        assert!(same_configuration_for_host_inference(&after, &after));
+        let comparison = Comparison::OtherExecutor {
+            previous: before.clone(),
+        };
+        let verdict = CadenceVerdict::Complete(after.clone());
+
+        record_verdict_in_home(
+            &db,
+            &verdict,
+            &comparison,
+            &Bracket::default(),
+            Some(home.path()),
+        )
+        .await
+        .unwrap();
+        let mut still = observation_at(
+            &db,
+            "still-red",
+            "host",
+            &before.commit,
+            &[
+                (
+                    "binary$older-test",
+                    "failed",
+                    "assertion failed: older",
+                    None,
+                ),
+                (
+                    "binary$new-test",
+                    "failed",
+                    "assertion failed: newly configured",
+                    None,
+                ),
+            ],
+        )
+        .await;
+        still.governing_revision = after.governing_revision.clone();
+        still.input_hash = after.input_hash.clone();
+        record_verdict_in_home(
+            &db,
+            &CadenceVerdict::Complete(still),
+            &comparison,
+            &Bracket::default(),
+            Some(home.path()),
+        )
+        .await
+        .unwrap();
+        let classes = db
+            .query_all(
+                "SELECT identity,class FROM main_incidents ORDER BY identity",
+                (),
+                |r| Ok((r.text(0)?, r.text(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            classes,
+            vec![
+                ("binary$new-test".into(), "configuration-failure".into()),
+                ("binary$older-test".into(), "test-failure".into())
+            ]
+        );
+        assert_eq!(
+            count(&db, "issues").await,
+            2,
+            "old red retains its existing incident"
+        );
+        let evidence = db.query_one("SELECT body FROM main_incident_evidence WHERE observation_id='after-config' LIMIT 1", (), |r| r.text(0)).await.unwrap();
+        assert!(evidence.contains(old.sha()) && evidence.contains(added.sha()));
+        assert!(!evidence.contains("Bracket-derived suspected introduction"));
+        let bracket = Bracket::default();
+        let mut report = CadenceReport {
+            check: "rust-tests",
+            platform: "linux",
+            kind: LaneVerdict::PerTest,
+            commit: None,
+            verdict: &verdict,
+            comparison: &comparison,
+            bracket: &bracket,
+            now_ms: 10_000,
+            rearmed: None,
+        };
+        assert!(newly_observed_red(&report, Some("binary$new-test")));
+        assert!(!newly_observed_red(&report, Some("binary$older-test")));
+        assert!(
+            !newly_observed_red(&report, None),
+            "an already-red exit lane is not newly config-red"
+        );
+        let mut green = before.clone();
+        green.verdict_passed = true;
+        green.tests.clear();
+        green.ran_at_ms = 1_796_829_485_631;
+        let exit_comparison = Comparison::OtherExecutor { previous: green };
+        let mut exit_row = after.clone();
+        exit_row.ran_at_ms = 1_796_829_486_631;
+        exit_row.output_tail = "CONFIG-EXIT-DIAGNOSTIC".into();
+        let exit_verdict = CadenceVerdict::Complete(exit_row);
+        let exit_report = CadenceReport {
+            check: "exit-check",
+            kind: LaneVerdict::Exit,
+            verdict: &exit_verdict,
+            comparison: &exit_comparison,
+            ..report
+        };
+        record(
+            &db,
+            "p",
+            "proj",
+            "testing",
+            &exit_report,
+            crate::issues::crud::installation_machine_authorship("fixture-device", 1).unwrap(),
+            None,
+            &names,
+            Some(home.path()),
+        )
+        .await
+        .unwrap();
+        let lane_body = db.query_one(
+            "SELECT body FROM main_incident_evidence WHERE body LIKE '%Identity: `exit-check:linux`%'",
+            (), |r| r.text(0),
+        ).await.unwrap();
+        assert_eq!(
+            lane_body.matches("Last comparison:").count(),
+            1,
+            "{lane_body}"
+        );
+        assert!(lane_body.contains("complete lane verdict"), "{lane_body}");
+        assert!(
+            !lane_body.contains("not observed on that row"),
+            "{lane_body}"
+        );
+        assert!(
+            !lane_body.contains("Attribution is unavailable"),
+            "{lane_body}"
+        );
+        assert!(
+            lane_body.contains("Attribution is to the configuration write"),
+            "{lane_body}"
+        );
+        assert_eq!(
+            lane_body
+                .matches("Attribution is to the configuration write")
+                .count(),
+            1
+        );
+        assert!(!lane_body.contains("can be attributed"), "{lane_body}");
+        assert!(lane_body.contains("Code is unchanged."), "{lane_body}");
+        assert!(lane_body.contains("2026-12-09 15:18:05 UTC"), "{lane_body}");
+        assert!(lane_body.contains("2026-12-09 15:18:06 UTC"), "{lane_body}");
+        assert!(!lane_body.contains("1796829485631"), "{lane_body}");
+        assert!(!lane_body.contains("1796829486631"), "{lane_body}");
+        assert_eq!(lane_body.matches("CONFIG-EXIT-DIAGNOSTIC").count(), 1);
+        let initial_comment = db.query_one(
+            "SELECT c.content FROM comments c JOIN issues i ON i.id=c.issue_id WHERE i.title='Main configuration-failure: exit-check:linux'",
+            (), |r| r.text(0),
+        ).await.unwrap();
+        assert!(initial_comment.contains("issue description"));
+        assert!(!initial_comment.contains("Main-cadence incident evidence"));
+        // Recipe/other-check publications move the store, not this lane.
+        let mut unrelated_row = observation_at(
+            &db,
+            "unrelated-config-flake",
+            "host",
+            &before.commit,
+            &[(
+                "binary$unrelated-flake",
+                "failed",
+                "assertion failed: flake",
+                None,
+            )],
+        )
+        .await;
+        unrelated_row.governing_revision = after.governing_revision.clone();
+        unrelated_row.input_hash = before.input_hash.clone();
+        let unrelated_verdict = CadenceVerdict::Complete(unrelated_row);
+        let unrelated_report = CadenceReport {
+            verdict: &unrelated_verdict,
+            ..report
+        };
+        let transition = configuration_change(&unrelated_report).unwrap();
+        assert!(!transition.0);
+        assert!(transition.1.contains("effective inputs are unchanged"));
+        let mut rendered = String::new();
+        render_basis(
+            &mut rendered,
+            &unrelated_report,
+            unrelated_verdict.row().unwrap(),
+        );
+        assert!(
+            rendered.contains("effective inputs are unchanged"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("governing definition changed"),
+            "{rendered}"
+        );
+        record_verdict_in_home(
+            &db,
+            &unrelated_verdict,
+            &comparison,
+            &Bracket::default(),
+            Some(home.path()),
+        )
+        .await
+        .unwrap();
+        let unrelated_class = db
+            .query_one(
+                "SELECT class FROM main_incidents WHERE identity='binary$unrelated-flake'",
+                (),
+                |r| r.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unrelated_class, "test-failure");
+        let mut instrumented = observation_at(
+            &db,
+            "baseline-config-flake",
+            "host",
+            &before.commit,
+            &[(
+                "binary$baseline-flake",
+                "failed",
+                "assertion failed: baseline flake",
+                None,
+            )],
+        )
+        .await;
+        instrumented.input_hash = "new-lint-baseline-evidence".into();
+        instrumented.governing_revision = Some(ConfigRevision::WorkspaceCommit {
+            project_id: "p".into(),
+            sha: recipe.sha().into(),
+        });
+        let mut same_definition = before.clone();
+        same_definition.governing_revision = Some(ConfigRevision::WorkspaceCommit {
+            project_id: "p".into(),
+            sha: added.sha().into(),
+        });
+        let instrument_comparison = Comparison::OtherExecutor {
+            previous: same_definition,
+        };
+        let instrument_verdict = CadenceVerdict::Complete(instrumented);
+        let instrument_report = CadenceReport {
+            verdict: &instrument_verdict,
+            comparison: &instrument_comparison,
+            ..report
+        };
+        assert!(
+            !configuration_attribution(&db, "p", &instrument_report, Some(home.path()))
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+        );
+        record_verdict_in_home(
+            &db,
+            &instrument_verdict,
+            &instrument_comparison,
+            &Bracket::default(),
+            Some(home.path()),
+        )
+        .await
+        .unwrap();
+        let instrument_class = db
+            .query_one(
+                "SELECT class FROM main_incidents WHERE identity=\'binary$baseline-flake\'",
+                (),
+                |r| r.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(instrument_class, "test-failure");
+        // Both changes are disclosed, never reduced to a unique code cause.
+        after.commit = "different-code".into();
+        let changed = CadenceVerdict::Complete(after);
+        report.verdict = &changed;
+        let change = configuration_change(&report).unwrap();
+        assert!(!change.0);
+        assert!(change.1.contains("Both code and configuration changed"));
+        before.governing_revision = None;
+        let unknown = Comparison::OtherExecutor { previous: before };
+        report.comparison = &unknown;
+        assert!(configuration_change(&report).is_none());
+        // A baseline has no previous lane row. Only exact retained snapshots,
+        // not the pass's SHA pair, can prove a new/changed definition.
+        // HEAD is now newer than each coordinate below.
+        for (before_sha, after_sha, expected) in [
+            (initial.sha(), added.sha(), true),
+            (old.sha(), added.sha(), true),
+            (added.sha(), unrelated.sha(), false),
+            (unrelated.sha(), recipe.sha(), false),
+            (&"f".repeat(40), recipe.sha(), false),
+        ] {
+            let mut row = changed.row().unwrap().clone();
+            row.governing_revision = Some(ConfigRevision::WorkspaceCommit {
+                project_id: "p".into(),
+                sha: after_sha.into(),
+            });
+            db.execute("INSERT OR REPLACE INTO workspace_config_cadence_passes(project_id,code_sha,config_sha,previous_code_sha,previous_config_sha) VALUES('p',?1,?2,?1,?3)", (row.commit.clone(), after_sha.to_string(), before_sha.to_string())).await.unwrap();
+            let baseline = CadenceVerdict::Complete(row);
+            let baseline_report = CadenceReport {
+                verdict: &baseline,
+                comparison: &Comparison::Baseline,
+                ..report
+            };
+            let attribution =
+                configuration_attribution(&db, "p", &baseline_report, Some(home.path()))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(attribution.0, expected);
+            if before_sha == "f".repeat(40) {
+                assert!(
+                    attribution.1.contains("Definition continuity is unknown"),
+                    "{}",
+                    attribution.1
+                );
+            } else if !expected {
+                assert!(
+                    attribution.1.contains("unchanged lane configuration"),
+                    "{}",
+                    attribution.1
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1605,6 +2220,48 @@ mod tests {
                 .as_deref(),
             Some("cairn://p/proj/feature")
         );
+        // Store movement does not erase a merge bracket, even when the full
+        // input hash also changes with the evaluated code.
+        for changed_inputs in [false, true] {
+            let mut prior = previous.clone();
+            prior.governing_revision = Some(ConfigRevision::WorkspaceCommit {
+                project_id: "p".into(),
+                sha: "store-before".into(),
+            });
+            let mut red = current.row().unwrap().clone();
+            red.governing_revision = Some(ConfigRevision::WorkspaceCommit {
+                project_id: "p".into(),
+                sha: "store-after".into(),
+            });
+            if changed_inputs {
+                red.input_hash = "changed-code-inputs".into();
+            }
+            let compared = Comparison::SameExecutor {
+                previous: prior,
+                neighbour: None,
+                peer: None,
+                unread: Unread::default(),
+            };
+            let verdict = CadenceVerdict::Complete(red);
+            let moved = CadenceReport {
+                verdict: &verdict,
+                comparison: &compared,
+                ..report
+            };
+            let attribution = configuration_attribution(&db, "p", &moved, Some(_temp.path()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!attribution.0);
+            assert!(attribution.1.contains("Definition continuity is unknown"));
+            assert_eq!(
+                bracket_owner(&db, "p", "proj", &moved, "binary$test", "env")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("cairn://p/proj/feature")
+            );
+        }
         let cross = Comparison::OtherExecutor { previous };
         let cross_report = CadenceReport {
             comparison: &cross,
@@ -1918,6 +2575,7 @@ mod tests {
             crate::issues::crud::installation_machine_authorship("fixture-device", 1).unwrap(),
             None,
             &names,
+            None,
         )
         .await
         .unwrap();
@@ -2024,6 +2682,7 @@ mod tests {
             crate::issues::crud::installation_machine_authorship("fixture-device", 1).unwrap(),
             Some((attempt, at_ms)),
             &names,
+            None,
         )
         .await
         .map(|recorded| recorded.note)
@@ -2201,6 +2860,7 @@ mod tests {
             crate::issues::crud::installation_machine_authorship("fixture-device", 1).unwrap(),
             Some(("ambiguous-upgrade", 50_000)),
             &names,
+            None,
         )
         .await
         .unwrap();
@@ -2318,6 +2978,7 @@ mod tests {
             crate::issues::crud::installation_machine_authorship("fixture-device", 1).unwrap(),
             Some((attempt, 5)),
             &names,
+            None,
         )
         .await
         .map(|recorded| recorded.note)

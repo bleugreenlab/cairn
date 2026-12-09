@@ -324,6 +324,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("check_test_roster", "project_id = ?1"),
     spec("check_audit_findings", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
     spec("compile_facts", "project_id = ?1"),
+    spec("check_result_workspace_aliases", "project_id = ?1 OR source_observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
     spec("check_result_commit_aliases", "project_id = ?1 OR source_observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
     spec("check_result_cache", "project_id = ?1 OR source_observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
     spec("codemap_cache", "project_id = ?1"),

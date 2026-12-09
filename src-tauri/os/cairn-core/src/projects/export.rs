@@ -210,6 +210,14 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
         "the consumers waiting on one of this runner's adoption claims, deleted with the claim; like the claim, meaningless to a destination runner",
     ),
     (
+        "workspace_config_cadence",
+        "this install's main-cadence cursor over the project's Workspace configuration store, which an export does not carry; a destination reconciles its own cursor from the store it holds",
+    ),
+    (
+        "workspace_config_cadence_passes",
+        "which code and Workspace store revisions this install's main passes covered; the rows name store revisions of a configuration store an export does not carry, so a destination could not replay them",
+    ),
+    (
         "node_scratches",
         "a node scratch's authority row describes a Git store on this runner and replicas on this runner's executors; neither travels with an export, and the scratch ends with its node",
     ),

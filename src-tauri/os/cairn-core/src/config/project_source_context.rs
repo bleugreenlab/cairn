@@ -85,6 +85,55 @@ impl ProjectSourceContext {
         Self::from_row(home, project_id, project_key, repo_path, &source).await
     }
 
+    /// Reconstruct immutable check configuration without consulting Workspace HEAD.
+    pub async fn load_at_revision(
+        db: &LocalDb,
+        home: &Path,
+        project_id: &str,
+        revision: &cairn_config::project_source::ConfigRevision,
+    ) -> Result<Self, String> {
+        use cairn_config::project_source::ConfigRevision;
+        revision.validate_for_project(project_id)?;
+        let (project_key, repo_path, source) = db
+            .query_opt(
+                "SELECT key, repo_path, config_source FROM projects WHERE id=?1",
+                (project_id.to_string(),),
+                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("project {project_id} not found"))?;
+        if repo_path.trim().is_empty() {
+            return Err(format!(
+                "project {project_id} has no checkout registered on this machine"
+            ));
+        }
+        let workspace = match (ConfigSourceKind::parse(&source)?, revision) {
+            (ConfigSourceKind::InTree, ConfigRevision::InTreeCommit(_)) => None,
+            (ConfigSourceKind::Workspace, ConfigRevision::WorkspaceCommit { sha, .. }) => {
+                let home = home.to_path_buf();
+                let project = project_id.to_string();
+                let sha = sha.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        ProjectConfigStore::open(&home, &project)?.snapshot_at(&sha)
+                    })
+                    .await
+                    .map_err(|error| error.to_string())??,
+                )
+            }
+            _ => {
+                return Err("recorded check revision disagrees with selected project source".into())
+            }
+        };
+        Ok(Self {
+            project_id: project_id.into(),
+            project_key,
+            checkout: repo_path.into(),
+            workspace,
+        })
+    }
+
     /// Select the source from a `projects` row the caller already read, for a
     /// caller inside a write transaction that must not read the row again.
     pub async fn from_row(
@@ -293,6 +342,48 @@ mod tests {
             context.source_for_checkout(Path::new("/planted-other-checkout")),
             ProjectConfigSource::Workspace { .. }
         ));
+        let snapshot = context.workspace.as_ref().unwrap();
+        let revision = cairn_config::project_source::ConfigRevision::WorkspaceCommit {
+            project_id: "stable-id".into(),
+            sha: snapshot.sha().into(),
+        };
+        let store = ProjectConfigStore::open(home.path(), "stable-id").unwrap();
+        store
+            .transaction(
+                snapshot.sha(),
+                &creator(),
+                "later configuration",
+                &[crate::config::project_config_store::StoreEffect::Write {
+                    path: "config.yaml".into(),
+                    bytes: b"setupCommands: [later]\n".to_vec(),
+                }],
+            )
+            .unwrap();
+        // Views are disposable, but their retained store commits are not.
+        std::fs::remove_dir_all(snapshot.definitions_root()).unwrap();
+        let recovered =
+            ProjectSourceContext::load_at_revision(&db, home.path(), "stable-id", &revision)
+                .await
+                .unwrap();
+        let old = recovered.workspace.as_ref().unwrap();
+        assert_eq!(old.sha(), snapshot.sha());
+        assert!(old.file("config.yaml").unwrap().is_none());
+        assert!(old.definitions_root().exists());
+        let missing = cairn_config::project_source::ConfigRevision::WorkspaceCommit {
+            project_id: "stable-id".into(),
+            sha: "0".repeat(40),
+        };
+        assert!(
+            ProjectSourceContext::load_at_revision(&db, home.path(), "stable-id", &missing)
+                .await
+                .is_err()
+        );
+        let checkout = cairn_config::project_source::ConfigRevision::InTreeCheckout;
+        assert!(
+            ProjectSourceContext::load_at_revision(&db, home.path(), "stable-id", &checkout)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

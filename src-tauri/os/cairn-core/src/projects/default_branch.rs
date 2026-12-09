@@ -249,7 +249,12 @@ fn publish_settings<T>(
             },
         )?;
     if publication.changed() {
-        crate::project_services::supervisor::note_config_commit(orch, &context.project_id);
+        crate::execution::checks_main::config_publication::published(
+            orch,
+            &context.project_id,
+            &publication.before,
+            publication.after.sha(),
+        );
         // A secret-slot card binds the MCP server configuration it shows.
         crate::operator_requests::republish::signal(
             crate::operator_requests::republish::FactsInput::SecretSlots,

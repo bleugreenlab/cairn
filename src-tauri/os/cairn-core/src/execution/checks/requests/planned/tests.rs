@@ -2,6 +2,7 @@ use super::*;
 
 fn request() -> PlannedCheckRequest {
     let plan = crate::execution::selection::CheckPlan {
+        workspace_inputs_reusable: true,
         name: "fix".into(),
         applies: true,
         command: "echo ok".into(),
@@ -15,8 +16,12 @@ fn request() -> PlannedCheckRequest {
         memory_class: Default::default(),
     };
     let producer = CheckProducer::new(CheckConsumer::Write, "wave");
-    let coordinate =
-        crate::execution::cache::SealedCheckCoordinate::new("commit", "commit", "tree", "input");
+    let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
+        "commit",
+        cairn_config::project_source::ConfigRevision::InTreeCommit("commit".into()),
+        "tree",
+        "input",
+    );
     let recording = crate::execution::checks::CheckAdoptionRecordingPlan::new(
         &plan,
         &coordinate,
@@ -44,6 +49,7 @@ fn request() -> PlannedCheckRequest {
         env: vec![("SECRET".into(), "credential-must-not-persist".into())],
         item: PlannedCheckBatchItem {
             recording_plan: Some(recording),
+            sealed_workspace_check: None,
             index: 0,
             name: plan.name.clone(),
             input_hash: "input".into(),
@@ -616,6 +622,7 @@ async fn a_queued_lane_records_its_own_progress_not_a_running_siblings() {
     let id = accepted(&orch, "own-lane", WriteLanePhase::Verifier).await;
     let plan = request().item.recording_plan.unwrap().plan;
     let sibling_plan = crate::execution::selection::CheckPlan {
+        workspace_inputs_reusable: true,
         name: "git-init-branch".into(),
         ..plan.clone()
     };
@@ -1112,4 +1119,66 @@ fn coalesced_return_checkpoint_retains_the_physical_publication_not_subscriber_i
     let json = serde_json::to_string(&captured).unwrap();
     let recovered: Returned = serde_json::from_str(&json).unwrap();
     assert_eq!(recovered.identity, captured.identity);
+}
+
+#[test]
+fn workspace_seal_survives_request_checkpoint_and_overrides_runner_inputs() {
+    use cairn_common::executor_protocol::WorkspaceCheckConfig;
+    use cairn_config::project_source::ConfigRevision;
+    let mut request = request();
+    let revision = ConfigRevision::WorkspaceCommit {
+        project_id: "p".into(),
+        sha: "sealed-store".into(),
+    };
+    let seal = WorkspaceCheckConfig {
+        project_id: "p".into(),
+        sha: "sealed-store".into(),
+        setup_commands: vec!["echo sealed-setup".into()],
+        populate: Default::default(),
+        requires: Vec::new(),
+        runner_inputs: r#"{"version":1,"extraInputs":{"rust:sealed":[]}}"#.into(),
+    };
+    request
+        .item
+        .recording_plan
+        .as_mut()
+        .unwrap()
+        .governing_revision = revision.clone();
+    request.item.sealed_workspace_check = Some(seal.clone());
+    let snapshot = Snapshot::capture(&request, WriteLanePhase::Verifier).unwrap();
+    let json = serde_json::to_string(&snapshot).unwrap();
+    assert!(!json.contains("credential-must-not-persist"));
+    let recovered: Snapshot = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        recovered
+            .item
+            .recording_plan
+            .as_ref()
+            .unwrap()
+            .governing_revision,
+        revision
+    );
+    assert_eq!(recovered.item.sealed_workspace_check, Some(seal.clone()));
+    request.item = recovered.item;
+    request.item.env.push((
+        crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV.into(),
+        "unsealed override".into(),
+    ));
+    let wire = super::super::super::build_check_batch_wire(
+        &request.into_batch(MutationPolicy::PureVerdict),
+        "request".into(),
+        "attempt".into(),
+        None,
+        Vec::new(),
+        Vec::new(),
+    );
+    assert_eq!(wire.request.sealed_workspace_check, Some(seal.clone()));
+    let payloads: Vec<_> = wire.items[0]
+        .process
+        .env
+        .iter()
+        .filter(|(name, _)| name == crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV)
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(payloads, vec![seal.runner_inputs.as_str()]);
 }

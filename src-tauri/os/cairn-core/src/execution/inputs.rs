@@ -129,6 +129,38 @@ impl<'a> TreeSnapshot<'a> {
     }
 }
 
+/// Validate support in the evaluated code, never in a live checkout or config
+/// view. Arbitrary shell commands and package aliases prevent reliable consumer
+/// detection, so a tree carrying our shared helper must support the protocol for
+/// every Workspace check. External projects without that helper remain valid.
+pub(crate) fn workspace_runner_support(tree: &TreeSnapshot<'_>) -> Result<(), String> {
+    let entries = tree.entries.ok_or_else(|| {
+        "Cannot verify Workspace runner support without the evaluated code tree".to_string()
+    })?;
+    let Some((_, blob)) = entries
+        .iter()
+        .find(|(path, _)| path == "scripts/lib/extra-inputs.ts")
+    else {
+        return Ok(());
+    };
+    let blobs = tree.blobs.read(&[blob.as_str()])?;
+    let bytes = blobs.get(blob).ok_or_else(|| {
+        "Cannot read evaluated scripts/lib/extra-inputs.ts to verify Workspace runner support"
+            .to_string()
+    })?;
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| format!("Invalid evaluated Workspace runner helper: {error}"))?;
+    if !text
+        .lines()
+        .any(|line| line.trim() == "export const CHECK_RUNNER_INPUTS_VERSION = 1;")
+    {
+        return Err(
+            "Evaluated scripts/lib/extra-inputs.ts does not declare sealed runner-input protocol v1; Workspace checks cannot use checkout configuration as a substitute".to_string(),
+        );
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // The selector
 // ---------------------------------------------------------------------------
@@ -1586,6 +1618,30 @@ mod tests {
             tree: Default::default(),
             narrow_memory_class: None,
         }
+    }
+
+    #[test]
+    fn workspace_runner_support_uses_evaluated_helper_and_fails_closed() {
+        let verify = |fixture: &TreeFixture| {
+            let entries = fixture.entries();
+            workspace_runner_support(&TreeSnapshot::new(Some(&entries), fixture))
+        };
+        let supported = TreeFixture::new().file(
+            "scripts/lib/extra-inputs.ts",
+            "export const CHECK_RUNNER_INPUTS_VERSION = 1;",
+        );
+        assert!(verify(&supported).is_ok());
+        for old in [
+            "export function loadExtraInputs() { return checkoutConfig; }",
+            "export const CHECK_RUNNER_INPUTS_VERSION = 2;",
+        ] {
+            let fixture = TreeFixture::new().file("scripts/lib/extra-inputs.ts", old);
+            assert!(verify(&fixture).is_err());
+        }
+        let missing_blob = TreeFixture::new().source("scripts/lib/extra-inputs.ts", "missing");
+        assert!(verify(&missing_blob).is_err());
+        assert!(workspace_runner_support(&TreeSnapshot::empty()).is_err());
+        assert!(verify(&TreeFixture::new()).is_ok());
     }
 
     fn extra(pairs: &[(&str, &[&str])]) -> HashMap<String, Vec<String>> {

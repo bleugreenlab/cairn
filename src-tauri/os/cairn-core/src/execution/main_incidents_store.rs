@@ -605,9 +605,18 @@ async fn file_conn(
     }
     let issue_uri = relations::issue_uri_for_id(conn, &issue_id).await?;
     let comment_id = ids::mint_child(&issue_id);
-    let content = match draft.observation_id.as_deref() {
-        Some(observation) => format!("{}{change}\n\nObservation: `{}`", draft.body, observation),
-        None => format!("{}{change}", draft.body),
+    let content = if created {
+        match draft.observation_id.as_deref() {
+            Some(observation) => format!("Initial incident evidence is recorded in the issue description.\n\nObservation: `{observation}`"),
+            None => "Initial incident evidence is recorded in the issue description.".into(),
+        }
+    } else {
+        match draft.observation_id.as_deref() {
+            Some(observation) => {
+                format!("{}{change}\n\nObservation: `{}`", draft.body, observation)
+            }
+            None => format!("{}{change}", draft.body),
+        }
     };
     comments::insert_conn(conn, &comment_id, &issue_id, &content, "agent", now).await?;
     conn.execute(

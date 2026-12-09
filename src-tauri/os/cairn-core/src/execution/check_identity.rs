@@ -247,6 +247,72 @@ pub(crate) fn content_identity(
     }
 }
 
+/// Workspace-only projection of the policy actually handed to execution.
+/// Population copies mutable files from the primary code checkout, not from
+/// the immutable configuration store. Until those bytes are sealed, no verdict
+/// using population may be reused (including patterns that currently match nothing).
+pub(crate) fn workspace_inputs_reusable(
+    policy: &crate::config::project_settings::ExecutionProjectPolicy,
+) -> bool {
+    policy.populate.is_empty()
+}
+
+/// `check` is the selected configured entry, not its expanded command: the
+/// existing key already captures execution, and every planning route must apply
+/// the same projection to that key.
+pub(crate) fn workspace_input_hash(
+    existing: &str,
+    check: &CheckCommand,
+    policy: &crate::config::project_settings::ExecutionProjectPolicy,
+    extra_inputs: &std::collections::HashMap<String, Vec<String>>,
+) -> String {
+    let mut hasher = Sha256::new();
+    field(&mut hasher, "workspace-check-effective-inputs-v1");
+    field(&mut hasher, existing);
+    field(
+        &mut hasher,
+        &serde_json::to_string(check).expect("check is serializable"),
+    );
+    strings(&mut hasher, &policy.setup_commands);
+    let mut requires = policy
+        .requires
+        .iter()
+        .map(|value| serde_json::to_string(value).expect("capability is serializable"))
+        .collect::<Vec<_>>();
+    requires.sort();
+    requires.dedup();
+    strings(&mut hasher, &requires);
+    field(&mut hasher, "populate-root:primary-code-checkout");
+    field(
+        &mut hasher,
+        &serde_json::to_string(&policy.populate).expect("populate is serializable"),
+    );
+    // All domains matter to narrow-memory placement, even declarations whose
+    // globs match no current input. The runner receives this exact declaration set.
+    field(&mut hasher, &runner_inputs_json(extra_inputs));
+    digest(hasher)
+}
+
+/// Inline transport avoids leaking an orchestrator-local asset path to remote cells.
+pub(crate) const CHECK_RUNNER_INPUTS_ENV: &str = "CAIRN_CHECK_RUNNER_INPUTS";
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckRunnerInputs<'a> {
+    version: u32,
+    extra_inputs: std::collections::BTreeMap<&'a String, &'a Vec<String>>,
+}
+
+pub(crate) fn runner_inputs_json(
+    extra_inputs: &std::collections::HashMap<String, Vec<String>>,
+) -> String {
+    serde_json::to_string(&CheckRunnerInputs {
+        version: 1,
+        extra_inputs: extra_inputs.iter().collect(),
+    })
+    .expect("runner input declarations are serializable")
+}
+
 /// The fingerprint of the change a base-relative check was measured against:
 /// the changed paths its inputs select, and, for a check shipped base content,
 /// each bundled path with the base blob it came from (`None` where the base has
@@ -424,6 +490,87 @@ mod tests {
 
     fn command(yaml: &str) -> CheckCommand {
         serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn intree_content_identity_golden() {
+        let identity = content_identity(
+            &command("command: bun run x\n"),
+            &InputSelector::everything(),
+            None,
+            "tree",
+            None,
+            None,
+        );
+        assert_eq!(
+            identity.fingerprint,
+            "3061d72d00219ae69e6b3d6af405f20712c5515e195267b32aaf12cf8a870c65"
+        );
+    }
+
+    #[test]
+    fn workspace_projection_tracks_effective_policy_without_changing_tree_identity() {
+        let check = command("command: bun run x\nimpact: [a/**]\n");
+        let selector = InputSelector::from_globs(&["a/**".into()]);
+        let original = content_identity(&check, &selector, None, "tree", None, None);
+        let policy = crate::config::project_settings::ExecutionProjectPolicy::default();
+        let extras = HashMap::new();
+        let make = |check: &CheckCommand,
+                    policy: &crate::config::project_settings::ExecutionProjectPolicy,
+                    extras: &HashMap<String, Vec<String>>| {
+            workspace_input_hash(&original.fingerprint, check, policy, extras)
+        };
+        let baseline = make(&check, &policy, &extras);
+        assert_ne!(baseline, original.fingerprint);
+        let mut setup = policy.clone();
+        setup.setup_commands = vec!["first".into(), "second".into()];
+        assert_ne!(baseline, make(&check, &setup, &extras));
+        let ordered = make(&check, &setup, &extras);
+        setup.setup_commands.reverse();
+        assert_ne!(ordered, make(&check, &setup, &extras));
+        let mut requires = policy.clone();
+        requires
+            .requires
+            .push(cairn_common::executor_protocol::ProjectCapability::GithubCredential);
+        assert_ne!(baseline, make(&check, &requires, &extras));
+        let no_match = HashMap::from([("rust:elsewhere".into(), vec!["missing/**".into()])]);
+        assert_ne!(baseline, make(&check, &policy, &no_match));
+        let empty = HashMap::from([("rust:elsewhere".into(), Vec::new())]);
+        assert_ne!(baseline, make(&check, &policy, &empty));
+        let mut narrow = check.clone();
+        narrow.narrow_memory_class = Some(crate::config::project_settings::NarrowMemoryClass {
+            excludes_crates: vec!["heavy".into()],
+            excludes_selected: Vec::new(),
+        });
+        assert_ne!(baseline, make(&narrow, &policy, &extras));
+        let changed = command("command: bun run different\n");
+        assert_ne!(baseline, make(&changed, &policy, &extras));
+        let mut populate = policy.clone();
+        populate.populate.copy.push("missing/**".into());
+        assert_ne!(baseline, make(&check, &populate, &extras));
+        assert!(!workspace_inputs_reusable(&populate));
+        assert!(workspace_inputs_reusable(&policy));
+        assert_eq!(
+            original,
+            content_identity(&check, &selector, None, "tree", None, None)
+        );
+    }
+
+    #[test]
+    fn runner_payload_is_order_independent_and_retains_empty_declarations() {
+        let a = HashMap::from([
+            ("ts:b".into(), vec!["missing/**".into()]),
+            ("rust:a".into(), vec![]),
+        ]);
+        let b = HashMap::from([
+            ("rust:a".into(), vec![]),
+            ("ts:b".into(), vec!["missing/**".into()]),
+        ]);
+        assert_eq!(runner_inputs_json(&a), runner_inputs_json(&b));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&runner_inputs_json(&a)).unwrap(),
+            serde_json::json!({"version":1,"extraInputs":{"rust:a":[],"ts:b":["missing/**"]}})
+        );
     }
 
     #[test]

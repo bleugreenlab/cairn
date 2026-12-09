@@ -844,23 +844,27 @@ fn base_gate_config(text: Option<String>) -> Result<BaseGateConfig, String> {
     })
 }
 
+/// Why a Workspace-held project cannot admit a pin bump.
+pub(crate) const WORKSPACE_PIN_BUMPS_UNSUPPORTED: &str =
+    "pin-bump admission reads its gate and verdicts per code commit and does not yet resolve a Workspace-governed revision";
+
 /// The gate config `source` governs at the target `tip`. A pin bump is admitted
-/// only on check verdicts, and a workspace-held project has no executable
-/// checks in S2: verdicts recorded at a code commit carry the tree's
-/// provenance, not the store's. So it is refused here, before its stored
-/// definitions (still readable settings) are read, and no historical verdict
-/// can satisfy it.
+/// only on check verdicts read per code commit, which does not name the store
+/// revision a Workspace project's verdicts are governed by. So it is refused
+/// here, before its stored definitions are read, and no verdict can satisfy it.
 fn read_base_gate_config(
     source: &crate::config::project_source::ProjectConfigSource<'_>,
     tip: &str,
     reader: &dyn crate::config::project_source::TreeReader,
 ) -> Result<BaseGateConfig, String> {
-    crate::execution::checks::ensure_check_execution_source(source).map_err(|_| {
-        format!(
-            "a pin bump is verified by project checks: {}",
-            crate::execution::checks::WORKSPACE_CHECKS_DISABLED
-        )
-    })?;
+    if matches!(
+        source,
+        crate::config::project_source::ProjectConfigSource::Workspace { .. }
+    ) {
+        return Err(format!(
+            "a pin bump is verified by project checks: {WORKSPACE_PIN_BUMPS_UNSUPPORTED}"
+        ));
+    }
     resolve_project_config(
         source,
         Revision::At {
@@ -1152,10 +1156,7 @@ pinBumps:
             crate::config::project_source::ProjectConfigSource::Workspace { snapshot: &Store };
         let base_config = read_base_gate_config(&source, TIP, &Tree);
         let error = base_config.clone().unwrap_err();
-        assert!(
-            error.contains(crate::execution::checks::WORKSPACE_CHECKS_DISABLED),
-            "{error}"
-        );
+        assert!(error.contains(WORKSPACE_PIN_BUMPS_UNSUPPORTED), "{error}");
         // Every other input is the admissible bump, all green at the head.
         let mut workspace = inputs();
         workspace.base_config = base_config;

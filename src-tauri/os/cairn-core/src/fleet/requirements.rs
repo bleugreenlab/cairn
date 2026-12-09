@@ -144,6 +144,26 @@ impl Fleet {
         requirements
     }
 
+    /// Placement from the same effective preparation sealed with a check.
+    pub(crate) fn project_requirements_with_policy(
+        &self,
+        project_id: &str,
+        policy: &crate::config::project_settings::ExecutionProjectPolicy,
+        project_path: &Path,
+    ) -> ProjectPlacementRequirements {
+        let mut requirements = cairn_common::toolchain_requirements::project_placement_requirements(
+            &policy.setup_commands,
+            &policy.requires,
+            project_path,
+        );
+        requirements
+            .capabilities
+            .extend(self.learned_requirements.capabilities(project_id));
+        requirements.capabilities.sort();
+        requirements.capabilities.dedup();
+        requirements
+    }
+
     /// Every requirement this runner has learned, by project.
     pub fn learned_project_requirements(&self) -> Vec<learned_requirements::LearnedRequirement> {
         self.learned_requirements.all()

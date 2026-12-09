@@ -1516,6 +1516,9 @@ extraInputs:
   # and its tests run that staging script to hold the two file sets equal.
   - packages/runtime-files.json
   - scripts/stage-workflow-runtime.ts
+  # fleet/tests/workspace_source.rs runs the shared runner helper against a
+  # sealed Workspace payload and a planted checkout declaration.
+  - scripts/lib/extra-inputs.ts
   rust:cairn-resources:
   # The reader failure guard inspects these sibling crate renderers.
   - src-tauri/os/cairn-core/src/messages/client_inbox.rs
