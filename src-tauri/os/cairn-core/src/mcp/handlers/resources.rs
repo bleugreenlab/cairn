@@ -1630,6 +1630,39 @@ mod task_home_coverage_tests {
     use cairn_uri::{delegate_thread_descendant, parse_uri, CairnResource, ResourceKind};
     use std::collections::BTreeSet;
 
+    #[test]
+    fn root_and_descendant_shorthand_queries_resolve_from_every_home() {
+        for home in [
+            "cairn://p/cairn/harness",
+            "cairn://p/cairn/42/1/builder",
+            "cairn://p/cairn/42/1/builder/task/probe",
+        ] {
+            for (target, expected) in [
+                ("cairn:~", home.to_string()),
+                ("cairn:~/", home.to_string()),
+                ("cairn:~?grep=x", format!("{home}?grep=x")),
+                ("cairn:~/?grep=x", format!("{home}?grep=x")),
+                ("cairn:~/db?sql=SELECT 1", format!("{home}/db?sql=SELECT 1")),
+                (
+                    "cairn:@?status=active",
+                    "cairn://p/cairn?status=active".to_string(),
+                ),
+                (
+                    "cairn:@/search?q=a b",
+                    "cairn://p/cairn/search?q=a b".to_string(),
+                ),
+            ] {
+                assert_eq!(
+                    resolve_home_relative_against(home, target),
+                    Some(expected),
+                    "{home}: {target}"
+                );
+            }
+            assert_eq!(resolve_home_relative_against(home, "cairn:~other"), None);
+            assert_eq!(resolve_home_relative_against(home, "not-a-target"), None);
+        }
+    }
+
     /// The node every resource sample is minted under (`samples.rs`).
     const SAMPLE_NODE: &str = "cairn://p/cairn/42/2/builder";
 

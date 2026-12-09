@@ -8,8 +8,6 @@ use crate::schemas::ChangeInput;
 use crate::server::CairnMcpServer;
 
 const CAIRN_URI_PREFIX: &str = "cairn://";
-const CAIRN_HOME_PREFIX: &str = "cairn:~/";
-const CAIRN_PROJECT_PREFIX: &str = "cairn:@";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ResolvedTarget {
@@ -51,9 +49,8 @@ impl CairnMcpServer {
         target: &str,
         grammar: &UriGrammar,
     ) -> Result<ResolvedTarget, String> {
-        if target == "cairn:~"
-            || target.starts_with(CAIRN_HOME_PREFIX)
-            || target.starts_with(CAIRN_PROJECT_PREFIX)
+        if cairn_uri::home_relative_suffix(target).is_some()
+            || cairn_uri::project_relative_suffix(target).is_some()
         {
             return Ok(ResolvedTarget::CairnUri(target.to_string()));
         }
@@ -121,6 +118,20 @@ mod tests {
     #[test]
     fn home_relative_targets_pass_through_for_host_resolution() {
         let mcp = test_server();
+        for target in [
+            "cairn:~",
+            "cairn:~/",
+            "cairn:~?grep=x",
+            "cairn:~/db?sql=SELECT 1",
+            "cairn:@?status=active",
+            "cairn:@/search?q=a b",
+        ] {
+            assert_eq!(mcp.resolve_read_target(target).unwrap(), target);
+            assert_eq!(
+                mcp.resolve_target(target).unwrap(),
+                ResolvedTarget::CairnUri(target.to_string())
+            );
+        }
         assert_eq!(
             mcp.resolve_read_target("cairn:~/diff").unwrap(),
             "cairn:~/diff"

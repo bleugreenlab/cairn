@@ -3,20 +3,7 @@
 
 use crate::mcp::types::McpCallbackRequest;
 
-/// The part of a `cairn:~` shorthand that hangs beneath the run's home, or
-/// `None` when the URI is not home-relative at all. `cairn:~` itself yields an
-/// empty suffix — the home resource, not something under it.
-pub fn home_relative_suffix(uri: &str) -> Option<&str> {
-    uri.strip_prefix("cairn:~/")
-        .or_else(|| (uri == "cairn:~").then_some(""))
-}
-
-/// The part of a `cairn:@` shorthand that hangs beneath the run's project.
-/// Both the documented slash form and the forgiving slashless form are accepted.
-pub fn project_relative_suffix(uri: &str) -> Option<&str> {
-    let suffix = uri.strip_prefix("cairn:@")?;
-    Some(suffix.strip_prefix('/').unwrap_or(suffix))
-}
+pub use cairn_uri::{home_relative_suffix, project_relative_suffix};
 
 /// Join a home-relative URI onto a home URI that has ALREADY been resolved.
 ///
@@ -31,8 +18,8 @@ pub fn resolve_home_relative_against(home_uri: &str, uri: &str) -> Option<String
             let project_uri = project_uri_from_home(home_uri)?;
             return Some(format!("{project_uri}/{suffix}"));
         }
-        return Some(if suffix.is_empty() {
-            home_uri.to_string()
+        return Some(if suffix.is_empty() || suffix.starts_with('?') {
+            format!("{home_uri}{suffix}")
         } else {
             resolve_home_suffix(home_uri, suffix)
         });

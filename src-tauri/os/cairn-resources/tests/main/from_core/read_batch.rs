@@ -257,6 +257,40 @@ async fn read_batch_bare_home_resolves_to_node_summary() {
         envelope.text
     );
     assert_eq!(envelope.segments[0].kind, SegmentKind::Resource);
+
+    let filtered = read_batch_envelope_for_run(
+        &orch,
+        serde_json::json!([
+            "cairn:~?grep=builder/chat",
+            "cairn://p/rb/1/1/builder?grep=builder/chat"
+        ]),
+        Some("run-rb"),
+    )
+    .await;
+    for segment in &filtered.segments {
+        assert_eq!(segment.kind, SegmentKind::Grep, "{}", filtered.text);
+        assert!(
+            segment.match_count.is_some_and(|count| count > 0),
+            "{}",
+            filtered.text
+        );
+        assert!(segment.adjustments.is_empty(), "{}", filtered.text);
+    }
+    assert_eq!(
+        filtered.segments[0].match_count,
+        filtered.segments[1].match_count
+    );
+    assert!(
+        filtered.text.contains("cairn://p/rb/1/1/builder/chat"),
+        "{}",
+        filtered.text
+    );
+    assert!(!filtered.text.contains("Adjusted:"), "{}", filtered.text);
+    assert!(
+        !filtered.text.contains("cairn://p/rb/1/1/builder/todos"),
+        "{}",
+        filtered.text
+    );
 }
 
 #[tokio::test]

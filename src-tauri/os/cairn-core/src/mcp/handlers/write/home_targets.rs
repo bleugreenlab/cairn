@@ -38,7 +38,8 @@ struct HomeRename {
 /// stable across that rename, so a later `cairn:@` item must not depend on the
 /// rename landing in a partial batch.
 fn rename_dependency(shorthand: &str, rename: &Option<HomeRename>) -> Option<HomeRename> {
-    (shorthand == "cairn:~" || shorthand.starts_with("cairn:~/"))
+    cairn_uri::home_relative_suffix(shorthand)
+        .is_some()
         .then(|| rename.clone())
         .flatten()
 }
@@ -234,6 +235,7 @@ mod tests {
             new_name: "execution".to_string(),
         });
         assert!(rename_dependency("cairn:~/db/intent/1", &rename).is_some());
+        assert!(rename_dependency("cairn:~?status=active", &rename).is_some());
         assert!(rename_dependency("cairn:@/messages", &rename).is_none());
     }
 

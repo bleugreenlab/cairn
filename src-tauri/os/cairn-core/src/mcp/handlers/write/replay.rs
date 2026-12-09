@@ -429,16 +429,10 @@ pub(super) fn change_identity(
     cairn_common::change_validation::normalize_change_value(&mut input);
     let mut payload = serde_json::from_value::<ChangePayload>(input).ok()?;
     for item in &mut payload.changes {
-        if let Some(suffix) = item
-            .target
-            .strip_prefix("cairn:~/")
-            .or_else(|| (item.target == "cairn:~").then_some(""))
+        if let Some(resolved) =
+            crate::resource_support::home::resolve_home_relative_against(home_uri, &item.target)
         {
-            item.target = if suffix.is_empty() {
-                home_uri.to_string()
-            } else {
-                format!("{}/{}", home_uri.trim_end_matches('/'), suffix)
-            };
+            item.target = resolved;
         }
     }
     serde_json::to_value(payload).ok()
@@ -1498,6 +1492,22 @@ mod tests {
             change_identity(&as_the_host_received_it, HOME_URI)
         );
         assert!(change_identity(&as_the_model_wrote_it, HOME_URI).is_some());
+        for (written, resolved) in [
+            ("cairn:~?status=active", format!("{HOME_URI}?status=active")),
+            (
+                "cairn:@?status=active",
+                "cairn://p/cairn?status=active".to_string(),
+            ),
+        ] {
+            let mut model = as_the_model_wrote_it.clone();
+            let mut host = as_the_host_received_it.clone();
+            model["changes"][1]["target"] = json!(written);
+            host["changes"][1]["target"] = json!(resolved);
+            assert_eq!(
+                change_identity(&model, HOME_URI),
+                change_identity(&host, HOME_URI)
+            );
+        }
     }
 
     /// Narrowing to the file items must not narrow to nothing. A batch that edits
