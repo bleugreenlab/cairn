@@ -1431,11 +1431,9 @@ async fn resolve_pr_node_in_context(
     }
     let issue_guard = match (merge_context.issue_id.as_deref(), hold) {
         (Some(issue_id), HoldWait::Wait) => Some(
-            settlement_step(
-                owner_id,
-                "issue resolution hold",
-                crate::issues::crud::lock_resolution(&db, issue_id),
-            )
+            settlement_step(owner_id, "issue resolution hold", || {
+                crate::issues::crud::lock_resolution(&db, issue_id)
+            })
             .await,
         ),
         (Some(issue_id), HoldWait::IfFree) => {
@@ -1490,22 +1488,23 @@ async fn resolve_pr_node_in_context(
     // Both read before the claim and the cascade it licenses, which cancels
     // the node's review wave: the record is of the lanes as the resolution
     // found them.
-    let (wave_in_flight, mut lane_snapshot) = settlement_step(owner_id, "lane snapshot", async {
-        let wave_in_flight = review_wave_in_flight(orch, &db, owner_id).await;
-        let lane_snapshot = lane_snapshot_for_job(
-            orch,
-            &db,
-            owner_id,
-            &mr_id,
-            matches!(resolution, PrNodeResolution::Merge)
-                .then_some(landed.consumed_source)
-                .flatten(),
-            wave_in_flight.as_ref(),
-        )
+    let (wave_in_flight, mut lane_snapshot) =
+        settlement_step(owner_id, "lane snapshot", || async {
+            let wave_in_flight = review_wave_in_flight(orch, &db, owner_id).await;
+            let lane_snapshot = lane_snapshot_for_job(
+                orch,
+                &db,
+                owner_id,
+                &mr_id,
+                matches!(resolution, PrNodeResolution::Merge)
+                    .then_some(landed.consumed_source)
+                    .flatten(),
+                wave_in_flight.as_ref(),
+            )
+            .await;
+            (wave_in_flight, lane_snapshot)
+        })
         .await;
-        (wave_in_flight, lane_snapshot)
-    })
-    .await;
     let performed = matches!(resolver, Resolver::Performed(_));
     let claimed = if matches!(resolver, Resolver::Recorded) {
         false
@@ -1678,9 +1677,7 @@ async fn resolve_pr_node_in_context(
     // cancelled, its sessions close, and any in-flight turn-end review suite is
     // quit (CAIRN-2648, CAIRN-3253).
     if let Some(issue_id) = issue_to_resolve {
-        report = match settlement_step(
-            owner_id,
-            "issue cascade",
+        report = match settlement_step(owner_id, "issue cascade", || {
             resolve_issue_for_pr(
                 orch,
                 &db,
@@ -1688,8 +1685,8 @@ async fn resolve_pr_node_in_context(
                 issue_resolution,
                 expected_generation,
                 issue_guard.as_ref().expect("issue resolution hold"),
-            ),
-        )
+            )
+        })
         .await
         {
             Ok(report) => report,
@@ -1700,7 +1697,7 @@ async fn resolve_pr_node_in_context(
         };
     }
 
-    let finish: Result<(), String> = settlement_step(owner_id, "pr node completion", async {
+    let finish: Result<(), String> = settlement_step(owner_id, "pr node completion", || async {
         let port = match resolution {
             PrNodeResolution::Merge => "merge",
             PrNodeResolution::Close => "close",

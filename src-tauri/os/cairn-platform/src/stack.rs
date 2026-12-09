@@ -26,11 +26,21 @@
 //! held inline is part of its parent's state, and so of every ancestor's, and
 //! each ancestor pays for it again in its poll frame.
 //!
+//! A wrapper that takes a child future by value (to time it, scope a task
+//! local around it, or race it against a timer) is the same cost again: the
+//! caller builds the child before the wrapper holds it, so each wrapping layer
+//! about doubles it. Such a wrapper takes the child as a closure and builds it
+//! with [`off_frame`] itself, as `issues::status::settlement_step` does, or its
+//! caller wraps the child in [`off_frame`] before handing it over.
+//!
 //! `cairn-core` holds deep paths to one stack budget (its `stack_headroom`
 //! module), so a regression fails a guard by name instead of as an overflow in
 //! whichever unrelated test happens to run deepest: `tests/main/stack_headroom.rs`
-//! guards the tool path, and `execution::checks`'s `write_check_stack_headroom`
-//! guards a write-check wave from its spawned task down to placement.
+//! guards the tool path, `execution::checks`'s `write_check_stack_headroom`
+//! guards a write-check wave from its spawned task down to placement, and
+//! `tests/main/pr_actions.rs`'s remote default-branch merge guards a public
+//! merge from `merge_pr_for_job` through its landing, resolution and the
+//! issue's settlement.
 
 use std::future::Future;
 use std::pin::Pin;

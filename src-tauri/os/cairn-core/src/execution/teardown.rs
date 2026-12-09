@@ -222,7 +222,7 @@ async fn settle_job_resources(
     use crate::issues::status::{settlement_step, SettlementOutcome, SettlementResource};
     let issue_uri = issue_uri(db, issue_id).await;
     let mut resources = Vec::new();
-    let retention = settlement_step(issue_id, "terminal output retention", async {
+    let retention = settlement_step(issue_id, "terminal output retention", || async {
         match issue_output_jobs(db, issue_id).await {
             Ok(output_jobs) => {
                 retain_terminal_outputs(
@@ -270,16 +270,14 @@ async fn settle_job_resources(
                     let result = if already_exited {
                         Ok(crate::mcp::handlers::terminal::StopOutcome::AlreadyEnded)
                     } else {
-                        settlement_step(
-                            issue_id,
-                            "terminal stop",
+                        settlement_step(issue_id, "terminal stop", || {
                             bounded_teardown(
                                 "the terminal stop",
                                 crate::mcp::handlers::terminal::stop_terminal_for_resolution(
                                     orch, &session, resolution,
                                 ),
-                            ),
-                        )
+                            )
+                        })
                         .await
                     };
                     // Only the exit event (or liveness reconciliation) finalizes output.
@@ -332,22 +330,18 @@ async fn settle_job_resources(
         }
     }
     resources.extend(
-        settlement_step(
-            issue_id,
-            "owned batches",
+        settlement_step(issue_id, "owned batches", || {
             crate::mcp::handlers::run::cancel::settle_owned_batches(
                 orch, db, job_ids, resolution, &issue_uri,
-            ),
-        )
+            )
+        })
         .await,
     );
-    match settlement_step(
-        issue_id,
-        "check requests",
+    match settlement_step(issue_id, "check requests", || {
         crate::execution::checks::requests::settle_requests_for_resolution(
             orch, db, job_ids, resolution,
-        ),
-    )
+        )
+    })
     .await
     {
         Ok(checks) => resources.extend(checks),
@@ -358,11 +352,9 @@ async fn settle_job_resources(
         }),
     }
     resources.extend(
-        settlement_step(
-            issue_id,
-            "execution environments",
-            release_settled_job_environments(orch, db, job_ids, &issue_uri),
-        )
+        settlement_step(issue_id, "execution environments", || {
+            release_settled_job_environments(orch, db, job_ids, &issue_uri)
+        })
         .await,
     );
     let settled = !resources

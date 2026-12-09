@@ -758,8 +758,21 @@ async fn pin_bump_merge_refuses_without_head_verdicts_and_journals_the_violation
 /// not a landing route, so it is not mocked here and a call to it would fail
 /// the merge. Origin and the store's `main` both name the landing, and Cairn
 /// marks the merge request merged and resolves the issue.
-#[tokio::test]
-async fn merge_pr_for_job_remote_default_branch_lands_by_a_leased_push_to_origin() {
+///
+/// It runs within the shared stack budget (`stack_headroom`): from the public
+/// merge through the landing, the resolution and the issue's settlement
+/// cascade, the PR-action merge path is held to half of a tokio worker's
+/// stack, so growth along it fails here by name instead of aborting whichever
+/// test runs it deepest.
+#[test]
+fn merge_pr_for_job_remote_default_branch_lands_by_a_leased_push_to_origin() {
+    cairn_core::internal::stack_headroom::within_budget(
+        "a GitHub-backed public merge",
+        remote_default_branch_merge,
+    );
+}
+
+async fn remote_default_branch_merge() {
     let Some(bin) = common::jj_bin() else {
         eprintln!(
             "skipping merge_pr_for_job_remote_default_branch_lands_by_a_leased_push_to_origin: \

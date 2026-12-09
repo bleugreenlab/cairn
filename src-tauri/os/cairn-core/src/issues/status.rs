@@ -610,11 +610,9 @@ pub(crate) fn resolve_terminal_locked<'a>(
             .flatten()
             .unwrap_or_else(|| "cairn://".to_string());
         let mut report = SettlementReport::new(resolution);
-        let live_work = match settlement_step(
-            issue_id,
-            "live-work census",
-            live_work_for_issue(orch, issue_id),
-        )
+        let live_work = match settlement_step(issue_id, "live-work census", || {
+            live_work_for_issue(orch, issue_id)
+        })
         .await
         {
             Ok(live_work) => live_work,
@@ -634,9 +632,7 @@ pub(crate) fn resolve_terminal_locked<'a>(
             }
         };
         report.resources.extend(
-            settlement_step(
-                issue_id,
-                "stop live jobs",
+            settlement_step(issue_id, "stop live jobs", || {
                 settle_live_jobs_with(orch, owning_db, &live_work, resolution, |orch, job_id| {
                     crate::orchestrator::lifecycle::stop_job_for_resolution_preserving_run(
                         orch,
@@ -644,8 +640,8 @@ pub(crate) fn resolve_terminal_locked<'a>(
                         resolution,
                         response_run_id,
                     )
-                }),
-            )
+                })
+            })
             .await
             .resources,
         );
@@ -654,11 +650,9 @@ pub(crate) fn resolve_terminal_locked<'a>(
         }
         report.settled = live_work;
 
-        if let Err(error) = settlement_step(
-            issue_id,
-            "release dev instances",
-            crate::execution::teardown::release_issue_dev_instances(orch, issue_id),
-        )
+        if let Err(error) = settlement_step(issue_id, "release dev instances", || {
+            crate::execution::teardown::release_issue_dev_instances(orch, issue_id)
+        })
         .await
         {
             report.resources.extend(
@@ -683,7 +677,7 @@ pub(crate) fn resolve_terminal_locked<'a>(
         let revocation = match settlement_step(
             issue_id,
             "publication revocation store lock",
-            revocation_store_lock(orch, owning_db, issue_id),
+            || revocation_store_lock(orch, owning_db, issue_id),
         )
         .await
         {
@@ -704,17 +698,16 @@ pub(crate) fn resolve_terminal_locked<'a>(
                 };
             }
         };
-        let resolved = settlement_step(
-            issue_id,
-            "record resolution",
+        let device_id = orch.anon_device_manager.device_id();
+        let resolved = settlement_step(issue_id, "record resolution", || {
             crud::resolve(
                 owning_db,
                 &*orch.services.clock,
                 issue_id,
                 resolution,
-                &orch.anon_device_manager.device_id(),
-            ),
-        )
+                &device_id,
+            )
+        })
         .await;
         drop(revocation);
         let crud::ResolveOutcome {
@@ -764,20 +757,16 @@ pub(crate) fn resolve_terminal_locked<'a>(
 
         // The issue is resolved — quit any in-flight turn-end review suite so it does
         // not keep running against a merged/closed issue (CAIRN-2648).
-        settlement_step(
-            issue_id,
-            "cancel turn-end checks",
+        settlement_step(issue_id, "cancel turn-end checks", || {
             crate::execution::checks_turn_end::cancel_turn_end_checks_for_issue(
                 orch, owning_db, issue_id,
-            ),
-        )
+            )
+        })
         .await;
         // And its handoff-cadence lanes, which run as check requests.
-        settlement_step(
-            issue_id,
-            "cancel handoff checks",
-            crate::execution::checks::handoff::cancel_for_issue(orch, owning_db, issue_id),
-        )
+        settlement_step(issue_id, "cancel handoff checks", || {
+            crate::execution::checks::handoff::cancel_for_issue(orch, owning_db, issue_id)
+        })
         .await;
         // Retirement settles every node's lanes for good. A node whose wave
         // was just cancelled announces it when that wave releases; the rest
@@ -794,9 +783,7 @@ pub(crate) fn resolve_terminal_locked<'a>(
         }
 
         report.resources.extend(
-            settlement_step(
-                issue_id,
-                "work left on closed sessions",
+            settlement_step(issue_id, "work left on closed sessions", || {
                 settle_work_left_on_closed_sessions(
                     orch,
                     owning_db,
@@ -804,25 +791,21 @@ pub(crate) fn resolve_terminal_locked<'a>(
                     &issue_uri,
                     resolution,
                     response_run_id,
-                ),
-            )
+                )
+            })
             .await,
         );
 
-        settlement_step(
-            issue_id,
-            "job projection",
-            settle_job_projection_for_issue(orch, owning_db, issue_id),
-        )
+        settlement_step(issue_id, "job projection", || {
+            settle_job_projection_for_issue(orch, owning_db, issue_id)
+        })
         .await;
 
         // A profile generation on the issue ends with it, keeping its draft only
         // if verification already passed it.
-        if let Err(error) = settlement_step(
-            issue_id,
-            "profile generations",
-            crate::orchestrator::inference_generate::issue_resolved(orch, issue_id),
-        )
+        if let Err(error) = settlement_step(issue_id, "profile generations", || {
+            crate::orchestrator::inference_generate::issue_resolved(orch, issue_id)
+        })
         .await
         {
             log::warn!(
@@ -831,13 +814,11 @@ pub(crate) fn resolve_terminal_locked<'a>(
         }
 
         report.resources.extend(
-            settlement_step(
-                issue_id,
-                "issue resources",
+            settlement_step(issue_id, "issue resources", || {
                 crate::execution::teardown::settle_issue_resources(
                     orch, owning_db, issue_id, resolution,
-                ),
-            )
+                )
+            })
             .await,
         );
         if became_terminal {
@@ -848,11 +829,9 @@ pub(crate) fn resolve_terminal_locked<'a>(
         // merge or close, the recipe action — so this is where `issue_resolution`
         // and `pr_state` gates hear about it.
         crate::execution::gates::sweep::notify_gate_evidence_changed();
-        if let Err(error) = settlement_step(
-            issue_id,
-            "queue settlement",
-            crate::execution::queue::settle(orch),
-        )
+        if let Err(error) = settlement_step(issue_id, "queue settlement", || {
+            crate::execution::queue::settle(orch)
+        })
         .await
         {
             log::warn!("Queue settlement after issue resolution failed: {error}");
@@ -875,13 +854,19 @@ pub(crate) const SETTLEMENT_STEP_STUCK: std::time::Duration = std::time::Duratio
 /// id), timed: one `settlement_step` line when it ends, at INFO past
 /// [`SETTLEMENT_STEP_SLOW`] and at DEBUG otherwise, and one WARN line if it is
 /// still running after [`SETTLEMENT_STEP_STUCK`].
-pub(crate) async fn settlement_step<T>(
+///
+/// `make` builds the step's future off the caller's frame and it is held boxed
+/// (`cairn_platform::stack::off_frame`). A settlement awaits a dozen steps in
+/// sequence, and a step held inline beside its stuck timer costs about twice
+/// its child in every caller's state and debug poll frame: enough to take the
+/// merge path past the 2 MiB a tokio worker has (`stack_headroom`).
+pub(crate) async fn settlement_step<T, F: std::future::Future<Output = T>>(
     subject: &str,
     step: &str,
-    work: impl std::future::Future<Output = T>,
+    make: impl FnOnce() -> F,
 ) -> T {
     let started = std::time::Instant::now();
-    tokio::pin!(work);
+    let mut work = cairn_platform::stack::off_frame(make);
     let output = tokio::select! {
         output = &mut work => output,
         _ = tokio::time::sleep(SETTLEMENT_STEP_STUCK) => {

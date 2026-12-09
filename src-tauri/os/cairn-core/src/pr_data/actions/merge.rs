@@ -923,9 +923,15 @@ pub async fn merge_pr_for_job(
 ) -> Result<String, String> {
     // One measured record per call, refusals included (`merge_metrics`).
     let attempt = super::merge_metrics::MergeAttempt::begin(job_id);
+    // Built off-frame: `measured`, `preserve_merge_response` and the resource
+    // dispatcher each hold this future by value, and inline it doubled at every
+    // layer, which kept the PR-action merge path from fitting `stack_headroom`'s
+    // budget.
     let result = super::merge_metrics::measured(
         Arc::clone(&attempt),
-        merge_pr_for_job_measured(orch, job_id, merge_method, attribution, precondition),
+        cairn_platform::stack::off_frame(|| {
+            merge_pr_for_job_measured(orch, job_id, merge_method, attribution, precondition)
+        }),
     )
     .await;
     attempt.finish(&result);
@@ -1221,29 +1227,33 @@ async fn merge_pr_for_job_past_barrier(
         // by a leased fast-forward of the target alone.
         let method =
             default_landing_method(&merge_context, &resolved_default, merge_method.clone())?;
+        // Each landing is built off-frame: held inline, the larger of the two
+        // made this block's poll frame the deepest on the merge path.
         let landed = match approval_enrollment.as_deref() {
             Some(enrollment_id) => {
                 ceremony_started = true;
-                let (landed, notice) = super::default_landing::land_on_default_with_approval(
-                    orch,
-                    job_id,
-                    &merge_context,
-                    &method,
-                    super::default_landing::ApprovalGate {
-                        db: &db,
-                        enrollment_id,
-                        description: mr_description.clone(),
-                        attempt: MergeAttemptJournal {
-                            attempt_id: &attempt_id,
-                            project_id: &journal_project_id,
-                            merge_request_id: Some(&journal_merge_request_id),
-                            job_id,
-                            target_ref: &journal_target_ref,
-                            source_ref: &journal_source_ref,
-                            policy_json: &stored_policy,
+                let (landed, notice) = cairn_platform::stack::off_frame(|| {
+                    super::default_landing::land_on_default_with_approval(
+                        orch,
+                        job_id,
+                        &merge_context,
+                        &method,
+                        super::default_landing::ApprovalGate {
+                            db: &db,
+                            enrollment_id,
+                            description: mr_description.clone(),
+                            attempt: MergeAttemptJournal {
+                                attempt_id: &attempt_id,
+                                project_id: &journal_project_id,
+                                merge_request_id: Some(&journal_merge_request_id),
+                                job_id,
+                                target_ref: &journal_target_ref,
+                                source_ref: &journal_source_ref,
+                                policy_json: &stored_policy,
+                            },
                         },
-                    },
-                )
+                    )
+                })
                 .await?;
                 if let Some(notice) = notice {
                     config_notice = merge_journal_detail(&[config_notice.as_deref(), Some(&notice)]);
@@ -1251,22 +1261,26 @@ async fn merge_pr_for_job_past_barrier(
                 landed
             }
             None => {
-                super::default_landing::land_on_default(
-                    orch,
+                let subject = super::context::LandingSubject::from(&merge_context);
+                let journal = MergeAttemptJournal {
+                    attempt_id: &attempt_id,
+                    project_id: &journal_project_id,
+                    merge_request_id: Some(&journal_merge_request_id),
                     job_id,
-                    &super::context::LandingSubject::from(&merge_context),
-                    &method,
-                    verified_head.as_deref(),
-                    &MergeAttemptJournal {
-                        attempt_id: &attempt_id,
-                        project_id: &journal_project_id,
-                        merge_request_id: Some(&journal_merge_request_id),
+                    target_ref: &journal_target_ref,
+                    source_ref: &journal_source_ref,
+                    policy_json: &stored_policy,
+                };
+                cairn_platform::stack::off_frame(|| {
+                    super::default_landing::land_on_default(
+                        orch,
                         job_id,
-                        target_ref: &journal_target_ref,
-                        source_ref: &journal_source_ref,
-                        policy_json: &stored_policy,
-                    },
-                )
+                        &subject,
+                        &method,
+                        verified_head.as_deref(),
+                        &journal,
+                    )
+                })
                 .await?
             }
         };
