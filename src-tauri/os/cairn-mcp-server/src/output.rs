@@ -280,13 +280,226 @@ fn transport_error_message(outcome: &CallbackOutcome, callback_url: &str, tool: 
     )
 }
 
-fn callback_transport_error_result(
+/// Whether a failed callback provably never left this process: its HTTP
+/// client could not be built, or its connection was never established. No
+/// other class proves the host did not receive the request; a timeout, a
+/// reset, or an HTTP error may all follow work the host began.
+fn proven_not_sent(failure: Option<&CallbackFailure>) -> bool {
+    matches!(
+        failure,
+        Some(CallbackFailure {
+            kind: CallbackFailureKind::Connect | CallbackFailureKind::ClientBuild,
+            ..
+        })
+    )
+}
+
+/// The most recovery reads a failed write names; the rest are counted.
+const MAX_RECOVERY_READS: usize = 8;
+
+/// The longest target a recovery read names. A longer one is counted as
+/// omitted rather than cut, since a truncated address reads something else;
+/// together with [`MAX_RECOVERY_READS`] this bounds the verdict well inside
+/// [`MAX_RESULT_BYTES`].
+const MAX_RECOVERY_TARGET_BYTES: usize = 512;
+
+/// Segments whose child is one object in a collection an agent can list, so a
+/// create there is checked both at the object and in its collection.
+const LISTED_COLLECTIONS: [&str; 3] = ["terminal", "tasks", "questions"];
+
+/// The node a canonical or home-relative target belongs to, when it names one.
+fn owning_node(target: &str) -> Option<String> {
+    if target == "cairn:~" || target.starts_with("cairn:~/") {
+        return Some("cairn:~".to_string());
+    }
+    let rest = target.strip_prefix("cairn://p/")?;
+    let segments: Vec<&str> = rest.split('/').collect();
+    match segments.as_slice() {
+        [project, issue, exec, node, ..]
+            if issue.parse::<u64>().is_ok() && exec.parse::<u64>().is_ok() =>
+        {
+            Some(format!("cairn://p/{project}/{issue}/{exec}/{node}"))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the node's branch has landed in its base: the store's ancestry.
+fn landing_evidence(node: &str) -> String {
+    match node
+        .strip_prefix("cairn://p/")
+        .and_then(|rest| rest.split('/').next())
+    {
+        Some(project) => format!("cairn://p/{project}/vcs/ancestry?to={node}"),
+        None => "cairn:@/vcs/ancestry".to_string(),
+    }
+}
+
+/// The bounded reads that establish what a write whose answer was lost did,
+/// chosen per target from the changes it submitted: the exact resource it
+/// touched (and the listing it joins), a merge's pull request, node and
+/// landing ancestry, and the branch's log and diff for file edits. Returns the
+/// reads in submission order, deduplicated, and how many were left out.
+pub fn write_recovery_reads(submitted: &serde_json::Value) -> (Vec<String>, usize) {
+    let mut reads: Vec<String> = Vec::new();
+    let mut oversized = 0;
+    let mut push = |read: String| {
+        if read.len() > MAX_RECOVERY_TARGET_BYTES {
+            oversized += 1;
+        } else if !reads.contains(&read) {
+            reads.push(read);
+        }
+    };
+    let changes = submitted
+        .get("changes")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for change in changes {
+        let Some(target) = change.get("target").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        // A write's query keys are not a read's: observe the bare address.
+        let target = target.split(['?', '#']).next().unwrap_or(target);
+        if target.starts_with("file:") {
+            push("cairn:@/vcs/log?limit=5".to_string());
+            push("cairn:@/vcs/diff".to_string());
+            // A path outside the worktree is in no commit; read it directly.
+            if target.starts_with("file:/") {
+                push(target.to_string());
+            }
+            continue;
+        }
+        push(target.to_string());
+        let mode = change.get("mode").and_then(serde_json::Value::as_str);
+        let action = change
+            .pointer("/payload/action")
+            .and_then(serde_json::Value::as_str);
+        if mode == Some("patch") && action == Some("merge") {
+            if let Some(node) = owning_node(target) {
+                push(landing_evidence(&node));
+                push(node);
+            }
+            continue;
+        }
+        if let Some((collection, _)) = target.rsplit_once('/') {
+            let parent = collection
+                .rsplit(['/', '~', '@'])
+                .next()
+                .unwrap_or_default();
+            if LISTED_COLLECTIONS.contains(&parent) {
+                push(collection.to_string());
+            }
+        }
+    }
+    let omitted = reads.len().saturating_sub(MAX_RECOVERY_READS) + oversized;
+    reads.truncate(MAX_RECOVERY_READS);
+    (reads, omitted)
+}
+
+/// What a `write` whose callback failed may have done, and how to find out.
+/// Only a provably unsent request may be reissued; any other failure may have
+/// followed effects the host applied, so the answer forbids a repeat until the
+/// recovery reads settle it, and never treats an absent item or a matching
+/// commit subject alone as proof either way.
+pub fn write_transport_verdict(
+    failure: Option<&CallbackFailure>,
+    submitted: &serde_json::Value,
+) -> String {
+    if proven_not_sent(failure) {
+        return "Not sent. The request never reached the host, so nothing this write asked for was done. Reissue it.".to_string();
+    }
+    let mut verdict = "Effect unknown. The host may have applied some, all, or none of this write before its answer was lost, and may still be applying it. Do not repeat this write until the recovery reads establish its outcome.".to_string();
+    let (reads, omitted) = write_recovery_reads(submitted);
+    if !reads.is_empty() {
+        verdict.push_str(&format!(
+            "\nrecovery: read({{paths:{}}})",
+            serde_json::to_string(&reads).unwrap_or_default()
+        ));
+    }
+    if omitted > 0 {
+        verdict.push_str(&format!(
+            "\nAlso read the {omitted} other target(s) this write named, as above."
+        ));
+    }
+    verdict.push_str("\nCompare what they show with what this write asked for, then send only the changes that are still missing. An absent item is not proof the write did not apply, because it may still be landing: read again before concluding that.");
+    let subject = submitted
+        .get("commit_msg")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|message| message.lines().next())
+        .filter(|subject| !subject.trim().is_empty() && subject.trim() != "^");
+    let edits_files = reads.iter().any(|read| read.starts_with("cairn:@/vcs/"));
+    if let (Some(subject), true) = (subject, edits_files) {
+        verdict.push_str(&format!(
+            " A commit whose subject matches `{}` is not proof by itself either: confirm its diff carries these edits.",
+            truncate_chars(subject, 120)
+        ));
+    }
+    verdict
+}
+
+/// A `write` callback that delivered no host answer, as a tool error carrying
+/// the transport detail and [`write_transport_verdict`].
+fn write_transport_error_result(
     outcome: &CallbackOutcome,
     callback_url: &str,
     tool: &str,
+    submitted: &serde_json::Value,
 ) -> CallToolResult {
-    let message = transport_error_message(outcome, callback_url, tool);
-    CallToolResult::error(vec![ContentBlock::text(cap_text_result(&message, 0))])
+    let verdict = write_transport_verdict(outcome.failure.as_ref(), submitted);
+    CallToolResult::error(vec![ContentBlock::text(failure_with_verdict(
+        outcome,
+        callback_url,
+        tool,
+        &verdict,
+    ))])
+}
+
+/// A transport failure and its verdict within [`MAX_RESULT_BYTES`], the
+/// verdict whole. The diagnostic gets what the verdict leaves and is cut
+/// with a note, never with [`cap_text_result`]'s footer: an instruction to
+/// call again, after a failure whose verdict forbids a repeat, would undo it.
+fn failure_with_verdict(
+    outcome: &CallbackOutcome,
+    callback_url: &str,
+    tool: &str,
+    verdict: &str,
+) -> String {
+    const CUT_NOTE_RESERVE: usize = 64;
+    let mut shown = outcome.clone();
+    shown.result.clear();
+    let frame = transport_error_message(&shown, callback_url, tool);
+    let budget = MAX_RESULT_BYTES
+        .saturating_sub(frame.len() + "\nverdict: ".len() + verdict.len() + CUT_NOTE_RESERVE);
+    shown.result = if outcome.result.len() <= budget {
+        outcome.result.clone()
+    } else {
+        let mut end = budget;
+        while !outcome.result.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!(
+            "{} [diagnostic cut: {end} of {} bytes shown]",
+            &outcome.result[..end],
+            outcome.result.len()
+        )
+    };
+    format!(
+        "{}\nverdict: {verdict}",
+        transport_error_message(&shown, callback_url, tool)
+    )
+}
+
+/// A `read` callback that delivered no host answer: the transport detail and
+/// the verdict that it is safe to observe again. It claims nothing about the
+/// host's side of the call, which the transport failure cannot prove stopped.
+pub fn read_transport_error_text(outcome: &CallbackOutcome, callback_url: &str) -> String {
+    failure_with_verdict(
+        outcome,
+        callback_url,
+        "read",
+        "No result was delivered for this read. A read observes and changes nothing, so retrying it is safe.",
+    )
 }
 
 /// A `run` callback that delivered no host answer, as a tool error carrying
@@ -355,13 +568,16 @@ pub fn refusal_class(result: &CallToolResult) -> Option<cairn_common::protocol::
     serde_json::from_value(class.clone()).ok()
 }
 
+/// A `write` callback's outcome as a tool result. `submitted` is the change
+/// payload that was sent, from which a lost answer's recovery reads are drawn.
 pub fn change_callback_result(
     outcome: CallbackOutcome,
     callback_url: &str,
     tool: &str,
+    submitted: &serde_json::Value,
 ) -> CallToolResult {
     if !outcome.transport_ok {
-        return callback_transport_error_result(&outcome, callback_url, tool);
+        return write_transport_error_result(&outcome, callback_url, tool, submitted);
     }
     if let Some(class) = outcome.refusal {
         return refused_callback_result(outcome, class);
@@ -631,26 +847,296 @@ mod tests {
     #[test]
     fn test_change_transport_failure_becomes_tool_error() {
         let outcome = CallbackOutcome {
-            result: "Error calling Tauri: request: connection refused".to_string(),
+            result: "Error calling Tauri: timeout: operation timed out [after 195.0s; x]"
+                .to_string(),
             transport_ok: false,
-            failure: Some(failure(CallbackFailureKind::Request, 1)),
+            failure: Some(failure(CallbackFailureKind::Timeout, 195)),
             ..Default::default()
         };
+        let submitted = serde_json::json!({
+            "changes": [{"target": "cairn://p/CAIRN/1/messages", "mode": "append"}]
+        });
 
         let result = change_callback_result(
             outcome,
             "http://user:secret@127.0.0.1:3847/api/mcp?token=secret",
             "write",
+            &submitted,
         );
 
         assert!(result.is_error.unwrap_or(false));
         let text = get_text(&result);
         assert!(text.contains("MCP callback transport failed"));
         assert!(text.contains("tool: write"));
-        assert!(text.contains("class: request"));
+        assert!(text.contains("class: timeout"));
+        assert!(text.contains("[after 195.0s"), "{text}");
         assert!(text.contains("http://127.0.0.1:3847/api/mcp"));
         assert!(!text.contains("user:secret"));
         assert!(!text.contains("token=secret"));
+        assert!(
+            text.contains("verdict: Effect unknown.")
+                && text.contains(
+                    "Do not repeat this write until the recovery reads establish its outcome."
+                ),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"recovery: read({paths:["cairn://p/CAIRN/1/messages"]})"#),
+            "{text}"
+        );
+    }
+
+    /// Only a request that provably never left may be reissued; every class
+    /// that could follow host-side work is answered as unknown, never as
+    /// not-sent, and forbids a repeat.
+    #[test]
+    fn only_a_proven_pre_send_failure_says_the_write_was_not_sent() {
+        use CallbackFailureKind::*;
+        let submitted = serde_json::json!({
+            "changes": [{"target": "cairn:~/tasks", "mode": "append"}]
+        });
+        for kind in [ClientBuild, Connect] {
+            let verdict = write_transport_verdict(Some(&failure(kind, 0)), &submitted);
+            assert!(verdict.starts_with("Not sent."), "{kind:?}: {verdict}");
+            assert!(!verdict.contains("recovery:"), "{kind:?}: {verdict}");
+        }
+        let unknown = [
+            Some(failure(Timeout, 195)),
+            Some(failure(Reset, 1)),
+            Some(failure(RequestBody, 0)),
+            Some(failure(Request, 0)),
+            Some(failure(HttpStatus(504), 240)),
+            Some(failure(HttpStatus(500), 0)),
+            Some(failure(ResponseBody, 30)),
+            Some(failure(ResponseParse, 30)),
+            None,
+        ];
+        for failure in unknown {
+            let verdict = write_transport_verdict(failure.as_ref(), &submitted);
+            assert!(
+                verdict.starts_with("Effect unknown.")
+                    && verdict.contains("Do not repeat this write")
+                    && !verdict.contains("Not sent")
+                    && verdict.contains(r#"read({paths:["cairn:~/tasks"]})"#),
+                "{failure:?}: {verdict}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_reads_follow_each_target_class() {
+        let reads = |changes: serde_json::Value| {
+            write_recovery_reads(&serde_json::json!({ "changes": changes })).0
+        };
+        // An append or create reads back its exact resource or collection.
+        assert_eq!(
+            reads(serde_json::json!([
+                {"target": "cairn://p/CAIRN/messages", "mode": "append"},
+                {"target": "cairn:~/tasks", "mode": "append"},
+                {"target": "cairn:~/questions", "mode": "append"},
+                {"target": "cairn:~/create-pr?x=1", "mode": "create"},
+            ])),
+            [
+                "cairn://p/CAIRN/messages",
+                "cairn:~/tasks",
+                "cairn:~/questions",
+                "cairn:~/create-pr",
+            ]
+        );
+        // A known object in a listed collection reads both.
+        assert_eq!(
+            reads(serde_json::json!([
+                {"target": "cairn:~/terminal/dev", "mode": "create"},
+                {"target": "cairn://p/CAIRN/9/1/builder/tasks/explore", "mode": "patch"},
+            ])),
+            [
+                "cairn:~/terminal/dev",
+                "cairn:~/terminal",
+                "cairn://p/CAIRN/9/1/builder/tasks/explore",
+                "cairn://p/CAIRN/9/1/builder/tasks",
+            ]
+        );
+        // A merge reads its pull request, whether its branch landed, and the
+        // node, from a canonical or a home-relative target.
+        assert_eq!(
+            reads(serde_json::json!([{
+                "target": "cairn://p/CAIRN/12/1/builder/create-pr",
+                "mode": "patch",
+                "payload": {"action": "merge"}
+            }])),
+            [
+                "cairn://p/CAIRN/12/1/builder/create-pr",
+                "cairn://p/CAIRN/vcs/ancestry?to=cairn://p/CAIRN/12/1/builder",
+                "cairn://p/CAIRN/12/1/builder",
+            ]
+        );
+        assert_eq!(
+            reads(serde_json::json!([{
+                "target": "cairn:~/create-pr",
+                "mode": "patch",
+                "payload": {"action": "merge"}
+            }])),
+            ["cairn:~/create-pr", "cairn:@/vcs/ancestry", "cairn:~"]
+        );
+        // Files read the branch's log and diff once, and a path outside the
+        // worktree directly; repeats collapse.
+        assert_eq!(
+            reads(serde_json::json!([
+                {"target": "file:src/a.rs", "mode": "patch"},
+                {"target": "file:src/b.rs", "mode": "create"},
+                {"target": "file:/tmp/notes.md", "mode": "create"},
+                {"target": "cairn:~/tasks", "mode": "append"},
+                {"target": "cairn:~/tasks", "mode": "append"},
+            ])),
+            [
+                "cairn:@/vcs/log?limit=5",
+                "cairn:@/vcs/diff",
+                "file:/tmp/notes.md",
+                "cairn:~/tasks",
+            ]
+        );
+    }
+
+    #[test]
+    fn recovery_reads_are_bounded() {
+        let changes: Vec<_> = (0..12)
+            .map(|n| serde_json::json!({"target": format!("cairn:~/db/t/{n}"), "mode": "patch"}))
+            .collect();
+        let submitted = serde_json::json!({ "changes": changes });
+        let (reads, omitted) = write_recovery_reads(&submitted);
+        assert_eq!((reads.len(), omitted), (MAX_RECOVERY_READS, 4));
+        assert!(!verdict_text_invites_resubmission(
+            &write_transport_verdict(None, &submitted)
+        ));
+        let verdict =
+            write_transport_verdict(Some(&failure(CallbackFailureKind::Timeout, 9)), &submitted);
+        assert!(
+            verdict.contains("Also read the 4 other target(s)"),
+            "{verdict}"
+        );
+        // Nothing recognizable to read still forbids a repeat.
+        let bare = write_transport_verdict(None, &serde_json::Value::Null);
+        assert!(
+            bare.contains("Do not repeat") && !bare.contains("recovery:"),
+            "{bare}"
+        );
+    }
+
+    fn verdict_text_invites_resubmission(text: &str) -> bool {
+        text.contains("offset=") || text.contains("Call again")
+    }
+
+    /// However long the diagnostic or the targets, the no-repeat verdict
+    /// arrives whole within the delivery budget, and nothing invites the
+    /// write to be sent again.
+    #[test]
+    fn the_no_repeat_verdict_survives_an_oversized_failure() {
+        let huge_diagnostic = CallbackOutcome {
+            result: format!(
+                "Cairn's MCP callback gateway returned HTTP 502. {}",
+                "x\n".repeat(40_000)
+            ),
+            failure: Some(failure(CallbackFailureKind::HttpStatus(502), 60)),
+            ..Default::default()
+        };
+        let changes: Vec<_> = (0..12)
+            .map(|n| {
+                let long = "y".repeat(if n % 2 == 0 { 400 } else { 5_000 });
+                serde_json::json!({"target": format!("cairn:~/db/t/{n}{long}"), "mode": "patch"})
+            })
+            .collect();
+        let long_targets = serde_json::json!({ "changes": changes });
+        for (outcome, submitted) in [
+            (
+                huge_diagnostic.clone(),
+                serde_json::json!({"changes": [{"target": "cairn:~/tasks", "mode": "append"}]}),
+            ),
+            (huge_diagnostic, long_targets.clone()),
+            (
+                CallbackOutcome {
+                    failure: Some(failure(CallbackFailureKind::Timeout, 195)),
+                    ..Default::default()
+                },
+                long_targets,
+            ),
+        ] {
+            let result = change_callback_result(
+                outcome,
+                "http://127.0.0.1:3847/api/mcp",
+                "write",
+                &submitted,
+            );
+            let text = get_text(&result);
+            assert!(text.len() <= MAX_RESULT_BYTES, "{} bytes", text.len());
+            assert!(
+                text.contains(
+                    "Do not repeat this write until the recovery reads establish its outcome."
+                ) && text.contains("An absent item is not proof"),
+                "{text}"
+            );
+            assert!(!verdict_text_invites_resubmission(text), "{text}");
+        }
+        let read = read_transport_error_text(
+            &CallbackOutcome {
+                result: "z\n".repeat(40_000),
+                failure: Some(failure(CallbackFailureKind::Reset, 3)),
+                ..Default::default()
+            },
+            "http://127.0.0.1:3847/api/mcp",
+        );
+        assert!(read.len() <= MAX_RESULT_BYTES && read.contains("retrying it is safe"));
+        assert!(
+            read.contains("[diagnostic cut:") && !read.contains("offset="),
+            "{read}"
+        );
+    }
+
+    /// A committing file write names its subject, and says a match alone is
+    /// not proof; a resource-only write never mentions a commit.
+    #[test]
+    fn a_matching_commit_subject_is_not_proof() {
+        let timeout = failure(CallbackFailureKind::Timeout, 195);
+        let files = serde_json::json!({
+            "changes": [{"target": "file:src/a.rs", "mode": "patch"}],
+            "commit_msg": "tighten parser\n\nbody"
+        });
+        let verdict = write_transport_verdict(Some(&timeout), &files);
+        assert!(
+            verdict.contains("`tighten parser` is not proof by itself")
+                && verdict.contains("An absent item is not proof"),
+            "{verdict}"
+        );
+        let amend = serde_json::json!({
+            "changes": [{"target": "file:src/a.rs", "mode": "patch"}],
+            "commit_msg": "^"
+        });
+        assert!(!write_transport_verdict(Some(&timeout), &amend).contains("subject"));
+        let resource = serde_json::json!({
+            "changes": [{"target": "cairn:~/tasks", "mode": "append"}],
+            "commit_msg": "tighten parser"
+        });
+        assert!(!write_transport_verdict(Some(&timeout), &resource).contains("subject"));
+    }
+
+    #[test]
+    fn a_lost_read_is_safe_to_retry_and_claims_no_cancellation() {
+        let outcome = CallbackOutcome {
+            result: "Error calling Tauri: reset: closed [after 3.0s; x]".to_string(),
+            failure: Some(failure(CallbackFailureKind::Reset, 3)),
+            ..Default::default()
+        };
+        let text = read_transport_error_text(&outcome, "http://u:p@127.0.0.1:3847/api/mcp?t=s");
+        assert!(
+            text.contains("tool: read") && text.contains("class: reset"),
+            "{text}"
+        );
+        assert!(text.contains("[after 3.0s"), "{text}");
+        assert!(
+            text.contains("No result was delivered") && text.contains("retrying it is safe"),
+            "{text}"
+        );
+        assert!(!text.contains("cancel"), "{text}");
+        assert!(!text.contains("u:p") && !text.contains("t=s"), "{text}");
     }
 
     /// A refused write is an error carrying its class, even when the refusal's
@@ -663,7 +1149,12 @@ mod tests {
             refusal: Some(cairn_common::protocol::RefusalClass::JobEnded),
             ..Default::default()
         };
-        let result = change_callback_result(outcome, "http://127.0.0.1:3847/api/mcp", "write");
+        let result = change_callback_result(
+            outcome,
+            "http://127.0.0.1:3847/api/mcp",
+            "write",
+            &serde_json::Value::Null,
+        );
         assert!(result.is_error.unwrap_or(false));
         assert_eq!(get_text(&result), "This run is no longer served.");
         assert_eq!(
@@ -679,6 +1170,7 @@ mod tests {
             },
             "http://127.0.0.1:3847/api/mcp",
             "write",
+            &serde_json::Value::Null,
         );
         assert_eq!(refusal_class(&served), None);
     }
@@ -705,7 +1197,12 @@ mod tests {
             ..Default::default()
         };
 
-        let result = change_callback_result(outcome, "http://127.0.0.1:3847/api/mcp", "write");
+        let result = change_callback_result(
+            outcome,
+            "http://127.0.0.1:3847/api/mcp",
+            "write",
+            &serde_json::Value::Null,
+        );
 
         assert!(result.is_error.unwrap_or(false));
         let text = get_text(&result);
@@ -733,7 +1230,12 @@ mod tests {
             ..Default::default()
         };
 
-        let result = change_callback_result(outcome, "http://127.0.0.1:3847/api/mcp", "write");
+        let result = change_callback_result(
+            outcome,
+            "http://127.0.0.1:3847/api/mcp",
+            "write",
+            &serde_json::Value::Null,
+        );
 
         assert!(result.is_error.unwrap_or(false));
         let text = get_text(&result);
@@ -767,7 +1269,12 @@ mod tests {
             ..Default::default()
         };
 
-        let result = change_callback_result(outcome, "http://127.0.0.1:3847/api/mcp", "write");
+        let result = change_callback_result(
+            outcome,
+            "http://127.0.0.1:3847/api/mcp",
+            "write",
+            &serde_json::Value::Null,
+        );
 
         assert!(result.is_error.unwrap_or(false));
         let text = get_text(&result);
@@ -794,7 +1301,12 @@ mod tests {
             ..Default::default()
         };
 
-        let result = change_callback_result(outcome, "http://127.0.0.1:3847/api/mcp", "write");
+        let result = change_callback_result(
+            outcome,
+            "http://127.0.0.1:3847/api/mcp",
+            "write",
+            &serde_json::Value::Null,
+        );
 
         assert!(!result.is_error.unwrap_or(false));
         assert!(get_text(&result).contains("committed"));

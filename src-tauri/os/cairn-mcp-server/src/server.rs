@@ -31,8 +31,8 @@ use cairn_uri::classify_uri;
 
 use crate::heartbeat::{with_heartbeat, HEARTBEAT_INTERVAL};
 use crate::output::{
-    assemble_reminders, change_callback_result, redact_command, run_transport_error_result,
-    tool_result_blocks, CallbackOutcome,
+    assemble_reminders, change_callback_result, read_transport_error_text, redact_command,
+    run_transport_error_result, tool_result_blocks, CallbackOutcome,
 };
 use crate::schemas::{validate_raw_run_input, ChangeInput, RawRunInput, ReadFileInput};
 use crate::sink::{CallbackSink, RequestCaller};
@@ -219,6 +219,7 @@ Notes: `atomic` defaults to false: matching items apply, failed items are report
             outcome,
             self.sink.describe(),
             "write",
+            &request.payload,
         ))
     }
 
@@ -269,6 +270,13 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
         tracing::info!("read called: {} paths", input.paths.len());
 
         let outcome = self.read_batch(&input, thread_id, standalone_cli).await;
+        // Before any fallback that shows the raw text: a read whose answer
+        // was lost is an error, never a successful read of the failure text.
+        if !outcome.transport_ok {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                read_transport_error_text(&outcome, self.sink.describe()),
+            )]));
+        }
         if let Some(class) = outcome.refusal {
             return Ok(crate::output::refused_callback_result(outcome, class));
         }
@@ -278,7 +286,7 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
         let envelope = match serde_json::from_str::<ReadBatchEnvelope>(&outcome.result) {
             Ok(envelope) => envelope,
             Err(_) => {
-                // Transport/parse failure: surface the raw result as text.
+                // A delivered answer that is not an envelope: show it as text.
                 return Ok(CallToolResult::success(vec![ContentBlock::text(
                     outcome.result,
                 )]));
@@ -354,6 +362,9 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
             paths: vec![target.to_string()],
         };
         let outcome = self.read_batch(&input, None, true).await;
+        if !outcome.transport_ok {
+            return Err(read_transport_error_text(&outcome, self.sink.describe()));
+        }
         match serde_json::from_str::<ReadBatchEnvelope>(&outcome.result) {
             Ok(envelope) => Ok(envelope),
             Err(_) => Err(outcome.result),
@@ -1272,6 +1283,122 @@ mod tests {
                 .1
                 .is_empty()
         );
+    }
+
+    fn lost_answer(kind: crate::output::CallbackFailureKind, elapsed_secs: u64) -> CallbackOutcome {
+        CallbackOutcome {
+            result: format!(
+                "Error calling Tauri: {}: cause [after {elapsed_secs}.0s; x]",
+                kind.word()
+            ),
+            failure: Some(crate::output::CallbackFailure {
+                kind,
+                elapsed: std::time::Duration::from_secs(elapsed_secs),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn server_over(sink: Arc<RecordingSink>) -> CairnMcpServer {
+        CairnMcpServer::new(
+            sink,
+            Caller::Fixed {
+                run_id: Some("run-1".to_string()),
+                cwd: "/test/path".to_string(),
+            },
+        )
+    }
+
+    /// A lost read answer used to come back as a SUCCESSFUL read whose text
+    /// was the transport string, because the envelope parse fell back to raw
+    /// text. Transport failure is checked first, on the tool and the shell's
+    /// envelope path alike; a delivered non-envelope answer still shows as
+    /// text.
+    #[tokio::test]
+    async fn a_lost_read_answer_is_an_error_never_a_successful_read() {
+        use crate::output::CallbackFailureKind::Timeout;
+        let mcp = server_over(RecordingSink::answering(lost_answer(Timeout, 195)));
+        let input = || ReadFileInput {
+            paths: vec!["cairn:~/tasks".to_string()],
+        };
+        let result = mcp
+            .read(
+                Parameters(input()),
+                rmcp::model::RequestMetaObject::default(),
+            )
+            .await
+            .expect("read result");
+        assert!(result.is_error.unwrap_or(false));
+        let text = get_text(&result);
+        assert!(
+            text.contains("class: timeout") && text.contains("retrying it is safe"),
+            "{text}"
+        );
+        assert!(mcp
+            .read_cli(input())
+            .await
+            .unwrap()
+            .is_error
+            .unwrap_or(false));
+        let envelope = mcp.read_envelope("cairn:~/tasks").await;
+        assert!(
+            envelope
+                .as_ref()
+                .is_err_and(|text| text.contains("No result was delivered")),
+            "{envelope:?}"
+        );
+
+        let malformed = server_over(RecordingSink::answering(CallbackOutcome {
+            result: "not an envelope".to_string(),
+            transport_ok: true,
+            ..Default::default()
+        }));
+        let result = malformed
+            .read(
+                Parameters(input()),
+                rmcp::model::RequestMetaObject::default(),
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+        assert_eq!(get_text(&result), "not an envelope");
+        assert_eq!(
+            malformed.read_envelope("cairn:~/tasks").await.unwrap_err(),
+            "not an envelope"
+        );
+    }
+
+    /// A write whose answer was lost forbids its own repeat and names the
+    /// reads that settle it, drawn from the targets it sent.
+    #[tokio::test]
+    async fn a_lost_write_answer_names_its_recovery_reads() {
+        use crate::output::CallbackFailureKind::Reset;
+        let mcp = server_over(RecordingSink::answering(lost_answer(Reset, 30)));
+        let change = serde_json::from_value::<ChangeInput>(serde_json::json!({
+            "changes": [
+                {"target": "cairn:~/terminal/dev", "mode": "create", "payload": {"command": "x"}},
+                {"target": "file:src/a.rs", "mode": "create", "payload": {"content": "x"}}
+            ],
+            "commit_msg": "add a"
+        }))
+        .expect("valid ChangeInput");
+        let result = mcp
+            .write(
+                Parameters(change),
+                rmcp::model::RequestMetaObject::default(),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error.unwrap_or(false));
+        let text = get_text(&result);
+        assert!(text.contains("Do not repeat this write"), "{text}");
+        assert!(
+            text.contains(
+                r#"read({paths:["cairn:~/terminal/dev","cairn:~/terminal","cairn:@/vcs/log?limit=5","cairn:@/vcs/diff"]})"#
+            ),
+            "{text}"
+        );
+        assert!(text.contains("`add a` is not proof"), "{text}");
     }
 
     async fn run_through_failure(
