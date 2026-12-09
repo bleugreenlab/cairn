@@ -2824,6 +2824,18 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
             )
             .await;
         }
+        // An edge whose request is gone, and the payload only it held. Age
+        // plays no part in this rule.
+        Eviction::UnownedCheckTransports => db
+            .execute_script(
+                "INSERT INTO check_transport_payloads (project_id, digest, byte_len, created_at_ms, payload_json)
+                     VALUES ('p', 'orphan', 2, 1, '[]');
+                 INSERT INTO check_transport_pins (project_id, digest, attached_at_ms) VALUES ('p', 'orphan', 1);
+                 INSERT INTO check_transport_owners (project_id, owner_kind, owner_id, slot, digest)
+                     VALUES ('p', 'request', 'gone', 0, 'orphan');",
+            )
+            .await
+            .unwrap(),
         Eviction::AdHocCommandProfiles => db
             .execute(
                 "INSERT INTO command_resource_profiles (identity_version, command_identity, executor_class, os, arch, toolchain_fingerprint, sample_count, updated_at_unix_ms, confidence_millis)

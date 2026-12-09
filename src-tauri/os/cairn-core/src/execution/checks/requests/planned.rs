@@ -6,6 +6,7 @@ use super::super::{
 use super::*;
 use cairn_common::executor_protocol::{CellOwnerRef, MutationPolicy};
 use cairn_common::wire_vocabulary::CellPriority;
+use cairn_db::storage::check_transports::{self, TransportPayload, TransportReadError};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,12 +40,20 @@ struct Snapshot {
     #[serde(skip)]
     run_context: Option<crate::mcp::handlers::RunContext>,
     // Only the three content transports are data. Launch credentials are
-    // reacquired from the runner's environment, never journaled. Absent once
-    // the request settles ([`SETTLED_CONTEXT`]): a settled request never
+    // reacquired from the runner's environment, never journaled.
+    //
+    // The row stores `transport_ref`, the digest naming the exact bytes in
+    // `check_transport_payloads`, held by this request's owner edge (cairn-db
+    // `storage::check_transports`), so a row update logs no bundle. `transport`
+    // is the pairs in memory, never written: a row filed before cairn/8783
+    // carries them inline and launches from them as they are. Both are absent
+    // once the request settles ([`SETTLED_CONTEXT`]): a settled request never
     // launches again, and the cell request it still rebuilds for its fold
     // publication reads ids, repository and project, never an item's env.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     transport: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transport_ref: Option<String>,
     phase: WriteLanePhase,
 }
 
@@ -60,7 +69,11 @@ impl Snapshot {
             }
         }
     }
-    fn capture(request: &PlannedCheckRequest, phase: WriteLanePhase) -> Result<Self, String> {
+    /// The snapshot a filing stores, and the payload its reference names.
+    fn capture(
+        request: &PlannedCheckRequest,
+        phase: WriteLanePhase,
+    ) -> Result<(Self, TransportPayload), String> {
         if request.on_complete.is_some()
             || request.seat != crate::fleet::seat::CheckSeat::Ordinary
             || request.publication.is_some()
@@ -80,7 +93,19 @@ impl Snapshot {
         {
             return Err("cadence request and recording coordinates disagree".into());
         }
-        Ok(Self {
+        let transport: Vec<(String, String)> = request
+            .item
+            .env
+            .iter()
+            .filter(|(name, _)| {
+                super::super::CHECK_CONTENT_TRANSPORTS
+                    .iter()
+                    .any(|(content, _)| name == content)
+            })
+            .cloned()
+            .collect();
+        let payload = TransportPayload::encode(&transport);
+        let snapshot = Self {
             project_id: request.project_id.clone(),
             project_key: request
                 .owner
@@ -96,25 +121,46 @@ impl Snapshot {
             item: request.item.clone(),
             run_context: request.run_context.clone(),
             phase,
-            transport: request
-                .item
-                .env
-                .iter()
-                .filter(|(name, _)| {
-                    super::super::CHECK_CONTENT_TRANSPORTS
-                        .iter()
-                        .any(|(content, _)| name == content)
-                })
-                .cloned()
-                .collect(),
-        })
+            transport_ref: Some(payload.digest().to_string()),
+            transport,
+        };
+        Ok((snapshot, payload))
     }
 
-    fn restore(&self, orch: &Orchestrator, id: &str) -> PlannedCheckRequest {
+    /// Whether the stored snapshot still holds a launch transport, by
+    /// reference or inline. A settled request has released it.
+    fn holds_transport(&self) -> bool {
+        self.transport_ref.is_some() || !self.transport.is_empty()
+    }
+
+    /// The pairs this request launches with: the stored bytes its reference
+    /// names, read back exactly, or a pre-reference row's inline pairs. Never
+    /// recomputed from the checkout or configuration, and never empty in
+    /// place of a reference that cannot be read.
+    ///
+    /// `project_id` is the row's scalar column, the identity the owner edge
+    /// was attached under, never the serialized one.
+    async fn launch_transport(
+        &self,
+        db: &LocalDb,
+        project_id: &str,
+    ) -> Result<Vec<(String, String)>, TransportReadError> {
+        match &self.transport_ref {
+            Some(digest) => check_transports::load(db, project_id, digest).await,
+            None => Ok(self.transport.clone()),
+        }
+    }
+
+    fn restore(
+        &self,
+        orch: &Orchestrator,
+        id: &str,
+        transport: Vec<(String, String)>,
+    ) -> PlannedCheckRequest {
         let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         let env = super::super::slot_check_env(jj.shell_env());
         let mut item = self.item.clone();
-        item.env = super::super::write_check_transport_env(&env, self.transport.clone());
+        item.env = super::super::write_check_transport_env(&env, transport);
         let producer = CheckProducer {
             consumer: CheckConsumer::Write,
             consumer_ref: id.to_string(),
@@ -149,7 +195,9 @@ impl Snapshot {
         id: &str,
         identity: &(String, String),
     ) -> cairn_common::executor_protocol::CellRequest {
-        let request = self.restore(orch, id);
+        // The cell request carries the slot's environment and no item's, so
+        // it needs no transport: a settled request has none to give.
+        let request = self.restore(orch, id, Vec::new());
         let selector = request.item.executor.clone();
         let platforms = request.item.verdict_platforms.clone();
         let avoid = request.item.avoid_executor_ids.clone();
@@ -251,16 +299,19 @@ struct Fold {
     withheld: Vec<String>,
 }
 
-/// A write request's `context_json` as its settling write leaves it.
+/// A write request's `context_json` as its settling write leaves it, in the
+/// transaction that releases its transport edge ([`check_transports::release`]).
 ///
-/// The launch transport is the request's bulk: the wave's changed-file list
-/// plus, whenever the wave plans the executor-protocol suite, the executor's
-/// base-content bundle (1.7-2.8 MB on the 11-27 database), copied into every
-/// suite's request. Nothing reads it once the request has settled. Everything
-/// else stays, because a wave still in flight replays its settled phases after
-/// a restart and reads their raw results, delta and fold.
+/// The launch transport is the wave's changed-file list plus, whenever the
+/// wave plans the executor-protocol suite, the executor's base-content bundle
+/// (1.7-2.8 MB on the 11-27 database). A request stores its digest, or on a row
+/// filed before cairn/8783 the pairs themselves; nothing reads either once the
+/// request has settled. Everything else stays, because a wave still in flight
+/// replays its settled phases after a restart and reads their raw results,
+/// delta and fold.
 pub(crate) const SETTLED_CONTEXT: &str = "CASE WHEN consumer='write' \
-     THEN json_remove(context_json,'$.write_lane.transport') ELSE context_json END";
+     THEN json_remove(context_json,'$.write_lane.transport','$.write_lane.transport_ref') \
+     ELSE context_json END";
 
 /// What a settled write request keeps once no wave of its job is undelivered:
 /// its phase, item and final recording (what `rearm_deliveries` and a legacy
@@ -269,11 +320,12 @@ pub(crate) const SETTLED_CONTEXT: &str = "CASE WHEN consumer='write' \
 /// only by a wave replay, and a delivered wave never replays; the request's
 /// answer itself is `outcome_json`.
 const RETIRED_CONTEXT: &str = "json_remove(context_json,'$.write_lane.transport',\
-     '$.returned.results','$.returned.delta','$.fold','$.terminal')";
+     '$.write_lane.transport_ref','$.returned.results','$.returned.delta','$.fold','$.terminal')";
 
 /// Whether a write request's context still holds something [`RETIRED_CONTEXT`]
 /// drops, so a retirement pass rewrites only rows it shrinks.
 const RETIRABLE: &str = "(json_type(context_json,'$.write_lane.transport') IS NOT NULL \
+     OR json_type(context_json,'$.write_lane.transport_ref') IS NOT NULL \
      OR json_type(context_json,'$.returned.results') IS NOT NULL \
      OR json_type(context_json,'$.returned.delta') IS NOT NULL \
      OR json_type(context_json,'$.fold') IS NOT NULL \
@@ -354,25 +406,47 @@ pub(crate) async fn compact_settled_backlog(orch: Orchestrator) {
 
 /// One backlog write: each settled write request among `rowids` keeps what
 /// [`RETIRED_CONTEXT`] keeps when its job has no undelivered wave, and what
-/// [`SETTLED_CONTEXT`] keeps while one could still replay it.
+/// [`SETTLED_CONTEXT`] keeps while one could still replay it. A settled request
+/// released its transport as it settled; one that reaches this write holding
+/// an edge anyway releases it here, with the reference.
 async fn compact_settled_rows(db: &LocalDb, rowids: &[i64]) -> Result<u64, String> {
     let list = rowids
         .iter()
         .map(i64::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    db.execute(
-        format!(
-            "UPDATE check_requests SET context_json=CASE
-                 WHEN EXISTS(SELECT 1 FROM write_check_waves w
-                              WHERE w.job_id=check_requests.subject_job_id AND w.delivered=0)
-                 THEN json_remove(context_json,'$.write_lane.transport')
-                 ELSE {RETIRED_CONTEXT} END
-              WHERE rowid IN ({list}) AND consumer='write' AND state IN {SETTLED_STATES}
-                AND {RETIRABLE}"
-        ),
-        (),
-    )
+    let matched = format!(
+        "rowid IN ({list}) AND consumer='write' AND state IN {SETTLED_STATES} AND {RETIRABLE}"
+    );
+    db.write(move |conn| {
+        let matched = matched.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(&format!("SELECT rowid FROM check_requests WHERE {matched}"), ())
+                .await?;
+            let mut settled = Vec::new();
+            while let Some(row) = rows.next().await? {
+                settled.push(row.i64(0)?);
+            }
+            drop(rows);
+            if settled.is_empty() {
+                return Ok(0);
+            }
+            check_transports::release_owner_rows(conn, "check_requests", &settled).await?;
+            Ok(conn.execute(
+                &format!(
+                    "UPDATE check_requests SET context_json=CASE
+                         WHEN EXISTS(SELECT 1 FROM write_check_waves w
+                                      WHERE w.job_id=check_requests.subject_job_id AND w.delivered=0)
+                         THEN json_remove(context_json,'$.write_lane.transport','$.write_lane.transport_ref')
+                         ELSE {RETIRED_CONTEXT} END
+                      WHERE {matched}"
+                ),
+                (),
+            )
+            .await?)
+        })
+    })
     .await
     .map_err(|error| error.to_string())
 }
@@ -587,7 +661,7 @@ pub(super) async fn file(
     request: PlannedCheckRequest,
     phase: WriteLanePhase,
 ) -> Result<FiledRequest, String> {
-    let snapshot = Snapshot::capture(&request, phase)?;
+    let (snapshot, payload) = Snapshot::capture(&request, phase)?;
     let id = filing_id(&snapshot.project_id, &key);
     let db = request_db(orch, &snapshot.project_id).await?;
     let recording = snapshot.item.recording_plan.as_ref().unwrap();
@@ -623,7 +697,7 @@ pub(super) async fn file(
         &spec.suite,
         &Coordinate::Commit(snapshot.sealed_commit.clone()),
         Some(&id),
-        Some(&serialized),
+        Some((&serialized, &payload)),
     )
     .await?;
     if accepted.id != id {
@@ -655,6 +729,9 @@ pub(super) async fn file(
     }
     if !driving(&id) {
         let mut live = request;
+        if accepted.joined {
+            launch_as_filed(&mut live, &persisted.write_lane, &db, &spec.project_id).await?;
+        }
         live.producer = CheckProducer {
             consumer: CheckConsumer::Write,
             consumer_ref: id.clone(),
@@ -672,6 +749,29 @@ pub(super) async fn file(
         joined: accepted.joined,
         carry: None,
     })
+}
+
+/// Point a refiling's live request at the transport its row was filed with,
+/// so the live driver launches what was filed, never its own recomputation.
+/// A row that holds none (settled) leaves the live request as it is.
+async fn launch_as_filed(
+    live: &mut PlannedCheckRequest,
+    filed: &Snapshot,
+    db: &LocalDb,
+    project_id: &str,
+) -> Result<(), String> {
+    if !filed.holds_transport() {
+        return Ok(());
+    }
+    let transport = filed
+        .launch_transport(db, project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    live.item.env = super::super::write_check_transport_env(&live.env, transport);
+    if let Some(recording) = &mut live.item.recording_plan {
+        recording.effective_env = live.item.env.clone();
+    }
+    Ok(())
 }
 
 /// Returns true when this row belongs to the immutable planned driver.
@@ -835,9 +935,38 @@ async fn drive_inner(
         }
         return Ok(());
     }
-    let mut request = live
-        .map(|r| *r)
-        .unwrap_or_else(|| c.write_lane.restore(orch, id));
+    let mut request = match live {
+        Some(live) => *live,
+        None => {
+            let transport = if row.is_open() {
+                match c.write_lane.launch_transport(&db, &row.project_id).await {
+                    Ok(transport) => transport,
+                    Err(TransportReadError::Db { source, .. }) => {
+                        return Err(format!("read the write lane's launch transport: {source}"))
+                    }
+                    // The sealed bytes are gone or altered: the lane cannot be
+                    // launched or recorded as it was planned, and no retry
+                    // brings them back.
+                    Err(error) => {
+                        settle(
+                            orch,
+                            &db,
+                            &row,
+                            CheckRequestAnswer::Lost {
+                                evidence: format!("the write lane cannot be relaunched: {error}"),
+                            },
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+            } else {
+                // Settled: its transport was released with the reference.
+                Vec::new()
+            };
+            c.write_lane.restore(orch, id, transport)
+        }
+    };
     request.project_id = row.project_id.clone();
     request.requesting_job_id = c.write_lane.requesting_job_id.clone();
     request.owner.project_id = row.project_id.clone();
@@ -1469,6 +1598,7 @@ pub(crate) async fn install_granted_write_for_test(
         item,
         run_context: None,
         transport: Vec::new(),
+        transport_ref: None,
         phase: WriteLanePhase::Verifier,
     };
     let c = Context {

@@ -316,7 +316,13 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("check_result_observations", "project_id = ?1"),
     // Delete pending sources before observations so project removal bypasses their retention guard.
     spec("main_incident_sources", "project_id = ?1"),
+    // Write-check launch transports: payloads and their pins before the
+    // requests that name them, their owner edges (requests' and waves') after,
+    // so the reverse sweep releases every edge before its payload.
+    spec("check_transport_payloads", "project_id = ?1"),
+    spec("check_transport_pins", "project_id = ?1"),
     spec("check_requests", "project_id = ?1"),
+    spec("check_transport_owners", "project_id = ?1"),
     spec("check_test_results", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
     spec("check_observation_relabels", "project_id = ?1 OR observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
     spec("check_deferred_tests", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),

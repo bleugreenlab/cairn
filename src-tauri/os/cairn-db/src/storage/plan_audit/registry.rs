@@ -105,6 +105,11 @@ pub const WIDE_ROW_TABLES: &[WideRowTable] = &[
         "rendered code maps (cairn/5585 census)",
     ),
     wide(
+        "check_transport_payloads",
+        &["payload_json"],
+        "a write wave's launch transport, up to ~3 MB with the executor bundle (cairn/8783)",
+    ),
+    wide(
         "effect_outbox",
         &["payload_json"],
         "effect payloads; building an index over them took 39 s on the 10-30 clone",

@@ -851,14 +851,22 @@ pub async fn accept(
     accept_with_context(db, spec, suite, coordinate, None, None).await
 }
 
+/// [`accept`], for a planned lane: the row also takes its immutable
+/// `context`, and the transport payload its context refers to is attached to
+/// the row in the transaction that inserts it. A filing that joins an existing
+/// row attaches nothing; that row keeps the transport it was filed with.
 async fn accept_with_context(
     db: &LocalDb,
     spec: &CheckRequestSpec,
     suite: &str,
     coordinate: &Coordinate,
     stable_id: Option<&str>,
-    context: Option<&str>,
+    context: Option<(&str, &cairn_db::storage::check_transports::TransportPayload)>,
 ) -> Result<Accepted, String> {
+    let (context, transport) = match context {
+        Some((context, transport)) => (Some(context), Some(transport.clone())),
+        None => (None, None),
+    };
     if let Some(id) = stable_id {
         if load_request_by_id(db, id).await?.is_some() {
             return accepted(db, id.to_string(), true).await;
@@ -913,9 +921,11 @@ async fn accept_with_context(
         .collect::<Result<_, _>>()
         .map_err(|error| format!("persist check request: {error}"))?;
         let requester = spec.requester_job_id.clone();
+        let owner = (spec.project_id.clone(), id.clone(), transport.clone());
         let inserted = db
             .write(move |conn| {
                 let (values, requester) = (values.clone(), requester.clone());
+                let (project_id, id, transport) = owner.clone();
                 Box::pin(async move {
                     let inserted = conn
                         .execute(
@@ -931,6 +941,9 @@ async fn accept_with_context(
                     if let (true, Some(job)) = (inserted > 0, requester.as_deref()) {
                         let _ = cairn_db::stored_status::jobs::add_open_check_requests(conn, job, 1)
                             .await?;
+                    }
+                    if let (true, Some(transport)) = (inserted > 0, transport.as_ref()) {
+                        attach_transport(conn, &project_id, &id, transport).await?;
                     }
                     Ok(inserted)
                 })
@@ -960,6 +973,35 @@ async fn accept_with_context(
     Err(format!(
         "check request for {suite} was neither accepted nor joined: an identical request kept settling as this one was filed; file it again"
     ))
+}
+
+/// Hold a newly inserted request's launch transport, inside the transaction
+/// that inserted it. An edge already under this id belongs to a row that is
+/// gone (only a cascade deletes one without releasing it) and goes first.
+async fn attach_transport(
+    conn: &cairn_db::storage::TrackedConnection,
+    project_id: &str,
+    id: &str,
+    transport: &cairn_db::storage::check_transports::TransportPayload,
+) -> cairn_db::storage::DbResult<()> {
+    use cairn_db::storage::check_transports::{attach, release, Attached, OwnerKind};
+    release(conn, project_id, OwnerKind::Request, id).await?;
+    match attach(
+        conn,
+        project_id,
+        OwnerKind::Request,
+        id,
+        0,
+        transport,
+        now_ms(),
+    )
+    .await?
+    {
+        Attached::New | Attached::Held => Ok(()),
+        Attached::Conflict { held } => Err(cairn_db::storage::DbError::Internal(format!(
+            "check request {id} already holds launch transport {held}"
+        ))),
+    }
 }
 
 // --- the driver --------------------------------------------------------------
@@ -1603,6 +1645,17 @@ pub async fn settle(
                     if let (true, Some(job)) = (settled > 0, requester.as_deref()) {
                         let _ = cairn_db::stored_status::jobs::add_open_check_requests(conn, job, -1)
                             .await?;
+                    }
+                    // A settled request never launches again: its launch
+                    // transport goes with the reference `SETTLED_CONTEXT` drops.
+                    if settled > 0 {
+                        cairn_db::storage::check_transports::release(
+                            conn,
+                            &project_id,
+                            cairn_db::storage::check_transports::OwnerKind::Request,
+                            &id,
+                        )
+                        .await?;
                     }
                     Ok(())
                 })

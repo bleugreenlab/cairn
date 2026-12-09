@@ -145,7 +145,28 @@ async fn accepted_with(
     phase: WriteLanePhase,
     request: PlannedCheckRequest,
 ) -> String {
-    let snapshot = Snapshot::capture(&request, phase).unwrap();
+    file_fixture(orch, key, phase, request, false).await
+}
+
+/// A request as a runner before cairn/8783 filed it: its launch transport
+/// inline in `context_json`, with no reference and no owner edge.
+async fn accepted_inline(
+    orch: &Orchestrator,
+    key: &str,
+    phase: WriteLanePhase,
+    request: PlannedCheckRequest,
+) -> String {
+    file_fixture(orch, key, phase, request, true).await
+}
+
+async fn file_fixture(
+    orch: &Orchestrator,
+    key: &str,
+    phase: WriteLanePhase,
+    request: PlannedCheckRequest,
+    inline: bool,
+) -> String {
+    let (snapshot, payload) = Snapshot::capture(&request, phase).unwrap();
     let c = Context {
         write_lane: snapshot,
         returned: None,
@@ -171,16 +192,36 @@ async fn accepted_with(
         selection: super::super::RequestedSelection::Related,
     };
     let id = filing_id("p", key);
+    let mut json = serde_json::to_value(&c).unwrap();
+    if inline {
+        let lane = json["write_lane"].as_object_mut().unwrap();
+        lane.remove("transport_ref");
+        lane.insert(
+            "transport".into(),
+            serde_json::to_value(&c.write_lane.transport).unwrap(),
+        );
+    }
+    let json = json.to_string();
     accept_with_context(
         &orch.db.local,
         &spec,
         "fix",
         &Coordinate::Commit("commit".into()),
         Some(&id),
-        Some(&serde_json::to_string(&c).unwrap()),
+        (!inline).then_some((json.as_str(), &payload)),
     )
     .await
     .unwrap();
+    if inline {
+        orch.db
+            .local
+            .execute(
+                "UPDATE check_requests SET context_json=?2 WHERE id=?1",
+                (id.as_str(), json.as_str()),
+            )
+            .await
+            .unwrap();
+    }
     id
 }
 
@@ -237,7 +278,22 @@ async fn returned_fixer_checkpoint_replays_delta_and_cannot_fold_a_convergence_p
         .unwrap()
         .unwrap();
     assert!(!serialized.contains("credential-must-not-persist"));
-    assert!(serialized.contains("CAIRN_CHECK_CHANGED_FILES_CONTENT"));
+    // The transport is durable by reference: the row names it, and the stored
+    // payload carries the changed-file entry.
+    let digest = context(&orch.db.local, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .write_lane
+        .transport_ref
+        .unwrap();
+    assert!(serialized.contains(&digest));
+    let stored = check_transports::load(&orch.db.local, "p", &digest)
+        .await
+        .unwrap();
+    assert!(stored
+        .iter()
+        .any(|(name, _)| name == "CAIRN_CHECK_CHANGED_FILES_CONTENT"));
     checkpoint(&orch.db.local, &id, "returned", &returned())
         .await
         .unwrap();
@@ -397,15 +453,23 @@ async fn a_verifier_recorded_and_settled_answers_its_result_not_its_settlement()
 /// While a request is open its launch transport is what a restart relaunches
 /// it with. The write that settles it drops the transport, and the delivery
 /// of its job's last wave drops what only a wave replay reads.
+///
+/// Seeded in the inline form a runner before cairn/8783 wrote, which an
+/// upgraded runner still relaunches and compacts from its own bytes.
 #[tokio::test]
 async fn a_recorded_write_request_stores_kilobytes_not_its_launch_transport() {
     let (_root, orch) = super::super::tests::row_fixture().await;
     let mut request = request();
     request.item.env.push(base_content());
-    let id = accepted_with(&orch, "wave:verdict", WriteLanePhase::Fixer, request).await;
+    let id = accepted_inline(&orch, "wave:verdict", WriteLanePhase::Fixer, request).await;
     assert!(context_bytes(&orch, &id).await > 2 << 20);
     let open = context(&orch.db.local, &id).await.unwrap().unwrap();
-    let relaunch = open.write_lane.restore(&orch, &id);
+    let transport = open
+        .write_lane
+        .launch_transport(&orch.db.local, "p")
+        .await
+        .unwrap();
+    let relaunch = open.write_lane.restore(&orch, &id, transport);
     assert!(
         relaunch
             .item
@@ -483,7 +547,7 @@ async fn the_boot_sweep_strips_settled_rows_and_leaves_open_ones_whole() {
     for key in ["old-retired", "old-held", "open"] {
         let mut request = request();
         request.item.env.push(base_content());
-        let id = accepted_with(&orch, key, WriteLanePhase::Fixer, request).await;
+        let id = accepted_inline(&orch, key, WriteLanePhase::Fixer, request).await;
         checkpoint(db, &id, "returned", &returned()).await.unwrap();
         ids.push(id);
     }
@@ -1121,6 +1185,219 @@ fn coalesced_return_checkpoint_retains_the_physical_publication_not_subscriber_i
     assert_eq!(recovered.identity, captured.identity);
 }
 
+/// What a stored write request may weigh at any step of its life, whatever
+/// its launch transport: the fixture's metadata is a few hundred bytes.
+const IN_FLIGHT_ROW_BYTES: i64 = 8 * 1024;
+
+async fn count(orch: &Orchestrator, table: &str) -> i64 {
+    orch.db
+        .local
+        .query_one(format!("SELECT count(*) FROM {table}"), (), |row| {
+            row.i64(0)
+        })
+        .await
+        .unwrap()
+}
+
+/// Every stored context is under the bound, and none carries the bundle.
+async fn assert_rows_small(orch: &Orchestrator, ids: &[String], step: &str) {
+    for id in ids {
+        let bytes = context_bytes(orch, id).await;
+        assert!(
+            bytes < IN_FLIGHT_ROW_BYTES,
+            "{step}: request {id} stores {bytes} bytes"
+        );
+    }
+    let inline = orch
+        .db
+        .local
+        .query_one(
+            "SELECT count(*) FROM check_requests WHERE instr(context_json,'bbbbbbbbbbbbbbbb')>0",
+            (),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inline, 0, "{step}: a request row carries the bundle inline");
+}
+
+/// The suites of one wave that plans executor-protocol each carry the
+/// executor's bundle in their transport. Every request row stays a few
+/// kilobytes through filing, each checkpoint and settlement; the bundle is
+/// stored once for all of them, and goes with the last one to settle.
+#[tokio::test]
+async fn a_waves_requests_store_its_bundle_once_and_stay_small_in_flight() {
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let mut ids = Vec::new();
+    for suite in ["executor-protocol", "rust-lint", "typecheck", "frontend"] {
+        let mut request = request();
+        request.item.env.push(base_content());
+        ids.push(
+            accepted_with(
+                &orch,
+                &format!("wave:{suite}"),
+                WriteLanePhase::Fixer,
+                request,
+            )
+            .await,
+        );
+    }
+    assert_rows_small(&orch, &ids, "filed").await;
+    assert_eq!(count(&orch, "check_transport_payloads").await, 1);
+    assert_eq!(count(&orch, "check_transport_owners").await, 4);
+
+    for (settled, id) in ids.iter().enumerate() {
+        for (field, step) in ["returned", "terminal", "recorded"].into_iter().zip(1..) {
+            match field {
+                "returned" => checkpoint(&orch.db.local, id, field, &returned()).await,
+                "terminal" => checkpoint(&orch.db.local, id, field, &terminal()).await,
+                _ => checkpoint(&orch.db.local, id, field, &true).await,
+            }
+            .unwrap();
+            assert_rows_small(&orch, &ids, &format!("request {settled} checkpoint {step}")).await;
+        }
+        drive_inner(&orch, orch.db.local.clone(), id, None)
+            .await
+            .unwrap();
+        assert_rows_small(&orch, &ids, &format!("request {settled} settled")).await;
+        let held = (ids.len() - settled - 1) as i64;
+        assert_eq!(count(&orch, "check_transport_owners").await, held);
+        assert_eq!(
+            count(&orch, "check_transport_payloads").await,
+            i64::from(held > 0),
+            "the bundle stays exactly while a request may still launch from it"
+        );
+    }
+}
+
+fn exact_transport() -> Vec<(String, String)> {
+    vec![
+        (
+            "CAIRN_CHECK_CHANGED_FILES_CONTENT".into(),
+            "a.rs\nümläut/ß.rs\nwith space.ts".into(),
+        ),
+        (
+            "CAIRN_CHECK_BASE_CONTENT_CONTENT".into(),
+            format!("{}✓\u{0}\"", "x".repeat(1 << 20)),
+        ),
+        (
+            crate::execution::lint_baseline::LINT_BASELINE_CONTENT_ENV.into(),
+            String::new(),
+        ),
+    ]
+}
+
+/// A runner that restarts holds nothing in memory: it relaunches an open
+/// request from its row, with exactly the pairs, in order, the request was
+/// filed with; a refiling with other bytes joins and changes nothing; and a
+/// request whose stored bytes are gone is lost, never launched without them.
+#[tokio::test]
+async fn an_open_request_relaunches_with_the_exact_bytes_it_was_filed_with() {
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let db = &orch.db.local;
+    let mut filing = request();
+    filing.item.env = std::iter::once(("SECRET".into(), "credential-must-not-persist".into()))
+        .chain(exact_transport())
+        .collect();
+    let id = accepted_with(&orch, "wave:exact", WriteLanePhase::Verifier, filing).await;
+
+    let open = context(db, &id).await.unwrap().unwrap();
+    assert!(open.write_lane.transport.is_empty() && open.write_lane.transport_ref.is_some());
+    let transport = open.write_lane.launch_transport(db, "p").await.unwrap();
+    assert_eq!(transport, exact_transport());
+    let relaunch = open.write_lane.restore(&orch, &id, transport);
+    let launched: Vec<_> = relaunch
+        .item
+        .env
+        .iter()
+        .filter(|(name, _)| {
+            crate::execution::checks::CHECK_CONTENT_TRANSPORTS
+                .iter()
+                .any(|(content, _)| name == content)
+        })
+        .cloned()
+        .collect();
+    assert_eq!(launched, exact_transport());
+    assert!(!relaunch
+        .item
+        .env
+        .iter()
+        .any(|(_, value)| value == "credential-must-not-persist"));
+
+    let filed = open.write_lane.transport_ref.clone();
+    let mut refiled = request();
+    refiled.item.env.push(base_content());
+    assert_eq!(
+        accepted_with(&orch, "wave:exact", WriteLanePhase::Verifier, refiled).await,
+        id
+    );
+    assert_eq!(
+        context(db, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .write_lane
+            .transport_ref,
+        filed
+    );
+    assert_eq!(count(&orch, "check_transport_payloads").await, 1);
+
+    db.execute_script(
+        "DELETE FROM check_transport_owners; DELETE FROM check_transport_pins;
+         DELETE FROM check_transport_payloads;",
+    )
+    .await
+    .unwrap();
+    drive_inner(&orch, db.clone(), &id, None).await.unwrap();
+    let row = load_request_by_id(db, &id).await.unwrap().unwrap();
+    assert_eq!(row.state, "lost");
+    assert!(
+        row.evidence
+            .as_deref()
+            .is_some_and(|e| e.contains("cannot be relaunched")),
+        "{:?}",
+        row.evidence
+    );
+}
+
+/// A refiling whose own planning recomputed different bytes joins the filed
+/// row, and the live request it launches carries the filed transport, not
+/// its recomputation; credentials in the slot environment are kept.
+#[tokio::test]
+async fn a_refiling_launches_the_filed_transport_not_its_recomputation() {
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let db = &orch.db.local;
+    let mut filing = request();
+    filing.item.env = std::iter::once(("SECRET".into(), "credential-must-not-persist".into()))
+        .chain(exact_transport())
+        .collect();
+    let id = accepted_with(&orch, "wave:refile", WriteLanePhase::Verifier, filing).await;
+    let filed = context(db, &id).await.unwrap().unwrap().write_lane;
+
+    let mut recomputed = request();
+    recomputed.item.env.push(base_content());
+    launch_as_filed(&mut recomputed, &filed, db, "p")
+        .await
+        .unwrap();
+    let launched: Vec<_> = recomputed
+        .item
+        .env
+        .iter()
+        .filter(|(name, _)| {
+            crate::execution::checks::CHECK_CONTENT_TRANSPORTS
+                .iter()
+                .any(|(content, _)| name == content)
+        })
+        .cloned()
+        .collect();
+    assert_eq!(launched, exact_transport());
+    assert_eq!(
+        recomputed.item.recording_plan.unwrap().effective_env,
+        recomputed.item.env
+    );
+    assert!(recomputed.item.env.iter().any(|(name, _)| name == "SECRET"));
+}
+
 #[test]
 fn workspace_seal_survives_request_checkpoint_and_overrides_runner_inputs() {
     use cairn_common::executor_protocol::WorkspaceCheckConfig;
@@ -1145,7 +1422,7 @@ fn workspace_seal_survives_request_checkpoint_and_overrides_runner_inputs() {
         .unwrap()
         .governing_revision = revision.clone();
     request.item.sealed_workspace_check = Some(seal.clone());
-    let snapshot = Snapshot::capture(&request, WriteLanePhase::Verifier).unwrap();
+    let (snapshot, _) = Snapshot::capture(&request, WriteLanePhase::Verifier).unwrap();
     let json = serde_json::to_string(&snapshot).unwrap();
     assert!(!json.contains("credential-must-not-persist"));
     let recovered: Snapshot = serde_json::from_str(&json).unwrap();

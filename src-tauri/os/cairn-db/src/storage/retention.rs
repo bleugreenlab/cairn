@@ -49,6 +49,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::check_passes;
+use super::check_transports;
 use super::history_pack;
 use super::local_db::Site;
 use crate::storage::{
@@ -462,6 +463,13 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // transport and the table reached 10.7 GB in 42 hours.
     evict("check_requests", Eviction::SettledCheckRequests).budget(64),
     evict("write_check_waves", Eviction::SettledCheckRequests).budget(32),
+    // A write-check lane's launch transport, once per distinct content, held
+    // only while an open request or undelivered wave may launch from it
+    // (cairn/8783). Owners release their edges as they settle or deliver,
+    // collecting what they held last; the rule is the backstop.
+    evict("check_transport_owners", Eviction::UnownedCheckTransports).budget(4),
+    evict("check_transport_pins", Eviction::UnownedCheckTransports).budget(1),
+    evict("check_transport_payloads", Eviction::UnownedCheckTransports).budget(64),
     // A row that is not a plain pass goes with its observation by cascade; the
     // plain passes rows recorded before cairn/7717 are folded into
     // `check_observation_passes` and deleted by the evictor.
@@ -1266,6 +1274,14 @@ pub enum Eviction {
     /// of the job is still pending. An open request and a pending wave are
     /// never deleted.
     SettledCheckRequests,
+    /// `check_transport_owners` edges whose owner can no longer launch (the
+    /// request is gone or settled, the wave gone or delivered), then
+    /// `check_transport_payloads` and their `check_transport_pins` that no
+    /// edge holds. Owners release their own edges transactionally; this is the
+    /// backstop for an owner a cascade deleted and for a payload two
+    /// concurrent releases each left to the other. Age plays no part: an edge
+    /// of a live owner, and a payload it holds, are never deleted.
+    UnownedCheckTransports,
     /// Cache results older than 30 days, except rows at the newest input per
     /// job/check while the canonical live-job predicate still holds. A lane
     /// can combine a verdict and a newer no-verdict attempt across environments.
@@ -1286,7 +1302,7 @@ pub enum Eviction {
 impl Eviction {
     /// The initial order before budget-driven rotation. Watchdog evidence gets
     /// the first runtime turn rather than waiting behind payload-heavy journals.
-    pub const ALL: [Eviction; 21] = [
+    pub const ALL: [Eviction; 22] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1304,6 +1320,7 @@ impl Eviction {
         Eviction::EndedPinMoves,
         Eviction::PlainPassTestResults,
         Eviction::SettledCheckRequests,
+        Eviction::UnownedCheckTransports,
         Eviction::QueueEvidence,
         Eviction::OldCheckCache,
         Eviction::OldCheckObservations,
@@ -1329,6 +1346,7 @@ impl Eviction {
             Eviction::EndedPinMoves => "ended_pin_moves",
             Eviction::PlainPassTestResults => "plain_pass_test_results",
             Eviction::SettledCheckRequests => "settled_check_requests",
+            Eviction::UnownedCheckTransports => "unowned_check_transports",
             Eviction::OldCheckCache => "old_check_cache",
             Eviction::OldCheckObservations => "old_check_observations",
             Eviction::PackedHistory => "packed_history",
@@ -1360,6 +1378,11 @@ impl Eviction {
             Eviction::EndedPinMoves => &["inference_pin_moves"],
             Eviction::PlainPassTestResults => &["check_test_results"],
             Eviction::SettledCheckRequests => &["check_requests", "write_check_waves"],
+            Eviction::UnownedCheckTransports => &[
+                "check_transport_owners",
+                "check_transport_pins",
+                "check_transport_payloads",
+            ],
             Eviction::OldCheckCache => &["check_result_cache"],
             Eviction::OldCheckObservations => &["check_result_observations"],
             Eviction::PackedHistory => &["events", "event_vibes", "event_read_tokens"],
@@ -1375,7 +1398,9 @@ impl Eviction {
     pub fn measures_bytes(self) -> bool {
         matches!(
             self,
-            Eviction::SettledQueueEntries | Eviction::SettledCheckRequests
+            Eviction::SettledQueueEntries
+                | Eviction::SettledCheckRequests
+                | Eviction::UnownedCheckTransports
         )
     }
 
@@ -1414,6 +1439,29 @@ impl Eviction {
             Eviction::OldCheckCache | Eviction::OldCheckObservations
         ) {
             return check_retention_page(db, self, now, &mut cursor.check_retention).await;
+        }
+        if self == Eviction::UnownedCheckTransports {
+            let started = Instant::now();
+            let page = if cursor.transport_payloads {
+                check_transports::sweep_unowned_payloads(db, cursor.rowid).await?
+            } else {
+                check_transports::sweep_stale_edges(db, cursor.rowid).await?
+            };
+            cursor.rowid = page.last;
+            let done = page.finished && cursor.transport_payloads;
+            if page.finished && !cursor.transport_payloads {
+                // Edges first, so a payload the edge walk just freed is
+                // already gone and one it left is seen by the payload walk.
+                cursor.transport_payloads = true;
+                cursor.rowid = 0;
+            }
+            return Ok(Page {
+                rows: page.rows,
+                bytes: page.bytes,
+                select: Duration::ZERO,
+                write: started.elapsed(),
+                done,
+            });
         }
         if self == Eviction::PackedHistory {
             let cutoff = now.saturating_sub(cursor.history_window_secs);
@@ -1468,6 +1516,7 @@ impl Eviction {
             }
             Eviction::PackedHistory => unreachable!("paged by history_pack::evict"),
             Eviction::QueueEvidence => unreachable!("paged by queue_evidence"),
+            Eviction::UnownedCheckTransports => unreachable!("paged by check_transports"),
         };
         let select = started.elapsed();
         let rows = selection.rows();
@@ -1510,6 +1559,11 @@ impl Eviction {
                         if table == "run_queue" {
                             retire_queue_rows(conn, &rowids, now).await?;
                         }
+                        // A request or wave this rule deletes has already
+                        // released its launch transport as it settled or was
+                        // delivered; releasing again here keeps that true of
+                        // a row that reached this page some other way.
+                        check_transports::release_owner_rows(conn, table, &rowids).await?;
                         delete_rowids(conn, table, &rowids).await?;
                     }
                     Ok(())
@@ -1778,6 +1832,9 @@ struct Cursor {
     /// Settled check requests: the request walk is finished and the wave walk
     /// is under way.
     check_waves: bool,
+    /// Unowned check transports: the edge walk is finished and the payload
+    /// walk is under way.
+    transport_payloads: bool,
     /// Packed history: the window the pass was given, and the walk.
     history_window_secs: i64,
     packed: history_pack::evict::PackedWalk,

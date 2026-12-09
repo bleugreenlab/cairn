@@ -312,10 +312,16 @@ pub(super) struct PlannedWriteWave {
     /// Absent only on pre-sealing legacy InTree waves.
     #[serde(default)]
     pub(super) governing_revision: Option<ConfigRevision>,
-    /// Absent from a delivered wave's stored snapshot, which never launches a
-    /// lane again (`durable::DELIVERED_SNAPSHOT`).
-    #[serde(default)]
+    /// The pairs every lane's processes receive. Never written: the stored
+    /// snapshot names them by `transport_ref` (`durable::save`), and a wave
+    /// stored before cairn/8783 carries them inline, read as they are.
+    #[serde(default, skip_serializing)]
     pub(super) transport: Vec<(String, String)>,
+    /// The digest of `transport`'s stored bytes, held by the wave's slot-0
+    /// owner edge. Absent from a delivered wave's stored snapshot, which never
+    /// launches a lane again (`durable::DELIVERED_SNAPSHOT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) transport_ref: Option<String>,
 }
 
 /// Plan a write wave against `planning.head`: its changed files since `base`,
@@ -505,6 +511,7 @@ pub(super) fn plan_write_wave(
         sealed_commit: head,
         governing_revision: None,
         transport,
+        transport_ref: None,
     }))
 }
 
@@ -1616,7 +1623,14 @@ pub(super) async fn drive_write_wave(
     };
     let planning_started = std::time::Instant::now();
     let planned = match &recovered {
-        Some(snapshot) => Ok(snapshot.planned.clone()),
+        Some(snapshot) => match durable::launch_planned(&owning_db, snapshot).await {
+            Ok(planned) => Ok(planned),
+            Err(error) => {
+                return Some(format!(
+                    "Checks: \u{2717} write-check recovery: the wave cannot relaunch as it was planned ({error})"
+                ));
+            }
+        },
         None => tokio::task::spawn_blocking(move || plan_write_wave(planning))
             .await
             .ok()??,
@@ -1720,6 +1734,7 @@ pub(super) async fn drive_write_wave(
                 sealed_commit: sealed_commit.clone(),
                 governing_revision: Some(governing_revision.clone()),
                 transport: saved_transport,
+                transport_ref: None,
             },
             misses: miss_indices.clone(),
             only_suite: only_suite.map(str::to_string),
@@ -1997,7 +2012,14 @@ pub(super) async fn drive_write_wave(
             })
             .await;
             let rekeyed = if let Some(cached) = cached_rekey {
-                cached.restore(&cell_env)
+                match cached {
+                    Ok(cached) => cached.restore(&cell_env),
+                    Err(error) => {
+                        return Some(format!(
+                            "Checks: \u{2717} write-check recovery: fold {index}'s plan cannot relaunch as it was planned ({error})"
+                        ));
+                    }
+                }
             } else {
                 let rekeyed = rekey_wave_onto_fix(
                     orch,

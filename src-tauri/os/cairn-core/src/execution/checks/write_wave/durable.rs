@@ -1,5 +1,14 @@
 //! Wave-level replay journal. Lane execution and fold evidence live only in check_requests.
+//!
+//! The launch transport of the wave's plan (slot 0) and of each fold's rekey
+//! (slot `1 + index`) is stored once by content in `check_transport_payloads`
+//! and named here by digest (cairn-db `storage::check_transports`). The wave
+//! holds those edges until it is delivered, and releases them in the
+//! transaction that marks it so.
 use super::*;
+use cairn_db::storage::check_transports::{
+    self, rekey_slot, Attached, OwnerKind, TransportPayload, TransportReadError,
+};
 
 // A reservation is installed before a recovered task is spawned. Its destructor
 // releases custody on completion, cancellation or panic; elapsed time never does.
@@ -89,14 +98,96 @@ pub(super) async fn load(db: &Arc<LocalDb>, id: &str) -> Result<Option<Snapshot>
     Ok(Some(snapshot))
 }
 
+/// A recovered wave's plan with the transport it was planned with: the bytes
+/// its reference names, or a pre-reference snapshot's inline pairs.
+pub(super) async fn launch_planned(
+    db: &Arc<LocalDb>,
+    snapshot: &Snapshot,
+) -> Result<PlannedWriteWave, TransportReadError> {
+    let mut planned = snapshot.planned.clone();
+    if let Some(digest) = &planned.transport_ref {
+        planned.transport = check_transports::load(db, &snapshot.run.project_id, digest).await?;
+    }
+    Ok(planned)
+}
+
+/// Store a new wave's snapshot, naming its transport by reference, with the
+/// payload and the wave's slot-0 edge in the same transaction. A wave already
+/// stored keeps what it was stored with.
 pub(super) async fn save(db: &Arc<LocalDb>, id: &str, snapshot: &Snapshot) -> Result<(), String> {
-    let json = serde_json::to_string(snapshot).map_err(|e| e.to_string())?;
-    db.execute("INSERT INTO write_check_waves(id,project_id,job_id,driven_by,snapshot_json,created_at_ms,run_id,tool_use_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO NOTHING",
-        cairn_db::turso::params![id, snapshot.run.project_id.as_str(), snapshot.run.job_id.as_str(),
-            requests::this_runner(), json, snapshot.opened_at_ms, snapshot.run.run_id.as_str(),
-            id.strip_prefix(&format!("write:{}:",snapshot.run.job_id)).unwrap_or(id)])
-        .await.map_err(|e| e.to_string())?;
-    Ok(())
+    let payload = TransportPayload::encode(&snapshot.planned.transport);
+    let mut stored = snapshot.clone();
+    stored.planned.transport_ref = Some(payload.digest().to_string());
+    let json = serde_json::to_string(&stored).map_err(|e| e.to_string())?;
+    let values: Vec<cairn_db::turso::Value> = cairn_db::turso::params![
+        id,
+        snapshot.run.project_id.as_str(),
+        snapshot.run.job_id.as_str(),
+        requests::this_runner(),
+        json,
+        snapshot.opened_at_ms,
+        snapshot.run.run_id.as_str(),
+        id.strip_prefix(&format!("write:{}:", snapshot.run.job_id))
+            .unwrap_or(id)
+    ]
+    .into_iter()
+    .collect::<Result<_, _>>()
+    .map_err(|e| e.to_string())?;
+    let (id, project_id) = (id.to_string(), snapshot.run.project_id.clone());
+    db.write(move |conn| {
+        let (values, id, project_id, payload) =
+            (values.clone(), id.clone(), project_id.clone(), payload.clone());
+        Box::pin(async move {
+            let inserted = conn
+                .execute(
+                    "INSERT INTO write_check_waves(id,project_id,job_id,driven_by,snapshot_json,created_at_ms,run_id,tool_use_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO NOTHING",
+                    values,
+                )
+                .await?;
+            if inserted > 0 {
+                // An edge already under this id belongs to a wave a cascade
+                // deleted without releasing it.
+                check_transports::release(conn, &project_id, OwnerKind::Wave, &id).await?;
+                hold(conn, &project_id, &id, 0, &payload).await?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Attach `payload` to the wave's `slot`, refusing to replace what the slot
+/// already holds.
+async fn hold(
+    conn: &cairn_db::storage::TrackedConnection,
+    project_id: &str,
+    id: &str,
+    slot: i64,
+    payload: &TransportPayload,
+) -> cairn_db::storage::DbResult<()> {
+    match check_transports::attach(
+        conn,
+        project_id,
+        OwnerKind::Wave,
+        id,
+        slot,
+        payload,
+        now_ms(),
+    )
+    .await?
+    {
+        Attached::New | Attached::Held => Ok(()),
+        Attached::Conflict { held } => Err(cairn_db::storage::DbError::Internal(format!(
+            "write wave {id} slot {slot} already holds launch transport {held}"
+        ))),
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
 pub(super) async fn complete(
@@ -136,19 +227,55 @@ pub(super) async fn superseded(db: &Arc<LocalDb>, id: &str) -> Result<(), String
     .await
 }
 
-/// A delivered wave as it is kept: its launch transport and fold rekeys go.
+/// A delivered wave as it is kept: its launch transport and fold rekeys go,
+/// in the transaction that releases its transport edges.
 ///
 /// A delivered wave is never driven again. Boot recovery reads it only as
 /// ordering evidence for an older pending wave of its job (its job, sealed
-/// commit and verdicts), and its transport, the bulk of the snapshot (the
-/// executor's base-content bundle when the wave planned the executor-protocol
-/// suite), is read only to launch lanes.
-const DELIVERED_SNAPSHOT: &str = "snapshot_json=json_remove(snapshot_json,'$.planned.transport'),\
-     rekeys_json='{}'";
+/// commit and verdicts), and its transport (the executor's base-content bundle
+/// when the wave planned the executor-protocol suite, by reference or, on a
+/// wave stored before cairn/8783, inline) is read only to launch lanes.
+const DELIVERED_SNAPSHOT: &str = "snapshot_json=json_remove(snapshot_json,\
+     '$.planned.transport','$.planned.transport_ref'),rekeys_json='{}'";
 
 /// Whether a delivered wave still holds what [`DELIVERED_SNAPSHOT`] drops.
 const DELIVERED_COMPACTABLE: &str = "delivered=1 \
-     AND (json_type(snapshot_json,'$.planned.transport') IS NOT NULL OR rekeys_json<>'{}')";
+     AND (json_type(snapshot_json,'$.planned.transport') IS NOT NULL \
+       OR json_type(snapshot_json,'$.planned.transport_ref') IS NOT NULL \
+       OR rekeys_json<>'{}')";
+
+/// Compact the waves matching `filter` that [`DELIVERED_COMPACTABLE`] selects,
+/// releasing their transport edges first, inside the caller's transaction.
+async fn compact_delivered(
+    conn: &cairn_db::storage::TrackedConnection,
+    filter: &str,
+    params: Vec<cairn_db::turso::Value>,
+) -> cairn_db::storage::DbResult<u64> {
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT rowid FROM write_check_waves WHERE {filter} AND {DELIVERED_COMPACTABLE}"
+            ),
+            params.clone(),
+        )
+        .await?;
+    let mut delivered = Vec::new();
+    while let Some(row) = rows.next().await? {
+        delivered.push(row.i64(0)?);
+    }
+    drop(rows);
+    if delivered.is_empty() {
+        return Ok(0);
+    }
+    check_transports::release_owner_rows(conn, "write_check_waves", &delivered).await?;
+    Ok(conn.execute(
+        &format!(
+            "UPDATE write_check_waves SET {DELIVERED_SNAPSHOT} WHERE {filter} AND {DELIVERED_COMPACTABLE}"
+        ),
+        params,
+    )
+    .await?)
+}
 
 /// Apply `update` to wave `id`, and in the same transaction compact every
 /// wave of its job that is now delivered and, once none of the job's waves is
@@ -171,14 +298,7 @@ async fn settle_delivery(db: &Arc<LocalDb>, id: &str, update: &'static str) -> R
                 None => return Ok(()),
             };
             drop(rows);
-            conn.execute(
-                &format!(
-                    "UPDATE write_check_waves SET {DELIVERED_SNAPSHOT}
-                      WHERE job_id=?1 AND {DELIVERED_COMPACTABLE}"
-                ),
-                (job.clone(),),
-            )
-            .await?;
+            compact_delivered(conn, "job_id=?1", vec![job.clone().into()]).await?;
             requests::retire_settled_requests(conn, &job).await?;
             Ok(())
         })
@@ -219,14 +339,12 @@ pub(super) async fn compact_delivered_backlog(orch: &Orchestrator, db: &Arc<Loca
                 .map(i64::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
+            let filter = format!("rowid IN ({list})");
             match db
-                .execute(
-                    format!(
-                        "UPDATE write_check_waves SET {DELIVERED_SNAPSHOT}
-                          WHERE rowid IN ({list}) AND {DELIVERED_COMPACTABLE}"
-                    ),
-                    (),
-                )
+                .write(move |conn| {
+                    let filter = filter.clone();
+                    Box::pin(async move { compact_delivered(conn, &filter, Vec::new()).await })
+                })
                 .await
             {
                 Ok(count) => rewritten += count,
@@ -241,31 +359,43 @@ pub(super) async fn compact_delivered_backlog(orch: &Orchestrator, db: &Arc<Loca
     }
 }
 
+/// A fold's successor plan, cached so a replay after a crash launches what
+/// the wave planned then rather than re-deriving it.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Rekey {
     keyed: Vec<(CheckPlan, String)>,
     tree_hash: String,
     invalidated: Vec<usize>,
+    /// The folded commit's transport in memory, never written: the stored
+    /// entry names it by `transport_ref`, and a rekey stored before cairn/8783
+    /// carries it inline.
+    #[serde(default, skip_serializing)]
     transport: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transport_ref: Option<String>,
 }
 
 impl Rekey {
-    pub(super) fn capture(fixed: &FixedWave) -> Self {
-        Self {
+    pub(super) fn capture(fixed: &FixedWave) -> (Self, TransportPayload) {
+        let transport: Vec<(String, String)> = fixed
+            .process_env
+            .iter()
+            .filter(|(name, _)| {
+                CHECK_CONTENT_TRANSPORTS
+                    .iter()
+                    .any(|(content, _)| name == content)
+            })
+            .cloned()
+            .collect();
+        let payload = TransportPayload::encode(&transport);
+        let rekey = Self {
             keyed: fixed.keyed.clone(),
             tree_hash: fixed.tree_hash.clone(),
             invalidated: fixed.invalidated.clone(),
-            transport: fixed
-                .process_env
-                .iter()
-                .filter(|(name, _)| {
-                    CHECK_CONTENT_TRANSPORTS
-                        .iter()
-                        .any(|(content, _)| name == content)
-                })
-                .cloned()
-                .collect(),
-        }
+            transport_ref: Some(payload.digest().to_string()),
+            transport,
+        };
+        (rekey, payload)
     }
 
     pub(super) fn restore(self, cell_env: &[(String, String)]) -> FixedWave {
@@ -278,35 +408,78 @@ impl Rekey {
     }
 }
 
+/// The rekey cached for fold `index`, with the transport it was planned with.
+///
+/// The outer error is one a retry may outlive (the database did not answer);
+/// the inner one is a cached rekey whose stored transport is gone or altered,
+/// which no retry brings back.
 pub(super) async fn rekey(
     db: &Arc<LocalDb>,
     id: &str,
     index: usize,
-) -> Result<Option<Rekey>, String> {
-    db.query_opt_text(
-        "SELECT json_extract(rekeys_json,?2) FROM write_check_waves WHERE id=?1",
-        cairn_db::turso::params![id, format!("$.\"{index}\"")],
-    )
-    .await
-    .map_err(|e| e.to_string())?
-    .map(|json| serde_json::from_str(&json).map_err(|e| e.to_string()))
-    .transpose()
+) -> Result<Option<Result<Rekey, String>>, String> {
+    let row = db
+        .query_opt(
+            "SELECT project_id,json_extract(rekeys_json,?2) FROM write_check_waves WHERE id=?1",
+            cairn_db::turso::params![id, format!("$.\"{index}\"")],
+            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some((project_id, Some(json))) = row else {
+        return Ok(None);
+    };
+    let mut rekey: Rekey = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    if let Some(digest) = &rekey.transport_ref {
+        match check_transports::load(db, &project_id, digest).await {
+            Ok(transport) => rekey.transport = transport,
+            Err(TransportReadError::Db { source, .. }) => return Err(source.to_string()),
+            Err(error) => return Ok(Some(Err(error.to_string()))),
+        }
+    }
+    Ok(Some(Ok(rekey)))
 }
 
+/// Cache fold `index`'s rekey with its transport's payload and the wave's
+/// edge for it, in one transaction. A rekey already cached for the fold stays
+/// as it was sealed.
 pub(super) async fn save_rekey(
     db: &Arc<LocalDb>,
     id: &str,
     index: usize,
     fixed: &FixedWave,
 ) -> Result<(), String> {
-    let json = serde_json::to_string(&Rekey::capture(fixed)).map_err(|e| e.to_string())?;
-    db.execute(
-        "UPDATE write_check_waves SET rekeys_json=json_set(rekeys_json,?2,json(?3)) WHERE id=?1",
-        cairn_db::turso::params![id, format!("$.\"{index}\""), json],
-    )
+    let (rekey, payload) = Rekey::capture(fixed);
+    let json = serde_json::to_string(&rekey).map_err(|e| e.to_string())?;
+    let (id, path) = (id.to_string(), format!("$.\"{index}\""));
+    db.write(move |conn| {
+        let (id, path, json, payload) = (id.clone(), path.clone(), json.clone(), payload.clone());
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT project_id,json_type(rekeys_json,?2) FROM write_check_waves WHERE id=?1",
+                    (id.as_str(), path.as_str()),
+                )
+                .await?;
+            let found = match rows.next().await? {
+                Some(row) => Some((row.text(0)?, row.opt_text(1)?)),
+                None => None,
+            };
+            drop(rows);
+            let Some((project_id, None)) = found else {
+                return Ok(());
+            };
+            hold(conn, &project_id, &id, rekey_slot(index), &payload).await?;
+            conn.execute(
+                "UPDATE write_check_waves SET rekeys_json=json_set(rekeys_json,?2,json(?3)) WHERE id=?1",
+                (id.as_str(), path.as_str(), json.as_str()),
+            )
+            .await?;
+            Ok(())
+        })
+    })
     .await
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    .map_err(|e| e.to_string())
 }
 
 pub(super) async fn convergence(db: &Arc<LocalDb>, id: &str) -> Result<Option<Vec<usize>>, String> {
@@ -531,6 +704,207 @@ mod tests {
             "settled",
         )
         .await
+    }
+
+    const SMALL_WAVE_BYTES: i64 = 8 * 1024;
+
+    async fn seed(db: &LocalDb) {
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','w','P','proj','/unused',1,1);
+             INSERT INTO jobs(id,project_id,status,created_at,updated_at) VALUES('j','p','running',1,1);
+             INSERT INTO runs(id,job_id,status,created_at,updated_at) VALUES('r','j','exited',1,1);",
+        )
+        .await
+        .unwrap();
+    }
+
+    fn bundle(base: &str) -> Vec<(String, String)> {
+        vec![
+            (
+                "CAIRN_CHECK_CHANGED_FILES_CONTENT".into(),
+                "a.rs\nümläut.rs".into(),
+            ),
+            (
+                "CAIRN_CHECK_BASE_CONTENT_CONTENT".into(),
+                format!("{}{base}✓", "b".repeat(1 << 20)),
+            ),
+            (
+                crate::execution::lint_baseline::LINT_BASELINE_CONTENT_ENV.into(),
+                String::new(),
+            ),
+        ]
+    }
+
+    fn snapshot(transport: Vec<(String, String)>, opened_at_ms: i64) -> Snapshot {
+        Snapshot {
+            run: RunContext {
+                run_id: "r".into(),
+                job_id: "j".into(),
+                exec_seq: None,
+                issue_id: None,
+                issue_number: None,
+                thread_id: None,
+                project_id: "p".into(),
+                project_key: "proj".into(),
+                job_name: None,
+                agent_config_id: None,
+            },
+            cwd: "/unused".into(),
+            logical: crate::mcp::handlers::branch::BranchResolution {
+                project_id: "p".into(),
+                repository_path: "/unused".into(),
+                object_repository_path: "/unused".into(),
+                rev: "c".into(),
+                commit_id: "c".into(),
+                default_commit_id: "base".into(),
+                default_branch: "main".into(),
+            },
+            base: "base".into(),
+            planned: PlannedWriteWave {
+                keyed: Vec::new(),
+                tree_hash: "t".into(),
+                sealed_commit: "c".into(),
+                governing_revision: None,
+                transport,
+                transport_ref: None,
+            },
+            misses: Vec::new(),
+            split: WriteWaveSplit::default(),
+            only_suite: None,
+            opened_at_ms,
+        }
+    }
+
+    fn fixed(transport: Vec<(String, String)>) -> FixedWave {
+        FixedWave {
+            keyed: Vec::new(),
+            tree_hash: "folded".into(),
+            invalidated: vec![1],
+            process_env: write_check_transport_env(&[("SLOT".into(), "cell".into())], transport),
+        }
+    }
+
+    async fn count(db: &LocalDb, table: &str) -> i64 {
+        db.query_one(format!("SELECT count(*) FROM {table}"), (), |row| {
+            row.i64(0)
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn stored(db: &LocalDb, id: &str) -> Snapshot {
+        serde_json::from_str(
+            &db.query_text(
+                "SELECT snapshot_json FROM write_check_waves WHERE id=?1",
+                (id.to_string(),),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// A wave's plan and its rekeys name their transport by reference, so
+    /// the row stays small; identical content is stored once, a sealed rekey
+    /// is never replaced, and recovery reads back the exact pairs. A
+    /// supersession that leaves the wave replayable keeps them; delivery
+    /// releases what no other owner holds.
+    #[tokio::test]
+    async fn a_waves_transport_is_held_by_reference_until_it_is_delivered() {
+        let db = Arc::new(crate::storage::migrated_test_db("wave-transport.db").await);
+        seed(&db).await;
+        save(&db, "older", &snapshot(bundle(""), 1)).await.unwrap();
+        save(&db, "newer", &snapshot(bundle(""), 2)).await.unwrap();
+        save(&db, "older", &snapshot(bundle("recomputed"), 1))
+            .await
+            .unwrap();
+        assert_eq!(count(&db, "check_transport_payloads").await, 1);
+        assert_eq!(count(&db, "check_transport_owners").await, 2);
+        assert!(wave_bytes(&db, "older").await < SMALL_WAVE_BYTES);
+        let older = stored(&db, "older").await;
+        assert!(older.planned.transport.is_empty());
+        assert_eq!(
+            launch_planned(&db, &older).await.unwrap().transport,
+            bundle(""),
+            "a stored wave relaunches with what it was first saved with"
+        );
+
+        save_rekey(&db, "older", 0, &fixed(bundle("")))
+            .await
+            .unwrap();
+        assert_eq!(count(&db, "check_transport_payloads").await, 1);
+        save_rekey(&db, "older", 1, &fixed(bundle("folded")))
+            .await
+            .unwrap();
+        save_rekey(&db, "older", 1, &fixed(bundle("refolded")))
+            .await
+            .unwrap();
+        assert_eq!(count(&db, "check_transport_payloads").await, 2);
+        assert_eq!(count(&db, "check_transport_owners").await, 4);
+        assert!(wave_bytes(&db, "older").await < SMALL_WAVE_BYTES);
+        for (index, base) in [(0, ""), (1, "folded")] {
+            let replayed = rekey(&db, "older", index).await.unwrap().unwrap().unwrap();
+            assert_eq!(
+                replayed
+                    .restore(&[("SLOT".into(), "cell".into())])
+                    .process_env,
+                fixed(bundle(base)).process_env
+            );
+        }
+
+        // Another owner of the first bundle, still open.
+        db.write(|conn| {
+            Box::pin(async move {
+                check_transports::attach(
+                    conn,
+                    "p",
+                    OwnerKind::Request,
+                    "open-request",
+                    0,
+                    &TransportPayload::encode(&bundle("")),
+                    1,
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+
+        superseded(&db, "older").await.unwrap();
+        assert_eq!(
+            count(&db, "check_transport_payloads").await,
+            2,
+            "a superseded wave no newer delivery covers may still replay"
+        );
+        delivered(&db, "newer").await.unwrap();
+        assert_eq!(count(&db, "check_transport_owners").await, 1);
+        assert_eq!(
+            count(&db, "check_transport_payloads").await,
+            1,
+            "the folded payload went with its wave; the open request keeps its own"
+        );
+        assert!(stored(&db, "older").await.planned.transport_ref.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_cached_rekey_whose_payload_is_gone_fails_closed() {
+        let db = Arc::new(crate::storage::migrated_test_db("wave-rekey-missing.db").await);
+        seed(&db).await;
+        save(&db, "w", &snapshot(bundle(""), 1)).await.unwrap();
+        save_rekey(&db, "w", 0, &fixed(bundle("folded")))
+            .await
+            .unwrap();
+        db.execute_script(
+            "DELETE FROM check_transport_owners; DELETE FROM check_transport_pins;
+             DELETE FROM check_transport_payloads;",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(rekey(&db, "w", 0).await, Ok(Some(Err(_)))));
+        assert!(launch_planned(&db, &stored(&db, "w").await).await.is_err());
     }
 
     /// Delivering a wave compacts it in the same transaction; its job's
