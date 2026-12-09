@@ -1279,6 +1279,56 @@ checks:
       platforms:
       - linux
       notify: testing
+  # The digest half of uri-wasm below, compiling nothing: it recomputes the
+  # input digest build.json binds the committed module to, over the source list
+  # build.json records, and fails naming `bun run build:uri-wasm`. A dependency
+  # bump that stales the module (cairn/8665's serde_json bump turned main red
+  # while uri-wasm was still pending) is red within a second of the commit. It
+  # reads cargo tree from the registry index cache and installs nothing.
+  # Measured 12-08: 0.25 s warm on bginf-sp2, 0.57 s on a fresh bgsrv-ub cell.
+  # A source file the build newly reads is invisible to it; uri-wasm catches it.
+  uri-wasm-inputs:
+    command: bun run check:uri-wasm-inputs
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    policy: advisory
+    when: write
+    scope: rust:cairn-uri-wasm
+    impact:
+    - src-tauri/os/cairn-uri/**
+    - src-tauri/os/cairn-uri-wasm/**
+    - packages/ui/src/uri-wasm/**
+    - scripts/build-uri-wasm.ts
+    # The script's import closure, which input-reads holds a write check to.
+    - scripts/lib/json-schema-ts.ts
+    - scripts/lib/wasm-tools.ts
+    - scripts/lib/pinned-download.ts
+    - scripts/lib/cache-home.ts
+    - scripts/lib/sidecars.ts
+    - scripts/lib/executor-contract-side.ts
+    - scripts/lib/executor-protocol-headings.ts
+    - scripts/lib/pinned-tools.ts
+    - scripts/lib/deterministic-tar.ts
+    - scripts/lib/structured-test-result.ts
+    - scripts/lib/check-base.ts
+    - scripts/lib/findings.ts
+    - scripts/lib/lane-phases.ts
+    - scripts/lib/plan-audit.ts
+    - scripts/lib/rust-cfg-test.ts
+    - scripts/lib/rust-process-outcome.ts
+    - scripts/lib/vitest-failures.ts
+    - package.json
+    - rust-toolchain.toml
+    - src-tauri/Cargo.toml
+    - src-tauri/Cargo.lock
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
   # The frontend's URI grammar module (tenet 1435): builds cairn-uri-wasm for
   # wasm32 and holds it byte-for-byte to the native build on every sample.
   # Placement has no name for the wasm32 target, so build-uri-wasm.ts adds it to
