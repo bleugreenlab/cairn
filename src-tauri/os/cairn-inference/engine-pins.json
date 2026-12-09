@@ -62,14 +62,14 @@
       "tag": "26.05.post1-py3"
     },
     "vllm-openai": {
-      "reason": "Upstream v0.34.0, bumped from v0.32.0 (sha256:befccf0e7e40); merged by review.",
-      "image": "docker.io/vllm/vllm-openai@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1",
-      "tag": "v0.34.0"
+      "reason": "Upstream v0.35.0, bumped from v0.34.0 (sha256:20fdb089454a); merged by review.",
+      "image": "docker.io/vllm/vllm-openai@sha256:d1fdd7c61c747b95f00d537e5209733025e207e32b6af81ab3028ccf424cbef0",
+      "tag": "v0.35.0"
     },
     "vllm-rocm": {
-      "reason": "vLLM's own ROCm release image, the same as its v0.34.0-rocm100 tag (ROCm 10.0); amd64 only.",
-      "image": "docker.io/vllm/vllm-openai-rocm@sha256:3cb773d23f063afa86291ef75773cdd486154ddea94c213300f4ed7cc42b7af1",
-      "tag": "v0.34.0"
+      "reason": "vLLM's own ROCm release image, the same as its v0.35.0-rocm101 tag (ROCm 10.1, Python 3.14); amd64 only. Bumped from v0.34.0 (sha256:3cb773d23f06); merged by review.",
+      "image": "docker.io/vllm/vllm-openai-rocm@sha256:6735b43d690efc66934ccd55485913b68350de626b832b07cd27f53763256ea7",
+      "tag": "v0.35.0"
     }
   }
 }
