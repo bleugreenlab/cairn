@@ -177,15 +177,31 @@ pub async fn enrich(
         return Ok(());
     };
     let permit = deadline.timeout(permits().clone().acquire_owned()).await;
-    let Ok(Ok(_permit)) = permit else {
+    let Ok(Ok(permit)) = permit else {
         return Ok(());
     };
-    run_job(
-        orch,
-        &format!("insertion:{execution_id}:{membership}"),
-        deadline,
-    )
+    // A filing that stops waiting must not cut the job's own writes off.
+    let (orch, id) = (
+        orch.clone(),
+        format!("insertion:{execution_id}:{membership}"),
+    );
+    cairn_common::task::to_completion(async move {
+        let _permit = permit;
+        run_job(&orch, &id, deadline).await
+    })
     .await
+}
+/// How a slice of a job's work ends: with its outcome, or with a placement to
+/// apply, which [`apply_outside_slice`] runs.
+pub(super) enum Step {
+    Done((bool, String, Retry)),
+    Apply {
+        snapshot: Box<PlacementSnapshot>,
+        ordered: Vec<String>,
+        reason: &'static str,
+        /// The progress the job records when the placement applies.
+        progress: String,
+    },
 }
 pub(super) async fn run_job(
     orch: &Orchestrator,
@@ -206,39 +222,33 @@ pub(super) async fn run_job(
     let work = async {
         match lease.kind.as_str() {
             "insertion" | "rescore" => work(orch, &lease, slice_deadline.clone()).await,
-            "overlap" | "premise" => {
-                super::overlap::work(orch, &lease, slice_deadline.clone()).await
-            }
+            "overlap" | "premise" => super::overlap::work(orch, &lease, slice_deadline.clone())
+                .await
+                .map(Step::Done),
             other => Err(format!("Unknown queue placement job kind: {other}")),
         }
     };
     let result = match slice_deadline.timeout(work).await {
-        Ok(result) => result,
-        Err(_) => {
-            let progress=orch.db.local.query_opt(
-                "SELECT progress FROM queue_placement_jobs WHERE id=?1 AND lease_owner=?2 AND lease_generation=?3",
-                params![lease.id.as_str(),lease.holder.as_str(),lease.lease_generation],|r|r.text(0)
-            ).await.map_err(|e|e.to_string())?.unwrap_or_else(||lease.progress.clone());
-            let overlap = matches!(lease.kind.as_str(), "overlap" | "premise");
-            if overlap {
-                orch.db.local.execute(
-                    "UPDATE queue_placement_jobs SET payload=json_set(payload,'$.incomplete_reason','deadline')
-                     WHERE id=?1 AND lease_owner=?2 AND lease_generation=?3 AND generation=?4",
-                    params![lease.id.as_str(),lease.holder.as_str(),lease.lease_generation,lease.generation],
-                ).await.map_err(|e|e.to_string())?;
-            }
-            // The slice ran out while the job worked, most often while a
-            // spawned comparison was settling; that comparison records its own
-            // outcome. A ranking that checkpointed an answer this slice
-            // advanced. An overlap check decides all its candidates at once,
-            // so its slice running out means one outlived it.
-            let retry = if !overlap && progress != lease.progress {
-                Retry::Prompt
-            } else {
-                Retry::SliceExpired
-            };
-            Ok((false, progress, retry))
+        Ok(Ok(Step::Done(outcome))) => Ok(outcome),
+        Ok(Ok(Step::Apply {
+            snapshot,
+            ordered,
+            reason,
+            progress,
+        })) => {
+            apply_outside_slice(
+                orch,
+                &lease,
+                &slice_deadline,
+                snapshot,
+                ordered,
+                reason,
+                progress,
+            )
+            .await
         }
+        Ok(Err(error)) => Err(error),
+        Err(_) => slice_ran_out(orch, &lease).await,
     };
     match result {
         Ok((complete, progress, retry)) => {
@@ -270,6 +280,80 @@ pub(super) async fn run_job(
         }
     }
 }
+/// Applies the placement a slice settled on, outside the slice. An expired
+/// slice does not begin one. Once begun it runs on its own task to its end, so
+/// neither the slice nor a caller that stops waiting can cut its write off
+/// between `BEGIN` and `COMMIT`, and the job records what it did. The whole
+/// apply is the task, queue lock included: awaiting a spawned write while
+/// holding the lock can starve it. A late apply that lost its lease is a no-op:
+/// its write rechecks the lease and generation inside the transaction.
+async fn apply_outside_slice(
+    orch: &Orchestrator,
+    lease: &Lease,
+    deadline: &Deadline,
+    snapshot: Box<PlacementSnapshot>,
+    ordered: Vec<String>,
+    reason: &'static str,
+    progress: String,
+) -> Result<(bool, String, Retry), String> {
+    let snapshot = *snapshot;
+    if deadline.expired() {
+        // Not a comparison cut off, so it does not count toward the backoff.
+        let progress = current_progress(orch, lease).await?;
+        return Ok((false, progress, Retry::Prompt));
+    }
+    let (owned, held) = (orch.clone(), lease.clone());
+    let applied = cairn_common::task::to_completion(async move {
+        queue::apply_placement(&owned, &snapshot, &held, &ordered, reason).await
+    })
+    .await?;
+    Ok((
+        applied,
+        if applied { progress } else { "{}".into() },
+        Retry::Prompt,
+    ))
+}
+
+/// The progress this holder last checkpointed, or the lease's own when it
+/// checkpointed none.
+async fn current_progress(orch: &Orchestrator, lease: &Lease) -> Result<String, String> {
+    Ok(orch.db.local.query_opt(
+        "SELECT progress FROM queue_placement_jobs WHERE id=?1 AND lease_owner=?2 AND lease_generation=?3",
+        params![lease.id.as_str(),lease.holder.as_str(),lease.lease_generation],|r|r.text(0)
+    ).await.map_err(|e|e.to_string())?.unwrap_or_else(||lease.progress.clone()))
+}
+
+/// The slice ran out while the job worked, most often while a spawned
+/// comparison was settling; that comparison records its own outcome. A
+/// ranking that checkpointed an answer this slice advanced. An overlap check
+/// decides all its candidates at once, so its slice running out means one
+/// outlived it.
+async fn slice_ran_out(
+    orch: &Orchestrator,
+    lease: &Lease,
+) -> Result<(bool, String, Retry), String> {
+    let progress = current_progress(orch, lease).await?;
+    let overlap = matches!(lease.kind.as_str(), "overlap" | "premise");
+    if overlap {
+        let (db, held) = (orch.db.local.clone(), lease.clone());
+        cairn_common::task::to_completion(async move {
+            db.execute(
+                "UPDATE queue_placement_jobs SET payload=json_set(payload,'$.incomplete_reason','deadline')
+                 WHERE id=?1 AND lease_owner=?2 AND lease_generation=?3 AND generation=?4",
+                params![held.id.as_str(),held.holder.as_str(),held.lease_generation,held.generation],
+            ).await
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    let retry = if !overlap && progress != lease.progress {
+        Retry::Prompt
+    } else {
+        Retry::SliceExpired
+    };
+    Ok((false, progress, retry))
+}
+
 /// Counts a slice lost to its own deadline mid-comparison and returns the
 /// retry delay; any other slice ending breaks the run and clears the count.
 async fn settle_slice(db: &LocalDb, lease: &Lease, retry: Retry) -> Result<i64, String> {
@@ -318,21 +402,22 @@ async fn settle_slice(db: &LocalDb, lease: &Lease, retry: Retry) -> Result<i64, 
 const CACHED_COMPARISON_SQL: &str =
     "SELECT payload FROM queue_comparisons WHERE issue_a=?1 AND issue_b=?2 AND context_version=?3 AND text_hash_a=?4 AND text_hash_b=?5 AND scorer='pairwise' AND scorer_version=1 AND json_extract(payload,'$.outcome') IN ('before','after','tie') ORDER BY id DESC LIMIT 1";
 
-async fn work(
-    orch: &Orchestrator,
-    lease: &Lease,
-    deadline: Deadline,
-) -> Result<(bool, String, Retry), String> {
+async fn work(orch: &Orchestrator, lease: &Lease, deadline: Deadline) -> Result<Step, String> {
     let owner: Owner = serde_json::from_str(&lease.owner_key).map_err(|e| e.to_string())?;
+    // The snapshot cancels a rescore whose owner left the queue: a write the
+    // deadline may stop waiting for but must not cut off.
+    let (owned, held, of) = (orch.clone(), lease.clone(), owner.clone());
     let snapshot = match deadline
-        .timeout(queue::placement_job_snapshot(orch, &owner, lease))
+        .timeout(cairn_common::task::to_completion(async move {
+            queue::placement_job_snapshot(&owned, &of, &held).await
+        }))
         .await
     {
         Ok(result) => match result? {
             Some(snapshot) => snapshot,
-            None => return Ok((true, "{}".into(), Retry::Prompt)),
+            None => return Ok(Step::Done((true, "{}".into(), Retry::Prompt))),
         },
-        Err(_) => return Ok((false, lease.progress.clone(), Retry::Prompt)),
+        Err(_) => return Ok(Step::Done((false, lease.progress.clone(), Retry::Prompt))),
     };
     let key = snapshot_key(&snapshot);
     // An insertion ranks within its subject's fact tier; an owner-wide
@@ -363,8 +448,12 @@ async fn work(
     };
     // A subject outside the movable set cannot be automatically moved.
     if lease.kind == "insertion" && !ids.iter().any(|id| Some(id) == lease.execution_id.as_ref()) {
-        let applied = queue::apply_placement(orch, &snapshot, lease, &ids, "").await?;
-        return Ok((applied, "{}".into(), Retry::Prompt));
+        return Ok(Step::Apply {
+            snapshot: Box::new(snapshot),
+            ordered: ids,
+            reason: "",
+            progress: "{}".into(),
+        });
     }
     let mut progress = Progress::restore(
         &lease.progress,
@@ -388,17 +477,12 @@ async fn work(
             } else {
                 ""
             };
-            let applied =
-                queue::apply_placement(orch, &snapshot, lease, &progress.sorted, reason).await?;
-            return Ok((
-                applied,
-                if applied {
-                    serde_json::to_string(&progress).unwrap()
-                } else {
-                    "{}".into()
-                },
-                Retry::Prompt,
-            ));
+            return Ok(Step::Apply {
+                ordered: progress.sorted.clone(),
+                progress: serde_json::to_string(&progress).unwrap(),
+                snapshot: Box::new(snapshot),
+                reason,
+            });
         };
         let mut evidence_lease = lease.clone();
         if let Some(entry) = snapshot
@@ -511,17 +595,27 @@ async fn work(
         }
         progress.accept(evidence.outcome);
         landed = true;
-        let (checkpoint, l) = (serde_json::to_string(&progress).unwrap(), lease.clone());
-        orch.db.local.write(move |conn| {
-            let (checkpoint,l)=(checkpoint.clone(),l.clone());
-            Box::pin(async move {
-                conn.execute("UPDATE queue_placement_jobs SET progress=?4 WHERE id=?1 AND state='leased' AND lease_owner=?2 AND lease_generation=?3 AND generation=?5",
-                    params![l.id,l.holder,l.lease_generation,checkpoint,l.generation]).await?;
-                Ok(())
-            })
+        let (checkpoint, l, db) = (
+            serde_json::to_string(&progress).unwrap(),
+            lease.clone(),
+            orch.db.local.clone(),
+        );
+        cairn_common::task::to_completion(async move {
+            db.write(move |conn| {
+                let (checkpoint,l)=(checkpoint.clone(),l.clone());
+                Box::pin(async move {
+                    conn.execute("UPDATE queue_placement_jobs SET progress=?4 WHERE id=?1 AND state='leased' AND lease_owner=?2 AND lease_generation=?3 AND generation=?5",
+                        params![l.id,l.holder,l.lease_generation,checkpoint,l.generation]).await?;
+                    Ok(())
+                })
+            }).await
         }).await.map_err(|e|e.to_string())?;
     }
-    Ok((false, serde_json::to_string(&progress).unwrap(), retry))
+    Ok(Step::Done((
+        false,
+        serde_json::to_string(&progress).unwrap(),
+        retry,
+    )))
 }
 async fn persist_evidence(
     db: &LocalDb,
@@ -935,12 +1029,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
+        assert!(matches!(
             work(&orch, &orphan, (Instant::now() + SLICE).into())
                 .await
-                .unwrap()
-                .0
-        );
+                .unwrap(),
+            Step::Done((true, _, _))
+        ));
         store::release(db, &orphan, 3793, 0, "late").await.unwrap();
         let terminal = db.query_opt(
             "SELECT state,generation,last_rescore_started_at,progress FROM queue_placement_jobs WHERE id=?1",

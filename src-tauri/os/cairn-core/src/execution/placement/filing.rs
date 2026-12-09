@@ -257,14 +257,28 @@ pub async fn filed_held(
         orch,
         execution_id,
         project_id,
-        async {
-            capture_placement(orch, execution_id, project_id, None)
-                .await
-                .map(|(snapshot, _)| snapshot)
-        },
+        shielded_capture(orch, execution_id, project_id),
         true,
         held_until,
     )
+    .await
+}
+
+/// The filing's first placement capture. It reads the run queue, which stores
+/// what it reconciles, under the filing deadline: that deadline may stop
+/// waiting for the write but must not cut it off.
+async fn shielded_capture(
+    orch: &Orchestrator,
+    execution_id: &str,
+    project_id: &str,
+) -> Result<FilingSnapshot, String> {
+    let (orch, execution_id, project_id) =
+        (orch.clone(), execution_id.to_owned(), project_id.to_owned());
+    cairn_common::task::to_completion(async move {
+        capture_placement(&orch, &execution_id, &project_id, None)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    })
     .await
 }
 
@@ -273,11 +287,7 @@ pub(crate) async fn filed_unreported(orch: &Orchestrator, execution_id: &str, pr
         orch,
         execution_id,
         project_id,
-        async {
-            capture_placement(orch, execution_id, project_id, None)
-                .await
-                .map(|(snapshot, _)| snapshot)
-        },
+        shielded_capture(orch, execution_id, project_id),
         false,
         None,
     )
@@ -622,11 +632,15 @@ pub(super) async fn record_overlap_measurement_baseline(
         "recorded_at": orch.services.clock.now(),
     })
     .to_string();
-    orch.db.local.execute(
-        "UPDATE queue_placement_jobs SET payload=json_set(payload,'$.measurement_baseline',json(?2))
-         WHERE id=?1 AND json_type(payload,'$.measurement_baseline') IS NULL",
-        params![format!("overlap:{execution_id}"),baseline],
-    ).await.map_err(|error| error.to_string())?;
+    // Runs inside the overlap job's slice, which may stop waiting for it.
+    let (local, id) = (orch.db.local.clone(), format!("overlap:{execution_id}"));
+    cairn_common::task::to_completion(async move {
+        local.execute(
+            "UPDATE queue_placement_jobs SET payload=json_set(payload,'$.measurement_baseline',json(?2))
+             WHERE id=?1 AND json_type(payload,'$.measurement_baseline') IS NULL",
+            params![id,baseline],
+        ).await
+    }).await.map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -770,7 +784,14 @@ pub async fn capture(
 }
 
 async fn attach_overlap(orch: &Orchestrator, execution_id: &str, snapshot: &mut FilingSnapshot) {
-    match super::overlap::snapshot(orch, execution_id).await {
+    // The snapshot reads the run queue, which stores what it reconciles; the
+    // filing deadline may stop waiting for that write but must not cut it off.
+    let (owned, id) = (orch.clone(), execution_id.to_owned());
+    let read =
+        cairn_common::task::to_completion(
+            async move { super::overlap::snapshot(&owned, &id).await },
+        );
+    match read.await {
         Ok((overlaps, pending, reason)) => {
             snapshot.overlaps = overlaps;
             snapshot.overlap_pending = pending;

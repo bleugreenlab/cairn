@@ -908,6 +908,8 @@ async fn under_lock(
         })
     });
     if rows != before || !dropped.is_empty() || metadata_changed || !demand.is_empty() {
+        // Inline under the lock: a caller under a deadline runs this whole
+        // pass on its own task instead (`cairn_common::task::to_completion`).
         write_rows(
             &local,
             rows.clone(),
@@ -1519,6 +1521,8 @@ async fn apply_placement_at_boundary(
                 conn.execute("UPDATE run_queue SET rank=?2,version=version+CASE WHEN rank<>?2 THEN 1 ELSE 0 END WHERE execution_id=?1",
                     params![row.execution_id.as_str(),row.rank]).await?;
             }
+            #[cfg(test)]
+            mid_apply::reached(&lease.id).await;
             let mut totals=conn.query(
                 "SELECT decide_calls,input_tokens,output_tokens,payload FROM queue_placement_jobs WHERE id=?1",
                 params![lease.id.as_str()],
@@ -1658,6 +1662,34 @@ pub async fn filing_snapshot(
         .await
         .map_err(|e| e.to_string())?;
     Ok((state, placement))
+}
+
+/// Holds a placement's apply inside its write transaction, after `BEGIN` and
+/// its rank updates, so a test can let the job's slice run out mid-write.
+#[cfg(test)]
+pub(crate) mod mid_apply {
+    use std::{future::Future, pin::Pin, sync::Mutex};
+
+    type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
+    static PAUSES: Mutex<Vec<(String, Pause)>> = Mutex::new(Vec::new());
+
+    /// The next apply of job `job` waits on `pause` mid-transaction.
+    pub(crate) fn pause(job: &str, pause: Pause) {
+        PAUSES.lock().unwrap().push((job.to_owned(), pause));
+    }
+
+    pub(super) async fn reached(job: &str) {
+        let pause = {
+            let mut pauses = PAUSES.lock().unwrap();
+            pauses
+                .iter()
+                .position(|(held, _)| held == job)
+                .map(|at| pauses.remove(at).1)
+        };
+        if let Some(pause) = pause {
+            pause.await;
+        }
+    }
 }
 
 /// Fixtures these tests share with the resource-surface tests in cairn-resources.

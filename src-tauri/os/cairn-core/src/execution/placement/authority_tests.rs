@@ -2208,3 +2208,69 @@ async fn only_a_provider_failure_or_repeated_slice_expiries_back_a_job_off() {
     let (_, expiries, reason) = retry_record(&db, &job).await;
     assert_eq!((expiries, reason), (None, None));
 }
+
+/// A slice that runs out while its apply's write transaction is open does not
+/// cut the write off: the apply commits, the job records it as applied, and no
+/// transaction is left behind for the next AUTOINCREMENT insert to wait on.
+#[tokio::test]
+async fn a_slice_that_runs_out_mid_apply_leaves_the_apply_to_commit_and_be_recorded() {
+    let orch = transport_fixture(Inverted::new(&[("a1", 2), ("a2", 3), ("new", 4)])).await;
+    let db = orch.db.local.clone();
+    lane(&orch, &[("a1", 2), ("a2", 3)], ("new", 4)).await;
+    let job = insertion_job(&db, "new").await;
+    let (entered, has_entered) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
+    crate::execution::queue::mid_apply::pause(
+        &job,
+        Box::pin(async move {
+            let _ = entered.send(());
+            let _ = resumed.await;
+        }),
+    );
+    let (deadline, expire) = crate::deadline::Deadline::injected(
+        Instant::now() + super::filing::BUDGET,
+        super::filing::BUDGET,
+    );
+    let slice = super::jobs::run_job(&orch, &job, deadline);
+    tokio::pin!(slice);
+    tokio::select! {
+        biased;
+        _ = has_entered => {},
+        result = &mut slice => panic!("the slice ended before its apply began writing: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("the apply never began writing"),
+    }
+    expire.fire();
+    // Before the fix the slice dropped the apply here, mid-transaction, and
+    // released the job as an expired slice.
+    let ended_mid_write = tokio::time::timeout(Duration::from_millis(200), &mut slice)
+        .await
+        .is_ok();
+    let _ = resume.send(());
+    if !ended_mid_write {
+        slice.await.unwrap();
+    }
+    assert_eq!(job_state(&db, &job).await.as_deref(), Some("completed"));
+    assert_eq!(listed(&db).await, ["seat", "new", "a1", "a2"]);
+    let applied = db
+        .query_one(
+            "SELECT COUNT(*) FROM queue_placements WHERE job_id=?1 AND status='applied'",
+            params![job.as_str()],
+            |r| r.i64(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied, 1);
+    db.execute(
+        "CREATE TABLE after_apply (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT)",
+        (),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        db.execute("INSERT INTO after_apply (body) VALUES ('next')", ()),
+    )
+    .await
+    .expect("an insert into another AUTOINCREMENT table waited on the apply")
+    .unwrap();
+}

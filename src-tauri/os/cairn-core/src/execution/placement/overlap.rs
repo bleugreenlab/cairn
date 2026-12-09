@@ -402,7 +402,7 @@ pub async fn enrich(
     execution_id: &str,
     deadline: Deadline,
 ) -> Result<(), String> {
-    let Ok(Ok(_permit)) = deadline
+    let Ok(Ok(permit)) = deadline
         .timeout(jobs::permits().clone().acquire_owned())
         .await
     else {
@@ -419,7 +419,13 @@ pub async fn enrich(
     {
         return Ok(());
     }
-    jobs::run_job(orch, &format!("overlap:{execution_id}"), deadline).await
+    // A filing that stops waiting must not cut the job's own writes off.
+    let (orch, id) = (orch.clone(), format!("overlap:{execution_id}"));
+    cairn_common::task::to_completion(async move {
+        let _permit = permit;
+        jobs::run_job(&orch, &id, deadline).await
+    })
+    .await
 }
 async fn wait_for_subject_vector(
     orch: &Orchestrator,
@@ -781,11 +787,16 @@ async fn premise_subject(orch: &Orchestrator, lease: &Lease) -> Result<PremiseSu
         )),
     })))
 }
+// The job's writes run to completion: its slice may stop waiting for them, but
+// must not cut one off between `BEGIN` and `COMMIT`.
 async fn payload_patch(orch: &Orchestrator, lease: &Lease, patch: Value) -> Result<(), String> {
-    orch.db.local.execute(
-        "UPDATE queue_placement_jobs SET payload=json_patch(payload,?4) WHERE id=?1 AND state='leased' AND lease_owner=?2 AND lease_generation=?3 AND generation=?5",
-        params![lease.id.as_str(),lease.holder.as_str(),lease.lease_generation,patch.to_string(),lease.generation]
-    ).await.map_err(|e|e.to_string())?;
+    let (db, lease) = (orch.db.local.clone(), lease.clone());
+    cairn_common::task::to_completion(async move {
+        db.execute(
+            "UPDATE queue_placement_jobs SET payload=json_patch(payload,?4) WHERE id=?1 AND state='leased' AND lease_owner=?2 AND lease_generation=?3 AND generation=?5",
+            params![lease.id.as_str(),lease.holder.as_str(),lease.lease_generation,patch.to_string(),lease.generation]
+        ).await
+    }).await.map_err(|e|e.to_string())?;
     Ok(())
 }
 async fn skip(
@@ -802,10 +813,17 @@ async fn skip(
     Ok((true, "{}".into(), jobs::Retry::Prompt))
 }
 async fn complete(orch: &Orchestrator, lease: &Lease) -> Result<(), String> {
-    orch.db.local.execute(
-        "UPDATE queue_placement_jobs SET state='completed',completed_at=?4,updated_at=?4,lease_owner=NULL,lease_expires_at=NULL,payload=json_remove(payload,'$.incomplete_reason') WHERE id=?1 AND state='leased' AND lease_owner=?2 AND lease_generation=?3 AND generation=?5",
-        params![lease.id.as_str(),lease.holder.as_str(),lease.lease_generation,orch.services.clock.now(),lease.generation]
-    ).await.map_err(|e|e.to_string())?;
+    let (db, lease, now) = (
+        orch.db.local.clone(),
+        lease.clone(),
+        orch.services.clock.now(),
+    );
+    cairn_common::task::to_completion(async move {
+        db.execute(
+            "UPDATE queue_placement_jobs SET state='completed',completed_at=?4,updated_at=?4,lease_owner=NULL,lease_expires_at=NULL,payload=json_remove(payload,'$.incomplete_reason') WHERE id=?1 AND state='leased' AND lease_owner=?2 AND lease_generation=?3 AND generation=?5",
+            params![lease.id.as_str(),lease.holder.as_str(),lease.lease_generation,now,lease.generation]
+        ).await
+    }).await.map_err(|e|e.to_string())?;
     Ok(())
 }
 async fn defer(
@@ -815,13 +833,14 @@ async fn defer(
     delay: i64,
 ) -> Result<(bool, String, jobs::Retry), String> {
     payload_patch(orch, lease, json!({"incomplete_reason":reason})).await?;
-    store::release(
-        &orch.db.local,
-        lease,
+    let (db, held, now) = (
+        orch.db.local.clone(),
+        lease.clone(),
         orch.services.clock.now(),
-        delay,
-        &lease.progress,
-    )
+    );
+    cairn_common::task::to_completion(async move {
+        store::release(&db, &held, now, delay, &held.progress).await
+    })
     .await
     .map_err(|e| e.to_string())?;
     // This job has already released its lease with the continuation backoff.
@@ -1046,24 +1065,30 @@ async fn remember(
             .is_some();
         if !exists {
             // Agent is the automated source; create does not announce.
-            crate::issues::comments::create(
-                &db,
-                orch.services.clock.as_ref(),
+            let (clock, comment) = (
+                orch.services.clock.clone(),
                 crate::models::CreateComment {
                     issue_id: candidate.text.issue_id.clone(),
                     content: comment.clone(),
                     source: crate::models::CommentSource::Agent,
                 },
-            )
+            );
+            cairn_common::task::to_completion(async move {
+                crate::issues::comments::create(&db, clock.as_ref(), comment).await
+            })
             .await
             .map_err(|e| e.to_string())?;
         }
     }
     // The comment and runner-local obligation are independent writes.
     // Revalidate source facts before the non-announcing comment,
-    // then fence the local reinsertion against fresh queue authority.
+    // then fence the local reinsertion against fresh queue authority. The
+    // fence and the write are one task: a spawned write awaited under the queue
+    // lock can be starved.
+    let orch = orch.clone();
+    cairn_common::task::to_completion(async move {
     let boundary = if lease.kind == "premise" {
-        Some(queue::placement_boundary(orch).await?)
+        Some(queue::placement_boundary(&orch).await?)
     } else {
         None
     };
@@ -1100,6 +1125,7 @@ async fn remember(
             Ok(())
         })
     }).await.map_err(|e|e.to_string())
+    }).await
 }
 pub async fn work(
     orch: &Orchestrator,
