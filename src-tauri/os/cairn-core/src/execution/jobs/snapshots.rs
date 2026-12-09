@@ -1116,10 +1116,10 @@ pub(crate) fn store_attention_push_event(
     now: i32,
     turn_id: Option<&str>,
 ) -> Result<String, String> {
-    // CAIRN-1891: the carrying event for a resumed-into wake renders through the
-    // wake-card formatter; `content` is the structured `{active, catchup}` JSON.
+    // Empty operator projections still need a durable carrying event, without
+    // creating a chat row. The resolved prompt remains in the event content.
     let transcript_event = TranscriptEvent {
-        event_type: "attention:briefing".to_string(),
+        event_type: crate::orchestrator::attention_push::push_event_type(content).to_string(),
         session_id: Some(session_id.to_string()),
         parent_tool_use_id: None,
         content: Some(content.to_string()),

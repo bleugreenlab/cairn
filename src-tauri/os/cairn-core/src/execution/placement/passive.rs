@@ -48,7 +48,16 @@ pub fn summary_text(summary: &serde_json::Value, notes: &[serde_json::Value]) ->
     let ranking = if let Some(items) = summary.get("items").and_then(|v| v.as_object()) {
         items
             .values()
-            .filter_map(|v| v.as_str())
+            .filter_map(|v| {
+                if let Some(text) = v.as_str() {
+                    return Some(text.to_owned());
+                }
+                Some(format!(
+                    "{}: queued {}",
+                    v.get("reference")?.as_str()?,
+                    v.get("position")?.as_u64()?
+                ))
+            })
             .collect::<Vec<_>>()
             .join(" ")
     } else {
@@ -219,11 +228,89 @@ pub async fn publish_summary_for_owner(
     publish_summaries(orch, summaries).await
 }
 
+/// Derive novelty from reversible carrying receipts, never from a generation
+/// projection: an unrelated note can advance that generation.
+async fn delivered_placements(
+    db: &LocalDb,
+    recipient: &str,
+    owner_key: &str,
+    carrier: &serde_json::Value,
+    execution_ids: &std::collections::BTreeSet<String>,
+) -> Result<std::collections::BTreeMap<String, usize>, String> {
+    if execution_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let recipient = recipient.to_owned();
+    let key = format!("{}{}", push::QUEUE_PLACEMENT_PREFIX, owner_key);
+    let carrier = carrier.clone();
+    let execution_ids = execution_ids.clone();
+    db.read(move |conn| {
+        let (recipient, key, carrier, execution_ids) = (
+            recipient.clone(),
+            key.clone(),
+            carrier.clone(),
+            execution_ids.clone(),
+        );
+        Box::pin(async move {
+            let mut remaining = execution_ids;
+            let mut delivered = std::collections::BTreeMap::new();
+            let mut rows = conn
+                .query(
+                    "SELECT content_ref FROM attention_pushes WHERE recipient=?1 AND key=?2
+                 AND delivered_event_id IS NOT NULL ORDER BY created_at DESC, rowid DESC",
+                    params![recipient, key],
+                )
+                .await?;
+            while !remaining.is_empty() {
+                let Some(row) = rows.next().await? else {
+                    break;
+                };
+                let Ok(previous) = serde_json::from_str::<QueuePlacementSummary>(&row.text(0)?)
+                else {
+                    continue;
+                };
+                for (id, placement) in previous.placements {
+                    if remaining.remove(&id) {
+                        delivered.insert(id, placement.position);
+                    }
+                }
+                // Historic bundles have execution-keyed prose only on their carrier.
+                // Match exact sentences, rather than guessing identity from a title.
+                if let Some(items) = carrier.get("items").and_then(|v| v.as_object()) {
+                    for (id, value) in items {
+                        if !remaining.contains(id) {
+                            continue;
+                        }
+                        let Some(sentence) = value.as_str() else {
+                            continue;
+                        };
+                        if !previous.text.contains(sentence) {
+                            continue;
+                        }
+                        if let Some(position) = sentence
+                            .rsplit_once(": queued ")
+                            .and_then(|(_, n)| n.trim_end_matches('.').parse::<usize>().ok())
+                        {
+                            remaining.remove(id);
+                            delivered.insert(id.clone(), position);
+                        }
+                    }
+                }
+            }
+            Ok(delivered)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 async fn publish_summaries(
     orch: &Orchestrator,
     summaries: Vec<SummaryCarrier>,
 ) -> Result<usize, String> {
     let mut published = 0;
+    let mut queue = None;
+    let mut references = std::collections::BTreeMap::new();
     for (job_id, owner_key, generation, _delivered_generation) in summaries {
         // A newer application may commit between enumeration and this lookup.
         // Its payload must never be published under the older generation.
@@ -249,14 +336,87 @@ async fn publish_summaries(
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        let text = summary_text(summary, &notes);
         let Some((db, recipient)) = recipient_for_owner(orch, &owner_key).await? else {
             continue;
         };
+        let mut placements = std::collections::BTreeMap::new();
+        if let Some(items) = summary
+            .get("items")
+            .and_then(|v| v.as_object())
+            .filter(|items| !items.is_empty())
+        {
+            // Keep the queue reconciliation future out of callers' launch stacks.
+            let queue = match &queue {
+                Some(queue) => queue,
+                None => queue.insert(Box::pin(crate::execution::queue::read(orch)).await?),
+            };
+            for id in items.keys() {
+                let Some(item) = queue.items.iter().find(|item| &item.execution_id == id) else {
+                    continue;
+                };
+                let Some(position) = item.in_line() else {
+                    continue;
+                };
+                if !references.contains_key(&item.issue_id) {
+                    let mut reference = None;
+                    for source in orch.db.all_dbs().await {
+                        reference = source.query_opt_text(
+                            "SELECT p.key || '/' || i.number FROM issues i JOIN projects p ON p.id=i.project_id WHERE i.id=?1",
+                            params![item.issue_id.as_str()],
+                        ).await.map_err(|e| e.to_string())?;
+                        if reference.is_some() {
+                            break;
+                        }
+                    }
+                    references.insert(item.issue_id.clone(), reference);
+                }
+                if let Some(reference) = references.get(&item.issue_id).and_then(|v| v.clone()) {
+                    placements.insert(
+                        id.clone(),
+                        push::QueuePlacement {
+                            reference,
+                            position,
+                        },
+                    );
+                }
+            }
+        }
+        let delivered = if placements.is_empty() {
+            Default::default()
+        } else {
+            delivered_placements(
+                &db,
+                &recipient,
+                &owner_key,
+                summary,
+                &placements.keys().cloned().collect(),
+            )
+            .await?
+        };
+        // Retire absent memberships on the carrier too, so a later session or
+        // unrelated note cannot resurrect their old placement.
+        let mut retained = summary.clone();
+        if let Some(items) = retained.get_mut("items").and_then(|v| v.as_object_mut()) {
+            items.retain(|id, _| placements.contains_key(id));
+        }
+        retained["text"] = serde_json::Value::String(summary_text(&retained, &notes));
+        if retained != *summary {
+            orch.db.local.execute(
+                "UPDATE queue_placement_jobs SET payload=json_set(payload,'$.queue_summary',json(?1))
+                 WHERE id=?2 AND summary_generation=?3",
+                params![retained.to_string(), job_id.as_str(), generation],
+            ).await.map_err(|e| e.to_string())?;
+        }
+        placements.retain(|id, placement| delivered.get(id) != Some(&placement.position));
         let summary = QueuePlacementSummary {
             job_id: job_id.clone(),
             generation,
-            text,
+            text: notes
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            placements,
         };
         let (created, delivered) = crate::orchestrator::attention_delivery::publish_queue_summary(
             &db, &recipient, &owner_key, &summary,
@@ -301,6 +461,81 @@ pub async fn pending_summary_for_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn placement_receipts_survive_reopen_and_changed_position_is_novel_once() {
+        use crate::orchestrator::attention_delivery::testing::seed;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("novelty.db");
+        let db = LocalDb::open_migrated_for_test(&path).await.unwrap();
+        seed(&db, "active", None, None).await;
+        let carrier = serde_json::json!({"items":{"exec-1":"Old title: queued 3."}});
+        let execution_ids = ["exec-1".to_owned()].into();
+        let summary = QueuePlacementSummary {
+            job_id: "rescore:owner".into(),
+            generation: 1,
+            placements: Default::default(),
+            text: "Old title: queued 3.".into(),
+        };
+        crate::orchestrator::attention_delivery::publish_queue_summary(
+            &db, "watcher", "owner", &summary,
+        )
+        .await
+        .unwrap();
+        db.execute_script(
+            "INSERT INTO events(id,run_id,sequence,timestamp,event_type,data,created_at)
+             VALUES('carry-old','run-1',1,1,'attention:briefing','{}',1);
+             UPDATE attention_pushes SET delivered_event_id='carry-old' WHERE recipient='watcher';",
+        )
+        .await
+        .unwrap();
+        drop(db);
+        let db = LocalDb::open(&path).await.unwrap();
+        let delivered = delivered_placements(&db, "watcher", "owner", &carrier, &execution_ids)
+            .await
+            .unwrap();
+        assert_eq!(delivered.get("exec-1"), Some(&3));
+        assert_ne!(delivered.get("exec-1"), Some(&2));
+        let summary = QueuePlacementSummary {
+            job_id: "rescore:owner".into(),
+            generation: 2,
+            placements: [(
+                "exec-1".into(),
+                push::QueuePlacement {
+                    reference: "proj/2".into(),
+                    position: 2,
+                },
+            )]
+            .into(),
+            text: String::new(),
+        };
+        assert_eq!(summary.render_text(), "proj/2: queued 2");
+        crate::orchestrator::attention_delivery::publish_queue_summary(
+            &db, "watcher", "owner", &summary,
+        )
+        .await
+        .unwrap();
+        db.execute_script(
+            "INSERT INTO events(id,run_id,sequence,timestamp,event_type,data,created_at)
+             VALUES('carry-new','run-1',2,2,'attention:briefing','{}',2);
+             UPDATE attention_pushes SET delivered_event_id='carry-new' WHERE delivered_event_id IS NULL;"
+        ).await.unwrap();
+        assert_eq!(
+            delivered_placements(&db, "watcher", "owner", &carrier, &execution_ids)
+                .await
+                .unwrap()
+                .get("exec-1"),
+            Some(&2)
+        );
+        push::revert_delivery(&db, "carry-new").await.unwrap();
+        assert_eq!(
+            delivered_placements(&db, "watcher", "owner", &carrier, &execution_ids)
+                .await
+                .unwrap()
+                .get("exec-1"),
+            Some(&3)
+        );
+    }
 
     #[tokio::test]
     async fn notes_are_bounded_preserve_ranking_and_do_not_schedule_work() {

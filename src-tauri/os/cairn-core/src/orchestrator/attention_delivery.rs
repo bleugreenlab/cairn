@@ -107,7 +107,7 @@ pub(crate) async fn publish_queue_summary(
             let mut latest = conn
                 .query(
                     "SELECT content_ref FROM attention_pushes WHERE recipient=?1 AND key=?2
-                 ORDER BY rowid DESC LIMIT 1",
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
                     cairn_db::turso::params![recipient.as_str(), key.as_str()],
                 )
                 .await?;
@@ -127,6 +127,25 @@ pub(crate) async fn publish_queue_summary(
                 }
             }
             drop(latest);
+            let incoming: cairn_attention::push::QueuePlacementSummary =
+                serde_json::from_str(&content).expect("serialized summary");
+            if incoming.render_text().is_empty() {
+                conn.execute(
+                    "UPDATE attention_pushes SET retired_at=unixepoch(),
+                     retirement_reason='queue_placement_settled'
+                     WHERE recipient=?1 AND key=?2 AND delivered_event_id IS NULL AND retired_at IS NULL",
+                    cairn_db::turso::params![recipient, key],
+                ).await?;
+                return Ok((false, true));
+            }
+            // Publication can reconcile legacy prose or stale members without
+            // advancing the carrier generation. Invalidate any captured receipt.
+            conn.execute(
+                "UPDATE attention_pushes SET content_ref=?1,generation=generation+1
+                 WHERE recipient=?2 AND key=?3 AND fingerprint=?4
+                 AND delivered_event_id IS NULL AND retired_at IS NULL AND content_ref<>?1",
+                cairn_db::turso::params![content.as_str(), recipient.as_str(), key.as_str(), fingerprint.as_str()],
+            ).await?;
             let created = cairn_attention::push::push_fingerprinted_conn(
                 conn,
                 &recipient,
@@ -267,6 +286,7 @@ mod tests {
         let mut summary = QueuePlacementSummary {
             job_id: "rescore:owner".into(),
             generation: 1,
+            placements: Default::default(),
             text: "cairn/2 moved to queued 3.".into(),
         };
         assert_eq!(

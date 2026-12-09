@@ -835,7 +835,7 @@ pub struct SettleTimings {
     pub facts_ms: u64,
     /// Acting on the decision, after the lock is released.
     pub act_ms: u64,
-    /// Queue states recorded by the act.
+    /// Queue states projected during the locked pass.
     pub act_records: usize,
     /// Seated executions whose held work the act resumed.
     pub act_resumes: usize,
@@ -921,6 +921,9 @@ async fn under_lock(
         .map_err(|error| format!("failed to store the run queue: {error}"))?;
     }
     let state = decide(&rows, &facts, fleet_cap);
+    // Readers of the reconciled list must not observe an older waiting-state
+    // projection until a later settle happens to act on this same decision.
+    let records = Box::pin(record_states(&state, &located)).await;
     let lock_ms = elapsed_ms(locked);
     log::debug!(
         "run queue pass caller={caller} wait_ms={wait_ms} lock_ms={lock_ms} facts_ms={facts_ms} live={}",
@@ -933,6 +936,7 @@ async fn under_lock(
             wait_ms,
             lock_ms,
             facts_ms,
+            act_records: records,
             ..SettleTimings::default()
         },
     })
@@ -1107,7 +1111,6 @@ pub async fn settle_timed(orch: &Orchestrator) -> Result<(QueueState, SettleTimi
     let acted = std::time::Instant::now();
     let acts = act(orch, &state, &located).await;
     timings.act_ms = elapsed_ms(acted);
-    timings.act_records = acts.records;
     timings.act_resumes = acts.resumes;
     timings.act_resume_ms = acts.resume_ms;
     timings.act_displacements = acts.displacements;
@@ -1116,7 +1119,6 @@ pub async fn settle_timed(orch: &Orchestrator) -> Result<(QueueState, SettleTimi
 
 /// What one act did.
 struct Acts {
-    records: usize,
     resumes: usize,
     resume_ms: u64,
     displacements: usize,
@@ -1128,7 +1130,6 @@ struct Acts {
 /// nothing held, an unchanged state, and an unseated job already holding its
 /// displacement are no-ops, so a repeated settle stops nothing twice.
 async fn act(orch: &Orchestrator, state: &QueueState, located: &Located) -> Acts {
-    let records = record_states(state, located).await;
     let resuming = std::time::Instant::now();
     let mut resumes = 0;
     for item in state.items.iter().filter(|item| item.runs) {
@@ -1161,7 +1162,6 @@ async fn act(orch: &Orchestrator, state: &QueueState, located: &Located) -> Acts
         }
     }
     Acts {
-        records,
         resumes,
         resume_ms,
         displacements,
@@ -1485,6 +1485,17 @@ async fn apply_placement_at_boundary(
     if seated(&before) != seated(&after) || cap(orch) != fleet_cap {
         return Ok(false);
     }
+    let mut references = HashMap::new();
+    for db in orch.db.all_dbs().await {
+        for item in &after.items {
+            if let Some(reference) = db.query_opt_text(
+                "SELECT p.key || '/' || i.number FROM issues i JOIN projects p ON p.id=i.project_id WHERE i.id=?1",
+                params![item.issue_id.as_str()],
+            ).await.map_err(|e| e.to_string())? {
+                references.insert(item.execution_id.clone(), reference);
+            }
+        }
+    }
     before_commit.await;
     let changed = next != rows;
     let now = orch.services.clock.now();
@@ -1493,6 +1504,7 @@ async fn apply_placement_at_boundary(
     orch.db.local.write(move |conn| {
         let (snapshot,lease,reason,next,before,after,projected)=(snapshot.clone(),lease.clone(),reason.clone(),next.clone(),before.clone(),after.clone(),projected.clone());
         let ordered = ordered.clone();
+        let references = references.clone();
         Box::pin(async move {
             let mut leased=conn.query(
                 "SELECT 1 FROM queue_placement_jobs WHERE id=?1 AND state='leased'
@@ -1557,7 +1569,7 @@ async fn apply_placement_at_boundary(
                 let carrier=format!("rescore:{owner_key}");
                 let mut pending = conn.query(
                     "SELECT json_extract(payload,'$.queue_summary') FROM queue_placement_jobs
-                     WHERE id=?1 AND summary_delivered_generation < summary_generation",
+                     WHERE id=?1",
                     params![carrier.as_str()],
                 ).await?;
                 let previous = pending.next().await?.map(|row| row.opt_text(0)).transpose()?.flatten()
@@ -1565,22 +1577,29 @@ async fn apply_placement_at_boundary(
                 drop(pending);
                 let mut items = previous.as_ref().and_then(|value| value.get("items"))
                     .and_then(|value| value.as_object()).cloned().unwrap_or_default();
-                // Refresh every still-pending move to its latest position, even
-                // when this application moved only a different execution.
+                items.retain(|id, _| after.items.iter().any(|item| &item.execution_id == id && item.in_line().is_some()));
                 for item in &after.items {
                     let moved = before.item(&item.execution_id)
-                        .is_some_and(|old| old.rank != item.rank);
+                        .is_some_and(|old| old.in_line() != item.in_line());
                     if !(moved || items.contains_key(&item.execution_id)) { continue; }
-                    let Some(text) = snapshot.texts.get(&item.execution_id) else { continue; };
-                    items.insert(item.execution_id.clone(), serde_json::Value::String(format!(
-                        "{}: {}.", super::placement::context::sanitize(&text.title), item.state(None))));
+                    let Some(position) = item.in_line() else { continue; };
+                    let Some(reference) = references.get(&item.execution_id) else { continue; };
+                    // Keep the exact historic sentence until its position changes:
+                    // legacy carrying receipts have no execution identity of their own.
+                    if items.get(&item.execution_id).and_then(|value| value.as_str())
+                        .and_then(|text| text.rsplit_once(": queued "))
+                        .and_then(|(_, n)| n.trim_end_matches('.').parse::<usize>().ok()) == Some(position) {
+                        continue;
+                    }
+                    items.insert(item.execution_id.clone(), serde_json::json!({
+                        "reference": reference, "position": position
+                    }));
                 }
-                let changes = items.values().filter_map(|value| value.as_str()).collect::<Vec<_>>().join(" ");
                 let mut notes_rows = conn.query("SELECT json_extract(payload,'$.queue_notes') FROM queue_placement_jobs WHERE id=?1", params![carrier.as_str()]).await?;
                 let notes: Vec<serde_json::Value> = notes_rows.next().await?.map(|row| row.opt_text(0)).transpose()?.flatten()
                     .and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
                 drop(notes_rows);
-                let mut summary=serde_json::json!({"text":changes,"items":items});
+                let mut summary=serde_json::json!({"items":items});
                 summary["text"] = serde_json::Value::String(super::placement::passive::summary_text(&summary, &notes));
                 let summary = summary.to_string();
                 conn.execute(

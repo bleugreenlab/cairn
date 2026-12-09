@@ -68,10 +68,8 @@ pub(crate) async fn insert_attention_push_events(
         .unwrap_or_else(|_| orch.db.local.clone());
     let now = chrono::Utc::now().timestamp() as i32;
     let event_id = ids::mint_child(run_id);
-    // CAIRN-1891: render delivered wakes through the one wake-card formatter —
-    // store the carrying event as an `attention:briefing` whose content is the
-    // structured `{active, catchup}` card payload plus the `resolved` markdown the
-    // agent received (for the detail modal), not a raw `system:message` line.
+    // Visible wakes use the wake-card projection; agent-only deliveries retain
+    // an internal carrying event. Both keep the resolved markdown and receipt.
     let summary = crate::orchestrator::attention_push::push_event_content_json_with_resolutions(
         &db, pushes, resolved,
     )
@@ -84,7 +82,7 @@ pub(crate) async fn insert_attention_push_events(
     let receipts: Vec<crate::orchestrator::attention_push::PushReceipt> =
         pushes.iter().map(Into::into).collect();
     let transcript_event = TranscriptEvent {
-        event_type: "attention:briefing".to_string(),
+        event_type: crate::orchestrator::attention_push::push_event_type(&summary).to_string(),
         session_id: session_id.map(|s| s.to_string()),
         parent_tool_use_id: None,
         content: Some(summary),
@@ -106,6 +104,7 @@ pub(crate) async fn insert_attention_push_events(
             })
         }),
     };
+    let event_type = transcript_event.event_type.clone();
     let data = transcript_event.observed().to_event_json();
 
     match insert_system_event(
@@ -114,7 +113,7 @@ pub(crate) async fn insert_attention_push_events(
         &event_id,
         run_id,
         session_id,
-        "system:message",
+        &event_type,
         &data,
         now,
         &receipts,
@@ -1101,6 +1100,129 @@ mod tests {
         let changes = events_changes(&events);
         assert_eq!(changes.len(), 1);
         assert_scoped_events_insert(&changes[0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn briefing_agent_only_placements_keep_durable_receipts_in_both_sinks() {
+        use crate::orchestrator::attention_push as attention;
+
+        let (orch, _) = orch_with_recorder().await;
+        seed_run(&orch.db.local, "run-1").await;
+        for cold in [false, true] {
+            for mixed in [false, true] {
+                let key = format!("queue-placement:{cold}-{mixed}");
+                let content = serde_json::json!({
+                    "job_id": "job-1", "generation": 1,
+                    "text": "proj/42: queued 4", "placements": {}
+                })
+                .to_string();
+                attention::push(
+                    &orch.db.local,
+                    "job-1",
+                    &content,
+                    Wake::Passive,
+                    Boundary::Event,
+                    &key,
+                )
+                .await
+                .unwrap();
+                if mixed {
+                    attention::push(
+                        &orch.db.local,
+                        "job-1",
+                        "cairn://p/proj/42",
+                        Wake::Wake,
+                        Boundary::Event,
+                        "direct:message",
+                    )
+                    .await
+                    .unwrap();
+                }
+                let pushes = attention::list_pending_live(&orch.db.local, "job-1")
+                    .await
+                    .unwrap();
+                assert_eq!(pushes.len(), if mixed { 2 } else { 1 });
+                let resolved = attention::render_pushes(&pushes).unwrap();
+                assert!(resolved.contains("proj/42: queued 4"));
+                let event_id = if cold {
+                    let content = attention::push_event_content_json_with_resolutions(
+                        &orch.db.local,
+                        &pushes,
+                        &resolved,
+                    )
+                    .await
+                    .unwrap();
+                    let receipts: Vec<_> = pushes.iter().map(Into::into).collect();
+                    crate::execution::jobs::store_attention_push_event(
+                        &orch,
+                        "run-1",
+                        "session-1",
+                        &content,
+                        &receipts,
+                        1,
+                        None,
+                    )
+                    .unwrap()
+                } else {
+                    let carry = insert_attention_push_events(
+                        &orch,
+                        "run-1",
+                        Some("session-1"),
+                        &pushes,
+                        &resolved,
+                        &[],
+                    )
+                    .await;
+                    let PushCarry::Carried(event) = carry else {
+                        panic!("expected a durable carrying event");
+                    };
+                    event.id
+                };
+                let event_type = orch
+                    .db
+                    .local
+                    .query_opt_text(
+                        "SELECT event_type FROM events WHERE id=?1",
+                        (event_id.clone(),),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    event_type,
+                    if mixed {
+                        "attention:briefing"
+                    } else {
+                        "attention:delivery"
+                    }
+                );
+                let data = orch
+                    .db
+                    .local
+                    .query_opt_text("SELECT data FROM events WHERE id=?1", (event_id.clone(),))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let event: serde_json::Value = serde_json::from_str(&data).unwrap();
+                assert_eq!(event["eventType"], event_type);
+                let content: serde_json::Value =
+                    serde_json::from_str(event["content"].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    content["active"].as_array().unwrap().len(),
+                    usize::from(mixed)
+                );
+                assert!(content["catchup"].as_array().unwrap().is_empty());
+                assert!(content["resolved"]
+                    .as_str()
+                    .unwrap()
+                    .contains("proj/42: queued 4"));
+                assert!(attention::list_pending(&orch.db.local, "job-1")
+                    .await
+                    .unwrap()
+                    .is_empty());
+                assert_eq!(push_rows(&orch.db.local, &key).await[0].3, Some(event_id));
+            }
+        }
     }
 
     /// Content and delivery state of the one row for `key`, newest first.

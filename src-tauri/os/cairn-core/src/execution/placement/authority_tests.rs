@@ -1883,6 +1883,13 @@ async fn passive_summaries_merge_disjoint_pending_moves() {
     let db = orch.db.local.clone();
     for (n, id) in [(1, "seat"), (2, "a"), (3, "b"), (4, "c"), (5, "d")] {
         file(&db, n, id, "p").await;
+        queue::testing::seed_job(&db, id, &format!("j-{id}"), "pending").await;
+        db.execute(
+            "UPDATE jobs SET hold_standing='queue' WHERE id=?1",
+            params![format!("j-{id}")],
+        )
+        .await
+        .unwrap();
     }
     queue::read(&orch).await.unwrap();
     let first = queue::placement_snapshot(&orch, &owner("p")).await.unwrap();
@@ -1919,10 +1926,14 @@ async fn passive_summaries_merge_disjoint_pending_moves() {
     );
     let state = queue::read(&orch).await.unwrap();
     for id in ["a", "b", "c", "d"] {
-        assert!(items[id]
-            .as_str()
-            .unwrap()
-            .contains(&state.item(id).unwrap().state(None)));
+        assert_eq!(
+            items[id]["position"].as_u64(),
+            state
+                .item(id)
+                .unwrap()
+                .in_line()
+                .map(|position| position as u64)
+        );
     }
 }
 

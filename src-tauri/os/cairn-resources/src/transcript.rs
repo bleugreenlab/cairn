@@ -621,7 +621,7 @@ fn format_single_event(
         // that pointed here instead of carrying it, reads as its original text
         // whole: the message as delivered or, for an attention briefing whose
         // content is its card, the resolved text the agent received.
-        "system:message"
+        "system:message" | "attention:briefing" | "attention:delivery"
             if event_data
                 .get("content")
                 .and_then(|c| c.as_str())
@@ -1899,6 +1899,21 @@ mod tests {
         QueryParam {
             key: key.to_string(),
             value: value.to_string(),
+        }
+    }
+
+    #[test]
+    fn briefing_receipt_reads_the_agent_text_without_card_json() {
+        let resolved = "proj/42: queued 4";
+        let data = serde_json::json!({
+            "content": serde_json::json!({
+                "active": [], "catchup": [], "resolved": resolved
+            }).to_string()
+        })
+        .to_string();
+        for kind in ["system:message", "attention:briefing", "attention:delivery"] {
+            let rendered = format_single_event(kind, &data, None, None, None);
+            assert_eq!(rendered.trim(), format!("**System:** {resolved}"));
         }
     }
 

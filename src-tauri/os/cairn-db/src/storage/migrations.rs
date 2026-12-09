@@ -5252,6 +5252,202 @@ mod camps_conversations_migration_tests {
             assert_eq!(count(&db, &index_count(index)).await, 1, "{index} exists");
         }
     }
+
+    /// The `queue_placement_retirement` rebuild of `attention_pushes` keeps
+    /// every row and every value, delivery receipts included, and retires only
+    /// the pending legacy placement bundle (no `$.placements`), clearing its
+    /// fingerprint. The widened CHECK, the four indexes and the conflict-episode
+    /// delivery trigger all work on the rebuilt table.
+    #[tokio::test]
+    async fn queue_placement_retirement_conserves_pushes_and_retires_pending_legacy_bundles() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("placement-retire.turso.db"))
+            .await
+            .unwrap();
+        let name = "queue_placement_retirement";
+        let before = TURSO_MIGRATIONS
+            .iter()
+            .take_while(|migration| migration.name() != name)
+            .copied()
+            .collect::<Vec<_>>();
+        let target = TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == name)
+            .copied()
+            .expect("queue_placement_retirement is in the private lineage");
+        MigrationRunner::new(before).run(&db).await.unwrap();
+
+        const S_PEND: &str =
+            r#"{"text":"A: queued 1","placements":[{"issue":"cairn://p/prj/1","position":1}]}"#;
+        const S_DELIV: &str =
+            r#"{"text":"B: queued 2","placements":[{"issue":"cairn://p/prj/2","position":2}]}"#;
+        const L_PEND: &str = r#"{"text":"C: queued 3"}"#;
+        const L_DELIV: &str = r#"{"text":"D: queued 4"}"#;
+        db.execute_script(format!(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('p', 'default', 'P', 'prj', '/tmp/p', 1, 1);
+             INSERT INTO jobs(id, project_id, status, created_at, updated_at)
+               VALUES ('j1', 'p', 'running', 1, 1), ('j2', 'p', 'running', 1, 1);
+             INSERT INTO branch_conflict_episodes(id, project_id, branch, source_head, base_head,
+               paths_json, delivery, message_key, reason, created_at)
+               VALUES ('e1', 'p', 'b', 'h1', 'h0', '[]', 'queued', 'conflict-episode:e1', 'waiting', 1);
+             INSERT INTO attention_pushes(id, recipient, content_ref, wake, boundary, \"key\",
+               created_at, delivered_event_id, fingerprint, retired_at, retirement_reason, generation)
+             VALUES ('s-pend', 'j1', '{S_PEND}', 'passive', 'turn', 'queue-placement:thread:t1', 10, NULL, 'fp-s', NULL, NULL, 3),
+                    ('s-deliv', 'j1', '{S_DELIV}', 'passive', 'turn', 'queue-placement:thread:t2', 11, 'ev-s', 'fp-sd', NULL, NULL, 2),
+                    ('l-pend', 'j2', '{L_PEND}', 'passive', 'turn', 'queue-placement:thread:t1', 12, NULL, 'fp-l', NULL, NULL, 5),
+                    ('l-deliv', 'j2', '{L_DELIV}', 'passive', 'turn', 'queue-placement:thread:t2', 13, 'ev-l', 'fp-ld', NULL, NULL, 4),
+                    ('r-old', 'j1', 'cairn://p/prj/3', 'wake', 'event', 'review:cairn://p/prj/3', 14, NULL, NULL, 77, 'review_resolved', 1),
+                    ('c-conf', 'j1', 'cairn://p/prj/b', 'wake', 'event', 'direct:reconcile:conflict-episode:e1', 15, NULL, NULL, NULL, NULL, 1),
+                    ('u-pend', 'j2', 'not json', 'passive', 'turn', 'queue-placement:thread:t3', 16, NULL, 'fp-u', NULL, NULL, 1);"
+        ))
+        .await
+        .unwrap();
+        assert!(
+            db.execute_script(
+                "UPDATE attention_pushes SET retired_at = 1, retirement_reason = 'queue_placement_settled'
+                 WHERE id = 's-pend';"
+            )
+            .await
+            .is_err(),
+            "the reason is new with this migration"
+        );
+        let indexes = "SELECT name FROM sqlite_master WHERE type = 'index'
+                         AND name LIKE 'idx_attention_pushes_%' ORDER BY name";
+        let indexes_before = db.query_all(indexes, (), |row| row.text(0)).await.unwrap();
+        let migrated_from = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        MigrationRunner::new(vec![target]).run(&db).await.unwrap();
+
+        let survived = db
+            .query_all(
+                "SELECT id || '|' || recipient || '|' || content_ref || '|' || wake || '|' ||
+                        boundary || '|' || \"key\" || '|' || created_at || '|' ||
+                        COALESCE(delivered_event_id, '-') || '|' || COALESCE(fingerprint, '-')
+                        || '|' || COALESCE(retirement_reason, '-') || '|' || generation
+                   FROM attention_pushes ORDER BY created_at",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            survived,
+            [
+                format!("s-pend|j1|{S_PEND}|passive|turn|queue-placement:thread:t1|10|-|fp-s|-|3"),
+                format!("s-deliv|j1|{S_DELIV}|passive|turn|queue-placement:thread:t2|11|ev-s|fp-sd|-|2"),
+                format!("l-pend|j2|{L_PEND}|passive|turn|queue-placement:thread:t1|12|-|-|queue_placement_settled|5"),
+                format!("l-deliv|j2|{L_DELIV}|passive|turn|queue-placement:thread:t2|13|ev-l|fp-ld|-|4"),
+                "r-old|j1|cairn://p/prj/3|wake|event|review:cairn://p/prj/3|14|-|-|review_resolved|1".to_string(),
+                "c-conf|j1|cairn://p/prj/b|wake|event|direct:reconcile:conflict-episode:e1|15|-|-|-|1".to_string(),
+                "u-pend|j2|not json|passive|turn|queue-placement:thread:t3|16|-|fp-u|-|1".to_string(),
+            ]
+        );
+        let retired = db
+            .query_all(
+                format!(
+                    "SELECT id || '|' || CASE WHEN retired_at >= {migrated_from} THEN 'now' ELSE retired_at END
+                       FROM attention_pushes WHERE retired_at IS NOT NULL ORDER BY id"
+                ),
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retired, ["l-pend|now", "r-old|77"]);
+
+        assert_eq!(
+            db.query_all(indexes, (), |row| row.text(0)).await.unwrap(),
+            indexes_before
+        );
+        assert_eq!(
+            indexes_before,
+            [
+                "idx_attention_pushes_delivered_event",
+                "idx_attention_pushes_key",
+                "idx_attention_pushes_recipient",
+                "idx_attention_pushes_supersede",
+            ]
+        );
+        for (index, column, value, ids) in [
+            ("delivered_event", "delivered_event_id", "ev-l", "l-deliv"),
+            (
+                "key",
+                "\"key\"",
+                "queue-placement:thread:t1",
+                "l-pend,s-pend",
+            ),
+            ("recipient", "recipient", "j2", "l-deliv,l-pend,u-pend"),
+        ] {
+            let found = db
+                .query_all(
+                    format!(
+                        "SELECT id FROM attention_pushes INDEXED BY idx_attention_pushes_{index}
+                          WHERE {column} = '{value}' ORDER BY id"
+                    ),
+                    (),
+                    |row| row.text(0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(found.join(","), ids, "idx_attention_pushes_{index}");
+        }
+        let push = |id: &str, recipient: &str, key: &str| {
+            format!(
+                "INSERT INTO attention_pushes(id, recipient, content_ref, wake, boundary, \"key\", created_at)
+                 VALUES ('{id}', '{recipient}', 'x', 'passive', 'turn', '{key}', 20);"
+            )
+        };
+        assert!(
+            db.execute_script(push("dup", "j1", "queue-placement:thread:t1"))
+                .await
+                .is_err(),
+            "the pending structured push still holds its supersession slot"
+        );
+        db.execute_script(push("republish", "j2", "queue-placement:thread:t1"))
+            .await
+            .unwrap();
+
+        db.execute_script(
+            "UPDATE attention_pushes SET retired_at = 30, retirement_reason = 'queue_placement_settled'
+             WHERE id = 's-pend';",
+        )
+        .await
+        .unwrap();
+        for refused in [
+            "UPDATE attention_pushes SET retired_at = 30, retirement_reason = 'bogus' WHERE id = 'u-pend';",
+            "UPDATE attention_pushes SET retirement_reason = 'queue_placement_settled' WHERE id = 'u-pend';",
+        ] {
+            assert!(db.execute_script(refused).await.is_err(), "{refused}");
+        }
+
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'
+                   AND name = 'branch_conflict_episode_consumed' AND tbl_name = 'attention_pushes'"
+            )
+            .await,
+            1
+        );
+        db.execute_script(
+            "UPDATE attention_pushes SET delivered_event_id = 'ev-c' WHERE id = 'c-conf';",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            text(
+                &db,
+                "SELECT delivery || '|' || COALESCE(reason, '-') FROM branch_conflict_episodes WHERE id = 'e1'"
+            )
+            .await
+            .as_deref(),
+            Some("delivered|-")
+        );
+    }
 }
 
 /// cairn/7751: the production store recorded 0455 as applied while its three
