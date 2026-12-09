@@ -13,7 +13,7 @@ use crate::mcp::types::{ChangeMode, ChangePayload, McpCallbackRequest};
 use crate::orchestrator::Orchestrator;
 use crate::storage::RowExt;
 use cairn_db::turso::params;
-use cairn_uri::{parse_uri, CairnResource};
+use cairn_uri::{build_transcript_event_uri, parse_transcript_event_uri, CairnResource};
 
 #[derive(Debug, Clone)]
 pub(super) struct ChangePreviewEvent {
@@ -55,35 +55,19 @@ fn tool_id(tool: &serde_json::Value) -> Option<&str> {
 pub(super) fn find_change_preview_in_assistant_rows(
     run_id: &str,
     rows: Vec<(i32, String, Option<String>)>,
-    latest_sequence: Option<i32>,
-    tool_use_id: Option<&str>,
+    tool_use_id: &str,
 ) -> Result<Option<ChangePreviewEvent>, String> {
-    let tool_use_id = tool_use_id.map(str::to_string);
     for (sequence, data, status) in rows {
-        if let Some(latest_sequence) = latest_sequence {
-            if sequence != latest_sequence {
-                return Ok(None);
-            }
-        }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
-            if tool_use_id.is_none() {
-                return Ok(None);
-            }
             continue;
         };
         let Some(tool_uses) = value.get("toolUses").and_then(|value| value.as_array()) else {
-            if tool_use_id.is_none() {
-                return Ok(None);
-            }
             continue;
         };
-        let mut matching_preview_count = 0usize;
+        let mut preview_count = 0usize;
         let mut matching_preview: Option<ChangePreviewEvent> = None;
         for tool in tool_uses {
-            let id_matches = match tool_use_id.as_deref() {
-                Some(expected) => tool_id(tool).map(|id| id == expected).unwrap_or(false),
-                None => true,
-            };
+            let id_matches = tool_id(tool) == Some(tool_use_id);
             let is_change = tool
                 .get("name")
                 .and_then(|value| value.as_str())
@@ -93,11 +77,13 @@ pub(super) fn find_change_preview_in_assistant_rows(
                 .get("input")
                 .map(input_is_preview_shaped)
                 .unwrap_or(false);
+            if is_change && is_preview {
+                preview_count += 1;
+            }
             if id_matches && is_change && is_preview {
                 let Some(actual_tool_use_id) = tool_id(tool) else {
                     continue;
                 };
-                matching_preview_count += 1;
                 matching_preview = Some(ChangePreviewEvent {
                     run_id: run_id.to_string(),
                     sequence,
@@ -107,14 +93,16 @@ pub(super) fn find_change_preview_in_assistant_rows(
                 });
             }
         }
-        if matching_preview_count > 1 && tool_use_id.is_none() {
-            return Err("Current assistant event contains multiple preview change calls; cannot attach event-level preview status without tool_use_id".to_string());
-        }
         if matching_preview.is_some() {
+            // The address and pending status identify the event, not a tool
+            // within it. Never mint one address for different preview inputs.
+            if preview_count > 1 {
+                return Err(
+                    "the assistant event contains multiple preview calls sharing one event address"
+                        .into(),
+                );
+            }
             return Ok(matching_preview);
-        }
-        if tool_use_id.is_none() {
-            return Ok(None);
         }
     }
     Ok(None)
@@ -123,32 +111,16 @@ pub(super) fn find_change_preview_in_assistant_rows(
 async fn find_current_change_event(
     orch: &Orchestrator,
     run_id: &str,
-    tool_use_id: Option<&str>,
+    tool_use_id: &str,
 ) -> Result<Option<ChangePreviewEvent>, String> {
     let run_id = run_id.to_string();
-    let tool_use_id = tool_use_id.map(str::to_string);
+    let tool_use_id = tool_use_id.to_string();
     orch.db
         .local
         .read(|conn| {
             let run_id = run_id.clone();
             let tool_use_id = tool_use_id.clone();
             Box::pin(async move {
-                let latest_sequence = if tool_use_id.is_none() {
-                    let mut latest_rows = conn
-                        .query(
-                            "SELECT MAX(sequence) FROM events WHERE run_id = ?1",
-                            (run_id.as_str(),),
-                        )
-                        .await?;
-                    latest_rows
-                        .next()
-                        .await?
-                        .and_then(|row| row.i64(0).ok())
-                        .map(|seq| seq as i32)
-                } else {
-                    None
-                };
-
                 // Live-only reader (no archival reconstruction): change-preview
                 // matching runs during an active session, before teardown
                 // rewrites events to coordinates. It never sees an archived row.
@@ -165,13 +137,8 @@ async fn find_current_change_event(
                 while let Some(row) = rows.next().await? {
                     event_rows.push((row.i64(0)? as i32, row.text(1)?, row.opt_text(2)?));
                 }
-                find_change_preview_in_assistant_rows(
-                    &run_id,
-                    event_rows,
-                    latest_sequence,
-                    tool_use_id.as_deref(),
-                )
-                .map_err(crate::storage::DbError::Row)
+                find_change_preview_in_assistant_rows(&run_id, event_rows, &tool_use_id)
+                    .map_err(crate::storage::DbError::Row)
             })
         })
         .await
@@ -198,11 +165,18 @@ const PREVIEW_EVENT_POLL: std::time::Duration = std::time::Duration::from_millis
 async fn await_current_change_event(
     orch: &Orchestrator,
     run_id: &str,
-    tool_use_id: Option<&str>,
+    request: &McpCallbackRequest,
 ) -> Result<Option<ChangePreviewEvent>, String> {
     let started = tokio::time::Instant::now();
     loop {
-        if let Some(event) = find_current_change_event(orch, run_id, tool_use_id).await? {
+        let tool_use_id = match request.tool_use_id.clone() {
+            Some(id) => Some(id),
+            None => correlate_preview_call(orch, request).await?,
+        };
+        if let Some(event) = match tool_use_id.as_deref() {
+            Some(id) => find_current_change_event(orch, run_id, id).await?,
+            None => None,
+        } {
             return Ok(Some(event));
         }
         let waited = started.elapsed();
@@ -213,6 +187,60 @@ async fn await_current_change_event(
             return Ok(None);
         }
         tokio::time::sleep(PREVIEW_EVENT_POLL).await;
+    }
+}
+
+/// MCP carries no provider tool-use id. Match the unanswered write in the
+/// current turn, not the latest transcript event: another call's result may
+/// already follow the assistant message containing this preview.
+async fn correlate_preview_call(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+) -> Result<Option<String>, String> {
+    use crate::mcp::handlers::tool_use_correlation::{
+        answered_or_actively_owned_ids, claim_from_events, Claim,
+    };
+    let run_id = request.run_id.as_deref().ok_or("Preview has no run")?;
+    let db = &orch.db.local;
+    let home = crate::mcp::handlers::run_context::lookup_home_uri(db, request).await?;
+    let expected = super::replay::delivery_identity(request, &home)
+        .ok_or("Preview input cannot be correlated")?;
+    let closed = answered_or_actively_owned_ids(db, run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let run_id = run_id.to_string();
+    let rows = db
+        .read(|conn| {
+            let run_id = run_id.clone();
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT e.data FROM events e
+                 JOIN runs r ON r.id = e.run_id
+                 JOIN jobs j ON j.id = r.job_id
+                 WHERE e.run_id = ?1 AND e.event_type = 'assistant'
+                   AND e.turn_id = j.current_turn_id
+                 ORDER BY e.sequence DESC",
+                        (run_id.as_str(),),
+                    )
+                    .await?;
+                let mut data = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    data.push(row.text(0)?);
+                }
+                Ok(data)
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    match claim_from_events(&rows, &closed, |name, input| {
+        super::replay::is_this_writes_call(name, input, &expected, &home)
+    }) {
+        Claim::One(id) => Ok(Some(id)),
+        Claim::None => Ok(None),
+        Claim::Ambiguous(_) => {
+            Err("multiple indistinguishable preview calls are still unanswered".into())
+        }
     }
 }
 
@@ -245,13 +273,12 @@ async fn register_preview_event(
     let Some(run_id) = request.run_id.as_deref() else {
         return Err("the call carries no run to record it in".to_string());
     };
-    let event = match await_current_change_event(orch, run_id, request.tool_use_id.as_deref()).await
-    {
+    let event = match await_current_change_event(orch, run_id, request).await {
         Ok(Some(event)) => event,
         Ok(None) => return Err("its tool call did not appear in the transcript".to_string()),
         Err(error) => {
             log::warn!("Preview event lookup failed for run {run_id}: {error}");
-            return Err("its tool call could not be found in the transcript".to_string());
+            return Err(error);
         }
     };
     let Some(event_uri) = build_current_event_uri(&orch.db.local, run_id, event.sequence).await
@@ -298,10 +325,10 @@ async fn update_preview_status(
 }
 
 fn extract_event_seq_from_apply_target(target: &str) -> Result<i32, String> {
-    match parse_uri(target) {
+    match parse_transcript_event_uri(target) {
         Some(CairnResource::NodeChatEvent { event_seq, .. })
         | Some(CairnResource::TaskChatEvent { event_seq, .. }) => Ok(event_seq),
-        _ => Err("mode=apply target must be a node or task transcript event URI".to_string()),
+        _ => Err("mode=apply target must name a transcript event: <home>/chat/<run>/<event>, for example cairn://p/cairn/harness/chat/280/32. Use the apply_uri returned by the preview.".to_string()),
     }
 }
 
@@ -463,7 +490,9 @@ pub(crate) async fn build_current_event_uri(
                 .await?
                 .and_then(|row| row.i64(0).ok())
                 .unwrap_or(1);
-            Ok(Some(format!("{home_uri}/chat/{run_seq}/{event_seq}")))
+            Ok(i32::try_from(run_seq)
+                .ok()
+                .and_then(|run_seq| build_transcript_event_uri(&home_uri, run_seq, event_seq)))
         })
     })
     .await
@@ -803,6 +832,21 @@ pub(super) async fn handle_apply_change(
         Ok(seq) => seq,
         Err(error) => return Some(error),
     };
+
+    let Some(current_uri) = build_current_event_uri(&orch.db.local, run_id, event_seq).await else {
+        return Some("Current run has no transcript event address".to_string());
+    };
+    if parse_transcript_event_uri(&payload.changes[0].target)
+        != parse_transcript_event_uri(&current_uri)
+    {
+        let target = &payload.changes[0].target;
+        let current_run_uri = current_uri
+            .rsplit_once('/')
+            .map_or(current_uri.as_str(), |(run, _)| run);
+        return Some(format!(
+            "mode=apply target {target} is not an event of this run ({current_run_uri}/…): a preview can be applied only in the run that made it. Preview again and apply the address it returns, or re-send the write without `preview`."
+        ));
+    }
 
     let event = match orch
         .db

@@ -1366,6 +1366,7 @@ mod tests {
             &[crate::render::MachineAt {
                 name: "studio".into(),
                 address: None,
+                listen: Some("10.20.20.60".into()),
                 link: None,
             }],
         )
@@ -1650,6 +1651,7 @@ mod tests {
             &[crate::render::MachineAt {
                 name: "fedora".into(),
                 address: None,
+                listen: Some("10.20.20.43".into()),
                 link: None,
             }],
         )
@@ -1664,6 +1666,35 @@ mod tests {
         assert!(start.contains("--group-add keep-groups"), "podman's own");
         assert!(!start.contains("--gpus") && !start.contains("nvidia.com"));
         assert!(start.contains(&format!("'{}'", rocm.image.as_deref().unwrap())));
+        assert!(
+            start.contains("'--host' '10.20.20.43'")
+                && start.contains("'http://10.20.20.43:8090/health'"),
+            "it listens, and is polled, on its machine's address: {start}"
+        );
+        assert!(!start.contains(crate::render::EVERY_INTERFACE));
+    }
+
+    /// Every template's server listens on `{host}`, the machine's own
+    /// address, and none on every interface.
+    #[test]
+    fn every_template_listens_on_its_machine_s_address() {
+        for base in base_templates() {
+            let words = base.command.as_ref().or(base.args.as_ref()).unwrap();
+            let host = words.iter().position(|word| word == "--host");
+            assert_eq!(
+                host.and_then(|at| words.get(at + 1)).map(String::as_str),
+                Some("{host}"),
+                "template {}: {words:?}",
+                base.id
+            );
+            assert!(
+                !words
+                    .iter()
+                    .any(|word| word.contains(crate::render::EVERY_INTERFACE)),
+                "template {}: {words:?}",
+                base.id
+            );
+        }
     }
 
     #[test]

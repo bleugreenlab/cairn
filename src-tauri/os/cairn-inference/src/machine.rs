@@ -156,6 +156,20 @@ impl<'a> Addresses<'a> {
         self.record(machine).or_else(link).or_else(connection)
     }
 
+    /// The address a server on `machine` listens on: where the orch reaches
+    /// it ([`Self::from_orch`]), so the address its health URL and every
+    /// client's requests use is the one it binds, and nothing else on the
+    /// machine shares the port. A server is never bound to every interface
+    /// (`0.0.0.0`): on Linux before the fix for CVE-2026-143532, a local
+    /// process can take such a port over through IPv6 `SO_REUSEPORT`, and
+    /// agent batches run in the host's network namespace. Only an IP address
+    /// is bound: a recorded host name could resolve on the machine to another
+    /// interface than the orch reaches (Debian maps its own name to
+    /// 127.0.1.1), so a machine whose record names a host has none.
+    pub fn listen_on(&self, machine: &MachineName) -> Option<IpAddr> {
+        self.from_orch(machine)?.address.parse().ok()
+    }
+
     /// `deployment`'s machines as its renderer reaches them from the head.
     pub fn machines_at(&self, deployment: &Deployment) -> Vec<MachineAt> {
         deployment
@@ -164,6 +178,7 @@ impl<'a> Addresses<'a> {
             .map(|name| MachineAt {
                 name: name.clone(),
                 address: self.from_head(name).map(|at| at.address),
+                listen: self.listen_on(name).map(|ip| ip.to_string()),
                 link: self
                     .network
                     .links
@@ -364,8 +379,31 @@ mod tests {
             MachineAt {
                 name: sp2,
                 address: Some("192.168.200.2".into()),
+                listen: Some("10.20.20.41".into()),
                 link: Some("192.168.200.2".into()),
             }
         );
+    }
+
+    /// A server listens where the orch reaches its machine, and only on an
+    /// address: never a host name, which the machine may resolve elsewhere.
+    #[test]
+    fn a_server_listens_on_the_address_the_orch_reaches_its_machine_at() {
+        let records = inventory(&[("named", "halo.lan"), ("fedora", "10.20.20.43")]);
+        let fleet = network(
+            &[
+                ("sp1", ip("10.20.20.40")),
+                ("named", ip("10.20.20.44")),
+                ("local", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ],
+            &[("sp1", ip("192.168.200.1"))],
+        );
+        let addresses = Addresses::new(&records, &fleet);
+        let listen = |name: &str| addresses.listen_on(&MachineName::from(name));
+        assert_eq!(listen("sp1"), Some(ip("10.20.20.40")), "not its link");
+        assert_eq!(listen("fedora"), Some(ip("10.20.20.43")));
+        assert_eq!(listen("local"), Some(ip("127.0.0.1")));
+        assert_eq!(listen("named"), None);
+        assert_eq!(listen("absent"), None);
     }
 }

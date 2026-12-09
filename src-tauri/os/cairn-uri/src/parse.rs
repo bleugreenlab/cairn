@@ -1431,3 +1431,18 @@ fn is_camp_slug(segment: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
+
+/// Recognize a transcript event across node, task, and thread homes.
+/// Thread descendants use the same node-family coordinates as dispatch.
+pub fn parse_transcript_event_uri(uri: &str) -> Option<CairnResource> {
+    let resource = crate::delegate_thread_descendant(parse_uri(uri)?).ok()?;
+    match resource {
+        CairnResource::NodeChatEvent {
+            run_seq, event_seq, ..
+        }
+        | CairnResource::TaskChatEvent {
+            run_seq, event_seq, ..
+        } if run_seq > 0 && event_seq >= 0 => Some(resource),
+        _ => None,
+    }
+}

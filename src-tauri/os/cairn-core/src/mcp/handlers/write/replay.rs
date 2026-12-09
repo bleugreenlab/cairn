@@ -65,6 +65,22 @@ use crate::mcp::types::{ChangePayload, McpCallbackRequest};
 use crate::orchestrator::Orchestrator;
 use crate::storage::{LocalDb, RowExt};
 
+tokio::task_local! {
+    /// The delivery before resource-specific payload adjustments. Nested writes
+    /// scope their own input so applying a stored preview never inherits the
+    /// outer apply call's identity.
+    pub(super) static DELIVERY_INPUT: serde_json::Value;
+}
+
+pub(super) fn delivery_identity(
+    request: &McpCallbackRequest,
+    home_uri: &str,
+) -> Option<serde_json::Value> {
+    DELIVERY_INPUT
+        .try_with(|input| change_identity(input, home_uri))
+        .unwrap_or_else(|_| change_identity(&request.payload, home_uri))
+}
+
 #[cfg(feature = "test-utils")]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -171,7 +187,7 @@ pub(super) async fn invoking_write_call(
     let home_uri = crate::mcp::handlers::run_context::lookup_home_uri(&db, request)
         .await
         .ok()?;
-    let expected = change_identity(&request.payload, &home_uri)?;
+    let expected = delivery_identity(request, &home_uri)?;
     match claim_tool_use_id(&db, &ctx.run_id, &turn_id, |name, input| {
         is_this_writes_call(name, input, &expected, &home_uri)
     })
@@ -382,7 +398,7 @@ impl WriteReplayProbe {
 
 /// Whether a recorded tool invocation is the `write` call this delivery came
 /// from.
-fn is_this_writes_call(
+pub(super) fn is_this_writes_call(
     name: &str,
     input: &serde_json::Value,
     expected: &serde_json::Value,
@@ -403,7 +419,10 @@ fn is_this_writes_call(
 /// correlation with older transcript deliveries that may carry a client-expanded
 /// target, without weakening target identity: two otherwise identical calls aimed
 /// at different resources remain distinct.
-fn change_identity(input: &serde_json::Value, home_uri: &str) -> Option<serde_json::Value> {
+pub(super) fn change_identity(
+    input: &serde_json::Value,
+    home_uri: &str,
+) -> Option<serde_json::Value> {
     // The host serves the normalized form of a call while the transcript
     // records what the agent wrote; both sides are compared normalized.
     let mut input = input.clone();

@@ -2114,3 +2114,15 @@ impl CairnResource {
         }
     }
 }
+
+/// Build a transcript event under a job home, using the same grammar as readers.
+pub fn build_transcript_event_uri(home: &str, run_seq: i32, event_seq: i32) -> Option<String> {
+    let home = crate::delegate_thread_descendant(crate::parse_uri(home)?).ok()?;
+    match &home {
+        CairnResource::Node { .. } | CairnResource::Task { .. } => {}
+        CairnResource::Thread { path, .. } if path.is_empty() => {}
+        _ => return None,
+    }
+    crate::parse_transcript_event_uri(&format!("{}/chat/{run_seq}/{event_seq}", home.to_uri()))
+        .map(|event| event.to_uri())
+}

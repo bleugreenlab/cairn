@@ -848,7 +848,10 @@ pub enum MountSource {
 pub struct HostOptions {
     #[serde(default)]
     pub ipc_host: bool,
-    /// Host networking; without it the deployment's API port is published.
+    /// Host networking, which every container Cairn runs needs: its server
+    /// listens on the machine's own address (`{host}`), which a container on
+    /// the runtime's bridge network does not have, so a profile without it
+    /// is refused when rendered.
     #[serde(default)]
     pub network_host: bool,
     /// `/dev/shm` size as the runtime takes it (`64g`).
@@ -878,15 +881,18 @@ pub struct SourcePin {
 }
 
 /// The placeholders a container's or native engine's args and env may hold,
-/// filled in when it is rendered: the deployment's API port, the profile's
-/// served name, the weights' repository and revision, the rank and machine
-/// count, the fast-link address of the head and of the machine itself, and
-/// where the server reads the pinned files: the Hugging Face cache
-/// (`{cache}`, the cache mount's path in a container, the machine's own
+/// filled in when it is rendered: the address the server listens on
+/// (`{host}`, the machine's own address as the orch reaches it, see
+/// [`crate::machine::Addresses::listen_on`]), the deployment's API port, the
+/// profile's served name, the weights' repository and revision, the rank and
+/// machine count, the fast-link address of the head and of the machine
+/// itself, and where the server reads the pinned files: the Hugging Face
+/// cache (`{cache}`, the cache mount's path in a container, the machine's own
 /// cache natively), the weights' snapshot directory in it (`{snapshot}`,
 /// which a server loading a whole repository takes), and the first weight
 /// file (`{weights}`).
 pub const PLACEHOLDERS: &[&str] = &[
+    "host",
     "port",
     "servedName",
     "model",
@@ -1668,7 +1674,7 @@ mod tests {
                 },
             },
             program: OMLX_PROGRAM.into(),
-            args: ["serve", "--host", "0.0.0.0", "--port", "{port}", "--headless"]
+            args: ["serve", "--host", "{host}", "--port", "{port}", "--headless"]
                 .map(String::from)
                 .to_vec(),
             env: BTreeMap::new(),

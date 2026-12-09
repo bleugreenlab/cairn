@@ -2623,3 +2623,44 @@ fn reporter_uris_name_the_machine_notice_senders() {
         assert_eq!(parse_uri(uri), None, "{uri}");
     }
 }
+
+#[test]
+fn transcript_event_addresses_round_trip_across_job_homes() {
+    for home in [
+        "cairn://p/cairn/42/1/builder",
+        "cairn://p/cairn/42/1/builder/task/check",
+        "cairn://p/cairn/research",
+        "cairn://p/cairn/research/task/check",
+        "cairn://p/cairn/research/task/check/task/nested",
+    ] {
+        assert!(build_transcript_event_uri(home, 0, 14).is_none());
+        assert!(build_transcript_event_uri(home, 2, -1).is_none());
+        let zero_event = build_transcript_event_uri(home, 1, 0).unwrap();
+        assert!(parse_transcript_event_uri(&zero_event).is_some());
+        let uri = build_transcript_event_uri(home, 2, 14).unwrap();
+        let event = parse_transcript_event_uri(&uri).unwrap();
+        assert_eq!(event.to_uri(), uri);
+        assert!(matches!(
+            event,
+            CairnResource::NodeChatEvent {
+                run_seq: 2,
+                event_seq: 14,
+                ..
+            } | CairnResource::TaskChatEvent {
+                run_seq: 2,
+                event_seq: 14,
+                ..
+            }
+        ));
+        for foreign in [
+            uri.replace("/cairn/", "/other/"),
+            uri.replace("/chat/2/", "/chat/3/"),
+            uri.replace("/chat/", "/task/foreign/chat/"),
+        ] {
+            assert_ne!(parse_transcript_event_uri(&foreign), Some(event.clone()));
+        }
+    }
+    assert!(build_transcript_event_uri("cairn://p/cairn", 1, 14).is_none());
+    assert!(parse_transcript_event_uri("cairn://p/cairn/research/chat").is_none());
+    assert!(parse_transcript_event_uri("cairn://p/cairn/research/chat/turn/14").is_none());
+}

@@ -373,6 +373,7 @@ async fn serve_write(
     // that form, and the report names what was changed on the way in.
     // An item whose keys have no single meaning is refused on its own, where
     // the batch reaches it, exactly as any other item failure is.
+    let delivery_input = request.payload.clone();
     let mut normalized = request.payload.clone();
     let mut adjustments = cairn_common::change_validation::normalize_change_value(&mut normalized);
     let mut refused = Vec::new();
@@ -405,7 +406,12 @@ async fn serve_write(
         };
         &adjusted_request
     };
-    let report = serve_one_step(orch, request, expected_hashes, &refused).await;
+    let report = replay::DELIVERY_INPUT
+        .scope(
+            delivery_input,
+            serve_one_step(orch, request, expected_hashes, &refused),
+        )
+        .await;
     attach_adjustments(report, &adjustments)
 }
 
@@ -4147,38 +4153,32 @@ mod change_preview_tests {
     }
 
     #[test]
-    fn no_id_preview_lookup_does_not_attach_to_prior_event() {
-        let rows = vec![assistant_preview_event(10, "old", "mcp__cairn__change")];
-        let found = find_change_preview_in_assistant_rows("run", rows, Some(11), None).unwrap();
-        assert!(found.is_none());
-    }
-
-    #[test]
-    fn no_id_preview_lookup_accepts_latest_visible_event() {
-        let rows = vec![assistant_preview_event(11, "current", "mcp__cairn__change")];
-        let found = find_change_preview_in_assistant_rows("run", rows, Some(11), None)
+    fn preview_lookup_uses_its_own_id_not_event_recency() {
+        let rows = vec![
+            assistant_preview_event(12, "other", "mcp__cairn__write"),
+            assistant_preview_event(11, "current", "mcp__cairn__write"),
+        ];
+        let found = find_change_preview_in_assistant_rows("run", rows, "current")
             .unwrap()
             .unwrap();
         assert_eq!(found.tool_use_id, "current");
         assert_eq!(found.sequence, 11);
-    }
-
-    #[test]
-    fn no_id_preview_lookup_rejects_multiple_preview_calls_in_one_event() {
-        let rows = vec![
-            (
-                11,
-                serde_json::json!({
-                    "toolUses": [
-                        {"id": "one", "name": "mcp__cairn__change", "input": {"preview": true, "changes": []}},
-                        {"id": "two", "name": "mcp__cairn__change", "input": {"preview": true, "changes": []}}
-                    ]
-                })
-                .to_string(),
-                None,
-            ),
-        ];
-        find_change_preview_in_assistant_rows("run", rows, Some(11), None).unwrap_err();
+        let rows = vec![assistant_preview_event(10, "old", "mcp__cairn__write")];
+        assert!(
+            find_change_preview_in_assistant_rows("run", rows, "current")
+                .unwrap()
+                .is_none()
+        );
+        let rows = vec![(
+            11,
+            serde_json::json!({"toolUses": [
+                {"id":"one", "name":"write", "input":{"preview":true}},
+                {"id":"two", "name":"write", "input":{"preview":true}}
+            ]})
+            .to_string(),
+            None,
+        )];
+        assert!(find_change_preview_in_assistant_rows("run", rows, "one").is_err());
     }
 
     fn assistant_rename_event(
@@ -4211,7 +4211,7 @@ mod change_preview_tests {
         // the agent passing preview:true, so the transcript matcher must still
         // recognize it as a preview event to mark pending and enable apply.
         let rows = vec![assistant_rename_event(11, "rename-1", "mcp__cairn__write")];
-        let found = find_change_preview_in_assistant_rows("run", rows, Some(11), None)
+        let found = find_change_preview_in_assistant_rows("run", rows, "rename-1")
             .unwrap()
             .unwrap();
         assert_eq!(found.tool_use_id, "rename-1");

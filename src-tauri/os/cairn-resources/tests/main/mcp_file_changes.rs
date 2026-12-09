@@ -1291,8 +1291,19 @@ async fn a_thread_write_without_commit_msg_is_refused_by_the_thread_posture() {
             }]
         }))
         .await;
+    let old_uri = preview["apply_uri"].as_str().unwrap();
+    let foreign = repo
+        .change_raw(json!({"changes":[{"target":old_uri,"mode":"apply"}]}))
+        .await;
+    assert!(foreign.starts_with(&format!(
+        "mode=apply target {old_uri} is not an event of this run ("
+    )));
+    // The fixture moved the same run to a thread. Address its event under its
+    // new home so the file-commit posture, not address ownership, is exercised.
+    let thread_uri = old_uri.replace("/1/1/builder/chat/", "/change-thread/chat/");
+    assert_ne!(thread_uri, old_uri);
     let applied = repo
-        .change_raw(json!({ "changes": [{"target": preview["apply_uri"], "mode": "apply"}] }))
+        .change_raw(json!({ "changes": [{"target": thread_uri, "mode": "apply"}] }))
         .await;
 
     for (door, reply) in [("write", &written), ("apply", &applied)] {
@@ -1993,43 +2004,166 @@ fn spawn_preview(
     cairn_common::task::spawn(async move { handle_write(&orch, &request).await })
 }
 
-/// The tool call reaches the host before the assistant event carrying it, and
-/// that event batches the `write` with a `read`. The preview waits for the
-/// event, so it still answers with an `apply_uri`, and that URI applies.
+/// A completed parallel read is newer than the assistant event containing the
+/// unanswered no-ID write. Neither tool order nor home kind changes correlation.
 #[tokio::test]
-async fn a_preview_whose_batched_tool_use_lands_after_the_call_still_applies() {
-    let Some(repo) = ChangeTestRepo::try_new().await else {
-        eprintln!("skipping: jj not resolvable");
-        return;
-    };
-    let payload = late_preview_payload();
-    let preview = spawn_preview(&repo, "toolu-late-preview", payload.clone());
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    record_preview_beside_a_read(&repo.orch.db.local, "toolu-late-preview", &payload).await;
-    let result = preview.await.unwrap();
-    let report = parse_report(&result);
-    assert_successful_change(&report, 1);
-    assert!(report["apply_uri"].is_string(), "{report:?}");
-    assert!(report.get("apply_unavailable").is_none(), "{report:?}");
+async fn a_preview_beside_a_completed_read_round_trips_for_every_home() {
+    for thread in [false, true] {
+        for task in [false, true] {
+            let orch = test_file_change_orchestrator().await;
+            let project_id = common::create_project(&orch.db.local, "mcp").await;
+            seed_change_run(
+                &orch.db.local,
+                &project_id,
+                Path::new("/tmp"),
+                "unused",
+                "unused",
+            )
+            .await;
+            if thread {
+                orch.db.local.execute_script(
+                    "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
+                       SELECT 'thread-change',project_id,'change-thread','active','none',1,1 FROM issues WHERE id='issue-change';
+                     UPDATE jobs SET thread_id='thread-change',issue_id=NULL,node_name='Thread',uri_segment='thread' WHERE id='job-change';
+                     UPDATE runs SET issue_id=NULL WHERE id='run-change';
+                     UPDATE executions SET issue_id=NULL,seq=NULL,recipe_id='host-thread-session-job' WHERE id='exec-change';"
+                ).await.unwrap();
+            }
+            let mut home = if thread {
+                "cairn://p/mcp/change-thread".to_string()
+            } else {
+                "cairn://p/mcp/1/1/builder".to_string()
+            };
+            if task {
+                orch.db.local.execute_script(
+                    "UPDATE jobs SET uri_segment='helper' WHERE id='job-change';
+                     INSERT INTO jobs(id,execution_id,issue_id,project_id,thread_id,node_name,status,uri_segment,created_at,updated_at)
+                       SELECT 'job-parent',execution_id,issue_id,project_id,thread_id,node_name,status,CASE WHEN thread_id IS NULL THEN 'builder' ELSE 'thread' END,1,1 FROM jobs WHERE id='job-change';
+                     UPDATE jobs SET parent_job_id='job-parent',thread_id=NULL,node_name='helper',uri_segment='helper' WHERE id='job-change';"
+                ).await.unwrap();
+                home.push_str("/task/helper");
+            }
+            for read_first in [false, true] {
+                orch.db
+                    .local
+                    .execute("DELETE FROM events WHERE run_id='run-change'", ())
+                    .await
+                    .unwrap();
+                let content = format!("parallel-{thread}-{task}-{read_first}");
+                let stored_content = format!("# Parallel preview\n\n{content}");
+                let preview_id = format!("preview-{read_first}");
+                let apply_id = format!("apply-{read_first}");
+                let payload = json!({
+                    "changes":[{"target":"cairn://p/mcp/messages","mode":"append","payload":{"title":"Parallel preview","content":content}}],
+                    "preview":true
+                });
+                record_parallel_resource_call(&orch.db.local, 1, &preview_id, &payload, read_first)
+                    .await;
+                let request = make_request_as_run("/tmp", payload, Some("run-change"));
+                assert!(request.tool_use_id.is_none());
+                let result = handle_write(&orch, &request).await;
+                let report = parse_report(&result);
+                assert_successful_change(&report, 1);
+                let uri = report["apply_uri"]
+                    .as_str()
+                    .expect("parallel preview must be applicable");
+                assert!(
+                    uri.starts_with(&format!("{home}/chat/")),
+                    "{uri} versus {home}"
+                );
+                assert_eq!(
+                    orch.db
+                        .local
+                        .query_one(
+                            "SELECT COUNT(*) FROM messages WHERE content=?1",
+                            params![stored_content.clone()],
+                            |row| row.i64(0),
+                        )
+                        .await
+                        .unwrap(),
+                    0
+                );
+                record_parallel_resource_result(&orch.db.local, 3, &preview_id, &result).await;
 
-    repo.orch
-        .db
-        .local
-        .execute(
-            "INSERT INTO events(id,run_id,session_id,sequence,timestamp,event_type,data,created_at)
-         VALUES ('late-preview-result','run-change','session-change',2,1,'tool_result',?1,1)",
-            params![json!({"toolUseId":"toolu-late-preview","toolResult":result}).to_string()],
-        )
-        .await
-        .unwrap();
-    let applied = repo
-        .change_report(json!({
-            "changes": [{"target": report["apply_uri"], "mode": "apply"}],
-            "commit_msg": "apply the late preview"
-        }))
-        .await;
-    assert_successful_change(&applied, 1);
-    assert_eq!(repo.read("late.rs"), "late();\n");
+                // A parseable event address is not authority to replay another
+                // home's transcript or another run at the same event sequence.
+                for foreign in [
+                    uri.replacen(&home, "cairn://p/mcp/1/1/foreign", 1),
+                    format!("{home}/chat/2/1"),
+                ] {
+                    let rejected = handle_write(
+                        &orch,
+                        &make_request_as_run(
+                            "/tmp",
+                            json!({"changes":[{"target":foreign,"mode":"apply"}]}),
+                            Some("run-change"),
+                        ),
+                    )
+                    .await;
+                    let current_run_uri = uri.rsplit_once('/').unwrap().0;
+                    assert_eq!(
+                        rejected,
+                        format!(
+                            "mode=apply target {foreign} is not an event of this run ({current_run_uri}/…): a preview can be applied only in the run that made it. Preview again and apply the address it returns, or re-send the write without `preview`."
+                        )
+                    );
+                }
+                let apply = json!({"changes":[{"target":uri,"mode":"apply"}]});
+                record_parallel_resource_call(&orch.db.local, 4, &apply_id, &apply, read_first)
+                    .await;
+                let applied = parse_report(
+                    &handle_write(
+                        &orch,
+                        &make_request_as_run("/tmp", apply, Some("run-change")),
+                    )
+                    .await,
+                );
+                assert_successful_change(&applied, 1);
+                assert_eq!(
+                    orch.db
+                        .local
+                        .query_one(
+                            "SELECT COUNT(*) FROM messages WHERE content=?1",
+                            params![stored_content.clone()],
+                            |row| row.i64(0),
+                        )
+                        .await
+                        .unwrap(),
+                    1
+                );
+            }
+        }
+    }
+}
+
+async fn record_parallel_resource_call(
+    db: &LocalDb,
+    sequence: i64,
+    id: &str,
+    payload: &serde_json::Value,
+    read_first: bool,
+) {
+    let write = json!({"id":id,"name":"mcp__cairn__write","input":payload});
+    let read = json!({"id":format!("{id}-read"),"name":"mcp__cairn__read","input":{"paths":["cairn://p/mcp/messages"]}});
+    let uses = if read_first {
+        vec![read, write]
+    } else {
+        vec![write, read]
+    };
+    db.execute(
+        "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+         VALUES (?1,'run-change','session-change','turn-change',?2,1,'assistant',?3,1)",
+        params![format!("{id}-call"),sequence,json!({"eventType":"assistant","toolUses":uses}).to_string()]
+    ).await.unwrap();
+    record_parallel_resource_result(db, sequence + 1, &format!("{id}-read"), "read complete").await;
+}
+
+async fn record_parallel_resource_result(db: &LocalDb, sequence: i64, id: &str, result: &str) {
+    db.execute(
+        "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+         VALUES (?1,'run-change','session-change','turn-change',?2,1,'tool_result',?3,1)",
+        params![format!("{id}-result"),sequence,json!({"toolUseId":id,"toolResult":result}).to_string()]
+    ).await.unwrap();
 }
 
 /// The reporter's shape: a provider dispatches the `write` while later tool

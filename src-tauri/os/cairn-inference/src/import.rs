@@ -447,6 +447,11 @@ struct Binding {
 
 const BINDINGS: &[Binding] = &[
     Binding {
+        flag: "--host",
+        placeholder: "{host}",
+        meaning: "the address the server listens on, the machine's own as the orch reaches it: never every interface (0.0.0.0), whose port a local process can take over on Linux (CVE-2026-143532), nor loopback, where the orch cannot reach it",
+    },
+    Binding {
         flag: "--port",
         placeholder: "{port}",
         meaning: "the API port, which Cairn assigns per deployment",
@@ -824,19 +829,21 @@ pub fn compile(spec: &ImportSpec, files: &Files) -> Result<Compiled, ImportError
         Some("host") => host.ipc_host = true,
         Some(other) => error.refused.push(format!("ipc {other} is not translated")),
     }
+    // Every container shares the host's network, so its server can listen
+    // on the machine's own address (`{host}`).
+    host.network_host = true;
     match get("network_mode").and_then(scalar).as_deref() {
-        None => {}
-        Some("host") => host.network_host = true,
+        None => notes.push(
+            "the container shares the host's network, where its server listens on the machine's own address"
+                .into(),
+        ),
+        Some("host") => {}
         Some(other) => error
             .refused
             .push(format!("network_mode {other} is not translated")),
     }
     if get("ports").is_some() {
-        notes.push(if host.network_host {
-            "dropped `ports`: the container shares the host's network".into()
-        } else {
-            "dropped `ports`: Cairn publishes the deployment's API port".into()
-        });
+        notes.push("dropped `ports`: the container shares the host's network".into());
     }
     if let Some(size) = get("shm_size").and_then(scalar) {
         host.shm_size = Some(size);
@@ -949,26 +956,11 @@ pub fn compile(spec: &ImportSpec, files: &Files) -> Result<Compiled, ImportError
             .refused
             .push("the command names no --port, so Cairn cannot assign one".into());
     }
-    if let Some(FlagSource::Variable(var)) = flag_source(&raw_command, "--host") {
-        let host_value = base(&var).unwrap_or_default();
-        let bound = interpolate(
-            &raw_command[raw_command.find("--host").unwrap_or(0)..],
-            &Scope {
-                values: &base,
-                keep,
-            },
-            &mut Unset::default(),
-        )
-        .ok()
-        .and_then(|tail| tail.split_whitespace().nth(1).map(str::to_string))
-        .unwrap_or(host_value);
-        if matches!(bound.as_str(), "127.0.0.1" | "localhost" | "::1") {
-            missing(
-                &mut error,
-                format!("env.{var}"),
-                "\"0.0.0.0\": the server binds loopback by default, and its health is checked at the head's address",
-            );
-        }
+    if !joined.contains("{host}") && flag_source(&raw_command, "--host").is_none() {
+        error.refused.push(
+            "the command names no --host, so Cairn cannot say where the server listens: it must listen on {host}, the machine's own address"
+                .into(),
+        );
     }
     let service_text = serde_yaml::to_string(service).unwrap_or_default();
     for var in variables(&service_text)
@@ -1048,7 +1040,7 @@ mod tests {
             service: "vllm-dspark".into(),
             env_files: vec![".env.dspark.example".into()],
             env: pairs(&[
-                ("VLLM_HOST", "0.0.0.0"),
+                ("VLLM_HOST", "{host}"),
                 ("VLLM_PORT", "{port}"),
                 ("SERVED_MODEL_NAME", "{servedName}"),
                 ("DSPARK_MODEL", "{model}"),
@@ -1100,7 +1092,7 @@ mod tests {
         for expected in [
             "exec /usr/local/bin/vllm serve {model}",
             "--served-model-name {servedName}",
-            "--host 0.0.0.0",
+            "--host {host}",
             "--port {port}",
             "--gpu-memory-utilization 0.835",
             "--nnodes {machines}",
@@ -1207,14 +1199,17 @@ mod tests {
     }
 
     #[test]
-    fn a_loopback_bind_and_unknown_keys_are_refused_by_name() {
-        let mut spec = dspark_spec();
-        spec.env.insert("VLLM_HOST".into(), "127.0.0.1".into());
-        let error = compile(&spec, &files()).unwrap_err();
-        assert!(
-            error.missing.iter().any(|m| m.key == "env.VLLM_HOST"),
-            "{error}"
-        );
+    fn a_bind_beside_the_machine_s_address_and_unknown_keys_are_refused_by_name() {
+        for bound in ["127.0.0.1", "0.0.0.0", "::"] {
+            let mut spec = dspark_spec();
+            spec.env.insert("VLLM_HOST".into(), bound.into());
+            let error = compile(&spec, &files()).unwrap_err();
+            let host = error.missing.iter().find(|m| m.key == "env.VLLM_HOST");
+            assert!(
+                host.is_some_and(|m| m.meaning.starts_with("\"{host}\"")),
+                "{bound}: {error}"
+            );
+        }
 
         let compose = "services:\n  s:\n    image: x@sha256:0000000000000000000000000000000000000000000000000000000000000000\n    command: [llama-server, --port, '${PORT}']\n    cap_add: [SYS_ADMIN]\n";
         let spec = ImportSpec {

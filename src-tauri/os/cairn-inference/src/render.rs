@@ -62,6 +62,17 @@
 //! runtime's own environment). A start given no key fails at once rather than
 //! run a server anyone on the network could use.
 //!
+//! A server listens on its machine's own address, the one the orch reaches
+//! it at (`{host}`, [`MachineAt::listen`]), never on every interface: on Linux
+//! before the fix for CVE-2026-143532 a local process, an agent's batch among
+//! them, can take a port bound to `0.0.0.0` over through IPv6
+//! `SO_REUSEPORT`. A profile written before `{host}` names `0.0.0.0`, and so
+//! does an operator's command start; the renderer reads that wildcard as the
+//! machine's address ([`EVERY_INTERFACE`]), so the profile, and the digest its
+//! verifications are bound to, stay as they are. A start polls its server's
+//! health at that address too, since nothing listens on the machine's
+//! loopback. A container shares the host's network to bind it.
+//!
 //! Every value placed in a script is single-quoted by [`quote`], so no profile
 //! field reaches the shell as syntax. An argument or env value may span lines
 //! (a published compose command often does); a peer's script travels in a
@@ -98,9 +109,46 @@ pub struct MachineAt {
     /// Where the head reaches it over ssh. Needed for every peer; the head's
     /// own is used only for its health URL.
     pub address: Option<String>,
+    /// The address a server on it listens on, which `{host}` fills in:
+    /// [`crate::machine::Addresses::listen_on`].
+    pub listen: Option<String>,
     /// Its address on the pool's fast link, which `{head.link}` and
     /// `{self.link}` fill in.
     pub link: Option<String>,
+}
+
+/// The wildcard address a profile written before `{host}`, or an operator's
+/// command start, names for its server to listen on. The renderer reads it
+/// as the machine's own address ([`listen_where`]).
+pub const EVERY_INTERFACE: &str = "0.0.0.0";
+
+/// `text` with every [`EVERY_INTERFACE`] in it replaced by `address`: the
+/// whole dotted quad only, never part of a longer address (`10.0.0.0.1`).
+fn listen_where(text: &str, address: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let part_of_address = |c: char| c.is_ascii_digit() || c == '.';
+    while let Some(at) = rest.find(EVERY_INTERFACE) {
+        let end = at + EVERY_INTERFACE.len();
+        let whole = !out
+            .chars()
+            .chain(rest[..at].chars())
+            .next_back()
+            .is_some_and(part_of_address)
+            && !rest[end..].chars().next().is_some_and(part_of_address);
+        out.push_str(&rest[..at]);
+        out.push_str(if whole { address } else { EVERY_INTERFACE });
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Why `machine` has no address for a server to listen on.
+fn no_listen_address(machine: &MachineName) -> String {
+    format!(
+        "machine {machine} has no address for its server to listen on: a server listens on the IP address the orch reaches its machine at, its machine record's or else the one its executor connects from, never on every interface, and {machine} has neither (a record naming a host rather than an IP address does not count); add a machine record with its IP address"
+    )
 }
 
 /// The variable a deployment's head sets, in every script it runs for the
@@ -228,11 +276,34 @@ pub fn render(
         }
     }
     match &profile.engine {
-        Engine::Command { start, stop, .. } => Ok(Rendered {
-            start: start.clone(),
-            stop: stop.clone(),
-            cleanup: stop.clone(),
-        }),
+        Engine::Command { start, stop, .. } => {
+            // An operator's own command is run as written, except that it
+            // too listens on its head's address, not every interface. What
+            // a script it calls binds is outside Cairn's sight.
+            let start = if listen_where(start, "") == *start {
+                start.clone()
+            } else {
+                let head = machines
+                    .iter()
+                    .find(|machine| machine.name == deployment.head)
+                    .ok_or_else(|| {
+                        Refusal(format!(
+                            "machine {} of deployment {} was not given to the renderer",
+                            deployment.head, deployment.id
+                        ))
+                    })?;
+                let address = head
+                    .listen
+                    .as_deref()
+                    .ok_or_else(|| Refusal(no_listen_address(&head.name)))?;
+                listen_where(start, address)
+            };
+            Ok(Rendered {
+                start,
+                stop: stop.clone(),
+                cleanup: stop.clone(),
+            })
+        }
         Engine::Native(native) => {
             if profile.requirements.machines != 1 {
                 return Err(Refusal(format!(
@@ -392,6 +463,7 @@ fn values(
         )
     });
     BTreeMap::from([
+        ("host", ranks.machines[rank].listen.clone()),
         ("cache", cache.map(str::to_string)),
         ("snapshot", snapshot),
         ("port", Some(deployment.api_port.to_string())),
@@ -408,6 +480,7 @@ fn values(
 
 fn why_unfilled(name: &str, ranks: &Ranks<'_>, rank: usize) -> String {
     match name {
+        "host" => no_listen_address(&ranks.machines[rank].name),
         "revision" => "the profile pins no weight file".into(),
         "head.link" => format!(
             "the head {} has no link address: it reports no fast link joining it to a pool",
@@ -425,7 +498,8 @@ fn why_unfilled(name: &str, ranks: &Ranks<'_>, rank: usize) -> String {
     }
 }
 
-/// `text` with every placeholder filled in.
+/// `text` with every placeholder filled in, and [`EVERY_INTERFACE`] read as
+/// `{host}`.
 fn fill(
     profile: &InferenceProfile,
     text: &str,
@@ -433,8 +507,9 @@ fn fill(
     ranks: &Ranks<'_>,
     rank: usize,
 ) -> Result<String, Refusal> {
-    let mut out = text.to_string();
-    for name in placeholders(text) {
+    let text = listen_where(text, "{host}");
+    let mut out = text.clone();
+    for name in placeholders(&text) {
         let value = match values.get(name) {
             Some(Some(value)) => value,
             Some(None) => {
@@ -454,6 +529,15 @@ fn fill(
         out = out.replace(&format!("{{{name}}}"), value);
     }
     Ok(out)
+}
+
+/// The address rank `rank`'s server listens on, where its start polls it.
+fn listening<'a>(ranks: &Ranks<'a>, rank: usize) -> Result<&'a str, Refusal> {
+    let machine = ranks.machines[rank];
+    machine
+        .listen
+        .as_deref()
+        .ok_or_else(|| Refusal(no_listen_address(&machine.name)))
 }
 
 fn no_newline(profile: &InferenceProfile, value: &str) -> Result<(), Refusal> {
@@ -938,12 +1022,13 @@ fn rank_script(
     if host.ipc_host {
         flags.extend(["--ipc".into(), "host".into()]);
     }
-    if host.network_host {
-        flags.extend(["--network".into(), "host".into()]);
-    } else {
-        let port = deployment.api_port;
-        flags.extend(["-p".into(), format!("{port}:{port}")]);
+    if !host.network_host {
+        return Err(Refusal(format!(
+            "profile {} runs its container on the runtime's bridge network: its server listens on the machine's own address, which only a container sharing the host's network has (host.networkHost), and a port published from the bridge listens on every interface. Import or generate the profile again, which shares the host's network",
+            profile.id
+        )));
     }
+    flags.extend(["--network".into(), "host".into()]);
     if let Some(size) = &host.shm_size {
         no_newline(profile, size)?;
         flags.extend(["--shm-size".into(), quote(size)]);
@@ -1149,10 +1234,7 @@ fn start_script(
     out.push_str(&rank_script(profile, container, deployment, ranks, 0)?);
     let name = quote(&container_name(deployment.id.as_str(), 0));
     no_newline(profile, &deployment.health_path)?;
-    let health = quote(&format!(
-        "http://127.0.0.1:{}{}",
-        deployment.api_port, deployment.health_path
-    ));
+    let health = quote(&deployment.health_url(listening(ranks, 0)?));
     let _ = writeln!(
         out,
         "while true; do\n  if curl -fsS -o /dev/null --max-time 5 {KEY_HEADER} {health}; then exit 0; fi\n  if [ \"$(\"$rt\" inspect -f '{{{{.State.Running}}}}' {name} 2>/dev/null)\" != true ]; then\n    echo \"container {} exited before it was healthy; its last errors:\"\n    \"$rt\" logs --tail 400 {name} 2>&1 | grep -E 'Error|error|Exception' | tail -n 6 || \"$rt\" logs --tail 10 {name} 2>&1\n    exit 1\n  fi\n  sleep {HEALTH_POLL_SECS}\ndone",
@@ -1402,10 +1484,8 @@ fn native_start_script(
         ]);
     }
     no_newline(profile, &deployment.health_path)?;
-    let health = quote(&format!(
-        "http://127.0.0.1:{}{}",
-        deployment.api_port, deployment.health_path
-    ));
+    let address = listening(ranks, 0)?;
+    let health = quote(&deployment.health_url(address));
     let _ = writeln!(
         out,
         "stop_server\nmkdir -p \"$run\"\ncd \"$run\"\n{setup}cairn_event engineStart 0\n{} >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\n{RECORD_PID}",
@@ -1418,10 +1498,7 @@ fn native_start_script(
         // server's: its status, asked with this deployment's key, lists the
         // served name, which another deployment's server on the port does not.
         Server::Omlx => {
-            let status = quote(&format!(
-                "http://127.0.0.1:{}/v1/models/status",
-                deployment.api_port
-            ));
+            let status = quote(&deployment.url(address, "/v1/models/status"));
             let listed = quote(&format!(
                 "\"id\": *\"{}\"",
                 regex_literal(&profile.served_name)
@@ -1610,11 +1687,13 @@ mod tests {
             MachineAt {
                 name: "bginf-sp1".into(),
                 address: Some("10.20.20.40".into()),
+                listen: Some("10.20.20.40".into()),
                 link: Some("10.0.1.1".into()),
             },
             MachineAt {
                 name: "bginf-sp2".into(),
                 address: Some("10.20.20.41".into()),
+                listen: Some("10.20.20.41".into()),
                 link: Some("10.0.1.2".into()),
             },
         ]
@@ -1756,6 +1835,7 @@ mod tests {
             }],
             host: HostOptions {
                 gpus: true,
+                network_host: true,
                 ..HostOptions::default()
             },
             files: None,
@@ -1872,6 +1952,7 @@ mod tests {
                 &[MachineAt {
                     name: "fedora".into(),
                     address: None,
+                    listen: Some("10.20.20.43".into()),
                     link: None,
                 }],
             );
@@ -1914,6 +1995,7 @@ mod tests {
                 &[MachineAt {
                     name: "fedora".into(),
                     address: None,
+                    listen: Some("10.20.20.43".into()),
                     link: None,
                 }],
             )
@@ -1936,6 +2018,7 @@ mod tests {
             &[MachineAt {
                 name: "fedora".into(),
                 address: Some("10.20.20.43".into()),
+                listen: Some("10.20.20.43".into()),
                 link: None,
             }],
         )
@@ -1944,10 +2027,69 @@ mod tests {
         assert!(!start.contains("ssh "));
         assert!(start.contains("sha256sum -c"));
         assert!(start.contains("'/models/hub/models--Qwen--Qwen3-Embedding-4B-GGUF/snapshots/6821d6ad3681a4b137b066b76094fa82ebd0a380/Qwen3-Embedding-4B-Q8_0.gguf'"));
+        // The embedder names 0.0.0.0, as every profile written before
+        // `{host}` does: it listens on the machine's address all the same.
         assert!(
-            start.contains("-p 8090:8090"),
-            "no host network: the port is published"
+            start.contains("--network host")
+                && start.contains("'--host' '10.20.20.43' '--port' '8090'")
+                && start.contains("'http://10.20.20.43:8090/v1/models'"),
+            "it listens, and is polled, on its machine's address: {start}"
         );
+        assert!(!start.contains(EVERY_INTERFACE) && !start.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn a_server_never_listens_on_every_interface() {
+        assert_eq!(
+            listen_where("--host 0.0.0.0 --bind=0.0.0.0:80 '0.0.0.0'", "{host}"),
+            "--host {host} --bind={host}:80 '{host}'"
+        );
+        assert_eq!(
+            listen_where("10.0.0.0.1 0.0.0.01 1.0.0.0.0", "x"),
+            "10.0.0.0.1 0.0.0.01 1.0.0.0.0",
+            "only the whole address"
+        );
+
+        // A container on the bridge network cannot bind the machine's
+        // address, and a port published from it listens everywhere.
+        let mut bridged = embedder();
+        let Engine::Container(container) = &mut bridged.engine else {
+            unreachable!()
+        };
+        container.host.network_host = false;
+        let why = render(&bridged, &deployment("embed", &["fedora"], 8090), &fedora())
+            .unwrap_err()
+            .0;
+        assert!(why.contains("bridge network"), "{why}");
+
+        // A machine with no address of its own renders no server.
+        let mut unknown = fedora();
+        unknown[0].listen = None;
+        let why = render(
+            &embedder(),
+            &deployment("embed", &["fedora"], 8090),
+            &unknown,
+        )
+        .unwrap_err()
+        .0;
+        assert!(
+            why.contains("no address for its server to listen on"),
+            "{why}"
+        );
+
+        // An operator's command start listens on its head's address too.
+        let mut command = embedder();
+        command.engine = Engine::Command {
+            start: "podman run --network host x --host 0.0.0.0 --port 8090".into(),
+            stop: None,
+            description: None,
+        };
+        let rendered = render(&command, &deployment("embed", &["fedora"], 8090), &fedora());
+        assert_eq!(
+            rendered.unwrap().start,
+            "podman run --network host x --host 10.20.20.43 --port 8090"
+        );
+        render(&command, &deployment("embed", &["fedora"], 8090), &unknown).unwrap_err();
     }
 
     /// Every `-v` a script's container runs pass, as `(host side, container
@@ -1977,6 +2119,7 @@ mod tests {
         vec![MachineAt {
             name: "fedora".into(),
             address: None,
+            listen: Some("10.20.20.43".into()),
             link: None,
         }]
     }
@@ -2098,6 +2241,7 @@ mod tests {
         let fedora = [MachineAt {
             name: "fedora".into(),
             address: None,
+            listen: Some("10.20.20.43".into()),
             link: None,
         }];
         let mut profile = embedder();
@@ -2154,6 +2298,7 @@ mod tests {
             &[MachineAt {
                 name: "fedora".into(),
                 address: None,
+                listen: Some("10.20.20.43".into()),
                 link: None,
             }],
         )
@@ -2185,6 +2330,7 @@ mod tests {
             &[MachineAt {
                 name: "fedora".into(),
                 address: None,
+                listen: Some("10.20.20.43".into()),
                 link: None,
             }],
         )
@@ -2286,7 +2432,7 @@ mod tests {
                 },
             },
             program: MLX_PROGRAM.into(),
-            args: ["--model", "{snapshot}", "--host", "0.0.0.0", "--port", "{port}"]
+            args: ["--model", "{snapshot}", "--host", "{host}", "--port", "{port}"]
                 .map(String::from)
                 .to_vec(),
             env: BTreeMap::new(),
@@ -2300,6 +2446,7 @@ mod tests {
         vec![MachineAt {
             name: "studio".into(),
             address: Some("10.20.20.60".into()),
+            listen: Some("10.20.20.60".into()),
             link: None,
         }]
     }
@@ -2366,7 +2513,7 @@ mod tests {
             "printf '%s\\n%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" \"$art\" >\"$run/$name.pid\""
         ));
         assert!(
-            start.contains("--max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://127.0.0.1:8090/v1/models'")
+            start.contains("--max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://10.20.20.60:8090/v1/models'")
         );
         assert!(
             start.find("stop_server\n").unwrap() < start.find("nohup env").unwrap(),
@@ -2425,7 +2572,7 @@ mod tests {
                 },
             },
             program: OMLX_PROGRAM.into(),
-            args: ["serve", "--host", "0.0.0.0", "--port", "{port}", "--headless"]
+            args: ["serve", "--host", "{host}", "--port", "{port}", "--headless"]
                 .map(String::from)
                 .to_vec(),
             env: BTreeMap::new(),
@@ -2458,12 +2605,12 @@ mod tests {
             "the model is pinned, so oMLX loads it before /health answers: {start}"
         );
         assert!(
-            start.contains("\"$art/env/bin\"/'omlx' 'serve' '--host' '0.0.0.0' '--port' '8000' '--headless' '--model-dir' \"$models\" '--base-path' \"$base\" '--paged-ssd-cache-max-size' '8589934592' '--no-hf-cache' >\"$run/$name.log\""),
+            start.contains("\"$art/env/bin\"/'omlx' 'serve' '--host' '10.20.20.60' '--port' '8000' '--headless' '--model-dir' \"$models\" '--base-path' \"$base\" '--paged-ssd-cache-max-size' '8589934592' '--no-hf-cache' >\"$run/$name.log\""),
             "{start}"
         );
         assert!(
             start.contains(
-                "if health=\"$(curl -fsS --max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://127.0.0.1:8000/health')\" && curl -fsS --max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://127.0.0.1:8000/v1/models/status' | grep -Eq '\"id\": *\"DeepSeek-V4\\.1-Flash-1017\"'; then"
+                "if health=\"$(curl -fsS --max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://10.20.20.60:8000/health')\" && curl -fsS --max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://10.20.20.60:8000/v1/models/status' | grep -Eq '\"id\": *\"DeepSeek-V4\\.1-Flash-1017\"'; then"
             ),
             "the answer is this deployment's own server, asked with its key: {start}"
         );
