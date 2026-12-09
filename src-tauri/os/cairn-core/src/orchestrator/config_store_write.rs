@@ -8,7 +8,9 @@
 //! diffed against that snapshot, and the complete difference (every file of a
 //! skill package, binary assets included) commits as one store transaction
 //! authored by the authenticated caller. A missing principal is refused before
-//! anything is staged; a stale snapshot, an invalid path or a failed commit
+//! anything is staged. When another edit published first, the staged files
+//! carry onto the new HEAD unless that edit changed one of them too, which is
+//! refused naming the file; a refusal, an invalid path or a failed commit
 //! leaves the store's HEAD where it was.
 //!
 //! The staging directory is laid out like a checkout: its `.cairn` directory
@@ -133,6 +135,8 @@ impl StoreStaging {
             path: ctx.checkout.clone(),
             definitions_root: root,
             trust: ProjectTrust::Trusted,
+            // A private staging copy, not a committed view.
+            pinned: false,
         });
         Ok(Some(Self {
             snapshot,
@@ -177,19 +181,15 @@ impl StoreStaging {
         Ok(effects)
     }
 
-    /// Commit everything staged as one transaction against the pinned
+    /// Commit everything staged as one transaction planned on the pinned
     /// snapshot and tell the project's consumers. Returns whether the store
     /// changed; an edit that changed nothing makes no commit.
     pub(crate) fn commit(self, orch: &Orchestrator, message: &str) -> Result<bool, String> {
         let effects = self.effects()?;
         let project_id = self.snapshot.project_id();
-        let published = ProjectConfigStore::open(&orch.config_dir, project_id)?.transaction(
-            self.snapshot.sha(),
-            &self.principal,
-            message,
-            &effects,
-        )?;
-        let changed = published.sha() != self.snapshot.sha();
+        let changed = ProjectConfigStore::open(&orch.config_dir, project_id)?
+            .publish_file_effects(&self.snapshot, &self.principal, message, effects)?
+            .changed();
         if changed {
             crate::project_services::supervisor::note_config_commit(orch, project_id);
         }

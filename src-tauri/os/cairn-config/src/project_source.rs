@@ -125,6 +125,7 @@ pub fn library_root(
             path: checkout_identity.to_owned(),
             definitions_root: snapshot.definitions_root().to_owned(),
             trust: library::ProjectTrust::Trusted,
+            pinned: true,
         },
     }
 }

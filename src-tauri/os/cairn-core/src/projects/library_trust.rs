@@ -328,6 +328,7 @@ fn roots_for(
         path: PathBuf::from(path),
         definitions_root: crate::config::project_source::library_dir(Path::new(path)),
         trust,
+        pinned: false,
     })
 }
 

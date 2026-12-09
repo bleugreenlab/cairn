@@ -314,3 +314,57 @@ fn committed_project_definitions_do_not_consult_checkout_or_grant_it_trust() {
         ProjectTrust::Untrusted
     );
 }
+
+#[test]
+fn a_missing_pinned_view_refuses_instead_of_falling_through() {
+    let fixture = Fixture::new();
+    write_item(&fixture.workspace, KIND, "shared", "workspace|");
+    let view = fixture.project.join("view");
+    std::fs::create_dir_all(&view).unwrap();
+    let roots = LibraryRoots::workspace(&fixture.workspace).with_project(ProjectLayer {
+        key: "p".into(),
+        path: fixture.project.clone(),
+        definitions_root: view.clone(),
+        trust: ProjectTrust::Trusted,
+        pinned: true,
+    });
+    // A present view that declares nothing is just that.
+    let resolved = roots
+        .resolve(KIND, &LibraryRef::Bare("shared".into()), load)
+        .unwrap();
+    assert_eq!(resolved.origin, Origin::Workspace);
+    // A view that is gone is never read as declaring nothing.
+    std::fs::remove_dir_all(&view).unwrap();
+    assert!(matches!(
+        roots.resolve(KIND, &LibraryRef::Bare("shared".into()), load),
+        Err(ResolveError::Invalid { .. })
+    ));
+    for layer in [
+        Origin::Project { key: "p".into() },
+        Origin::Workspace,
+        Origin::Pack { id: "pk".into() },
+    ] {
+        assert!(
+            matches!(
+                roots.resolve_in(KIND, &layer, "shared", load),
+                Err(ResolveError::Invalid { .. })
+            ),
+            "{layer:?}"
+        );
+    }
+    fixture.pack("pk", "shared", "pack|");
+    let roots =
+        LibraryRoots::workspace(&fixture.workspace).with_project(roots.project.clone().unwrap());
+    assert!(matches!(
+        roots.resolve(
+            KIND,
+            &LibraryRef::Pack {
+                pack: "pk".into(),
+                name: "shared".into()
+            },
+            load
+        ),
+        Err(ResolveError::Invalid { .. })
+    ));
+    assert!(roots.list(KIND, enumerate).is_err());
+}

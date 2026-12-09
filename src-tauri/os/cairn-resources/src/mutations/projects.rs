@@ -1280,7 +1280,9 @@ mod tests {
             .unwrap();
         let snapshot = store.snapshot().unwrap();
         assert_ne!(snapshot.sha(), before);
-        let error = cairn_core::projects::default_branch::write_workspace_settings_document(
+        // A no-op planned on a superseded commit is carried onto the current
+        // one: nothing is published, and the default column follows what is.
+        cairn_core::projects::default_branch::write_workspace_settings_document(
             orch,
             &orch.db.local,
             &stale_context,
@@ -1290,8 +1292,7 @@ mod tests {
             || Ok(stale_noop),
         )
         .await
-        .unwrap_err();
-        assert!(error.contains("stale project config snapshot"), "{error}");
+        .unwrap();
         assert_eq!(store.snapshot().unwrap().sha(), snapshot.sha());
         assert_eq!(fixture.stored_default().await.as_deref(), Some("develop"));
         let config = load_project_settings_read_only(

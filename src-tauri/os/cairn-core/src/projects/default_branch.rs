@@ -20,10 +20,17 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
-use crate::config::project_settings::{
-    mutate_project_settings, prepare_project_settings, PreparedProjectSettings, ProjectSettingsFile,
+use crate::config::project_config_store::{
+    concurrent_change_refusal, ProjectConfigStore, StoreEffect, WorkspaceSnapshot,
 };
+use crate::config::project_settings::{
+    load_project_settings_strict, mutate_project_settings, prepare_project_settings,
+    rebase_project_settings, PreparedProjectSettings, ProjectConfigError, ProjectSettingsFile,
+    SettingsRebaseError,
+};
+use cairn_config::project_source::ProjectConfigSource;
+
+const SETTINGS_FILE: &str = "config.yaml";
 use crate::config::project_source_context::ProjectSourceContext;
 use crate::orchestrator::{JjStoreGuard, Orchestrator, StoreLockClass};
 use crate::storage::LocalDb;
@@ -146,25 +153,29 @@ async fn write_project_settings_within<T>(
         }
         Ok(output)
     };
-    let output = if context.workspace.is_some() {
+    let (output, declared) = if context.workspace.is_some() {
         let prepared = prepare_project_settings(&context.source(), change_settings)
             .map_err(|error| error.to_string())?;
-        publish_workspace_settings(
+        let (output, published) = publish_settings(
             orch,
             &context,
             principal.ok_or("Workspace settings write requires an authenticated principal")?,
             prepared,
-        )?
+        )?;
+        (output, published_settings(&published)?.default_branch)
     } else {
-        mutate_project_settings(&context.source(), change_settings)
-            .map_err(|error| error.to_string())?
+        let output = mutate_project_settings(&context.source(), change_settings)
+            .map_err(|error| error.to_string())?;
+        (output, None)
     };
     if let (Some(change), Some(witness)) = (default_branch, witness.as_ref()) {
+        // The edit may have been carried onto a store where a concurrent edit
+        // declared the default; the column follows what was published.
         crate::projects::crud::set_default_branch_db(
             db,
             witness.guard(),
             project_id,
-            change.branch,
+            declared.as_deref().unwrap_or(change.branch),
         )
         .await
         .map_err(|error| format!("Settings were persisted, but default-branch database synchronization failed: {error}"))?;
@@ -172,35 +183,72 @@ async fn write_project_settings_within<T>(
     Ok(output)
 }
 
-/// Publish already-validated settings bytes against the exact selected snapshot.
-/// A stale snapshot is refused; callers must re-read and re-plan, never overwrite.
+/// Publish already-validated settings bytes prepared from the context's
+/// pinned snapshot. When another publication moved the store first, the edit
+/// is carried onto the new HEAD key by key, so a concurrent edit to other keys
+/// is kept; a key both edits changed differently is refused, naming it, and
+/// nothing is published.
 pub fn publish_workspace_settings<T>(
     orch: &Orchestrator,
     context: &ProjectSourceContext,
     principal: &PrincipalRef,
     prepared: PreparedProjectSettings<T>,
 ) -> Result<T, String> {
-    let snapshot = context
+    publish_settings(orch, context, principal, prepared).map(|(output, _)| output)
+}
+
+/// [`publish_workspace_settings`], also returning the snapshot it published
+/// (or confirmed, for an edit that changed nothing), which dependent side
+/// effects such as default-branch synchronization read.
+fn publish_settings<T>(
+    orch: &Orchestrator,
+    context: &ProjectSourceContext,
+    principal: &PrincipalRef,
+    prepared: PreparedProjectSettings<T>,
+) -> Result<(T, WorkspaceSnapshot), String> {
+    let planned = context
         .workspace
         .as_ref()
         .ok_or("expected Workspace settings source")?;
-    let effects: Vec<_> = prepared
-        .bytes
-        .into_iter()
+    let ours = prepared.bytes;
+    let effects = ours
+        .iter()
         .map(|bytes| StoreEffect::Write {
-            path: "config.yaml".into(),
-            bytes,
+            path: SETTINGS_FILE.into(),
+            bytes: bytes.clone(),
         })
         .collect();
-    // Empty effects still validate the pinned snapshot before callers perform
-    // dependent side effects, including default-branch database synchronization.
-    let published = ProjectConfigStore::open(&orch.config_dir, &context.project_id)?.transaction(
-        snapshot.sha(),
-        principal,
-        "Update project settings",
-        &effects,
-    )?;
-    if published.sha() != snapshot.sha() {
+    let publication = ProjectConfigStore::open(&orch.config_dir, &context.project_id)?
+        .publish_replanning(
+            planned,
+            principal,
+            "Update project settings",
+            effects,
+            |planned, head| {
+                // An edit that changed nothing stays a no-op on any HEAD.
+                let Some(ours) = ours.as_deref() else {
+                    return Ok(Vec::new());
+                };
+                match rebase_project_settings(
+                    &head.definitions_root().join(SETTINGS_FILE),
+                    planned.file(SETTINGS_FILE)?.as_deref(),
+                    ours,
+                    head.file(SETTINGS_FILE)?.as_deref(),
+                ) {
+                    Ok(Some(bytes)) => Ok(vec![StoreEffect::Write {
+                        path: SETTINGS_FILE.into(),
+                        bytes,
+                    }]),
+                    Ok(None) => Ok(Vec::new()),
+                    Err(SettingsRebaseError::Conflict(keys)) => Err(concurrent_change_refusal(
+                        &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+                        head,
+                    )),
+                    Err(SettingsRebaseError::Invalid(error)) => Err(error.to_string()),
+                }
+            },
+        )?;
+    if publication.changed() {
         crate::project_services::supervisor::note_config_commit(orch, &context.project_id);
         // A secret-slot card binds the MCP server configuration it shows.
         crate::operator_requests::republish::signal(
@@ -211,7 +259,16 @@ pub fn publish_workspace_settings<T>(
             serde_json::json!({"entity_type":"project_settings", "project_id":context.project_id}),
         );
     }
-    Ok(prepared.output)
+    Ok((prepared.output, publication.after))
+}
+
+/// The settings `snapshot` holds; an absent file declares nothing.
+fn published_settings(snapshot: &WorkspaceSnapshot) -> Result<ProjectSettingsFile, String> {
+    match load_project_settings_strict(&ProjectConfigSource::Workspace { snapshot }) {
+        Ok((settings, _)) => Ok(settings),
+        Err(ProjectConfigError::Missing { .. }) => Ok(ProjectSettingsFile::default()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// A Workspace document patch and its effective default are synchronized under
@@ -239,40 +296,17 @@ pub async fn write_workspace_settings_document<T>(
         None
     };
     let prepared = prepare()?;
-    let branch = if changes_default {
+    let (output, published) = publish_settings(orch, context, principal, prepared)?;
+    if let Some(witness) = witness {
         let stored = crate::projects::crud::get_db(db, &context.project_id)
             .await
             .map_err(|error| error.to_string())?
             .ok_or("project no longer exists")?
             .default_branch;
-        let settings = match &prepared.bytes {
-            Some(bytes) => {
-                crate::config::project_settings::parse_project_settings(
-                    std::str::from_utf8(bytes).map_err(|error| error.to_string())?,
-                )?
-                .0
-            }
-            None => {
-                match crate::config::project_settings::load_project_settings_strict(
-                    &context.source(),
-                ) {
-                    Ok((settings, _)) => settings,
-                    Err(crate::config::project_settings::ProjectConfigError::Missing {
-                        ..
-                    }) => ProjectSettingsFile::default(),
-                    Err(error) => return Err(error.to_string()),
-                }
-            }
-        };
-        Some(crate::config::project_settings::resolve_default_branch(
-            &settings,
+        let branch = crate::config::project_settings::resolve_default_branch(
+            &published_settings(&published)?,
             stored.as_deref(),
-        ))
-    } else {
-        None
-    };
-    let output = publish_workspace_settings(orch, context, principal, prepared)?;
-    if let (Some(branch), Some(witness)) = (branch, witness) {
+        );
         crate::projects::crud::set_default_branch_db(db, witness.guard(), &context.project_id, &branch).await
             .map_err(|error| format!("Settings were committed, but default-branch database synchronization failed: {error}"))?;
     }

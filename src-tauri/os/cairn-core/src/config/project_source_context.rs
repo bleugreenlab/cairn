@@ -106,14 +106,15 @@ impl ProjectSourceContext {
             ConfigSourceKind::Workspace => {
                 let home = home.to_path_buf();
                 let id = project_id.to_string();
-                let snapshot = tokio::task::spawn_blocking(move || {
-                    ProjectConfigStore::open(&home, &id)?.snapshot()
-                })
-                .await
-                .map_err(|error| format!("workspace config snapshot task failed: {error}"))?
-                .map_err(|error| {
-                    format!("project {project_id}: workspace config store unavailable: {error}")
-                })?;
+                let snapshot =
+                    tokio::task::spawn_blocking(move || ProjectConfigStore::current(&home, &id))
+                        .await
+                        .map_err(|error| format!("workspace config snapshot task failed: {error}"))?
+                        .map_err(|error| {
+                            format!(
+                                "project {project_id}: workspace config store unavailable: {error}"
+                            )
+                        })?;
                 Some(snapshot)
             }
         };

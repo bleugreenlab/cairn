@@ -379,6 +379,18 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
         .unwrap_or_else(|outcome| panic!("dispatch refused the store config: {outcome:?}"));
     let config = prepared.executor_config.clone();
     assert_eq!(config.setup_commands, ["printf ran > store-setup-ran"]);
+    // Warm, dispatch re-reads no blob: each source-context load it makes
+    // resolves HEAD with one git process, whatever the store holds.
+    let census = head.repo_path().to_path_buf();
+    let before = crate::config::project_config_store::spawn_census::count(&census);
+    pool.prepare_execution(&orch, &mut colocated_request("ws", &checkout, &commit))
+        .await
+        .unwrap_or_else(|outcome| panic!("dispatch refused the store config: {outcome:?}"));
+    let spawned = crate::config::project_config_store::spawn_census::count(&census) - before;
+    assert!(
+        spawned <= 2,
+        "warm dispatch preparation spawned {spawned} store git processes"
+    );
     assert_eq!(
         config.population_source_root.as_deref(),
         Some(checkout.to_str().unwrap())

@@ -2909,6 +2909,29 @@ impl Orchestrator {
             })
             .await;
         });
+        // Workspace config views are derived copies: retire stale ones, and
+        // the `preparing-*` directories a crash left, now and daily.
+        let config_dir = self.config_dir.clone();
+        self.spawn_detached(async move {
+            let mut ticks = tokio::time::interval(std::time::Duration::from_secs(24 * 60 * 60));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let home = config_dir.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::config::project_config_store::sweep_views(&home, Default::default())
+                })
+                .await
+                {
+                    Ok(Ok(swept)) if swept != Default::default() => {
+                        log::info!("project config views retired: {swept:?}");
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => log::warn!("project config view retention: {error}"),
+                    Err(error) => log::warn!("project config view retention task: {error}"),
+                }
+            }
+        });
         self.agent_memory
             .start(self.process_state.clone(), self.services.emitter.clone());
     }

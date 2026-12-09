@@ -1743,7 +1743,22 @@ pub(crate) async fn load_checks_contract_at_commit(
 ) -> Option<CommitChecksContract> {
     load_checks_contract_at_commit_detailed(db, home, project_id, object_repository, commit)
         .await
-        .map_err(|error| log::debug!("checks: {}", error.manual_diagnostic(commit)))
+        .map_err(|error| match error {
+            // Expected states of a project, not faults.
+            CommitChecksContractError::Missing
+            | CommitChecksContractError::NoChecks
+            | CommitChecksContractError::WorkspaceDisabled
+            | CommitChecksContractError::Untrusted(_) => {
+                log::debug!("checks: {}", error.manual_diagnostic(commit))
+            }
+            CommitChecksContractError::Read(_)
+            | CommitChecksContractError::InvalidUtf8(_)
+            | CommitChecksContractError::Parse(_)
+            | CommitChecksContractError::BlockingTask(_) => log::warn!(
+                "checks: {}; no checks are selected for it",
+                error.manual_diagnostic(commit)
+            ),
+        })
         .ok()
 }
 

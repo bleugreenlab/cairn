@@ -248,6 +248,12 @@ pub struct ProjectLayer {
     /// The selected definitions directory, pinned to a committed view for Workspace.
     pub definitions_root: PathBuf,
     pub trust: ProjectTrust,
+    /// `definitions_root` is a committed view, which always exists (empty
+    /// for a commit that declares nothing). If it is gone, resolution is
+    /// refused rather than read as declaring nothing, which would let a
+    /// same-named workspace or pack definition stand in for the project's.
+    /// A checkout's `.cairn/` is not pinned: its absence does mean nothing.
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -592,6 +598,18 @@ impl LibraryRoots {
         }
     }
 
+    /// The refusal for a pinned project view that is gone.
+    fn missing_pinned_view(&self) -> Option<ResolveError> {
+        let project = self.project.as_ref().filter(|p| p.pinned)?;
+        (!project.definitions_root.is_dir()).then(|| ResolveError::Invalid {
+            path: project.definitions_root.clone(),
+            error: "the project's committed configuration view is missing; nothing is resolved \
+                    from other layers in its place. Reload the project's configuration."
+                .into(),
+            origin: self.project_origin(),
+        })
+    }
+
     pub fn project_origin(&self) -> Option<Origin> {
         self.project
             .as_ref()
@@ -684,6 +702,11 @@ impl LibraryRoots {
         load: impl Fn(&Path, &str, &Origin) -> Option<ConfigResult<T>>,
         gated: bool,
     ) -> Result<Resolved<T>, ResolveError> {
+        // Whatever layer is asked for: these roots no longer hold what the
+        // project's snapshot committed, so nothing is answered from them.
+        if let Some(missing) = self.missing_pinned_view() {
+            return Err(missing);
+        }
         let not_found = || ResolveError::NotFound {
             kind,
             name: name.to_string(),
@@ -746,6 +769,11 @@ impl LibraryRoots {
                 origin: Some(origin.clone()),
             }),
         };
+        // Pack-qualified references included: these roots no longer hold
+        // what the project's snapshot committed.
+        if let Some(missing) = self.missing_pinned_view() {
+            return Err(missing);
+        }
         let name = match reference {
             LibraryRef::Pack { pack, name } => {
                 let Some(layer) = self.pack(pack) else {
@@ -862,6 +890,9 @@ impl LibraryRoots {
         kind: LibraryKind,
         enumerate: impl Fn(&Path, &Origin) -> Result<Vec<(String, ConfigResult<T>)>, String>,
     ) -> Result<Vec<Listed<T>>, String> {
+        if let Some(ResolveError::Invalid { path, error, .. }) = self.missing_pinned_view() {
+            return Err(format!("{}: {error}", path.display()));
+        }
         let mut project: BTreeMap<String, ConfigResult<T>> = BTreeMap::new();
         if let (Some(origin), Some(dir)) = (self.project_origin(), self.project_dir(kind)) {
             if dir.is_dir() {
@@ -1164,6 +1195,7 @@ pub mod trust {
                 path: path.to_path_buf(),
                 definitions_root: crate::project_source::library_dir(path),
                 trust: entry.trust,
+                pinned: false,
             },
             None => ProjectLayer {
                 key: path
@@ -1173,6 +1205,7 @@ pub mod trust {
                 path: path.to_path_buf(),
                 definitions_root: crate::project_source::library_dir(path),
                 trust: ProjectTrust::Untrusted,
+                pinned: false,
             },
         }
     }
@@ -1244,6 +1277,7 @@ pub mod test_support {
             path: path.to_path_buf(),
             definitions_root: crate::project_source::library_dir(path),
             trust,
+            pinned: false,
         }
     }
 }

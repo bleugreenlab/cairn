@@ -119,9 +119,7 @@ pub(super) fn planned(
 pub(super) async fn current_sha(orch: &Orchestrator, project_id: &str) -> Result<String, String> {
     let (home, project_id) = (orch.config_dir.clone(), project_id.to_string());
     tokio::task::spawn_blocking(move || {
-        ProjectConfigStore::open(&home, &project_id)?
-            .snapshot()
-            .map(|snapshot| snapshot.sha().to_string())
+        ProjectConfigStore::current(&home, &project_id).map(|snapshot| snapshot.sha().to_string())
     })
     .await
     .map_err(|error| format!("workspace config store task failed: {error}"))?

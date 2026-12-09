@@ -1752,6 +1752,153 @@ pub fn prepare_project_settings_document<T>(
     })
 }
 
+/// Why a prepared settings edit cannot be carried onto a moved document.
+#[derive(Debug)]
+pub enum SettingsRebaseError {
+    /// Both sides changed these dotted key paths, to different values.
+    Conflict(Vec<String>),
+    Invalid(ProjectConfigError),
+}
+
+/// Carry a settings edit onto a document that moved after it was prepared.
+///
+/// `base` is the document the edit was prepared from, `ours` the bytes it
+/// prepared, and `head` the document now current. Every value the edit changed
+/// is applied to `head`, key by key and recursing through mappings, so edits to
+/// different keys (or different entries of one mapping) both survive. A value
+/// both sides changed differently is a conflict, named by its key path. The
+/// result keeps `head`'s formatting and passes the canonical parser. `None`
+/// means `head` already holds the result.
+pub fn rebase_project_settings(
+    path: &Path,
+    base: Option<&[u8]>,
+    ours: &[u8],
+    head: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, SettingsRebaseError> {
+    fn nonempty(bytes: Option<&[u8]>) -> Option<&[u8]> {
+        bytes.filter(|bytes| !bytes.iter().all(u8::is_ascii_whitespace))
+    }
+    let root = |bytes: Option<&[u8]>| -> Result<serde_yaml::Mapping, SettingsRebaseError> {
+        Ok(match nonempty(bytes) {
+            Some(bytes) => match parse_project_config_root(path, bytes)
+                .map_err(SettingsRebaseError::Invalid)?
+                .1
+            {
+                serde_yaml::Value::Mapping(root) => root,
+                _ => serde_yaml::Mapping::new(),
+            },
+            None => serde_yaml::Mapping::new(),
+        })
+    };
+    let (base_root, ours_root, head_root) = (root(base)?, root(Some(ours))?, root(head)?);
+    let mut conflicts = Vec::new();
+    let merged = merge_settings_mappings("", &base_root, &ours_root, &head_root, &mut conflicts);
+    if !conflicts.is_empty() {
+        return Err(SettingsRebaseError::Conflict(conflicts));
+    }
+    if merged == head_root {
+        return Ok(None);
+    }
+    let rendered = match nonempty(head) {
+        Some(head) => {
+            let head = std::str::from_utf8(head).expect("parsed as UTF-8 above");
+            // The merged mapping is the whole document, so every key it drops
+            // is deleted, not only the schema's own.
+            let present: Vec<&str> = head_root
+                .keys()
+                .filter_map(serde_yaml::Value::as_str)
+                .collect();
+            let managed: Vec<&str> = PROJECT_SETTINGS_KEYS
+                .iter()
+                .copied()
+                .chain(present)
+                .collect();
+            super::yaml_edit::merge_into_yaml(head, &merged, &managed)
+        }
+        None => serde_yaml::to_string(&merged).map_err(|error| error.to_string()),
+    }
+    .map_err(|source| {
+        SettingsRebaseError::Invalid(ProjectConfigError::Render {
+            path: path.to_path_buf(),
+            source,
+        })
+    })?;
+    parse_project_settings_bytes(path, rendered.as_bytes())
+        .map_err(SettingsRebaseError::Invalid)?;
+    Ok(Some(rendered.into_bytes()))
+}
+
+fn merge_settings_mappings(
+    prefix: &str,
+    base: &serde_yaml::Mapping,
+    ours: &serde_yaml::Mapping,
+    theirs: &serde_yaml::Mapping,
+    conflicts: &mut Vec<String>,
+) -> serde_yaml::Mapping {
+    let mut merged = serde_yaml::Mapping::new();
+    for key in theirs
+        .keys()
+        .chain(ours.keys().filter(|key| !theirs.contains_key(*key)))
+    {
+        let label = match key {
+            serde_yaml::Value::String(key) => key.clone(),
+            other => serde_yaml::to_string(other)
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+        };
+        let path = if prefix.is_empty() {
+            label
+        } else {
+            format!("{prefix}.{label}")
+        };
+        if let Some(value) = merge_settings_value(
+            path,
+            base.get(key),
+            ours.get(key),
+            theirs.get(key),
+            conflicts,
+        ) {
+            merged.insert(key.clone(), value);
+        }
+    }
+    merged
+}
+
+fn merge_settings_value(
+    path: String,
+    base: Option<&serde_yaml::Value>,
+    ours: Option<&serde_yaml::Value>,
+    theirs: Option<&serde_yaml::Value>,
+    conflicts: &mut Vec<String>,
+) -> Option<serde_yaml::Value> {
+    if ours == base {
+        return theirs.cloned();
+    }
+    if theirs == base || theirs == ours {
+        return ours.cloned();
+    }
+    match (base, ours, theirs) {
+        (
+            None | Some(serde_yaml::Value::Mapping(_)),
+            Some(serde_yaml::Value::Mapping(ours)),
+            Some(serde_yaml::Value::Mapping(theirs)),
+        ) => {
+            let empty = serde_yaml::Mapping::new();
+            let base = base
+                .and_then(serde_yaml::Value::as_mapping)
+                .unwrap_or(&empty);
+            Some(serde_yaml::Value::Mapping(merge_settings_mappings(
+                &path, base, ours, theirs, conflicts,
+            )))
+        }
+        _ => {
+            conflicts.push(path);
+            theirs.cloned()
+        }
+    }
+}
+
 /// Mutate project settings as one process-wide, fail-closed transaction.
 ///
 /// Existing non-empty documents are always updated through the preserving YAML
@@ -2055,6 +2202,42 @@ pub fn create_default_project_config(project_path: &Path) -> Result<(), String> 
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_settings_rebase_keeps_both_edits_and_names_a_key_both_changed() {
+        let path = Path::new("config.yaml");
+        let base = b"# kept\nsetupCommands: [a]\nmcpServers:\n  one: {command: one}\n";
+        let ours =
+            b"# kept\nsetupCommands: [a]\nmcpServers:\n  one: {command: one}\n  two: {command: two}\n";
+        let head = b"# kept\nsetupCommands: [b]\nmcpServers:\n  one: {command: one}\n  three: {command: three}\n";
+        let merged = rebase_project_settings(path, Some(base), ours, Some(head))
+            .unwrap()
+            .unwrap();
+        let merged = String::from_utf8(merged).unwrap();
+        assert!(merged.starts_with("# kept\n"), "{merged}");
+        let (settings, _) = parse_project_settings(&merged).unwrap();
+        assert_eq!(settings.setup_commands.unwrap(), ["b"]);
+        let mut servers: Vec<_> = settings.mcp_servers.unwrap().into_keys().collect();
+        servers.sort();
+        assert_eq!(servers, ["one", "three", "two"]);
+        // HEAD already holds the edit.
+        assert!(rebase_project_settings(path, Some(base), ours, Some(ours))
+            .unwrap()
+            .is_none());
+        let conflicting = b"# kept\nsetupCommands: [c]\nmcpServers:\n  one: {command: changed}\n";
+        match rebase_project_settings(path, Some(base), conflicting, Some(head)) {
+            Err(SettingsRebaseError::Conflict(keys)) => assert_eq!(keys, ["setupCommands"]),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+        let both = b"setupCommands: [a]\nmcpServers:\n  one: {command: mine}\n";
+        let theirs = b"setupCommands: [a]\nmcpServers:\n  one: {command: theirs}\n";
+        match rebase_project_settings(path, Some(base), both, Some(theirs)) {
+            Err(SettingsRebaseError::Conflict(keys)) => {
+                assert_eq!(keys, ["mcpServers.one.command"])
+            }
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    }
 
     /// Record the checkout at `path` as a trusted project, so what its config
     /// declares is in force.

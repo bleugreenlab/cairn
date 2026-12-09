@@ -109,8 +109,8 @@ impl Orchestrator {
     }
 
     /// Commit `effects` to a workspace-sourced project's config store as one
-    /// transaction against the snapshot the edit was planned from, so a
-    /// concurrent change is detected rather than overwritten.
+    /// transaction planned on `snapshot`. A concurrent change to other files
+    /// is kept; one to the same files is refused rather than overwritten.
     fn commit_workflow_store_effects(
         &self,
         snapshot: &WorkspaceSnapshot,
@@ -124,11 +124,11 @@ impl Orchestrator {
                 "Changing project {project_id}'s workspace-held config needs an authenticated caller to author the commit; no project config was changed."
             )
         })?;
-        ProjectConfigStore::open(&self.config_dir, project_id)?.transaction(
-            snapshot.sha(),
+        ProjectConfigStore::open(&self.config_dir, project_id)?.publish_file_effects(
+            snapshot,
             principal,
             message,
-            effects,
+            effects.to_vec(),
         )?;
         crate::project_services::supervisor::note_config_commit(self, project_id);
         Ok(())

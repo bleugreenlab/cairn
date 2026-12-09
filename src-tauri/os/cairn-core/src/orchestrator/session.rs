@@ -2929,22 +2929,10 @@ pub fn start_agent_session(
             // Only locally configured server identity belongs in the trusted
             // prompt. Remote tool metadata is discovered through MCP resource
             // reads, never through the catalog store during prompt assembly.
-            // One resolved source (one pinned snapshot for a Workspace project)
-            // feeds every project-config section of this prompt. A project whose
-            // source cannot be resolved contributes none, never a checkout guess.
-            let project_source = db_context.project_id.as_deref().and_then(|project_id| {
-                crate::config::project_source_context::ProjectSourceContext::load_in_blocking(
-                    &orch.db.local,
-                    &orch.config_dir,
-                    project_id,
-                )
-                .inspect_err(|error| {
-                    log::warn!(
-                        "run {run_id}: project {project_id}'s config sections are omitted: {error}"
-                    )
-                })
-                .ok()
-            });
+            // The launch's one resolved source (one pinned snapshot for a
+            // Workspace project), the same its library came from, feeds every
+            // project-config section of this prompt. A launch whose source
+            // cannot be resolved has already been refused.
             let source = project_source.as_ref().map(|project| project.source());
             let mcp_servers = crate::config::mcp_servers::prompt_mcp_servers(
                 &orch.config_dir,
