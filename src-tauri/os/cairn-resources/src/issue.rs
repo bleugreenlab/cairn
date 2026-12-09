@@ -420,6 +420,13 @@ async fn render_issue_parts(
         output.push_str("\n\n");
     }
 
+    match cairn_core::issues::criteria::render_section_conn(conn, &issue_id).await {
+        Ok(section) => output.push_str(&section),
+        Err(error) => output.push_str(&format!(
+            "## Success criteria\n\nCould not be read: {error}\n\n"
+        )),
+    }
+
     // Comments (inlined)
     let mut comment_rows: Vec<(i64, String, String, i32)> = Vec::new();
     if let Ok(mut rows) = conn

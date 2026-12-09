@@ -397,7 +397,7 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
         unit: None,
         description: None,
         alert: Some(AlertSpec {
-            op: AlertOp::Ge,
+            comparison: AlertOp::Ge,
             threshold: 10.0,
             consecutive: 1,
             recipients: None,
@@ -680,20 +680,39 @@ async fn a_former_owner_cannot_commit_after_a_transfer() {
     let refused = commit_retire(&db, id, &former, t0 + 3).await.unwrap();
     assert!(refused.unwrap_err().contains("now belongs to storage"));
 
-    // The new owner's patch against the stale preflight generation is
-    // refused too: the definition moved since it was validated.
+    // A transfer changes no reading, so it starts no generation: the new
+    // owner's patch, checked before it, still commits (ownership is checked
+    // again inside the commit).
     let owner = Actor::Thread {
         id: "t-storage".into(),
         name: "storage".into(),
     };
-    let stale = commit_patch(&db, id, preflight.generation, &owner, edit, t0 + 4)
+    commit_patch(&db, id, preflight.generation, &owner, edit, t0 + 4)
+        .await
+        .unwrap()
+        .unwrap();
+    // A change to what is read does start one, and a patch checked against
+    // the definition before it is refused.
+    let recadence = MetricChange {
+        cadence_seconds: Some(600),
+        ..MetricChange::default()
+    };
+    commit_patch(&db, id, preflight.generation, &owner, recadence, t0 + 5)
+        .await
+        .unwrap()
+        .unwrap();
+    let late = MetricChange {
+        unit: Some(Some("s".into())),
+        ..MetricChange::default()
+    };
+    let stale = commit_patch(&db, id, preflight.generation, &owner, late, t0 + 6)
         .await
         .unwrap();
     assert!(stale.unwrap_err().contains("changed while this patch"));
 
     let after = metric(&db, id).await;
     assert_eq!(after.status, MetricStatus::Active);
-    assert_eq!(after.unit.as_deref(), Some("seconds"));
+    assert_eq!(after.unit.as_deref(), Some("ms"));
     assert_eq!(after.owner_thread_id.as_deref(), Some("t-storage"));
     assert_eq!(count(&db, "SELECT COUNT(*) FROM metric_readings").await, 0);
 }

@@ -295,6 +295,7 @@ pub const PAGE_APP_TABLES: &[&str] = &[
     "artifacts",
     "metrics",
     "metric_readings",
+    "issue_criteria",
 ];
 
 /// What a page reads instead of anything that is not rows, named in every

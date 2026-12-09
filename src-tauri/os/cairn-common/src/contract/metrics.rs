@@ -46,7 +46,7 @@ const ISSUE: KeySpec = KeySpec::new(
 const ALERT: KeySpec = KeySpec::new(
     "alert",
     KeyType::Object,
-    "{op: < | <= | > | >= | =, threshold: number, consecutive?: 1-1000 (default 1), recipients?: [thread URIs] (default the owner)}. When the rule starts holding each recipient gets one message (it wakes an active thread), when it stops one passive line; never repeated while it holds. A reading with n = 0, a failed read and a backfilled push are no evidence. comparison, for and tell are accepted for op, consecutive and recipients. null removes it; a replaced rule starts clear without a message",
+    "{comparison: < | <= | > | >= | =, threshold: number, consecutive?: 1-1000 (default 1), recipients?: [thread URIs] (default the owner)}. When the rule starts holding each recipient gets one message (it wakes an active thread), when it stops one passive line; never repeated while it holds. A reading with n = 0, a failed read and a backfilled push are no evidence. op, for and tell are accepted for comparison, consecutive and recipients. null removes it; a replaced rule starts clear without a message",
 );
 const OWNER: KeySpec = KeySpec::new(
     "owner",
@@ -140,7 +140,7 @@ pub(crate) const PROJECT_METRICS_CONTRACT: ResourceContract = ResourceContract {
         required: &[NAME],
         optional: &[SQL, EVERY, PUSH, UNIT, DESCRIPTION, ISSUE, ALERT, OWNER],
         label: "define a metric, owned by the thread that defines it",
-        example: "write({changes:[{target:\"cairn:@/metrics\",mode:\"append\",payload:{name:\"execution.queue-wait-p95\",sql:\"SELECT ...\",every:\"5m\",unit:\"seconds\",alert:{op:\">\",threshold:600,consecutive:2}}}]}) | push: write({changes:[{target:\"cairn:@/metrics\",mode:\"append\",payload:{name:\"cloudflare.errors\",push:true}}]})",
+        example: "write({changes:[{target:\"cairn:@/metrics\",mode:\"append\",payload:{name:\"execution.queue-wait-p95\",sql:\"SELECT ...\",every:\"5m\",unit:\"seconds\",alert:{comparison:\">\",threshold:600,consecutive:2}}}]}) | push: write({changes:[{target:\"cairn:@/metrics\",mode:\"append\",payload:{name:\"cloudflare.errors\",push:true}}]})",
     }],
 };
 
@@ -165,7 +165,7 @@ pub(crate) const PROJECT_METRIC_CONTRACT: ResourceContract = ResourceContract {
             required: &[],
             optional: &[SQL, EVERY, UNIT, DESCRIPTION, ISSUE, ALERT, OWNER, RETIRE],
             label: "change, transfer or retire it (its owner or the operator); name and source never change",
-            example: "write({changes:[{target:\"cairn:@/metrics/NAME\",mode:\"patch\",payload:{alert:{op:\">\",threshold:900}}}]}) | transfer: payload:{owner:\"cairn://p/PROJECT/THREAD\"} | retire: payload:{retire:true}",
+            example: "write({changes:[{target:\"cairn:@/metrics/NAME\",mode:\"patch\",payload:{alert:{comparison:\">\",threshold:900}}}]}) | transfer: payload:{owner:\"cairn://p/PROJECT/THREAD\"} | retire: payload:{retire:true}",
         },
     ],
 };

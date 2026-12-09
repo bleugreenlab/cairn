@@ -281,6 +281,10 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // for one metric read every five minutes.
     owned("metrics", "projects").budget(16),
     evict("metric_readings", Eviction::OldMetricReadings).budget(256),
+    // An issue's success criteria (cairn/8651): a handful per issue, each
+    // carrying its baseline and verdict as numbers, kept for the life of the
+    // issue with no eviction, so calibration can be read over all of them.
+    owned("issue_criteria", "issues").budget(16),
     // Durable measurement history keeps the since-recording health count true.
     owned("replay_comparisons", "projects"),
     // Pruned by their own owners.

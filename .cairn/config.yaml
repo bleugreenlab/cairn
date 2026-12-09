@@ -1678,3 +1678,8 @@ publish:
   liveTargets:
   - x86_64-unknown-linux-gnu
   - aarch64-unknown-linux-gnu
+# When a merged change counts as live, which is when an issue's success
+# criteria start their clock (docs/metrics.md, "Success criteria"): the first
+# stamped runner boot whose build contains the merge. Read from the target
+# before a merge, so the merge that adds this line still starts at merge.
+liveAt: runnerBoot

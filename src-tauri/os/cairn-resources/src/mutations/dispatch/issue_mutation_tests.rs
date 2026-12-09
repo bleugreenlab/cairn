@@ -4493,3 +4493,106 @@ async fn a_content_append_to_issue_comments_adds_the_comment() {
         "{summary}"
     );
 }
+
+/// An issue's success criteria ride the issue write itself (cairn/8651): the
+/// spellings with one meaning are mapped with an `Adjusted:` line, a key and
+/// its alias together are refused, the read shows the section, and a merge
+/// through the status patch freezes them.
+#[tokio::test]
+async fn success_criteria_ride_the_issue_write_and_freeze_at_merge() {
+    let orch = seeded_orch().await;
+    let (_, _, run_id) = seed_running_node(&orch).await;
+    let summary = apply_as_run(
+        &orch,
+        &change_item(
+            "cairn://p/cairn/issues",
+            ChangeMode::Append,
+            Some(serde_json::json!({
+                "title": "Refusals go to zero",
+                "criteria": {"metric": "harness.write-refused", "op": "<=", "threshold": 0, "within": "14d"},
+            })),
+        ),
+        &run_id,
+    )
+    .await
+    .unwrap();
+    assert!(
+        summary.contains(
+            "Adjusted: criteria → success; success {…} → [{…}]; success[0].op → success[0].comparison"
+        ),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("Filed the criterion: harness.write-refused <= 0 within 14d from live"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("metric harness.write-refused is not defined yet"),
+        "{summary}"
+    );
+    let rendered = crate::issue::read_issue(
+        &orch.db.local,
+        &orch.db.local,
+        &orch.db.all_dbs().await,
+        "cairn",
+        2,
+    )
+    .await
+    .unwrap();
+    assert!(
+        rendered
+            .contains("## Success criteria\n\n- harness.write-refused <= 0 within 14d from live"),
+        "{rendered}"
+    );
+
+    let both = apply(
+        &orch,
+        &change_item(
+            "cairn://p/cairn/2",
+            ChangeMode::Patch,
+            Some(serde_json::json!({"success": [], "success_criteria": []})),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{both:?}").contains("give `success` alone"),
+        "{both:?}"
+    );
+
+    apply(
+        &orch,
+        &change_item(
+            "cairn://p/cairn/2",
+            ChangeMode::Patch,
+            Some(serde_json::json!({"status": "merged"})),
+        ),
+    )
+    .await
+    .unwrap();
+    let late = apply(
+        &orch,
+        &change_item(
+            "cairn://p/cairn/2",
+            ChangeMode::Patch,
+            Some(serde_json::json!({"success": [{"metric": "harness.write-refused", "threshold": 1}]})),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{late:?}").contains("froze at merge"), "{late:?}");
+    // Never defined before the merge: dropped, and the read says why.
+    let rendered = crate::issue::read_issue(
+        &orch.db.local,
+        &orch.db.local,
+        &orch.db.all_dbs().await,
+        "cairn",
+        2,
+    )
+    .await
+    .unwrap();
+    assert!(
+        rendered.contains("dropped: metric harness.write-refused was never defined before merge"),
+        "{rendered}"
+    );
+}

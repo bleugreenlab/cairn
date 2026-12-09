@@ -200,6 +200,9 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     owned("wake_conditions", &[owner(OwnerSet::Threads, "home_kind = 'thread' AND home_id IN {ids}")]),
     spec("camps", "project_id = ?1"),
     spec("issues", "project_id = ?1"),
+    // After issues, metrics and threads: a criterion names its issue, its
+    // metric by name and its recipient thread.
+    spec("issue_criteria", "project_id = ?1"),
     owned("thread_db_grants", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     spec("main_incident_budget", "project_id = ?1"),
     spec("main_incidents", "project_id = ?1"),

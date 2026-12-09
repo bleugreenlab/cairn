@@ -48,6 +48,7 @@ pub(crate) const ISSUE_CONTRACT: ResourceContract =
                         KeyType::Str,
                         "in-place edit target: description | title. Without it, the description when it contains old_string, else the title when only it does (the reply says so)",
                     ),
+                    SUCCESS,
                 ],
                 label: "patch issue",
                 example: "write({changes:[{target:\"cairn://p/PROJECT/NUMBER\",mode:\"patch\",payload:{status:\"closed\"}}]}) | in-place description edit: write({changes:[{target:\"cairn://p/PROJECT/NUMBER\",mode:\"patch\",payload:{old_string:\"- old bullet\",new_string:\"- new bullet\"}}]})",

@@ -217,6 +217,7 @@ impl Default for GateVocabulary {
                 Arc::new(ClockFact),
                 Arc::new(TenetVerdictFact),
                 Arc::new(RequestFact),
+                Arc::new(CriterionFact),
             ],
         }
     }
@@ -1102,6 +1103,239 @@ fn not_before(clause: &TriggerClause) -> Result<i64, String> {
     chrono::DateTime::parse_from_rfc3339(raw)
         .map(|at| at.timestamp())
         .map_err(|error| format!("notBefore '{raw}' is not an RFC 3339 timestamp: {error}"))
+}
+
+// ---------------------------------------------------------------------------
+// criterion
+// ---------------------------------------------------------------------------
+
+/// What a criterion gate can wait for. `answered` is any verdict, not enough
+/// data included.
+pub(crate) const GATE_CRITERION_OUTCOMES: &[&str] = &["met", "missed", "answered"];
+
+/// `{fact: "criterion", issue: "cairn://p/CAIRN/8614", metric?: NAME, outcome: "met"}`
+///
+/// An issue's success criteria (cairn/8651). With `metric`, the clause
+/// follows that one criterion's verdict; without it, `met` holds when every
+/// live criterion is met, `missed` when any is missed, and `answered` when
+/// every criterion that was not dropped has a verdict. Level-resolved: the
+/// verdict is stored, so this is a read of the issue's criteria.
+#[derive(Debug, Clone, Copy)]
+pub struct CriterionFact;
+
+const CRITERION_FIELDS: &[(&str, FieldKind)] = &[
+    ("issue", FieldKind::Scalar),
+    ("metric", FieldKind::Scalar),
+    ("outcome", FieldKind::Scalar),
+];
+
+/// An issue's live criteria as a gate sees them.
+enum CriteriaEvidence {
+    /// The issue is gone from a project this database holds.
+    Missing,
+    /// This host cannot see the issue's project.
+    Unreachable,
+    Present {
+        states: Vec<cairn_db::storage::criteria::CriterionState>,
+        resolved: bool,
+    },
+}
+
+async fn criteria_evidence(
+    ctx: &GateContext<'_>,
+    clause: &TriggerClause,
+) -> DbResult<CriteriaEvidence> {
+    let uri = issue_uri(clause).map_err(DbError::Row)?;
+    let metric = clause_str(clause, "metric").map(str::to_string);
+    ctx.db_for_issue(&uri)
+        .await
+        .read(move |conn| {
+            let (uri, metric) = (uri.clone(), metric.clone());
+            Box::pin(async move {
+                let Some(issue) = resolve_issue_uri(conn, &uri).await? else {
+                    return Ok(if project_present(conn, &uri).await? {
+                        CriteriaEvidence::Missing
+                    } else {
+                        CriteriaEvidence::Unreachable
+                    });
+                };
+                let states =
+                    cairn_db::storage::criteria::issue_criteria_conn(conn, &issue.issue_id)
+                        .await?
+                        .into_iter()
+                        .filter(|criterion| {
+                            metric
+                                .as_deref()
+                                .is_none_or(|metric| criterion.metric_name == metric)
+                        })
+                        .map(|criterion| criterion.state)
+                        .collect();
+                Ok(CriteriaEvidence::Present {
+                    states,
+                    resolved: terminal_resolution(&issue.status).is_some(),
+                })
+            })
+        })
+        .await
+}
+
+/// The verdict a clause reads from `states`, and why it can never come true
+/// when that is so.
+fn criterion_outcome(
+    outcome: &str,
+    states: &[cairn_db::storage::criteria::CriterionState],
+    resolved: bool,
+) -> (GateOutcome, Option<&'static str>) {
+    use cairn_db::storage::criteria::CriterionState as S;
+    let all = |f: fn(&S) -> bool| !states.is_empty() && states.iter().all(f);
+    let any = |f: fn(&S) -> bool| states.iter().any(f);
+    let settled = all(|state| state.is_terminal());
+    if states.is_empty() {
+        // No criterion yet: one may still be filed until the issue resolves.
+        return if resolved {
+            (
+                GateOutcome::Refuted,
+                Some("carries no success criterion, and a resolved issue takes none"),
+            )
+        } else {
+            (GateOutcome::NoEvidence, None)
+        };
+    }
+    if all(|state| *state == S::Dropped) {
+        return (
+            GateOutcome::Refuted,
+            Some("had every success criterion dropped, so none will be judged"),
+        );
+    }
+    match outcome {
+        "met" => {
+            if all(|state| *state == S::Met) {
+                (GateOutcome::Satisfied, None)
+            } else if any(|state| matches!(state, S::Missed | S::Insufficient | S::Dropped)) {
+                (GateOutcome::Refuted, Some("has a success criterion that was missed, answered not enough data, or dropped"))
+            } else {
+                (GateOutcome::NoEvidence, None)
+            }
+        }
+        "missed" => {
+            if any(|state| *state == S::Missed) {
+                (GateOutcome::Satisfied, None)
+            } else if settled {
+                (
+                    GateOutcome::Refuted,
+                    Some("has every success criterion answered or dropped, none missed"),
+                )
+            } else {
+                (GateOutcome::NoEvidence, None)
+            }
+        }
+        _ => {
+            let answered = states
+                .iter()
+                .filter(|state| **state != S::Dropped)
+                .all(|state| state.is_answered());
+            if answered {
+                (GateOutcome::Satisfied, None)
+            } else {
+                (GateOutcome::NoEvidence, None)
+            }
+        }
+    }
+}
+
+/// [`criterion_outcome`] as `(outcome, foreclosed)`, for the criteria tests.
+#[cfg(test)]
+pub(crate) fn criterion_outcome_for_tests(
+    outcome: &str,
+    states: &[cairn_db::storage::criteria::CriterionState],
+    resolved: bool,
+) -> (GateOutcome, bool) {
+    let (gate, why) = criterion_outcome(outcome, states, resolved);
+    (gate, why.is_some())
+}
+
+#[async_trait]
+impl GateFact for CriterionFact {
+    fn fact(&self) -> &'static str {
+        "criterion"
+    }
+
+    fn fields(&self) -> &'static [(&'static str, FieldKind)] {
+        CRITERION_FIELDS
+    }
+
+    fn example(&self) -> TriggerClause {
+        BTreeMap::from([
+            ("fact".into(), Value::String(self.fact().into())),
+            ("issue".into(), Value::String("cairn://p/CAIRN/123".into())),
+            ("outcome".into(), Value::String("answered".into())),
+        ])
+    }
+
+    fn validate(&self, clause: &TriggerClause) -> Result<(), String> {
+        issue_uri(clause)?;
+        if let Some(metric) = clause.get("metric") {
+            let name = metric
+                .as_str()
+                .ok_or_else(|| "metric is a metric name".to_string())?;
+            if let Some(refusal) = cairn_db::storage::metrics::metric_name_refusal(name) {
+                return Err(refusal);
+            }
+        }
+        match clause.get("outcome") {
+            Some(Value::String(outcome)) if GATE_CRITERION_OUTCOMES.contains(&outcome.as_str()) => {
+                Ok(())
+            }
+            _ => Err(format!(
+                "a criterion gate needs outcome: one of {}",
+                GATE_CRITERION_OUTCOMES.join(", ")
+            )),
+        }
+    }
+
+    async fn resolve(
+        &self,
+        ctx: &GateContext<'_>,
+        clause: &TriggerClause,
+    ) -> DbResult<GateOutcome> {
+        let outcome = clause_str(clause, "outcome").unwrap_or("answered");
+        Ok(match criteria_evidence(ctx, clause).await? {
+            CriteriaEvidence::Missing | CriteriaEvidence::Unreachable => GateOutcome::NoEvidence,
+            CriteriaEvidence::Present { states, resolved } => {
+                criterion_outcome(outcome, &states, resolved).0
+            }
+        })
+    }
+
+    async fn foreclosed(
+        &self,
+        ctx: &GateContext<'_>,
+        clause: &TriggerClause,
+    ) -> DbResult<Option<String>> {
+        let uri = issue_uri(clause).map_err(DbError::Row)?;
+        let outcome = clause_str(clause, "outcome").unwrap_or("answered");
+        Ok(match criteria_evidence(ctx, clause).await? {
+            CriteriaEvidence::Missing => Some(format!("{uri} no longer exists")),
+            CriteriaEvidence::Unreachable => None,
+            CriteriaEvidence::Present { states, resolved } => {
+                criterion_outcome(outcome, &states, resolved).1.map(|why| {
+                    match clause_str(clause, "metric") {
+                        Some(metric) => format!("{uri} (criterion on {metric}) {why}"),
+                        None => format!("{uri} {why}"),
+                    }
+                })
+            }
+        })
+    }
+
+    fn render(&self, clause: &TriggerClause) -> String {
+        let issue = clause_str(clause, "issue").unwrap_or("?");
+        let outcome = clause_str(clause, "outcome").unwrap_or("answered");
+        match clause_str(clause, "metric") {
+            Some(metric) => format!("criterion {metric} on {issue} {outcome}"),
+            None => format!("success criteria of {issue} {outcome}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

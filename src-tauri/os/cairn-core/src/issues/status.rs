@@ -713,6 +713,7 @@ pub(crate) fn resolve_terminal_locked<'a>(
         let crud::ResolveOutcome {
             closed_sessions,
             became_terminal,
+            criteria_nudges,
         } = match resolved {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -732,6 +733,16 @@ pub(crate) fn resolve_terminal_locked<'a>(
             }
         };
 
+        if !criteria_nudges.is_empty() {
+            crate::orchestrator::wakes::metrics::nudge_all(orch, criteria_nudges);
+        }
+        if resolution == Resolution::Merged {
+            // A freeze may leave starts for the scheduler to resolve, moves
+            // the next criterion deadline, and may have answered one, which a
+            // `criterion` gate reads.
+            crate::orchestrator::wakes::metrics::wake_scheduler();
+            crate::execution::gates::sweep::notify_gate_evidence_changed();
+        }
         for session in &closed_sessions {
             let Some(run) = orch.process_state.find_process_by_session(session) else {
                 continue;

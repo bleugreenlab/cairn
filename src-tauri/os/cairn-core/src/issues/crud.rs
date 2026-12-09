@@ -1127,11 +1127,18 @@ pub struct ResolveOutcome {
     /// that is already terminal and cross nothing. Re-resolving an issue that
     /// was already terminal reports `false`, so it is not announced again.
     pub became_terminal: bool,
+    /// Sessions owed a nudge for the success-criterion messages this write
+    /// committed (a criterion dropped at merge, or judged there).
+    pub criteria_nudges: Vec<super::criteria::Nudge>,
 }
 
 /// Record an issue's terminal resolution, and in the same write snapshot it as
 /// a tenet evidence event owned by `device_id` (this machine's stable id).
 /// Production callers must use `status::resolve_terminal` for the lifecycle cascade.
+///
+/// The issue's success criteria freeze in this same write, from the
+/// database alone, so no edit can land after the merge and nothing here waits
+/// on a store.
 pub async fn resolve(
     db: &LocalDb,
     clock: &dyn Clock,
@@ -1216,6 +1223,13 @@ pub async fn resolve(
                     cairn_db::stored_status::notifications::issue_resolution(conn, &id, Some(now))
                         .await?;
             }
+            // The issue's predictions are fixed by the write that resolves it.
+            let criteria_nudges = if resolved > 0 {
+                super::criteria::freeze_for_resolution_conn(conn, &id, resolution, now * 1_000)
+                    .await?
+            } else {
+                Vec::new()
+            };
             // Resolved, none of the issue's gated executions will start.
             let project_id = issue_project_conn(conn, &id).await?;
             let _ = cairn_db::stored_status::executions::set_issue_resolved(
@@ -1308,6 +1322,7 @@ pub async fn resolve(
             Ok(ResolveOutcome {
                 closed_sessions,
                 became_terminal,
+                criteria_nudges,
             })
         })
     })

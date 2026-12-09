@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 /// An alert rule as written: recipients are thread addresses, unresolved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlertSpec {
-    pub op: AlertOp,
+    pub comparison: AlertOp,
     pub threshold: f64,
     pub consecutive: i64,
     pub recipients: Option<Vec<String>>,
@@ -86,12 +86,13 @@ const PATCH_KEYS: &[&str] = &[
     "retire",
 ];
 const PUSH_KEYS: &[&str] = &["value", "n", "at", "revision"];
-const ALERT_KEYS: &[&str] = &["op", "threshold", "consecutive", "recipients"];
+const ALERT_KEYS: &[&str] = &["comparison", "threshold", "consecutive", "recipients"];
 /// Source kinds tenet 1509 names that this step does not read yet.
 const FUTURE_SOURCES: &[&str] = &["command", "external", "source"];
 /// Alert spellings with one meaning, mapped with an `Adjusted:` line.
+/// `comparison` is the word a success criterion uses too.
 const ALERT_ALIASES: &[(&str, &str)] = &[
-    ("comparison", "op"),
+    ("op", "comparison"),
     ("for", "consecutive"),
     ("tell", "recipients"),
 ];
@@ -169,10 +170,10 @@ fn parse_alert(value: &Value) -> Result<Parsed<AlertSpec>, String> {
         }
     }
     refuse_unknown(&map, ALERT_KEYS, "alert")?;
-    let op = match map.get("op") {
+    let comparison = match map.get("comparison") {
         Some(Value::String(op)) => AlertOp::parse(op.trim())
-            .map_err(|_| format!("alert.op `{op}` is not one of <, <=, >, >=, ="))?,
-        _ => return Err("alert needs op: one of <, <=, >, >=, =".to_string()),
+            .map_err(|_| format!("alert.comparison `{op}` is not one of <, <=, >, >=, ="))?,
+        _ => return Err("alert needs comparison: one of <, <=, >, >=, =".to_string()),
     };
     let threshold = map
         .get("threshold")
@@ -215,7 +216,7 @@ fn parse_alert(value: &Value) -> Result<Parsed<AlertSpec>, String> {
     };
     Ok(Parsed {
         value: AlertSpec {
-            op,
+            comparison,
             threshold,
             consecutive,
             recipients,
@@ -430,7 +431,7 @@ mod tests {
             "every": "5m",
             "unit": "seconds",
             "sql": "SELECT 1.0, 0",
-            "alert": {"op": ">", "threshold": 600, "consecutive": 2,
+            "alert": {"comparison": ">", "threshold": 600, "consecutive": 2,
                       "recipients": ["cairn://p/cairn/execution"]}
         }))
         .unwrap();
@@ -445,7 +446,7 @@ mod tests {
         );
         let alert = parsed.value.alert.unwrap();
         assert_eq!(
-            (alert.op, alert.threshold, alert.consecutive),
+            (alert.comparison, alert.threshold, alert.consecutive),
             (AlertOp::Gt, 600.0, 2)
         );
     }
@@ -454,10 +455,17 @@ mod tests {
     fn one_meaning_spellings_are_adjusted_and_conflicts_refused() {
         let parsed = parse_definition(&json!({
             "name": "m", "push": true,
-            "alert": {"comparison": "<", "threshold": 1, "for": 3, "tell": "cairn://p/cairn/storage"}
+            "alert": {"op": "<", "threshold": 1, "for": 3, "tell": "cairn://p/cairn/storage"}
         }))
         .unwrap();
         assert_eq!(parsed.adjusted.len(), 4, "{:?}", parsed.adjusted);
+        assert!(
+            parsed
+                .adjusted
+                .contains(&"alert.op → alert.comparison".to_string()),
+            "{:?}",
+            parsed.adjusted
+        );
         let alert = parsed.value.alert.unwrap();
         assert_eq!(
             alert.recipients,
@@ -465,7 +473,7 @@ mod tests {
         );
         assert_eq!(alert.consecutive, 3);
         let conflict = parse_definition(&json!({
-            "name": "m", "push": true, "alert": {"op": "<", "comparison": ">", "threshold": 1}
+            "name": "m", "push": true, "alert": {"comparison": "<", "op": ">", "threshold": 1}
         }))
         .unwrap_err();
         assert!(conflict.contains("both"), "{conflict}");
@@ -499,15 +507,15 @@ mod tests {
                 "does not take",
             ),
             (
-                json!({"name": "m", "push": true, "alert": {"op": "!=", "threshold": 1}}),
+                json!({"name": "m", "push": true, "alert": {"comparison": "!=", "threshold": 1}}),
                 "not one of",
             ),
             (
-                json!({"name": "m", "push": true, "alert": {"op": "<", "threshold": 1, "consecutive": 0}}),
+                json!({"name": "m", "push": true, "alert": {"comparison": "<", "threshold": 1, "consecutive": 0}}),
                 "1 to 1000",
             ),
             (
-                json!({"name": "m", "push": true, "alert": {"op": "<", "threshold": 1, "recipients": []}}),
+                json!({"name": "m", "push": true, "alert": {"comparison": "<", "threshold": 1, "recipients": []}}),
                 "1 to 20",
             ),
         ] {

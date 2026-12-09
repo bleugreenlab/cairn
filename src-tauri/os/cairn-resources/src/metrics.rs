@@ -228,7 +228,7 @@ fn metric_json(project: &str, view: &MetricView, now: i64) -> Value {
         "overdueMs": metric.overdue_ms(now),
         "late": metric.is_late(now),
         "alert": metric.alert.as_ref().map(|rule| json!({
-            "op": rule.op.as_str(),
+            "comparison": rule.op.as_str(),
             "threshold": rule.threshold,
             "consecutive": rule.consecutive,
             "recipientThreadIds": rule.recipients,

@@ -30,6 +30,7 @@ pub mod checkpoint_probe;
 pub mod address_numbers;
 pub mod authority;
 pub mod content_store;
+pub mod criteria;
 pub mod events;
 pub mod history_pack;
 pub mod host_network;

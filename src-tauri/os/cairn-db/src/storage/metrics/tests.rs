@@ -264,10 +264,30 @@ async fn an_attempt_finishes_once_and_late_or_fenced_results_commit_nothing() {
         })
         .await
         .unwrap();
-    assert_eq!(changed.generation, 2);
+    assert_eq!(
+        changed.generation, 1,
+        "a unit label changes no reading, so no new generation"
+    );
     assert!(
         changed.alert_state.alerting,
         "a unit change keeps the alert"
+    );
+    let recadenced = db
+        .write(move |conn| {
+            let changed = changed.clone();
+            Box::pin(async move {
+                let change = MetricChange {
+                    cadence_seconds: Some(changed.cadence_seconds.unwrap_or(300) + 300),
+                    ..MetricChange::default()
+                };
+                apply_change_conn(conn, &changed, &change, NOW + 2_000_600).await
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        recadenced.generation, 2,
+        "a new cadence changes what is read"
     );
     assert!(finish(&db, fenced, Ok((1.0, None)), NOW + 2_001_000)
         .await

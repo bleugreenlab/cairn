@@ -262,7 +262,7 @@ async fn alert_rule(
         return Ok(None);
     };
     Ok(Some(AlertRule {
-        op: spec.op,
+        op: spec.comparison,
         threshold: spec.threshold,
         consecutive: spec.consecutive,
         recipients: resolve_recipients(db, project_id, project_key, spec.recipients.as_deref())
@@ -430,40 +430,68 @@ async fn deliver_conn(
     };
     let mut nudges = Vec::new();
     for thread_id in recipients {
-        let Some((_, status)) = thread_status_conn(conn, &thread_id).await? else {
-            continue;
-        };
-        let active = status == "active";
-        let job = if active {
-            crate::threads::ensure_thread_session_conn(conn, &thread_id, None).await?
-        } else {
-            match crate::threads::live_session_job_id_conn(conn, &thread_id).await? {
-                Some(job) => job,
-                None => continue,
-            }
-        };
-        let run = latest_run_conn(conn, &job).await?;
-        let urgency = match (transition, active) {
-            (Transition::Onset, true) => DeliveryUrgency::Steer,
-            _ => DeliveryUrgency::Passive,
-        };
-        let (_, _, inserted) = crate::messages::delivery::insert_system_direct_push_once_conn(
-            conn,
-            &job,
-            run.as_deref(),
-            &content,
-            urgency,
-            &alert_key(metric.id, recorded.reading.id, transition, &thread_id),
-        )
-        .await?;
-        if inserted && run.is_some() && urgency != DeliveryUrgency::Passive {
-            nudges.push((job, urgency));
-        }
+        nudges.extend(
+            deliver_to_thread_conn(
+                conn,
+                &thread_id,
+                &content,
+                transition == Transition::Onset,
+                &alert_key(metric.id, recorded.reading.id, transition, &thread_id),
+            )
+            .await?,
+        );
     }
     Ok(nudges)
 }
 
-fn nudge_all(orch: &Orchestrator, nudges: Vec<(String, DeliveryUrgency)>) {
+/// Write one system message to a thread inside the caller's transaction,
+/// once per `key`, and return the session worth nudging after it commits.
+/// `wake` asks to wake an active thread; anything else is passive. A closed
+/// thread's message is recorded passive on its existing session and wakes
+/// nothing; a thread with no run yet gets a message its first run reads, and
+/// no turn is started for it. Metric alerts and success-criterion verdicts
+/// share it.
+pub(crate) async fn deliver_to_thread_conn(
+    conn: &TrackedConnection,
+    thread_id: &str,
+    content: &str,
+    wake: bool,
+    key: &str,
+) -> DbResult<Option<(String, DeliveryUrgency)>> {
+    let Some((_, status)) = thread_status_conn(conn, thread_id).await? else {
+        return Ok(None);
+    };
+    let active = status == "active";
+    let job = if active {
+        crate::threads::ensure_thread_session_conn(conn, thread_id, None).await?
+    } else {
+        match crate::threads::live_session_job_id_conn(conn, thread_id).await? {
+            Some(job) => job,
+            None => return Ok(None),
+        }
+    };
+    let run = latest_run_conn(conn, &job).await?;
+    let urgency = if wake && active {
+        DeliveryUrgency::Steer
+    } else {
+        DeliveryUrgency::Passive
+    };
+    let (_, _, inserted) = crate::messages::delivery::insert_system_direct_push_once_conn(
+        conn,
+        &job,
+        run.as_deref(),
+        content,
+        urgency,
+        key,
+    )
+    .await?;
+    Ok(
+        (inserted && run.is_some() && urgency != DeliveryUrgency::Passive)
+            .then_some((job, urgency)),
+    )
+}
+
+pub(crate) fn nudge_all(orch: &Orchestrator, nudges: Vec<(String, DeliveryUrgency)>) {
     for (job, urgency) in nudges {
         // The message is durable once committed: a nudge that cannot reach
         // the session leaves it for the drain, not undelivered.
@@ -729,11 +757,37 @@ pub async fn patch_metric(
     if change.is_empty() {
         return Ok(format!("{uri} is unchanged"));
     }
-    let summary = if notes.is_empty() {
+    let mut summary = if notes.is_empty() {
         format!("Updated {uri}")
     } else {
         format!("Updated {uri}: {}", notes.join("; "))
     };
+    // A change to what is read starts a new definition generation, and a
+    // criterion whose window spans two generations cannot be judged.
+    let (criteria_project, criteria_metric) = (project_id.clone(), metric.name.clone());
+    let judging = if !store::changes_reading(&metric, &change) {
+        0
+    } else {
+        db.read(move |conn| {
+            let (project, metric) = (criteria_project.clone(), criteria_metric.clone());
+            Box::pin(async move {
+                crate::issues::criteria::judging_on_metric_conn(conn, &project, &metric).await
+            })
+        })
+        .await
+        .unwrap_or(0)
+    };
+    if judging > 0 {
+        let (noun, verb) = match (judging, dry_run) {
+            (1, true) => ("criterion", "would"),
+            (1, false) => ("criterion", "will now"),
+            (_, true) => ("criteria", "would"),
+            (_, false) => ("criteria", "will now"),
+        };
+        summary.push_str(&format!(
+            "\n{judging} {noun} judging this metric {verb} answer not enough data: this change starts a new definition generation inside their window."
+        ));
+    }
     if dry_run {
         return Ok(format!(
             "Would {}",
@@ -920,7 +974,16 @@ pub(crate) async fn commit_push(
                 Ok(recorded) => recorded,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            let nudges = deliver_conn(conn, &recorded).await?;
+            let mut nudges = deliver_conn(conn, &recorded).await?;
+            nudges.extend(
+                crate::issues::criteria::on_reading_conn(
+                    conn,
+                    &recorded.metric,
+                    &recorded.reading,
+                    now,
+                )
+                .await?,
+            );
             Ok(Ok((recorded, nudges)))
         })
     })
@@ -1093,7 +1156,16 @@ pub async fn record_attempt(
                     )
                     .await?;
                 }
-                let nudges = deliver_conn(conn, &recorded).await?;
+                let mut nudges = deliver_conn(conn, &recorded).await?;
+                nudges.extend(
+                    crate::issues::criteria::on_reading_conn(
+                        conn,
+                        &recorded.metric,
+                        &recorded.reading,
+                        now,
+                    )
+                    .await?,
+                );
                 Ok(Some((recorded, nudges)))
             })
         })
@@ -1134,8 +1206,9 @@ pub async fn evaluate(orch: Orchestrator, db: Arc<LocalDb>, started: Started) {
 }
 
 /// Clear any capacity block and wake the scheduler: a finished evaluation
-/// or a changed definition may make due work startable now.
-fn wake_scheduler() {
+/// or a changed definition may make due work startable now, and a frozen or
+/// started success criterion may move the next deadline.
+pub(crate) fn wake_scheduler() {
     BLOCKED_UNTIL_MS.store(0, Ordering::Release);
     scheduler_wake().notify_one();
 }

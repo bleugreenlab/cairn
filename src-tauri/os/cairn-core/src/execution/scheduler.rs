@@ -469,12 +469,20 @@ async fn run_scheduler_loop(orch: Orchestrator) {
                 .await
                 .map(|due| due.max(now.timestamp_millis()))
                 .and_then(DateTime::<Utc>::from_timestamp_millis);
+        // Success criteria are judged in this same loop, by their deadlines
+        // (`issues::criteria`).
+        let next_criterion_due =
+            crate::issues::criteria::next_criterion_due(&orch, now.timestamp_millis())
+                .await
+                .map(|due| due.max(now.timestamp_millis()))
+                .and_then(DateTime::<Utc>::from_timestamp_millis);
         let soonest = next_fires
             .iter()
             .map(|(_, fire)| *fire)
             .chain(next_wake_due)
             .chain(next_measure_due)
             .chain(next_metric_due)
+            .chain(next_criterion_due)
             .chain(provider_holds.iter().filter_map(|hold| {
                 hold.next_due_at()
                     .and_then(|at| DateTime::<Utc>::from_timestamp(at, 0))
@@ -595,6 +603,13 @@ async fn fire_due(
         .await
         .is_some_and(|due| due <= now_ms)
         && !crate::orchestrator::wakes::metrics::fire_due_metrics(orch, now_ms).await
+    {
+        retry_delay = MAX_SLEEP;
+    }
+    if crate::issues::criteria::next_criterion_due(orch, now_ms)
+        .await
+        .is_some_and(|due| due <= now_ms)
+        && !crate::issues::criteria::fire_due_criteria(orch, now_ms).await
     {
         retry_delay = MAX_SLEEP;
     }

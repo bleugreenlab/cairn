@@ -331,7 +331,7 @@ pub(crate) const EXECUTION: KeySpec = KeySpec::new(
 pub(crate) const AFTER_GATES: KeySpec = KeySpec::new(
     "after",
     KeyType::Array(&KeyType::Object),
-    "gate clause OBJECTS (never prose); the execution is filed HELD — no jobs, no slot — and starts by itself, exactly once, when every clause is satisfied. Facts: {fact:\"issue_resolution\",issue:URI,resolution?:\"merged\"|\"closed\"|\"done\"} (done: a report-ending issue's success; `merged` naming such an issue is filed as done, with an Adjusted line) · {fact:\"pr_state\",issue:URI,state?:\"open\"|\"merged\"|\"closed\"} · {fact:\"artifact_confirmed\",issue:URI,artifact?:TYPE} · {fact:\"check_verdict\",check:NAME,issue:URI,verdict?:\"passed\"|\"failed\"} · {fact:\"clock\",notBefore:RFC3339} · {fact:\"tenet_verdict\",tenet:\"cairn://p/PROJECT/tenets/N\",outcome:\"answered\"|\"ratified\"} (the operator's verdict on a tenet proposed through cairn://p/PROJECT/tenets; the only way to hold a filing on one). Request gates use {fact:\"request\",request:\"cairn://requests/N\",outcome:\"accepted\"|\"done\"}: both fields mandatory and scalar, always read from the private DB of this install even for team work. Accepted means historical acceptance membership; done means successful fulfillment, never merely a finished failed attempt. Other optional fields mean any when omitted, and an array means any of. A clause that can never come true leaves the execution held and wakes its filer; a wait cycle across issues is refused",
+    "gate clause OBJECTS (never prose); the execution is filed HELD — no jobs, no slot — and starts by itself, exactly once, when every clause is satisfied. Facts: {fact:\"issue_resolution\",issue:URI,resolution?:\"merged\"|\"closed\"|\"done\"} (done: a report-ending issue's success; `merged` naming such an issue is filed as done, with an Adjusted line) · {fact:\"pr_state\",issue:URI,state?:\"open\"|\"merged\"|\"closed\"} · {fact:\"artifact_confirmed\",issue:URI,artifact?:TYPE} · {fact:\"check_verdict\",check:NAME,issue:URI,verdict?:\"passed\"|\"failed\"} · {fact:\"clock\",notBefore:RFC3339} · {fact:\"tenet_verdict\",tenet:\"cairn://p/PROJECT/tenets/N\",outcome:\"answered\"|\"ratified\"} (the operator's verdict on a tenet proposed through cairn://p/PROJECT/tenets; the only way to hold a filing on one) · {fact:\"criterion\",issue:URI,metric?:NAME,outcome:\"met\"|\"missed\"|\"answered\"} (an issue's success criterion: with metric, that one criterion's verdict; without, met when every live criterion is met, missed when any is, answered when all have a verdict, not enough data included). Request gates use {fact:\"request\",request:\"cairn://requests/N\",outcome:\"accepted\"|\"done\"}: both fields mandatory and scalar, always read from the private DB of this install even for team work. Accepted means historical acceptance membership; done means successful fulfillment, never merely a finished failed attempt. Other optional fields mean any when omitted, and an array means any of. A clause that can never come true leaves the execution held and wakes its filer; a wait cycle across issues is refused",
 );
 /// Ad-hoc launch deltas, shared verbatim by the executions-collection append and
 /// the issue-create `execution` block — one grammar, described once.
@@ -344,6 +344,13 @@ pub(crate) const PARENT: KeySpec = KeySpec::new(
     "parent",
     KeyType::Str,
     "canonical issue URI (cairn://p/PROJECT/N) or thread URI (cairn://p/PROJECT/thread-name) of the parent: an issue parent also confers branch ancestry (the child branches from / PRs into it), a thread parent routes attention only; defaults to the thread the creating agent is acting for, and to unparented outside a thread",
+);
+/// An issue's success criteria (cairn/8651), on create and patch.
+pub(crate) const SUCCESS: KeySpec = KeySpec::with_aliases(
+    "success",
+    &["criteria", "success_criteria"],
+    KeyType::Array(&KeyType::Object),
+    "success criteria: [{metric, comparison:\"<\"|\"<=\"|\">\"|\">=\"|\"=\", threshold, within:\"14d\" (1h to 180d), starts?:\"live\" (default: the project's liveAt)|\"merge\"|\"revision\", min_n?, confidence?:0-1}], each a prediction that a project metric's mean over `within` after the change goes live satisfies comparison threshold. Baselined now (or at the metric's first reading, if it has none yet), frozen at merge, judged by Cairn, and the verdict (met, missed, or not enough data) sent to the thread that filed the issue. A patch upserts by metric and never withdraws by omission; {metric, withdraw:true} withdraws one; refused once the issue is resolved. criteria and success_criteria are accepted for success, op for comparison, and one object for a list of one",
 );
 pub(crate) const TODOS: KeySpec = KeySpec::new("todos", KeyType::Array(&KeyType::Object), "");
 pub(crate) const CONFIRMED: KeySpec = KeySpec::new(
@@ -359,7 +366,7 @@ pub(crate) const CONFIRM_VERSION: KeySpec = KeySpec::new(
 pub(crate) const DEFER: KeySpec = KeySpec::new(
     "defer",
     KeyType::Object,
-    "{until:[gate clause, ...]} — defer a gated artifact pending on you until every clause holds, in the `after:` vocabulary (issue_resolution, pr_state, artifact_confirmed, check_verdict, clock, tenet_verdict, request); e.g. {until:[{fact:\"request\",request:\"cairn://requests/N\",outcome:\"done\"}]}; you are woken once when it comes true or can no longer come true. Deferring again replaces the last deferral (mutually exclusive with confirmed and action)",
+    "{until:[gate clause, ...]} — defer a gated artifact pending on you until every clause holds, in the `after:` vocabulary (issue_resolution, pr_state, artifact_confirmed, check_verdict, clock, tenet_verdict, request, criterion); e.g. {until:[{fact:\"request\",request:\"cairn://requests/N\",outcome:\"done\"}]}; you are woken once when it comes true or can no longer come true. Deferring again replaces the last deferral (mutually exclusive with confirmed and action)",
 );
 pub(crate) const PR_METHOD: KeySpec = KeySpec::new(
     "method",

@@ -194,6 +194,34 @@ pub struct ProjectSettingsFile {
     /// GitHub Actions. See docs/releases.md, "Publish as placement".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish: Option<PublishSettings>,
+    /// When a merged change counts as live, which is when an issue's success
+    /// criteria start their clock: `merge` (also the meaning when absent) or
+    /// `runnerBoot`. Kept as the raw text: a value this build does not know
+    /// (a later build's `releaseTag`) must not make the whole file unreadable,
+    /// so it is interpreted only where a criterion freezes, from the revision
+    /// being landed onto. See [`LiveAt`] and docs/checks.md.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_at: Option<String>,
+}
+
+/// The values of `liveAt` this build knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveAt {
+    Merge,
+    RunnerBoot,
+}
+
+impl LiveAt {
+    pub const VALUES: &'static [&'static str] = &["merge", "runnerBoot"];
+
+    /// The kind a declared `liveAt` names; `Err` carries the value unread.
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim) {
+            None | Some("merge") => Ok(Self::Merge),
+            Some("runnerBoot") => Ok(Self::RunnerBoot),
+            Some(other) => Err(other.to_string()),
+        }
+    }
 }
 
 /// The `publish` section of `.cairn/config.yaml`.
@@ -861,6 +889,10 @@ struct LegacyProjectSettingsFile {
     check_budgets: Option<CheckBudgets>,
     #[serde(default)]
     publish: Option<PublishSettings>,
+    /// Any YAML value: one this build cannot read as text is kept as its
+    /// rendering, so the criterion that reads it can say what it found.
+    #[serde(default)]
+    live_at: Option<serde_yaml::Value>,
 }
 
 /// Legacy terminal command with persistent field
@@ -1214,6 +1246,12 @@ fn parse_project_settings_under(
         requires: legacy.requires,
         check_budgets: legacy.check_budgets,
         publish: legacy.publish,
+        live_at: legacy.live_at.map(|value| match value {
+            serde_yaml::Value::String(text) => text,
+            other => serde_yaml::to_string(&other)
+                .map(|text| text.trim().to_string())
+                .unwrap_or_else(|_| format!("{other:?}")),
+        }),
     };
 
     if let Some(previews) = &settings.previews {
@@ -1626,6 +1664,7 @@ const MANAGED_TOP_LEVEL_KEYS: &[&str] = &[
     "approvedCommands",
     "checkBudgets",
     "publish",
+    "liveAt",
     // Legacy keys the load-path migration strips.
     "ciCommands",
     "copyFiles",
@@ -1726,6 +1765,7 @@ pub const PROJECT_SETTINGS_KEYS: &[&str] = &[
     "requires",
     "checkBudgets",
     "publish",
+    "liveAt",
 ];
 
 /// Validate a newly supplied Workspace field, including keys serde normally ignores.
@@ -1740,6 +1780,17 @@ pub fn validate_workspace_settings_field(
     }
     if value.is_null() {
         return Ok(());
+    }
+    // Reading tolerates a value this build does not know; a save it makes
+    // need not write one.
+    if key == "liveAt" {
+        return match value.as_str() {
+            Some(raw) if LiveAt::parse(Some(raw)).is_ok() => Ok(()),
+            _ => Err(format!(
+                "liveAt is one of {}; got {value}",
+                LiveAt::VALUES.join(", ")
+            )),
+        };
     }
     let content = serde_yaml::to_string(&serde_json::json!({key:value}))
         .map_err(|error| error.to_string())?;

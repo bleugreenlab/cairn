@@ -568,11 +568,26 @@ pub async fn fence_attempt_conn(
     Ok(())
 }
 
-/// Apply a patch in one transaction: fence the running attempt, bump the
-/// generation, and write the changed fields. A replaced or removed alert
-/// rule resets the alert silently: an edit is not a recovery. A transfer
-/// keeps the alert's state. A changed query or cadence is due at once;
-/// otherwise the schedule stands, less the fenced attempt's lease.
+/// Whether `change` changes what a reading of `metric` means: its query or
+/// its cadence (the source kind never changes). Only that starts a new
+/// definition generation; an alert, owner, unit or description edit reads
+/// the same number, so readings on either side of it still compare.
+pub fn changes_reading(metric: &Metric, change: &MetricChange) -> bool {
+    change
+        .sql
+        .as_ref()
+        .is_some_and(|sql| metric.sql.as_ref() != Some(sql))
+        || change
+            .cadence_seconds
+            .is_some_and(|cadence| metric.cadence_seconds != Some(cadence))
+}
+
+/// Apply a patch in one transaction: fence the running attempt, write the
+/// changed fields, and start a new generation when the change alters what a
+/// reading means ([`changes_reading`]). A replaced or removed alert rule
+/// resets the alert silently: an edit is not a recovery. A transfer keeps
+/// the alert's state. A changed query or cadence is due at once; otherwise
+/// the schedule stands, less the fenced attempt's lease.
 pub async fn apply_change_conn(
     conn: &TrackedConnection,
     metric: &Metric,
@@ -581,7 +596,9 @@ pub async fn apply_change_conn(
 ) -> DbResult<Metric> {
     fence_attempt_conn(conn, metric, "superseded by a definition change", now_ms).await?;
     let mut next = metric.clone();
-    next.generation += 1;
+    if changes_reading(metric, change) {
+        next.generation += 1;
+    }
     next.updated_at_ms = now_ms;
     next.current_attempt_id = None;
     next.lease_until_ms = None;
@@ -1189,6 +1206,88 @@ pub async fn history_conn(
         reading_from_row,
     )
     .await
+}
+
+/// What a span of a metric's finished readings holds, as a success criterion
+/// judges it (cairn/8651). Evidence is an `ok` reading resting on enough
+/// events: `n` unknown, or at least `max(1, min_n)`, so `n = 0` is never
+/// evidence. The generations span every finished reading, failed ones too,
+/// so a definition changed mid-window is seen.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct WindowAggregate {
+    pub evidence: i64,
+    /// The mean of the evidence readings' values; `None` with no evidence.
+    pub mean: Option<f64>,
+    pub failed: i64,
+    pub min_generation: Option<i64>,
+    pub max_generation: Option<i64>,
+}
+
+/// The aggregate over the finished readings observed in `[?2, ?3)`, evidence
+/// resting on at least `?4` events: one range seek on `(metric_id, at_ms, id)`.
+pub const WINDOW_AGGREGATE: &str = "SELECT \
+     COALESCE(SUM(CASE WHEN status = 'ok' AND (n IS NULL OR n >= ?4) THEN 1 ELSE 0 END), 0), \
+     AVG(CASE WHEN status = 'ok' AND (n IS NULL OR n >= ?4) THEN value END), \
+     COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0), \
+     MIN(generation), MAX(generation) FROM metric_readings \
+     WHERE metric_id = ?1 AND at_ms >= ?2 AND at_ms < ?3 AND status <> 'running'";
+/// The same aggregate over the finished readings recorded at revision `?2`,
+/// evidence resting on at least `?3` events: one seek on
+/// `(metric_id, revision, at_ms, id)`.
+pub const REVISION_AGGREGATE: &str = "SELECT \
+     COALESCE(SUM(CASE WHEN status = 'ok' AND (n IS NULL OR n >= ?3) THEN 1 ELSE 0 END), 0), \
+     AVG(CASE WHEN status = 'ok' AND (n IS NULL OR n >= ?3) THEN value END), \
+     COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0), \
+     MIN(generation), MAX(generation) FROM metric_readings \
+     WHERE metric_id = ?1 AND revision = ?2 AND status <> 'running'";
+
+fn aggregate_from_row(row: &Row) -> DbResult<WindowAggregate> {
+    Ok(WindowAggregate {
+        evidence: row.i64(0)?,
+        mean: row.opt_f64(1)?,
+        failed: row.i64(2)?,
+        min_generation: row.opt_i64(3)?,
+        max_generation: row.opt_i64(4)?,
+    })
+}
+
+/// The evidence floor a criterion's `min_n` sets.
+fn evidence_floor(min_n: Option<i64>) -> i64 {
+    min_n.unwrap_or(1).max(1)
+}
+
+pub async fn window_conn(
+    conn: &TrackedConnection,
+    metric_id: i64,
+    from_ms: i64,
+    to_ms: i64,
+    min_n: Option<i64>,
+) -> DbResult<WindowAggregate> {
+    let binds = vec![
+        metric_id.into(),
+        from_ms.into(),
+        to_ms.into(),
+        evidence_floor(min_n).into(),
+    ];
+    Ok(one(conn, WINDOW_AGGREGATE, binds, aggregate_from_row)
+        .await?
+        .unwrap_or_default())
+}
+
+pub async fn at_revision_conn(
+    conn: &TrackedConnection,
+    metric_id: i64,
+    revision: &str,
+    min_n: Option<i64>,
+) -> DbResult<WindowAggregate> {
+    let binds = vec![
+        metric_id.into(),
+        revision.into(),
+        evidence_floor(min_n).into(),
+    ];
+    Ok(one(conn, REVISION_AGGREGATE, binds, aggregate_from_row)
+        .await?
+        .unwrap_or_default())
 }
 
 /// A project's metrics by name, optionally one owner's, after a name cursor.

@@ -3970,6 +3970,7 @@ impl Orchestrator {
             crate::orchestrator::wakes::evaluate_pending_rebuild_wakes(&orch).await;
             crate::orchestrator::wakes::measures::validate_pending_measures_at_boot(&orch).await;
             crate::orchestrator::wakes::metrics::validate_pending_metrics_at_boot(&orch).await;
+            crate::issues::criteria::start_awaiting_boot_at_boot(&orch).await;
         });
     }
 

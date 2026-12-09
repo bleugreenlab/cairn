@@ -277,7 +277,7 @@ impl Containment for StoreContainment<'_> {
 /// deployment shares (rebuild subscriptions, measures and metrics filed ahead
 /// of their issue's deployment).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum BootContainment {
+pub(crate) enum BootContainment {
     Contains {
         boot_commit: String,
     },
@@ -306,7 +306,7 @@ pub fn unstamped_build_wait() -> String {
     format!("{UNSTAMPED_BUILD_CAUSE}; this waits for the next stamped boot, which comes from {STAMPED_BOOT_SOURCE}.")
 }
 
-pub(super) async fn boot_containment(
+pub(crate) async fn boot_containment(
     boot: &RunnerBoot,
     containment: &dyn Containment,
     project: &str,

@@ -306,6 +306,9 @@ const OPERATIONAL: &[&str] = &[
     // and alert its copied threads.
     "metric_readings",
     "metrics",
+    // A copied criterion would be judged by the preview's scheduler and
+    // deliver its verdict to copied threads.
+    "issue_criteria",
     "preview_captures",
     "preview_events",
     "previews",

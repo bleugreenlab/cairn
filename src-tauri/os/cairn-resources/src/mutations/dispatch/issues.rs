@@ -11,6 +11,33 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
+/// The `success` key (or a spelling with only its meaning) of an issue
+/// create or patch, parsed; `None` when the payload names none.
+fn parse_success(
+    index: usize,
+    item: &ChangeItem,
+    payload: &serde_json::Value,
+) -> ResourceMutationResult<
+    Option<
+        cairn_core::issues::criteria::payload::Parsed<
+            Vec<cairn_core::issues::criteria::CriterionEdit>,
+        >,
+    >,
+> {
+    let Some(map) = payload.as_object() else {
+        return Ok(None);
+    };
+    cairn_core::issues::criteria::payload::take_success(map)
+        .map_err(|error| build_failure(index, item, error))
+}
+
+fn with_criteria_adjustments(summary: String, adjusted: &[String]) -> String {
+    if adjusted.is_empty() {
+        return summary;
+    }
+    format!("{summary}\nAdjusted: {}", adjusted.join("; "))
+}
+
 pub(super) async fn dispatch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -64,6 +91,12 @@ pub(super) async fn dispatch(
             };
             let mut execution = parse_create_execution_spec(index, item, payload)?;
             let labels = parse_string_array_field(index, item, payload, "labels", &[])?;
+            let success = parse_success(index, item, payload)?;
+            if let Some(success) = &success {
+                cairn_core::issues::criteria::precheck_create(orch, project, &success.value)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
+            }
             let mut adjustments = Vec::new();
             if let Some(spec) = execution.as_mut() {
                 adjustments =
@@ -174,6 +207,40 @@ pub(super) async fn dispatch(
                 }
                 summary
             };
+            // Checked before the create, so what is left to fail here is the
+            // database; the issue stands either way and the reply says so.
+            let summary = match success {
+                None => summary,
+                Some(success) => {
+                    let number = applied_data
+                        .as_ref()
+                        .and_then(|data| data.get("number"))
+                        .and_then(serde_json::Value::as_i64)
+                        .map(|number| number as i32);
+                    let lines = match number {
+                        _ if dry_run => success
+                            .value
+                            .iter()
+                            .map(|edit| format!("Would file a criterion on {}", edit.metric()))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        Some(number) => cairn_core::issues::criteria::apply(
+                            orch,
+                            request,
+                            project,
+                            number,
+                            success.value,
+                            false,
+                        )
+                        .await
+                        .map(|lines| lines.join("\n"))
+                        .unwrap_or_else(|error| format!("success criteria not filed: {error}")),
+                        None => "success criteria not filed: the new issue's number is unknown"
+                            .to_string(),
+                    };
+                    with_criteria_adjustments(format!("{summary}\n{lines}"), &success.adjusted)
+                }
+            };
             cairn_common::adjustment::with_summary(summary, &adjustments)
         }
         (
@@ -254,6 +321,7 @@ pub(super) async fn dispatch(
                 })?),
             };
             let mut text_edit = parse_issue_text_edit(index, item, payload)?;
+            let success = parse_success(index, item, payload)?;
             // `status` is the resolution the UI's IssueMenu sets. Only the two
             // settable resolutions are accepted here: `backlog` is a derived
             // state, not a value a user sets, so it is rejected like any other.
@@ -352,8 +420,45 @@ pub(super) async fn dispatch(
                 if let Some(line) = &confirmed_report {
                     summary = format!("{line}\n{summary}");
                 }
+                if let Some(success) = success {
+                    let lines = cairn_core::issues::criteria::apply(
+                        orch,
+                        request,
+                        project,
+                        *number,
+                        success.value,
+                        true,
+                    )
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
+                    summary = with_criteria_adjustments(
+                        format!("{summary}\n{}", lines.join("\n")),
+                        &success.adjusted,
+                    );
+                }
                 cairn_common::adjustment::with_summary(summary, &adjustments)
             } else {
+                // Criteria first: a patch that also resolves the issue freezes
+                // what it just filed, never the other way round.
+                let criteria = match success {
+                    Some(success) => {
+                        let lines = cairn_core::issues::criteria::apply(
+                            orch,
+                            request,
+                            project,
+                            *number,
+                            success.value,
+                            false,
+                        )
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
+                        Some(with_criteria_adjustments(
+                            lines.join("\n"),
+                            &success.adjusted,
+                        ))
+                    }
+                    None => None,
+                };
                 let title = payload_str(payload, "title", &[]).map(ToOwned::to_owned);
                 let description = match payload_str(payload, "description", &[]) {
                     Some(description) => Some(
@@ -388,7 +493,9 @@ pub(super) async fn dispatch(
                     || status.is_some()
                     || parent.is_some()
                     || text_edit.is_some();
-                let mut reply = if has_fields || (endorse.is_none() && reason.is_none()) {
+                let mut reply = if has_fields
+                    || (endorse.is_none() && reason.is_none() && criteria.is_none())
+                {
                     issues::update_issue_by_project_number(
                         orch,
                         request,
@@ -425,6 +532,12 @@ pub(super) async fn dispatch(
                         reply.push('\n');
                     }
                     reply.push_str(&line);
+                }
+                if let Some(criteria) = criteria {
+                    if !reply.is_empty() {
+                        reply.push('\n');
+                    }
+                    reply.push_str(&criteria);
                 }
                 // `confirm` is a retired key the dispatcher still accepts; the
                 // reply says it was ignored rather than drop it without a word.
