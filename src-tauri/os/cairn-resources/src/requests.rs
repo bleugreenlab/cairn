@@ -488,7 +488,23 @@ pub(super) async fn read_request(
         .await
         .map_err(|error| unreadable(error.to_string()))?
         .ok_or_else(missing)?;
+    let execution = request
+        .attempts
+        .iter()
+        .rev()
+        .find(|attempt| {
+            attempt.claim_id.is_some()
+                && attempt.outcome.is_none()
+                && request.kind == RequestKind::FencedCommand
+        })
+        .and_then(|attempt| orch.fleet.operator_act_state(&attempt.id));
     if json {
+        if let Some(execution) = execution {
+            let mut record = serde_json::to_value(&request).expect("request records serialize");
+            record["execution"] = execution;
+            return serde_json::to_string_pretty(&record)
+                .map_err(|error| unreadable(error.to_string()));
+        }
         return Ok(render_raw_request(&request));
     }
     if output_only {
@@ -499,8 +515,39 @@ pub(super) async fn read_request(
         &resolved,
         &received,
         &request.uri,
-        render_request(&request),
+        match execution {
+            Some(execution) => format!(
+                "{}\n{}",
+                render_execution(&execution),
+                render_request(&request)
+            ),
+            None => render_request(&request),
+        },
     ))
+}
+
+fn render_execution(execution: &serde_json::Value) -> String {
+    let value = |key| {
+        execution
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown")
+    };
+    let state = match value("state") {
+        "running" => "Running; following the existing command. Do not resubmit it.",
+        "awaiting_executor_account" => {
+            "Awaiting the executor's account; the command may still be running. Do not resubmit it."
+        }
+        "completed" => "The executor returned a result; saving the request report.",
+        "gone" => "The executor reported the cell gone; saving the inconclusive report.",
+        _ => "Following the existing command.",
+    };
+    format!(
+        "Execution: {state}\nExecutor: {}\nCell: {} / {}\n",
+        value("executor_id"),
+        value("cell_request_id"),
+        value("cell_attempt_id"),
+    )
 }
 
 #[cfg(test)]
@@ -839,6 +886,20 @@ mod tests {
             cairn_core::operator_requests::fenced_command::encode_act(&act).unwrap(),
             report,
         );
+        let execution = serde_json::json!({
+            "state": "running", "executor_id": "colocated",
+            "cell_request_id": "fenced_command:att", "cell_attempt_id": "att",
+        });
+        let running = render_execution(&execution);
+        assert!(
+            running.contains("Running")
+                && running.contains("colocated")
+                && running.contains("fenced_command:att")
+        );
+        let mut awaiting = execution;
+        awaiting["state"] = serde_json::json!("awaiting_executor_account");
+        assert!(render_execution(&awaiting).contains("may still be running"));
+
         let text = render_request(&request);
         let command = text.find("gh auth status").unwrap();
         let output = text.find("Logged in to github.com as op").unwrap();

@@ -442,6 +442,9 @@ impl Drop for EntryDropGuard {
             ),
         };
         self.pool.queue.withdraw(&identity, cause, unix_time_ms());
+        if self.granted_to.is_some() && self.pool.owns_operator_act(&identity) {
+            return;
+        }
         if let Some(stopped_at) = stopped_at {
             if self.granted_to.is_some() && self.pool.check_shutdown(&identity, stopped_at) {
                 return;
@@ -493,6 +496,23 @@ impl Fleet {
                     return false;
                 }
                 let key = (request_id, attempt_id);
+                if self.operator_act_executor(&key).as_deref() == Some(executor_id) {
+                    scrub_cell_outcome(&mut outcome);
+                    if let CellOutcome::Completed { metadata, .. } = &mut outcome {
+                        let connections = self.lock_connections();
+                        let Some(connection) = connections.get(executor_id) else {
+                            return false;
+                        };
+                        metadata.executor_id = connection.identity.executor_id.clone();
+                        metadata.executor_device_id = connection.identity.device_id.clone();
+                        metadata.executor_connection_generation = connection.generation;
+                        metadata.executor_protocol_version = self.queue.placed_protocol_of(&key);
+                    }
+                    self.hold_operator_act_result(&key, executor_id, &outcome);
+                    if self.queue.binding_of(&key).is_none() {
+                        return false;
+                    }
+                }
                 if self.queue.binding_of(&key).is_none()
                     && self.is_direct_check_result(&key, executor_id)
                     && self
@@ -969,6 +989,7 @@ impl Fleet {
             .queue
             .waiting_request_ids(executor_id, generation, &reserved);
         ids.extend(self.adopting.lock().unwrap().iter().cloned());
+        ids.extend(self.operator_act_request_ids(executor_id));
         ids.extend(
             self.check_claims_for_machine(executor_id)
                 .into_iter()
@@ -3045,6 +3066,7 @@ impl Fleet {
             .lock()
             .unwrap()
             .settle_text(stream_id, &payload);
+        self.note_operator_output(stream_id, &payload);
         if !payload.is_empty() {
             if let Some(board) = &context.check_status_board {
                 board.note_output(&payload);
@@ -4074,6 +4096,7 @@ impl Fleet {
             executed.account.placement = Some(placement);
             return executed;
         }
+        self.operator_act_granted(&key, selected.generation);
         let waited = tokio::select! {
             biased;
             waited = self.await_claimed_result(&key, granted_at_unix_ms, rx) => Ok(waited),
@@ -4152,7 +4175,7 @@ impl Fleet {
         // An answered wait is not publication: the batch's durable settlement
         // owns ResultAck, which retires the object grant. Only a wait ending
         // without an answer has lost the attempt here.
-        if abandoned_grant.is_some() {
+        if abandoned_grant.is_some() && !self.owns_operator_act(&key) {
             // A retry runs its commands again under a new attempt; this one's
             // upload no longer names the request's phase.
             self.retire_attempt_publication(&key.0, &key.1);
@@ -4500,6 +4523,12 @@ impl Fleet {
         granted_at_unix_ms: u64,
         mut rx: oneshot::Receiver<CellOutcome>,
     ) -> ClaimedWait {
+        if self.owns_operator_act(key) {
+            return match rx.await {
+                Ok(outcome) => ClaimedWait::Answered(Box::new(outcome)),
+                Err(_) => ClaimedWait::ChannelClosed,
+            };
+        }
         let mut watch = ClaimedAttemptWatch::granted_at(granted_at_unix_ms);
         loop {
             let bound_ms = self.claimed_attempt_silence.get();
@@ -4648,6 +4677,9 @@ impl Fleet {
     /// A result settled into its waiter in this process: acknowledge it now,
     /// unless it belongs to a run batch whose settlement acknowledges it.
     pub(super) fn acknowledge_settled_result(&self, executor_id: &str, key: &RequestIdentity) {
+        if self.owns_operator_act(key) {
+            return;
+        }
         {
             // Keep the exact claim and its ACK fence atomic with cancellation's
             // partition of request-scoped deferrals.
@@ -4850,6 +4882,7 @@ impl Fleet {
         }
         let protected = self.protected_check_claims(executor_id);
         for key in &absent {
+            self.operator_witnessed_absence(executor_id, key);
             self.account_witnessed_check_absence(executor_id, generation, key);
             self.shared_attempt_ended(key, executor_id, generation);
             self.queue.settle(

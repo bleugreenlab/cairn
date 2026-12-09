@@ -2828,6 +2828,315 @@ mod fenced_command_acceptance {
     }
 }
 
+/// The request-store/transport boundary uses a fresh runner and consumer over
+/// persisted claims. The executor stand-in sends the same ordered frames as a
+/// reconnecting machine, without launching another fleet or a real command.
+mod raw_act_recovery {
+    use super::fenced_command_acceptance::{accept_as, act, device_owner, filed_with};
+    use super::*;
+    use cairn_common::executor_protocol::{
+        CellOutcome, ExecutorMessage, ExecutorSubstrateReport, FleetSnapshot, GrantedAttempt,
+    };
+    use fenced_command::consumer::FencedCommandConsumer;
+
+    async fn started() -> (Orchestrator, OperatorRequest, String) {
+        let orch = fixture().await;
+        let mut act = act();
+        act.device_id = "device-exec-1".into();
+        act.timeout_ms = 6 * 60 * 60 * 1_000;
+        let (card, _) = filed_with(&orch, act).await;
+        let accepted = accept_as(
+            &orch,
+            &card,
+            device_owner(chrono::Utc::now().timestamp_millis()),
+        )
+        .await
+        .unwrap();
+        let attempt = accepted.attempts[0].id.clone();
+        dispatch_accepted(&orch, &accepted.attempts[0].authorization_event_id)
+            .await
+            .unwrap();
+        let _executor = orch.fleet.attach_reported_machine_for_test(
+            "exec-1",
+            &[(&format!("fenced_command:{attempt}"), &attempt)],
+        );
+        (orch, card, attempt)
+    }
+
+    async fn restart(orch: Orchestrator) -> (Orchestrator, Arc<FencedCommandConsumer>) {
+        let db = orch.db.clone();
+        let config = orch.config_dir.clone();
+        drop(orch);
+        let restarted = OrchestratorBuilder::new(
+            db,
+            Arc::new(TestServicesBuilder::new().build()),
+            config,
+            crate::resource_support::testing::port(),
+        )
+        .build();
+        let consumer = FencedCommandConsumer::new();
+        restarted
+            .operator_requests
+            .register(consumer.clone())
+            .unwrap();
+        restarted.fleet.await_restart_adoptions_loaded().await;
+        (restarted, consumer)
+    }
+
+    fn account(orch: &Orchestrator, attempt: Option<&str>) {
+        let mut snapshot = FleetSnapshot::default();
+        if let Some(attempt) = attempt {
+            snapshot.granted_attempts.push(GrantedAttempt {
+                request_id: format!("fenced_command:{attempt}"),
+                attempt_id: attempt.into(),
+            });
+        }
+        orch.fleet.handle_executor_message(
+            "exec-1",
+            orch.fleet.link_generation("exec-1").unwrap(),
+            ExecutorMessage::SnapshotUpdated {
+                snapshot,
+                health: ExecutorSubstrateReport::default(),
+            },
+        );
+    }
+
+    fn complete(orch: &Orchestrator, attempt: &str) {
+        complete_cell(orch, attempt, attempt);
+    }
+
+    fn complete_cell(orch: &Orchestrator, attempt: &str, cell_attempt: &str) {
+        let request_id = format!("fenced_command:{attempt}");
+        orch.fleet.handle_executor_message(
+            "exec-1",
+            orch.fleet.link_generation("exec-1").unwrap(),
+            ExecutorMessage::Result {
+                request_id: request_id.clone(),
+                attempt_id: cell_attempt.into(),
+                outcome: CellOutcome::Completed {
+                    request_id,
+                    attempt_id: cell_attempt.into(),
+                    exit_code: Some(23),
+                    output: "stress iteration 10 completed\n".into(),
+                    timed_out: false,
+                    metadata: orch.fleet.execution_meta_for_test(),
+                    mutation_delta: None,
+                    sandbox_denials: Vec::new(),
+                    tracked_modifications: None,
+                    node_scratch: None,
+                },
+            },
+        );
+    }
+
+    async fn follow_existing_cell(
+        orch: Orchestrator,
+        consumer: Arc<FencedCommandConsumer>,
+        request_id: &str,
+        attempt: &str,
+        finished_while_down: bool,
+        first_evicted: bool,
+    ) {
+        consumer.recover(&orch).await.unwrap();
+        assert_eq!(
+            get(&orch, request_id).await.unwrap().unwrap().state,
+            RequestState::Acting
+        );
+        let mut executor = orch.fleet.attach_unreported_machine_for_test("exec-1");
+        let cell_attempt = if first_evicted {
+            format!("{attempt}-unsandboxed")
+        } else {
+            attempt.into()
+        };
+        if finished_while_down {
+            complete_cell(&orch, attempt, &cell_attempt);
+            // Resends precede the opening account; a first result alone must
+            // not settle a rerun that the account still lists.
+            consumer.recover(&orch).await.unwrap();
+            assert!(get(&orch, request_id).await.unwrap().unwrap().attempts[0]
+                .outcome
+                .is_none());
+            account(&orch, None);
+        } else {
+            account(&orch, Some(attempt));
+            consumer.recover(&orch).await.unwrap();
+            let execution = orch.fleet.operator_act_state(attempt).unwrap();
+            assert_eq!(execution["state"], "running");
+            assert_eq!(execution["executor_id"], "exec-1");
+            assert_eq!(execution["cell_attempt_id"], attempt);
+            complete(&orch, attempt);
+        }
+        while let Ok(frame) = executor.try_recv() {
+            assert!(!matches!(
+                frame,
+                ExecutorMessage::ResultAck { .. }
+                    | ExecutorMessage::Cancel { .. }
+                    | ExecutorMessage::Granted { .. }
+            ));
+        }
+        consumer.recover(&orch).await.unwrap();
+        let done = get(&orch, request_id).await.unwrap().unwrap();
+        assert_eq!(done.state, RequestState::Done);
+        assert_eq!(done.attempts[0].outcome, Some(RequestAttemptOutcome::Done));
+        let evidence = &done.attempts[0].report.as_ref().unwrap()["evidence"];
+        assert_eq!(evidence["ran"], true);
+        assert_eq!(evidence["exitCode"], 23);
+        assert_eq!(evidence["output"], "stress iteration 10 completed\n");
+        assert_eq!(evidence["cellAttemptId"], cell_attempt);
+        if first_evicted {
+            assert!(evidence["detail"]
+                .as_str()
+                .unwrap()
+                .contains("no longer retains the first"));
+        }
+        assert!(std::iter::from_fn(|| executor.try_recv().ok()).any(|frame|
+            matches!(frame, ExecutorMessage::ResultAck { attempt_id, .. } if attempt_id == cell_attempt)
+        ));
+        consumer.recover(&orch).await.unwrap();
+        assert!(orch.fleet.operator_act_state(attempt).is_none());
+    }
+
+    const RESTART_PHASE: &str = "CAIRN_TEST_OPERATOR_RESTART_PHASE";
+    const RESTART_CLAIM: &str = "CAIRN_TEST_OPERATOR_RESTART_CLAIM";
+
+    async fn restart_process(phase: &str, claim: Option<&str>) -> std::process::Output {
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::a_replacement_runner_follows_the_running_cell_and_adopts_an_offline_completion");
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .kill_on_drop(true)
+            .args(["--exact", &test, "--nocapture"])
+            .env(RESTART_PHASE, phase);
+        if let Some(claim) = claim {
+            command.env(RESTART_CLAIM, claim);
+        }
+        // This bounds a hung child, not the recovery verdict; cancelling the
+        // output future drops the kill-on-drop child before failing the test.
+        let output = tokio::time::timeout(std::time::Duration::from_secs(60), command.output())
+            .await
+            .expect("restart subprocess hung")
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{phase} process failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    #[tokio::test]
+    async fn a_replacement_runner_follows_the_running_cell_and_adopts_an_offline_completion() {
+        match std::env::var(RESTART_PHASE).ok().as_deref() {
+            Some("claim") => {
+                let (orch, card, attempt) = started().await;
+                println!(
+                    "OPERATOR_RESTART_CLAIM {}",
+                    json!({
+                        "root": orch.config_dir, "request": card.id, "attempt": attempt,
+                        "pid": std::process::id(),
+                    })
+                );
+                return;
+            }
+            Some("recover") => {
+                let claim: serde_json::Value =
+                    serde_json::from_str(&std::env::var(RESTART_CLAIM).unwrap()).unwrap();
+                assert_ne!(claim["pid"], json!(std::process::id()));
+                let root = std::path::PathBuf::from(claim["root"].as_str().unwrap());
+                let local = LocalDb::open_migrated_for_test(root.join("requests.db"))
+                    .await
+                    .unwrap();
+                let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
+                let orch = OrchestratorBuilder::new(
+                    Arc::new(DbState::new(Arc::new(local), search)),
+                    Arc::new(TestServicesBuilder::new().build()),
+                    root,
+                    crate::resource_support::testing::port(),
+                )
+                .build();
+                let consumer = FencedCommandConsumer::new();
+                orch.operator_requests.register(consumer.clone()).unwrap();
+                orch.fleet.await_restart_adoptions_loaded().await;
+                follow_existing_cell(
+                    orch,
+                    consumer,
+                    claim["request"].as_str().unwrap(),
+                    claim["attempt"].as_str().unwrap(),
+                    false,
+                    false,
+                )
+                .await;
+                return;
+            }
+            Some(other) => panic!("unexpected operator restart phase: {other}"),
+            None => {}
+        }
+        // The writer exits before the reader opens the database: no runner
+        // memory or live database handle can carry ownership into recovery.
+        let written = restart_process("claim", None).await;
+        let stdout = String::from_utf8(written.stdout).unwrap();
+        let claim = stdout
+            .lines()
+            .find_map(|line| {
+                line.split_once("OPERATOR_RESTART_CLAIM ")
+                    .map(|(_, claim)| claim)
+            })
+            .expect("claim process printed its persisted identity");
+        restart_process("recover", Some(claim)).await;
+
+        for first_evicted in [false, true] {
+            let (orch, card, attempt) = started().await;
+            let (orch, consumer) = restart(orch).await;
+            follow_existing_cell(orch, consumer, &card.id, &attempt, true, first_evicted).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_executor_account_omitting_the_cell_settles_with_that_evidence() {
+        let (orch, card, _) = started().await;
+        let (orch, consumer) = restart(orch).await;
+        let _executor = orch.fleet.attach_unreported_machine_for_test("exec-1");
+        account(&orch, None);
+        consumer.recover(&orch).await.unwrap();
+        let request = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(
+            request.attempts[0].outcome,
+            Some(RequestAttemptOutcome::Inconclusive)
+        );
+        let detail = request.attempts[0].report.as_ref().unwrap()["evidence"]["detail"]
+            .as_str()
+            .unwrap();
+        assert!(
+            detail.contains("exec-1")
+                && detail.contains("ordered account")
+                && detail.contains("omits"),
+            "{detail}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_executor_that_never_accounts_is_not_lost_to_a_shorter_timer() {
+        let (orch, card, attempt) = started().await;
+        let (orch, consumer) = restart(orch).await;
+        consumer.recover(&orch).await.unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(3 * 60 * 60)).await;
+        consumer.recover(&orch).await.unwrap();
+        let _executor = orch.fleet.attach_unreported_machine_for_test("exec-1");
+        // Attachment is not an account either.
+        tokio::time::advance(std::time::Duration::from_secs(3 * 60 * 60 - 1)).await;
+        consumer.recover(&orch).await.unwrap();
+        let request = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(request.state, RequestState::Acting);
+        assert!(request.attempts[0].outcome.is_none());
+        assert!(request.attempts[0].report.is_none());
+        assert_eq!(
+            orch.fleet.operator_act_state(&attempt).unwrap()["state"],
+            "awaiting_executor_account"
+        );
+    }
+}
+
 /// The chain processor over the registered test consumers: a declared bump
 /// that names `then: rebuild`, accepted with a device-owner check and
 /// reported `Done` on commit `b`, the landed commit.

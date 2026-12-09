@@ -8,7 +8,9 @@ pub mod absence;
 mod assignments;
 pub use assignments::ParkedRequest;
 mod check_adoptions;
+mod operator_adoptions;
 pub(crate) use check_adoptions::{CheckConsumerGuard, RETAINED_RESULT_RETRY};
+pub(crate) use operator_adoptions::OperatorActRecovery;
 mod coalescing;
 pub mod counters;
 mod dispatcher;
@@ -796,6 +798,7 @@ pub(crate) enum AdoptionOwner {
     /// A durable check request (`check_requests`), whose driver re-binds to
     /// the lane at boot.
     CheckRequest,
+    OperatorAct,
 }
 
 /// One eligible machine placement cannot decide on right now, because a
@@ -1594,6 +1597,7 @@ pub struct Fleet {
     /// orchestrator's adoption to decide (`run::adopted`).
     unbound_results: Arc<Mutex<UnboundResults>>,
     check_adoptions: Arc<Mutex<check_adoptions::CheckAdoptions>>,
+    operator_adoptions: Arc<Mutex<operator_adoptions::OperatorAdoptions>>,
     /// Run batches whose results this process acknowledges only once the
     /// batch's own settlement is done with them, by request id, with each
     /// attempt and machine a result for it arrived from.

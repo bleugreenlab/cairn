@@ -3,10 +3,10 @@
 //! one intent at a time and a command may run for hours. The attempt settles
 //! once, from the cell outcome, through the primitive's checked report.
 //!
-//! An attempt this process is not running has no live observer: a runner that
-//! restarted mid-act cannot learn what the command did. Reconciliation settles
-//! such a claim `Inconclusive` and never relaunches it, because the command may
-//! have run, so running it again needs another acceptance.
+//! Raw acts retain executor custody across runner restarts. Reconciliation
+//! consumes the existing cell's outcome, waits while its executor is away, and
+//! reports an inconclusive result only on evidence that the cell is gone. It
+//! never relaunches the command: another run needs another acceptance.
 //!
 //! A project-declared `lands` act ([`super::declared`]) goes further, in
 //! [`perform_lands`]: adopt the act's commit if the default branch already has
@@ -394,6 +394,53 @@ fn lost_report(accepted: &FencedCommandAcceptance, attempt_id: &str) -> Consumer
         attempt_id,
         None,
     )
+}
+
+fn inconclusive_report(
+    accepted: &FencedCommandAcceptance,
+    name: &str,
+    attempt_id: &str,
+    detail: String,
+    output: String,
+) -> ConsumerReport {
+    let mut report = report_for(Observed::Unknown(detail), accepted, name, attempt_id, None);
+    let output = act_item(None, false, &output).output;
+    report.document["output"] = serde_json::Value::String(stored_output(&output));
+    report.document["outputBytes"] = serde_json::json!(output.len());
+    report
+}
+
+/// A retained outcome still carries the scratch replica's account. Project it
+/// before acknowledging the result, without reopening permission to run.
+async fn recovered_run(
+    orch: &Orchestrator,
+    accepted: &FencedCommandAcceptance,
+    outcome: &CellOutcome,
+) -> ActRun {
+    let scratch_note = match outcome {
+        CellOutcome::Completed {
+            node_scratch: Some(report),
+            metadata,
+            ..
+        } => match super::node_scratch_now(orch, &accepted.act).await {
+            Ok(Some(scratch)) => {
+                crate::node_scratch::report::settle(orch, &scratch, report, &metadata.executor_id)
+                    .await
+            }
+            Ok(None) => {
+                Some("the recovered scratch report has no remaining node scratch owner".into())
+            }
+            Err(error) => Some(format!(
+                "the recovered scratch report could not be reconciled: {error}"
+            )),
+        },
+        _ => None,
+    };
+    ActRun {
+        observed: observe(outcome),
+        scratch_note,
+        scratch_after: Ok(None),
+    }
 }
 
 /// The requesting node's scratch, exactly as accepted, and the grant that
@@ -1151,13 +1198,30 @@ impl ActRunner for FleetAct {
         Ok(())
     }
 
-    async fn report(&self, report: ConsumerReport) {
-        if let Err(error) = self
+    async fn report(&self, mut report: ConsumerReport) {
+        // A runner stopping is not evidence that its executor stopped. Leave
+        // custody with the executor and let the next runner recover its result.
+        if self.orch.fleet.runner_stopping_since().is_some() {
+            return;
+        }
+        if let crate::fleet::OperatorActRecovery::Gone { detail, output } = self
+            .orch
+            .fleet
+            .operator_act_recovery(&self.attempt_id, &self.accepted.act.executor_id)
+        {
+            let name =
+                crate::fleet::management::public_name(&self.orch, &self.accepted.act.executor_id);
+            report = inconclusive_report(&self.accepted, &name, &self.attempt_id, detail, output);
+        }
+        match self
             .context
             .report(&self.orch, &receipt_id(&self.attempt_id), report)
             .await
         {
-            tracing::warn!(attempt = %self.attempt_id, %error, "fenced_command outcome could not be reported; reconciliation will settle it inconclusive");
+            Ok(()) => self.orch.fleet.finish_operator_act(&self.attempt_id),
+            Err(error) => {
+                tracing::warn!(attempt = %self.attempt_id, %error, "fenced_command outcome could not be reported; reconciliation retains executor custody");
+            }
         }
     }
 }
@@ -1234,8 +1298,10 @@ impl FencedCommandConsumer {
         })
     }
 
-    /// Settle every claim whose act this process is not awaiting.
+    /// Follow existing claims without submitting another command. An absent
+    /// observer or an executor that has not reconnected is not a lost cell.
     pub(crate) async fn recover(&self, orch: &Orchestrator) -> Result<(), String> {
+        orch.fleet.await_restart_adoptions_loaded().await;
         let _gate = self.gate.lock().await;
         let attempts = store::unresolved_claims(&orch.db.local, RequestKind::FencedCommand)
             .await
@@ -1246,7 +1312,7 @@ impl FencedCommandConsumer {
             if self.running.lock().unwrap().contains(&attempt_id) {
                 continue;
             }
-            let result = async {
+            let result: Result<(), String> = async {
                 let adapter = orch.operator_requests.consumer(KIND)?;
                 let context = operator_requests::recover_claimed_request(
                     orch,
@@ -1262,9 +1328,48 @@ impl FencedCommandConsumer {
                         None => return Ok(()),
                     }
                 } else {
-                    lost_report(accepted, &attempt_id)
+                    use crate::fleet::OperatorActRecovery;
+                    let name = crate::fleet::management::public_name(orch, &accepted.act.executor_id);
+                    match orch.fleet.operator_act_recovery(&attempt_id, &accepted.act.executor_id) {
+                        OperatorActRecovery::Pending | OperatorActRecovery::RunnerStopping => return Ok(()),
+                        OperatorActRecovery::Finished { first, rerun } => {
+                            let mut notes = vec!["recovered the existing executor cell; no command was relaunched".into()];
+                            let first = match first {
+                                Some(outcome) => recovered_run(orch, accepted, &outcome).await,
+                                None => {
+                                    notes.push("the executor no longer retains the first run's outcome; reporting the existing rerun's outcome".into());
+                                    ActRun {
+                                        observed: Observed::Unknown("the first run's outcome is no longer retained".into()),
+                                        scratch_note: None,
+                                        scratch_after: Ok(None),
+                                    }
+                                }
+                            };
+                            let rerun = match rerun {
+                                Some(outcome) => Some(recovered_run(orch, accepted, &outcome).await),
+                                None => None,
+                            };
+                            raw_report(
+                                RawOutcome {
+                                    first,
+                                    rerun,
+                                    notes,
+                                },
+                                accepted,
+                                &name,
+                                &attempt_id,
+                            )
+                        }
+                        OperatorActRecovery::Gone { detail, output } => {
+                            inconclusive_report(accepted, &name, &attempt_id, detail, output)
+                        }
+                    }
                 };
-                context.report(orch, &receipt_id(&attempt_id), report).await
+                context.report(orch, &receipt_id(&attempt_id), report).await?;
+                if !lands(&accepted.act) {
+                    orch.fleet.finish_operator_act(&attempt_id);
+                }
+                Ok(())
             }
             .await;
             if let Err(error) = result {
@@ -1354,7 +1459,15 @@ impl RequestConsumer for FencedCommandConsumer {
         // A rerun's report names the rerun's cell, and only beside the refused
         // first run, which names the attempt's own.
         let cell_attempt_named = match &parsed.sandbox_refusal {
-            None => parsed.cell_attempt_id == acceptance.attempt_id,
+            None => {
+                parsed.cell_attempt_id == acceptance.attempt_id
+                    || (parsed.cell_attempt_id == rerun_cell_attempt_id(&acceptance.attempt_id)
+                        && matches!(
+                            orch.fleet
+                                .operator_act_recovery(&acceptance.attempt_id, &act.executor_id),
+                            crate::fleet::OperatorActRecovery::Finished { rerun: Some(_), .. }
+                        ))
+            }
             Some(first) => {
                 first.cell_attempt_id == acceptance.attempt_id
                     && parsed.cell_attempt_id == rerun_cell_attempt_id(&acceptance.attempt_id)
@@ -1816,6 +1929,16 @@ mod tests {
         let lost = lost_report(&accepted(), "att");
         assert_eq!(lost.outcome, RequestAttemptOutcome::Inconclusive);
         assert!(lost.settled);
+        let partial = inconclusive_report(
+            &accepted(),
+            "mac",
+            "att",
+            "executor mac's ordered account omits the cell".into(),
+            "iteration 4 finished\n".into(),
+        );
+        assert_eq!(partial.outcome, RequestAttemptOutcome::Inconclusive);
+        assert_eq!(read(&partial).output, "iteration 4 finished\n");
+        assert!(read(&partial).detail.unwrap().contains("ordered account"));
     }
 
     /// A lands act lands nothing unless its command ran cleanly on the

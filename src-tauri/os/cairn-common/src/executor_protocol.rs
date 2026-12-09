@@ -11126,6 +11126,13 @@ pub struct LearnedResourceEstimate {
 /// compile. The older executor therefore never meets the field or owes the
 /// variant.
 ///
+/// cairn/8635 does not move the number. Raw operator requests now retain
+/// runner-side ownership across restarts and withhold ResultAck until their
+/// durable request report commits. Existing Result resends and ordered fleet
+/// snapshots supply the same outcomes and grant identities as before. Nothing
+/// changes in a frame, field, launch policy, or executor obligation; an older
+/// executor gets nothing wrong talking to this runner.
+///
 /// Version 197 (cairn/8544) adds branch previews' residencies:
 /// [`ResidencyHolder::BranchPreview`], [`ResidentProcessKind::BranchPreview`]
 /// and its [`PreviewProcessRole`], and charges a branch preview's Vite the zero

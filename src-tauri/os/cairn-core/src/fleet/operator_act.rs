@@ -151,6 +151,7 @@ impl Fleet {
         orch: &Orchestrator,
         act: &OperatorAct,
     ) -> (CellRequest, CellOutcome) {
+        self.register_operator_act(act);
         let runner_context_id = uuid::Uuid::new_v4().to_string();
         let output = output_guard::RelayedOutput::shared();
         self.runner_contexts.lock().unwrap().insert(
@@ -177,6 +178,9 @@ impl Fleet {
             }
             Err(outcome) => outcome,
         };
+        let key = (request.request_id.clone(), request.attempt_id.clone());
+        let outcome = self.await_operator_act_cell(&key, outcome).await;
+        self.record_ungranted_operator_outcome(&key, &outcome);
         output_guard::flush_batch_output(orch, &output, None);
         self.settle_runner_context(&runner_context_id);
         (request, outcome)
