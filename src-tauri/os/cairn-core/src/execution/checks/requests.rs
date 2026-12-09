@@ -374,6 +374,10 @@ pub struct FiledRequest {
     pub suite: String,
     /// An identical open request already existed and this is it.
     pub joined: bool,
+    /// What filing already knows the request will do to a managed branch:
+    /// one clause saying it is behind its base and its head will move
+    /// ([`pending_carry`]). `None` when nothing will be carried.
+    pub carry: Option<String>,
 }
 
 /// The canonical address of a check request, by its number.
@@ -630,6 +634,7 @@ pub async fn file_check_request(
     }
     let (revision, coordinate) =
         accepted_revision(orch, &spec.subject_job_id, spec.revision.as_deref()).await?;
+    let carry = pending_carry(orch, &spec.subject_job_id, &revision).await;
     let db = request_db(orch, &spec.project_id).await?;
     let accepted = accept(&db, &spec, &suite, &coordinate).await?;
     let uri = request_uri(&spec.project_key, accepted.number);
@@ -642,6 +647,77 @@ pub async fn file_check_request(
         id: accepted.id,
         suite,
         joined: accepted.joined,
+        carry,
+    })
+}
+
+/// How many commits [`pending_carry`] counts, and how long it may read.
+const CARRY_COUNT_CAP: usize = 1000;
+const CARRY_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a request on a managed branch will do to that branch, as far as filing
+/// can tell: a branch behind its declared base is carried onto it by the
+/// driver's capture, so its head moves. Only the capture knows the head it
+/// moves to; filing knows the branch is behind. `None` when the revision names
+/// no managed branch, the branch already contains its base, or the read fails:
+/// a filing reply never waits on this.
+pub(crate) async fn pending_carry(
+    orch: &Orchestrator,
+    subject_job_id: &str,
+    revision: &ManualCheckRevision,
+) -> Option<String> {
+    use crate::mcp::handlers::branch::RevisionAuthority;
+    let owner = match revision {
+        ManualCheckRevision::OwnHead => subject_job_id.to_string(),
+        ManualCheckRevision::Managed(typed) => match &typed.authority {
+            RevisionAuthority::Managed {
+                owner_job_id: Some(owner),
+                ..
+            } => owner.clone(),
+            RevisionAuthority::Managed {
+                branch,
+                owner_job_id: None,
+            } => {
+                let db = crate::execution::routing::routing_db_for_id(&orch.db, &typed.project_id)
+                    .await
+                    .ok()?;
+                crate::orchestrator::base_advance::preparation::live_branch_owner(
+                    &db,
+                    &typed.project_id,
+                    branch,
+                )
+                .await
+                .ok()??
+            }
+            RevisionAuthority::Exact { .. } => return None,
+        },
+        ManualCheckRevision::Captured(_) | ManualCheckRevision::OwnHeadLiteral => return None,
+    };
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, &owner)
+        .await
+        .ok()?;
+    let row = super::manual::load_manual_job_row(&db, &owner).await.ok()?;
+    let branch = row.branch?;
+    let base = row.integration_target;
+    let store =
+        crate::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&row.repository_path));
+    let head = cairn_vcs::resolve_coordinate(&store, &branch).await.ok()?;
+    let base_head = cairn_vcs::resolve_coordinate(&store, &base).await.ok()?;
+    let behind =
+        cairn_vcs::history::ancestry(&store, &base_head, &head, CARRY_COUNT_CAP, CARRY_READ_LIMIT)
+            .await
+            .ok()?
+            .behind;
+    (behind.count > 0).then(|| {
+        let commits = if behind.count == 1 && !behind.capped {
+            "commit"
+        } else {
+            "commits"
+        };
+        format!(
+            "its branch `{branch}` is {behind} {commits} behind `{base}`, so the check judges it \
+             carried onto `{base}` and the branch head will move"
+        )
     })
 }
 

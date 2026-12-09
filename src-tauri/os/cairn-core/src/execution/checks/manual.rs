@@ -300,12 +300,14 @@ pub(super) async fn capture_manual_check_coordinate(
     check_name: &str,
     request_number: Option<u64>,
 ) -> Result<ManualCheckCoordinate, ManualCheckError> {
-    let request_uri =
-        request_number.map(|number| super::requests::request_uri(&row.project_key, number));
+    let request_named = match request_number {
+        Some(number) => Some(check_request_named(orch, row, number, check_name).await),
+        None => None,
+    };
     let captured = match revision {
         ManualCheckRevision::Captured(captured) => *captured,
         ManualCheckRevision::Managed(revision) => {
-            capture_managed_for_check(orch, *revision, request_uri).await?
+            capture_managed_for_check(orch, *revision, request_named).await?
         }
         // A job with no branch of its own works directly on its base, which it
         // does not manage: its head is taken as it stands.
@@ -318,7 +320,7 @@ pub(super) async fn capture_manual_check_coordinate(
                     &row.job_id,
                 )
                 .await?;
-                capture_managed_for_check(orch, revision, request_uri).await?
+                capture_managed_for_check(orch, revision, request_named).await?
             }
             None => {
                 return own_logical_head(orch, row, check_name)
@@ -339,6 +341,31 @@ pub(super) async fn capture_manual_check_coordinate(
         attribution_commit,
         capture: Some(CheckCapture::of(&captured)),
     })
+}
+
+/// How the branch owner's carry note names the check request a capture
+/// serves: its address, its suite, and who filed it, because a request may name
+/// another node's branch and move that owner's head.
+async fn check_request_named(
+    orch: &Orchestrator,
+    row: &ManualRunRow,
+    number: u64,
+    check_name: &str,
+) -> String {
+    use super::requests::{load_request_by_segment, request_db, request_uri};
+    let uri = request_uri(&row.project_key, number);
+    let requester = match request_db(orch, &row.project_id).await {
+        Ok(db) => load_request_by_segment(&db, &row.project_id, &number.to_string())
+            .await
+            .ok()
+            .flatten()
+            .map(|(request, _)| request.requester_ref),
+        Err(_) => None,
+    };
+    match requester {
+        Some(requester) => format!("{uri} (`{check_name}`, filed by {requester})"),
+        None => format!("{uri} (`{check_name}`)"),
+    }
 }
 
 /// The job's logical head as it stands, measured against its integration
@@ -367,12 +394,12 @@ pub(super) async fn own_logical_head(
 pub(super) async fn capture_managed_for_check(
     orch: &Orchestrator,
     revision: TypedRevision,
-    request_uri: Option<String>,
+    request_named: Option<String>,
 ) -> Result<CapturedRevision, ManualCheckError> {
     use crate::mcp::handlers::branch::CapturePurpose;
     let store = manual_check_store(orch, &revision.project_path).await?;
-    let purpose = match request_uri {
-        Some(uri) => CapturePurpose::CheckRequest { uri },
+    let purpose = match request_named {
+        Some(named) => CapturePurpose::CheckRequest { named },
         None => CapturePurpose::Check,
     };
     crate::mcp::handlers::branch::capture_revision(orch, revision, store, purpose)

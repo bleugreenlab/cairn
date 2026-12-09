@@ -337,25 +337,10 @@ async fn identical_filings_racing_each_other_get_one_request() {
 /// that carried commit, without preparing again, even once the head moved on.
 #[tokio::test]
 async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
-    use crate::jj::testing::git;
     let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
-    let fixture = branch_fixture_with(
-        &bin,
-        |repo| {
-            std::fs::create_dir_all(repo.join(".cairn")).unwrap();
-            std::fs::write(
-                repo.join(".cairn/config.yaml"),
-                "checks:\n  unit:\n    command: echo ok\n    when: review\n",
-            )
-            .unwrap();
-            git(repo, &["add", "."]);
-            git(repo, &["commit", "-q", "-m", "declare unit on the base"]);
-        },
-        "",
-    )
-    .await;
+    let fixture = behind_base_fixture(&bin).await;
     let orch = &fixture.orch;
 
     let (revision, coordinate) = accepted_revision(orch, SUBJECT_JOB, None).await.unwrap();
@@ -364,6 +349,15 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         "an own managed head is not a snapshot: {revision:?}"
     );
     assert_eq!(coordinate, Coordinate::FiledAt(fixture.agent.clone()));
+    let clause = pending_carry(orch, SUBJECT_JOB, &revision).await;
+    assert_eq!(
+        clause.as_deref(),
+        Some(
+            "its branch `agent/proj-7-builder-0` is 1 commit behind `main`, so the check judges \
+             it carried onto `main` and the branch head will move"
+        ),
+        "the filing reply says the head will move"
+    );
     let accepted = accept(&orch.db.local, &spec("unit", None), "unit", &coordinate)
         .await
         .unwrap();
@@ -393,6 +387,11 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         fixture.tips().await,
         vec![fixture.main.clone(), carried.clone()],
         "the branch was carried onto its base, and nothing else moved"
+    );
+    assert_eq!(
+        carry_notes(orch).await.len(),
+        1,
+        "an owner's own request leaves only the one carry note"
     );
 
     super::super::manual::record_request_resolution(&orch.db.local, &accepted.id, &contract)
@@ -443,6 +442,149 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         other => panic!("a re-drive did not judge the recorded commit: {other:?}"),
     }
 }
+/// The branch fixture with one commit on `main` the agent branch lacks, which
+/// also declares the `unit` suite: a branch behind its base.
+async fn behind_base_fixture(bin: &str) -> BranchFixture {
+    use crate::jj::testing::git;
+    branch_fixture_with(
+        bin,
+        |repo| {
+            std::fs::create_dir_all(repo.join(".cairn")).unwrap();
+            std::fs::write(
+                repo.join(".cairn/config.yaml"),
+                "checks:\n  unit:\n    command: echo ok\n    when: review\n",
+            )
+            .unwrap();
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-q", "-m", "declare unit on the base"]);
+        },
+        "",
+    )
+    .await
+}
+
+/// Every carry note the branch owner has been sent, by content.
+async fn carry_notes(orch: &Orchestrator) -> Vec<String> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT content FROM messages WHERE content LIKE '[Base branch update]%'",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+}
+
+/// A request by one principal on another node's branch, behind its base,
+/// carries that branch. Its owner gets one passive note naming the request,
+/// its suite and filer, and the heads before and after; the filing reply says
+/// the head will move, and the requester's settle notice names the carry. A
+/// re-drive judges the carried commit and tells the owner nothing more.
+#[tokio::test]
+async fn a_request_on_another_nodes_branch_tells_its_owner_and_its_requester() {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
+        return;
+    };
+    let fixture = behind_base_fixture(&bin).await;
+    let orch = &fixture.orch;
+    const REQUESTER: &str = "cairn://p/proj/thread-x";
+
+    let (revision, coordinate) = accepted_revision(orch, SUBJECT_JOB, Some(NODE_URI))
+        .await
+        .unwrap();
+    assert!(
+        matches!(revision, ManualCheckRevision::Managed(_)),
+        "{revision:?}"
+    );
+    let clause = pending_carry(orch, SUBJECT_JOB, &revision)
+        .await
+        .expect("a branch behind its base will move");
+    assert!(clause.contains("1 commit behind `main`"), "{clause}");
+    assert!(clause.contains("the branch head will move"), "{clause}");
+
+    let mut filing = spec("unit", Some(NODE_URI));
+    filing.requester_ref = REQUESTER.into();
+    filing.requester_job_id = None;
+    let accepted = accept(&orch.db.local, &filing, "unit", &coordinate)
+        .await
+        .unwrap();
+    let uri = request_uri("proj", accepted.number);
+    let contract = super::super::manual::resolve_manual_check_contract_snapshot(
+        orch,
+        SUBJECT_JOB,
+        "unit",
+        revision,
+        None,
+        Some(accepted.number),
+        RequestedSelection::Related,
+    )
+    .await
+    .unwrap();
+    let capture = contract.capture.clone().expect("a managed capture");
+    assert!(capture.advanced);
+    let (before, after) = (fixture.agent.clone(), capture.head_after.clone());
+    super::super::manual::record_request_resolution(&orch.db.local, &accepted.id, &contract)
+        .await
+        .unwrap();
+
+    let notes = carry_notes(orch).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    for named in [
+        uri.as_str(),
+        "`unit`",
+        REQUESTER,
+        &before[..12],
+        &after[..12],
+    ] {
+        assert!(
+            notes[0].contains(named),
+            "the note lacks {named}: {}",
+            notes[0]
+        );
+    }
+
+    let pinned = row(orch, &accepted.id).await;
+    let notice = super::delivery::settled_notice(
+        &orch.db.local,
+        &uri,
+        &pinned,
+        &CheckRequestAnswer::Failed {
+            error: "done".into(),
+        },
+    )
+    .await;
+    assert!(
+        notice.contains(&format!(
+            "head `{}` became `{}`",
+            &before[..12],
+            &after[..12]
+        )),
+        "{notice}"
+    );
+
+    let again = revision_for_redrive(orch, &pinned, SUBJECT_JOB)
+        .await
+        .unwrap();
+    let redriven = super::super::manual::resolve_manual_check_contract_snapshot(
+        orch,
+        SUBJECT_JOB,
+        "unit",
+        again,
+        None,
+        Some(accepted.number),
+        RequestedSelection::Related,
+    )
+    .await
+    .unwrap();
+    assert_eq!(redriven.context.commit_sha, after);
+    assert_eq!(
+        carry_notes(orch).await.len(),
+        1,
+        "a re-drive tells nobody again"
+    );
+}
+
 /// An own-head request on a branch that already contains its base is the
 /// managed revision too, and its capture rewrites nothing.
 #[tokio::test]
@@ -457,6 +599,11 @@ async fn an_own_head_request_at_its_base_rewrites_nothing() {
     assert!(
         matches!(revision, ManualCheckRevision::OwnHead),
         "{revision:?}"
+    );
+    assert_eq!(
+        pending_carry(orch, SUBJECT_JOB, &revision).await,
+        None,
+        "a branch level with its base says nothing new"
     );
     assert_eq!(coordinate, Coordinate::FiledAt(fixture.agent.clone()));
     let job = super::super::manual::load_manual_job_row(&orch.db.local, SUBJECT_JOB)
@@ -481,6 +628,7 @@ async fn an_own_head_request_at_its_base_rewrites_nothing() {
         before,
         "a capture at base moved a branch"
     );
+    assert!(carry_notes(orch).await.is_empty(), "nothing was carried");
 }
 /// A lane left running on its machine because the runner is shutting down is
 /// not an answer: the request stays open and `running`, says so, and keeps

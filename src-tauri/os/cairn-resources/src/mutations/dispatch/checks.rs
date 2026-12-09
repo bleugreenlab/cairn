@@ -286,13 +286,18 @@ async fn file(
         } else {
             ""
         };
+        let carry = request
+            .carry
+            .as_ref()
+            .map(|carry| format!("; {carry}"))
+            .unwrap_or_default();
         match &verdict {
             Some(verdict) => lines.push(format!(
                 "{} {}: {verdict}{joined}",
                 request.suite, request.uri
             )),
             None => lines.push(format!(
-                "{} {} is {state}{joined}; nothing is placed for you but the check. Either end your turn and its outcome wakes you when it settles (no call needed), or stay in this turn and wait for it: {wait}",
+                "{} {} is {state}{joined}{carry}; nothing is placed for you but the check. Either end your turn and its outcome wakes you when it settles (no call needed), or stay in this turn and wait for it: {wait}",
                 request.suite, request.uri
             )),
         }
@@ -302,6 +307,7 @@ async fn file(
             "suite": request.suite,
             "state": state,
             "joined": request.joined,
+            "carry": request.carry,
             "verdict": verdict,
             "waitFor": wait,
         }));

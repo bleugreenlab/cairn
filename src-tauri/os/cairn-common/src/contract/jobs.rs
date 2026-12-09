@@ -52,7 +52,7 @@ const FILE_CHECK_REQUEST: MutationSpec = MutationSpec {
         KeySpec::new(
             "revision",
             KeyType::Str,
-            "a branch name, commit id or node URI; omitted: this node's own head (required from a thread, which has none)",
+            "a branch name, commit id or node URI; omitted: this node's own head (required from a thread, which has none). A managed branch or node behind its base is judged carried onto it, which moves that branch's head and tells its owner; a commit id is judged exactly as that commit and never moves a branch",
         ),
         KeySpec::new(
             "executor",

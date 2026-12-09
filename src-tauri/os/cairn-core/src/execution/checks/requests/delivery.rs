@@ -214,6 +214,9 @@ pub(crate) async fn settled_notice(
         outcome(answer),
         verdict_words(answer)
     );
+    if let Some(carried) = carried_clause(db, row).await {
+        out.push_str(&format!("\n{carried}"));
+    }
     let observation_ref = result.and_then(|result| result.observation_ref.as_deref());
     let observation_id = result
         .and_then(|result| result.observation_id.clone())
@@ -265,6 +268,29 @@ pub(crate) async fn settled_notice(
     }
     out.push_str(&format!("\nRead {uri} for its full answer."));
     out
+}
+
+/// The carry a request's capture made, when it moved a branch: the judged
+/// commit is not the head the requester named, and the branch now stands there.
+async fn carried_clause(db: &LocalDb, row: &CheckRequestRow) -> Option<String> {
+    let capture =
+        super::super::manual::recorded_request_capture(db, &row.project_id, &row.id).await?;
+    let before = capture
+        .head_before
+        .as_deref()
+        .filter(|_| capture.advanced)?;
+    let short = |commit: &str| commit[..commit.len().min(12)].to_string();
+    let onto = match (&capture.base_branch, &capture.base_commit) {
+        (Some(branch), Some(commit)) => format!(" onto `{branch}` at `{}`", short(commit)),
+        (Some(branch), None) => format!(" onto `{branch}`"),
+        _ => String::new(),
+    };
+    Some(format!(
+        "Carried: the capture carried `{}`{onto} before judging it: head `{}` became `{}`.",
+        capture.revision,
+        short(before),
+        short(&capture.head_after)
+    ))
 }
 
 /// The per-test result a recorded observation holds, when a test runner

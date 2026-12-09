@@ -155,8 +155,8 @@ impl PreparationRequest {
     /// What asked for this preparation, specifically enough that the owner can
     /// tell its own check request from its turn-end wave or a commit.
     fn trigger(&self) -> String {
-        if let Some(uri) = &self.check_request {
-            return format!("check request {uri}");
+        if let Some(named) = &self.check_request {
+            return format!("check request {named}");
         }
         if self.capturing_review_of.is_some() {
             return "your turn-end checks".to_string();
@@ -203,8 +203,9 @@ pub(crate) struct PreparationRequest {
     /// install keeps that wave (it is the one judging the prepared head);
     /// every other wave on the branch follows the patch rule.
     pub(crate) capturing_review_of: Option<String>,
-    /// The check request (its `cairn://p/.../check-requests/N` address) whose
-    /// capture asks for this preparation, so the owner's note names it.
+    /// The check request whose capture asks for this preparation, as the
+    /// owner's note names it: its `cairn://p/.../check-requests/N` address,
+    /// suite and filer, since the filer need not be the branch's owner.
     pub(crate) check_request: Option<String>,
     /// The owner explicitly requested this replay (cairn/6197). An automatic
     /// timeout cooldown never blocks it, and its own timeout is reported to

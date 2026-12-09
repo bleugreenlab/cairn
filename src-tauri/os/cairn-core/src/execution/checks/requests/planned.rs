@@ -669,6 +669,7 @@ pub(super) async fn file(
         id,
         suite: spec.suite,
         joined: accepted.joined,
+        carry: None,
     })
 }
 
