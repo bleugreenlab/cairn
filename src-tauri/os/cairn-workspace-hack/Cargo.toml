@@ -9,7 +9,7 @@
 #
 # A Cargo.lock or member-manifest change makes this file stale, and the
 # workspace-hack check then fails until it is regenerated.
-# inputs-fingerprint: 97d6f6cafe4d22172bc921b3a71184c0f4a25ec19903e67e537a7b0313854988
+# inputs-fingerprint: f295741a1320448cc25834203347d46a984395c2d598627382a7d5f5a551f07f
 
 [package]
 name = "cairn-workspace-hack"
@@ -143,7 +143,7 @@ rustls-webpki = { version = "=0.103.16", default-features = false, features = ["
 schemars = { version = "=1.2.0", default-features = true, features = ["chrono04", "derive", "schemars_derive", "std"] }
 serde = { version = "=1.0.228", default-features = true, features = ["alloc", "derive", "rc", "serde_derive", "std"] }
 serde_core = { version = "=1.0.228", default-features = true, features = ["alloc", "rc", "result", "std"] }
-serde_json = { version = "=1.0.148", default-features = true, features = ["alloc", "raw_value", "std"] }
+serde_json = { version = "=1.0.156", default-features = true, features = ["alloc", "raw_value", "std"] }
 serde_spanned = { version = "=1.1.1", default-features = true, features = ["alloc", "serde", "std"] }
 sha1 = { version = "=0.10.6", default-features = true, features = ["compress", "std"] }
 slab = { version = "=0.4.11", default-features = true, features = ["std"] }
@@ -233,6 +233,8 @@ bitflags = { version = "=2.10.0", default-features = false, features = ["std"] }
 cc = { version = "=1.2.61", default-features = false, features = ["parallel"] }
 clang-sys = { version = "=1.8.1", default-features = false, features = ["clang_10_0", "clang_11_0", "clang_3_5", "clang_3_6", "clang_3_7", "clang_3_8", "clang_3_9", "clang_4_0", "clang_5_0", "clang_6_0", "clang_7_0", "clang_8_0", "clang_9_0", "libloading", "runtime"] }
 either = { version = "=1.16.0", default-features = true, features = ["std", "use_std"] }
+foldhash = { version = "=0.2.0", default-features = true, features = ["std"] }
+indexmap = { version = "=2.14.0", default-features = true, features = ["std"] }
 itertools = { version = "=0.10.5", default-features = true, features = ["use_alloc", "use_std"] }
 memchr = { version = "=2.8.3", default-features = true, features = ["alloc", "std"] }
 proc-macro2 = { version = "=1.0.104", default-features = true, features = ["proc-macro", "span-locations"] }
@@ -242,7 +244,7 @@ regex-automata = { version = "=0.4.16", default-features = false, features = ["a
 regex-syntax = { version = "=0.8.11", default-features = true, features = ["std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
 semver = { version = "=1.0.28", default-features = true, features = ["serde", "std"] }
 serde_core = { version = "=1.0.228", default-features = true, features = ["alloc", "result", "std"] }
-serde_json = { version = "=1.0.148", default-features = true, features = ["alloc", "indexmap", "preserve_order", "std", "unbounded_depth"] }
+serde_json = { version = "=1.0.156", default-features = true, features = ["alloc", "indexmap", "preserve_order", "std", "unbounded_depth"] }
 syn_v2_0_113 = { package = "syn", version = "=2.0.113", default-features = true, features = ["clone-impls", "derive", "extra-traits", "fold", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"] }
 syn_v3_0_10 = { package = "syn", version = "=3.0.10", default-features = true, features = ["clone-impls", "derive", "extra-traits", "full", "parsing", "printing", "proc-macro", "visit-mut"] }
 time-macros = { version = "=0.2.27", default-features = false, features = ["formatting", "parsing", "serde"] }
