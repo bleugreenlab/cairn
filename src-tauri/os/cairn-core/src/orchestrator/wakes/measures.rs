@@ -14,16 +14,21 @@
 //! own measurement names schema the running build lacks. When that is the only
 //! reason the statement does not prepare, the measure's `issue` is merged but
 //! not contained in the running build (the rebuild wake's store-ancestry
-//! test), and the issue's merge commit adds the missing name (a line its diff
-//! adds declares it), the filing is accepted with its validation pending. A
+//! test, under which a build that records no source commit contains nothing),
+//! and the issue's merge commit adds the missing name (a line its diff adds
+//! declares it), the filing is accepted with its validation pending. A
 //! missing name the merge does not add is a typo, refused now with the nearest
 //! existing names. The boot pass
-//! ([`validate_pending_measures`]) prepares it at the first boot whose build
-//! contains the issue: silently recorded `validated`, or `failed` with one wake
-//! to the thread so it can re-file long before the due time. A due time that
-//! arrives first simply runs the query, as any measurement does.
+//! ([`validate_pending_measures`]) prepares it at the first stamped boot whose
+//! build contains the issue: silently recorded `validated`, or `failed` with
+//! one wake to the thread so it can re-file long before the due time. A due
+//! time that arrives first runs the query as any measurement does, and its
+//! report says the validation was still pending.
 
-use super::rebuild::{current_boot, issue_merge_commit, Containment, RunnerBoot, StoreContainment};
+use super::rebuild::{
+    boot_containment, current_boot, issue_merge_commit, unstamped_build_wait, BootContainment,
+    Containment, RunnerBoot, StoreContainment, STAMPED_BOOT_SOURCE, UNSTAMPED_BUILD_CAUSE,
+};
 use crate::mcp::types::McpCallbackRequest;
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
@@ -335,10 +340,12 @@ fn issue_label(issue_uri: &str) -> String {
 pub enum IssueDeployment {
     Deployed,
     /// Merged as `merge` in `project`'s store, and the running build does not
-    /// contain that commit.
+    /// contain that commit; `unstamped` when that is because it records no
+    /// source commit and so contains nothing.
     Undeployed {
         project: String,
         merge: String,
+        unstamped: bool,
     },
     /// Neither can be established; why.
     Unknown(String),
@@ -363,16 +370,20 @@ pub async fn issue_deployment(
             "this host recorded no runner boot to compare against".to_string(),
         ));
     };
-    let Some(boot_commit) = boot.source_commit.as_deref() else {
-        return Ok(IssueDeployment::Unknown(
-            "the running build records no source commit".to_string(),
-        ));
-    };
     Ok(
-        match containment.contains(&project, &merge, boot_commit).await {
-            Ok(true) => IssueDeployment::Deployed,
-            Ok(false) => IssueDeployment::Undeployed { project, merge },
-            Err(error) => IssueDeployment::Unknown(format!(
+        match boot_containment(boot, containment, &project, &merge).await {
+            BootContainment::Contains { .. } => IssueDeployment::Deployed,
+            BootContainment::NotContained { .. } => IssueDeployment::Undeployed {
+                project,
+                merge,
+                unstamped: false,
+            },
+            BootContainment::Unstamped => IssueDeployment::Undeployed {
+                project,
+                merge,
+                unstamped: true,
+            },
+            BootContainment::Unanswered(error) => IssueDeployment::Unknown(format!(
                 "the store could not answer whether the running build contains {label}'s merge ({error})"
             )),
         },
@@ -386,11 +397,22 @@ pub struct DeferredValidation {
     pub issue_uri: String,
     /// The file the issue's merge adds the missing name in.
     pub added_in: String,
+    /// The running build records no source commit, so it is taken to predate
+    /// the merge.
+    pub build_unstamped: bool,
 }
 
 impl DeferredValidation {
     pub fn describe(&self) -> String {
         let label = issue_label(&self.issue_uri);
+        if self.build_unstamped {
+            return format!(
+                "Its query names `{}`, which the running build lacks and cannot contain {label}'s merge, which adds it in `{}`; the query is validated at the first stamped boot whose build contains {label}. {}",
+                self.missing,
+                self.added_in,
+                unstamped_build_wait()
+            );
+        }
         format!(
             "Its query names `{}`, which the running build lacks because it predates {label}'s merge; that merge adds it in `{}`, so the query is validated at the first boot whose build contains {label}.",
             self.missing, self.added_in
@@ -480,8 +502,13 @@ pub async fn validate_measure_filing(
         )));
     };
     let label = issue_label(issue);
-    let (project, merge) = match issue_deployment(orch, issue, boot, containment).await? {
-        IssueDeployment::Undeployed { project, merge } => (project, merge),
+    let (project, merge, unstamped) = match issue_deployment(orch, issue, boot, containment).await?
+    {
+        IssueDeployment::Undeployed {
+            project,
+            merge,
+            unstamped,
+        } => (project, merge, unstamped),
         IssueDeployment::Deployed => {
             return Err(refused(format!(
                 ". The running build already contains {label}, so its schema is what the query runs against; if `{name}` comes from another change that is merged but not yet deployed, {DEFER_HINT}"
@@ -504,6 +531,7 @@ pub async fn validate_measure_filing(
             missing: missing.name.clone(),
             issue_uri: issue.to_string(),
             added_in,
+            build_unstamped: unstamped,
         }));
     }
     let nearest = nearest_existing(orch, sql, &missing).await;
@@ -1039,7 +1067,8 @@ pub async fn fire_wake_measure(
 
     let request = thread_read_request(&run_id);
     let result = run_measure_read(orch, &request, &measure.read_uri()).await;
-    let report = render_report(measure, &result);
+    let unstamped = current_boot().is_some_and(|boot| boot.source_commit.is_none());
+    let report = render_report(measure, &result, unstamped);
     let mut content = report.clone();
     if let Some(issue) = measure.issue_uri.as_deref() {
         let note = match comment_on_issue(orch, &request, issue, &report).await {
@@ -1402,7 +1431,9 @@ async fn run_measure_read(
     }
 }
 
-fn render_report(measure: &WakeMeasure, result: &MeasureResult) -> String {
+/// `build_unstamped`: the running build records no source commit, which is
+/// why a still-pending validation never happened.
+fn render_report(measure: &WakeMeasure, result: &MeasureResult, build_unstamped: bool) -> String {
     let stamp = |at: i64| crate::clock::stamp(at).unwrap_or_else(|| at.to_string());
     let mut out = format!(
         "Scheduled measurement: {}\n\nFiled {} for {}",
@@ -1417,6 +1448,22 @@ fn render_report(measure: &WakeMeasure, result: &MeasureResult) -> String {
         ".\n\nQuery on {}:\n```sql\n{}\n```\n\n",
         measure.source, measure.sql
     ));
+    if result.failed && measure.validation == MeasureValidation::Pending {
+        let issue = measure
+            .issue_uri
+            .as_deref()
+            .map(issue_label)
+            .unwrap_or_else(|| "its issue".to_string());
+        out.push_str(&if build_unstamped {
+            format!(
+                "{UNSTAMPED_BUILD_CAUSE}, so this query ran without being validated against a build that contains {issue}. A stamped boot comes from {STAMPED_BOOT_SOURCE}.\n\n"
+            )
+        } else {
+            format!(
+                "Its validation was still pending: no stamped build containing {issue} booted before the due time, so the query ran on a build that may lack the schema it names.\n\n"
+            )
+        });
+    }
     out.push_str(if result.failed {
         "The query failed:\n"
     } else {
@@ -1856,6 +1903,120 @@ index 0000000..1111111
             unlike.contains("`samples` has columns id, label."),
             "{unlike}"
         );
+    }
+
+    /// What issue 7's merge changed in the unstamped case: a new `widgets`
+    /// table.
+    const WIDGETS_PATCH: &str = "diff --git a/src-tauri/turso_migrations/0999_widgets.sql b/src-tauri/turso_migrations/0999_widgets.sql
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/src-tauri/turso_migrations/0999_widgets.sql
+@@ -0,0 +1 @@
++CREATE TABLE widgets(id INTEGER PRIMARY KEY);
+";
+
+    /// A build with no source-commit stamp contains nothing, as the rebuild
+    /// wait already holds, so a table its merged issue adds is accepted
+    /// pending, not refused; the safety is the check that the merge adds it.
+    #[tokio::test]
+    async fn an_unstamped_build_accepts_a_table_its_merged_issue_adds_pending() {
+        let (orch, _) = merged_fixture("measure-unstamped.db").await;
+        let unstamped = RunnerBoot {
+            source_commit: None,
+            ..boot(OLDER)
+        };
+        let file = |sql: &'static str, issue: &'static str| {
+            let (orch, unstamped) = (&orch, &unstamped);
+            async move {
+                validate_measure_filing(
+                    orch,
+                    APP_DB_SOURCE,
+                    sql,
+                    Some(issue),
+                    Some(unstamped),
+                    &Graph,
+                    &Patch(WIDGETS_PATCH),
+                )
+                .await
+            }
+        };
+
+        let deferred = file("SELECT count(*) FROM widgets", "cairn://p/p/7")
+            .await
+            .unwrap()
+            .expect("accepted pending validation");
+        assert!(deferred.build_unstamped);
+        let reply = deferred.describe();
+        let wait = unstamped_build_wait();
+        for expected in ["`widgets`", "first stamped boot", wait.as_str()] {
+            assert!(reply.contains(expected), "{expected:?} in {reply}");
+        }
+
+        let typo = file("SELECT count(*) FROM gadgets", "cairn://p/p/7")
+            .await
+            .unwrap_err();
+        assert!(typo.contains("does not add `gadgets`"), "{typo}");
+        let unmerged = file("SELECT count(*) FROM widgets", "cairn://p/p/8")
+            .await
+            .unwrap_err();
+        assert!(unmerged.contains("p/8 has not merged"), "{unmerged}");
+
+        let measure = create_wake_measure(
+            &orch.db.local,
+            "thread",
+            MeasureSpec {
+                due_at: chrono::Utc::now().timestamp() + 14 * 86_400,
+                source: APP_DB_SOURCE.to_string(),
+                sql: "SELECT count(*) FROM widgets".to_string(),
+                reason: "adoption of widgets".to_string(),
+                issue_uri: Some("cairn://p/p/7".to_string()),
+                validation: MeasureValidation::Pending,
+            },
+            "agent",
+        )
+        .await
+        .unwrap();
+        let failed = MeasureResult {
+            failed: true,
+            text: "no such table: widgets".to_string(),
+        };
+        let due_report = render_report(&measure, &failed, true);
+        for expected in [
+            UNSTAMPED_BUILD_CAUSE,
+            "ran without being validated against a build that contains p/7",
+            STAMPED_BOOT_SOURCE,
+        ] {
+            assert!(
+                due_report.contains(expected),
+                "{expected:?} in {due_report}"
+            );
+        }
+        assert!(!due_report.contains("waits"), "{due_report}");
+        let stamped_report = render_report(&measure, &failed, false);
+        assert!(
+            stamped_report.contains("validation was still pending")
+                && !stamped_report.contains(UNSTAMPED_BUILD_CAUSE),
+            "{stamped_report}"
+        );
+
+        for still_waiting in [&unstamped, &boot(OLDER)] {
+            let pass = validate_pending_measures(&orch, still_waiting, &Graph)
+                .await
+                .unwrap();
+            assert_eq!(pass.waiting, 1, "{pass:?}");
+            assert_eq!(listed(&orch).await.validation, MeasureValidation::Pending);
+        }
+        orch.db
+            .local
+            .execute("CREATE TABLE widgets(id INTEGER PRIMARY KEY)", ())
+            .await
+            .unwrap();
+        let pass = validate_pending_measures(&orch, &boot(CONTAINING), &Graph)
+            .await
+            .unwrap();
+        assert_eq!(pass.validated, 1, "{pass:?}");
+        assert_eq!(listed(&orch).await.validation, MeasureValidation::Validated);
     }
 
     #[test]

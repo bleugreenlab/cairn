@@ -2828,6 +2828,18 @@ mod rebuild {
         }
     }
 
+    #[test]
+    fn an_unstamped_wait_says_how_a_stamped_boot_comes_about_once() {
+        let clause = RebuildClause::new(
+            RebuildTarget::parse("cairn://p/cairn/6158").unwrap(),
+            "cairn",
+        );
+        let reply =
+            RebuildSubscribeOutcome::Waiting(RebuildWait::UnknownBootCommit).describe(&clause);
+        assert_eq!(reply.matches(&unstamped_build_wait()).count(), 1, "{reply}");
+        assert!(!reply.contains(".."), "{reply}");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn the_stored_clause_reads_back_and_renders_with_its_target() {
         let db = migrated_db().await;
