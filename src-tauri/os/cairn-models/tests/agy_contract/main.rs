@@ -1090,3 +1090,58 @@ fn acp_records_per_turn_prompt_usage() {
         Ok(())
     });
 }
+
+/// Supported lifecycle only: a fresh conversation receives an explicitly bounded
+/// prefix. Recall is observable evidence, not capture of Google's model input.
+#[test]
+fn replacement_cold_session_prefix() {
+    run(|contract| {
+        let residence = contract.residence(INSTRUCTIONS, false)?;
+        let a = format!("KEEP_{}", nonce());
+        let b = format!("DROP_{}", nonce());
+        let corrected = format!("CORRECTED_{}", nonce());
+        let mut old = contract.open(&residence, AgyStart::New)?;
+        let old_id = old.conversation_id.clone();
+        old.turn(&format!("Remember {a}. Reply with exactly {a}."), TURN)?
+            .response()?;
+        old.turn(&format!("Remember {b}. Reply with exactly {b}."), TURN)?
+            .response()?;
+        old.close();
+
+        // No resume or tip fork: neither can remove an abandoned suffix.
+        let safe = contract.residence(
+            &format!("{INSTRUCTIONS}\nRecorded prefix:\nUser: Remember {a}.\nAssistant: {a}."),
+            false,
+        )?;
+        let mut replacement = contract.open(&safe, AgyStart::New)?;
+        let replacement_id = replacement.conversation_id.clone();
+        expect(replacement_id != old_id, || {
+            "cold replacement reused old identity".into()
+        })?;
+        let turn = replacement.turn(
+            &format!("Remember {corrected}. List all KEEP_, DROP_, and CORRECTED_ tokens in this conversation. Do not invent tokens."),
+            TURN,
+        )?;
+        let answer = turn.response()?;
+        expect(
+            answer.contains(&a) && answer.contains(&corrected) && !answer.contains(&b),
+            || format!("cold prefix recall failed: {answer:?}"),
+        )?;
+        replacement.close();
+
+        let mut restarted = contract.open(
+            &safe,
+            AgyStart::Resume {
+                conversation_id: replacement_id,
+            },
+        )?;
+        let turn = restarted.turn("List the KEEP_, DROP_, and CORRECTED_ tokens in this conversation. Do not invent tokens.", TURN)?;
+        let answer = turn.response()?;
+        expect(
+            answer.contains(&a) && answer.contains(&corrected) && !answer.contains(&b),
+            || format!("cold replacement ordinary resume recall failed: {answer:?}"),
+        )?;
+        restarted.close();
+        Ok(())
+    });
+}

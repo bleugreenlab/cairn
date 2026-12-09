@@ -1,6 +1,7 @@
 //! The one writer to a live Codex thread: its turns, interrupts, and native goal.
 
 use crate::codex::app_server::AppServerClient;
+use crate::interface::rewind::{CodexHistoryMode, DeliveryReceipt, NativeRewind, ProviderPin};
 use crate::interface::session::{InterruptCause, ServerReply, SessionControl, SessionInput};
 use crate::wire::codex_app_server::errors::{
     active_turn_id_from_mismatch, is_no_active_turn_error,
@@ -40,6 +41,12 @@ pub struct CodexControl {
     current_turn_id: Arc<Mutex<Option<String>>>,
     /// What only the thread's first turn carries.
     opening: Opening,
+    /// The thread's history mode as its open reported it.
+    history_mode: CodexHistoryMode,
+    /// The turn the last `turn/start` this control sent answered with. Kept
+    /// apart from `current_turn_id`, which the reader clears when a turn
+    /// ends and other turns (a goal's) overwrite.
+    last_delivered_turn: Mutex<Option<String>>,
 }
 
 #[derive(Default)]
@@ -70,7 +77,36 @@ impl CodexControl {
             service_tier,
             current_turn_id,
             opening: Opening::default(),
+            history_mode: CodexHistoryMode::Unreported,
+            last_delivered_turn: Mutex::new(None),
         }
+    }
+
+    /// The history mode the thread's open reported, which a rewind
+    /// checkpoint records. A control never told it reports none, so its
+    /// deliveries are never rewound.
+    pub fn with_history_mode(mut self, history_mode: CodexHistoryMode) -> Self {
+        self.history_mode = history_mode;
+        self
+    }
+
+    /// Record the turn a `turn/start` response names as the one this
+    /// control delivered, and as the turn in flight. Never fails: the turn
+    /// has already started, and a failed send would be retried as a second
+    /// delivery.
+    fn record_started_turn(&self, response: &Value) -> Result<(), String> {
+        let turn_id = response
+            .get("turn")
+            .and_then(|turn| turn.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Ok(mut delivered) = self.last_delivered_turn.lock() {
+            *delivered = turn_id.clone();
+        }
+        if let (Some(turn_id), Ok(mut current)) = (turn_id, self.current_turn_id.lock()) {
+            *current = Some(turn_id);
+        }
+        Ok(())
     }
 
     /// What the first turn carries beyond its message: an output schema, and
@@ -225,16 +261,7 @@ impl CodexControl {
             params["serviceTier"] = serde_json::json!(tier);
         }
         let result = self.client.send_request("turn/start", params)?;
-        if let Some(turn_id) = result
-            .get("turn")
-            .and_then(|t| t.get("id"))
-            .and_then(|v| v.as_str())
-        {
-            if let Ok(mut guard) = self.current_turn_id.lock() {
-                *guard = Some(turn_id.to_string());
-            }
-        }
-        Ok(())
+        self.record_started_turn(&result)
     }
 
     /// Interrupt the turn this control has cached. With none cached it sends
@@ -327,14 +354,7 @@ impl SessionControl for CodexControl {
             params["outputSchema"] = super::params::codex_strict_output_schema(schema);
         }
         let response = self.client.send_request("turn/start", params)?;
-        if let Some(turn_id) = response
-            .get("turn")
-            .and_then(|turn| turn.get("id"))
-            .and_then(Value::as_str)
-        {
-            self.remember_turn_id(turn_id)?;
-        }
-        Ok(())
+        self.record_started_turn(&response)
     }
 
     fn send(&mut self, input: &SessionInput<'_>) -> Result<(), String> {
@@ -359,6 +379,39 @@ impl SessionControl for CodexControl {
 
     fn reply(&mut self, id: &Value, reply: ServerReply) -> Result<(), String> {
         self.client.reply(id, reply)
+    }
+
+    fn prepare_rewind(&mut self, rewind: &NativeRewind) -> Result<String, String> {
+        let before_turn = rewind
+            .codex_before_turn()
+            .ok_or("Codex control received another provider's rewind")?;
+        if rewind.conversation_id() != self.thread_id
+            || self.history_mode != CodexHistoryMode::Paginated
+        {
+            return Err("Codex rewind does not match this paginated conversation".into());
+        }
+        if let Some(turn_id) = self.cached_turn_id()? {
+            self.interrupt_exact_and_wait(&turn_id, InterruptCause::OperatorStop)?;
+        }
+        super::thread::apply_thread_revert(&self.client, &self.thread_id, before_turn)?;
+        *self
+            .last_delivered_turn
+            .lock()
+            .map_err(|error| error.to_string())? = None;
+        Ok(self.thread_id.clone())
+    }
+
+    fn delivery_receipt(&self) -> Option<DeliveryReceipt> {
+        let turn_id = self.last_delivered_turn.lock().ok()?.clone()?;
+        Some(DeliveryReceipt::Codex {
+            thread_id: self.thread_id.clone(),
+            turn_id,
+            history_mode: self.history_mode.clone(),
+            pin: self
+                .client
+                .server_version()
+                .map(|version| ProviderPin::new(version, crate::managed::codex::CODEX_INTEGRATION)),
+        })
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
@@ -401,6 +454,72 @@ mod tests {
         )
     }
 
+    fn replacement_rewind(thread: &str) -> NativeRewind {
+        use crate::interface::rewind::*;
+        let pin = ProviderPin::new("0.174.0", 1);
+        let checkpoint = BoundCheckpoint {
+            delivery_id: "delivery".into(),
+            checkpoint: ProviderCheckpoint::Codex {
+                pin: pin.clone(),
+                thread_id: thread.into(),
+                delivered_turn_id: "turn-b".into(),
+                history_mode: CodexHistoryMode::Paginated,
+            },
+        };
+        let evidence = BoundaryEvidence {
+            delivery_id: "delivery".into(),
+            position: DeliveryPosition::TurnOpening,
+            preceding_exchange: ExchangeOutcome::Completed,
+            excluded_exchange: ExchangeOutcome::Completed,
+            tool_free: true,
+            source_complete: true,
+        };
+        let live = LiveConversation {
+            provider: RewindProvider::Codex,
+            conversation_id: Some(thread.into()),
+            pin: Some(pin),
+        };
+        let RewindSelection::Native(rewind) = select_rewind(Some(&checkpoint), &evidence, &live)
+        else {
+            panic!("verified tool-free boundary");
+        };
+        rewind
+    }
+
+    #[test]
+    fn live_replacement_preparation_reverts_only_its_verified_idle_thread() {
+        let (control, requests, _) = scripted_stdin(
+            None,
+            vec![Ok(json!({"result": {
+                "thread":{"id":"thread-1","forkedFromId":null,"historyMode":"paginated"}
+            }}))],
+        );
+        let mut control = control.with_history_mode(CodexHistoryMode::Paginated);
+        let rewind = replacement_rewind("thread-1");
+        assert_eq!(control.prepare_rewind(&rewind).unwrap(), "thread-1");
+        let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["method"], "thread/revert");
+        assert_eq!(
+            sent[0]["params"],
+            json!({"threadId":"thread-1","beforeTurnId":"turn-b"})
+        );
+        assert!(control.delivery_receipt().is_none());
+    }
+
+    #[test]
+    fn live_replacement_preparation_rejects_unbound_control_without_rpc() {
+        let (mut control, requests, _) = scripted_stdin(None, vec![]);
+        assert!(control
+            .prepare_rewind(&replacement_rewind("thread-1"))
+            .is_err());
+        let mut control = control.with_history_mode(CodexHistoryMode::Paginated);
+        assert!(control
+            .prepare_rewind(&replacement_rewind("other-thread"))
+            .is_err());
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
     fn request_turn_ids(requests: &Arc<Mutex<Vec<Value>>>) -> Vec<String> {
         requests
             .lock()
@@ -418,6 +537,55 @@ mod tests {
                     .to_string()
             })
             .collect()
+    }
+
+    /// The receipt names the turn `turn/start` answered for the latest
+    /// delivery, even after the reader cleared the in-flight slot, and a
+    /// control never told its thread's history mode reports it unreported.
+    #[test]
+    fn the_delivery_receipt_names_the_turn_start_answer() {
+        let (control, _, current_turn_id) = scripted_stdin(
+            None,
+            vec![
+                Ok(json!({ "result": { "turn": { "id": "turn-a" } } })),
+                Ok(json!({ "result": { "turn": { "id": "turn-b" } } })),
+            ],
+        );
+        let mut control = control.with_history_mode(CodexHistoryMode::Paginated);
+        assert_eq!(control.delivery_receipt(), None);
+        control
+            .open_turn(
+                &MessageContent::text("first"),
+                crate::interface::session::InputAuthor::Operator,
+            )
+            .unwrap();
+        *current_turn_id.lock().unwrap() = None;
+        control.send_turn(&MessageContent::text("second")).unwrap();
+        *current_turn_id.lock().unwrap() = None;
+        assert_eq!(
+            control.delivery_receipt(),
+            Some(DeliveryReceipt::Codex {
+                thread_id: "thread-1".to_string(),
+                turn_id: "turn-b".to_string(),
+                history_mode: CodexHistoryMode::Paginated,
+                // The scripted server was never initialized, so it named no
+                // release.
+                pin: None,
+            })
+        );
+
+        let (untold, _, _) = scripted_stdin(
+            None,
+            vec![Ok(json!({ "result": { "turn": { "id": "turn-a" } } }))],
+        );
+        untold.send_turn(&MessageContent::text("only")).unwrap();
+        assert!(matches!(
+            untold.delivery_receipt(),
+            Some(DeliveryReceipt::Codex {
+                history_mode: CodexHistoryMode::Unreported,
+                ..
+            })
+        ));
     }
 
     #[test]

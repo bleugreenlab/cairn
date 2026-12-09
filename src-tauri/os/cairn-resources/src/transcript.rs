@@ -14,7 +14,7 @@ use cairn_models::continuation::{
 use serde::Serialize;
 
 use cairn_core::internal::storage::events::history::{
-    gather_hot_page, sort_chat_order, EventFilter, HistoryReader, HistoryRow, HotPage, HotRow,
+    gather_hot_page, EventFilter, HistoryReader, HistoryRow, HotPage, HotRow,
 };
 use cairn_core::internal::storage::RowExt;
 
@@ -192,78 +192,28 @@ pub(super) async fn load_job_events_ordered(
     db: &cairn_core::internal::storage::LocalDb,
     job_id: &str,
 ) -> cairn_core::internal::storage::DbResult<Vec<EventRow>> {
-    #[cfg(test)]
-    let page_rows = PAGE_ROWS_OVERRIDE
-        .try_with(|rows| *rows)
-        .unwrap_or(cairn_core::internal::storage::RECONSTRUCT_BATCH_ROWS);
-    #[cfg(not(test))]
-    let page_rows = cairn_core::internal::storage::RECONSTRUCT_BATCH_ROWS;
-    load_job_events_paged(db, job_id, page_rows, &mut || {}).await
+    load_job_events_with_mode(
+        db,
+        job_id,
+        cairn_core::transcripts::history::HistoryMode::Active,
+    )
+    .await
 }
 
-#[cfg(test)]
-tokio::task_local! {
-    /// The page size [`load_job_events_ordered`] uses inside a scope, so a
-    /// caller's whole output can be compared paged small and unpaged.
-    pub(super) static PAGE_ROWS_OVERRIDE: usize;
-}
-
-/// [`load_job_events_ordered`] with the page size and an observer called after
-/// each page, so tests can page small and check what is held between pages.
-async fn load_job_events_paged(
+pub(super) async fn load_job_events_with_mode(
     db: &cairn_core::internal::storage::LocalDb,
     job_id: &str,
-    page_rows: usize,
-    after_page: &mut (dyn FnMut() + Send),
+    mode: cairn_core::transcripts::history::HistoryMode,
 ) -> cairn_core::internal::storage::DbResult<Vec<EventRow>> {
-    let job = job_id.to_string();
-    let ordered_run_ids: Vec<String> = db
-        .read(move |conn| {
-            Box::pin(async move {
-                let mut rows = conn.query(JOB_RUNS, (job.as_str(),)).await?;
-                let mut ids = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    if let Ok(run_id) = row.text(0) {
-                        ids.push(run_id);
-                    }
-                }
-                Ok(ids)
-            })
-        })
-        .await?;
-
-    let mut reader = HistoryReader::new(db);
-    reader.prime_runs(&ordered_run_ids).await?;
-    let page_limit = page_rows.max(1);
-    let mut ordered = Vec::new();
-    for run_id in ordered_run_ids {
-        let mut run_events: Vec<HistoryRow> = Vec::new();
-        let mut after_rowid = i64::MIN;
-        loop {
-            let page = reader
-                .run_events_page(&run_id, after_rowid, page_limit, EventFilter::default())
-                .await?;
-            let Some(last_rowid) = page.last_rowid else {
-                break;
-            };
-            after_rowid = last_rowid;
-            let exhausted = page.fetched < page_limit;
-            run_events.extend(page.rows);
-            after_page();
-            if exhausted {
-                break;
-            }
-        }
-        // `(created_at, rowid)` is unique, so this is exactly the order the
-        // single unpaged `ORDER BY created_at, rowid` produced.
-        sort_chat_order(&mut run_events);
-        ordered.extend(run_events.into_iter().map(|row| EventRow::from(row.event)));
-    }
-    Ok(ordered)
+    Ok(
+        cairn_core::transcripts::history::load_job_history(db, job_id, mode)
+            .await?
+            .into_iter()
+            .map(EventRow::from)
+            .collect(),
+    )
 }
 
-pub(super) const JOB_RUNS: &str =
-    "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at ASC, rowid ASC";
 pub(super) const NTH_JOB_RUN: &str =
     "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at ASC, rowid ASC LIMIT 1 OFFSET ?2";
 
@@ -274,36 +224,65 @@ fn turn_rows_sql() -> String {
     )
 }
 
+/// What a turn read takes from its resolving read's snapshot.
+pub(super) enum TurnGather {
+    /// No installed edit: the turn's stored rows are its active rows. `None`
+    /// leaves source selection to the reader after release (a packed database).
+    Stored(Option<HotPage>),
+    /// The job has an installed edit, so only the canonical projection of the
+    /// whole job can say which of the turn's rows are active.
+    Edited,
+}
+
 /// Gather inside an existing resolving read, never reconstruct under its hold.
-/// A potentially packed database leaves source selection to the reader after release.
 pub(super) async fn gather_turn_rows(
     conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
     turn_id: &str,
     hot_only: bool,
-) -> Result<Option<HotPage>, String> {
+) -> Result<TurnGather, String> {
+    let edited = !cairn_db::storage::message_replacements::installed_history_conn(conn, job_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_empty();
+    if edited {
+        return Ok(TurnGather::Edited);
+    }
     if !hot_only {
-        return Ok(None);
+        return Ok(TurnGather::Stored(None));
     }
     gather_hot_page(conn, &turn_rows_sql(), vec![turn_id.to_string().into()])
         .await
-        .map(Some)
+        .map(|page| TurnGather::Stored(Some(page)))
         .map_err(|error| error.to_string())
 }
 
+/// A focused turn's active rows. A job with an installed edit selects them from
+/// canonical active history, never from raw turn storage: a retained turn may
+/// also hold an abandoned response suffix, and the correction and its notices
+/// belong to the new turn. That load rechecks the journal, so an edit installed
+/// after the resolving read fails it rather than showing a stale turn.
 pub(super) async fn finish_turn_rows(
     db: &cairn_core::internal::storage::LocalDb,
+    job_id: &str,
     turn_id: &str,
-    hot: Option<HotPage>,
+    gathered: TurnGather,
 ) -> Result<Vec<EventRow>, String> {
-    match hot {
-        Some(page) => Ok(page
+    match gathered {
+        TurnGather::Stored(Some(page)) => Ok(page
             .reconstruct(db, EventFilter::default())
             .await
             .rows
             .into_iter()
             .map(|row| EventRow::from(row.event))
             .collect()),
-        None => turn_event_rows(db, turn_id).await,
+        TurnGather::Stored(None) => turn_event_rows(db, turn_id).await,
+        TurnGather::Edited => Ok(load_job_events_ordered(db, job_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|event| event.turn_id.as_deref() == Some(turn_id))
+            .collect()),
     }
 }
 
@@ -329,7 +308,7 @@ pub(super) async fn gather_single_event(
 /// A turn's events in sequence order, reconstructed. Takes `db` rather than a
 /// connection because the read takes its own short reads and may fetch from the
 /// content store, neither of which may happen inside the caller's read.
-pub(super) async fn turn_event_rows(
+async fn turn_event_rows(
     db: &cairn_core::internal::storage::LocalDb,
     turn_id: &str,
 ) -> Result<Vec<EventRow>, String> {
@@ -409,7 +388,9 @@ pub(super) async fn render_single_event(
     if event.event_type == "assistant" {
         append_recorded_write_reports(db, run_id, &event.data, &mut rendered).await;
     }
-    Ok(rendered)
+    Ok(format!(
+        "Audit transcript event (immutable history; may include superseded content).\n\n{rendered}"
+    ))
 }
 
 /// The report each `write` call in an assistant event recorded in the write
@@ -1579,6 +1560,172 @@ pub(super) fn grep_transcript_content(
     })
 }
 
+/// An exclusive source coordinate, not a rendered turn or timestamp window.
+/// Queued messages have individual events (item zero). Attention deliveries
+/// retain ordered individual payloads in `raw.delivery_items`; their ordinal
+/// addresses that array without splitting or inspecting joined message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventItemBoundary<'a> {
+    pub event_id: &'a str,
+    pub item_ordinal: usize,
+}
+
+/// Reconstruct only the source strictly before `boundary`.
+///
+/// The caller supplies complete, reconstructed active history in canonical
+/// source order, including the boundary event. Preserve that order across
+/// session rotations and tied timestamps; sorting by turn sequence or time
+/// here would change the delivery coordinate. Never pass a cached digest or a
+/// seed in place of its source history. The reconstruction map must come from
+/// the canonical history reader's typed reporting path, not inferred from
+/// payload text; missing archives can otherwise appear as successful stubs.
+///
+/// Selection precedes both grouping and result collection, so a later result
+/// cannot leak backward into a retained tool call. The returned transcript can
+/// use the normal full-fidelity reseed renderer and framing. The corrected
+/// message is deliberately absent and must be delivered separately.
+///
+/// Missing/duplicate identities, unavailable source payloads, and unsupported
+/// item coordinates fail rather than falling back to contaminated tip history.
+pub fn transcript_prefix_before(
+    events: &[cairn_core::models::Event],
+    reconstruction: &HashMap<String, cairn_db::storage::events::Reconstruction>,
+    boundary: EventItemBoundary<'_>,
+    base_uri: &str,
+    turn_sequences: &HashMap<String, i32>,
+) -> Result<Transcript, String> {
+    let rows = prefix_rows_before(events, reconstruction, boundary)?;
+    Ok(transcript_from_rows(&rows, base_uri, turn_sequences))
+}
+
+/// The canonical exclusive source cut, shared by node and thread reseeding.
+/// Returns only independently sourced retained items, before grouping/pairing.
+pub(crate) fn prefix_rows_before(
+    events: &[cairn_core::models::Event],
+    reconstruction: &HashMap<String, cairn_db::storage::events::Reconstruction>,
+    boundary: EventItemBoundary<'_>,
+) -> Result<Vec<EventRow>, String> {
+    source_rows(events, reconstruction, Some(boundary))
+}
+
+/// Every row of complete source history, under the same identity,
+/// reconstruction and item-sourcing proofs as [`prefix_rows_before`].
+pub(crate) fn source_rows_through_end(
+    events: &[cairn_core::models::Event],
+    reconstruction: &HashMap<String, cairn_db::storage::events::Reconstruction>,
+) -> Result<Vec<EventRow>, String> {
+    source_rows(events, reconstruction, None)
+}
+
+fn source_rows(
+    events: &[cairn_core::models::Event],
+    reconstruction: &HashMap<String, cairn_db::storage::events::Reconstruction>,
+    boundary: Option<EventItemBoundary<'_>>,
+) -> Result<Vec<EventRow>, String> {
+    let mut seen = HashSet::new();
+    let mut cut = None;
+    for (index, event) in events.iter().enumerate() {
+        if event.id.is_empty() || !seen.insert(event.id.as_str()) {
+            return Err(
+                "exact prefix source contains missing or ambiguous event identities".into(),
+            );
+        }
+        if boundary.is_some_and(|boundary| event.id == boundary.event_id) {
+            cut = Some(index);
+        }
+    }
+    let (cut, item_ordinal) = match boundary {
+        Some(boundary) => (
+            cut.ok_or("exact prefix boundary event is absent from source history")?,
+            boundary.item_ordinal,
+        ),
+        None => (events.len(), 0),
+    };
+    for event in events.iter().take(cut + usize::from(item_ordinal > 0)) {
+        use cairn_db::storage::events::Reconstruction;
+        if !matches!(
+            reconstruction.get(&event.id),
+            Some(
+                Reconstruction::Stored | Reconstruction::Restored | Reconstruction::RestoredLegacy
+            )
+        ) {
+            return Err("exact prefix source lacks verified complete reconstruction".into());
+        }
+    }
+    let mut rows = Vec::with_capacity(cut);
+    for event in &events[..cut] {
+        rows.extend(prefix_source_rows(event, None)?);
+    }
+    if item_ordinal > 0 {
+        rows.extend(prefix_source_rows(&events[cut], Some(item_ordinal))?);
+    }
+    Ok(rows)
+}
+
+/// Expand only independently persisted source items. Never retain the joined
+/// carrier content when selecting part of a delivery: it includes the suffix.
+fn prefix_source_rows(
+    event: &cairn_core::models::Event,
+    before_item: Option<usize>,
+) -> Result<Vec<EventRow>, String> {
+    let data: serde_json::Value = serde_json::from_str(&event.data)
+        .map_err(|_| "exact prefix source payload could not be decoded")?;
+    if !data.is_object() || data.get("_archived").is_some() {
+        return Err("exact prefix source payload has not been reconstructed".into());
+    }
+    let items = data.pointer("/raw/delivery_items");
+    let Some(items) = items else {
+        if before_item.is_some() {
+            return Err("exact prefix item boundary lacks individually sourced payloads".into());
+        }
+        let mut row = EventRow::from(event.clone());
+        // Older complete carriers are safe before the cut; preserve their full
+        // payload, but never try to split their joined resolved text.
+        if matches!(
+            row.event_type.as_str(),
+            "attention:briefing" | "attention:delivery" | "system:message"
+        ) {
+            row.event_type = "source:message".into();
+        }
+        return Ok(vec![row]);
+    };
+    let items = items
+        .as_array()
+        .ok_or("exact prefix delivery items are malformed")?;
+    if items.is_empty() || before_item.is_some_and(|cut| cut >= items.len()) {
+        return Err("exact prefix item boundary is absent from delivery source".into());
+    }
+    if let Some(ids) = data.pointer("/raw/attention_push_ids") {
+        if ids.as_array().is_none_or(|ids| ids.len() != items.len()) {
+            return Err("exact prefix delivery item coordinates are ambiguous".into());
+        }
+    }
+    items
+        .iter()
+        .take(before_item.unwrap_or(items.len()))
+        .map(|item| {
+            let kind = item
+                .get("event_type")
+                .and_then(|value| value.as_str())
+                .filter(|kind| matches!(*kind, "user" | "system:message"))
+                .ok_or("exact prefix delivery item has no source kind")?;
+            let content = item
+                .get("content")
+                .and_then(|value| value.as_str())
+                .ok_or("exact prefix delivery item has no source content")?;
+            let mut row = EventRow::from(event.clone());
+            row.event_type = if kind == "system:message" {
+                "source:message"
+            } else {
+                kind
+            }
+            .into();
+            row.data = serde_json::json!({"content": content}).to_string();
+            Ok(row)
+        })
+        .collect()
+}
+
 /// Cairn's stored events as the facet's neutral [`Transcript`]: one turn per
 /// [`group_turn_blocks`] block, including a block whose events all render
 /// nothing, so a turn's position stays the `/chat?offset=` coordinate.
@@ -1653,6 +1800,10 @@ fn entries_for_event(
         })]
     };
     match event.event_type.as_str() {
+        "source:message" => {
+            let content = content_of(&data);
+            marker(None, Some(content.to_string()), Some(content.to_string()))
+        }
         "user" => match content_of(&data) {
             "" => Vec::new(),
             content => vec![Entry::User(content.to_string())],
@@ -2085,12 +2236,11 @@ mod tests {
         }
     }
 
-    /// Three runs whose ids sort differently from their creation order, one
-    /// run several pages long with `created_at` running against insertion
-    /// order and with ties, a git-coordinate read, a zstd row, and a
-    /// quarantined row. The fixture's git repositories live as long as the
-    /// returned guard.
-    async fn paged_transcript_fixture() -> (
+    /// Three runs whose ids sort differently from their creation order, with
+    /// timestamps running against insertion order and ties, a git-coordinate
+    /// read, a zstd row, and a quarantined row. The fixture's git repositories
+    /// live as long as the returned guard.
+    async fn canonical_transcript_fixture() -> (
         LocalDb,
         cairn_core::internal::storage::events::reconstruct_fixture::Fixture,
     ) {
@@ -2211,161 +2361,41 @@ mod tests {
         (db, fx)
     }
 
-    fn comparable(rows: &[EventRow]) -> Vec<(String, i32, String, String, i64)> {
-        rows.iter()
-            .map(|row| {
-                (
-                    row.run_id.clone(),
-                    row.sequence,
-                    row.event_type.clone(),
-                    row.data.clone(),
-                    row.created_at,
-                )
-            })
-            .collect()
-    }
-
     #[tokio::test]
-    async fn a_paged_load_is_row_for_row_the_unpaged_load_and_holds_nothing_between_pages() {
+    async fn canonical_job_source_preserves_order_archives_and_quarantine() {
         use cairn_core::internal::storage::quarantine::{
             quarantine, QuarantineSet, TRANSCRIPT_EVENT_SINK,
         };
-        let (db, _fx) = paged_transcript_fixture().await;
-        let source = std::path::Path::new("paged-transcript-quarantine-source");
+        let (db, _fx) = canonical_transcript_fixture().await;
+        let source = std::path::Path::new("canonical-transcript-quarantine-source");
         quarantine().install_for(
             source,
             QuarantineSet::from_entries([(
                 TRANSCRIPT_EVENT_SINK.to_string(),
                 "r-secret".to_string(),
-                "incident-paged".to_string(),
+                "incident-source".to_string(),
             )]),
         );
-
-        let mut live_between_pages = Vec::new();
-        let paged = {
-            let db = &db;
-            let live = &mut live_between_pages;
-            load_job_events_paged(db, "job", 3, &mut || live.push(db.live_connections()))
-                .await
-                .unwrap()
-        };
-        let unpaged = load_job_events_paged(&db, "job", usize::MAX, &mut || {})
-            .await
-            .unwrap();
+        let rows = load_job_events_ordered(&db, "job").await.unwrap();
         quarantine().install_for(source, QuarantineSet::default());
-
-        assert_eq!(comparable(&paged), comparable(&unpaged));
-        assert_eq!(paged.len(), 15);
-
-        // Runs in creation order, not id order.
-        let runs: Vec<&str> = paged.iter().map(|row| row.run_id.as_str()).collect();
+        assert_eq!(rows.len(), 15);
+        assert_eq!(db.live_connections(), 0);
+        let runs: Vec<&str> = rows.iter().map(|row| row.run_id.as_str()).collect();
         assert_eq!(&runs[..3], ["run"; 3]);
         assert_eq!(&runs[3..13], ["run-c"; 10]);
         assert_eq!(&runs[13..], ["run-a"; 2]);
-        // Within a run, (created_at, rowid): the read was inserted second but
-        // created first, and run-c's ties keep insertion order.
-        assert!(paged[0].data.contains("ALPHA"), "{}", paged[0].data);
-        assert!(!paged[0]
+        assert!(rows[0].data.contains("ALPHA"));
+        assert!(!rows[0]
             .data
             .contains(cairn_core::internal::storage::events::reconstruct::STUB_PREFIX));
-        assert!(
-            paged[1].data.contains("from the archive"),
-            "{}",
-            paged[1].data
-        );
-        assert!(
-            !paged[2].data.contains("sk-paged-secret"),
-            "{}",
-            paged[2].data
-        );
-        let run_c: Vec<String> = paged[3..13].iter().map(|row| row.data.clone()).collect();
+        assert!(rows[1].data.contains("from the archive"));
+        assert!(!rows[2].data.contains("sk-paged-secret"));
+        let run_c: Vec<String> = rows[3..13].iter().map(|row| row.data.clone()).collect();
         let expected: Vec<String> = [8, 9, 6, 7, 4, 5, 2, 3, 0, 1]
             .iter()
             .map(|index| format!("{{\"content\":\"run-c event {index}\"}}"))
             .collect();
         assert_eq!(run_c, expected);
-
-        assert!(
-            live_between_pages.len() >= 6,
-            "run of 3, run of 10 and run of 2 at three rows a page: {live_between_pages:?}"
-        );
-        assert!(
-            live_between_pages.iter().all(|live| *live == 0),
-            "a connection outlived its page: {live_between_pages:?}"
-        );
-    }
-
-    /// A read that fails partway fails the load: no caller is handed the pages
-    /// before the failure as if they were the whole history.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_read_that_fails_partway_fails_the_load_instead_of_truncating_it() {
-        let (db, _fx) = paged_transcript_fixture().await;
-        let mut pages = 0;
-        let failed = {
-            let db = &db;
-            let pages = &mut pages;
-            load_job_events_paged(db, "job", 3, &mut || {
-                *pages += 1;
-                if *pages == 2 {
-                    // Break every later page read. No connection is held
-                    // between pages, so the schema change lands at once.
-                    cairn_platform::runtime_regions::hand_off_and_block(|| {
-                        tokio::runtime::Handle::current().block_on(async {
-                            db.exclusive(|conn| {
-                                Box::pin(async move {
-                                    conn.execute("ALTER TABLE events RENAME TO events_gone", ())
-                                        .await?;
-                                    Ok(())
-                                })
-                            })
-                            .await
-                            .unwrap();
-                        })
-                    });
-                }
-            })
-            .await
-        };
-        assert!(
-            failed.is_err(),
-            "a load whose later pages failed returned {} rows as the whole history",
-            failed.map(|rows| rows.len()).unwrap_or_default()
-        );
-    }
-
-    #[tokio::test]
-    async fn hot_job_transcript_keeps_main_one_runlist_plus_pages_cost() {
-        use cairn_core::internal::storage::history_pack::testing::{
-            publish_for_test, seed_fixture_execution,
-        };
-        let db = cairn_core::internal::storage::migrated_test_db("core-job-hot-cost").await;
-        seed_fixture_execution(&db, "core-job-hot-cost").await;
-        // Coordinate/blob resolution has its own inherited SQL cost; this pin
-        // isolates the transcript's run list and event-selection statements.
-        db.execute(
-            "UPDATE events SET storage_mode = 'full' WHERE storage_mode = 'gitcoord'",
-            (),
-        )
-        .await
-        .unwrap();
-        for cataloged in [false, true] {
-            if cataloged {
-                publish_for_test(&db, "exec-1").await;
-            }
-            let before = (db.read_statement_count(), db.read_checkout_count());
-            let events = load_job_events_paged(&db, "job-1", 512, &mut || {})
-                .await
-                .unwrap();
-            assert_eq!(events.len(), 8);
-            assert_eq!(
-                (
-                    db.read_statement_count() - before.0,
-                    db.read_checkout_count() - before.1
-                ),
-                (3, 3),
-                "one run list plus one page per run; cataloged={cataloged}"
-            );
-        }
     }
 
     #[tokio::test]
@@ -2428,7 +2458,6 @@ mod tests {
     async fn core_transcript_runlist_plans_stay_job_indexed() {
         let db = cairn_core::internal::storage::migrated_test_db("core-runlist-plans").await;
         for (sql, binds) in [
-            (JOB_RUNS, vec!["job".into()]),
             (NTH_JOB_RUN, vec!["job".into(), 255i64.into()]),
             (FIRST_JOB_SESSION, vec!["job".into()]),
             (TASK_RUN_SESSIONS, vec!["job".into()]),
@@ -2596,6 +2625,569 @@ mod tests {
             data: data.to_string(),
             turn_id: Some(turn.to_string()),
             created_at: 1_700_000_000 + seq as i64,
+        }
+    }
+
+    async fn assert_turn_view_does_not_restore_abandoned_suffix(db: &LocalDb, tied: &str) {
+        use cairn_core::transcripts::history::{load_job_history, HistoryMode};
+        db.execute_script(
+            "INSERT INTO sessions(id,job_id,status,parent_session_id,created_at,updated_at)
+             VALUES ('sess-3','job-1','active','sess-2',30,30);
+             INSERT INTO runs(id,project_id,job_id,session_id,status,created_at,updated_at)
+             VALUES ('run-3','p','job-1','sess-3','exited',30,30);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,created_at,updated_at)
+             VALUES ('turn-3','sess-3','run-3','job-1',1,'complete',30,30);
+             INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+             VALUES ('corrected','run-3','sess-3','turn-3',1,30,'user','{\"content\":\"corrected\"}',30);"
+        ).await.unwrap();
+        let audit = load_job_history(db, "job-1", HistoryMode::Audit)
+            .await
+            .unwrap();
+        let cut = audit.iter().position(|event| event.id == tied).unwrap();
+        let suffix: Vec<&str> = audit[cut..]
+            .iter()
+            .filter(|event| event.id != "corrected")
+            .map(|event| event.id.as_str())
+            .collect();
+        db.execute(
+            "INSERT INTO message_replacements
+             (id,job_id,idempotency_key,request_payload,expected_history_revision,send_generation,
+              target_delivery_id,target_revision,captured_turn_id,old_session_id,replacement_payload,
+              cut_event_id,cut_item_ordinal,abandoned_event_ids,stage,new_session_id,new_turn_id,
+              replacement_event_id,installed_revision,created_at,continuation,new_run_id)
+             VALUES ('op','job-1','key','{}',0,0,'delivery',0,'turn-1','sess-1','{}',
+                     ?1,0,?2,'installed','sess-3','turn-3','corrected',1,30,?3,'run-3')",
+            params![
+                tied,
+                serde_json::to_string(&suffix).unwrap(),
+                serde_json::json!({"kind":"cold","reason":"fixture","seed":""}).to_string(),
+            ],
+        ).await.unwrap();
+        let gathered = db
+            .read(|conn| {
+                Box::pin(async move { Ok(gather_turn_rows(conn, "job-1", "turn-1", true).await) })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(gathered, TurnGather::Edited));
+        let rows = finish_turn_rows(db, "job-1", "turn-1", gathered)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].data, audit[0].data);
+        assert!(turn_event_rows(db, "turn-1").await.unwrap().len() > rows.len());
+        // Single-event detail stays the labelled audit view of the physical row.
+        let abandoned = &audit[cut];
+        let detail = render_single_event(db, &abandoned.run_id, abandoned.sequence, Ok(None))
+            .await
+            .unwrap();
+        assert!(detail.starts_with("Audit transcript event"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn exact_prefix_excludes_spanning_stream_with_archived_rowid_parity() {
+        use cairn_core::internal::storage::history_pack::testing::{
+            evict_all, publish_for_test, seed_fixture_execution,
+        };
+        use cairn_core::transcripts::history::{load_job_history_reporting, HistoryMode};
+        let db = cairn_core::internal::storage::migrated_test_db("stream-prefix-parity").await;
+        let fixture = seed_fixture_execution(&db, "other-job-history").await;
+        assert_turn_view_does_not_restore_abandoned_suffix(&db, &fixture.tied).await;
+        db.execute_script(
+            "INSERT INTO jobs(id,execution_id,project_id,status,current_session_id,created_at,updated_at)
+             VALUES ('stream-job','exec-1','p','complete','stream-session',30,30);
+             INSERT INTO sessions(id,job_id,status,created_at,updated_at)
+             VALUES ('stream-session','stream-job','active',30,30);
+             INSERT INTO runs(id,project_id,job_id,session_id,status,created_at,updated_at)
+             VALUES ('stream-run','p','stream-job','stream-session','exited',30,30);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,created_at,updated_at)
+             VALUES ('stream-turn','stream-session','stream-run','stream-job',1,'complete',30,30);"
+        ).await.unwrap();
+        // Physical insertion follows delivery, while the stream retains its
+        // earlier reservation and creation time. No timestamps decide the cut.
+        for (id, sequence, created_at, kind, body) in [
+            (
+                "safe-user",
+                0,
+                30,
+                "user",
+                serde_json::json!({"content":"SAFE_PREFIX"}),
+            ),
+            (
+                "safe-call",
+                1,
+                30,
+                "assistant",
+                serde_json::json!({
+                    "toolUses":[{"id":"pending","name":"read","input":{"paths":["file:safe"]}}]
+                }),
+            ),
+            (
+                "stream-target",
+                3,
+                32,
+                "user",
+                serde_json::json!({"content":"TARGET_CANARY"}),
+            ),
+            (
+                "spanning",
+                2,
+                31,
+                "assistant",
+                serde_json::json!({
+                    "content":"PRE_STEER_CANARY POST_STEER_CANARY",
+                    "toolUses":[{"id":"abandoned","name":"run","input":{"commands":[{"command":"effect"}]}}]
+                }),
+            ),
+            (
+                "post-result",
+                4,
+                32,
+                "tool_result",
+                serde_json::json!({
+                    "toolUseId":"pending","toolResult":"POST_RESULT_CANARY"
+                }),
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+                 VALUES (?1,'stream-run','stream-session','stream-turn',?2,?3,?4,?5,?3)",
+                params![id, sequence, created_at, kind, body.to_string()],
+            ).await.unwrap();
+        }
+        let hot = load_job_history_reporting(&db, "stream-job", HistoryMode::Active)
+            .await
+            .unwrap();
+        assert!(hot.source_rowids["spanning"] > hot.source_rowids["stream-target"]);
+        let boundary = hot
+            .conservative_context_boundary("stream-target", 0)
+            .unwrap();
+        assert_eq!(boundary, ("spanning".into(), 0));
+        // A completed earlier call is not mistaken for a crossing aggregate.
+        assert_eq!(
+            hot.conservative_context_boundary("safe-user", 0).unwrap(),
+            ("safe-user".into(), 0)
+        );
+        let seed = |history: &cairn_core::transcripts::history::LoadedJobHistory| {
+            let (id, ordinal) = history
+                .conservative_context_boundary("stream-target", 0)
+                .unwrap();
+            let transcript = transcript_prefix_before(
+                &history.events,
+                &history.reconstruction,
+                EventItemBoundary {
+                    event_id: &id,
+                    item_ordinal: ordinal as usize,
+                },
+                "cairn:~/chat",
+                &HashMap::new(),
+            )
+            .unwrap();
+            let pending = transcript
+                .turns
+                .iter()
+                .flat_map(|turn| &turn.entries)
+                .find_map(|entry| match entry {
+                    Entry::Tool(call) => Some(call),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(pending.id, "pending");
+            assert!(pending.outcome.is_none());
+            continuation::render_digest(
+                &transcript,
+                cairn_tool_renderers(),
+                cairn_core::internal::clock::host(),
+                &DigestOptions {
+                    unabridged: true,
+                    inline_diffs: true,
+                    ..DigestOptions::default()
+                },
+            )
+        };
+        let hot_seed = seed(&hot);
+        assert!(hot_seed.contains("SAFE_PREFIX"));
+        for canary in [
+            "PRE_STEER_CANARY",
+            "POST_STEER_CANARY",
+            "TARGET_CANARY",
+            "POST_RESULT_CANARY",
+            "effect",
+        ] {
+            assert!(!hot_seed.contains(canary), "{canary} entered the seed");
+        }
+        publish_for_test(&db, "exec-1").await;
+        evict_all(&db).await;
+        let archived = load_job_history_reporting(&db, "stream-job", HistoryMode::Active)
+            .await
+            .unwrap();
+        assert_eq!(archived.source_rowids, hot.source_rowids);
+        assert_eq!(
+            archived
+                .conservative_context_boundary("stream-target", 0)
+                .unwrap(),
+            boundary
+        );
+        assert_eq!(seed(&archived), hot_seed);
+        // Fail visibly rather than assuming missing provenance means pre-cut.
+        let mut missing = archived;
+        missing.source_rowids.remove("safe-call");
+        assert!(missing
+            .conservative_context_boundary("stream-target", 0)
+            .is_err());
+        assert!(missing.conservative_context_boundary("absent", 0).is_err());
+        assert!(missing
+            .conservative_context_boundary("stream-target", -1)
+            .is_err());
+        missing.events.push(missing.events[0].clone());
+        assert!(missing
+            .conservative_context_boundary("stream-target", 0)
+            .is_err());
+    }
+
+    fn prefix_from_stored(
+        events: &[cairn_core::models::Event],
+        boundary: EventItemBoundary<'_>,
+        base_uri: &str,
+        turns: &HashMap<String, i32>,
+    ) -> Result<Transcript, String> {
+        let status = events
+            .iter()
+            .map(|event| {
+                (
+                    event.id.clone(),
+                    cairn_db::storage::events::Reconstruction::Stored,
+                )
+            })
+            .collect();
+        transcript_prefix_before(events, &status, boundary, base_uri, turns)
+    }
+
+    #[test]
+    fn exact_prefix_requires_complete_typed_reconstruction() {
+        use cairn_db::storage::events::Reconstruction;
+        let events = vec![
+            prefix_event(
+                "prefix",
+                "user",
+                serde_json::json!({"content":"valid-looking stub"}),
+            ),
+            prefix_event("cut", "user", serde_json::json!({"content":"excluded"})),
+        ];
+        let boundary = EventItemBoundary {
+            event_id: "cut",
+            item_ordinal: 0,
+        };
+        assert!(
+            transcript_prefix_before(&events, &HashMap::new(), boundary, "", &HashMap::new())
+                .is_err()
+        );
+        for status in [
+            Reconstruction::Unverified,
+            Reconstruction::Degraded,
+            Reconstruction::Undecodable,
+            Reconstruction::Withheld,
+        ] {
+            let statuses = HashMap::from([("prefix".into(), status)]);
+            assert!(
+                transcript_prefix_before(&events, &statuses, boundary, "", &HashMap::new())
+                    .is_err()
+            );
+        }
+        for status in [
+            Reconstruction::Stored,
+            Reconstruction::Restored,
+            Reconstruction::RestoredLegacy,
+        ] {
+            let statuses = HashMap::from([("prefix".into(), status)]);
+            assert!(
+                transcript_prefix_before(&events, &statuses, boundary, "", &HashMap::new()).is_ok()
+            );
+        }
+    }
+
+    fn prefix_event(id: &str, kind: &str, data: serde_json::Value) -> cairn_core::models::Event {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "runId": "run-z", "sequence": 1, "timestamp": 7,
+            "eventType": kind, "data": data.to_string(), "createdAt": 7,
+            "turnId": "same-turn"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn exact_prefix_cuts_before_pairing_and_preserves_same_turn_context() {
+        let events = vec![
+            prefix_event(
+                "earlier-user",
+                "user",
+                serde_json::json!({"content":"earlier"}),
+            ),
+            prefix_event(
+                "calls",
+                "assistant",
+                serde_json::json!({
+                    "content":"preceding assistant text",
+                    "toolUses":[
+                        {"id":"done","name":"read","input":{"paths":["file:kept"]}},
+                        {"id":"pending","name":"run","input":{"commands":[{"command":"work"}]}}
+                    ]
+                }),
+            ),
+            prefix_event(
+                "done-result",
+                "tool_result",
+                serde_json::json!({
+                    "toolUseId":"done","toolResult":"retained result"
+                }),
+            ),
+            prefix_event(
+                "edit-target",
+                "user",
+                serde_json::json!({"content":"excluded instruction"}),
+            ),
+            prefix_event(
+                "late-result",
+                "tool_result",
+                serde_json::json!({
+                    "toolUseId":"pending","toolResult":"excluded result"
+                }),
+            ),
+        ];
+        let transcript = prefix_from_stored(
+            &events,
+            EventItemBoundary {
+                event_id: "edit-target",
+                item_ordinal: 0,
+            },
+            "base",
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(transcript.turns.len(), 1);
+        let entries = &transcript.turns[0].entries;
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0], Entry::User("earlier".into()));
+        assert_eq!(
+            entries[1],
+            Entry::Assistant("preceding assistant text".into())
+        );
+        let Entry::Tool(done) = &entries[2] else {
+            panic!("retained call")
+        };
+        assert_eq!(done.outcome.as_ref().unwrap().content, "retained result");
+        let Entry::Tool(pending) = &entries[3] else {
+            panic!("unresolved call")
+        };
+        assert_eq!(pending.id, "pending");
+        assert!(pending.outcome.is_none());
+        // The same full slice would pair the late result backward.
+        let full = transcript_from_rows(
+            &events.into_iter().map(EventRow::from).collect::<Vec<_>>(),
+            "base",
+            &HashMap::new(),
+        );
+        let Entry::Tool(paired) = &full.turns[0].entries[3] else {
+            panic!("paired call")
+        };
+        assert_eq!(paired.outcome.as_ref().unwrap().content, "excluded result");
+    }
+
+    #[test]
+    fn exact_prefix_uses_source_order_across_rotations_and_allows_empty_prefix() {
+        let mut events = vec![
+            prefix_event("z", "user", serde_json::json!({"content":"first"})),
+            prefix_event("a", "user", serde_json::json!({"content":"second"})),
+            prefix_event("cut", "user", serde_json::json!({"content":"excluded"})),
+        ];
+        events[1].run_id = "run-a".into();
+        events[1].session_id = Some("new-session".into());
+        events[1].turn_id = Some("reset-turn".into());
+        // All timestamps and local sequences tie; neither establishes source order.
+        let prefix = prefix_from_stored(
+            &events,
+            EventItemBoundary {
+                event_id: "cut",
+                item_ordinal: 0,
+            },
+            "",
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(prefix.turns[0].entries, vec![Entry::User("first".into())]);
+        assert_eq!(prefix.turns[1].entries, vec![Entry::User("second".into())]);
+        assert!(prefix_from_stored(
+            &events,
+            EventItemBoundary {
+                event_id: "z",
+                item_ordinal: 0
+            },
+            "",
+            &HashMap::new(),
+        )
+        .unwrap()
+        .turns
+        .is_empty());
+    }
+
+    #[test]
+    fn exact_prefix_retains_individual_items_without_joined_carrier_suffix() {
+        let events = vec![
+            prefix_event(
+                "bundle",
+                "attention:briefing",
+                serde_json::json!({
+                    "content": "contaminated joined carrier",
+                    "raw": {
+                        "attention_push_ids": ["generated", "first", "target", "later"],
+                        "delivery_items": [
+                            {"event_type":"system:message","content":"safe generated context"},
+                            {"event_type":"user","content":"retained operator"},
+                            {"event_type":"user","content":"excluded target"},
+                            {"event_type":"user","content":"excluded later"}
+                        ]
+                    }
+                }),
+            ),
+            prefix_event(
+                "after",
+                "assistant",
+                serde_json::json!({"content":"excluded answer"}),
+            ),
+        ];
+        let prefix = prefix_from_stored(
+            &events,
+            EventItemBoundary {
+                event_id: "bundle",
+                item_ordinal: 2,
+            },
+            "",
+            &HashMap::new(),
+        )
+        .unwrap();
+        let entries = &prefix.turns[0].entries;
+        assert_eq!(entries.len(), 2);
+        let Entry::Marker(marker) = &entries[0] else {
+            panic!("generated context")
+        };
+        assert_eq!(marker.full.as_deref(), Some("safe generated context"));
+        assert_eq!(entries[1], Entry::User("retained operator".into()));
+        // Complete earlier bundles use the same item expansion.
+        let complete = prefix_from_stored(
+            &events,
+            EventItemBoundary {
+                event_id: "after",
+                item_ordinal: 0,
+            },
+            "",
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(complete.turns[0].entries.len(), 4);
+        for ordinal in [4, 5] {
+            assert!(prefix_from_stored(
+                &events,
+                EventItemBoundary {
+                    event_id: "bundle",
+                    item_ordinal: ordinal
+                },
+                "",
+                &HashMap::new(),
+            )
+            .is_err());
+        }
+        let mut ambiguous = events.clone();
+        let mut payload: serde_json::Value = serde_json::from_str(&ambiguous[0].data).unwrap();
+        payload["raw"]["attention_push_ids"] = serde_json::json!(["only-one"]);
+        ambiguous[0].data = payload.to_string();
+        assert!(prefix_from_stored(
+            &ambiguous,
+            EventItemBoundary {
+                event_id: "bundle",
+                item_ordinal: 2
+            },
+            "",
+            &HashMap::new(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn exact_prefix_preserves_both_complete_legacy_attention_carriers() {
+        for kind in ["attention:briefing", "attention:delivery"] {
+            for structured in [false, true] {
+                let mut payload = serde_json::json!({"content":"safe complete carrier"});
+                if structured {
+                    payload["raw"] = serde_json::json!({
+                        "attention_push_ids":["prior"],
+                        "delivery_items":[{"event_type":"user","content":"individual source"}]
+                    });
+                }
+                let events = [
+                    prefix_event("prior", kind, payload),
+                    prefix_event("cut", "user", serde_json::json!({"content":"excluded"})),
+                ];
+                let prefix = prefix_from_stored(
+                    &events,
+                    EventItemBoundary {
+                        event_id: "cut",
+                        item_ordinal: 0,
+                    },
+                    "",
+                    &HashMap::new(),
+                )
+                .unwrap();
+                let entries = &prefix.turns[0].entries;
+                assert_eq!(entries.len(), 1);
+                if structured {
+                    assert_eq!(entries[0], Entry::User("individual source".into()));
+                } else {
+                    let Entry::Marker(marker) = &entries[0] else {
+                        panic!("complete carrier")
+                    };
+                    assert_eq!(marker.full.as_deref(), Some("safe complete carrier"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_prefix_rejects_missing_ambiguous_or_unavailable_sources() {
+        let event = prefix_event("target", "user", serde_json::json!({"content":"message"}));
+        let boundary = EventItemBoundary {
+            event_id: "target",
+            item_ordinal: 0,
+        };
+        assert!(prefix_from_stored(&[], boundary, "", &HashMap::new()).is_err());
+        assert!(prefix_from_stored(
+            &[event.clone(), event.clone()],
+            boundary,
+            "",
+            &HashMap::new(),
+        )
+        .is_err());
+        assert!(prefix_from_stored(
+            std::slice::from_ref(&event),
+            EventItemBoundary {
+                item_ordinal: 1,
+                ..boundary
+            },
+            "",
+            &HashMap::new(),
+        )
+        .is_err());
+        for payload in ["not json", r#"{"_archived":true}"#, "null"] {
+            let mut unavailable = event.clone();
+            unavailable.id = "unavailable".into();
+            unavailable.data = payload.into();
+            assert!(prefix_from_stored(
+                &[unavailable, event.clone()],
+                boundary,
+                "",
+                &HashMap::new(),
+            )
+            .is_err());
         }
     }
 

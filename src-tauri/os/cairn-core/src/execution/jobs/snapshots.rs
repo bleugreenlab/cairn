@@ -22,7 +22,7 @@ pub(crate) fn store_queued_event_with_turn(
         now,
         turn_id,
         queued_transcript_event(session_id, message),
-        &[],
+        Carries::Nothing,
     )
 }
 
@@ -732,14 +732,25 @@ async fn write_execution_snapshot(
 /// Returns the id of the event it inserted, which for a push-carrying event is
 /// also the delivery's identity: it is what the stamped rows point at, and
 /// therefore the one handle that can undo the delivery whole.
-fn store_transcript_event_with_turn(
+/// What a stored transcript event delivers, recorded in its insert's own
+/// transaction so the delivery and its carrying event commit together.
+pub(super) enum Carries<'a> {
+    Nothing,
+    /// Attention pushes, stamped delivered by the event.
+    Pushes(&'a [crate::orchestrator::attention_push::PushReceipt]),
+    /// A thread message a launch carried without a push, recorded in the
+    /// operator-input ledger.
+    ThreadMessage(&'a str),
+}
+
+pub(super) fn store_transcript_event_with_turn(
     orch: &Orchestrator,
     run_id: &str,
     session_id: &str,
     now: i32,
     turn_id: Option<&str>,
     transcript_event: TranscriptEvent,
-    pushes: &[crate::orchestrator::attention_push::PushReceipt],
+    carries: Carries<'_>,
 ) -> Result<String, String> {
     let event_id = ids::mint_child(run_id);
     let event_type = transcript_event.event_type.clone();
@@ -777,11 +788,24 @@ fn store_transcript_event_with_turn(
     })?;
     // CAIRN-1881: when this event carries attention pushes, stamp them delivered
     // in the same transaction as the event INSERT (atomic delivery seam).
-    if pushes.is_empty() {
-        insert_event(owning, event)?;
-    } else {
-        insert_event_stamping_pushes(owning, event, pushes.to_vec())?;
-    }
+    let pushes = match carries {
+        Carries::Pushes(pushes) if !pushes.is_empty() => {
+            insert_event_stamping_pushes(owning, event, pushes.to_vec())?;
+            pushes
+        }
+        Carries::ThreadMessage(message_id) => {
+            crate::transcripts::stream_store::insert_event_recording_thread_input(
+                owning,
+                event,
+                message_id.to_string(),
+            )?;
+            &[]
+        }
+        Carries::Nothing | Carries::Pushes(_) => {
+            insert_event(owning, event)?;
+            &[]
+        }
+    };
 
     let _ = orch.services.emitter.emit(
         "db-change",
@@ -818,7 +842,39 @@ pub(crate) fn store_user_event_with_turn(
     now: i32,
     turn_id: Option<&str>,
 ) -> Result<(), String> {
-    store_user_like_event_with_turn(orch, run_id, session_id, content, now, turn_id, "user")
+    store_user_like_event_with_turn(
+        orch,
+        run_id,
+        session_id,
+        content,
+        now,
+        turn_id,
+        "user",
+        Carries::Nothing,
+    )
+}
+
+/// Store the `user` event a launch carries thread message `message_id` on,
+/// recording that message's operator-input delivery in the same transaction.
+pub(crate) fn store_thread_input_event_with_turn(
+    orch: &Orchestrator,
+    run_id: &str,
+    session_id: &str,
+    content: &str,
+    now: i32,
+    turn_id: Option<&str>,
+    message_id: &str,
+) -> Result<(), String> {
+    store_user_like_event_with_turn(
+        orch,
+        run_id,
+        session_id,
+        content,
+        now,
+        turn_id,
+        "user",
+        Carries::ThreadMessage(message_id),
+    )
 }
 
 /// Store the cold-resume seed as a `user:seed` event (CAIRN-2534).
@@ -835,7 +891,16 @@ pub(crate) fn store_seed_event_with_turn(
     now: i32,
     turn_id: Option<&str>,
 ) -> Result<(), String> {
-    store_user_like_event_with_turn(orch, run_id, session_id, content, now, turn_id, "user:seed")
+    store_user_like_event_with_turn(
+        orch,
+        run_id,
+        session_id,
+        content,
+        now,
+        turn_id,
+        "user:seed",
+        Carries::Nothing,
+    )
 }
 
 /// Store a job's opening prompt as a `user:launch` event (CAIRN-3408).
@@ -878,7 +943,7 @@ pub fn store_launch_event_with_turn(
         now,
         turn_id,
         transcript_event,
-        &[],
+        Carries::Nothing,
     )
 }
 
@@ -928,6 +993,7 @@ pub fn store_continuation_event_with_turn(
         now,
         turn_id,
         crate::transcripts::CONTINUATION_EVENT_TYPE,
+        Carries::Nothing,
     )
 }
 
@@ -943,6 +1009,7 @@ fn store_user_like_event_with_turn(
     now: i32,
     turn_id: Option<&str>,
     event_type: &str,
+    carries: Carries<'_>,
 ) -> Result<(), String> {
     let transcript_event = TranscriptEvent {
         event_type: event_type.to_string(),
@@ -967,7 +1034,7 @@ fn store_user_like_event_with_turn(
         now,
         turn_id,
         transcript_event,
-        &[],
+        carries,
     )
     .map(|_| ())
 }
@@ -1075,9 +1142,14 @@ pub fn store_tool_result_event_with_resolution(
         now,
         turn_id,
         transcript_event,
-        &[],
+        Carries::Nothing,
     )
     .map(|_| ())
+}
+
+pub(crate) struct AttentionDelivery<'a> {
+    pub content: &'a str,
+    pub items: &'a serde_json::Value,
 }
 
 /// Persist a single carrying event for drained attention pushes and stamp each
@@ -1092,11 +1164,15 @@ pub(crate) fn store_attention_push_event(
     orch: &Orchestrator,
     run_id: &str,
     session_id: &str,
-    content: &str,
+    delivery: AttentionDelivery<'_>,
     pushes: &[crate::orchestrator::attention_push::PushReceipt],
     now: i32,
     turn_id: Option<&str>,
 ) -> Result<String, String> {
+    let AttentionDelivery {
+        content,
+        items: delivery_items,
+    } = delivery;
     // Empty operator projections still need a durable carrying event, without
     // creating a chat row. The resolved prompt remains in the event content.
     let transcript_event = TranscriptEvent {
@@ -1113,7 +1189,8 @@ pub(crate) fn store_attention_push_event(
         is_error: false,
         thinking_ms: None,
         queued_message_id: None,
-        raw: None,
+        raw: Some(serde_json::json!({ "delivery_items": delivery_items,
+            "attention_push_ids": pushes.iter().map(|push| &push.id).collect::<Vec<_>>() })),
     };
     store_transcript_event_with_turn(
         orch,
@@ -1122,7 +1199,7 @@ pub(crate) fn store_attention_push_event(
         now,
         turn_id,
         transcript_event,
-        pushes,
+        Carries::Pushes(pushes),
     )
 }
 

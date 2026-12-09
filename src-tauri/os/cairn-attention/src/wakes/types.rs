@@ -319,6 +319,13 @@ pub enum WakeDelivery {
         #[serde(default)]
         sender_name: Option<String>,
         message: String,
+        /// The person's thread message this delivers when nobody verified its
+        /// sender. Its push names it so the operator-input ledger orders it,
+        /// while the wake stays a peer's: never the operator's turn. The
+        /// operator's own message is named by `WakeSource::User` and
+        /// `detail_uri` instead.
+        #[serde(default)]
+        input_message_id: Option<String>,
     },
     /// Deliver every job whose wake subscriptions match the event source/fact.
     Broadcast { message: String },

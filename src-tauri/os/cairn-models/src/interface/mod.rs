@@ -29,6 +29,7 @@ pub mod embed;
 pub mod image;
 pub mod relay;
 pub mod retention;
+pub mod rewind;
 pub mod session;
 pub mod speak;
 

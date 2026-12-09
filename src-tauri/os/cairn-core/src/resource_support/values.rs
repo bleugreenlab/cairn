@@ -262,6 +262,30 @@ pub fn seed_tokens(text: &str) -> usize {
     count(text, Family::V5) as usize
 }
 
+/// Where a replacement seed's source ends. `thread` selects the thread seed
+/// shape, decided by the same capability a forced reseed uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacementCut {
+    pub boundary: ReplacementBoundary,
+    pub thread: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplacementBoundary {
+    /// Strictly before item `item_ordinal` of event `event_id`, created at
+    /// `cut_at` (epoch seconds): the history a correction replaces from.
+    Before {
+        event_id: String,
+        item_ordinal: i64,
+        cut_at: i64,
+    },
+    /// Every row of one complete read of active history, which must be at
+    /// installed `revision`: the retained prefix, each correction and its
+    /// generated effects notice, and what followed. A launch composing it
+    /// writes its own input afterwards, so that input is never part of it.
+    ActiveTip { revision: i64 },
+}
+
 /// A composed thread seed, and the two measurements that price it.
 pub struct ThreadSeed {
     /// The seed body: record, table of contents, verbatim window.
@@ -287,6 +311,8 @@ pub struct ThreadSeed {
     /// What each of the record's sections weighed, summing to `record_bytes`.
     pub record_sections: RecordSections,
     pub eras_through_seq: Option<i64>,
+    /// The installed replacement revision of the active history this seed read.
+    pub history_revision: i64,
 }
 
 /// What one pack mutation did, in the terms the catalog itself uses.

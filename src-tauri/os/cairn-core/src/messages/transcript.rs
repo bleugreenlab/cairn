@@ -57,12 +57,13 @@ pub(crate) async fn insert_attention_push_events(
     run_id: &str,
     session_id: Option<&str>,
     pushes: &[crate::orchestrator::attention_push::Push],
-    resolved: &str,
+    resolved_items: &[String],
     by_reference: &[String],
 ) -> PushCarry {
-    if pushes.is_empty() {
+    if pushes.is_empty() || pushes.len() != resolved_items.len() {
         return PushCarry::Failed;
     }
+    let resolved = resolved_items.join("\n\n");
     let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
@@ -71,12 +72,12 @@ pub(crate) async fn insert_attention_push_events(
     // Visible wakes use the wake-card projection; agent-only deliveries retain
     // an internal carrying event. Both keep the resolved markdown and receipt.
     let summary = crate::orchestrator::attention_push::push_event_content_json_with_resolutions(
-        &db, pushes, resolved,
+        &db, pushes, &resolved,
     )
     .await
     .unwrap_or_else(|error| {
         log::warn!("Failed to resolve attention push receipts: {}", error);
-        crate::orchestrator::attention_push::push_event_content_json(pushes, resolved)
+        crate::orchestrator::attention_push::push_event_content_json(pushes, &resolved)
     });
     let push_ids: Vec<String> = pushes.iter().map(|p| p.id.clone()).collect();
     let receipts: Vec<crate::orchestrator::attention_push::PushReceipt> =
@@ -96,10 +97,12 @@ pub(crate) async fn insert_attention_push_events(
         thinking_ms: None,
         queued_message_id: None,
         raw: Some(if by_reference.is_empty() {
-            serde_json::json!({ "attention_push_ids": push_ids })
+            serde_json::json!({ "attention_push_ids": push_ids,
+                "delivery_items": push_delivery_items(pushes, resolved_items) })
         } else {
             serde_json::json!({
                 "attention_push_ids": push_ids,
+                "delivery_items": push_delivery_items(pushes, resolved_items),
                 "delivered_by_reference": by_reference,
             })
         }),
@@ -116,6 +119,7 @@ pub(crate) async fn insert_attention_push_events(
         &event_type,
         &data,
         now,
+        orch.process_state.get_current_turn_id(run_id).as_deref(),
         &receipts,
     )
     .await
@@ -139,6 +143,28 @@ pub(crate) async fn insert_attention_push_events(
             PushCarry::Failed
         }
     }
+}
+
+/// Ordered source items captured before joining the transport prompt.
+pub(crate) fn push_delivery_items(
+    pushes: &[crate::orchestrator::attention_push::Push],
+    resolved_items: &[String],
+) -> serde_json::Value {
+    serde_json::Value::Array(
+        pushes
+            .iter()
+            .zip(resolved_items)
+            .map(|(push, content)| {
+                let operator =
+                    crate::orchestrator::attention_push::operator_message_id_from_key(&push.key)
+                        .is_some();
+                serde_json::json!({
+                    "event_type": if operator { "user" } else { "system:message" },
+                    "content": content,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Mark a delivery receipt as having gone by reference to its own event.
@@ -459,6 +485,7 @@ pub(crate) async fn record_full_result(
         "system:message",
         &data,
         chrono::Utc::now().timestamp() as i32,
+        orch.process_state.get_current_turn_id(run_id).as_deref(),
         &[],
     )
     .await
@@ -567,6 +594,7 @@ pub(crate) async fn insert_queued_user_event(
         event_type,
         &data,
         now,
+        orch.process_state.get_current_turn_id(run_id).as_deref(),
         &[],
     )
     .await
@@ -642,6 +670,7 @@ pub(crate) async fn insert_side_channel_event(
         "system:message",
         &data,
         now,
+        orch.process_state.get_current_turn_id(run_id).as_deref(),
         &[],
     )
     .await
@@ -805,6 +834,7 @@ async fn insert_system_event(
     event_type: &str,
     data: &str,
     now: i32,
+    turn_id: Option<&str>,
     pushes: &[crate::orchestrator::attention_push::PushReceipt],
 ) -> DbResult<SystemEventInsert> {
     let db_for_emit = db.clone();
@@ -818,7 +848,7 @@ async fn insert_system_event(
         event_type,
         data.to_string(),
         now,
-        None,
+        turn_id,
     );
     let pushes = pushes.to_vec();
 
@@ -853,6 +883,15 @@ async fn insert_system_event(
                 // back together → the push redelivers.
                 crate::orchestrator::attention_push::stamp_delivered_conn(conn, &pushes, &event.id)
                     .await?;
+                for (ordinal, push) in pushes.iter().enumerate() {
+                    cairn_db::operator_deliveries::record_push_event_conn(
+                        conn,
+                        &push.id,
+                        &event.id,
+                        ordinal as i64,
+                    )
+                    .await?;
+                }
                 let mut rows = conn
                     .query(
                         "SELECT sequence FROM events WHERE id = ?1",
@@ -1012,16 +1051,27 @@ mod tests {
         let (orch, events) = orch_with_recorder().await;
         seed_run(&orch.db.local, "run-1").await;
 
-        let msg = QueuedMessage {
-            id: "qm-1".to_string(),
-            job_id: "job-1".to_string(),
-            content: "follow up".to_string(),
-            delivery: Delivery::Steer,
-            created_at: 1,
-            delivered_at: None,
-            kind: crate::messages::queued::QueuedMessageKind::Operator,
-            resolution: None,
+        let actor = cairn_common::identity::PrincipalRef::Machine {
+            device_id: "fixture".into(),
         };
+        let source = cairn_db::operator_deliveries::OperatorSource {
+            text: "follow up".into(),
+            generated: String::new(),
+            attachment_uris: vec![],
+        };
+        let msg = crate::messages::queued::enqueue_idempotent_attributed(
+            &orch.db.local,
+            "job-1",
+            "follow up",
+            Delivery::Steer,
+            "queue-fixture",
+            &actor,
+            Some(&source),
+        )
+        .unwrap();
+        crate::messages::queued::claim_all_for_job_async(&orch.db.local, "job-1")
+            .await
+            .unwrap();
         insert_queued_user_event(&orch, "run-1", Some("session-1"), &msg, false).await;
 
         let changes = events_changes(&events);
@@ -1046,8 +1096,17 @@ mod tests {
             .unwrap();
         let stored: serde_json::Value =
             serde_json::from_str(data.as_deref().expect("queued event data")).unwrap();
-        assert_eq!(stored["queuedMessageId"], "qm-1");
-        assert_eq!(stored["raw"]["queued_message_id"], "qm-1");
+        assert_eq!(stored["queuedMessageId"], msg.id);
+        assert_eq!(stored["raw"]["queued_message_id"], msg.id);
+        let delivery = cairn_db::operator_deliveries::latest(&orch.db.local, "job-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivery.id, msg.id);
+        assert_eq!(delivery.run_id, "run-1");
+        assert_eq!(delivery.session_id.as_deref(), Some("session-1"));
+        let source: serde_json::Value = serde_json::from_str(&delivery.source_payload).unwrap();
+        assert_eq!(source["text"], "follow up");
     }
 
     #[tokio::test]
@@ -1092,7 +1151,7 @@ mod tests {
             "run-1",
             Some("session-1"),
             &[push],
-            "resolved body",
+            &["resolved body".to_string()],
             &[],
         )
         .await;
@@ -1142,7 +1201,11 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(pushes.len(), if mixed { 2 } else { 1 });
-                let resolved = attention::render_pushes(&pushes).unwrap();
+                let resolved_items: Vec<String> = pushes
+                    .iter()
+                    .map(|push| attention::render_pushes(std::slice::from_ref(push)).unwrap())
+                    .collect();
+                let resolved = resolved_items.join("\n\n");
                 assert!(resolved.contains("proj/42: queued 4"));
                 let event_id = if cold {
                     let content = attention::push_event_content_json_with_resolutions(
@@ -1157,7 +1220,10 @@ mod tests {
                         &orch,
                         "run-1",
                         "session-1",
-                        &content,
+                        crate::execution::jobs::AttentionDelivery {
+                            content: &content,
+                            items: &push_delivery_items(&pushes, &resolved_items),
+                        },
                         &receipts,
                         1,
                         None,
@@ -1169,7 +1235,7 @@ mod tests {
                         "run-1",
                         Some("session-1"),
                         &pushes,
-                        &resolved,
+                        &resolved_items,
                         &[],
                     )
                     .await;
@@ -1296,7 +1362,7 @@ mod tests {
             "run-1",
             Some("session-1"),
             &rendered,
-            "the first text",
+            &["the first text".to_string()],
             &[],
         )
         .await;
@@ -1315,7 +1381,7 @@ mod tests {
             "run-1",
             Some("session-1"),
             &next,
-            "the second text",
+            &["the second text".to_string()],
             &[],
         )
         .await
@@ -1356,7 +1422,7 @@ mod tests {
             "run-1",
             Some("session-1"),
             &rendered,
-            "the first text",
+            &["the first text".to_string()],
             &[],
         )
         .await

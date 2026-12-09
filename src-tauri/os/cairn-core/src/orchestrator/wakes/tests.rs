@@ -1931,6 +1931,7 @@ async fn muted_non_interrupt_wake_drops_but_interrupt_pierces_mute() {
                 subscriber_job_id: sub.job_id.clone(),
                 sender_name: None,
                 message: "needs answer".to_string(),
+                input_message_id: None,
             },
             urgency: DeliveryUrgency::Interrupt,
             muted: MutedDelivery::Drop,

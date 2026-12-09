@@ -131,8 +131,37 @@ async fn a_sibling_write_of_another_file_lands_and_the_batch_publishes_onto_it()
     };
     let orch = orchestrator(&fx).await;
     seed_sibling_jobs(&orch).await;
-    let bound = bind_adoptable_batch(&orch, &fx, "run-feature", FEATURE_JOB, "batch-a").await;
+    let bound = bind_adoptable_batch(
+        &orch,
+        &fx,
+        "run-feature",
+        FEATURE_JOB,
+        "12345678-1234-1234-1234-123456789abc",
+    )
+    .await;
     assert_eq!(bound.base, fx.base);
+    let source = vec![serde_json::from_value(serde_json::json!({
+        "id": "batch-call", "runId": "run-feature", "sessionId": null,
+        "sequence": 1, "timestamp": 1, "createdAt": 1, "eventType": "assistant",
+        "data": serde_json::json!({"toolUses": [{
+            "id": format!("call-{}", bound.id), "name": "mcp__cairn__run"
+        }]}).to_string()
+    }))
+    .unwrap()];
+    let continuing = cairn_core::messages::replacement_effects::collect_effects_notice(
+        &orch.db.local,
+        FEATURE_JOB,
+        &source,
+        0,
+    )
+    .await
+    .unwrap();
+    assert!(!continuing.blocks_admission);
+    assert!(continuing.continuing_batch_ids.contains(&bound.id));
+    assert!(
+        continuing.commit_ids.is_empty(),
+        "a started batch is not a commit receipt"
+    );
 
     write_lands(&orch, &fx, "run-second", "g.rs", "the sibling's file\n").await;
     let written = fx.bookmark();
@@ -150,6 +179,22 @@ async fn a_sibling_write_of_another_file_lands_and_the_batch_publishes_onto_it()
     assert_eq!(fx.blob(&landed, "mine.rs"), "the batch's work");
     assert_eq!(fx.blob(&landed, "g.rs"), "the sibling's file");
     assert_eq!(changed_paths(&fx, &written, &landed), ["mine.rs"]);
+    let effects = cairn_core::messages::replacement_effects::collect_effects_notice(
+        &orch.db.local,
+        FEATURE_JOB,
+        &source,
+        0,
+    )
+    .await
+    .unwrap();
+    assert!(!effects.blocks_admission);
+    assert!(effects.continuing_batch_ids.is_empty());
+    assert_eq!(effects.commit_ids.iter().collect::<Vec<_>>(), [&landed]);
+    let notice = effects.context().unwrap();
+    assert!(notice.contains("Commits: 1 applied."), "{notice}");
+    for private in ["mine.rs", "g.rs", "the batch's work", "the sibling's file"] {
+        assert!(!notice.contains(private), "{notice}");
+    }
     assert!(
         !text.contains("g.rs"),
         "the batch is not credited with the write: {text}"

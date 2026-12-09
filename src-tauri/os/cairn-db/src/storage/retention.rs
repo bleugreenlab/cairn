@@ -189,6 +189,8 @@ const SECURITY: &str = "security record, kept for audit";
 /// Every table the migrations create, with its rule. Proven exhaustive and
 /// free of stale entries by `every_table_has_a_retention_rule`.
 pub const TABLE_RETENTION: &[TableRetention] = &[
+    owned("job_history_revisions", "jobs"),
+    owned("message_replacements", "jobs"),
     owned("branch_conflict_clock", "projects"),
     owned("branch_conflict_episodes", "projects"),
     owned("pr_conflict_probes", "projects"),
@@ -497,6 +499,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
         "delete with its job; no foreign key carries it today",
     ),
     // Deleted with their parent.
+    owned("operator_deliveries", "jobs"),
     owned("artifact_reads", "jobs"),
     owned("attention_pushes", "jobs"),
     owned("attention_read_cursors", "jobs"),

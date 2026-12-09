@@ -272,6 +272,10 @@ pub enum TurnStartReason {
     ManagerWake,
     DependencyUnblock,
     WaitResolved,
+    /// Created by the boot restart pass to deliver again a message correction
+    /// whose interrupted turn chain no model is known to have answered. The
+    /// reason is the turn's durable ownership of that correction.
+    CorrectionRecovery,
 }
 
 impl std::fmt::Display for TurnStartReason {
@@ -285,6 +289,7 @@ impl std::fmt::Display for TurnStartReason {
             TurnStartReason::ManagerWake => write!(f, "manager_wake"),
             TurnStartReason::DependencyUnblock => write!(f, "dependency_unblock"),
             TurnStartReason::WaitResolved => write!(f, "wait_resolved"),
+            TurnStartReason::CorrectionRecovery => write!(f, "correction_recovery"),
         }
     }
 }
@@ -302,6 +307,7 @@ impl std::str::FromStr for TurnStartReason {
             "manager_wake" => Ok(TurnStartReason::ManagerWake),
             "dependency_unblock" => Ok(TurnStartReason::DependencyUnblock),
             "wait_resolved" => Ok(TurnStartReason::WaitResolved),
+            "correction_recovery" => Ok(TurnStartReason::CorrectionRecovery),
             _ => Err(format!("Unknown start reason: {}", s)),
         }
     }
@@ -371,6 +377,8 @@ mod tests {
             TurnStartReason::Retry,
             TurnStartReason::ManagerWake,
             TurnStartReason::DependencyUnblock,
+            TurnStartReason::WaitResolved,
+            TurnStartReason::CorrectionRecovery,
         ] {
             let s = reason.to_string();
             let parsed: TurnStartReason = s.parse().unwrap();

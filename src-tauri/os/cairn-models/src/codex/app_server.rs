@@ -52,6 +52,9 @@ pub struct AppServerClient {
     /// Why each turn this server was asked to interrupt was interrupted, by
     /// provider turn id, until that turn's terminal notification takes it.
     interrupt_causes: Arc<Mutex<HashMap<String, InterruptCause>>>,
+    /// The release this process reported in its `initialize` answer, when it
+    /// was read.
+    server_version: Option<String>,
 }
 
 impl AppServerClient {
@@ -186,7 +189,21 @@ impl AppServerClient {
             sampler: Arc::new(PlatformSampler),
             log_dir,
             interrupt_causes: Arc::new(Mutex::new(HashMap::new())),
+            server_version: None,
         }
+    }
+
+    /// Record the release the process reported when it was initialized.
+    pub fn with_server_version(mut self, version: Option<String>) -> Self {
+        self.server_version = version;
+        self
+    }
+
+    /// The release this process runs, as its `initialize` answer reported
+    /// it; not necessarily the one installed now, which an update may have
+    /// replaced since the process started.
+    pub fn server_version(&self) -> Option<&str> {
+        self.server_version.as_deref()
     }
 
     /// Sample with `sampler` after `sample_after`, give up after `give_up`,

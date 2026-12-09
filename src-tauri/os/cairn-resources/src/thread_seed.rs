@@ -48,9 +48,11 @@ use cairn_core::threads::record::{HeadlineRow, Intent, JournalRow, ThreadRecord}
 use super::common::{job_status_icon, read_resource};
 use super::transcript::DigestCoordinate;
 use super::transcript::{
-    format_transcript_digest_with, group_turn_blocks, load_job_events_ordered, DigestMeta,
-    EventRow, TurnBlock,
+    format_transcript_digest_with, group_turn_blocks, load_job_events_ordered, prefix_rows_before,
+    source_rows_through_end, DigestMeta, EventItemBoundary, EventRow, TurnBlock,
 };
+use cairn_core::transcripts::history::{load_job_history_reporting, HistoryMode};
+use cairn_db::storage::message_replacements::HistoryReplacement;
 use cairn_models::continuation::DigestOptions;
 
 /// How many turns survive verbatim. Compaction is worth doing hard or not at
@@ -155,9 +157,14 @@ pub(crate) async fn compose_thread_seed_with_policy(
     // below: either would keep a transaction open for as long as a long
     // session takes to read and render, which blocks the checkpoint
     // (tenet 1260).
-    let events = load_job_events_ordered(db, job_id).await.map_err(|error| {
+    let ActiveSource {
+        ids,
+        events,
+        replacements,
+    } = load_active_source(db, job_id).await.map_err(|error| {
         format!("Cannot compose a thread seed: its transcript could not be read: {error}")
     })?;
+    let history_revision = current_revision(&replacements);
     if events.is_empty() {
         return Err(
             "Cannot compose a thread seed: this job has no resumable transcript.".to_string(),
@@ -200,15 +207,28 @@ pub(crate) async fn compose_thread_seed_with_policy(
     );
     let chat_uri = format!("{}/chat", coordinates.base_uri);
 
+    let blocks = group_turn_blocks(&events);
+    let audit_ids = audit_order_if_needed(db, job_id, &replacements).await?;
+    let reuse = CacheReuse {
+        ids: &ids,
+        blocks: &blocks,
+        replacements: &replacements,
+        audit_ids: audit_ids.as_deref(),
+    };
+
     let marks = compaction::unconsumed_marks(db, job_id, &source_session_id)
         .await
         .map_err(|error| format!("Failed to load thread compaction marks: {error}"))?;
-    let mut prior_entries = compaction::applied_entries(db, job_id, &source_session_id)
+    let prior_toc = compaction::applied_entries(db, job_id, &source_session_id)
         .await
         .map_err(|error| format!("Failed to load the prior thread fold boundaries: {error}"))?;
-    let existing_eras = cairn_core::threads::eras::list_eras(db, job_id, i64::MAX, 0)
-        .await
-        .map_err(|error| format!("Failed to load thread eras: {error}"))?;
+    let toc_limit = reuse.limit(prior_toc.history_revision)?;
+    let mut prior_entries: Vec<TocEntry> = prior_toc
+        .entries
+        .into_iter()
+        .filter(|entry| block_before(entry.end_block, toc_limit))
+        .collect();
+    let existing_eras = reusable_eras(db, job_id, &reuse, usize::MAX).await?;
     let era_end = existing_eras.iter().map(|era| era.end_block).max();
     if let Some(end) = era_end {
         prior_entries.push(TocEntry {
@@ -228,7 +248,6 @@ pub(crate) async fn compose_thread_seed_with_policy(
         .map(|child| child.uri.clone())
         .collect();
 
-    let blocks = group_turn_blocks(&events);
     let mentions = Mentions::index(
         &blocks,
         open_children
@@ -305,33 +324,7 @@ pub(crate) async fn compose_thread_seed_with_policy(
         ..policy
     };
     let census = render_children(&children, now);
-
-    let mut era_text = String::from("## Eras\n\n");
-    let inline_count = policy.inline_eras.min(existing_eras.len());
-    if existing_eras.len() > inline_count {
-        era_text.push_str(&format!(
-            "_{} older eras → `cairn:~/eras`._\n\n",
-            existing_eras.len() - inline_count
-        ));
-    }
-    for era in existing_eras.iter().take(inline_count).rev() {
-        let range_uri = format!(
-            "{chat_uri}?offset={}&limit={}",
-            era.start_block,
-            era.end_block - era.start_block + 1
-        );
-        era_text.push_str(&format!(
-            "- **Era {}.** {} → {}\n",
-            era.seq,
-            era.summary.trim(),
-            range_uri
-        ));
-    }
-    if existing_eras.is_empty() {
-        era_text.push_str(NO_HISTORY_NOTICE);
-        era_text.push('\n');
-    }
-    era_text.push('\n');
+    let era_text = render_era_section(&existing_eras, policy.inline_eras, &chat_uri);
 
     let framing_tokens = seed_tokens(&census) + seed_tokens(&store) + seed_tokens(&era_text);
     let verbatim_budget = policy.budget_tokens.saturating_sub(framing_tokens);
@@ -501,7 +494,509 @@ pub(crate) async fn compose_thread_seed_with_policy(
         record_bytes: record.text.len() as i64,
         record_sections: record.sections,
         eras_through_seq,
+        history_revision,
     })
+}
+
+/// A job's active history in canonical source order, with the replacements it
+/// was projected through. `ids` is index-aligned with `events`.
+struct ActiveSource {
+    ids: Vec<String>,
+    events: Vec<EventRow>,
+    replacements: Vec<HistoryReplacement>,
+}
+
+async fn load_active_source(db: &LocalDb, job_id: &str) -> DbResult<ActiveSource> {
+    let history = load_job_history_reporting(db, job_id, HistoryMode::Active).await?;
+    Ok(ActiveSource {
+        ids: history
+            .events
+            .iter()
+            .map(|event| event.id.clone())
+            .collect(),
+        events: history.events.into_iter().map(EventRow::from).collect(),
+        replacements: history.replacements,
+    })
+}
+
+/// The `## Eras` section: the newest `inline` eras in full, oldest first, after
+/// one line addressing the rest.
+fn render_era_section(
+    eras: &[cairn_core::threads::eras::ThreadEra],
+    inline: usize,
+    chat_uri: &str,
+) -> String {
+    let mut era_text = String::from("## Eras\n\n");
+    let inline_count = inline.min(eras.len());
+    if eras.len() > inline_count {
+        era_text.push_str(&format!(
+            "_{} older eras → `cairn:~/eras`._\n\n",
+            eras.len() - inline_count
+        ));
+    }
+    for era in eras.iter().take(inline_count).rev() {
+        let range_uri = format!(
+            "{chat_uri}?offset={}&limit={}",
+            era.start_block,
+            era.end_block - era.start_block + 1
+        );
+        era_text.push_str(&format!(
+            "- **Era {}.** {} → {}\n",
+            era.seq,
+            era.summary.trim(),
+            range_uri
+        ));
+    }
+    if eras.is_empty() {
+        era_text.push_str(NO_HISTORY_NOTICE);
+        era_text.push('\n');
+    }
+    era_text.push('\n');
+    era_text
+}
+
+const REPLACEMENT_SEED_NOTICE: &str = "_This session was rebuilt to replace an operator message. The history below ends just before that message; the corrected message follows this seed as your next input, and nothing from the exchange it replaced is carried here._";
+
+const REPLACEMENT_RECORD_NOTICE: &str = "_The thread's record (intent, journal, headlines and tenets) is live state that may hold writes made during the replaced exchange, so this seed does not carry it. Read `cairn:~/db/intent/1` and `cairn:~/db/journal` before relying on it._";
+
+const REPLACEMENT_EMPTY_PREFIX_NOTICE: &str =
+    "## Recent\n\n_No conversation preceded the replaced message._\n";
+
+const REPLACEMENT_REBUILT_SEED_NOTICE: &str = "_This session was rebuilt from the active history after an operator message was replaced, because no reply showed the previous session had received it. The history below includes the corrected message and everything since; your next input follows this seed._";
+
+/// Where a replacement seed's source ends: strictly before the replaced
+/// delivery, or the end of one complete read of active history at an installed
+/// revision.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ReplacementSourceCut<'a> {
+    Before {
+        boundary: EventItemBoundary<'a>,
+        cut_at: i64,
+    },
+    ActiveTip {
+        revision: i64,
+    },
+}
+
+impl ReplacementSourceCut<'_> {
+    fn seed_notice(&self) -> &'static str {
+        match self {
+            Self::Before { .. } => REPLACEMENT_SEED_NOTICE,
+            Self::ActiveTip { .. } => REPLACEMENT_REBUILT_SEED_NOTICE,
+        }
+    }
+}
+
+/// Compose the seed a thread's replacement session starts from, ending strictly
+/// before `boundary`.
+///
+/// Pure: nothing is persisted, so the replacement owner can store the exact text
+/// it launches and recover with it. Everything rendered is either derived from
+/// the safe prefix or proven to predate the cut:
+///
+/// - the verbatim turns and their table of contents come from the exact prefix
+///   the cold-resume digest uses ([`prefix_rows_before`]), so a later tool
+///   result never pairs backward into a retained call;
+/// - an era is carried only if it was folded from blocks that are complete
+///   before the cut and that no later replacement rewrote;
+/// - the children census names only children created before `cut_at`; a child
+///   the replaced exchange created is an effect, reported separately;
+/// - the thread record, store census and queue placement are mutable live state
+///   with no proof of what they held at the cut, so they are not carried.
+///
+/// Missing or unverifiable source fails rather than resuming from the tip.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn compose_replacement_thread_seed(
+    db: &LocalDb,
+    job_id: &str,
+    cut: ReplacementSourceCut<'_>,
+    now: i64,
+    policy: SeedPolicy,
+    observer: &WorkObserver,
+) -> Result<String, String> {
+    let ReplacementPrefix {
+        prefix,
+        source:
+            ActiveSource {
+                ids,
+                events: active,
+                replacements,
+            },
+        cut_inside_last,
+        cut_at,
+    } = load_replacement_prefix(db, job_id, cut).await?;
+    let active_blocks = group_turn_blocks(&active);
+    let prefix_blocks = group_turn_blocks(&prefix);
+    let complete_blocks =
+        prefix_blocks.len() - usize::from(cut_inside_last && !prefix_blocks.is_empty());
+    let audit_ids = audit_order_if_needed(db, job_id, &replacements).await?;
+    let reuse = CacheReuse {
+        ids: &ids,
+        blocks: &active_blocks,
+        replacements: &replacements,
+        audit_ids: audit_ids.as_deref(),
+    };
+    let eras = reusable_eras(db, job_id, &reuse, complete_blocks).await?;
+
+    let job = job_id.to_owned();
+    let (coordinates, thread_id) = read_resource(db, move |conn| {
+        Box::pin(async move {
+            let coordinates = node_coordinates(conn, &job).await.ok_or_else(|| {
+                "Cannot compose a replacement seed: the node has no addressable coordinates."
+                    .to_string()
+            })?;
+            Ok((coordinates, job_thread_id(conn, &job).await))
+        })
+    })
+    .await?;
+    let mut children = load_children(db, thread_id.as_deref(), observer)
+        .await
+        .map_err(|error| format!("Failed to resolve this thread's children: {error}"))?;
+    let later = children_created_since(db, thread_id.as_deref(), cut_at).await?;
+    children.retain(|child| !later.contains(&child.uri));
+
+    let chat_uri = format!("{}/chat", coordinates.base_uri);
+    let meta = DigestMeta {
+        label: &coordinates.label,
+        project: &coordinates.project_key,
+        coordinate: coordinates.digest_coordinate(),
+        status: &coordinates.status,
+    };
+    let budget = policy.budget_tokens;
+    let era_text = render_era_section(&eras, policy.inline_eras, &chat_uri);
+    let mut census = render_children(&children, now);
+    if seed_tokens(&census) + seed_tokens(&era_text) > budget / 2 {
+        census = collapsed_census(&children, &coordinates.base_uri, budget / 4);
+    }
+    let framing = format!("{census}{era_text}");
+    let body = if conversation_is_empty(&prefix) {
+        format!("{framing}{REPLACEMENT_EMPTY_PREFIX_NOTICE}")
+    } else {
+        compose_node_body(budget, &framing, &prefix_blocks, &chat_uri, &meta)
+    };
+    Ok(format!(
+        "## Replacement\n\n{}\n\n## Record\n\n{REPLACEMENT_RECORD_NOTICE}\n\n{body}",
+        cut.seed_notice()
+    ))
+}
+
+/// The seed body a non-thread node's replacement session starts from.
+///
+/// The ordinary node seed's shape over the exact prefix: the newest prefix
+/// turns verbatim and a table of contents addressing the earlier ones, whose
+/// chat positions are unchanged by the replacement. Its working documents are
+/// the issue, todos and only the artifacts left untouched since before
+/// `cut_at`; one the replaced exchange wrote is an effect, reported
+/// separately. Held to
+/// `budget_tokens` exactly as a node reseed is, so a long history stays
+/// editable rather than refusing a seed it cannot carry whole.
+pub(crate) async fn compose_replacement_node_seed(
+    db: &LocalDb,
+    job: &cairn_core::db_records::DbJob,
+    cut: ReplacementSourceCut<'_>,
+    budget_tokens: usize,
+) -> Result<String, String> {
+    let ReplacementPrefix { prefix, cut_at, .. } =
+        load_replacement_prefix(db, &job.id, cut).await?;
+    let job_id = job.id.clone();
+    let (coordinates, artifacts) = read_resource(db, move |conn| {
+        Box::pin(async move {
+            let coordinates = node_coordinates(conn, &job_id).await.ok_or_else(|| {
+                "Cannot compose a replacement seed: the node has no addressable coordinates."
+                    .to_string()
+            })?;
+            let artifacts = artifact_names(conn, &job_id, Some(cut_at))
+                .await
+                .map_err(|error| format!("Failed to list this node's artifacts: {error}"))?;
+            Ok((coordinates, artifacts))
+        })
+    })
+    .await?;
+    let meta = DigestMeta {
+        label: &coordinates.label,
+        project: &coordinates.project_key,
+        coordinate: coordinates.digest_coordinate(),
+        status: &coordinates.status,
+    };
+    let home = coordinates.base_uri.clone();
+    let documents = render_working_documents(Some(&coordinates), &home, &artifacts);
+    let blocks = group_turn_blocks(&prefix);
+    let body = if conversation_is_empty(&prefix) {
+        format!("{documents}{REPLACEMENT_EMPTY_PREFIX_NOTICE}")
+    } else {
+        compose_node_body(
+            budget_tokens,
+            &documents,
+            &blocks,
+            &format!("{home}/chat"),
+            &meta,
+        )
+    };
+    Ok(format!("## Replacement\n\n{}\n\n{body}", cut.seed_notice()))
+}
+
+/// Whether nothing the provider received precedes the replaced message: the
+/// prefix is empty or holds only launch bookkeeping, by the same rule that
+/// makes the message its conversation's start.
+fn conversation_is_empty(prefix: &[EventRow]) -> bool {
+    prefix
+        .iter()
+        .all(|row| cairn_core::messages::replacement::is_launch_bookkeeping_type(&row.event_type))
+}
+
+/// The exact prefix a replacement seed is composed from, and the active history
+/// it was cut from.
+struct ReplacementPrefix {
+    prefix: Vec<EventRow>,
+    source: ActiveSource,
+    /// The cut falls inside the turn the prefix ends in, so that turn's block is
+    /// shorter than any cached span folded over it.
+    cut_inside_last: bool,
+    /// When the source ends (epoch seconds): artifacts and children created
+    /// after it are not part of the history the seed carries.
+    cut_at: i64,
+}
+
+async fn load_replacement_prefix(
+    db: &LocalDb,
+    job_id: &str,
+    cut: ReplacementSourceCut<'_>,
+) -> Result<ReplacementPrefix, String> {
+    let history = load_job_history_reporting(db, job_id, HistoryMode::Active)
+        .await
+        .map_err(|error| {
+            format!("Cannot compose a replacement seed: its transcript could not be read: {error}")
+        })?;
+    let (prefix, cut_inside_last, cut_at) = match cut {
+        ReplacementSourceCut::Before { boundary, cut_at } => {
+            let boundary_turn = history
+                .events
+                .iter()
+                .find(|event| event.id == boundary.event_id)
+                .map(|event| event.turn_id.clone())
+                .ok_or(
+                    "Cannot compose a replacement seed: the replaced message is not in active history",
+                )?;
+            let prefix = prefix_rows_before(&history.events, &history.reconstruction, boundary)
+                .map_err(|error| format!("Cannot compose a replacement seed: {error}"))?;
+            let cut_inside_last = boundary_turn.is_none()
+                || prefix
+                    .last()
+                    .is_some_and(|row| row.turn_id.is_none() || row.turn_id == boundary_turn);
+            (prefix, cut_inside_last, cut_at)
+        }
+        ReplacementSourceCut::ActiveTip { revision } => {
+            let read = history
+                .replacements
+                .last()
+                .map_or(0, |change| change.revision);
+            if read != revision {
+                return Err(format!(
+                    "Cannot compose a replacement seed: active history is at revision {read}, not the {revision} this launch read"
+                ));
+            }
+            let rows = source_rows_through_end(&history.events, &history.reconstruction)
+                .map_err(|error| format!("Cannot compose a replacement seed: {error}"))?;
+            let cut_at = history
+                .events
+                .last()
+                .map_or(i64::MIN, |event| event.created_at);
+            (rows, false, cut_at)
+        }
+    };
+    Ok(ReplacementPrefix {
+        prefix,
+        source: ActiveSource {
+            ids: history
+                .events
+                .iter()
+                .map(|event| event.id.clone())
+                .collect(),
+            events: history.events.into_iter().map(EventRow::from).collect(),
+            replacements: history.replacements,
+        },
+        cut_inside_last,
+        cut_at,
+    })
+}
+
+/// The addresses of a thread's children created at or after `cut_at`.
+async fn children_created_since(
+    db: &LocalDb,
+    thread_id: Option<&str>,
+    cut_at: i64,
+) -> Result<HashSet<String>, String> {
+    let Some(thread_id) = thread_id else {
+        return Ok(HashSet::new());
+    };
+    db.query_all(
+        "SELECT p.key, child.number FROM issues child
+           JOIN projects p ON p.id = child.project_id
+          WHERE child.parent_thread_id = ?1 AND child.created_at >= ?2",
+        params![thread_id.to_string(), cut_at],
+        |row| {
+            Ok(cairn_uri::build_issue_uri(
+                &row.text(0)?,
+                row.i64(1)? as i32,
+            ))
+        },
+    )
+    .await
+    .map(|uris| uris.into_iter().collect())
+    .map_err(|error| format!("Failed to read this thread's newer children: {error}"))
+}
+
+fn current_revision(replacements: &[HistoryReplacement]) -> i64 {
+    replacements.last().map_or(0, |change| change.revision)
+}
+
+/// Decides which cached, block-indexed thread context (eras and a prior table of
+/// contents) may be reused against the active history now being composed.
+///
+/// Cached material records the history revision it was composed from. A
+/// replacement installed after that revision leaves every block before its cut
+/// unchanged and rewrites the rest, so material composed earlier is reusable
+/// only where it ends before the first block any later replacement touched. The
+/// block holding the event just before that position is counted as touched:
+/// a cut inside a turn shortens the block it falls in.
+///
+/// A replacement whose context boundary precedes its cut also abandoned rows
+/// before the corrected slot. Those rows are absent from active history, so
+/// `audit_ids` (the physical order, loaded only when such a replacement exists)
+/// locates the active row that preceded the boundary.
+struct CacheReuse<'a, 'b> {
+    ids: &'a [String],
+    blocks: &'a [TurnBlock<'b>],
+    replacements: &'a [HistoryReplacement],
+    audit_ids: Option<&'a [String]>,
+}
+
+/// The job's physical event order, when some installed replacement abandoned
+/// context before its cut; `None` otherwise, at no cost.
+async fn audit_order_if_needed(
+    db: &LocalDb,
+    job_id: &str,
+    replacements: &[HistoryReplacement],
+) -> Result<Option<Vec<String>>, String> {
+    if replacements
+        .iter()
+        .all(|change| change.context_event_id == change.cut_event_id)
+    {
+        return Ok(None);
+    }
+    let audit = load_job_history_reporting(db, job_id, HistoryMode::Audit)
+        .await
+        .map_err(|error| format!("Failed to read audit history for cached context: {error}"))?;
+    Ok(Some(
+        audit.events.into_iter().map(|event| event.id).collect(),
+    ))
+}
+
+impl CacheReuse<'_, '_> {
+    /// The first block material composed at `revision` may not cover.
+    fn limit(&self, revision: i64) -> Result<usize, String> {
+        let later: Vec<&HistoryReplacement> = self
+            .replacements
+            .iter()
+            .filter(|change| change.revision > revision)
+            .collect();
+        if later.is_empty() {
+            return Ok(usize::MAX);
+        }
+        // Each later replacement places its corrected message (or, inside a
+        // bundled delivery, the items it retained) where its cut was, and a
+        // replacement of that correction takes the same place. The earliest
+        // such row is where the oldest unseen change begins.
+        let position = self
+            .ids
+            .iter()
+            .position(|id| {
+                later.iter().any(|change| {
+                    *id == change.replacement_event_id
+                        || id
+                            .strip_prefix(change.cut_event_id.as_str())
+                            .is_some_and(|rest| rest.starts_with(":item:"))
+                })
+            })
+            .ok_or_else(|| {
+                "a replacement's position is absent from active history, so cached thread \
+                 context cannot be checked against it"
+                    .to_string()
+            })?;
+        let mut limit = match position.checked_sub(1) {
+            Some(previous) => block_index_of(self.blocks, previous),
+            None => 0,
+        };
+        for change in later
+            .iter()
+            .filter(|change| change.context_event_id != change.cut_event_id)
+        {
+            let audit = self.audit_ids.ok_or_else(|| {
+                "an earlier context boundary needs the audit order to be located".to_string()
+            })?;
+            let boundary = audit
+                .iter()
+                .position(|id| *id == change.context_event_id)
+                .ok_or("a replacement's context boundary is absent from audit history")?;
+            let active: HashMap<&str, usize> = self
+                .ids
+                .iter()
+                .enumerate()
+                .map(|(index, id)| (id.as_str(), index))
+                .collect();
+            let preceding = audit[..boundary]
+                .iter()
+                .rev()
+                .find_map(|id| active.get(id.as_str()).copied());
+            limit = limit.min(preceding.map_or(0, |at| block_index_of(self.blocks, at)));
+        }
+        Ok(limit)
+    }
+}
+
+/// The block holding event `position`. Blocks partition the events in order.
+fn block_index_of(blocks: &[TurnBlock<'_>], position: usize) -> usize {
+    let mut end = 0;
+    for (index, block) in blocks.iter().enumerate() {
+        end += block.events.len();
+        if position < end {
+            return index;
+        }
+    }
+    blocks.len()
+}
+
+fn block_before(end_block: i64, limit: usize) -> bool {
+    usize::try_from(end_block).is_ok_and(|end| end < limit)
+}
+
+/// Persisted eras that may still stand for their span, newest sequence first.
+///
+/// The kept eras are a run from the oldest: once one era reaches a changed
+/// block, it and every later one are left out, because a seed folds onward from
+/// the last kept era's end. `limit` further bounds them to the blocks the caller
+/// is composing from.
+/// Discarded eras stay persisted as the audit record of what was folded.
+async fn reusable_eras(
+    db: &LocalDb,
+    job_id: &str,
+    reuse: &CacheReuse<'_, '_>,
+    limit: usize,
+) -> Result<Vec<cairn_core::threads::eras::ThreadEra>, String> {
+    let mut eras = cairn_core::threads::eras::list_eras(db, job_id, i64::MAX, 0)
+        .await
+        .map_err(|error| format!("Failed to load thread eras: {error}"))?;
+    eras.reverse();
+    let mut kept = Vec::with_capacity(eras.len());
+    for era in eras {
+        let bound = reuse.limit(era.history_revision)?.min(limit);
+        if !block_before(era.end_block, bound) {
+            break;
+        }
+        kept.push(era);
+    }
+    kept.reverse();
+    Ok(kept)
 }
 
 /// What each turn weighs as era source: the tokens of its raw event payloads,
@@ -3366,7 +3861,7 @@ pub(crate) async fn compose_node_seed(
     let (coordinates, artifacts) = read_resource(db, move |conn| {
         Box::pin(async move {
             let coordinates = node_coordinates(conn, &job_id).await;
-            let artifacts = artifact_names(conn, &job_id)
+            let artifacts = artifact_names(conn, &job_id, None)
                 .await
                 .map_err(|error| format!("Failed to list this node's artifacts: {error}"))?;
             Ok((coordinates, artifacts))
@@ -3551,16 +4046,22 @@ fn render_working_documents(
     out
 }
 
+/// The names of a node's artifacts. With `unchanged_since`, only those whose
+/// every version was written and last updated before it: a document revised
+/// after a replacement's cut may carry the replaced exchange's content.
 async fn artifact_names(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
+    unchanged_since: Option<i64>,
 ) -> Result<Vec<String>, String> {
     let mut rows = conn
         .query(
-            "SELECT DISTINCT output_name FROM artifacts
+            "SELECT output_name FROM artifacts
              WHERE job_id = ?1 AND output_name IS NOT NULL AND output_name != ''
+             GROUP BY output_name
+             HAVING ?2 IS NULL OR MAX(MAX(created_at, updated_at)) < ?2
              ORDER BY output_name",
-            params![job_id],
+            params![job_id, unchanged_since],
         )
         .await
         .map_err(|error| error.to_string())?;
@@ -5180,26 +5681,280 @@ mod tests {
         );
     }
 
-    /// Paging the transcript load changes how it is read, never what is read:
-    /// the composed seed is byte-identical at three rows a page and unpaged.
+    /// Overwrite one fixture event's text with a canary.
+    async fn set_event_text(db: &LocalDb, id: &str, text: &str) {
+        db.execute(
+            "UPDATE events SET data = ?2 WHERE id = ?1",
+            params![id, serde_json::json!({ "content": text }).to_string()],
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Persist, at history revision 0 and from a session the job has left, a
+    /// generation minting the given eras and carrying the given chapters.
+    async fn cache_before_replacement(
+        db: &LocalDb,
+        eras: &[(i64, i64, &str)],
+        entries: Vec<TocEntry>,
+    ) {
+        compaction::persist_generation(
+            db,
+            THREAD_JOB,
+            &compaction::AppliedCompaction {
+                trigger: compaction::CompactionTrigger::Expiry,
+                source_session_id: "sess-0".into(),
+                entries,
+                seed_bytes: 0,
+                source_bytes: 0,
+                candidate_bytes: 0,
+                compacted_through_block: None,
+                recency_start_block: 0,
+                consumed_child_issue_ids: Vec::new(),
+                minted_eras: eras
+                    .iter()
+                    .map(|(start, end, summary)| compaction::EraMint {
+                        start_block: *start,
+                        end_block: *end,
+                        started_at: start * 10,
+                        ended_at: end * 10,
+                        summary: (*summary).into(),
+                        children: Vec::new(),
+                    })
+                    .collect(),
+                record_bytes: 0,
+                record_sections: RecordSections::default(),
+                prefix_bytes: None,
+                eras_through_seq: None,
+                history_revision: 0,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Install revision 1: the operator replaced turn 10's message, abandoning
+    /// turns 10–14, and the corrected message runs in its own turn.
+    async fn install_turn_ten_replacement(db: &LocalDb) {
+        let abandoned: Vec<String> = (10..=14)
+            .flat_map(|turn| [format!("ev-{turn}-user"), format!("ev-{turn}-assistant")])
+            .collect();
+        // The successor installation creates: its own session, run and turn,
+        // with the corrected event in that run.
+        db.execute_script(
+            "INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
+               VALUES ('sess-fix','job-thread','claude','open',2,200,200);
+             INSERT INTO runs(id, job_id, issue_id, status, created_at, updated_at)
+               VALUES ('run-fix','job-thread','i-thread','running',200,200);
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, created_at, updated_at)
+               VALUES ('turn-fix','sess-fix','run-fix','job-thread',1,200,200);",
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO events(id, run_id, sequence, timestamp, event_type, data, created_at, turn_id)
+             VALUES ('ev-fix','run-fix',1,200,'user',?1,200,'turn-fix')",
+            params![serde_json::json!({ "content": "CORRECTED_MESSAGE" }).to_string()],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO message_replacements (
+                 id, job_id, idempotency_key, request_payload, expected_history_revision,
+                 send_generation, target_delivery_id, target_revision, captured_turn_id,
+                 old_session_id, replacement_payload, cut_event_id, cut_item_ordinal,
+                 abandoned_event_ids, continuation, stage, new_session_id, new_turn_id,
+                 new_run_id, replacement_event_id, installed_revision, created_at
+             ) VALUES ('op-1','job-thread','key','{}',0,0,'q-10',0,'turn-14','sess-1','{}',
+                       'ev-10-user',0,?1,'{}','installed','sess-fix','turn-fix',
+                       'run-fix','ev-fix',1,200)",
+            params![serde_json::to_string(&abandoned).unwrap()],
+        )
+        .await
+        .unwrap();
+    }
+
+    fn chapter(overview: &str, start: i64, end: i64) -> TocEntry {
+        TocEntry {
+            source: EntrySource::Interstitial,
+            overview: overview.into(),
+            content_uri: format!("cairn://p/prj/platform/chat?offset={start}"),
+            child_issue_id: None,
+            start_block: start,
+            end_block: end,
+            start_turn_id: None,
+            end_turn_id: None,
+        }
+    }
+
+    /// A replacement rewrites history from its cut on, so an era or chapter
+    /// composed before it is reused only where it ends before the first changed
+    /// turn. The superseded era stays persisted as audit; the seed never shows
+    /// it, the abandoned turn, or the chapter that summarized it.
     #[tokio::test]
-    async fn a_thread_seed_is_byte_identical_whatever_the_transcript_page_size() {
-        use super::super::transcript::PAGE_ROWS_OVERRIDE;
-        let db = thread_fixture("thread-seed-paged.db").await;
-        mark_done_child(&db).await;
-        let paged = PAGE_ROWS_OVERRIDE
-            .scope(3, compose_thread_seed(&db, THREAD_JOB, NOW))
+    async fn a_thread_seed_never_reuses_cached_context_that_spans_a_replaced_message() {
+        let db = thread_fixture("thread-seed-replaced-cache.db").await;
+        set_event_text(&db, "ev-10-user", "CANARY_TYPO").await;
+        set_event_text(&db, "ev-11-assistant", "CANARY_ABANDONED_ANSWER").await;
+        cache_before_replacement(
+            &db,
+            &[(0, 3, "EARLY_ERA_SAFE"), (4, 11, "CANARY_STALE_ERA")],
+            vec![
+                chapter("SAFE_CHAPTER", 4, 6),
+                chapter("CANARY_CHAPTER", 5, 11),
+            ],
+        )
+        .await;
+        install_turn_ten_replacement(&db).await;
+
+        let seed = compose_thread_seed_with_policy(
+            &db,
+            THREAD_JOB,
+            NOW,
+            SeedPolicy {
+                budget_tokens: 20_000,
+                inline_eras: 3,
+            },
+            &WorkObserver::nothing(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(seed.history_revision, 1);
+        assert!(seed.content.contains("EARLY_ERA_SAFE"), "{}", seed.content);
+        assert!(
+            seed.content.contains("CORRECTED_MESSAGE"),
+            "{}",
+            seed.content
+        );
+        for canary in ["CANARY_TYPO", "CANARY_ABANDONED_ANSWER", "CANARY_STALE_ERA"] {
+            assert!(!seed.content.contains(canary), "{canary}: {}", seed.content);
+        }
+        assert!(seed
+            .entries
+            .iter()
+            .any(|entry| entry.overview == "SAFE_CHAPTER"));
+        assert!(!seed
+            .entries
+            .iter()
+            .any(|entry| entry.overview.contains("CANARY")));
+        let audit = cairn_core::threads::eras::list_eras(&db, THREAD_JOB, 10, 0)
             .await
             .unwrap();
-        let unpaged = PAGE_ROWS_OVERRIDE
-            .scope(usize::MAX, compose_thread_seed(&db, THREAD_JOB, NOW))
-            .await
-            .unwrap();
-        assert_eq!(paged.content, unpaged.content);
-        assert_eq!(paged.entries, unpaged.entries);
-        assert_eq!(paged.source_bytes, unpaged.source_bytes);
-        assert_eq!(paged.candidate_bytes, unpaged.candidate_bytes);
-        assert_eq!(db.live_connections(), 0);
+        assert_eq!(audit.len(), 2, "superseded eras remain the audit record");
+    }
+
+    /// The replacement seed ends strictly before the replaced message and
+    /// carries nothing the replaced exchange could have written: not an era
+    /// folded over the cut, not the mutable record, not a child it created.
+    #[tokio::test]
+    async fn a_thread_replacement_seed_carries_only_the_prefix_and_pre_cut_context() {
+        let db = thread_fixture("thread-replacement-seed.db").await;
+        set_event_text(&db, "ev-10-user", "CANARY_TYPO").await;
+        set_event_text(&db, "ev-12-assistant", "CANARY_ABANDONED_ANSWER").await;
+        write_intent(&db.thread_id, "CANARY_INTENT written by the replaced turn").await;
+        cache_before_replacement(
+            &db,
+            &[(0, 3, "EARLY_ERA_SAFE"), (4, 10, "CANARY_ERA_OVER_CUT")],
+            Vec::new(),
+        )
+        .await;
+        db.execute(
+            "INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at, parent_thread_id)
+             VALUES ('i-late','p',30,'CANARY_CHILD','active','none',105,105,?1)",
+            params![db.thread_id.as_str()],
+        )
+        .await
+        .unwrap();
+
+        let seed = compose_replacement_thread_seed(
+            &db,
+            THREAD_JOB,
+            ReplacementSourceCut::Before {
+                boundary: EventItemBoundary {
+                    event_id: "ev-10-user",
+                    item_ordinal: 0,
+                },
+                cut_at: 100,
+            },
+            NOW,
+            SeedPolicy {
+                budget_tokens: 20_000,
+                inline_eras: 3,
+            },
+            &WorkObserver::nothing(),
+        )
+        .await
+        .unwrap();
+
+        assert!(seed.starts_with("## Replacement"), "{seed}");
+        assert!(seed.contains("recent turn 9"), "{seed}");
+        assert!(seed.contains("EARLY_ERA_SAFE"), "{seed}");
+        assert!(
+            seed.contains("Running panel for the executor fleet"),
+            "{seed}"
+        );
+        for canary in [
+            "CANARY_TYPO",
+            "CANARY_ABANDONED_ANSWER",
+            "CANARY_ERA_OVER_CUT",
+            "CANARY_INTENT",
+            "CANARY_CHILD",
+            "recent turn 11",
+        ] {
+            assert!(!seed.contains(canary), "{canary}: {seed}");
+        }
+    }
+
+    /// Rebuilding a correction's unproven context reads the whole active
+    /// history at its installed revision: the correction once with what
+    /// preceded it, nothing it replaced, no mutable record. A read at another
+    /// revision is refused rather than composed.
+    #[tokio::test]
+    async fn a_thread_rebuilt_through_its_active_tip_carries_the_correction_once() {
+        let db = thread_fixture("thread-replacement-active-tip.db").await;
+        set_event_text(&db, "ev-10-user", "CANARY_TYPO").await;
+        set_event_text(&db, "ev-11-assistant", "CANARY_ABANDONED_ANSWER").await;
+        write_intent(&db.thread_id, "CANARY_INTENT written by the replaced turn").await;
+        install_turn_ten_replacement(&db).await;
+        let policy = || SeedPolicy {
+            budget_tokens: 20_000,
+            inline_eras: 3,
+        };
+
+        let seed = compose_replacement_thread_seed(
+            &db,
+            THREAD_JOB,
+            ReplacementSourceCut::ActiveTip { revision: 1 },
+            NOW,
+            policy(),
+            &WorkObserver::nothing(),
+        )
+        .await
+        .unwrap();
+
+        assert!(seed.contains(REPLACEMENT_REBUILT_SEED_NOTICE), "{seed}");
+        assert_eq!(seed.matches("CORRECTED_MESSAGE").count(), 1, "{seed}");
+        assert!(seed.contains("recent turn 9"), "{seed}");
+        for canary in ["CANARY_TYPO", "CANARY_ABANDONED_ANSWER", "CANARY_INTENT"] {
+            assert!(!seed.contains(canary), "{canary}: {seed}");
+        }
+        let stale = compose_replacement_thread_seed(
+            &db,
+            THREAD_JOB,
+            ReplacementSourceCut::ActiveTip { revision: 0 },
+            NOW,
+            policy(),
+            &WorkObserver::nothing(),
+        )
+        .await;
+        assert!(
+            stale
+                .as_ref()
+                .is_err_and(|error| error.contains("revision")),
+            "{stale:?}"
+        );
     }
 
     #[tokio::test]
@@ -5243,6 +5998,7 @@ mod tests {
                 record_sections: first.record_sections,
                 prefix_bytes: None,
                 eras_through_seq: first.eras_through_seq,
+                history_revision: first.history_revision,
             },
             1_000,
         )
@@ -5622,6 +6378,7 @@ mod tests {
                 record_sections: first.record_sections,
                 prefix_bytes: None,
                 eras_through_seq: first.eras_through_seq,
+                history_revision: first.history_revision,
             },
             1_000,
         )
@@ -6349,23 +7106,44 @@ mod tests {
             .is_empty());
     }
 
+    /// A node's replacement seed is the ordinary budgeted node shape over the
+    /// exact prefix, and points only at documents no later write has touched.
     #[tokio::test]
-    async fn a_node_seed_is_byte_identical_whatever_the_transcript_page_size() {
-        use super::super::transcript::PAGE_ROWS_OVERRIDE;
-        let db = node_fixture(
-            "node-seed-paged.db",
-            40,
-            &"analysis of the parser module and its callers ".repeat(30),
-            true,
+    async fn a_node_replacement_seed_ends_before_the_cut_and_omits_revised_documents() {
+        let db = node_fixture("node-replacement-seed.db", 6, "body", true).await;
+        db.execute_script(
+            "INSERT INTO artifacts(id, job_id, artifact_type, schema_version, data, version, output_name, created_at, updated_at, confirmed)
+               VALUES ('a-notes','job-node','notes',1,'{}',1,'notes',1,55,1);",
         )
-        .await;
-        let budget = SeedPolicy::default().budget_tokens;
-        let paged = PAGE_ROWS_OVERRIDE.scope(3, node_seed(&db, budget)).await;
-        let unpaged = PAGE_ROWS_OVERRIDE
-            .scope(usize::MAX, node_seed(&db, budget))
-            .await;
-        assert_eq!(paged, unpaged);
-        assert_eq!(db.live_connections(), 0);
+        .await
+        .unwrap();
+
+        let seed = compose_replacement_node_seed(
+            &db,
+            &node_job(&db).await,
+            ReplacementSourceCut::Before {
+                boundary: EventItemBoundary {
+                    event_id: "ev-5-user",
+                    item_ordinal: 0,
+                },
+                cut_at: 50,
+            },
+            SeedPolicy::default().budget_tokens,
+        )
+        .await
+        .unwrap();
+
+        assert!(seed.starts_with("## Replacement"), "{seed}");
+        assert!(seed.contains("Reply 4."), "{seed}");
+        assert!(seed.contains("Artifact `plan`"), "{seed}");
+        for absent in [
+            "Step 5:",
+            "Reply 5.",
+            "NEWEST_TURN_MARKER",
+            "Artifact `notes`",
+        ] {
+            assert!(!seed.contains(absent), "{absent}: {seed}");
+        }
     }
 
     #[tokio::test]

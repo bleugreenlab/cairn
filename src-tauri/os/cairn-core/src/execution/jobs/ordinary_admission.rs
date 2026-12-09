@@ -35,16 +35,44 @@ struct OrdinaryLaunchState {
     project_id: String,
     session_status: String,
     current_session_id: Option<String>,
+    /// The run the prepared turn is bound to now.
+    turn_run_id: Option<String>,
+    correction: CorrectionOwnership,
 }
 
+use cairn_db::storage::message_replacements::CorrectionOwnership;
+
+/// Refusal for a correction's packet whose turn no longer owns the job's
+/// current correction: a newer edit installed, the head moved, or the turn was
+/// settled. Its prepared input never reaches a provider.
+const STALE_CORRECTION_REFUSAL: &str = "prepared correction is no longer the job's current history";
+/// Refusal for a correction's packet while an edit is reserved on its job.
+/// The turn stays the correction's; the edit's stop, or the redrive after the
+/// edit fails, decides what runs next.
+const BLOCKED_CORRECTION_REFUSAL: &str = "an edit is reserved on this job";
+
 impl OrdinaryLaunchState {
-    fn refusal_reason(&self, session_id: &str) -> Option<&'static str> {
+    /// Why the prepared launch of `run_id` in `session_id` must not start now.
+    /// Read under the job's launch lock immediately before the provider start,
+    /// so it is the final word on the packet.
+    fn refusal_reason(&self, session_id: &str, run_id: &str) -> Option<&'static str> {
         if self.session_status != "open" || self.current_session_id.as_deref() != Some(session_id) {
-            Some("session closed before launch")
-        } else if self.run_status != "starting" || !self.turn_awaits_launch {
-            Some("run or turn is no longer launchable")
-        } else {
-            None
+            return Some("session closed before launch");
+        }
+        if self.run_status != "starting" || !self.turn_awaits_launch {
+            return Some("run or turn is no longer launchable");
+        }
+        match self.correction {
+            CorrectionOwnership::NotCorrection => None,
+            CorrectionOwnership::Stale => Some(STALE_CORRECTION_REFUSAL),
+            CorrectionOwnership::Blocked => Some(BLOCKED_CORRECTION_REFUSAL),
+            // A correction travels only in the packet its turn is bound to:
+            // a packet left behind by an earlier withdrawal never matches a
+            // turn a later launch rebound.
+            CorrectionOwnership::Current if self.turn_run_id.as_deref() != Some(run_id) => {
+                Some("run or turn is no longer launchable")
+            }
+            CorrectionOwnership::Current => None,
         }
     }
 }
@@ -57,20 +85,39 @@ fn load_ordinary_launch_state(
     let run = run_id.to_string();
     let turn = turn_id.to_string();
     run_db(async move {
-        db.query_opt(
-            format!(
-                "SELECT r.status,{},j.project_id,s.status,j.current_session_id FROM runs r JOIN jobs j ON j.id=r.job_id JOIN sessions s ON s.id=r.session_id JOIN turns t ON t.id=?2 WHERE r.id=?1",
-                super::TURN_AWAITS_LAUNCH_SQL
-            ),
-            (run, turn),
-            |row| Ok(OrdinaryLaunchState {
-                run_status: row.text(0)?,
-                turn_awaits_launch: row.i64(1)? != 0,
-                project_id: row.text(2)?,
-                session_status: row.text(3)?,
-                current_session_id: row.opt_text(4)?,
-            }),
-        )
+        db.read(|conn| {
+            let (run, turn) = (run.clone(), turn.clone());
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        format!(
+                            "SELECT r.status,{},j.project_id,s.status,j.current_session_id,t.run_id FROM runs r JOIN jobs j ON j.id=r.job_id JOIN sessions s ON s.id=r.session_id JOIN turns t ON t.id=?2 WHERE r.id=?1",
+                            super::TURN_AWAITS_LAUNCH_SQL
+                        ),
+                        (run.as_str(), turn.as_str()),
+                    )
+                    .await?;
+                let Some(row) = rows.next().await? else {
+                    return Ok(None);
+                };
+                let (run_status, turn_awaits_launch, project_id, session_status) =
+                    (row.text(0)?, row.i64(1)? != 0, row.text(2)?, row.text(3)?);
+                let (current_session_id, turn_run_id) = (row.opt_text(4)?, row.opt_text(5)?);
+                drop(rows);
+                let correction =
+                    cairn_db::storage::message_replacements::correction_ownership_conn(conn, &turn)
+                        .await?;
+                Ok(Some(OrdinaryLaunchState {
+                    run_status,
+                    turn_awaits_launch,
+                    project_id,
+                    session_status,
+                    current_session_id,
+                    turn_run_id,
+                    correction,
+                }))
+            })
+        })
         .await
         .map_err(|e| e.to_string())
     })
@@ -94,7 +141,7 @@ fn resume_warm_race(
     })?;
     let state = load_ordinary_launch_state(owning.clone(), &snapshot.run_id, &snapshot.turn_id)?
         .ok_or_else(|| "prepared ordinary warm continuation is no longer durable".to_string())?;
-    if let Some(reason) = state.refusal_reason(&snapshot.session_id) {
+    if let Some(reason) = state.refusal_reason(&snapshot.session_id, &snapshot.run_id) {
         return withdraw_unlaunched(orch, lease, snapshot, launch_guard, reason);
     }
     let project_id = state.project_id;
@@ -388,6 +435,12 @@ pub(super) fn enqueue_or_start(
             session_id: session_id.clone(),
             source_backend_id: source_backend_id.clone(),
         },
+        // A rewind is not idempotent, so it must never ride a launch intent
+        // that recovery could replay; only message replacement starts one.
+        crate::backends::SessionStart::Rewind { .. } => return Err(
+            "a native rewind is started only by message replacement, never by ordinary admission"
+                .to_string(),
+        ),
     };
     let routed_provider =
         crate::credentials::RoutedProvider::for_backend(&backend.name().to_ascii_lowercase());
@@ -585,7 +638,7 @@ fn start_stateless_now(
     let launch_state = load_ordinary_launch_state(owning, &prepared.run_id, &prepared.turn_id)?;
     let refusal = launch_state
         .as_ref()
-        .map(|state| state.refusal_reason(&prepared.session_id))
+        .map(|state| state.refusal_reason(&prepared.session_id, &prepared.run_id))
         .unwrap_or(Some("run or turn is no longer launchable"));
     if let Some(reason) = refusal {
         return_undelivered_attention(
@@ -594,12 +647,12 @@ fn start_stateless_now(
             &prepared.turn_id,
             TurnDelivery::Unknown,
         );
-        let settled = settle_unlaunched_run(orch, &prepared.run_id, &prepared.turn_id)?;
+        let withdrawn = settle_unlaunched_run(orch, &prepared.run_id, &prepared.turn_id)?;
         // Recomputing may launch a successor: neither the old launch claim nor
         // this non-reentrant mutex may survive into it.
         drop(prepared.launch_claim.take());
         drop(launch_guard);
-        if settled {
+        if withdrawn != Withdrawn::NotOurs {
             log::info!(
                 "withdrew stateless launch of run {}: {reason}",
                 prepared.run_id
@@ -612,6 +665,7 @@ fn start_stateless_now(
                 );
             }
         }
+        relaunch_kept_replacement(orch, &prepared.job_id, withdrawn);
         return Ok(false);
     }
     let started = super::start_ordinary_session_now(orch, prepared, identity_override);
@@ -1183,7 +1237,7 @@ fn start_leased_inner(
         load_ordinary_launch_state(owning.clone(), &snapshot.run_id, &snapshot.turn_id)?;
     let refusal = launch_state
         .as_ref()
-        .map(|state| state.refusal_reason(&snapshot.session_id))
+        .map(|state| state.refusal_reason(&snapshot.session_id, &snapshot.run_id))
         .unwrap_or(Some("run or turn is no longer launchable"));
     if let Some(reason) = refusal {
         return withdraw_unlaunched(orch, lease, &snapshot, launch_guard, reason);
@@ -1491,12 +1545,12 @@ fn withdraw_unlaunched(
         &snapshot.turn_id,
         TurnDelivery::Unknown,
     );
-    let settled = settle_unlaunched_run(orch, &snapshot.run_id, &snapshot.turn_id)?;
+    let withdrawn = settle_unlaunched_run(orch, &snapshot.run_id, &snapshot.turn_id)?;
     finish(orch, lease, "cancelled", Some(detail))?;
     // Re-deriving the job may launch it again, and the launch lock is not
     // reentrant.
     drop(launch_guard);
-    if settled {
+    if withdrawn != Withdrawn::NotOurs {
         log::info!(
             "withdrew promoted launch of run {} for job {} before any process: {detail}",
             &snapshot.run_id[..snapshot.run_id.len().min(8)],
@@ -1509,19 +1563,65 @@ fn withdraw_unlaunched(
             );
         }
     }
+    relaunch_kept_replacement(orch, &snapshot.job_id, withdrawn);
     Ok(false)
 }
 
+/// What withdrawing a run that never reached a process settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Withdrawn {
+    /// The run was no longer `starting`: whoever ended it owns its turn too.
+    NotOurs,
+    /// The run exited and the turn it would have started was cancelled.
+    Settled,
+    /// The run exited, but its turn is an installed message replacement's
+    /// successor and stays pending, unbound, for a later launch to deliver the
+    /// correction. `first` is whether the withdrawn run was the one
+    /// installation pre-allocated.
+    ReplacementKept { first: bool },
+}
+
+/// Launch an installed replacement's kept turn again, through the ordinary
+/// replacement funnel, when admission withdrew the run installation
+/// pre-allocated for it. Only that first withdrawal relaunches: a relaunch's own
+/// run being withdrawn too leaves the turn pending for the job's next launch or
+/// the boot relaunch of installed turns, so a refusal that persists cannot
+/// loop. The relaunch cannot adopt the exited run, so it starts on a new run
+/// from the recorded safe prefix, never a native continuation.
+fn relaunch_kept_replacement(orch: &Orchestrator, job_id: &str, withdrawn: Withdrawn) {
+    if withdrawn != (Withdrawn::ReplacementKept { first: true }) {
+        return;
+    }
+    let lock = orch.job_launch_lock(job_id);
+    let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Err(error) =
+        super::lifecycle::continue_job_launch_locked_for_replacement(orch, job_id, guard)
+    {
+        log::warn!("could not relaunch job {job_id}'s withdrawn message replacement: {error}");
+    }
+}
+
 /// Settle a still-`starting` run whose launch is being withdrawn before it
-/// reached a process, with the pending turn bound to it. Returns whether this
-/// call settled it; a run no longer `starting` was settled by whoever ended it,
-/// and its turn is theirs too.
+/// reached a process, with the pending turn bound to it. A run no longer
+/// `starting` was settled by whoever ended it, and its turn is theirs too.
 ///
 /// Nothing failed, so the run ends `exited` rather than `crashed`, and the turn
 /// `cancelled` as `launch_refused` rather than `failed`: the job projection
 /// reads a cancelled turn as resumable, never as failed work, so the job rests
 /// on whatever the session's live process does next.
-fn settle_unlaunched_run(orch: &Orchestrator, run_id: &str, turn_id: &str) -> Result<bool, String> {
+///
+/// A turn that owns the job's current correction, or still owns it behind a
+/// reserved edit ([`CorrectionOwnership`]), is the one exception. Its corrected
+/// message is already the visible history and reaches the agent only through
+/// that pending turn, so cancelling it would lose the correction for good. It
+/// is unbound from the exited run and kept pending instead. A stale
+/// correction's turn is cancelled like any other, so its packet can never be
+/// delivered by a later ordinary launch.
+fn settle_unlaunched_run(
+    orch: &Orchestrator,
+    run_id: &str,
+    turn_id: &str,
+) -> Result<Withdrawn, String> {
     let dbs = orch.db.clone();
     let run_id = run_id.to_string();
     let turn_id = turn_id.to_string();
@@ -1549,7 +1649,41 @@ fn settle_unlaunched_run(orch: &Orchestrator, run_id: &str, turn_id: &str) -> Re
                             )
                             .await?;
                         if changed == 0 {
-                            return Ok(false);
+                            return Ok(Withdrawn::NotOurs);
+                        }
+                        // A withdrawn launch of a native replacement's prepared
+                        // run fails its one native start: the next start of the
+                        // corrected turn begins from the recorded safe prefix.
+                        cairn_db::storage::message_replacements::spend_native_start_for_withdrawn_run_conn(
+                            conn, &run_id,
+                        )
+                        .await?;
+                        use cairn_db::storage::message_replacements as journal;
+                        let ownership = journal::correction_ownership_conn(conn, &turn_id).await?;
+                        if matches!(
+                            ownership,
+                            CorrectionOwnership::Current | CorrectionOwnership::Blocked
+                        ) {
+                            let kept = conn.execute(
+                                "UPDATE turns SET run_id=NULL, updated_at=?3 WHERE id=?1 AND run_id=?2 AND state='pending'",
+                                cairn_db::turso::params![turn_id.as_str(), run_id.as_str(), now],
+                            )
+                            .await?;
+                            conn.on_commit(cairn_db::admission_hint::evidence_changed);
+                            if kept == 0 {
+                                // Bound to another launch, which owns it.
+                                return Ok(Withdrawn::Settled);
+                            }
+                            // Only a current installed successor withdrawn from
+                            // the run installation pre-allocated relaunches;
+                            // a blocked turn waits for its edit to settle.
+                            let first = ownership == CorrectionOwnership::Current
+                                && journal::installed_for_turn_conn(conn, &turn_id)
+                                    .await?
+                                    .is_some_and(|operation| {
+                                        operation.new_run_id.as_deref() == Some(run_id.as_str())
+                                    });
+                            return Ok(Withdrawn::ReplacementKept { first });
                         }
                         let cancelled = conn.execute(
                             // Every turn the launch would have started: pending, or
@@ -1575,25 +1709,28 @@ fn settle_unlaunched_run(orch: &Orchestrator, run_id: &str, turn_id: &str) -> Re
                         )
                         .await?;
                         conn.on_commit(cairn_db::admission_hint::evidence_changed);
-                        Ok(true)
+                        Ok(Withdrawn::Settled)
                     })
                 }
             })
             .await
             .map_err(|e| e.to_string())?;
-        if !settled {
-            return Ok(None);
+        if settled == Withdrawn::NotOurs {
+            return Ok((settled, None));
         }
-        Ok(Some([
-            crate::notify::run_db_change_for_id(&db, &run_id, "update").await,
-            crate::notify::turn_db_change_for_id(&db, &turn_id, "update").await,
-        ]))
+        Ok((
+            settled,
+            Some([
+                crate::notify::run_db_change_for_id(&db, &run_id, "update").await,
+                crate::notify::turn_db_change_for_id(&db, &turn_id, "update").await,
+            ]),
+        ))
     })?;
-    let settled = changes.is_some();
+    let (withdrawn, changes) = changes;
     for change in changes.into_iter().flatten() {
         let _ = orch.services.emitter.emit("db-change", change);
     }
-    Ok(settled)
+    Ok(withdrawn)
 }
 
 /// Return the attention delivery a queued launch's turn carried, because the
@@ -2695,6 +2832,178 @@ mod tests {
             text(&orch, "SELECT CAST(COUNT(*) AS TEXT) FROM events WHERE run_id='r2' AND event_type<>'user'").await,
             "0"
         );
+    }
+
+    /// Make the fixture's queued launch an installed correction's: its pending
+    /// turn `t` the job's head and the successor of an installed operation at
+    /// the job's current history revision.
+    async fn queue_correction(orch: &Orchestrator) {
+        orch.db.local.execute_script(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO message_replacements (id, job_id, idempotency_key, request_payload,
+                 expected_history_revision, send_generation, target_delivery_id, target_revision,
+                 captured_turn_id, old_session_id, replacement_payload, cut_event_id,
+                 cut_item_ordinal, continuation, stage, new_session_id, new_turn_id, new_run_id,
+                 replacement_event_id, installed_revision, created_at)
+               VALUES ('op', 'j', 'op', '{}', 0, 0, 'delivery', 0, 'old-turn', 'old-session',
+                 '{\"text\":\"fixed\"}', 'cut', 0, '{\"kind\":\"cold\",\"reason\":\"r\",\"seed\":\"SEED\"}',
+                 'installed', 's', 't', 'cold', 'corrected', 1, 1);
+             INSERT INTO job_history_revisions(job_id, revision) VALUES ('j', 1);
+             UPDATE jobs SET current_turn_id = 't' WHERE id = 'j';",
+        ).await.unwrap();
+    }
+
+    async fn ownership_of_t(orch: &Orchestrator) -> super::CorrectionOwnership {
+        orch.db
+            .local
+            .read(|conn| {
+                Box::pin(async move {
+                    cairn_db::storage::message_replacements::correction_ownership_conn(conn, "t")
+                        .await
+                })
+            })
+            .await
+            .unwrap()
+    }
+
+    /// The promoter's final recheck, under the launch lock, delivers a queued
+    /// correction only while its turn owns the job's current correction in the
+    /// packet it is bound to. A stale packet is withdrawn and its turn
+    /// cancelled, with no ordinary launch in its place; a packet blocked by a
+    /// reserved edit is withdrawn but its turn kept, pending and unbound, for
+    /// the edit to settle.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_queued_correction_starts_only_while_its_turn_owns_the_current_correction() {
+        use super::CorrectionOwnership as Owned;
+        let stale = "cancelled:launch_refused";
+        for (case, mutation, ownership, detail, turn_after) in [
+            ("current", "", Owned::Current, None, "running"),
+            (
+                "superseded",
+                "UPDATE job_history_revisions SET revision = 2 WHERE job_id = 'j';",
+                Owned::Stale,
+                Some(super::STALE_CORRECTION_REFUSAL),
+                stale,
+            ),
+            (
+                "head-moved",
+                "UPDATE jobs SET current_turn_id = 'elsewhere' WHERE id = 'j';",
+                Owned::Stale,
+                Some(super::STALE_CORRECTION_REFUSAL),
+                stale,
+            ),
+            (
+                "orphaned-recovery",
+                "DELETE FROM message_replacements; UPDATE turns SET start_reason = 'correction_recovery' WHERE id = 't';",
+                Owned::Stale,
+                Some(super::STALE_CORRECTION_REFUSAL),
+                stale,
+            ),
+            (
+                "rebound",
+                "UPDATE turns SET run_id = 'later' WHERE id = 't';",
+                Owned::Current,
+                Some("run or turn is no longer launchable"),
+                "pending:later",
+            ),
+            (
+                "reserved",
+                "INSERT INTO message_replacements (id, job_id, idempotency_key, request_payload,
+                     expected_history_revision, send_generation, target_delivery_id, target_revision,
+                     captured_turn_id, captured_run_id, old_session_id, replacement_payload,
+                     cut_event_id, cut_item_ordinal, stage, created_at)
+                   VALUES ('edit', 'j', 'edit', '{}', 1, 0, 'corrected-delivery', 0, 't', 'cold',
+                     's', '{\"text\":\"again\"}', 'corrected', 0, 'reserved', 2);",
+                Owned::Blocked,
+                Some(super::BLOCKED_CORRECTION_REFUSAL),
+                "pending:",
+            ),
+        ] {
+            let (orch, request, snapshot) =
+                lifecycle_fixture(&format!("ordinary-correction-{case}.db")).await;
+            queue_correction(&orch).await;
+            if !mutation.is_empty() {
+                orch.db.local.execute_script(mutation).await.unwrap();
+            }
+            assert_eq!(ownership_of_t(&orch).await, ownership, "{case}");
+            let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = starts.clone();
+            let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+                &orch,
+                move || Box::new(CountingBackend(counted.clone())),
+            );
+
+            let started =
+                super::start_leased(&orch, super::OrdinaryLease::Private(request), snapshot)
+                    .unwrap();
+
+            assert_eq!(started, detail.is_none(), "{case}");
+            assert_eq!(
+                starts.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(detail.is_none()),
+                "{case}: a refused correction starts nothing, ordinary fallback included"
+            );
+            let Some(detail) = detail else {
+                continue;
+            };
+            assert_eq!(
+                request_state(&orch, "req").await,
+                ("cancelled".to_string(), Some(detail.to_string())),
+                "{case}"
+            );
+            assert_eq!(
+                text(
+                    &orch,
+                    "SELECT status || ':' || COALESCE(exit_reason, '') FROM runs WHERE id='cold'"
+                )
+                .await,
+                format!("exited:{}", super::LAUNCH_SUPERSEDED_EXIT_REASON),
+                "{case}"
+            );
+            let turn = if turn_after == stale {
+                "SELECT state || ':' || COALESCE(end_reason, '') FROM turns WHERE id='t'"
+            } else {
+                "SELECT state || ':' || COALESCE(run_id, '') FROM turns WHERE id='t'"
+            };
+            assert_eq!(text(&orch, turn).await, turn_after, "{case}");
+        }
+    }
+
+    /// An operator Stop while a correction's launch waits in the queue settles
+    /// its turn, which then owns nothing: a later promotion of the packet, or
+    /// any recovery, never delivers it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn stopping_a_queued_correction_ends_its_ownership_and_nothing_delivers_it() {
+        let (orch, _, _) = lifecycle_fixture("ordinary-stop-queued-correction.db").await;
+        queue_correction(&orch).await;
+        orch.db.local.execute(
+            "UPDATE runtime_admission_requests SET state='queued', lease_owner=NULL, lease_expires_at=NULL WHERE request_id='req'",
+            (),
+        ).await.unwrap();
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = starts.clone();
+        let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+            &orch,
+            move || Box::new(CountingBackend(counted.clone())),
+        );
+
+        crate::orchestrator::lifecycle::stop_job(&orch, "j").unwrap();
+        promote_and_settle(&orch);
+
+        assert_eq!(
+            text(
+                &orch,
+                "SELECT state || ':' || COALESCE(end_reason, '') FROM turns WHERE id='t'"
+            )
+            .await,
+            "cancelled:user_stop"
+        );
+        assert_eq!(
+            ownership_of_t(&orch).await,
+            super::CorrectionOwnership::Stale
+        );
+        assert_eq!(request_state(&orch, "req").await.0, "cancelled");
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test(flavor = "current_thread")]

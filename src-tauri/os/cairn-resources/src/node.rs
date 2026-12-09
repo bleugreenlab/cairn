@@ -21,8 +21,9 @@ use super::common::{
 use super::transcript::{
     finish_turn_rows, format_raw_transcript, format_transcript_digest_with, gather_single_event,
     gather_turn_rows, get_nth_run_id, grep_transcript_content, load_job_events_ordered,
-    parse_raw_transcript_format, render_single_event, transcript_from_rows, DigestCoordinate,
-    DigestMeta, EventRow, RawTranscriptFormat, FIRST_JOB_SESSION,
+    load_job_events_with_mode, parse_raw_transcript_format, render_single_event,
+    transcript_from_rows, DigestCoordinate, DigestMeta, EventRow, RawTranscriptFormat,
+    FIRST_JOB_SESSION,
 };
 use cairn_core::internal::mcp::handlers::search::{GrepPayload, GrepWindow};
 use cairn_core::internal::resource_support::query::find_query_value;
@@ -486,22 +487,29 @@ fn activity_preview(text: &str) -> String {
 /// rows. Archived assistant events store their body at git coordinates, not in
 /// `data`, so they are excluded rather than reconstructed — a summary read must
 /// stay cheap, and a completed/archived node has its artifact to read instead.
+/// After an operator replaced a message, only runs launched since the newest
+/// replacement are quoted, so an abandoned answer never becomes the preview.
 async fn latest_assistant_preview(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
 ) -> Option<String> {
+    let current =
+        cairn_db::storage::message_replacements::run_after_installed_replacements_sql("r", "?1");
     let mut rows = conn
         .query(
-            "
+            &format!(
+                "
             SELECT e.data
             FROM events e
             JOIN runs r ON e.run_id = r.id
             WHERE r.job_id = ?1
               AND e.event_type = 'assistant'
               AND (e.storage_mode IS NULL OR e.storage_mode = 'full')
+              AND {current}
             ORDER BY e.created_at DESC, e.rowid DESC
             LIMIT 30
-            ",
+            "
+            ),
             (job_id,),
         )
         .await
@@ -3712,7 +3720,13 @@ pub(super) async fn render_job_chat_raw(
     job_id: &str,
     format: RawTranscriptFormat,
 ) -> Result<String, String> {
-    let event_rows = match load_job_events_ordered(db, job_id).await {
+    let event_rows = match load_job_events_with_mode(
+        db,
+        job_id,
+        cairn_core::transcripts::history::HistoryMode::Audit,
+    )
+    .await
+    {
         Ok(rows) => rows,
         Err(error) => return Err(format!("Failed to read this node's transcript: {error}")),
     };
@@ -3793,13 +3807,14 @@ pub(super) async fn load_node_chat_turn(
         move |conn, job| {
             Box::pin(async move {
                 let turn_id = job_turn_id(conn, &job.id, &label, turn_seq).await?;
-                let hot = gather_turn_rows(conn, &turn_id, hot_only).await?;
-                Ok::<_, String>((turn_id, hot))
+                let gathered = gather_turn_rows(conn, &job.id, &turn_id, hot_only).await?;
+                Ok::<_, String>((turn_id, gathered))
             })
         },
     );
-    let (turn_id, hot) = read.await?.1?;
-    let event_rows = finish_turn_rows(db, &turn_id, hot).await?;
+    let (job, turn) = read.await?;
+    let (turn_id, gathered) = turn?;
+    let event_rows = finish_turn_rows(db, &job.id, &turn_id, gathered).await?;
 
     if event_rows.is_empty() {
         return Err(format!(
@@ -4567,7 +4582,13 @@ pub(super) async fn read_task_chat_raw(
             Err(error) => return Err(error),
         };
 
-    let event_rows = match load_job_events_ordered(db, &task_job.id).await {
+    let event_rows = match load_job_events_with_mode(
+        db,
+        &task_job.id,
+        cairn_core::transcripts::history::HistoryMode::Audit,
+    )
+    .await
+    {
         Ok(rows) => rows,
         Err(error) => return Err(format!("Failed to read this task's transcript: {error}")),
     };
@@ -4663,15 +4684,17 @@ pub(super) async fn load_task_chat_turn(
         move |conn, _parent_job, task_job| {
             Box::pin(async move {
                 let turn = task_turn_id(conn, &task_job.id, turn_seq).await;
-                let hot = match &turn {
-                    TaskTurn::Found(id) => gather_turn_rows(conn, id, hot_only).await,
+                let gathered = match &turn {
+                    TaskTurn::Found(id) => gather_turn_rows(conn, &task_job.id, id, hot_only)
+                        .await
+                        .map(Some),
                     _ => Ok(None),
                 };
-                (turn, hot)
+                (turn, gathered)
             })
         },
     );
-    let (turn, hot) = read.await?.2;
+    let (_, task_job, (turn, gathered)) = read.await?;
     let turn_id = match turn {
         TaskTurn::Found(turn_id) => turn_id,
         TaskTurn::NoSession => return Err("No session found for this task.".to_string()),
@@ -4689,7 +4712,10 @@ pub(super) async fn load_task_chat_turn(
         }
     };
 
-    let event_rows = finish_turn_rows(db, &turn_id, hot?).await?;
+    let Some(gathered) = gathered? else {
+        return Err("Task turn resolved without its rows".to_string());
+    };
+    let event_rows = finish_turn_rows(db, &task_job.id, &turn_id, gathered).await?;
 
     if event_rows.is_empty() {
         return Err(format!(
@@ -5736,8 +5762,8 @@ mod history_parity_tests {
                 );
                 assert_eq!(
                     db.read_statement_count() - statements,
-                    if task { 8 } else { 7 },
-                    "metadata + session + turn + events, unchanged main shape"
+                    if task { 9 } else { 8 },
+                    "metadata + session + turn + edit journal + events"
                 );
                 let statements = db.read_statement_count();
                 let before = db.read_checkout_count();

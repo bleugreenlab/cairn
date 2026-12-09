@@ -17,6 +17,12 @@ pub const SESSION_ID_FLAG: &str = "--session-id";
 /// the orphan sweep alongside [`SESSION_ID_FLAG`].
 pub const RESUME_FLAG: &str = "--resume";
 
+/// With [`RESUME_FLAG`], the assistant event a resumed session continues
+/// from, inclusive: everything the session recorded after it is left out of
+/// the conversation. Not in the CLI's help; measured on the pinned release
+/// (`crate::interface::rewind`).
+pub const RESUME_AT_FLAG: &str = "--resume-session-at";
+
 /// Configuration for building Claude CLI arguments.
 #[derive(Debug, Clone)]
 pub struct ClaudeArgsConfig {
@@ -149,6 +155,15 @@ pub fn build_claude_args(config: &ClaudeArgsConfig) -> Vec<String> {
         SessionStart::Resume { backend_id, .. } => {
             args.push(RESUME_FLAG.to_string());
             args.push(backend_id.clone());
+        }
+        SessionStart::Rewind { rewind, .. } => {
+            args.push(RESUME_FLAG.to_string());
+            args.push(rewind.conversation_id().to_string());
+            // The launch refuses a rewind that is not Claude's before it gets
+            // here; were one to arrive, an empty anchor fails the launch
+            // rather than resuming the uncut conversation.
+            args.push(RESUME_AT_FLAG.to_string());
+            args.push(rewind.claude_resume_at().unwrap_or_default().to_string());
         }
         SessionStart::Fork {
             session_id,
@@ -512,6 +527,63 @@ mod tests {
         assert!(args.contains(&"--session-id".to_string()));
         assert!(args.contains(&"cairn-uuid".to_string()));
         assert!(!args.contains(&"--resume".to_string()));
+    }
+
+    /// A rewind continues the same Claude session from the recorded
+    /// assistant event, and never forks or mints a new session id. An
+    /// ordinary resume never carries the anchor.
+    #[test]
+    fn a_rewind_resumes_the_same_session_at_its_anchor() {
+        use crate::interface::rewind::{
+            select_rewind, BoundCheckpoint, BoundaryEvidence, DeliveryPosition, ExchangeOutcome,
+            LiveConversation, ProviderCheckpoint, ProviderPin, RewindProvider, RewindSelection,
+        };
+        let pin = ProviderPin::new("2.1.340", 1);
+        let RewindSelection::Native(rewind) = select_rewind(
+            Some(&BoundCheckpoint {
+                delivery_id: "delivery-b".to_string(),
+                checkpoint: ProviderCheckpoint::Claude {
+                    pin: pin.clone(),
+                    conversation_id: "claude-session".to_string(),
+                    retained_assistant_uuid: "assistant-a".to_string(),
+                },
+            }),
+            &BoundaryEvidence {
+                delivery_id: "delivery-b".to_string(),
+                position: DeliveryPosition::TurnOpening,
+                preceding_exchange: ExchangeOutcome::Completed,
+                excluded_exchange: ExchangeOutcome::Completed,
+                tool_free: true,
+                source_complete: true,
+            },
+            &LiveConversation {
+                provider: RewindProvider::Claude,
+                conversation_id: Some("claude-session".to_string()),
+                pin: Some(pin),
+            },
+        ) else {
+            panic!("a verified boundary selects native rewind");
+        };
+        let args = build_claude_args(&ClaudeArgsConfig {
+            session_start: SessionStart::Rewind {
+                session_id: "cairn-replacement".to_string(),
+                rewind,
+            },
+            ..base_config()
+        });
+        assert_eq!(flag_value(&args, RESUME_FLAG), Some("claude-session"));
+        assert_eq!(flag_value(&args, RESUME_AT_FLAG), Some("assistant-a"));
+        assert!(!args.contains(&SESSION_ID_FLAG.to_string()));
+        assert!(!args.contains(&"--fork-session".to_string()));
+
+        let resumed = build_claude_args(&ClaudeArgsConfig {
+            session_start: SessionStart::Resume {
+                session_id: "cairn-uuid".to_string(),
+                backend_id: "claude-session".to_string(),
+            },
+            ..base_config()
+        });
+        assert!(!resumed.contains(&RESUME_AT_FLAG.to_string()));
     }
 
     #[test]

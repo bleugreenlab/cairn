@@ -2405,3 +2405,111 @@ pub fn mixed_author_lines_run_as_separate_turns() -> CaseResult {
     })?;
     Ok(())
 }
+
+/// Omission is a real native-tip resume, not a fabricated contaminated body.
+pub fn replacement_exclusion(env: &ContractEnv, omit_checkpoint: bool) -> CaseResult {
+    let c = Check("replacement_exclusion");
+    env.fake.queue([
+        Mode::Reply("ANSWER_KEEP_A"),
+        Mode::Reply("ANSWER_DROP_B"),
+        Mode::Reply("ANSWER_CORRECTED_C"),
+        Mode::Reply("ANSWER_D"),
+    ]);
+    let mut first = launch(c, env, Launch::new())?;
+    let id = first.session_id.clone();
+    first.ok_turn(c, "KEEP_CANARY_A")?;
+    let checkpoint = c.some(
+        first
+            .frames
+            .iter()
+            .rev()
+            .find(|f| f.raw["type"] == "assistant")
+            .and_then(|f| f.raw["uuid"].as_str())
+            .map(str::to_owned),
+        "retained assistant top-level UUID",
+    )?;
+    first.ok_turn(c, "DROP_CANARY_B")?;
+    first.close();
+    // Positive control: the abandoned source really reached the model.
+    c.that(
+        last_request_holds(env, "DROP_CANARY_B") && last_request_holds(env, "ANSWER_KEEP_A"),
+        || "B was never delivered with retained history".to_string(),
+    )?;
+    let mut spec = Launch::new().resume(&id);
+    spec.hook_settings = Some("{}".to_string());
+    if !omit_checkpoint {
+        // Exercise the production typed launch, not a one-shot or wrapper flag.
+        let rewind = c.ok(
+            serde_json::from_value(json!({
+                "provider": "claude", "conversationId": id, "resumeAt": checkpoint
+            })),
+            "decoding recorded native rewind",
+        )?;
+        spec.start = cairn_models::interface::session::SessionStart::Rewind {
+            session_id: id.clone(),
+            rewind,
+        };
+    }
+    let calls_before = env.mcp.calls().len();
+    let mut corrected = launch(c, env, spec)?;
+    {
+        // Security contract: reuse the exclusion pair rather than add another slow case.
+        // The bounded idle interval models preparation before installation/admission.
+        // No first input has been written and the process must stay adoptable.
+        corrected.drain(Duration::from_secs(10));
+        c.that(corrected.alive(), || {
+            format!("held process exited: {}", corrected.report())
+        })?;
+        c.that(env.fake.inference().len() == 2, || {
+            "held process dispatched inference before corrected input".to_string()
+        })?;
+        c.that(
+            !corrected.frames.iter().any(|frame| frame.init().is_some()),
+            || "held process emitted system/init before first input".to_string(),
+        )?;
+        let calls = env.mcp.calls();
+        c.that(
+            calls[calls_before..]
+                .iter()
+                .any(|(method, bearer)| method == "tools/list" && bearer == MCP_BEARER),
+            || format!("held process did not list tools before first input: {calls:?}"),
+        )?;
+    }
+    corrected.ok_turn(c, "CORRECTED_CANARY_C")?;
+    c.that(
+        init_of(c, &corrected)?.1.session_id.as_deref() == Some(&id),
+        || "rewind changed native identity".to_string(),
+    )?;
+    corrected.close();
+    let mut restarted = launch(c, env, Launch::new().resume(&id))?;
+    restarted.ok_turn(c, "RESTART_CANARY_D")?;
+    c.that(
+        init_of(c, &restarted)?.1.session_id.as_deref() == Some(&id),
+        || "ordinary resume changed native identity".to_string(),
+    )?;
+    restarted.close();
+    let requests = env.fake.inference();
+    c.that(requests.len() == 4, || {
+        format!("expected four inference requests, got {}", requests.len())
+    })?;
+    for request in &requests[2..] {
+        let body = request.body.to_string();
+        c.that(
+            ["KEEP_CANARY_A", "ANSWER_KEEP_A", "CORRECTED_CANARY_C"]
+                .iter()
+                .all(|v| body.contains(v))
+                && !body.contains("DROP_CANARY_B")
+                && !body.contains("ANSWER_DROP_B")
+                && body.matches("CORRECTED_CANARY_C").count() == 1,
+            || format!("replacement input exclusion failed: {body}"),
+        )?;
+    }
+    c.that(
+        requests[3].body.to_string().contains("RESTART_CANARY_D")
+            && requests[3].body.to_string().contains("ANSWER_CORRECTED_C"),
+        || "ordinary resume lost corrected exchange".to_string(),
+    )?;
+    c.that(env.fake.egress().is_empty(), || {
+        format!("unexpected egress: {:?}", env.fake.egress())
+    })
+}

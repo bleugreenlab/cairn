@@ -73,6 +73,9 @@ pub struct DeliveryRequest<'a> {
     pub message: &'a str,
     pub urgency: DeliveryUrgency,
     pub operator_message_id: Option<&'a str>,
+    /// A person's thread message nobody verified, which the push names for
+    /// the operator-input ledger without making the turn the operator's.
+    pub input_message_id: Option<&'a str>,
     /// The message id to write, when the caller derived a deterministic one
     /// ([`crate::wakes::delivery_message_id`]); a fresh id otherwise.
     pub message_id: Option<&'a str>,
@@ -94,6 +97,7 @@ impl<'a> DeliveryRequest<'a> {
             message,
             urgency,
             operator_message_id: None,
+            input_message_id: None,
             message_id: None,
             receipts: &[],
         }

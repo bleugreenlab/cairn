@@ -663,7 +663,7 @@ const SITES: &[Site] = &[
     },
     Site {
         file: "cairn-core/src/execution/jobs/persistence.rs",
-        function: "insert_run",
+        function: "insert_run_conn",
         noted: Noted::Here,
     },
     Site {

@@ -2490,6 +2490,114 @@ pub(crate) fn assemble_prompt_segments(
     segments
 }
 
+/// The segments a run's `system:prompt` event recorded, rebuilt exactly: the
+/// prompt that run's process was launched with. `None` unless the recorded
+/// text, its byte spans and its hash all agree (an archived stub or an event
+/// predating the boundary map does not), so a caller never launches with an
+/// approximation of the original.
+pub(crate) fn recorded_prompt_segments(data: &str) -> Option<Vec<PromptSegment>> {
+    let event: serde_json::Value = serde_json::from_str(data).ok()?;
+    let content = event.get("content")?.as_str()?;
+    let raw = event.get("raw")?;
+    if raw.get("hash")?.as_str()? != sha256_hex(content) {
+        return None;
+    }
+    let mut segments = Vec::new();
+    let mut at = 0usize;
+    for span in raw.get("segments")?.as_array()? {
+        let kind = match span.get("kind")?.as_str()? {
+            SEGMENT_KIND_CAIRN => SEGMENT_KIND_CAIRN,
+            SEGMENT_KIND_WORKSPACE => SEGMENT_KIND_WORKSPACE,
+            SEGMENT_KIND_PROJECT => SEGMENT_KIND_PROJECT,
+            SEGMENT_KIND_AGENT => SEGMENT_KIND_AGENT,
+            SEGMENT_KIND_DYNAMIC => SEGMENT_KIND_DYNAMIC,
+            _ => return None,
+        };
+        let offset = usize::try_from(span.get("byteOffset")?.as_u64()?).ok()?;
+        let len = usize::try_from(span.get("byteLen")?.as_u64()?).ok()?;
+        if offset != at {
+            return None;
+        }
+        segments.push(PromptSegment::new(
+            kind,
+            content.get(offset..offset.checked_add(len)?)?,
+        ));
+        at += len;
+    }
+    (at == content.len() && !segments.is_empty()).then_some(segments)
+}
+
+#[cfg(test)]
+mod recorded_prompt_tests {
+    use super::*;
+
+    /// The event exactly as `persist_system_prompt_event` serializes it.
+    fn recorded(segments: &[PromptSegment]) -> serde_json::Value {
+        let full = flatten_prompt_segments(segments);
+        let mut offset = 0;
+        let map: Vec<_> = segments
+            .iter()
+            .map(|segment| {
+                let span = serde_json::json!({"kind": segment.kind, "byteOffset": offset, "byteLen": segment.text.len()});
+                offset += segment.text.len();
+                span
+            })
+            .collect();
+        let event = TranscriptEvent {
+            event_type: "system:prompt".to_string(),
+            session_id: None,
+            parent_tool_use_id: None,
+            content: Some(full.clone()),
+            thinking: None,
+            tool_name: None,
+            tool_input: None,
+            tool_uses: None,
+            tool_use_id: None,
+            tool_result: None,
+            is_error: false,
+            thinking_ms: None,
+            queued_message_id: None,
+            raw: Some(serde_json::json!({
+                "backend": "claude",
+                "bytes": full.len(),
+                "hash": sha256_hex(&full),
+                "segments": map,
+            })),
+        };
+        serde_json::from_str(&event.observed().to_event_json()).unwrap()
+    }
+
+    #[test]
+    fn a_recorded_launch_prompt_rebuilds_exactly_or_not_at_all() {
+        let segments = assemble_prompt_segments(
+            "cairn",
+            Some("workspace"),
+            None,
+            Some("role\n<orientation/>"),
+            Some("<orientation/>"),
+        );
+        let event = recorded(&segments);
+        let rebuilt = recorded_prompt_segments(&event.to_string()).unwrap();
+        assert_eq!(
+            rebuilt
+                .iter()
+                .map(|segment| (segment.kind, segment.text.as_str()))
+                .collect::<Vec<_>>(),
+            segments
+                .iter()
+                .map(|segment| (segment.kind, segment.text.as_str()))
+                .collect::<Vec<_>>()
+        );
+
+        let mut altered = event.clone();
+        altered["content"] = serde_json::json!("cairn, archived");
+        assert!(recorded_prompt_segments(&altered.to_string()).is_none());
+        let mut unmapped = event;
+        unmapped["raw"]["segments"] = serde_json::json!([]);
+        assert!(recorded_prompt_segments(&unmapped.to_string()).is_none());
+    }
+}
+
 /// Concatenate every segment's text into the full system prompt string. Used by
 /// backends that deliver the prompt as a single blob (Claude's
 /// `--system-prompt-file`, OpenRouter's `system` message).
@@ -3136,11 +3244,7 @@ pub fn start_agent_session(
     let resolved_identity = if let Some(identity) = identity_override {
         Some(identity)
     } else if let Some(provider) = routed_provider {
-        let session_id = match &session_start {
-            SessionStart::New { session_id }
-            | SessionStart::Resume { session_id, .. }
-            | SessionStart::Fork { session_id, .. } => session_id.clone(),
-        };
+        let session_id = session_start.session_id().to_string();
         resolve_routed_session_identity(
             orch,
             provider,

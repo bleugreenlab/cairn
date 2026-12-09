@@ -149,10 +149,23 @@ impl TranscriptJson for cairn_common::security::ObservedSafe<TranscriptEvent> {
 
 /// Strip fields we've already extracted from raw JSON to reduce storage.
 /// Returns None if only minimal boilerplate remains.
-fn strip_extracted_fields(mut raw: Value, event_type: &str) -> Option<Value> {
+fn strip_extracted_fields(raw: Value, event_type: &str) -> Option<Value> {
+    strip_extracted_fields_keeping(raw, event_type, false)
+}
+
+/// [`strip_extracted_fields`], keeping the event's own `uuid` when
+/// `keep_uuid`: the one top-level assistant uuid a native rewind can resume
+/// at ([`TranscriptEvent::claude_assistant_anchor`]).
+fn strip_extracted_fields_keeping(
+    mut raw: Value,
+    event_type: &str,
+    keep_uuid: bool,
+) -> Option<Value> {
     if let Value::Object(ref mut map) = raw {
         // Remove common fields that are either extracted or not useful
-        map.remove("uuid");
+        if !keep_uuid {
+            map.remove("uuid");
+        }
 
         // For user/assistant events, strip the message content we've extracted
         if event_type == "user" || event_type == "assistant" || event_type == "tool_result" {
@@ -286,8 +299,13 @@ impl TranscriptEvent {
                 session_id,
                 message,
                 parent_tool_use_id,
+                is_api_error_message,
                 ..
             } => {
+                // Only the conversation's own replies are points it can be
+                // resumed at: a subagent's lie inside a tool call, and an
+                // API-error message is the CLI's, not the model's.
+                let anchor = parent_tool_use_id.is_none() && !is_api_error_message;
                 let assistant = extract_assistant_content(&message.content);
                 let tool_uses = assistant.tool_uses;
                 // For backwards compat, also set tool_name/tool_input if single tool
@@ -314,7 +332,7 @@ impl TranscriptEvent {
                     is_error: false,
                     thinking_ms: None,
                     queued_message_id: None,
-                    raw: strip_extracted_fields(raw, "assistant"),
+                    raw: strip_extracted_fields_keeping(raw, "assistant", anchor),
                 }
             }
             ClaudeEvent::Result {
@@ -412,6 +430,28 @@ impl TranscriptEvent {
     }
 }
 
+impl TranscriptEvent {
+    /// The Claude CLI's own `uuid` for this top-level assistant event: the
+    /// point a native rewind resumes the session at, inclusive
+    /// (`cairn_models::interface::rewind`). It is the stream event's uuid,
+    /// neither the Messages API's message id nor a Cairn event id.
+    ///
+    /// Only meaningful on a Claude session's events. `None` for every other
+    /// event, for a subagent's or API-error assistant event, and for one
+    /// recorded before the uuid was kept, which leaves its delivery without a
+    /// checkpoint and so replaced cold.
+    pub fn claude_assistant_anchor(&self) -> Option<&str> {
+        if self.event_type != "assistant" || self.parent_tool_use_id.is_some() {
+            return None;
+        }
+        self.raw
+            .as_ref()?
+            .get("uuid")?
+            .as_str()
+            .filter(|uuid| !uuid.is_empty())
+    }
+}
+
 impl From<TranscriptEvent> for cairn_models::wire::ReplayEvent {
     fn from(event: TranscriptEvent) -> Self {
         Self {
@@ -445,6 +485,37 @@ mod tests {
         // Only two bytes were retained of eighty-seven, so no verdict is
         // available from the prefix alone.
         assert_eq!(rejected.defect, InputDefect::BeyondCapture);
+    }
+
+    /// The uuid survives the transcript crossing on exactly the events a
+    /// rewind may resume at, and is stripped from every other.
+    #[test]
+    fn only_top_level_assistant_events_keep_their_rewind_anchor() {
+        let convert = |line: &str| {
+            let (event, raw) = parse_event(line).expect("event parses");
+            let transcript = TranscriptEvent::from_claude_event(&event, raw);
+            let anchor = transcript.claude_assistant_anchor().map(str::to_string);
+            let raw_uuid = transcript
+                .raw
+                .as_ref()
+                .and_then(|raw| raw.get("uuid"))
+                .is_some();
+            (anchor, raw_uuid)
+        };
+        let top_level = r#"{"type":"assistant","uuid":"00f3d308-bf2b-4135-aa2a-6252ccd3b4b0","session_id":"s1","message":{"id":"msg_01","role":"assistant","content":[{"type":"text","text":"done"}]}}"#;
+        assert_eq!(
+            convert(top_level),
+            (
+                Some("00f3d308-bf2b-4135-aa2a-6252ccd3b4b0".to_string()),
+                true
+            )
+        );
+        let subagent = r#"{"type":"assistant","uuid":"a2","session_id":"s1","parent_tool_use_id":"toolu_1","message":{"id":"msg_02","role":"assistant","content":[{"type":"text","text":"inner"}]}}"#;
+        assert_eq!(convert(subagent), (None, false));
+        let api_error = r#"{"type":"assistant","uuid":"a3","session_id":"s1","isApiErrorMessage":true,"is_api_error_message":true,"message":{"id":"msg_03","role":"assistant","content":[{"type":"text","text":"API Error"}]}}"#;
+        assert_eq!(convert(api_error), (None, false));
+        let user = r#"{"type":"user","uuid":"u1","session_id":"s1","message":{"role":"user","content":"hello"}}"#;
+        assert_eq!(convert(user), (None, false));
     }
 
     #[test]

@@ -1075,6 +1075,32 @@ impl CodexReaderOwners {
         bindings
     }
 
+    /// A thread route is not a turn binding. Content needs both the explicit
+    /// provider identity and the still-live host owner; terminal/usage reports
+    /// retain their separate accounting path after retirement.
+    fn accepts_content(
+        &self,
+        state: &AgentProcessState,
+        named: Option<&str>,
+        current: &Mutex<Option<String>>,
+    ) -> bool {
+        let Some(id) = named else { return false };
+        if self.seen.contains(id)
+            || self.settled_usage.contains_key(id)
+            || current.lock().ok().and_then(|id| id.clone()).as_deref() != Some(id)
+        {
+            return false;
+        }
+        match self.peek(Some(id)) {
+            Some(Some(owner)) => !owner.accounting_only() && state.is_turn_owner_current(&owner),
+            Some(None) => {
+                state.is_process_identity_current(&self.identity)
+                    && (self.one_shot || state.is_untracked_busy_for_identity(&self.identity))
+            }
+            None => false,
+        }
+    }
+
     fn claim_start(&mut self, id: &str) -> bool {
         !self.seen.contains(id) && self.started.insert(id.to_string())
     }
@@ -1374,6 +1400,37 @@ impl CodexRuntime {
                 continue;
             }
             let notification = Notification::parse(&msg);
+            if let Notification::TurnStarted {
+                turn_id: Some(turn_id),
+            } = notification
+            {
+                let cached = current_turn_id.lock().ok().and_then(|id| id.clone());
+                // A provider successor may enter after retirement or be deferred,
+                // but a different start cannot rename a still-live delivery.
+                if cached.as_deref().is_some_and(|id| id != turn_id)
+                    && owners.accepts_content(
+                        &host.process_state,
+                        cached.as_deref(),
+                        &current_turn_id,
+                    )
+                {
+                    continue;
+                }
+            }
+            if matches!(
+                notification,
+                Notification::AgentMessageDelta { .. }
+                    | Notification::ReasoningDelta { .. }
+                    | Notification::ItemStarted { .. }
+                    | Notification::ItemCompleted { .. }
+                    | Notification::CommandOutputDelta { .. }
+            ) && !owners.accepts_content(
+                &host.process_state,
+                notification_turn_id(&msg),
+                &current_turn_id,
+            ) {
+                continue;
+            }
             let retired_provider = notification_turn_id(&msg).is_some_and(|id| {
                 owners.settled_usage.contains_key(id) || owners.seen.contains(id)
             });

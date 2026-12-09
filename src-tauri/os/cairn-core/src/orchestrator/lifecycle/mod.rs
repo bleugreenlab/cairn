@@ -86,8 +86,8 @@ pub(crate) use stop::suspend_owned_run_after_handoff_then;
 pub(crate) use stop::{displace_at_tool_boundary, Displacement};
 pub(crate) use stop::{
     find_descendant_job_ids, kill_session_with_reason_launch_locked, settle_live_turn,
-    TurnSettlement, OPERATOR_COMPACT_EXIT_REASON, PROVIDER_SILENCE_RECOVERY_EXIT_REASON,
-    WATCHDOG_ARM_FAILED_EXIT_REASON,
+    stop_session_with_confirmed_call_settlement, TurnSettlement, OPERATOR_COMPACT_EXIT_REASON,
+    PROVIDER_SILENCE_RECOVERY_EXIT_REASON, WATCHDOG_ARM_FAILED_EXIT_REASON,
 };
 pub use stop::{
     finish_resolution_run, interrupt_turn_for_message, kill_session, kill_session_with_reason,

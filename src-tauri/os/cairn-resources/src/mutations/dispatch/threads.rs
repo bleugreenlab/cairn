@@ -1230,8 +1230,18 @@ pub(super) async fn dispatch(
                             content.len()
                         )
                     } else {
-                        cairn_core::internal::mcp::handlers::messages::append_thread_message(
-                            orch, request, project, &thread.id, content,
+                        let source = payload
+                            .get("source")
+                            .cloned()
+                            .map(
+                                serde_json::from_value::<
+                                    cairn_db::operator_deliveries::OperatorSource,
+                                >,
+                            )
+                            .transpose()
+                            .map_err(|e| build_failure(index, item, e.to_string()))?;
+                        cairn_core::internal::mcp::handlers::messages::append_thread_message_with_source(
+                            orch, request, project, &thread.id, content, source.as_ref(),
                         )
                         .await
                         .map_err(|e| build_failure(index, item, e))?;

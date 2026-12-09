@@ -2046,9 +2046,8 @@ async fn claim_pushes(
         let carried: Vec<_> = claim.iter().map(|(push, _, _)| push.clone()).collect();
         let resolved = claim
             .iter()
-            .map(|(_, resolved, _)| resolved.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+            .map(|(_, resolved, _)| resolved.clone())
+            .collect::<Vec<_>>();
         let by_reference: Vec<String> = claim
             .iter()
             .filter(|(_, _, fit)| *fit == ReminderFit::Reference)

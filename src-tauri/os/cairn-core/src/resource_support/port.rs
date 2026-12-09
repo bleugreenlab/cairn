@@ -166,6 +166,19 @@ pub trait ResourcePort: Send + Sync {
         policy: SeedPolicy,
         observer: &WorkObserver,
     ) -> Result<ThreadSeed, String>;
+    /// The seed body a replacement session starts from: active history strictly
+    /// before `cut`, with only context proven to predate it. Pure; the caller
+    /// frames, persists and launches the text it returns, and delivers the
+    /// corrected message separately.
+    async fn compose_replacement_seed(
+        &self,
+        db: &LocalDb,
+        job: &DbJob,
+        cut: &crate::resource_support::values::ReplacementCut,
+        now: i64,
+        policy: SeedPolicy,
+        observer: &WorkObserver,
+    ) -> Result<String, String>;
     async fn reseed_verbatim_baseline_bytes(
         &self,
         db: &LocalDb,

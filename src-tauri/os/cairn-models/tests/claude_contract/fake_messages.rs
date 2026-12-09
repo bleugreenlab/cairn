@@ -43,6 +43,7 @@ pub const TOOL_USE_ID: &str = "toolu_contract_1";
 pub enum Mode {
     /// Stream [`FAKE_THINKING`] then [`FAKE_TEXT`], and end the turn.
     Text,
+    Reply(&'static str),
     /// Stream a text delta every 250 ms until the client hangs up.
     Slow,
     /// One call to the offered tool `name` with `args`, while the request
@@ -462,6 +463,12 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     };
 
     match mode {
+        Mode::Reply(text) => {
+            stream.write_all(&block_start(0, json!({"type": "text", "text": ""})))?;
+            stream.write_all(&delta(0, json!({"type": "text_delta", "text": text})))?;
+            stream.write_all(&block_stop(0))?;
+            stream.write_all(&finish("end_turn"))?;
+        }
         Mode::Slow => {
             stream.write_all(&block_start(0, json!({"type": "text", "text": ""})))?;
             for tick in 0..480 {

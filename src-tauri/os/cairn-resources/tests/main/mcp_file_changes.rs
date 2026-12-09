@@ -129,6 +129,19 @@ async fn record_write_call(db: &LocalDb, tool_use_id: &str, payload: &serde_json
     ).await.unwrap();
 }
 
+async fn replacement_effects(
+    repo: &ChangeTestRepo,
+) -> cairn_core::messages::replacement_effects::EffectsNotice {
+    use cairn_db::storage::events::job_history::{load_job_history, HistoryMode};
+    let db = &repo.orch.db.local;
+    let source = load_job_history(db, "job-change", HistoryMode::Active)
+        .await
+        .unwrap();
+    cairn_core::messages::replacement_effects::collect_effects_notice(db, "job-change", &source, 0)
+        .await
+        .unwrap()
+}
+
 async fn stopped_result(db: &LocalDb, tool_use_id: &str) -> String {
     db.query_one(
         "SELECT data FROM events WHERE run_id = 'run-change' AND event_type = 'tool_result'
@@ -2768,6 +2781,17 @@ async fn stop_after_real_file_write_settlement_replays_authoritative_provider_co
     let resumed = resumed_model_context(&repo);
     assert!(stopped.contains(sha), "{stopped}");
     assert!(resumed.contains(sha), "{resumed}");
+    let effects = replacement_effects(&repo).await;
+    assert!(!effects.blocks_admission);
+    let notice = effects.context().unwrap();
+    assert!(notice.contains("File changes: 1 applied."), "{notice}");
+    assert!(notice.contains("Commits: 1 applied."), "{notice}");
+    assert!(notice.contains(sha), "{notice}");
+    for private in ["stopped.txt", "durable", "write before stop"] {
+        assert!(!notice.contains(private), "{notice}");
+    }
+    assert_eq!(repo.read("stopped.txt"), "durable\n");
+    assert_eq!(repo.branch_head(), sha);
 }
 
 #[tokio::test]
@@ -2777,9 +2801,22 @@ async fn stop_after_real_resource_write_settlement_replays_exactly_once_provider
         return;
     };
     let tool_use_id = "tool-stop-resource";
+    repo.orch
+        .db
+        .local
+        .execute(
+            "UPDATE projects SET next_issue_number = 100 WHERE id = ?1",
+            (repo.project_id.clone(),),
+        )
+        .await
+        .unwrap();
     let payload = json!({
-        "changes": [{"target": "cairn://p/chg/messages", "mode": "append",
-                     "payload": {"content": "settled once"}}]
+        "changes": [
+            {"target": "cairn://p/chg/messages", "mode": "append",
+             "payload": {"content": "settled once"}},
+            {"target": "cairn://p/chg/issues", "mode": "append",
+             "payload": {"title": "ISSUE_EFFECT_SOURCE_CANARY"}}
+        ]
     });
     record_write_call(&repo.orch.db.local, tool_use_id, &payload).await;
     let gate = gate_settled_delivery("run-change", tool_use_id);
@@ -2794,7 +2831,7 @@ async fn stop_after_real_resource_write_settlement_replays_exactly_once_provider
     });
 
     let report = parse_report(&delivered);
-    assert_successful_change(&report, 1);
+    assert_successful_change(&report, 2);
     assert_eq!(
         common::scalar_i64_by_id(
             &repo.orch.db.local,
@@ -2809,6 +2846,23 @@ async fn stop_after_real_resource_write_settlement_replays_exactly_once_provider
     let stopped_event = parse_report(&stopped);
     let stopped_report = parse_report(stopped_event["toolResult"].as_str().unwrap());
     assert_eq!(stopped_report["applied"], report["applied"]);
+    let effects = replacement_effects(&repo).await;
+    assert!(!effects.blocks_admission);
+    let notice = effects.context().unwrap();
+    assert!(notice.contains("Messages: 1 applied."), "{notice}");
+    assert!(notice.contains("Issue changes: 1 applied."), "{notice}");
+    assert!(!notice.contains("ISSUE_EFFECT_SOURCE_CANARY"), "{notice}");
+    assert_eq!(
+        common::scalar_i64_by_id(
+            &repo.orch.db.local,
+            "SELECT COUNT(*) FROM issues WHERE project_id = ?1 AND title = 'ISSUE_EFFECT_SOURCE_CANARY'",
+            &repo.project_id,
+        ).await,
+        1,
+        "replacement effects accounting must not undo the issue"
+    );
+    assert!(!notice.contains("settled once"), "{notice}");
+    assert!(!notice.contains("cairn://p/chg/messages"), "{notice}");
     let summary = report["applied"][0]["summary"].as_str().unwrap();
     assert!(!summary.is_empty(), "{report}");
     assert!(resumed.contains(summary), "{resumed}");
@@ -3231,6 +3285,7 @@ async fn a_failed_resource_only_write_replays_its_failure() {
         }]
     });
 
+    record_write_call(&repo.orch.db.local, "toolu_resource_failure", &payload).await;
     let first = repo
         .change_report_as_tool_use("toolu_resource_failure", payload.clone())
         .await;
@@ -3241,6 +3296,13 @@ async fn a_failed_resource_only_write_replays_its_failure() {
     assert_eq!(failure_count(&first), 1, "{first:?}");
     assert!(replay["replayed"].is_string(), "{replay:?}");
     assert_eq!(replay["failures"], first["failures"]);
+    let effects = replacement_effects(&repo).await;
+    assert!(!effects.blocks_admission);
+    let notice = effects.context().unwrap();
+    assert!(notice.contains("Messages: 1 failed."), "{notice}");
+    assert!(!notice.contains("applied"), "{notice}");
+    assert!(!notice.contains("never appended"), "{notice}");
+    assert!(!notice.contains("missing"), "{notice}");
 }
 
 fn revert_payload(commit: &str) -> serde_json::Value {

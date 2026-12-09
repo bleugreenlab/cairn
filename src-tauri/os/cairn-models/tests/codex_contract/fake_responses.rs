@@ -82,6 +82,7 @@ impl std::fmt::Debug for Gate {
 /// One request the provider answered.
 #[derive(Debug, Clone)]
 pub struct Served {
+    pub body: Value,
     pub mode: String,
     /// The registered marker the request carried, if any.
     pub marker: Option<String>,
@@ -249,6 +250,7 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     reader.read_exact(&mut body)?;
     if state.lock().unwrap().reject_auth {
         state.lock().unwrap().served.push(Served {
+            body: Value::Null,
             mode: format!("Unauthorized {method} {target}"),
             marker: None,
             input_tail: String::new(),
@@ -294,6 +296,7 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
             None => (None, state.queue.pop_front().unwrap_or(Mode::Normal)),
         };
         state.served.push(Served {
+            body: request.clone(),
             mode: format!("{mode:?}"),
             marker,
             input_tail,

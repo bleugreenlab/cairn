@@ -51,29 +51,10 @@ use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 pub use cairn_domain::Wake;
 
-const OPERATOR_MESSAGE_KEY_MARKER: &str = ":operator_message:";
-
-pub fn direct_push_key(message_id: &str, operator_message_id: Option<&str>) -> String {
-    match operator_message_id {
-        Some(trigger_id) => format!("direct:{message_id}{OPERATOR_MESSAGE_KEY_MARKER}{trigger_id}"),
-        None => format!("direct:{message_id}"),
-    }
-}
-
-pub fn direct_message_id_from_key(key: &str) -> Option<&str> {
-    key.strip_prefix("direct:").map(|value| {
-        value
-            .split_once(OPERATOR_MESSAGE_KEY_MARKER)
-            .map_or(value, |(id, _)| id)
-    })
-}
-
-pub fn operator_message_id_from_key(key: &str) -> Option<&str> {
-    key.strip_prefix("direct:")?
-        .split_once(OPERATOR_MESSAGE_KEY_MARKER)
-        .map(|(_, trigger_id)| trigger_id)
-        .filter(|trigger_id| !trigger_id.is_empty())
-}
+pub use cairn_db::push_keys::{
+    direct_message_id_from_key, direct_push_key, input_message_id_from_key,
+    operator_message_id_from_key, DirectTrigger,
+};
 
 /// Build the durable wake-card payload from the owning database. Question and
 /// permission push keys carry their canonical ask URI, which remains precise
@@ -471,7 +452,7 @@ pub fn pushes_to_briefing_json_with_resolutions(
 ) -> String {
     let mut active = Vec::new();
     let mut catchup = Vec::new();
-    for push in pushes {
+    for (ordinal, push) in pushes.iter().enumerate() {
         if !push_has_briefing_item(push) {
             continue;
         }
@@ -485,6 +466,7 @@ pub fn pushes_to_briefing_json_with_resolutions(
             "kind": kind,
             "headline": headline,
             "uri": push.content_ref,
+            "ordinal": ordinal,
         });
         let ask_ref = push.key.split_once(':').map(|(_, value)| value);
         if let Some(resolution) = ask_ref.and_then(|reference| resolutions.get(reference)) {
@@ -1424,6 +1406,14 @@ pub async fn revert_delivery(db: &LocalDb, carrying_event_id: &str) -> DbResult<
                 cairn_db::storage::skyline_watermarks::snapshot_event(conn, &event_id).await?;
             let _ =
                 cairn_db::stored_status::threads::thread_event_deleting(conn, &event_id).await?;
+            // This admission path proves the carrying prompt was never sent.
+            // Return its tentative identity with its receipt, so retrying the
+            // same immutable source can acquire a new carrying event.
+            conn.execute(
+                "DELETE FROM operator_deliveries WHERE event_id = ?1 AND current_revision = 0",
+                params![event_id.as_str()],
+            )
+            .await?;
             let removed = conn
                 .execute("DELETE FROM events WHERE id=?1", params![event_id.as_str()])
                 .await?;
@@ -1505,6 +1495,11 @@ pub async fn revert_turn_deliveries_conn(
         }
         drop(rows);
         for id in ids {
+            conn.execute(
+                "DELETE FROM operator_deliveries WHERE event_id = ?1 AND current_revision = 0",
+                params![id.as_str()],
+            )
+            .await?;
             let _ = cairn_db::stored_status::threads::thread_event_deleting(conn, &id).await?;
             if let Some(snapshot) =
                 cairn_db::storage::skyline_watermarks::snapshot_event(conn, &id).await?
@@ -2797,7 +2792,10 @@ mod tests {
 
     #[test]
     fn operator_direct_key_preserves_delivery_and_reactivation_ids() {
-        let key = direct_push_key("delivery-message", Some("operator-message"));
+        let key = direct_push_key(
+            "delivery-message",
+            Some(DirectTrigger::Operator("operator-message")),
+        );
         assert_eq!(direct_message_id_from_key(&key), Some("delivery-message"));
         assert_eq!(operator_message_id_from_key(&key), Some("operator-message"));
         assert_eq!(
@@ -3010,10 +3008,19 @@ mod tests {
             "cairn://p/proj/2/1/planner/questions/q-1".to_string(),
             receipt,
         )]);
+        let mut passive = push.clone();
+        passive.wake = Wake::Passive;
+        passive.key = "catchup:other".into();
+        let pushes = [passive, push];
         let briefing: serde_json::Value = serde_json::from_str(
-            &pushes_to_briefing_json_with_resolutions(&[push], &resolutions),
+            &pushes_to_briefing_json_with_resolutions(&pushes, &resolutions),
         )
         .unwrap();
+        assert_eq!(briefing["catchup"][0]["ordinal"], 0);
+        assert_eq!(briefing["active"][0]["ordinal"], 1);
+        let plain: serde_json::Value =
+            serde_json::from_str(&push_event_content_json(&pushes, "resolved")).unwrap();
+        assert_eq!(plain["active"][0]["ordinal"], 1);
         let resolution = &briefing["active"][0]["resolution"];
         assert_eq!(resolution["provider"], "telegram");
         assert_eq!(resolution["conversation"], "telegram:chat-42");

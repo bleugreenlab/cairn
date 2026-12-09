@@ -91,6 +91,12 @@ impl AgyStart {
                 "An Antigravity session can fork only from a recorded conversation id, and none was recorded"
                     .to_string(),
             )),
+            // No supported ACP operation is known to cut a conversation back;
+            // a replaced message starts a new conversation seeded cold.
+            SessionStart::Rewind { .. } => Err(SessionError::Setup(
+                "Antigravity has no verified native rewind; replace the message with a new seeded conversation"
+                    .to_string(),
+            )),
         }
     }
 }

@@ -146,6 +146,18 @@ pub struct AppliedCompaction {
     /// store NULL rather than a reading nobody took.
     pub prefix_bytes: Option<i64>,
     pub eras_through_seq: Option<i64>,
+    /// The installed replacement revision of the active history this seed was
+    /// composed from. Stamped on the generation and on every era it mints, so a
+    /// later composition can tell which cached spans predate a replacement.
+    pub history_revision: i64,
+}
+
+/// The newest applied table of contents and the history revision it was
+/// composed against.
+#[derive(Debug, Clone, Default)]
+pub struct AppliedToc {
+    pub entries: Vec<TocEntry>,
+    pub history_revision: i64,
 }
 
 /// The bytes each section of a seed's thread record weighed, headings
@@ -251,9 +263,19 @@ pub async fn applied_entries(
     db: &LocalDb,
     job_id: &str,
     current_session_id: &str,
-) -> DbResult<Vec<TocEntry>> {
-    db.query_all(
-        "SELECT source_kind, overview, content_uri, child_issue_id,
+) -> DbResult<AppliedToc> {
+    let history_revision = db
+        .query_opt_i64(
+            "SELECT history_revision FROM thread_compactions
+             WHERE job_id = ?1 AND source_session_id <> ?2
+             ORDER BY generation DESC LIMIT 1",
+            params![job_id.to_string(), current_session_id.to_string()],
+        )
+        .await?
+        .unwrap_or(0);
+    let entries = db
+        .query_all(
+            "SELECT source_kind, overview, content_uri, child_issue_id,
                 start_block, end_block, start_turn_id, end_turn_id
          FROM thread_compaction_entries
          WHERE job_id = ?1
@@ -262,22 +284,26 @@ pub async fn applied_entries(
                WHERE job_id = ?1 AND source_session_id <> ?2
            )
          ORDER BY position ASC",
-        params![job_id.to_string(), current_session_id.to_string()],
-        |row| {
-            let kind = row.text(0)?;
-            Ok(TocEntry {
-                source: EntrySource::from_db(&kind).unwrap_or(EntrySource::Interstitial),
-                overview: row.text(1)?,
-                content_uri: row.text(2)?,
-                child_issue_id: row.opt_text(3)?,
-                start_block: row.i64(4)?,
-                end_block: row.i64(5)?,
-                start_turn_id: row.opt_text(6)?,
-                end_turn_id: row.opt_text(7)?,
-            })
-        },
-    )
-    .await
+            params![job_id.to_string(), current_session_id.to_string()],
+            |row| {
+                let kind = row.text(0)?;
+                Ok(TocEntry {
+                    source: EntrySource::from_db(&kind).unwrap_or(EntrySource::Interstitial),
+                    overview: row.text(1)?,
+                    content_uri: row.text(2)?,
+                    child_issue_id: row.opt_text(3)?,
+                    start_block: row.i64(4)?,
+                    end_block: row.i64(5)?,
+                    start_turn_id: row.opt_text(6)?,
+                    end_turn_id: row.opt_text(7)?,
+                })
+            },
+        )
+        .await?;
+    Ok(AppliedToc {
+        entries,
+        history_revision,
+    })
 }
 
 /// Persist one composed compaction: its generation row, its whole table of
@@ -352,11 +378,12 @@ pub async fn persist_generation(
                 conn.execute(
                     "INSERT INTO thread_eras (
                          job_id, seq, start_block, end_block, started_at, ended_at,
-                         summary, summary_status, minted_generation, created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'fallback', ?8, ?9)",
+                         summary, summary_status, minted_generation, created_at,
+                         history_revision
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'fallback', ?8, ?9, ?10)",
                     params![job_id.as_str(), eras_through_seq, mint.start_block, mint.end_block,
                         mint.started_at, mint.ended_at, mint.summary.as_str(),
-                        generation, now],
+                        generation, now, applied.history_revision],
                 ).await?;
                 for child in &mint.children {
                     conn.execute(
@@ -378,8 +405,8 @@ pub async fn persist_generation(
                      job_id, generation, source_session_id, compacted_through_block,
                      recency_start_block, seed_bytes, source_bytes, candidate_bytes,
                      trigger, created_at, arc_bytes, eras_through_seq,
-                     prefix_bytes, record_sections_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                     prefix_bytes, record_sections_json, history_revision
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     job_id.as_str(),
                     generation,
@@ -394,7 +421,8 @@ pub async fn persist_generation(
                     applied.record_bytes,
                     applied.eras_through_seq.unwrap_or(eras_through_seq),
                     applied.prefix_bytes,
-                    record_sections_json.as_str()
+                    record_sections_json.as_str(),
+                    applied.history_revision
                 ],
             )
             .await?;
@@ -513,6 +541,7 @@ mod tests {
             },
             prefix_bytes: Some(240_000),
             eras_through_seq: None,
+            history_revision: 0,
         }
     }
 
@@ -662,7 +691,7 @@ mod tests {
             Some(2)
         );
 
-        let entries = applied_entries(&db, "j", "sess-3").await.unwrap();
+        let entries = applied_entries(&db, "j", "sess-3").await.unwrap().entries;
         assert_eq!(
             entries.len(),
             2,
@@ -706,7 +735,11 @@ mod tests {
             "a failed rotation disarmed the size trigger"
         );
         assert!(
-            applied_entries(&db, "j", BEFORE).await.unwrap().is_empty(),
+            applied_entries(&db, "j", BEFORE)
+                .await
+                .unwrap()
+                .entries
+                .is_empty(),
             "a seed that never reached an agent claimed its turns anyway"
         );
         assert_eq!(
@@ -744,6 +777,13 @@ mod tests {
         // Once the retry's rotation lands, it applies exactly as a first-time
         // compaction would have.
         assert!(unconsumed_marks(&db, "j", AFTER).await.unwrap().is_empty());
-        assert_eq!(applied_entries(&db, "j", AFTER).await.unwrap().len(), 1);
+        assert_eq!(
+            applied_entries(&db, "j", AFTER)
+                .await
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
     }
 }

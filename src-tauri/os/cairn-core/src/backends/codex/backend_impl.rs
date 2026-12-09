@@ -276,7 +276,7 @@ impl AgentBackend for CodexBackend {
 
     fn start_session(
         &self,
-        config: SessionConfig,
+        mut config: SessionConfig,
         orch: &Orchestrator,
         _admitted: crate::backends::Admitted,
     ) -> Result<(), String> {
@@ -296,6 +296,49 @@ impl AgentBackend for CodexBackend {
         // run lives wholly in its synced replica; routing those writes to the
         // private DB would fail the message_streams→runs foreign key. Fail-closed.
         let run_db = resolve_run_db(CODEX_BACKEND_NAME, orch, &config.run_id)?;
+
+        // An installed replacement's prepared successor is decided here, at the
+        // actual start, from the durable record rather than anything a queued
+        // launch carried: the first start in the boot that rewound the thread
+        // resumes it; every other start is a fresh conversation from the
+        // recorded safe prefix, since the corrected message may already have
+        // reached the provider once.
+        // Only the unseeded resume the launch shapes for the prepared run is
+        // decided here; a launch that already chose the fresh, seeded start
+        // recorded that start itself and passes through untouched.
+        if let Some((native, claimed)) = crate::execution::jobs::replacement::decide_native_start(
+            &run_db,
+            &config.run_id,
+            &config.session_start,
+            orch.boot_at,
+        )? {
+            let successor = config.session_start.session_id().to_string();
+            let model = config
+                .model
+                .as_ref()
+                .map(|model| model.as_str().to_string());
+            if !claimed {
+                log::warn!(
+                    "replacement {} for run {}: not the first start of its rewound thread in the boot that rewound it; starting from the recorded safe prefix",
+                    native.operation_id,
+                    config.run_id
+                );
+                config.session_start = crate::backends::SessionStart::New {
+                    session_id: successor.clone(),
+                };
+                config.prompt = format!("{}\n\n{}", native.fallback_seed, config.prompt);
+                config.message_content = config.message_content.with_text(config.prompt.clone());
+            }
+            crate::execution::jobs::replacement::record_native_start(
+                orch,
+                &native,
+                CODEX_BACKEND_NAME,
+                &config.run_id,
+                &successor,
+                model.as_deref(),
+                claimed,
+            )?;
+        }
 
         let runtime = orch.models_runtime();
         let codex_path = resolve_codex_cli(
@@ -498,6 +541,12 @@ impl AgentBackend for CodexBackend {
             &config.message_content.with_text(config.prompt.clone()),
             config.opening_author,
         )?;
+        crate::backends::rewind_checkpoint::bind_delivered_turn(
+            &run_db,
+            &config.run_id,
+            None,
+            control.delivery_receipt(),
+        );
 
         // Transition run to Running AFTER successful spawn (sets started_at accurately)
         if let Err(e) = transition_run_to_live(CODEX_BACKEND_NAME, orch, &run_db, &config.run_id) {
@@ -1080,6 +1129,12 @@ fn start_pooled_call(config: SessionConfig, orch: &Orchestrator) -> Result<(), S
 
     let mut control = launched.control;
     control.open_turn(&config.message_content, config.opening_author)?;
+    crate::backends::rewind_checkpoint::bind_delivered_turn(
+        &run_db,
+        &config.run_id,
+        None,
+        control.delivery_receipt(),
+    );
 
     if let Err(e) = transition_run_to_live(CODEX_BACKEND_NAME, orch, &run_db, &config.run_id) {
         log::warn!("Failed to transition codex pooled call to running: {}", e);
@@ -1308,5 +1363,382 @@ mod tests {
             Arc::new(Mutex::new(None)),
         );
         control.set_model("gpt-5.4").unwrap_err();
+    }
+
+    type Requests = Arc<Mutex<Vec<serde_json::Value>>>;
+
+    /// Codex whose app-server is the scripted transport rather than a spawned
+    /// process: every server records into one `requests`, and every thread
+    /// opens through the production [`CodexAppServer`], so what reaches the
+    /// wire is what a real launch sends.
+    struct ScriptedAppServer {
+        requests: Requests,
+        turns: Arc<std::sync::atomic::AtomicUsize>,
+        /// Each server's notification stream, held open for the test.
+        streams: Mutex<Vec<Box<dyn std::any::Any + Send>>>,
+    }
+
+    fn app_server_reply(
+        request: &serde_json::Value,
+        turns: &std::sync::atomic::AtomicUsize,
+    ) -> serde_json::Value {
+        use serde_json::json;
+        let thread =
+            |id: &str| json!({"result": {"thread": {"id": id, "historyMode": "paginated"}}});
+        match request["method"].as_str().unwrap_or_default() {
+            "thread/resume" => thread("thread-s"),
+            "thread/start" => thread("thread-fresh"),
+            "thread/revert" => json!({"result": {
+                "thread": {"id": "thread-s", "forkedFromId": null, "historyMode": "paginated"},
+                "turnsBackwardsCursor": null, "itemsBackwardsCursor": null
+            }}),
+            "mcpServerStatus/list" => json!({"result": {"data": [
+                {"name": "cairn", "tools": {"read": {}, "run": {}, "write": {}}}
+            ]}}),
+            "turn/start" => {
+                let n = turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                json!({"result": {"turn": {"id": format!("turn-{n}")}}})
+            }
+            // The replaced turn had already settled when the edit stopped it.
+            "turn/interrupt" => {
+                json!({"error": {"code": -32600, "message": "no active turn to interrupt"}})
+            }
+            _ => json!({"result": {}}),
+        }
+    }
+
+    impl cairn_models::interface::session::SessionProvider for ScriptedAppServer {
+        fn open(
+            &self,
+            host: &dyn SessionHost,
+            spec: SessionSpec,
+        ) -> Result<cairn_models::interface::session::LaunchedSession, SessionError> {
+            cairn_models::interface::session::SessionProvider::open(
+                &cairn_models::session::codex::CodexAppServer,
+                host,
+                spec,
+            )
+        }
+    }
+
+    impl cairn_models::interface::session::CodexSessionProvider for ScriptedAppServer {
+        fn start_server(
+            &self,
+            _host: &dyn SessionHost,
+            _launch: ServerLaunch<'_>,
+        ) -> Result<Arc<AppServerClient>, SessionError> {
+            let turns = self.turns.clone();
+            let (client, stream) = AppServerClient::for_test_with_notifications(
+                move |request| Ok(app_server_reply(request, &turns)),
+                self.requests.clone(),
+            );
+            self.streams.lock().unwrap().push(Box::new(stream));
+            Ok(Arc::new(client))
+        }
+    }
+
+    /// A host that resolves Codex and spawns nothing.
+    struct ScriptedHost;
+
+    impl SessionHost for ScriptedHost {
+        fn name(&self) -> &str {
+            "scripted-host"
+        }
+        fn resolve_cli(&self, _cli: Cli) -> Result<String, SessionError> {
+            Ok("/scripted/codex".to_string())
+        }
+        fn spawn(
+            &self,
+            _config: cairn_platform::services::process::SpawnConfig,
+        ) -> Result<Box<dyn cairn_platform::services::process::ChildProcess>, String> {
+            Err("the scripted app-server spawns nothing".to_string())
+        }
+        fn place_file(&self, dir: &str, name: &str, _contents: &[u8]) -> Result<String, String> {
+            Ok(format!("{dir}/{name}"))
+        }
+        fn prepare_codex_home(&self, _models: CodexModels<'_>) -> Result<String, SessionError> {
+            Ok("/scripted/codex-home".to_string())
+        }
+    }
+
+    /// The verified Codex rewind of `thread-s` to just before `turn`.
+    fn codex_rewind(turn: &str) -> cairn_models::interface::rewind::NativeRewind {
+        use cairn_models::interface::rewind::{
+            select_rewind, BoundCheckpoint, BoundaryEvidence, CodexHistoryMode, DeliveryPosition,
+            ExchangeOutcome, LiveConversation, ProviderCheckpoint, ProviderPin, RewindProvider,
+            RewindSelection,
+        };
+        let pin = ProviderPin::new("0.174.0", 1);
+        let selection = select_rewind(
+            Some(&BoundCheckpoint {
+                delivery_id: "delivery-b".to_string(),
+                checkpoint: ProviderCheckpoint::Codex {
+                    pin: pin.clone(),
+                    thread_id: "thread-s".to_string(),
+                    delivered_turn_id: turn.to_string(),
+                    history_mode: CodexHistoryMode::Paginated,
+                },
+            }),
+            &BoundaryEvidence {
+                delivery_id: "delivery-b".to_string(),
+                position: DeliveryPosition::TurnOpening,
+                preceding_exchange: ExchangeOutcome::Completed,
+                excluded_exchange: ExchangeOutcome::Completed,
+                tool_free: true,
+                source_complete: true,
+            },
+            &LiveConversation {
+                provider: RewindProvider::Codex,
+                conversation_id: Some("thread-s".to_string()),
+                pin: Some(pin),
+            },
+        );
+        let RewindSelection::Native(rewind) = selection else {
+            panic!("a verified Codex boundary selects native rewind");
+        };
+        rewind
+    }
+
+    /// A message replacement installed with `continuation`, whose successor
+    /// is `run` on turn `turn-<id>`.
+    async fn install_replacement(
+        db: &crate::storage::LocalDb,
+        id: &str,
+        run: &str,
+        continuation: &crate::execution::jobs::replacement::ReplacementContinuation,
+    ) {
+        db.execute(
+            "INSERT INTO message_replacements (id, job_id, idempotency_key, request_payload,
+                 expected_history_revision, send_generation, target_delivery_id, target_revision,
+                 captured_turn_id, old_session_id, replacement_payload, cut_event_id,
+                 cut_item_ordinal, continuation, stage, new_session_id, new_turn_id, new_run_id,
+                 replacement_event_id, installed_revision, created_at)
+             VALUES (?1, 'job', ?1, '{}', 0, 0, 'delivery-b', 0, 'old-turn', 'session-prior',
+                 '{\"text\":\"fixed\"}', 'cut', 0, ?2, 'installed', ?1, 'turn-' || ?1, ?3,
+                 'event-' || ?1, (SELECT COUNT(*) + 1 FROM message_replacements), 1)",
+            (
+                id.to_string(),
+                serde_json::to_string(continuation).unwrap(),
+                run.to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A prepared native replacement through the production Codex start, on
+    /// the scripted app-server: the edit reverts the live thread with the
+    /// production RPCs; the prepared run's first start claims the one native
+    /// start and resumes the reverted thread with the corrected message alone;
+    /// a retry of that run, and a start after a restart, open a fresh thread
+    /// whose one turn carries the recorded safe prefix and then the correction,
+    /// each once. Nothing forks and nothing resends the replaced message.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_prepared_native_start_resumes_once_and_every_other_start_is_seeded_fresh() {
+        use crate::backends::{backend_for_name, launch};
+        use crate::execution::jobs::replacement::ReplacementContinuation;
+        use cairn_db::storage::RowExt;
+        use cairn_models::wire::MessageContent;
+        use serde_json::{json, Value};
+
+        const REPLACED: &str = "REPLACED-B";
+        const CORRECTED: &str = "CORRECTED-C";
+        const SEED: &str = "SAFE PREFIX KEEP-A";
+
+        let requests: Requests = Arc::default();
+        let mut orch = crate::orchestrator::models::testing::seeded_orchestrator().await;
+        let runtime = crate::orchestrator::models::ModelRuntime {
+            codex: Arc::new(ScriptedAppServer {
+                requests: requests.clone(),
+                turns: Arc::default(),
+                streams: Mutex::default(),
+            }),
+            host: Arc::new(ScriptedHost),
+            ..orch.models_runtime().clone()
+        };
+        orch.set_models_runtime_for_test(runtime);
+        let db = orch.db.local.clone();
+        // Every parent the launch and the replacement rows reference, so the
+        // pool's enforced foreign keys hold on whichever connection writes.
+        db.execute_script(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+                 VALUES ('project-coverage', 'default', 'Coverage', 'COVERAGE', '/tmp', 1, 1);
+             INSERT INTO jobs(id, project_id, node_name, uri_segment, status, created_at, updated_at)
+                 VALUES ('job', 'project-coverage', 'builder', 'builder', 'running', 1, 1);
+             INSERT INTO runs(id, project_id, job_id, status, session_id, created_at, updated_at)
+                 VALUES ('run-prior', 'project-coverage', 'job', 'starting', 'session-prior', 1, 1),
+                        ('run-next', 'project-coverage', 'job', 'starting', 'session-next', 1, 1),
+                        ('run-restarted', 'project-coverage', 'job', 'starting', 'session-restarted', 1, 1);
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
+                     created_at, started_at, updated_at)
+                 VALUES ('turn-op-native', 'session-next', 'run-next', 'job', 2, 'pending',
+                         'correction', 1, 1, 1),
+                        ('turn-op-restarted', 'session-restarted', 'run-restarted', 'job', 2,
+                         'pending', 'correction', 1, 1, 1);",
+        )
+        .await
+        .unwrap();
+
+        let start = |run: &str, session: &str, text: &str| {
+            let mut config = crate::orchestrator::launch_coverage_tests::config(
+                run,
+                session,
+                "gpt-coverage",
+                false,
+            );
+            config.session_start = SessionStart::Resume {
+                session_id: session.to_string(),
+                backend_id: "thread-s".to_string(),
+            };
+            config.prompt = text.to_string();
+            config.message_content = MessageContent::text(text);
+            let orch = orch.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    launch::start_session(
+                        &orch,
+                        "codex",
+                        backend_for_name(Some("codex")).as_ref(),
+                        config,
+                    )
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let sent_from = |from: usize| requests.lock().unwrap()[from..].to_vec();
+        let methods = |sent: &[Value]| {
+            sent.iter()
+                .map(|request| request["method"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let input = |text: &str| {
+            cairn_models::wire::codex_app_server::build_codex_input(&MessageContent::text(text))
+                .unwrap()
+        };
+        let token = |id: &str| {
+            let (db, id) = (db.clone(), id.to_string());
+            async move {
+                db.query_opt(
+                    "SELECT native_start_token FROM message_replacements WHERE id = ?1",
+                    (id,),
+                    |row| row.opt_text(0),
+                )
+                .await
+                .unwrap()
+                .flatten()
+            }
+        };
+        let rows = |turn: &str, event_type: &str| {
+            let (db, turn, event_type) = (db.clone(), turn.to_string(), event_type.to_string());
+            async move {
+                db.query_opt_i64(
+                    "SELECT COUNT(*) FROM events WHERE turn_id = ?1 AND event_type = ?2",
+                    (turn, event_type),
+                )
+                .await
+                .unwrap()
+                .unwrap_or(0)
+            }
+        };
+
+        // The message the operator then edits, delivered on the live thread.
+        start("run-prior", "session-prior", REPLACED).await.unwrap();
+        let delivered = requests.lock().unwrap().len();
+        assert_eq!(
+            methods(&sent_from(0)),
+            ["thread/resume", "mcpServerStatus/list", "turn/start"]
+        );
+
+        // The edit's native preparation, as message replacement applies it:
+        // through the captured run's live control, the replaced turn stopped
+        // and the thread reverted to just before it.
+        let thread = crate::backends::stdin::prepare_rewind(
+            &orch.process_state,
+            "run-prior",
+            &codex_rewind("turn-1"),
+        )
+        .unwrap();
+        assert_eq!(thread, "thread-s");
+        let prepared = sent_from(delivered);
+        assert_eq!(methods(&prepared), ["turn/interrupt", "thread/revert"]);
+        assert_eq!(
+            prepared[1]["params"],
+            json!({"threadId": "thread-s", "beforeTurnId": "turn-1"})
+        );
+
+        let boot = orch.boot_at;
+        let native = |prepared_boot: i64| ReplacementContinuation::Native {
+            conversation_id: thread.clone(),
+            fallback_seed: SEED.to_string(),
+            prepared_boot,
+        };
+        install_replacement(&db, "op-native", "run-next", &native(boot)).await;
+        install_replacement(&db, "op-restarted", "run-restarted", &native(boot - 1)).await;
+
+        // The prepared run's first start in the boot that reverted the thread.
+        let before = requests.lock().unwrap().len();
+        start("run-next", "session-next", CORRECTED).await.unwrap();
+        let first = sent_from(before);
+        assert_eq!(
+            methods(&first),
+            ["thread/resume", "mcpServerStatus/list", "turn/start"]
+        );
+        assert_eq!(first[0]["params"]["threadId"], "thread-s");
+        assert_eq!(first[2]["params"]["input"], input(CORRECTED));
+        assert_eq!(token("op-native").await, Some(format!("{boot}:run-next")));
+        assert_eq!(rows("turn-op-native", "system:session_boundary").await, 1);
+        assert_eq!(rows("turn-op-native", "user:seed").await, 0);
+
+        // A retry of the same run, its native start spent.
+        let before = requests.lock().unwrap().len();
+        start("run-next", "session-next", CORRECTED).await.unwrap();
+        let retried = sent_from(before);
+        assert_eq!(
+            methods(&retried),
+            ["thread/start", "mcpServerStatus/list", "turn/start"]
+        );
+        assert_eq!(
+            retried[2]["params"]["input"],
+            input(&format!("{SEED}\n\n{CORRECTED}"))
+        );
+        assert_eq!(token("op-native").await, Some(format!("{boot}:run-next")));
+        assert_eq!(rows("turn-op-native", "system:session_boundary").await, 2);
+        assert_eq!(rows("turn-op-native", "user:seed").await, 1);
+
+        // A prepared run first started after the reverting boot ended.
+        let before = requests.lock().unwrap().len();
+        start("run-restarted", "session-restarted", CORRECTED)
+            .await
+            .unwrap();
+        let restarted = sent_from(before);
+        assert_eq!(
+            methods(&restarted),
+            ["thread/start", "mcpServerStatus/list", "turn/start"]
+        );
+        assert_eq!(
+            restarted[2]["params"]["input"],
+            input(&format!("{SEED}\n\n{CORRECTED}"))
+        );
+        assert_eq!(token("op-restarted").await, None);
+        assert_eq!(
+            rows("turn-op-restarted", "system:session_boundary").await,
+            1
+        );
+        assert_eq!(rows("turn-op-restarted", "user:seed").await, 1);
+
+        let after_edit = sent_from(delivered);
+        assert!(!methods(&after_edit).iter().any(|m| m == "thread/fork"));
+        let turns: Vec<String> = after_edit
+            .iter()
+            .filter(|request| request["method"] == "turn/start")
+            .map(|request| request["params"].to_string())
+            .collect();
+        assert_eq!(turns.len(), 3);
+        for turn in &turns {
+            assert_eq!(turn.matches(CORRECTED).count(), 1, "{turn}");
+            assert_eq!(turn.matches(REPLACED).count(), 0, "{turn}");
+        }
+        assert_eq!(turns.iter().filter(|turn| turn.contains(SEED)).count(), 2);
     }
 }

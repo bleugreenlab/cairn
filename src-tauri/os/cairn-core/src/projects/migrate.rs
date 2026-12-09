@@ -306,6 +306,9 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
         "channel_id = ?1 OR channel_id IN (SELECT id FROM issues WHERE project_id = ?1) OR channel_id IN (SELECT id FROM threads WHERE project_id = ?1) OR sender_run_id IN (SELECT id FROM runs WHERE project_id = ?1) OR id IN (SELECT message_id FROM message_recipients WHERE recipient_job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR recipient_run_id IN (SELECT id FROM runs WHERE project_id = ?1))",
     ),
     spec("queued_messages", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
+    spec("job_history_revisions", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
+    spec("message_replacements", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
+    spec("operator_deliveries", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("search_outbox", "source_id = ?1 OR source_id IN (SELECT id FROM issues WHERE project_id = ?1) OR source_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR source_id IN (SELECT id FROM runs WHERE project_id = ?1) OR source_id IN (SELECT id FROM events WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?1))"),
     spec("check_result_observations", "project_id = ?1"),
     // Delete pending sources before observations so project removal bypasses their retention guard.

@@ -3841,6 +3841,16 @@ pub mod slot_publication_testing {
         request.attempt_id = format!("attempt-{id}");
         request.requesting_job_id = Some(job.into());
         let control = BatchControl::with_request_id(id, true);
+        control
+            .ledger
+            .open(
+                orch,
+                &callback,
+                id,
+                true,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await;
         resolve_provisional_for_batch(
             orch,
             &callback,
@@ -3910,6 +3920,14 @@ pub mod slot_publication_testing {
         )
         .await;
         detached::settle_answered_inline(orch, &orch.db.local, &batch.id, &verdict, &text).await;
+        ledger::testing::seed_end(
+            &orch.db.local,
+            &batch.id,
+            ledger::End::Answered,
+            None,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await;
         (text, verdict)
     }
 

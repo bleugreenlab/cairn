@@ -254,6 +254,7 @@ fn terminal_output_event(
             subscriber_job_id: subscriber_job_id.to_string(),
             sender_name: None,
             message: format_terminal_output_message(slug, detail_uri, phrase, excerpt),
+            input_message_id: None,
         },
         urgency: DeliveryUrgency::Queue,
         muted: MutedDelivery::Drop,

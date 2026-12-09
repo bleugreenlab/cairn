@@ -162,8 +162,12 @@ pub(crate) use read::{produce_cairn_resource, read_cairn_resource};
 #[cfg(test)]
 pub(crate) use rebase::read_node_rebase;
 pub(crate) use rebase::{node_base_branch, NodeRebaseRows};
-pub(crate) use thread_seed::{compose_node_seed, compose_thread_seed_with_policy};
+pub(crate) use thread_seed::{
+    compose_node_seed, compose_replacement_node_seed, compose_replacement_thread_seed,
+    compose_thread_seed_with_policy,
+};
 pub(crate) use transcript::{era_source_digest, navigation_passage_event_id};
+pub use transcript::{transcript_prefix_before, EventItemBoundary};
 
 /// One job's transcript exactly as `.../chat/raw?format=json` serves it: every
 /// event reconstructed and passed through the quarantine gate. For offline

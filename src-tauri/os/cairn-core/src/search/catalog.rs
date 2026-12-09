@@ -264,6 +264,11 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
         &["queued_messages"],
     ),
     never(
+        "Message edits and operator deliveries",
+        Reason::Derived,
+        &["message_replacements", "operator_deliveries"],
+    ),
+    never(
         "External channel outbound",
         Reason::Derived,
         &["channel_outbound"],
@@ -447,6 +452,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "job_artifact_inputs",
             "job_browsers",
             "job_file_activity",
+            "job_history_revisions",
             "job_presence",
             "job_repls",
             "jobs",

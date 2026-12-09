@@ -234,3 +234,20 @@ fn negative_project_config_shared_thread_trust() {
         cases::project_config_shared_cwds(&env().broken(Surface::ThreadProjectTrustRemoved)),
     );
 }
+
+#[test]
+fn replacement_exclusion() {
+    pass(cases::replacement_exclusion(&env(), false));
+}
+
+#[test]
+fn negative_replacement_exclusion_revert_omitted() {
+    let result = cases::replacement_exclusion(&env(), true);
+    assert!(
+        result.as_ref().is_err_and(|failure| failure
+            .detail
+            .contains("replacement input exclusion failed")),
+        "negative must reach the outbound exclusion oracle, not fail during setup: {result:?}"
+    );
+    red("replacement_exclusion", result);
+}

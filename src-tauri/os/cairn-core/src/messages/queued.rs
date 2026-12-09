@@ -164,7 +164,7 @@ pub(crate) async fn enqueue_async(
     content: &str,
     delivery: Delivery,
 ) -> Result<QueuedMessage, String> {
-    record_operator_message(db, job_id, content, delivery, None, None).await
+    record_operator_message(db, job_id, content, delivery, None, None, None).await
 }
 
 pub fn enqueue_idempotent(
@@ -178,20 +178,68 @@ pub fn enqueue_idempotent(
     let content = content.to_string();
     let request_id = request_id.to_string();
     run_db_blocking(move || async move {
-        record_operator_message(db, &job_id, &content, delivery, None, Some(request_id)).await
+        record_operator_message(
+            db,
+            &job_id,
+            &content,
+            delivery,
+            Some(request_id),
+            None,
+            None,
+        )
+        .await
     })
 }
 
-/// Insert one operator message for a job — pending, or already delivered — and
-/// give the job's watchers their catch-up copy either way.
+/// The transport has established operator authority before supplying this actor.
+pub fn enqueue_idempotent_attributed(
+    db: &LocalDb,
+    job_id: &str,
+    content: &str,
+    delivery: Delivery,
+    request_id: &str,
+    actor: &cairn_common::identity::PrincipalRef,
+    source: Option<&cairn_db::operator_deliveries::OperatorSource>,
+) -> Result<QueuedMessage, String> {
+    let job_id = job_id.to_string();
+    let content = content.to_string();
+    let request_id = request_id.to_string();
+    let source_payload = source
+        .map(|source| {
+            source.validate_content(&content)?;
+            serde_json::to_string(source).map_err(|e| e.to_string())
+        })
+        .transpose()?;
+    let provenance =
+        serde_json::json!({"kind":"operator","surface":"job_queue","principal":actor}).to_string();
+    if cairn_db::operator_deliveries::author_principal(&provenance).is_none() {
+        return Err("operator source requires a human or machine principal".into());
+    }
+    run_db_blocking(move || async move {
+        record_operator_message(
+            db,
+            &job_id,
+            &content,
+            delivery,
+            Some(request_id),
+            Some(provenance),
+            source_payload,
+        )
+        .await
+    })
+}
+
+/// Insert one pending operator message and give the job's watchers its catch-up copy.
 async fn record_operator_message(
     db: &LocalDb,
     job_id: &str,
     content: &str,
     delivery: Delivery,
-    delivered_at: Option<i64>,
     request_id: Option<String>,
+    author_provenance: Option<String>,
+    source_payload: Option<String>,
 ) -> Result<QueuedMessage, String> {
+    let delivered_at = None::<i64>;
     // A closed thread takes no new work. Every operator message enters the core
     // here, and it is persisted BEFORE any turn is admitted — the turn starts
     // behind a background nudge — so the turn-admission gate alone would accept
@@ -204,6 +252,11 @@ async fn record_operator_message(
     {
         return Err(crate::threads::dormant_thread_refusal());
     }
+    // New incomplete inputs still occupy the latest-delivery position. They
+    // cannot be edited, but must prevent an older complete input being edited.
+    let author_provenance =
+        Some(author_provenance.unwrap_or_else(|| r#"{"kind":"unverified"}"#.into()));
+    let source_payload = Some(source_payload.unwrap_or_else(|| "{}".into()));
     let timing_started = std::time::Instant::now();
     let id = request_id.unwrap_or_else(|| ids::mint_child(job_id));
     let job_id = job_id.to_string();
@@ -215,11 +268,26 @@ async fn record_operator_message(
             let id = id.clone();
             let job_id = job_id.clone();
             let content = content.clone();
+            let author_provenance = author_provenance.clone();
+            let source_payload = source_payload.clone();
             Box::pin(async move {
                 let sql = format!("SELECT {SELECT_COLUMNS} FROM queued_messages WHERE id = ?1");
                 let mut rows = conn.query(&sql, params![id.as_str()]).await?;
                 if let Some(row) = rows.next().await? {
                     let existing = message_from_row(&row)?;
+                    drop(rows);
+                    let mut provenance_rows = conn.query(
+                        "SELECT operator_author_provenance, operator_source_payload FROM queued_messages WHERE id = ?1",
+                        params![id.as_str()],
+                    ).await?;
+                    let stored = provenance_rows.next().await?;
+                    let stored_provenance = stored.as_ref().map(|row| row.opt_text(0)).transpose()?.flatten();
+                    let stored_source = stored.as_ref().map(|row| row.opt_text(1)).transpose()?.flatten();
+                    if stored_provenance != author_provenance || stored_source != source_payload {
+                        return Err(crate::storage::DbError::Row(
+                            "queued-message request id belongs to different source authority".into(),
+                        ));
+                    }
                     if !existing.is_operator_message()
                         || existing.job_id != job_id
                         || existing.content != content
@@ -234,15 +302,19 @@ async fn record_operator_message(
                 }
                 conn.execute(
                     "INSERT INTO queued_messages
-                 (id, job_id, content, delivery, created_at, delivered_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 (id, job_id, content, delivery, created_at, delivered_at,
+                  operator_source_payload, operator_author_provenance)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+                         ?8, ?7)",
                     params![
                         id.as_str(),
                         job_id.as_str(),
                         content.as_str(),
                         delivery.as_str(),
                         now,
-                        delivered_at
+                        delivered_at,
+                        author_provenance.as_deref(),
+                        source_payload.as_deref()
                     ],
                 )
                 .await?;
@@ -447,7 +519,9 @@ pub fn update_content(db: &LocalDb, id: &str, content: &str) -> Result<bool, Str
     let content = content.to_string();
     run_db_blocking(move || async move {
         db.execute(
-            "UPDATE queued_messages SET content = ?1
+            "UPDATE queued_messages SET content = ?1,
+                 operator_source_payload = CASE WHEN operator_author_provenance IS NOT NULL
+                     THEN '{}' ELSE NULL END
              WHERE id = ?2 AND delivered_at IS NULL AND kind = 'operator'",
             params![content.as_str(), id.as_str()],
         )
@@ -759,7 +833,18 @@ mod tests {
     use super::*;
 
     async fn migrated_db() -> LocalDb {
-        crate::storage::migrated_test_db("queued-messages.db").await
+        let db = crate::storage::migrated_test_db("queued-messages.db").await;
+        // Operator sends advance job-owned history through the queue insert trigger.
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','w','P','p','/tmp/p',1,1);
+             INSERT INTO jobs(id,project_id,status,created_at,updated_at)
+               VALUES('job-a','p','running',1,1),('job-b','p','running',1,1);",
+        )
+        .await
+        .unwrap();
+        db
     }
 
     #[tokio::test(flavor = "current_thread")]

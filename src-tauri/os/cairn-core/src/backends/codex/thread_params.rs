@@ -16,6 +16,12 @@ const RESUME_FALLBACK_TRANSCRIPT_CHARS: usize = 24_000;
 /// the session starts from: the transcript of the Cairn session that thread
 /// belonged to, then the latest message. A resume's thread is its own
 /// session's; a fork's is its parent session's, whose thread it forks.
+///
+/// The transcript is the job's active history, never its audit record: a
+/// message the operator replaced, and everything its exchange produced, is
+/// absent. A replacement that kept the provider thread rewound it into a new
+/// Cairn session, so that thread also holds the retained prefix of the sessions
+/// it replaced; those are followed back through the installed replacements.
 pub(super) fn build_resume_fallback_prompt(
     run_db: &Arc<LocalDb>,
     start: &SessionStart,
@@ -28,36 +34,9 @@ pub(super) fn build_resume_fallback_prompt(
     let db = run_db.clone();
     let event_rows: Vec<(String, i32, String, String)> =
         run_backend_db(CODEX_BACKEND_NAME, async move {
-            db.read(|conn| {
-                let stale_session_id = stale_session_id.clone();
-                Box::pin(async move {
-                    // Live-only reader (no archival reconstruction): this runs
-                    // mid-session to rebuild Codex thread params from the active
-                    // session's events, before teardown makes anything
-                    // archivable. It never sees a gitcoord/zstd stub.
-                    let mut rows = conn
-                        .query(
-                            "SELECT run_id, sequence, event_type, data
-                         FROM events
-                         WHERE session_id = ?1
-                         ORDER BY created_at ASC, sequence ASC",
-                            params![stale_session_id.as_str()],
-                        )
-                        .await?;
-                    let mut event_rows = Vec::new();
-                    while let Some(row) = rows.next().await? {
-                        event_rows.push((
-                            row.text(0)?,
-                            row.i64(1)? as i32,
-                            row.text(2)?,
-                            row.text(3)?,
-                        ));
-                    }
-                    Ok(event_rows)
-                })
-            })
-            .await
-            .map_err(|e| e.to_string())
+            thread_transcript_rows(&db, &stale_session_id)
+                .await
+                .map_err(|e| e.to_string())
         })
         .ok()?;
 
@@ -72,6 +51,55 @@ pub(super) fn build_resume_fallback_prompt(
         &transcript,
         latest_user_message,
     ))
+}
+
+/// The active-history rows of `session_id` and of the sessions installed
+/// replacements succeeded it from, in canonical source order.
+async fn thread_transcript_rows(
+    db: &LocalDb,
+    session_id: &str,
+) -> crate::storage::DbResult<Vec<(String, i32, String, String)>> {
+    let Some(job_id) = db
+        .query_opt(
+            "SELECT job_id FROM sessions WHERE id = ?1",
+            params![session_id],
+            |row| row.text(0),
+        )
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut sessions = vec![session_id.to_string()];
+    while let Some(predecessor) = db
+        .query_opt(
+            "SELECT old_session_id FROM message_replacements
+             WHERE job_id = ?1 AND stage = 'installed' AND new_session_id = ?2",
+            params![job_id.as_str(), sessions.last().map(String::as_str)],
+            |row| row.text(0),
+        )
+        .await?
+    {
+        if sessions.contains(&predecessor) {
+            break;
+        }
+        sessions.push(predecessor);
+    }
+    let history = crate::transcripts::history::load_job_history(
+        db,
+        &job_id,
+        crate::transcripts::history::HistoryMode::Active,
+    )
+    .await?;
+    Ok(history
+        .into_iter()
+        .filter(|event| {
+            event
+                .session_id
+                .as_ref()
+                .is_some_and(|session| sessions.contains(session))
+        })
+        .map(|event| (event.run_id, event.sequence, event.event_type, event.data))
+        .collect())
 }
 
 /// The session `session_id` continues from.

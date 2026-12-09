@@ -543,14 +543,16 @@ async fn thread_session_never_derives_complete() {
     crate::execution::advancement::recompute_job(&orch, SESSION).unwrap();
     assert_eq!(status(&orch, SESSION).await, "idle");
 
+    // A follow-up turn becomes the job's head in the transaction that creates
+    // it, as the canonical turn writer does.
     orch.db
         .local
-        .execute(
+        .execute_script(format!(
             "INSERT INTO turns (id, session_id, job_id, sequence, predecessor_id, state, start_reason,
                                 created_at, updated_at)
-             VALUES ('next', 's-session', ?1, 3, 'later', 'pending', 'follow_up', 4, 4)",
-            params![SESSION],
-        )
+             VALUES ('next', 's-session', '{SESSION}', 3, 'later', 'pending', 'follow_up', 4, 4);
+             UPDATE jobs SET current_turn_id = 'next' WHERE id = '{SESSION}';"
+        ))
         .await
         .unwrap();
     crate::execution::advancement::recompute_job(&orch, SESSION).unwrap();

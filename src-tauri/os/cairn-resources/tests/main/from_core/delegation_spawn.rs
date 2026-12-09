@@ -7,6 +7,24 @@ use cairn_core::internal::execution::delegation::SpawnTaskPacketsInput;
 use cairn_core::internal::orchestrator::Orchestrator;
 use std::time::Duration;
 
+mod replaced_task {
+    pub use cairn_core::internal::agent_process::completion::ClaudeTurnOutcome;
+    pub use cairn_core::internal::execution::delegation::runtime::return_followup_tests::{
+        on_blocking_thread, write_return, RETURNED,
+    };
+    pub use cairn_core::internal::execution::delegation::runtime::spawn::unstarted_child_tests::{
+        await_successor, delivered_tool_result, spawn_and_park, successor_count,
+    };
+    pub use cairn_core::internal::orchestrator::lifecycle::{
+        apply_claude_turn_completion, finalize_run, ClaudeTurnContext,
+    };
+    pub use cairn_core::messages::replacement_lifecycle_tests as replacement;
+    pub use cairn_core::models::RunStatus;
+    pub use cairn_core::runs::queries::restart_resume_tests::{
+        install_recording_backend, seed_session_and_run, seed_turn,
+    };
+}
+
 /// A sub-agent task delegates through the same pipeline its node does. The
 /// grandchild is the TASK's child, starts on the branch the task works on,
 /// and is addressed beneath the task by task path — the address the task is
@@ -304,5 +322,169 @@ async fn a_task_append_that_creates_no_child_is_a_failure() {
         )
         .await,
         0
+    );
+}
+
+/// Every resume of the parked parent so far: provider turns started on its warm
+/// process, plus cold launches that carried the task's result.
+fn parent_resumes(
+    requests: &std::sync::Mutex<Vec<serde_json::Value>>,
+    prompts: &std::sync::Mutex<Vec<String>>,
+) -> usize {
+    let warm = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request["method"] == "turn/start")
+        .count();
+    warm + replaced_task::replacement::occurrences(
+        &prompts.lock().unwrap(),
+        replaced_task::RETURNED,
+    )
+}
+
+/// A blocking task whose latest operator message is replaced while its parent
+/// is parked on it. Stopping the task's head and installing the correction
+/// neither settles the task nor wakes the parent; the successor's completion
+/// delivers the result once, to the same packet's spawning call, and a repeated
+/// completion delivers nothing more. Bounded: the provider is the recording
+/// fixture and the successor's turn end is applied directly, not a live CLI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_task_message_resumes_the_parked_parent_once() {
+    use replaced_task::*;
+    let (orch, child, requests) = spawn_and_park("replaced-task-parent-once.db").await;
+    let (prompts, _starts, _backend) = install_recording_backend(&orch);
+    let db = orch.db.local.clone();
+    let packet_sql = format!(
+        "SELECT id || '|' || parent_turn_id || '|' || result_artifact_job_id || '|' || status
+           FROM delegated_packets WHERE result_artifact_job_id = '{child}'"
+    );
+    let packet = text(&orch, &packet_sql).await.expect("the task's packet");
+    let home = cairn_core::jobs::queries::home_uri_for_job(&db, &child)
+        .await
+        .unwrap()
+        .expect("the task's address");
+
+    // A runner started the task, and its turn answered the operator's message.
+    seed_session_and_run(&db, &child).await;
+    let (run, session, turn) = (
+        format!("r-{child}"),
+        format!("s-{child}"),
+        format!("turn-{child}"),
+    );
+    seed_turn(
+        &db,
+        &turn,
+        &child,
+        Some(&run),
+        1,
+        "complete",
+        "initial",
+        None,
+    )
+    .await;
+    db.execute_script(format!(
+        "UPDATE jobs SET status='running', started_at=10, model='opus', current_session_id='{session}'
+          WHERE id='{child}'"
+    ))
+    .await
+    .unwrap();
+    replacement::answer_operator_message(&orch, &db, &child, &run, &session, &turn).await;
+    let resumes_before = parent_resumes(&requests, &prompts);
+
+    let request = replacement::edit_request(&orch, &child, "edit-task").await;
+    let outcome = replacement::replace(&orch, request).await.unwrap().unwrap();
+    assert_eq!(
+        outcome.stage,
+        replacement::ReplacementStage::Installed,
+        "{outcome:?}"
+    );
+    let installed = replacement::operations(&db, &child).await.remove(0);
+    replacement::assert_adopted_once(&db, &prompts, &child, &installed).await;
+    let new_run = installed.new_run_id.clone().unwrap();
+    let new_session = installed.new_session_id.clone().unwrap();
+
+    let status = text(
+        &orch,
+        &format!("SELECT status FROM jobs WHERE id='{child}'"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !matches!(status.as_str(), "complete" | "failed" | "cancelled"),
+        "the stop and install leave the task unsettled: {status}"
+    );
+    assert_eq!(
+        text(&orch, &packet_sql).await.as_deref(),
+        Some(packet.as_str())
+    );
+    assert_eq!(successor_count(&orch).await, 0, "the parent is not woken");
+    assert_eq!(
+        text(
+            &orch,
+            "SELECT state || '/' || yield_reason FROM turns WHERE id = 'T1'"
+        )
+        .await
+        .as_deref(),
+        Some("yielded/dependency_wait"),
+        "the parent is still parked on the task"
+    );
+    let spawning_call_results = "SELECT COUNT(*) FROM events WHERE run_id='run-parent' \
+         AND event_type='tool_result' AND json_extract(data,'$.toolUseId')='tool-write'";
+    assert_eq!(count(&orch, spawning_call_results).await, 0);
+    assert_eq!(parent_resumes(&requests, &prompts), resumes_before);
+
+    // The successor answers the correction and returns.
+    write_return(&orch, &child, RETURNED).await;
+    let (ending_run, ending_session) = (new_run.clone(), new_session.clone());
+    on_blocking_thread(&orch, move |orch| {
+        apply_claude_turn_completion(
+            orch,
+            &orch.services.emitter,
+            &ending_run,
+            Some(&ending_session),
+            ClaudeTurnOutcome::Completed,
+            ClaudeTurnContext {
+                terminal_tool_completed: false,
+                terminal_interrupt_ack_pending: false,
+            },
+        );
+    })
+    .await;
+    await_successor(&orch).await;
+    let result = delivered_tool_result(&orch)
+        .await
+        .expect("the spawning call is answered");
+    assert!(result.contains(RETURNED), "{result}");
+
+    // A repeated completion of the same task delivers nothing more.
+    let (again, again_run) = (child.clone(), new_run.clone());
+    on_blocking_thread(&orch, move |orch| {
+        cairn_core::internal::resume_parent_after_task_completion(orch, &again).unwrap();
+        finalize_run(orch, &again_run, RunStatus::Exited);
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert_eq!(successor_count(&orch).await, 1, "one dependency unblock");
+    assert_eq!(count(&orch, spawning_call_results).await, 1, "one result");
+    assert_eq!(
+        parent_resumes(&requests, &prompts),
+        resumes_before + 1,
+        "the parent resumes once"
+    );
+    let settled = text(&orch, &packet_sql).await.unwrap();
+    let (identity, _) = packet.rsplit_once('|').unwrap();
+    assert!(
+        settled.starts_with(&format!("{identity}|")),
+        "the same packet, anchor and task: {settled} vs {packet}"
+    );
+    assert_eq!(
+        cairn_core::jobs::queries::home_uri_for_job(&db, &child)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(home.as_str()),
+        "the task keeps its address across the replacement"
     );
 }

@@ -85,6 +85,7 @@ address given.
 | PR title and body | the node's `create-pr` artifact | Never: the same text is indexed as the artifact. |
 | Task and launch prompts | the task's chat | Never: a full prompt per launch, the same text as the task chat's seed. |
 | Queued operator input | the transcript | Never: delivered into the transcript as user events. |
+| Message edits and operator deliveries | the transcript | Never: the original and corrected text are the user events they produced, and edit records are audit state shown through the transcript. |
 | External channel outbound | the message or question it rendered | Never: renders content that is indexed. |
 | Stream buffers and injections | the transcript | Never: transient buffers whose text lands in events. |
 | Skill prompts and configurations | `cairn://skills/ID` | Never here: derived from skill files. |

@@ -252,7 +252,8 @@ fn gate_for(
 /// status. CAIRN-1576.
 #[derive(Debug, Clone, Default)]
 pub struct TurnFacts {
-    /// State of the latest work turn, or `None` when the job has run none.
+    /// State of the job's work head (its pointer, past launches refused before
+    /// any process received them), or `None` when it has none.
     /// Every liveness question is asked of this one state rather than of a
     /// pre-reduced flag, so the questions below can never disagree about which
     /// turn they are describing.
@@ -339,30 +340,22 @@ impl TurnFacts {
 const UNSERVED_LAUNCH: &str =
     "(state = 'cancelled' AND COALESCE(end_reason, '') = 'launch_refused')";
 
-/// One row of a job's turn facts: the latest work turn's state (0), end reason
-/// (3) and end time (4); the latest authoritative outcome (1); and whether a
-/// provider hold owns the job's current turn (2). Each turn is read once, by one index seek,
-/// however many of its columns the facts use.
+/// The job's latest authoritative outcome (0) and whether a provider hold owns
+/// its current turn (1). The work turn is read separately, from the job's own
+/// pointer ([`cairn_db::job_head::work_head_turn_conn`]).
 fn turn_facts_sql() -> String {
-    format!(
-        "SELECT w.state, o.state,
+    "SELECT o.state,
            EXISTS (
              SELECT 1 FROM jobs j JOIN turns t ON t.id=j.current_turn_id AND t.job_id=j.id
              WHERE j.id=?1 AND t.state='yielded' AND t.yield_reason='provider_limit'
-           ),
-           w.end_reason, w.ended
+           )
          FROM (SELECT 1) AS anchor
-         LEFT JOIN (
-           SELECT state, end_reason, COALESCE(ended_at, updated_at) AS ended FROM turns
-           WHERE job_id = ?1 AND NOT {UNSERVED_LAUNCH}
-           ORDER BY created_at DESC, sequence DESC LIMIT 1
-         ) AS w ON 1 = 1
          LEFT JOIN (
            SELECT state FROM turns
            WHERE job_id = ?1 AND state IN ('complete', 'failed')
            ORDER BY created_at DESC, sequence DESC LIMIT 1
          ) AS o ON 1 = 1"
-    )
+        .to_string()
 }
 
 pub async fn turn_facts(
@@ -373,27 +366,39 @@ pub async fn turn_facts(
     let Some(row) = rows.next().await? else {
         return Ok(TurnFacts::default());
     };
+    let outcome = row.opt_text(0)?;
+    let provider_held = row.i64(1)? != 0;
+    drop(rows);
+    let work = cairn_db::job_head::work_head_turn_conn(conn, job_id).await?;
+    Ok(turn_facts_from(work, outcome, provider_held))
+}
+
+fn turn_facts_from(
+    work: Option<cairn_db::job_head::WorkHead>,
+    outcome: Option<String>,
+    provider_held: bool,
+) -> TurnFacts {
     let state = |raw: Option<String>| raw.and_then(|s| s.parse::<TurnState>().ok());
     // A provider hold owns the job's head explicitly. Whatever turn rows came
     // after it, the held head is the live work.
-    let provider_held = row.i64(2)? != 0;
     let work_state = if provider_held {
         Some(TurnState::Yielded)
     } else {
-        state(row.opt_text(0)?)
+        state(work.as_ref().map(|head| head.state.clone()))
     };
-    let outcome_state = state(row.opt_text(1)?);
     let work_end_reason = if provider_held {
         None
     } else {
-        row.opt_text(3)?.and_then(|reason| reason.parse().ok())
+        work.as_ref()
+            .and_then(|head| head.end_reason.as_deref())
+            .and_then(|reason| reason.parse().ok())
     };
-    Ok(TurnFacts {
+    TurnFacts {
         work_state,
-        outcome_state,
+        outcome_state: state(outcome),
         work_end_reason,
-        work_ended_at: row.opt_i64(4)?,
-    })
+        work_ended_at: work.and_then(|head| head.ended),
+    }
 }
 
 /// Stored status of the latest run for a job (newest by `created_at`, `rowid`),
@@ -3064,9 +3069,11 @@ mod turnless_settlement_tests {
 #[cfg(test)]
 mod turn_facts_tests {
     use super::*;
+    use cairn_db::job_head::{WorkHead, WORK_HEAD_WALK_LIMIT};
 
-    /// The one-subquery-per-column form `turn_facts` replaced, kept to prove
-    /// the collapsed query answers identically.
+    /// The timestamp-ordered form the facts were read with before the job's
+    /// pointer became their authority. A job whose pointer was never set must
+    /// still read identically.
     fn per_column_sql() -> String {
         format!(
             "SELECT
@@ -3089,36 +3096,60 @@ mod turn_facts_tests {
         )
     }
 
-    type FactsRow = (
-        Option<String>,
-        Option<String>,
-        i64,
-        Option<String>,
-        Option<i64>,
-    );
-
-    async fn facts_row(
+    /// What the pre-pointer form read for `job`, with the work turn either as
+    /// it chose it or replaced by `head`.
+    async fn expected_facts(
         conn: &cairn_db::storage::TrackedConnection,
-        sql: &str,
-        job_id: &str,
-    ) -> DbResult<Option<FactsRow>> {
-        let mut rows = conn.query(sql, (job_id,)).await?;
-        let Some(row) = rows.next().await? else {
-            return Ok(None);
+        job: &str,
+        head: Option<Option<&str>>,
+    ) -> DbResult<TurnFacts> {
+        let mut rows = conn.query(&per_column_sql(), (job,)).await?;
+        let row = rows
+            .next()
+            .await?
+            .expect("the old form always yields a row");
+        let legacy_work = row.opt_text(0)?.map(|state| WorkHead {
+            id: String::new(),
+            state,
+            end_reason: None,
+            ended: None,
+        });
+        let legacy_work = match (legacy_work, row.opt_text(3)?, row.opt_i64(4)?) {
+            (Some(work), end_reason, ended) => Some(WorkHead {
+                end_reason,
+                ended,
+                ..work
+            }),
+            (None, _, _) => None,
         };
-        Ok(Some((
-            row.opt_text(0)?,
-            row.opt_text(1)?,
-            row.i64(2)?,
-            row.opt_text(3)?,
-            row.opt_i64(4)?,
-        )))
+        let outcome = row.opt_text(1)?;
+        let held = row.i64(2)? != 0;
+        drop(rows);
+        let work = match head {
+            None => legacy_work,
+            Some(None) => None,
+            Some(Some(id)) => {
+                let mut rows = conn
+                    .query(
+                        "SELECT state, end_reason, COALESCE(ended_at, updated_at) FROM turns WHERE id = ?1",
+                        (id,),
+                    )
+                    .await?;
+                let row = rows.next().await?.expect("the expected head exists");
+                Some(WorkHead {
+                    id: id.to_string(),
+                    state: row.text(0)?,
+                    end_reason: row.opt_text(1)?,
+                    ended: row.opt_i64(2)?,
+                })
+            }
+        };
+        Ok(turn_facts_from(work, outcome, held))
     }
 
-    #[tokio::test]
-    async fn collapsed_turn_facts_query_matches_the_per_column_form() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = LocalDb::open_migrated_for_test(dir.path().join("facts.db"))
+    async fn facts_db() -> LocalDb {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let db = LocalDb::open_migrated_for_test(dir.join("facts.db"))
             .await
             .unwrap();
         db.execute_script(
@@ -3130,21 +3161,47 @@ mod turn_facts_tests {
         )
         .await
         .unwrap();
+        db
+    }
 
-        // (job, current turn, turns as (suffix, state, start_reason, sequence,
-        // created_at, end_reason, ended_at, yield_reason)).
-        type Turn = (
-            &'static str,
-            &'static str,
-            &'static str,
-            i64,
-            i64,
-            Option<&'static str>,
-            Option<i64>,
-            Option<&'static str>,
-        );
-        let cases: Vec<(&str, Option<&str>, Vec<Turn>)> = vec![
-            ("no-turns", None, vec![]),
+    async fn insert_job(conn: &cairn_db::storage::TrackedConnection, job: &str) -> DbResult<()> {
+        conn.execute(
+            "INSERT INTO jobs(id,project_id,execution_id,status,created_at,updated_at)
+             VALUES(?1,'p','e','running',1,1)",
+            (job,),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// (suffix, state, start_reason, sequence, created_at, end_reason,
+    /// ended_at, yield_reason, predecessor suffix).
+    type Turn = (
+        &'static str,
+        &'static str,
+        &'static str,
+        i64,
+        i64,
+        Option<&'static str>,
+        Option<i64>,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+
+    enum Expect {
+        /// The pointer was never set: identical to the pre-pointer form.
+        Legacy,
+        /// The work turn is this suffix's turn, or none.
+        Head(Option<&'static str>),
+        /// The read fails visibly, naming this.
+        Error(&'static str),
+    }
+
+    #[tokio::test]
+    async fn turn_facts_read_the_work_turn_from_the_jobs_own_pointer() {
+        let db = facts_db().await;
+        let cases: Vec<(&str, Option<&str>, Vec<Turn>, Expect)> = vec![
+            ("no-turns", None, vec![], Expect::Legacy),
             (
                 "single-complete",
                 None,
@@ -3157,13 +3214,25 @@ mod turn_facts_tests {
                     Some("completed"),
                     Some(20),
                     None,
+                    None,
                 )],
+                Expect::Legacy,
             ),
             (
                 "refused-launch-after-work",
                 None,
                 vec![
-                    ("a", "failed", "initial", 1, 10, Some("error"), None, None),
+                    (
+                        "a",
+                        "failed",
+                        "initial",
+                        1,
+                        10,
+                        Some("error"),
+                        None,
+                        None,
+                        None,
+                    ),
                     (
                         "b",
                         "cancelled",
@@ -3173,8 +3242,10 @@ mod turn_facts_tests {
                         Some("launch_refused"),
                         Some(41),
                         None,
+                        Some("a"),
                     ),
                 ],
+                Expect::Legacy,
             ),
             (
                 "created-at-tie-broken-by-sequence",
@@ -3189,6 +3260,7 @@ mod turn_facts_tests {
                         Some("completed"),
                         Some(12),
                         None,
+                        None,
                     ),
                     (
                         "b",
@@ -3199,8 +3271,10 @@ mod turn_facts_tests {
                         Some("user_stop"),
                         None,
                         None,
+                        Some("a"),
                     ),
                 ],
+                Expect::Legacy,
             ),
             (
                 "outcome-older-than-latest",
@@ -3215,6 +3289,7 @@ mod turn_facts_tests {
                         Some("completed"),
                         Some(15),
                         None,
+                        None,
                     ),
                     (
                         "b",
@@ -3225,9 +3300,11 @@ mod turn_facts_tests {
                         Some("user_stop"),
                         Some(25),
                         None,
+                        Some("a"),
                     ),
-                    ("c", "pending", "resume", 3, 30, None, None, None),
+                    ("c", "pending", "resume", 3, 30, None, None, None, Some("b")),
                 ],
+                Expect::Legacy,
             ),
             (
                 "provider-hold",
@@ -3242,6 +3319,7 @@ mod turn_facts_tests {
                         Some("completed"),
                         Some(15),
                         None,
+                        None,
                     ),
                     (
                         "b",
@@ -3252,9 +3330,11 @@ mod turn_facts_tests {
                         None,
                         None,
                         Some("provider_limit"),
+                        Some("a"),
                     ),
-                    ("c", "running", "resume", 3, 30, None, None, None),
+                    ("c", "running", "resume", 3, 30, None, None, None, Some("b")),
                 ],
+                Expect::Head(Some("b")),
             ),
             (
                 "yield-not-provider",
@@ -3268,26 +3348,140 @@ mod turn_facts_tests {
                     None,
                     None,
                     Some("ask_user"),
+                    None,
                 )],
+                Expect::Head(Some("a")),
+            ),
+            // Whole-second ties across a rotation, the old session's turn
+            // carrying the higher sequence: the pointer still decides.
+            (
+                "tie-with-higher-old-sequence",
+                Some("b"),
+                vec![
+                    (
+                        "a",
+                        "complete",
+                        "initial",
+                        101,
+                        10,
+                        None,
+                        Some(10),
+                        None,
+                        None,
+                    ),
+                    (
+                        "b",
+                        "interrupted",
+                        "correction_recovery",
+                        1,
+                        10,
+                        Some("host_restart"),
+                        Some(11),
+                        None,
+                        Some("a"),
+                    ),
+                ],
+                Expect::Head(Some("b")),
+            ),
+            // A head refused before any process received it is passed over
+            // through its explicit predecessor, not by timestamp.
+            (
+                "refused-head-steps-back",
+                Some("c"),
+                vec![
+                    (
+                        "a",
+                        "complete",
+                        "initial",
+                        9,
+                        10,
+                        None,
+                        Some(10),
+                        None,
+                        None,
+                    ),
+                    (
+                        "b",
+                        "interrupted",
+                        "follow_up",
+                        1,
+                        10,
+                        Some("host_restart"),
+                        Some(11),
+                        None,
+                        Some("a"),
+                    ),
+                    (
+                        "c",
+                        "cancelled",
+                        "follow_up",
+                        2,
+                        10,
+                        Some("launch_refused"),
+                        Some(12),
+                        None,
+                        Some("b"),
+                    ),
+                ],
+                Expect::Head(Some("b")),
+            ),
+            (
+                "only-refused",
+                Some("a"),
+                vec![(
+                    "a",
+                    "cancelled",
+                    "initial",
+                    1,
+                    10,
+                    Some("launch_refused"),
+                    Some(10),
+                    None,
+                    None,
+                )],
+                Expect::Head(None),
+            ),
+            (
+                "predecessor-cycle",
+                Some("a"),
+                vec![
+                    (
+                        "a",
+                        "cancelled",
+                        "follow_up",
+                        1,
+                        10,
+                        Some("launch_refused"),
+                        Some(10),
+                        None,
+                        Some("b"),
+                    ),
+                    (
+                        "b",
+                        "cancelled",
+                        "follow_up",
+                        2,
+                        10,
+                        Some("launch_refused"),
+                        Some(10),
+                        None,
+                        Some("a"),
+                    ),
+                ],
+                Expect::Error("cycle"),
             ),
         ];
-        let collapsed = turn_facts_sql();
-        let per_column = per_column_sql();
-        for (job, current, turns) in cases {
-            let collapsed = collapsed.clone();
-            let per_column = per_column.clone();
+        for (job, current, turns, expect) in cases {
             db.write(move |conn| {
                 let turns = turns.clone();
-                let collapsed = collapsed.clone();
-                let per_column = per_column.clone();
+                let expect = match &expect {
+                    Expect::Legacy => Expect::Legacy,
+                    Expect::Head(head) => Expect::Head(*head),
+                    Expect::Error(text) => Expect::Error(text),
+                };
                 Box::pin(async move {
-                    conn.execute(
-                        "INSERT INTO jobs(id,project_id,execution_id,status,created_at,updated_at)
-                         VALUES(?1,'p','e','running',1,1)",
-                        (job,),
-                    )
-                    .await?;
-                    for (suffix, state, reason, sequence, created_at, end_reason, ended_at, yield_reason) in turns {
+                    insert_job(conn, job).await?;
+                    for (suffix, state, reason, sequence, created_at, end_reason, ended_at, yield_reason, _) in &turns {
                         conn.execute(
                             "INSERT INTO turns(id,job_id,state,start_reason,sequence,created_at,updated_at,
                                session_id,end_reason,ended_at,yield_reason)
@@ -3295,16 +3489,25 @@ mod turn_facts_tests {
                             params![
                                 format!("{job}-{suffix}"),
                                 job,
-                                state,
-                                reason,
-                                sequence,
-                                created_at,
-                                end_reason,
-                                ended_at,
-                                yield_reason
+                                *state,
+                                *reason,
+                                *sequence,
+                                *created_at,
+                                *end_reason,
+                                *ended_at,
+                                *yield_reason
                             ],
                         )
                         .await?;
+                    }
+                    for (suffix, .., predecessor) in &turns {
+                        if let Some(predecessor) = predecessor {
+                            conn.execute(
+                                "UPDATE turns SET predecessor_id = ?2 WHERE id = ?1",
+                                (format!("{job}-{suffix}"), format!("{job}-{predecessor}")),
+                            )
+                            .await?;
+                        }
                     }
                     if let Some(current) = current {
                         conn.execute(
@@ -3313,14 +3516,93 @@ mod turn_facts_tests {
                         )
                         .await?;
                     }
-                    let expected = facts_row(conn, &per_column, job).await?;
-                    assert!(expected.is_some(), "{job}: the old form always yields a row");
-                    assert_eq!(facts_row(conn, &collapsed, job).await?, expected, "{job}");
+                    let actual = turn_facts(conn, job).await;
+                    match expect {
+                        Expect::Error(text) => {
+                            let error = actual.expect_err(job).to_string();
+                            assert!(error.contains(text), "{job}: {error}");
+                        }
+                        expect => {
+                            let head = match expect {
+                                Expect::Head(head) => Some(head.map(|suffix| format!("{job}-{suffix}"))),
+                                _ => None,
+                            };
+                            let expected = expected_facts(
+                                conn,
+                                job,
+                                head.as_ref().map(|head| head.as_deref()),
+                            )
+                            .await?;
+                            assert_eq!(
+                                format!("{:?}", actual?),
+                                format!("{expected:?}"),
+                                "{job}"
+                            );
+                        }
+                    }
                     Ok(())
                 })
             })
             .await
             .unwrap();
         }
+    }
+
+    /// A pointer naming another job's turn and a chain of refused launches
+    /// past the bound fail visibly; neither falls back to a guessed turn.
+    #[tokio::test]
+    async fn a_broken_pointer_or_an_overlong_refused_chain_fails_visibly() {
+        let db = facts_db().await;
+        db.write(|conn| {
+            Box::pin(async move {
+                insert_job(conn, "owner").await?;
+                insert_job(conn, "foreign").await?;
+                insert_job(conn, "overlong").await?;
+                conn.execute(
+                    "INSERT INTO turns(id,job_id,state,start_reason,sequence,created_at,updated_at,session_id)
+                     VALUES('owner-a','owner','complete','initial',1,10,10,'owner')",
+                    (),
+                )
+                .await?;
+                conn.execute("UPDATE jobs SET current_turn_id='owner-a' WHERE id='foreign'", ())
+                    .await?;
+                let error = turn_facts(conn, "foreign").await.expect_err("foreign").to_string();
+                assert!(error.contains("another job"), "{error}");
+
+                // Exactly the bound of refused launches is walked to its end
+                // (no turn a process received); one more is past it.
+                let mut predecessor: Option<String> = None;
+                for link in 0..=WORK_HEAD_WALK_LIMIT {
+                    if link == WORK_HEAD_WALK_LIMIT {
+                        conn.execute(
+                            "UPDATE jobs SET current_turn_id=?1 WHERE id='overlong'",
+                            (predecessor.clone().unwrap(),),
+                        )
+                        .await?;
+                        let facts = turn_facts(conn, "overlong").await?;
+                        assert!(facts.work_state.is_none(), "{facts:?}");
+                    }
+                    let id = format!("overlong-{link}");
+                    conn.execute(
+                        "INSERT INTO turns(id,job_id,state,start_reason,end_reason,sequence,created_at,updated_at,
+                           session_id,predecessor_id)
+                         VALUES(?1,'overlong','cancelled','follow_up','launch_refused',?2,10,10,'overlong',?3)",
+                        params![id.as_str(), link as i64, predecessor.as_deref()],
+                    )
+                    .await?;
+                    predecessor = Some(id);
+                }
+                conn.execute(
+                    "UPDATE jobs SET current_turn_id=?1 WHERE id='overlong'",
+                    (predecessor.clone().unwrap(),),
+                )
+                .await?;
+                let error = turn_facts(conn, "overlong").await.expect_err("overlong").to_string();
+                assert!(error.contains("exceeds"), "{error}");
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
     }
 }

@@ -190,9 +190,67 @@ pub fn insert_message_stamped(
             &content,
             chrono::Utc::now().timestamp(),
             stamp.as_ref(),
+            None,
         )
         .await
     })
+}
+
+/// Ingest a person's thread message as operator input, in the message
+/// transaction. With an `author` it is the verified operator's, owned by that
+/// principal. Without one it is recorded unverified, exactly as an unverified
+/// queued message is: it grants no principal, source or edit, but it still
+/// ends any edit in flight and takes the job's latest-input position, so an
+/// older operator message cannot be edited from under it.
+pub(crate) async fn insert_operator_thread_message(
+    db: &LocalDb,
+    thread_id: &str,
+    job_id: &str,
+    sender_name: &str,
+    content: &str,
+    author: Option<(
+        &cairn_common::identity::PrincipalRef,
+        Option<&cairn_db::operator_deliveries::OperatorSource>,
+    )>,
+) -> Result<Message, String> {
+    let input = match author {
+        Some((principal, source)) => {
+            if let Some(source) = source {
+                source.validate_content(content)?;
+            }
+            OperatorInput::Attributed {
+                job_id,
+                principal,
+                source,
+            }
+        }
+        None => OperatorInput::Unverified { job_id },
+    };
+    insert_message_row(
+        db,
+        &ChannelType::Thread,
+        Some(thread_id),
+        None,
+        sender_name,
+        content,
+        chrono::Utc::now().timestamp(),
+        None,
+        Some(input),
+    )
+    .await
+}
+
+/// How a person's thread input joins its job's operator-input ledger.
+#[derive(Clone, Copy)]
+enum OperatorInput<'a> {
+    /// The operator's verified word, owned by `principal`.
+    Attributed {
+        job_id: &'a str,
+        principal: &'a cairn_common::identity::PrincipalRef,
+        source: Option<&'a cairn_db::operator_deliveries::OperatorSource>,
+    },
+    /// A person's word nobody verified.
+    Unverified { job_id: &'a str },
 }
 
 /// Insert a channel message with an explicit `created_at`. The external-reply
@@ -216,6 +274,7 @@ async fn insert_message_at_async(
         content,
         created_at,
         None,
+        None,
     )
     .await
 }
@@ -230,6 +289,7 @@ async fn insert_message_row(
     content: &str,
     created_at: i64,
     stamp: Option<&cairn_attention::direct::ClientStamp>,
+    operator_input: Option<OperatorInput<'_>>,
 ) -> Result<Message, String> {
     if *channel_type == ChannelType::Direct {
         return Err("Failed to insert message: a direct message is written with its recipients by insert_direct_message".to_string());
@@ -242,6 +302,33 @@ async fn insert_message_row(
     let content = content.to_string();
     let appearance_json = stamp.map(|stamp| stamp.appearance_json.clone());
     let label = stamp.map(|stamp| stamp.label.clone());
+    let (operator_job_id, operator_payload, operator_provenance) = match operator_input {
+        None => (None, None, None),
+        Some(OperatorInput::Attributed {
+            job_id,
+            principal,
+            source,
+        }) => {
+            let provenance =
+                serde_json::json!({"kind":"operator","surface":"thread","principal":principal})
+                    .to_string();
+            if cairn_db::operator_deliveries::author_principal(&provenance).is_none() {
+                return Err("operator source requires a human or machine principal".into());
+            }
+            let payload = source
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or_else(|| "{}".into());
+            (Some(job_id.to_string()), Some(payload), Some(provenance))
+        }
+        // The same incomplete shape an unverified queued message records.
+        Some(OperatorInput::Unverified { job_id }) => (
+            Some(job_id.to_string()),
+            Some("{}".to_string()),
+            Some(r#"{"kind":"unverified"}"#.to_string()),
+        ),
+    };
 
     db.write(|conn| {
         let id = id.clone();
@@ -252,6 +339,9 @@ async fn insert_message_row(
         let content = content.clone();
         let appearance_json = appearance_json.clone();
         let label = label.clone();
+        let operator_job_id = operator_job_id.clone();
+        let operator_provenance = operator_provenance.clone();
+        let operator_payload = operator_payload.clone();
         Box::pin(async move {
             conn.execute(
                 "INSERT INTO messages (
@@ -272,6 +362,23 @@ async fn insert_message_row(
                 ],
             )
             .await?;
+            if let Some(job_id) = operator_job_id {
+                cairn_db::storage::message_replacements::invalidate_for_send_conn(conn, &job_id)
+                    .await?;
+                conn.execute(
+                    "UPDATE messages SET operator_job_id = ?2,
+                     operator_source_payload = ?4,
+                     operator_author_provenance = ?3
+                     WHERE id = ?1",
+                    params![
+                        id.as_str(),
+                        job_id.as_str(),
+                        operator_provenance.as_deref(),
+                        operator_payload.as_deref()
+                    ],
+                )
+                .await?;
+            }
             load_message_by_id(conn, &id).await
         })
     })

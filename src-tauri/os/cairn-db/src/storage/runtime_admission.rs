@@ -1527,6 +1527,10 @@ pub async fn pending_launch_run_ids_conn(
             runs.insert(run.to_string());
         }
     }
+    drop(rows);
+    // An installed message replacement's pre-allocated run awaits its launch
+    // the same way a queued admission row does.
+    runs.extend(crate::storage::message_replacements::installed_launch_run_ids_conn(conn).await?);
     Ok(runs)
 }
 

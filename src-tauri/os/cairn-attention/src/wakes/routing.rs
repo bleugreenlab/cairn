@@ -219,6 +219,7 @@ async fn route_targeted(
     );
     request.sender = sender;
     request.operator_message_id = operator_message_id(event);
+    request.input_message_id = input_message_id(event);
     match runtime.host.deliver(request).await {
         DeliveryOutcome::Persisted { .. } | DeliveryOutcome::Launched { .. } => {}
         DeliveryOutcome::Refused(why) | DeliveryOutcome::Failed(why) => {
@@ -621,6 +622,15 @@ fn operator_message_id(event: &WakeEvent) -> Option<&str> {
         event.detail_uri.as_deref()
     } else {
         None
+    }
+}
+
+fn input_message_id(event: &WakeEvent) -> Option<&str> {
+    match &event.delivery {
+        WakeDelivery::Targeted {
+            input_message_id, ..
+        } => input_message_id.as_deref(),
+        _ => None,
     }
 }
 

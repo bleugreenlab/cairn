@@ -579,6 +579,17 @@ mod tests {
             // arguments unchanged through `runner_client::invoke_as_operator`.
             // Its test names the header only to assert it is sent.
             "src-tauri/src/commands/issues.rs",
+            // Operator messages (chat sends, task and thread openings, and
+            // editing the latest delivered message): each command refuses
+            // every webview but main before anything else, then forwards its
+            // arguments unchanged through `invoke_as_operator_with_timeout`,
+            // which reaches only the local runner, never a peer. The module
+            // never reads the credential: `runner_client` keeps it in the
+            // loopback request header, the runner-call events carry only the
+            // command name, and the module returns only the runner's payload
+            // with no logging. Desktop process only. Its test names the header
+            // only to assert it is sent.
+            "src-tauri/src/commands/operator_messages.rs",
             // Phone-approval enrollment and the human base-merge policy: both
             // commands route through `operator_target` before anything else,
             // so only the main webview reaches the local runner or a

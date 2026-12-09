@@ -47,6 +47,7 @@ pub(crate) use node_selection::{pinned, probe_launch_supply};
 mod ordinary_admission;
 pub mod persistence;
 mod private_lane;
+pub(crate) mod replacement;
 pub use private_lane::{
     boot_ramp_active, call_lane_budgets, describe_call_lane, describe_job_launch, describe_lane,
     describe_shortfall, private_lane_budgets, private_lane_budgets_from,
@@ -87,7 +88,7 @@ pub use calls::restart_call;
 // Startup call recovery (CAIRN-2548): the always-on hosts call this via
 // `cairn_core::internal::...` through the Orchestrator method.
 pub(crate) use calls::fail_orphaned_calls_on_startup;
-pub use child_tasks::create_child_task;
+pub use child_tasks::{create_child_task, create_child_task_attributed};
 pub(crate) use goal_intent::{goal_intent_for_job, goal_intent_for_run, record_goal_intent};
 pub use goal_intent::{job_goal_state, set_job_goal_intent, GoalDisplay, GoalIntent, JobGoalState};
 pub(crate) use inputs::{
@@ -123,7 +124,7 @@ pub use persistence::load_job_conn;
 pub(crate) use slash_commands::resolve_skill_slash_command;
 pub(crate) use snapshots::queued_transcript_event;
 #[cfg(test)]
-pub(crate) use snapshots::store_attention_push_event;
+pub(crate) use snapshots::{store_attention_push_event, AttentionDelivery};
 pub(crate) use turns::{admit_codex_goal_turn, CodexGoalTurnAdmission};
 // Delegation reaches the host-execution invariant here: a job that arrives at
 // delegation with no execution gets one carrying its OWN agent, not an empty
@@ -712,6 +713,7 @@ fn run_start_mode(session_start: &crate::backends::SessionStart) -> &'static str
     match session_start {
         crate::backends::SessionStart::New { .. } => "fresh",
         crate::backends::SessionStart::Resume { .. } => "resume",
+        crate::backends::SessionStart::Rewind { .. } => "rewind",
         crate::backends::SessionStart::Fork { .. } => "fork",
     }
 }

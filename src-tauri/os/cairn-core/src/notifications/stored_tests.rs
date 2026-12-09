@@ -454,7 +454,13 @@ async fn unresolve_issue(orch: &Orchestrator) {
 async fn next_turn(orch: &Orchestrator) -> String {
     let orch2 = orch.clone();
     let turn = tokio::task::spawn_blocking(move || {
-        crate::execution::jobs::create_followup_turn(&orch2, "s", "j", false)
+        crate::execution::jobs::create_followup_turn(
+            &orch2,
+            "s",
+            "j",
+            false,
+            crate::models::TurnStartReason::FollowUp,
+        )
     })
     .await
     .unwrap()

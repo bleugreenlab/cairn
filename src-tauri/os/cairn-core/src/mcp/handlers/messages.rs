@@ -443,12 +443,33 @@ pub async fn append_thread_message(
     thread_id: &str,
     content: &str,
 ) -> Result<String, String> {
+    append_thread_message_with_source(orch, request, project_key, thread_id, content, None).await
+}
+
+pub async fn append_thread_message_with_source(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    project_key: &str,
+    thread_id: &str,
+    content: &str,
+    source: Option<&cairn_db::operator_deliveries::OperatorSource>,
+) -> Result<String, String> {
     let owning_db = orch.db.for_project(project_key).await;
     let content =
         crate::durable_content::normalize_text(orch, request, project_key, content).await?;
     let (sender_run_id, sender_name) = sender_context(&orch.db.local, request).await?;
     let stamp = client_stamp(request);
+    let desktop_principal = cairn_common::identity::PrincipalRef::Machine {
+        device_id: orch.anon_device_manager.device_id().trim().to_string(),
+    };
     let sender = match &stamp {
+        None if request.is_desktop_operator() => {
+            crate::messages::delivery::ThreadSender::AuthenticatedOperator {
+                name: &sender_name,
+                principal: &desktop_principal,
+                source,
+            }
+        }
         Some(stamp) => crate::messages::delivery::ThreadSender::Client {
             uri: &sender_name,
             stamp,

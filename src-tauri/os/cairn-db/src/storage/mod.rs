@@ -33,6 +33,7 @@ pub mod content_store;
 pub mod events;
 pub mod history_pack;
 pub mod host_network;
+pub mod message_replacements;
 pub mod metrics;
 pub mod migration_files;
 pub mod pipe_floor;

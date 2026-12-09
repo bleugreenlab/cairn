@@ -20,12 +20,52 @@ pub fn verify_resumed_thread_binding(
     session_start: &SessionStart,
     thread_id: &str,
 ) -> Result<(), String> {
-    if let SessionStart::Resume { backend_id, .. } = session_start {
+    if let Some(backend_id) = session_start.backend_id() {
         if backend_id != thread_id {
             return Err(format!(
                 "Codex resume returned thread {thread_id}, but the Cairn session is durably bound to {backend_id}"
             ));
         }
+    }
+    Ok(())
+}
+
+/// Check a `thread/revert` answer: the same thread, not a fork of it, still
+/// paginated. Anything else means the provider did something other than the
+/// measured revert, and the replacement must not continue on it.
+pub fn apply_thread_revert(
+    client: &AppServerClient,
+    thread_id: &str,
+    before_turn_id: &str,
+) -> Result<serde_json::Value, String> {
+    let response = client.send_request(
+        "thread/revert",
+        super::params::build_thread_revert_params(thread_id, before_turn_id),
+    )?;
+    verify_reverted_thread(&response, thread_id)?;
+    Ok(response)
+}
+
+pub fn verify_reverted_thread(response: &serde_json::Value, thread_id: &str) -> Result<(), String> {
+    let thread = response
+        .get("thread")
+        .ok_or("Codex thread/revert response missing thread")?;
+    let reverted = thread.get("id").and_then(serde_json::Value::as_str);
+    if reverted != Some(thread_id) {
+        return Err(format!(
+            "Codex thread/revert answered thread {reverted:?}, not the reverted thread {thread_id}"
+        ));
+    }
+    if let Some(forked_from) = thread.get("forkedFromId").filter(|value| !value.is_null()) {
+        return Err(format!(
+            "Codex thread/revert answered a thread forked from {forked_from}"
+        ));
+    }
+    let mode = crate::interface::rewind::CodexHistoryMode::from_thread_response(response);
+    if mode != crate::interface::rewind::CodexHistoryMode::Paginated {
+        return Err(format!(
+            "Codex thread/revert answered history mode {mode:?}, not paginated"
+        ));
     }
     Ok(())
 }
@@ -593,6 +633,29 @@ mod tests {
         );
         reconcile_goal(&client, "thread-1", Some("current"), false).unwrap();
         assert_eq!(request_methods(&requests), vec!["thread/goal/get"]);
+    }
+
+    #[test]
+    fn a_revert_must_answer_the_same_unforked_paginated_thread() {
+        let answer =
+            |thread: serde_json::Value| json!({ "thread": thread, "turnsBackwardsCursor": null });
+        assert!(verify_reverted_thread(
+            &answer(json!({"id": "thread-s", "forkedFromId": null, "historyMode": "paginated"})),
+            "thread-s"
+        )
+        .is_ok());
+        for wrong in [
+            json!({"id": "thread-t", "historyMode": "paginated"}),
+            json!({"id": "thread-s", "forkedFromId": "thread-r", "historyMode": "paginated"}),
+            json!({"id": "thread-s", "historyMode": "legacy"}),
+            json!({"id": "thread-s"}),
+        ] {
+            assert!(
+                verify_reverted_thread(&answer(wrong.clone()), "thread-s").is_err(),
+                "{wrong}"
+            );
+        }
+        assert!(verify_reverted_thread(&json!({}), "thread-s").is_err());
     }
 
     #[test]

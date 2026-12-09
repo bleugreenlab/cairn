@@ -268,6 +268,42 @@ impl ResourcePort for ResourcesHost {
         crate::compose_thread_seed_with_policy(db, job_id, now, policy, observer).await
     }
 
+    async fn compose_replacement_seed(
+        &self,
+        db: &LocalDb,
+        job: &DbJob,
+        cut: &cairn_core::internal::resource_support::values::ReplacementCut,
+        now: i64,
+        policy: SeedPolicy,
+        observer: &WorkObserver,
+    ) -> Result<String, String> {
+        use cairn_core::internal::resource_support::values::ReplacementBoundary;
+        let source = match &cut.boundary {
+            ReplacementBoundary::Before {
+                event_id,
+                item_ordinal,
+                cut_at,
+            } => crate::thread_seed::ReplacementSourceCut::Before {
+                boundary: crate::transcript::EventItemBoundary {
+                    event_id,
+                    item_ordinal: usize::try_from(*item_ordinal)
+                        .map_err(|_| "a replacement cut has a negative item ordinal".to_string())?,
+                },
+                cut_at: *cut_at,
+            },
+            ReplacementBoundary::ActiveTip { revision } => {
+                crate::thread_seed::ReplacementSourceCut::ActiveTip {
+                    revision: *revision,
+                }
+            }
+        };
+        if cut.thread {
+            crate::compose_replacement_thread_seed(db, &job.id, source, now, policy, observer).await
+        } else {
+            crate::compose_replacement_node_seed(db, job, source, policy.budget_tokens).await
+        }
+    }
+
     async fn reseed_verbatim_baseline_bytes(
         &self,
         db: &LocalDb,

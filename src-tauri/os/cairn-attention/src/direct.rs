@@ -366,7 +366,7 @@ pub async fn settle_direct_conn(
     content: &str,
     urgency: DeliveryUrgency,
     message_id: &str,
-    operator_message_id: Option<&str>,
+    trigger: Option<crate::push::DirectTrigger<'_>>,
     cause: cairn_domain::WakeCause,
 ) -> Result<(String, crate::push::Wake), DbError> {
     use crate::push::Boundary;
@@ -389,7 +389,7 @@ pub async fn settle_direct_conn(
         OnExisting::Ignore,
     )
     .await?;
-    let key = crate::push::direct_push_key(message_id, operator_message_id);
+    let key = crate::push::direct_push_key(message_id, trigger);
     let mut rows = conn
         .query(
             "SELECT id FROM attention_pushes WHERE recipient = ?1 AND key = ?2 LIMIT 1",

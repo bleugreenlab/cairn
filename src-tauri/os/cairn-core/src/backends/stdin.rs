@@ -29,6 +29,16 @@ where
     control.with_control(f)
 }
 
+pub(crate) fn prepare_rewind(
+    process_state: &AgentProcessState,
+    run_id: &str,
+    rewind: &cairn_models::interface::rewind::NativeRewind,
+) -> Result<String, String> {
+    with_session_control(process_state, run_id, |control, _claim| {
+        control.prepare_rewind(rewind)
+    })
+}
+
 pub(crate) use super::codex::{GoalObservation, GoalPauseCause, GoalReactivationResult};
 use crate::agent_process::process::{GoalPause, JobPauseState};
 use crate::execution::jobs::{GoalIntent, GoalReactivation, GoalReconciliation, JobRunnable};
@@ -148,6 +158,20 @@ pub(crate) fn send_user_message(
             author,
         })
     })
+}
+
+/// What the run's live control reported about the message it delivered
+/// last, for its rewind checkpoint. Read under the same launch authority as
+/// that delivery, so no other delivery has come between.
+pub(crate) fn delivery_receipt(
+    process_state: &AgentProcessState,
+    run_id: &str,
+) -> Option<cairn_models::interface::rewind::DeliveryReceipt> {
+    with_session_control(process_state, run_id, |control, _claim| {
+        Ok(control.delivery_receipt())
+    })
+    .ok()
+    .flatten()
 }
 
 /// Inspect the live status and consume only the matching authorized claim,

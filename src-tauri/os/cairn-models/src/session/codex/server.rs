@@ -14,9 +14,11 @@ use super::params::{
     codex_approval_policy, codex_sandbox_mode, scoped_thread_params,
 };
 use super::thread::{
-    ensure_mcp_attached, reconcile_goal, resume_thread, verify_resumed_thread_binding,
+    apply_thread_revert, ensure_mcp_attached, reconcile_goal, resume_thread,
+    verify_resumed_thread_binding,
 };
 use crate::codex::app_server::AppServerClient;
+use crate::interface::rewind::CodexHistoryMode;
 use crate::interface::session::{
     CodexNativeTools, CodexServer, CodexSessionProvider, LaunchedSession, NativeGoal, ProviderSpec,
     ServerLaunch, SessionError, SessionEvents, SessionFacts, SessionHost, SessionProvider,
@@ -35,6 +37,22 @@ fn thread_id_of(response: &Value, what: &str) -> Result<String, SessionError> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| SessionError::Protocol(format!("Codex {what} response missing thread id")))
+}
+
+/// The release an `initialize` answer reports. Its `userAgent` reads
+/// `<clientInfo.name>/<version> (<os>; <arch>) ...` (measured on codex-cli
+/// 0.174.0: `cairn/0.174.0 (Mac OS 26.4.0; arm64) unknown (cairn; 0.0.0)`).
+/// Anything else reports no release, which leaves the server's deliveries
+/// without a rewind checkpoint.
+pub(crate) fn server_version_of(initialized: &Value) -> Option<String> {
+    let user_agent = initialized.get("userAgent")?.as_str()?;
+    let (_, rest) = user_agent.split_once('/')?;
+    let version = rest.split_whitespace().next()?;
+    let is_release = !version.is_empty()
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'));
+    is_release.then(|| version.to_string())
 }
 
 impl CodexSessionProvider for CodexAppServer {
@@ -58,7 +76,7 @@ impl CodexSessionProvider for CodexAppServer {
             .map_err(SessionError::Spawn)?
             .with_mcp_servers(launch.mcp.names());
 
-        client
+        let initialized = client
             .send_request(
                 "initialize",
                 serde_json::json!({
@@ -73,6 +91,7 @@ impl CodexSessionProvider for CodexAppServer {
                 }),
             )
             .map_err(SessionError::Protocol)?;
+        let client = client.with_server_version(server_version_of(&initialized));
         client
             .send_notification("initialized", serde_json::json!({}))
             .map_err(SessionError::Protocol)?;
@@ -159,6 +178,7 @@ impl SessionProvider for CodexAppServer {
         let mut opening_text = None;
         let resume_mode = match &start {
             SessionStart::Resume { .. } => "resume",
+            SessionStart::Rewind { .. } => "rewind",
             SessionStart::Fork { .. } => "fork",
             SessionStart::New { .. } => "new",
         };
@@ -217,6 +237,43 @@ impl SessionProvider for CodexAppServer {
                     }
                     Err(error) => return Err(SessionError::Protocol(error)),
                 }
+            }
+            // Resume the thread and revert it before the replaced message's
+            // turn. Unlike a resume, nothing is rebuilt from a transcript when
+            // the thread is gone: that transcript still holds what the
+            // replacement drops, so the caller replaces the message cold.
+            SessionStart::Rewind { session_id, rewind } => {
+                let Some(before_turn) = rewind.codex_before_turn() else {
+                    return Err(SessionError::Setup(
+                        "a Codex session rewinds only at a Codex checkpoint".to_string(),
+                    ));
+                };
+                let thread = rewind.conversation_id();
+                log::info!(
+                    "Codex session start: mode=rewind cairn_session_id={} thread_id={} before_turn_id={}",
+                    session_id,
+                    thread,
+                    before_turn
+                );
+                let resume_params = scoped_thread_params(
+                    build_thread_resume_params(
+                        thread,
+                        &cwd,
+                        approval_policy,
+                        sandbox_mode,
+                        model,
+                        effort,
+                        service_tier,
+                        base,
+                        developer,
+                    ),
+                    tool_scope,
+                );
+                let resumed = resume_thread(&client, thread, resume_params, clear_native_goal)
+                    .map_err(SessionError::Protocol)?;
+                verify_resumed_thread_binding(&start, &thread_id_of(&resumed, "thread/resume")?)
+                    .map_err(SessionError::Protocol)?;
+                apply_thread_revert(&client, thread, before_turn).map_err(SessionError::Protocol)?
             }
             SessionStart::Fork {
                 source_backend_id,
@@ -290,6 +347,7 @@ impl SessionProvider for CodexAppServer {
         };
 
         let mut thread_id = thread_id_of(&thread_response, "thread")?;
+        let mut history_mode = CodexHistoryMode::from_thread_response(&thread_response);
         // A rebuilt thread is a deliberate replacement; only a resume that
         // answered must be the thread the session is bound to.
         if !rebuilt {
@@ -325,6 +383,7 @@ impl SessionProvider for CodexAppServer {
                     .send_request("thread/start", start_params())
                     .map_err(SessionError::Protocol)?;
                 thread_id = thread_id_of(&replacement, "replacement thread")?;
+                history_mode = CodexHistoryMode::from_thread_response(&replacement);
                 if let Err(reason) =
                     ensure_mcp_attached(&client, &thread_id, "resume-transcript-fallback", servers)
                 {
@@ -352,7 +411,8 @@ impl SessionProvider for CodexAppServer {
             codex.service_tier.clone(),
             current_turn.clone(),
         )
-        .with_opening(output_schema, opening_text);
+        .with_opening(output_schema, opening_text)
+        .with_history_mode(history_mode);
         let (process, notifications) = match &codex.server {
             CodexServer::Dedicated { events, .. } => (client.child_handle(), Some(events.clone())),
             CodexServer::Shared(_) => (Arc::new(Mutex::new(None)), None),
@@ -745,7 +805,8 @@ mod tests {
                     "projects": super::super::home::project_config_overrides("/work")["projects"],
                     "model_reasoning_effort": "high"
                 },
-                "serviceTier": "priority", "developerInstructions": "AGENT"
+                "serviceTier": "priority", "developerInstructions": "AGENT",
+                "historyMode": "paginated"
             })
         );
         assert_eq!(
@@ -762,6 +823,130 @@ mod tests {
         );
         // A later turn is a plain `turn/start` with effort and tier.
         drop(requests);
+    }
+
+    #[test]
+    fn the_server_release_is_read_from_the_initialize_user_agent() {
+        let version = |user_agent: Value| server_version_of(&json!({ "userAgent": user_agent }));
+        assert_eq!(
+            version(json!(
+                "cairn/0.174.0 (Mac OS 26.4.0; arm64) unknown (cairn; 0.0.0)"
+            ))
+            .as_deref(),
+            Some("0.174.0")
+        );
+        assert_eq!(version(json!("cairn")), None);
+        assert_eq!(version(json!("cairn/ (x)")), None);
+        assert_eq!(version(json!("cairn/0.174.0;rm (x)")), None);
+        assert_eq!(version(json!(7)), None);
+        assert_eq!(server_version_of(&json!({})), None);
+    }
+
+    fn codex_rewind() -> crate::interface::rewind::NativeRewind {
+        use crate::interface::rewind::{
+            select_rewind, BoundCheckpoint, BoundaryEvidence, CodexHistoryMode, DeliveryPosition,
+            ExchangeOutcome, LiveConversation, ProviderCheckpoint, ProviderPin, RewindProvider,
+            RewindSelection,
+        };
+        let pin = ProviderPin::new("0.174.0", 1);
+        let selection = select_rewind(
+            Some(&BoundCheckpoint {
+                delivery_id: "delivery-b".to_string(),
+                checkpoint: ProviderCheckpoint::Codex {
+                    pin: pin.clone(),
+                    thread_id: "thread-s".to_string(),
+                    delivered_turn_id: "turn-b".to_string(),
+                    history_mode: CodexHistoryMode::Paginated,
+                },
+            }),
+            &BoundaryEvidence {
+                delivery_id: "delivery-b".to_string(),
+                position: DeliveryPosition::TurnOpening,
+                preceding_exchange: ExchangeOutcome::Completed,
+                excluded_exchange: ExchangeOutcome::Completed,
+                tool_free: true,
+                source_complete: true,
+            },
+            &LiveConversation {
+                provider: RewindProvider::Codex,
+                conversation_id: Some("thread-s".to_string()),
+                pin: Some(pin),
+            },
+        );
+        let RewindSelection::Native(rewind) = selection else {
+            panic!("a verified boundary selects native rewind");
+        };
+        rewind
+    }
+
+    /// A rewind resumes the same thread and reverts it before the replaced
+    /// turn, sending no turn of its own: opening is the whole preparation.
+    #[test]
+    fn a_rewind_reverts_the_same_thread_without_starting_a_turn() {
+        let (client, requests) = scripted_client(|request| {
+            Ok(match request["method"].as_str().unwrap() {
+                "thread/resume" => {
+                    json!({"result": {"thread": {"id": "thread-s", "historyMode": "paginated"}}})
+                }
+                "thread/revert" => json!({"result": {
+                    "thread": {"id": "thread-s", "forkedFromId": null, "historyMode": "paginated"},
+                    "turnsBackwardsCursor": null, "itemsBackwardsCursor": null
+                }}),
+                "mcpServerStatus/list" => json!({"result": ready_status()}),
+                other => panic!("unexpected {other}"),
+            })
+        });
+        let host = host(empty_result);
+        let launched = CodexAppServer
+            .open(
+                &host,
+                spec(
+                    SessionStart::Rewind {
+                        session_id: "session-replacement".to_string(),
+                        rewind: codex_rewind(),
+                    },
+                    dedicated(client),
+                    NativeGoal::Leave,
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            launched.facts.backend_session_id.as_deref(),
+            Some("thread-s")
+        );
+        assert_eq!(
+            methods(&requests),
+            ["thread/resume", "thread/revert", "mcpServerStatus/list"]
+        );
+        assert_eq!(
+            requests.lock().unwrap()[1]["params"],
+            json!({"threadId": "thread-s", "beforeTurnId": "turn-b"})
+        );
+    }
+
+    /// A rewind whose thread is gone fails the open rather than rebuilding
+    /// from a transcript that still holds what the replacement drops.
+    #[test]
+    fn a_rewind_of_a_missing_thread_fails_without_a_rebuild() {
+        let (client, requests) =
+            scripted_client(|request| match request["method"].as_str().unwrap() {
+                "thread/resume" => Err("no rollout found for thread id thread-s".to_string()),
+                other => panic!("unexpected {other}"),
+            });
+        let host = host(empty_result);
+        let opened = CodexAppServer.open(
+            &host,
+            spec(
+                SessionStart::Rewind {
+                    session_id: "session-replacement".to_string(),
+                    rewind: codex_rewind(),
+                },
+                dedicated(client),
+                NativeGoal::Leave,
+            ),
+        );
+        assert!(matches!(opened, Err(SessionError::Protocol(_))));
+        assert_eq!(methods(&requests), ["thread/resume"]);
     }
 
     /// A pooled thread opens on the shared server with no attachment check and

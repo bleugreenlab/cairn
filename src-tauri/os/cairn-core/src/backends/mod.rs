@@ -25,6 +25,7 @@ pub mod agy;
 mod anthropic_messages;
 use cairn_models::types::catalog;
 pub mod claude;
+pub(crate) mod claude_held;
 mod claude_transcript;
 pub mod codex;
 pub mod custom;
@@ -40,8 +41,17 @@ pub mod opencode;
 pub mod openrouter;
 pub mod relay;
 pub(crate) mod retention;
+pub(crate) mod rewind_checkpoint;
 mod run_state;
 pub(crate) use run_state::is_task_spawned_run;
+
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn transition_recording_run_to_live(
+    orch: &crate::orchestrator::Orchestrator,
+    run_id: &str,
+) -> Result<(), String> {
+    run_state::transition_run_to_live("Recording", orch, &orch.db.local, run_id)
+}
 pub mod stdin;
 pub mod typesafe;
 pub(crate) mod workflow;

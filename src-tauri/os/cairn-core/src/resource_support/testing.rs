@@ -185,6 +185,17 @@ impl ResourcePort for Tripwire {
     ) -> Result<ThreadSeed, String> {
         tripped("compose_thread_seed_with_policy")
     }
+    async fn compose_replacement_seed(
+        &self,
+        _: &LocalDb,
+        _: &DbJob,
+        _: &crate::resource_support::values::ReplacementCut,
+        _: i64,
+        _: SeedPolicy,
+        _: &WorkObserver,
+    ) -> Result<String, String> {
+        tripped("compose_replacement_seed")
+    }
     async fn reseed_verbatim_baseline_bytes(
         &self,
         _: &LocalDb,
