@@ -276,6 +276,9 @@ impl Fleet {
     /// is held. This performs no disk, network waits or acknowledgement handling.
     pub fn publish_drain_projection(&self, config: &FleetConfig) {
         use cairn_config::drain::{DrainOwner, RuntimeDrainKind};
+        crate::operator_requests::republish::signal(
+            crate::operator_requests::republish::FactsInput::Drains,
+        );
         let owned_records: HashMap<_, _> =
             config.drain_records_executor_ids().into_iter().collect();
         let records = owned_records

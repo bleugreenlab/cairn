@@ -464,6 +464,25 @@ pub enum VerificationMethod {
     DeviceOwnerAuthentication,
 }
 
+impl VerificationMethod {
+    /// Whether the ceremony signs a digest of the act it approves. A signed
+    /// act is never rebound to facts other than the ones signed: an
+    /// acceptance whose facts moved at all is asked again. Exhaustive, so a
+    /// new method has no answer until one is written.
+    pub const fn signs_act(self) -> bool {
+        match self {
+            VerificationMethod::SecureEnclaveUserPresence => true,
+            VerificationMethod::JwtOperator
+            | VerificationMethod::DesktopCredential
+            | VerificationMethod::ChannelAllowlist
+            | VerificationMethod::NodeSession
+            | VerificationMethod::SourceCredential
+            | VerificationMethod::ApiClientCredential
+            | VerificationMethod::DeviceOwnerAuthentication => false,
+        }
+    }
+}
+
 /// The cryptography behind one proof a [`VerificationRecord`] rests on.
 ///
 /// The method names the ceremony and this names the signature algorithm, so a

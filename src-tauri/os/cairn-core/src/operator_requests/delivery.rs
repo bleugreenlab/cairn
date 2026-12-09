@@ -14,15 +14,30 @@ use crate::orchestrator::Orchestrator;
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use crate::transcripts::stream_store::{insert_event_conn, EventInsert};
 
+static KICK: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Deliver committed intents now instead of at the next interval tick. Called
+/// after a commit that enqueued one, so a card's change event reaches it
+/// within milliseconds of the write. A kick with no pass waiting is kept for
+/// the next one.
+pub(crate) fn kick() {
+    KICK.notify_one();
+}
+
 /// Hosts call this once with the other process-lifetime workers. The immediate
-/// first tick recovers committed intents even when no new request is filed.
+/// first tick recovers committed intents even when no new request is filed;
+/// the interval is the backstop for a commit nobody kicked.
 pub(crate) fn spawn(orch: Orchestrator) {
     cairn_common::task::spawn(async move {
         let mut passes = 0_u32;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                () = KICK.notified() => {}
+            }
             passes = (passes + 1) % 720;
             if passes == 1 {
                 if let Err(error) =

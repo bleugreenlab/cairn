@@ -582,6 +582,7 @@ mod tests {
             revision: 1,
             observed_at: 1,
             document: serde_json::json!({"document":{"command":"gh auth status"}}),
+            unavailable: None,
         });
         request.requesters = serde_json::from_value(serde_json::json!([{
             "id":"ask", "request_id":"r1", "origin_uri":"cairn://p/p/1/1/builder", "run_id":"run",
@@ -687,6 +688,7 @@ mod tests {
                 filed.request.revision,
                 1,
                 serde_json::json!({"generated":profile}),
+                None,
                 1,
             )
             .await

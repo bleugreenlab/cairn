@@ -21,6 +21,8 @@ struct TestConsumer {
     facts: Mutex<ActorFacts>,
     contexts: Mutex<Vec<AcceptedRequestContext>>,
     dispatch_error: Mutex<Option<String>>,
+    /// Why facts cannot be computed now, as a detached executor answers.
+    facts_error: Mutex<Option<String>>,
 }
 impl TestConsumer {
     fn new(kind: RequestKind) -> Arc<Self> {
@@ -44,6 +46,7 @@ impl TestConsumer {
             }),
             contexts: Mutex::new(Vec::new()),
             dispatch_error: Mutex::new(None),
+            facts_error: Mutex::new(None),
         })
     }
     fn context(&self) -> AcceptedRequestContext {
@@ -77,6 +80,9 @@ impl RequestConsumer for TestConsumer {
         _: Option<&str>,
         _: Option<&str>,
     ) -> Result<ActorFacts, String> {
+        if let Some(why) = self.facts_error.lock().unwrap().clone() {
+            return Err(why);
+        }
         Ok(self.facts.lock().unwrap().clone())
     }
     async fn validate_snapshot(
@@ -155,6 +161,14 @@ async fn sql(orch: &Orchestrator, statement: &str) {
     orch.db.local.execute(statement, ()).await.unwrap();
 }
 async fn fixture() -> Orchestrator {
+    capturing_fixture().await.0
+}
+/// The fixture, with the events it emits to the desktop.
+async fn capturing_fixture() -> (
+    Orchestrator,
+    Arc<crate::services::testing::CapturingEmitter>,
+) {
+    let emitter = Arc::new(crate::services::testing::CapturingEmitter::new());
     let root = tempfile::tempdir().unwrap().keep();
     let local = LocalDb::open_migrated_for_test(root.join("requests.db"))
         .await
@@ -162,7 +176,11 @@ async fn fixture() -> Orchestrator {
     let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
     let orch = OrchestratorBuilder::new(
         Arc::new(DbState::new(Arc::new(local), search)),
-        Arc::new(TestServicesBuilder::new().build()),
+        Arc::new(
+            TestServicesBuilder::new()
+                .with_emitter(emitter.clone())
+                .build(),
+        ),
         root,
         crate::resource_support::testing::port(),
     )
@@ -182,7 +200,7 @@ async fn fixture() -> Orchestrator {
         "INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at,start_mode) VALUES('thread-run','project','thread-job','live',1,1,'resume')",
         "INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at,start_mode) VALUES('service-run','project','service-job','live',1,1,'resume')",
     ] { sql(&orch, statement).await; }
-    orch
+    (orch, emitter)
 }
 fn callback(run: &str) -> CallbackRequest {
     CallbackRequest {
@@ -233,17 +251,27 @@ fn operator() -> (PrincipalRef, AppearanceSnapshot) {
     let appearance = AppearanceSnapshot::new(principal.clone(), evidence, vec![], None).unwrap();
     (principal, appearance)
 }
+/// The accepted request, or a `changed` answer's summary as the error, so a
+/// test that expects acceptance reads as before.
+fn accepted(outcome: Result<AcceptOutcome, String>) -> Result<OperatorRequest, String> {
+    match outcome? {
+        AcceptOutcome::Accepted { request } => Ok(request),
+        AcceptOutcome::Changed { summary, .. } => Err(format!("changed: {summary}")),
+    }
+}
 async fn accept_card(orch: &Orchestrator, r: &OperatorRequest) -> Result<OperatorRequest, String> {
     let (p, a) = operator();
-    accept(
-        orch,
-        &r.id,
-        r.revision,
-        r.facts.as_ref().unwrap().version,
-        &p,
-        &a,
+    accepted(
+        accept(
+            orch,
+            &r.id,
+            r.revision,
+            r.facts.as_ref().unwrap().version,
+            &p,
+            &a,
+        )
+        .await,
     )
-    .await
 }
 async fn policy(orch: &Orchestrator, enabled: bool) {
     let value = if enabled {
@@ -562,34 +590,128 @@ async fn rebuild_requirements_are_fixed_and_unlanded_commits_are_refused() {
     );
 }
 
+/// Request 64 (2026-12-08): a rebuild card filed overnight kept its 17-hour-old
+/// candidate and the operator restarted onto it. Main advancing now republishes
+/// the card, and a press on the old card answers `changed` instead of building
+/// the commit it showed.
 #[tokio::test]
-async fn displayed_candidate_is_pinned_but_join_and_fact_refresh_invalidate_the_view() {
+async fn main_advancing_republishes_the_candidate_and_an_old_card_answers_changed() {
     let orch = fixture().await;
     let consumer = register(&orch, RequestKind::Rebuild);
-    let shown = file_rebuild(&orch, "run", "shown b").await;
+    let shown = file_rebuild(&orch, "run", "request 64").await;
+    let shown_version = shown.facts.as_ref().unwrap().version;
     {
         let mut f = consumer.facts.lock().unwrap();
         f.main_commit = Some(commit('c'));
         f.candidate_commit = Some(commit('c'));
     }
+    // The worker's path on main advancing: no read and no press.
+    let concerned =
+        republish::concerned(&orch, &republish::FactsInput::ProjectMain("project".into())).await;
+    assert_eq!(concerned, vec![shown.id.clone()]);
+    republish::recompute(&orch, &shown.id).await;
+    let current = store::get_request(&orch.db.local, &shown.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let current_facts = current.facts.as_ref().unwrap();
+    assert!(current_facts.version > shown_version);
+    let republished: ActorFacts = serde_json::from_value(current_facts.document.clone()).unwrap();
+    assert_eq!(republished.candidate_commit, Some(commit('c')));
+
+    let (principal, appearance) = operator();
+    let outcome = accept(
+        &orch,
+        &shown.id,
+        shown.revision,
+        shown_version,
+        &principal,
+        &appearance,
+    )
+    .await
+    .unwrap();
+    let AcceptOutcome::Changed {
+        request,
+        changes,
+        summary,
+    } = outcome
+    else {
+        panic!("an old candidate must be re-read, not built");
+    };
+    assert!(changes
+        .iter()
+        .any(|change| change.field == materiality::FactField::CandidateCommit));
+    assert!(summary.contains(&commit('c')), "{summary}");
+    assert!(!summary.contains("Some("), "{summary}");
+    assert_eq!(
+        request.facts.as_ref().unwrap().version,
+        current_facts.version
+    );
+    assert_eq!(request.state, RequestState::Open);
+
+    let accepted = accept_card(&orch, &request).await.unwrap();
+    assert_eq!(
+        accepted.attempts[0].acceptance.candidate_commit,
+        Some(commit('c'))
+    );
+}
+
+/// A requester joining an open card with commits the candidate contains is
+/// bound past, and the record names who was asking at the press.
+#[tokio::test]
+async fn a_contained_join_is_rebound_and_the_record_names_the_requesters() {
+    let orch = fixture().await;
+    register(&orch, RequestKind::Rebuild);
+    let shown = file_rebuild(&orch, "run", "first ask").await;
+    let joined = file_rebuild(&orch, "thread-run", "second ask").await;
+    assert_eq!(joined.id, shown.id);
+    assert_ne!(joined.revision, shown.revision);
+    let accepted = accept_card(&orch, &shown).await.unwrap();
+    let bound = &accepted.attempts[0].acceptance;
+    assert_eq!(
+        bound.shown_facts_version,
+        Some(shown.facts.as_ref().unwrap().version)
+    );
+    let requesters = bound
+        .rebound
+        .iter()
+        .find(|change| change.field == materiality::FactField::Requesters)
+        .expect("the join is recorded");
+    for contribution in &joined.requesters {
+        assert!(
+            requesters.to.contains(&contribution.id),
+            "{} names {}",
+            requesters.to,
+            contribution.id
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_join_with_contained_commits_is_accepted_and_an_unresolved_build_still_blocks() {
+    let orch = fixture().await;
+    let consumer = register(&orch, RequestKind::Rebuild);
+    let shown = file_rebuild(&orch, "run", "shown b").await;
     let accepted = accept_card(&orch, &shown).await.unwrap();
     assert_eq!(
         accepted.attempts[0].acceptance.candidate_commit,
         Some(commit('b'))
     );
+    {
+        let mut f = consumer.facts.lock().unwrap();
+        f.main_commit = Some(commit('c'));
+        f.candidate_commit = Some(commit('c'));
+    }
     let successor = file_rebuild(&orch, "thread-run", "late ask").await;
     assert_ne!(successor.id, shown.id);
     let joined = file_rebuild(&orch, "run", "another successor ask").await;
     assert_eq!(joined.id, successor.id);
-    assert!(accept_card(&orch, &successor)
-        .await
-        .unwrap_err()
-        .contains("stale"));
-    refresh_facts(&orch, &joined.id).await.unwrap();
-    assert!(accept_card(&orch, &joined)
-        .await
-        .unwrap_err()
-        .contains("stale"));
+    assert_ne!(joined.revision, successor.revision);
+    // The card shown before the join: the joiner's commits are contained in
+    // the candidate, so nothing the operator authorises changed, and the press
+    // reaches the next rule rather than a 'changed' answer.
+    let error = accept_card(&orch, &successor).await.unwrap_err();
+    assert!(error.contains("unresolved"), "{error}");
     let current = get(&orch, &joined.id).await.unwrap().unwrap();
     assert!(accept_card(&orch, &current)
         .await
@@ -608,6 +730,199 @@ async fn displayed_candidate_is_pinned_but_join_and_fact_refresh_invalidate_the_
         .await
         .unwrap();
     assert!(accept_card(&orch, &current).await.is_ok());
+}
+
+/// An acceptance is never answered by telling the operator to refresh: the
+/// card keeps itself current and a press answers `changed` in place.
+#[test]
+fn no_acceptance_path_tells_the_operator_to_refresh_the_card() {
+    let phrases = [
+        ["refresh the", " card"].concat(),
+        ["refresh", " before"].concat(),
+    ];
+    for (path, source) in [
+        ("mod.rs", include_str!("mod.rs")),
+        ("chain.rs", include_str!("chain.rs")),
+        ("secret_slot/mod.rs", include_str!("secret_slot/mod.rs")),
+        (
+            "fenced_command/mod.rs",
+            include_str!("fenced_command/mod.rs"),
+        ),
+        (
+            "fenced_command/declared.rs",
+            include_str!("fenced_command/declared.rs"),
+        ),
+        (
+            "fleet/lift_drain.rs",
+            include_str!("../fleet/lift_drain.rs"),
+        ),
+        (
+            "rebuilds/consumer.rs",
+            include_str!("../rebuilds/consumer.rs"),
+        ),
+    ] {
+        let source = source.to_lowercase();
+        for phrase in &phrases {
+            assert!(
+                !source.contains(phrase.as_str()),
+                "{path} tells the operator to {phrase}"
+            );
+        }
+    }
+}
+
+async fn file_machine_lift(orch: &Orchestrator) -> OperatorRequest {
+    file(
+        orch,
+        &callback("run"),
+        input(
+            RequestKind::LiftDrain,
+            Some("cairn://executors/machine"),
+            "lift the drain",
+        ),
+    )
+    .await
+    .unwrap()
+    .request
+}
+
+/// A phone approval: its signature covers the digest of what was shown.
+fn phone_operator() -> (PrincipalRef, AppearanceSnapshot) {
+    let principal = PrincipalRef::Human {
+        issuer: "approvals.cairn.computer".into(),
+        subject: "operator".into(),
+        organization: None,
+    };
+    let verification = VerificationRecord::new(
+        VerificationMethod::SecureEnclaveUserPresence,
+        VerificationStatus::Verified,
+        Some("approvals.cairn.computer".into()),
+        Some("enrollment-1".into()),
+        Some("ceremony-1".into()),
+        Some(CredentialRef::new("approval-key-1").unwrap()),
+        VerificationStrength::new("service-verified-phone-approval").unwrap(),
+        1,
+        vec![
+            cairn_common::identity::ProofAlgorithm::P256EcdsaSha256,
+            cairn_common::identity::ProofAlgorithm::Ed25519,
+        ],
+    )
+    .unwrap();
+    let evidence = AppearanceEvidence::new(
+        AppearanceTransport::AuthenticatedOperator,
+        Address::Invoke { origin: None },
+        verification,
+        1,
+        None,
+    )
+    .unwrap();
+    let appearance = AppearanceSnapshot::new(principal.clone(), evidence, vec![], None).unwrap();
+    (principal, appearance)
+}
+
+async fn accept_shown(
+    orch: &Orchestrator,
+    card: &OperatorRequest,
+    (principal, appearance): (PrincipalRef, AppearanceSnapshot),
+) -> AcceptOutcome {
+    accept(
+        orch,
+        &card.id,
+        card.revision,
+        card.facts.as_ref().unwrap().version,
+        &principal,
+        &appearance,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_drain_revision_alone_rebinds_and_a_new_drain_generation_answers_changed() {
+    let orch = fixture().await;
+    let consumer = register(&orch, RequestKind::LiftDrain);
+    let card = file_machine_lift(&orch).await;
+    consumer
+        .facts
+        .lock()
+        .unwrap()
+        .drain
+        .as_mut()
+        .unwrap()
+        .machine_revision = 10;
+    let accepted = accept_card(&orch, &card).await.unwrap();
+    let bound = &accepted.attempts[0].acceptance;
+    assert_eq!(bound.drain.as_ref().unwrap().machine_revision, 10);
+    assert_eq!(bound.facts_version, card.facts.as_ref().unwrap().version);
+
+    let orch = fixture().await;
+    let consumer = register(&orch, RequestKind::LiftDrain);
+    let card = file_machine_lift(&orch).await;
+    consumer
+        .facts
+        .lock()
+        .unwrap()
+        .drain
+        .as_mut()
+        .unwrap()
+        .generation = 8;
+    let AcceptOutcome::Changed {
+        request,
+        changes,
+        summary,
+    } = accept_shown(&orch, &card, operator()).await
+    else {
+        panic!("another operator drain must be re-read");
+    };
+    assert!(changes
+        .iter()
+        .any(|change| change.field == materiality::FactField::DrainGeneration));
+    assert!(!summary.contains("refresh"), "{summary}");
+    let accepted = accept_card(&orch, &request).await.unwrap();
+    assert_eq!(
+        accepted.attempts[0]
+            .acceptance
+            .drain
+            .as_ref()
+            .unwrap()
+            .generation,
+        8
+    );
+}
+
+#[tokio::test]
+async fn a_signed_acceptance_is_never_rebound_and_the_next_signature_covers_current_facts() {
+    let orch = fixture().await;
+    let consumer = register(&orch, RequestKind::LiftDrain);
+    let card = file_machine_lift(&orch).await;
+    let shown = card.facts.as_ref().unwrap().version;
+    // Immaterial for a desktop press, which would rebind; a signature covers
+    // what was shown, so the phone is asked again.
+    consumer
+        .facts
+        .lock()
+        .unwrap()
+        .drain
+        .as_mut()
+        .unwrap()
+        .machine_revision = 10;
+    let AcceptOutcome::Changed { request, .. } = accept_shown(&orch, &card, phone_operator()).await
+    else {
+        panic!("a signed act is never rebound");
+    };
+    let republished = request.facts.as_ref().unwrap().version;
+    assert!(
+        republished > shown,
+        "the next signature needs a version to cover"
+    );
+    let AcceptOutcome::Accepted { request } = accept_shown(&orch, &request, phone_operator()).await
+    else {
+        panic!("the second signature covers the current facts");
+    };
+    let bound = &request.attempts[0].acceptance;
+    assert_eq!(bound.facts_version, republished);
+    assert_eq!(bound.shown_facts_version, None);
+    assert_eq!(bound.drain.as_ref().unwrap().machine_revision, 10);
 }
 
 #[tokio::test]
@@ -1463,10 +1778,11 @@ async fn explicit_refresh_replaces_actor_facts_without_join_and_invalidates_old_
         refreshed.facts.as_ref().unwrap().document["runningVersion"],
         "1.2.9"
     );
-    assert!(accept_card(&orch, &shown)
-        .await
-        .unwrap_err()
-        .contains("stale"));
+    let error = accept_card(&orch, &shown).await.unwrap_err();
+    assert!(
+        error.starts_with("changed:") && error.contains(&commit('c')),
+        "{error}"
+    );
     let accepted = accept_card(&orch, &refreshed).await.unwrap();
     assert_eq!(
         accepted.attempts[0].acceptance.candidate_commit.as_deref(),
@@ -1826,7 +2142,7 @@ mod production_lift_drain {
     }
 
     #[tokio::test]
-    async fn accepting_a_stale_card_is_refused_before_any_attempt_exists() {
+    async fn another_owners_hold_since_the_card_answers_changed_and_the_next_press_accepts() {
         let (orch, _) = installed(false).await;
         let card = file_lift(&orch).await;
         crate::fleet::management::mutate_fleet(&orch, |config| {
@@ -1837,8 +2153,14 @@ mod production_lift_drain {
         })
         .unwrap();
         let error = accept_card(&orch, &card).await.unwrap_err();
-        assert!(error.contains("drain state changed"), "{error}");
-        assert!(state(&orch, &card.id).await.attempts.is_empty());
+        assert!(
+            error.starts_with("changed:") && error.contains("thread-b"),
+            "{error}"
+        );
+        assert!(!error.contains("refresh"), "{error}");
+        let current = state(&orch, &card.id).await;
+        assert!(current.attempts.is_empty());
+        accept_card(&orch, &current).await.unwrap();
     }
 
     #[tokio::test]
@@ -2783,15 +3105,193 @@ mod fenced_command_acceptance {
         card: &OperatorRequest,
         (principal, appearance): (PrincipalRef, AppearanceSnapshot),
     ) -> Result<OperatorRequest, String> {
-        accept(
-            orch,
-            &card.id,
-            card.revision,
-            card.facts.as_ref().unwrap().version,
-            &principal,
-            &appearance,
+        accepted(
+            accept(
+                orch,
+                &card.id,
+                card.revision,
+                card.facts.as_ref().unwrap().version,
+                &principal,
+                &appearance,
+            )
+            .await,
         )
-        .await
+    }
+
+    /// The card's printed document, as `fenced_command::facts` builds it.
+    fn card_document(floor: &str) -> serde_json::Value {
+        let act = act();
+        json!({
+            "executor": {"name": "studio", "os": "macos", "executorId": act.executor_id, "deviceId": act.device_id, "credentialFloor": floor},
+            "commit": {"id": act.commit, "branch": act.branch, "diffUri": "x/diff"},
+            "cwd": "", "command": act.command, "interpreter": "bash", "timeoutMs": act.timeout_ms, "node": act.node,
+        })
+    }
+
+    async fn stored_facts(orch: &Orchestrator, id: &str) -> RequestFacts {
+        store::get_request(&orch.db.local, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .facts
+            .unwrap()
+    }
+
+    async fn recompute_for(orch: &Orchestrator, executor_id: &str) -> Vec<String> {
+        let concerned =
+            republish::concerned(orch, &republish::FactsInput::Executor(executor_id.into())).await;
+        for id in &concerned {
+            republish::recompute(orch, id).await;
+        }
+        concerned
+    }
+
+    /// What the worker does on a link event, with no read and no press: a
+    /// detach publishes an unavailable version the desktop hears of, a
+    /// reattach an available one, and a reconnect alone writes nothing.
+    #[tokio::test]
+    async fn a_detach_and_reattach_republish_with_no_read_or_press() {
+        let (orch, emitter) = capturing_fixture().await;
+        let (card, consumer) = filed_with(&orch, act()).await;
+        let shown = card.facts.as_ref().unwrap().version;
+        delivery::drain_once(&orch).await.unwrap();
+        let heard = |emitter: &crate::services::testing::CapturingEmitter| {
+            emitter
+                .events_named("db-change")
+                .iter()
+                .filter(|change| change["table"] == "requests" && change["requestId"] == card.id)
+                .count()
+        };
+        let before = heard(&emitter);
+
+        *consumer.facts_error.lock().unwrap() = Some("studio is offline".into());
+        assert_eq!(recompute_for(&orch, "exec-1").await, vec![card.id.clone()]);
+        let offline = stored_facts(&orch, &card.id).await;
+        assert_eq!(offline.version, shown + 1);
+        assert_eq!(offline.unavailable.as_deref(), Some("studio is offline"));
+        delivery::drain_once(&orch).await.unwrap();
+        assert!(heard(&emitter) > before, "the card hears of the change");
+
+        *consumer.facts_error.lock().unwrap() = None;
+        recompute_for(&orch, "exec-1").await;
+        let back = stored_facts(&orch, &card.id).await;
+        assert_eq!(back.version, shown + 2);
+        assert_eq!(back.unavailable, None);
+
+        consumer
+            .facts
+            .lock()
+            .unwrap()
+            .fenced_command
+            .as_mut()
+            .unwrap()
+            .witness
+            .connection_generation += 1;
+        recompute_for(&orch, "exec-1").await;
+        assert_eq!(stored_facts(&orch, &card.id).await.version, shown + 2);
+        assert!(recompute_for(&orch, "exec-2").await.is_empty());
+    }
+
+    /// A scratch burst is not an input: the card does not print the scratch.
+    #[tokio::test]
+    async fn a_scratch_burst_writes_no_facts_version() {
+        let orch = fixture().await;
+        let (card, consumer) = filed_with(&orch, act()).await;
+        let shown = card.facts.as_ref().unwrap().version;
+        for write in 0..100 {
+            consumer
+                .facts
+                .lock()
+                .unwrap()
+                .fenced_command
+                .as_mut()
+                .unwrap()
+                .scratch_head = Some(format!("head-{write}"));
+            refresh_facts(&orch, &card.id).await.unwrap();
+        }
+        assert_eq!(stored_facts(&orch, &card.id).await.version, shown);
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_and_scratch_write_since_the_card_accept_bound_to_current_facts() {
+        let orch = fixture().await;
+        let (card, consumer) = filed_with(&orch, act()).await;
+        let shown = card.facts.as_ref().unwrap().version;
+        {
+            let mut facts = consumer.facts.lock().unwrap();
+            let current = facts.fenced_command.as_mut().unwrap();
+            current.witness.connection_generation = 5;
+            current.witness.floor_measured_at_unix_ms = 2;
+            current.scratch_head = Some("h2".into());
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let accepted = accept_as(&orch, &card, device_owner(now_ms)).await.unwrap();
+        let bound = &accepted.attempts[0].acceptance;
+        let fenced = bound.fenced_command.as_ref().unwrap();
+        assert_eq!(fenced.witness.connection_generation, 5);
+        assert_eq!(fenced.scratch_head.as_deref(), Some("h2"));
+        // No version was published for an immaterial change, yet the record
+        // says the server bound facts other than the ones shown, and which.
+        assert_eq!(bound.facts_version, shown);
+        assert_eq!(bound.shown_facts_version, Some(shown));
+        let rebound: Vec<_> = bound.rebound.iter().map(|change| change.field).collect();
+        for field in [
+            materiality::FactField::ConnectionGeneration,
+            materiality::FactField::FloorMeasuredAt,
+            materiality::FactField::ScratchHead,
+        ] {
+            assert!(rebound.contains(&field), "{rebound:?}");
+        }
+        // The authority journal carries the same record, attributed to the
+        // operator.
+        let journal: String = orch
+            .db
+            .local
+            .query_opt(
+                "SELECT request_acceptance_json FROM authorization_events WHERE outcome='request_accepted'",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let journaled: RequestAcceptance = serde_json::from_str(&journal).unwrap();
+        assert_eq!(journaled.shown_facts_version, Some(shown));
+        assert_eq!(journaled.rebound, bound.rebound);
+        assert_eq!(journaled.operator, bound.operator);
+    }
+
+    #[tokio::test]
+    async fn a_changed_floor_verdict_answers_changed_and_the_next_press_accepts() {
+        let orch = fixture().await;
+        let (card, consumer) = filed_with(&orch, act()).await;
+        consumer.facts.lock().unwrap().document = card_document("holds");
+        refresh_facts(&orch, &card.id).await.unwrap();
+        let card = get(&orch, &card.id).await.unwrap().unwrap();
+        consumer.facts.lock().unwrap().document = card_document("cannot be applied");
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let AcceptOutcome::Changed {
+            request,
+            changes,
+            summary,
+        } = accept_shown(&orch, &card, device_owner(now_ms)).await
+        else {
+            panic!("a changed floor verdict must be re-read");
+        };
+        assert!(changes
+            .iter()
+            .any(|change| change.field == materiality::FactField::CredentialFloor));
+        assert!(
+            summary.contains("holds") && summary.contains("cannot be applied"),
+            "{summary}"
+        );
+        assert!(!summary.contains("refresh"), "{summary}");
+        assert!(request.facts.as_ref().unwrap().version > card.facts.as_ref().unwrap().version);
+        assert!(request.attempts.is_empty());
+        let accepted = accept_as(&orch, &request, device_owner(now_ms))
+            .await
+            .unwrap();
+        assert_eq!(accepted.state, RequestState::Accepted);
     }
 
     #[tokio::test]
@@ -3474,30 +3974,32 @@ mod secret_slot_supply {
     ) -> Result<OperatorRequest, String> {
         let request = get(orch, &request.id).await.unwrap().unwrap();
         let (principal, appearance) = device_owner(chrono::Utc::now().timestamp_millis());
-        secret_slot::supply(
-            orch,
-            secret_slot::Supply {
-                id: request.id.clone(),
-                revision: request.revision,
-                facts_version: request.facts.as_ref().unwrap().version,
-                binding,
-                source: SlotSource::Typed,
-                source_path: None,
-                values: BTreeMap::from([
-                    (
-                        "accessKeyId".to_string(),
-                        Zeroizing::new(ACCESS.to_string()),
-                    ),
-                    (
-                        "secretAccessKey".to_string(),
-                        Zeroizing::new(secret.to_string()),
-                    ),
-                ]),
-            },
-            &principal,
-            &appearance,
+        accepted(
+            secret_slot::supply(
+                orch,
+                secret_slot::Supply {
+                    id: request.id.clone(),
+                    revision: request.revision,
+                    facts_version: request.facts.as_ref().unwrap().version,
+                    binding,
+                    source: SlotSource::Typed,
+                    source_path: None,
+                    values: BTreeMap::from([
+                        (
+                            "accessKeyId".to_string(),
+                            Zeroizing::new(ACCESS.to_string()),
+                        ),
+                        (
+                            "secretAccessKey".to_string(),
+                            Zeroizing::new(secret.to_string()),
+                        ),
+                    ]),
+                },
+                &principal,
+                &appearance,
+            )
+            .await,
         )
-        .await
     }
 
     fn stored(name: &str) -> cairn_secret_store::SlotMeta {
@@ -4025,8 +4527,8 @@ mod secret_slot_supply {
                 .await
             }
         };
-        // An edit between the card and the press is refused: the card showed
-        // another configuration.
+        // An edit between the card and the press stores nothing: the card
+        // showed another configuration, so the answer names the change.
         let edited = "exec ./other.sh";
         crate::config::mcp_servers::upsert_workspace_mcp_server(
             &orch.config_dir,
@@ -4034,15 +4536,27 @@ mod secret_slot_supply {
             &local_server(edited),
         )
         .unwrap();
-        let refused = supply_token(card.clone()).await.unwrap_err();
-        assert!(refused.contains("not the one the card shows"), "{refused}");
+        let AcceptOutcome::Changed { changes, .. } = supply_token(card.clone()).await.unwrap()
+        else {
+            panic!("a configuration other than the card's must be re-read");
+        };
+        assert!(changes
+            .iter()
+            .any(|change| change.field == materiality::FactField::SlotMcp));
         crate::config::mcp_servers::upsert_workspace_mcp_server(
             &orch.config_dir,
             "linear",
             &local_server(script),
         )
         .unwrap();
-        supply_token(card).await.unwrap();
+        // What the republish worker does on the configuration write: the card
+        // shows the restored configuration before the next press.
+        refresh_facts(&orch, &card.id).await.unwrap();
+        let outcome = supply_token(card).await.unwrap();
+        assert!(
+            matches!(outcome, AcceptOutcome::Accepted { .. }),
+            "{outcome:?}"
+        );
 
         let resolve = |authored: crate::config::mcp_servers::McpServerConfig| {
             let orch = orch.clone();
@@ -4325,30 +4839,32 @@ mod secret_slot_supply {
         .unwrap();
         let request = get(orch, &filed.request.id).await.unwrap().unwrap();
         let (principal, appearance) = device_owner(chrono::Utc::now().timestamp_millis());
-        secret_slot::supply(
-            orch,
-            secret_slot::Supply {
-                id: request.id.clone(),
-                revision: request.revision,
-                facts_version: request.facts.as_ref().unwrap().version,
-                binding: SecretSlotBinding {
-                    scope: SlotScope::Workspace,
-                    consumer: SlotConsumerSpec::McpServer {
-                        server: server.into(),
+        accepted(
+            secret_slot::supply(
+                orch,
+                secret_slot::Supply {
+                    id: request.id.clone(),
+                    revision: request.revision,
+                    facts_version: request.facts.as_ref().unwrap().version,
+                    binding: SecretSlotBinding {
+                        scope: SlotScope::Workspace,
+                        consumer: SlotConsumerSpec::McpServer {
+                            server: server.into(),
+                        },
+                        audience: audience.map(|origin| origin.to_string()),
                     },
-                    audience: audience.map(|origin| origin.to_string()),
+                    source: SlotSource::Typed,
+                    source_path: None,
+                    values: BTreeMap::from([(
+                        "token".to_string(),
+                        Zeroizing::new(LINEAR_TOKEN.into()),
+                    )]),
                 },
-                source: SlotSource::Typed,
-                source_path: None,
-                values: BTreeMap::from([(
-                    "token".to_string(),
-                    Zeroizing::new(LINEAR_TOKEN.into()),
-                )]),
-            },
-            &principal,
-            &appearance,
+                &principal,
+                &appearance,
+            )
+            .await,
         )
-        .await
         .unwrap();
     }
 

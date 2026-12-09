@@ -11001,6 +11001,59 @@ fn cached_completion_history_is_explicit_bounded_and_newest_first() {
     assert!(recent[0].cached);
 }
 
+/// A run-request card is unavailable while its machine's link is stale. When
+/// beats resume on the same connection with the containment unchanged, that
+/// recovery is the only event saying the card can be accepted again, so it
+/// republishes the card's facts with no read or press.
+#[test]
+fn a_beat_that_brings_a_stale_link_back_republishes_run_request_facts() {
+    use crate::operator_requests::republish::{signalled, FactsInput};
+    let pool = Fleet::default();
+    let (executor_id, connection) = fleet_entry("came-back", "macos", 0, &[]);
+    let advertisement = connection.advertisement.as_ref().clone();
+    pool.lock_connections()
+        .insert(executor_id.clone(), connection);
+    let beat = |at: u64| {
+        let mut advertisement = advertisement.clone();
+        advertisement.observed_at_unix_ms = at;
+        advertisement.liveness_observed_at_unix_ms = Some(at);
+        ExecutorMessage::Heartbeat {
+            advertisement,
+            health: ExecutorSubstrateReport::default(),
+            last_update: None,
+            machine: None,
+        }
+    };
+    let signals = || {
+        signalled()
+            .into_iter()
+            .filter(|input| *input == FactsInput::Executor(executor_id.clone()))
+            .count()
+    };
+
+    let now = unix_time_ms();
+    assert!(pool.handle_executor_message(&executor_id, 1, beat(now - 120_000)));
+    assert_eq!(
+        pool.executor_health(unix_time_ms()).remove(0).status,
+        ExecutorHealthStatus::Stale
+    );
+    assert_eq!(
+        signals(),
+        0,
+        "a beat that leaves the link stale changes nothing a card shows"
+    );
+
+    assert!(pool.handle_executor_message(&executor_id, 1, beat(unix_time_ms())));
+    assert_eq!(
+        pool.executor_health(unix_time_ms()).remove(0).status,
+        ExecutorHealthStatus::Online
+    );
+    assert_eq!(signals(), 1, "the recovery republishes the card");
+
+    assert!(pool.handle_executor_message(&executor_id, 1, beat(unix_time_ms())));
+    assert_eq!(signals(), 1, "an ordinary beat on a live link does not");
+}
+
 /// A machine whose readings are fresh but whose link has gone silent is a
 /// connection problem, and the snapshot keeps the last measurements it was
 /// given rather than discarding them.

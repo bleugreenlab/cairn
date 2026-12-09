@@ -616,7 +616,16 @@ pub fn upsert_workspace_mcp_server(
 ) -> Result<(), String> {
     super::settings::mutate_workspace_settings(config_dir, "cairn: update mcp servers", |root| {
         upsert_mcp_server(root, name, config)
-    })
+    })?;
+    mcp_configuration_changed();
+    Ok(())
+}
+
+/// A secret-slot card binds the MCP server configuration it shows.
+fn mcp_configuration_changed() {
+    crate::operator_requests::republish::signal(
+        crate::operator_requests::republish::FactsInput::SecretSlots,
+    );
 }
 
 /// Remove one workspace MCP server by `name`. Succeeds even if the server (or
@@ -639,7 +648,9 @@ pub fn delete_workspace_mcp_shadow(config_dir: &Path, name: &str) -> Result<(), 
     super::settings::mutate_workspace_settings(config_dir, "cairn: update mcp servers", |root| {
         delete_mcp_server(root, name);
         Ok(())
-    })
+    })?;
+    mcp_configuration_changed();
+    Ok(())
 }
 
 /// Insert or replace one project MCP server in `[project]/.cairn/config.yaml`.
@@ -660,6 +671,7 @@ pub fn upsert_project_mcp_server(
         "cairn: update mcp servers",
         None,
     );
+    mcp_configuration_changed();
     Ok(())
 }
 
@@ -674,6 +686,7 @@ pub fn delete_project_mcp_server(project_path: &Path, name: &str) -> Result<(), 
         "cairn: update mcp servers",
         None,
     );
+    mcp_configuration_changed();
     Ok(())
 }
 

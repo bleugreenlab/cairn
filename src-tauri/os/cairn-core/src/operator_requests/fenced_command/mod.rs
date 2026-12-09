@@ -21,7 +21,7 @@ use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{
     DeclaredCommandTarget, ExecutorFloorWitness, FencedCommandAcceptance, FencedCommandAct,
     FencedCommandCommitFacts, FencedCommandExecutorFacts, FencedCommandFacts, FencedCommandSandbox,
-    FencedCommandScratchFacts, FencedCommandTarget,
+    FencedCommandTarget,
 };
 use cairn_common::run_contract::RUN_BATCH_CEILING_MS;
 use serde_json::Value;
@@ -720,28 +720,28 @@ pub(crate) async fn node_scratch_now(
         .map_err(|error| format!("the requesting node's $TMPDIR is unreadable: {error}"))
 }
 
-/// The facts the card renders, and the witness an acceptance freezes.
+/// The facts the card renders, and the witness an acceptance freezes. Any
+/// error is why the request cannot be accepted now, published as an
+/// unavailable facts version.
 pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<ActorFacts, String> {
     let act = decode_act(target)?;
     let floor = executor_floor(orch, &act.executor_id)?;
     if floor.device_id != act.device_id {
         return Err(format!(
-            "executor identity changed since filing: {} now presents a different device; file the request again",
+            "{} now presents a different device than the one this request was filed for, and the act is frozen to that device. Nothing will make it acceptable; decline it or have it filed again",
             floor.name
         ));
     }
-    let scratch = node_scratch_now(orch, &act).await?;
-    let scratch_head = scratch
-        .as_ref()
-        .and_then(|scratch| scratch.head_commit.clone());
-    let document = card(
-        &act,
-        &floor,
-        scratch.as_ref().map(|scratch| FencedCommandScratchFacts {
-            head: scratch.head_commit.clone(),
-            bytes: scratch.head_bytes,
-        }),
-    );
+    if !floor.online {
+        return Err(format!(
+            "{} is not online; the request can be accepted once it reconnects",
+            floor.name
+        ));
+    }
+    let scratch_head = node_scratch_now(orch, &act)
+        .await?
+        .and_then(|scratch| scratch.head_commit);
+    let document = card(&act, &floor);
     Ok(ActorFacts {
         document: serde_json::to_value(document)
             .map_err(|error| format!("fenced_command facts are unencodable: {error}"))?,
@@ -760,14 +760,11 @@ pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<A
 }
 
 /// The card for `act` on `floor`. A raw command's card carries no consequence
-/// sentence: its command, machine and commit lines are the whole of it.
-fn card(
-    act: &FencedCommandAct,
-    floor: &ExecutorFloor,
-    scratch: Option<FencedCommandScratchFacts>,
-) -> FencedCommandFacts {
+/// sentence: its command, machine and commit lines are the whole of it. The
+/// requesting node's scratch is not printed: the card cannot show its
+/// contents, so its row says only that the act runs what it holds at the press.
+fn card(act: &FencedCommandAct, floor: &ExecutorFloor) -> FencedCommandFacts {
     FencedCommandFacts {
-        scratch,
         executor: FencedCommandExecutorFacts {
             name: floor.name.clone(),
             os: floor.os.clone(),
@@ -798,7 +795,7 @@ fn card(
     }
 }
 
-pub(crate) const SCRATCH_MOVED: &str = "the requesting node's $TMPDIR changed since this was accepted (a batch of that node wrote to it); nothing ran. Refresh the card and accept again to run what it holds now";
+pub(crate) const SCRATCH_MOVED: &str = "the requesting node's $TMPDIR changed since this was accepted (a batch of that node wrote to it); nothing ran. The card is current; accept again to run what it holds now";
 
 /// Whether the machine and scratch standing now are the ones accepted. The
 /// branch is deliberately not compared: the cell checks out the frozen commit,
@@ -825,9 +822,37 @@ pub(crate) fn check_machine(
         return Err("executor identity changed since acceptance; nothing ran".into());
     }
     if floor.witness != accepted.witness {
+        let ExecutorFloorWitness {
+            connection_generation,
+            executor_build_id,
+            boot_generation,
+            floor_fingerprint,
+            floor_measured_at_unix_ms,
+        } = &accepted.witness;
+        let now = &floor.witness;
+        let moved: Vec<&str> = [
+            (
+                connection_generation != &now.connection_generation,
+                "it reconnected",
+            ),
+            (
+                executor_build_id != &now.executor_build_id,
+                "its executor build changed",
+            ),
+            (boot_generation != &now.boot_generation, "it restarted"),
+            (
+                floor_fingerprint != &now.floor_fingerprint
+                    || floor_measured_at_unix_ms != &now.floor_measured_at_unix_ms,
+                "its credential floor was re-measured",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(changed, what)| changed.then_some(what))
+        .collect();
         return Err(format!(
-            "{}'s connection or credential-floor measurement changed since acceptance (generation, build, boot or fingerprint); nothing ran, and the operator must accept again",
-            floor.name
+            "{} changed since acceptance ({}); nothing ran, and the operator must accept again",
+            floor.name,
+            moved.join(", ")
         ));
     }
     if !floor.online {
@@ -903,9 +928,9 @@ mod tests {
         let mut rebuilt = live(&accepted);
         rebuilt.witness.executor_build_id = "build-10".into();
         for moved in [reconnected, remeasured, rebuilt] {
-            assert!(check_live(&accepted, &moved, Some(&head))
-                .unwrap_err()
-                .contains("must accept again"));
+            let error = check_live(&accepted, &moved, Some(&head)).unwrap_err();
+            assert!(error.contains("must accept again"), "{error}");
+            assert!(!error.contains("()"), "names what moved: {error}");
         }
 
         let mut offline = live(&accepted);
@@ -932,7 +957,7 @@ mod tests {
     #[test]
     fn only_a_declared_card_carries_a_consequence() {
         let accepted = accepted_act();
-        let raw = card(&accepted.act, &live(&accepted), None);
+        let raw = card(&accepted.act, &live(&accepted));
         assert_eq!(raw.consequence, None);
         let encoded = serde_json::to_value(&raw).unwrap();
         assert!(encoded.get("consequence").is_none(), "{encoded}");
@@ -948,7 +973,7 @@ mod tests {
             lands: None,
             then: None,
         });
-        let consequence = card(&declared, &live(&accepted), None).consequence.unwrap();
+        let consequence = card(&declared, &live(&accepted)).consequence.unwrap();
         assert!(
             consequence.starts_with("Lands 1.2.4. Runs agent/x's own `bump` once on mac"),
             "{consequence}"

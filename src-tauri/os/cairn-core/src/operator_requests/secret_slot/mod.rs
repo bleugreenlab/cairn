@@ -30,8 +30,10 @@ use cairn_common::authorization::{
     AuthorityProvenance, AuthorityScope, SlotConsumer,
 };
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
+use cairn_common::requests::materiality::{compare, needs_reask, summary, Current, Shown};
 use cairn_common::requests::{
-    ActorFacts, OperatorRequest, RequestAcceptance, RequestKind, RequestState, SecretSlotAcceptance,
+    AcceptOutcome, ActorFacts, OperatorRequest, RequestAcceptance, RequestKind, RequestState,
+    SecretSlotAcceptance,
 };
 use cairn_common::secret_slot::{
     HttpOrigin, SecretSlotBinding, SecretSlotFacts, SecretSlotPresence, SecretSlotSpec,
@@ -417,7 +419,7 @@ pub async fn supply(
     input: Supply,
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
-) -> Result<OperatorRequest, String> {
+) -> Result<AcceptOutcome, String> {
     super::validate_operator(principal, appearance)?;
     let now_ms = chrono::Utc::now().timestamp_millis();
     super::meets_policy(RequestKind::SecretSlot, appearance, Some(now_ms))?;
@@ -435,44 +437,95 @@ pub async fn supply(
     if request.state != RequestState::Open {
         return Err("Only an open secret_slot request can be supplied".into());
     }
-    let shown = request
-        .facts
-        .as_ref()
-        .ok_or("The card's facts are unavailable; refresh before storing")?;
-    if input.revision != request.revision
-        || input.facts_version != shown.version
-        || shown.revision != request.revision
-    {
-        return Err(
-            "This card changed since you reviewed it; review it again before storing".into(),
-        );
+    // The card's version against the facts standing at the press, under the
+    // same rule as an acceptance (`super::accept`).
+    let adapter = super::consumer(orch, RequestKind::SecretSlot).await?;
+    let shown_row = cairn_db::storage::requests::get_facts_version(
+        &orch.db.local,
+        &request.id,
+        input.facts_version,
+    )
+    .await
+    .map_err(|error| error.to_string())?
+    .filter(|row| row.schema_version == 1);
+    let Some((shown_row, shown)) = shown_row.and_then(|row| {
+        serde_json::from_value::<ActorFacts>(row.document.clone())
+            .ok()
+            .map(|facts| (row, facts))
+    }) else {
+        return super::changed(orch, &request, vec![], super::FACTS_REPLACED.into()).await;
+    };
+    let now_facts = super::publish(orch, &request, adapter.as_ref())
+        .await
+        .map_err(|error| {
+            super::refused(
+                orch,
+                &request,
+                format!("The card's facts are unavailable: {error}"),
+            )
+        })?;
+    let mut changes = compare(
+        RequestKind::SecretSlot,
+        &Shown {
+            facts: &shown,
+            unavailable: shown_row.unavailable.as_deref(),
+            revision: input.revision,
+        },
+        &Current {
+            facts: &now_facts.facts,
+            unavailable: now_facts.unavailable.as_deref(),
+            revision: request.revision,
+            uncovered_commits: &[],
+        },
+    );
+    super::name_requesters(&mut changes, &request);
+    if let Some(why) = &now_facts.unavailable {
+        if shown_row.unavailable.is_some() {
+            return Err(super::refused(orch, &request, why.clone()));
+        }
+        let line = summary(&changes);
+        return super::changed(orch, &request, changes, line).await;
+    }
+    let signs = appearance.evidence().verification.method().signs_act();
+    if needs_reask(&changes) || (signs && !changes.is_empty()) {
+        let line = summary(&changes);
+        return super::changed(orch, &request, changes, line).await;
     }
     let target = spec_of(&request)?;
     let spec = &target.slot;
     let (consumer, audience, _) = bind(orch, &input.binding, &spec.name).await?;
-    // An MCP binding binds the server configuration the card showed, and no
-    // other: the card's facts carry its digest, under the facts version the
-    // operator reviewed.
+    // An MCP binding binds the server configuration the card shows now, and
+    // no other: the card's facts carry its digest.
     if let SlotConsumer::McpServer {
         canonical_name: _,
         fingerprint,
     } = &consumer
     {
-        let card: SecretSlotFacts = serde_json::from_value(
-            serde_json::from_value::<ActorFacts>(shown.document.clone())
-                .map_err(|error| error.to_string())?
-                .document,
-        )
-        .map_err(|error| format!("The card's facts are unreadable: {error}"))?;
-        let shown_server = card.mcp.as_ref().filter(|mcp| {
-            matches!(&input.binding.consumer, SlotConsumerSpec::McpServer { server } if *server == mcp.server)
-                && mcp.digest == fingerprint.digest
-        });
-        if shown_server.is_none() {
-            return Err(
-                "This MCP server's configuration is not the one the card shows; refresh the card and review it again"
-                    .into(),
-            );
+        let card: SecretSlotFacts = serde_json::from_value(now_facts.facts.document.clone())
+            .map_err(|error| format!("The card's facts are unreadable: {error}"))?;
+        let SlotConsumerSpec::McpServer { server } = &input.binding.consumer else {
+            return Err("The binding names no MCP server".into());
+        };
+        match card.mcp.as_ref() {
+            Some(mcp) if mcp.server == *server && mcp.digest == fingerprint.digest => {}
+            Some(mcp) if mcp.server == *server => {
+                return super::changed(
+                    orch,
+                    &request,
+                    vec![],
+                    format!("MCP server `{server}`'s configuration changed while the card was open; review the configuration it shows now"),
+                )
+                .await;
+            }
+            _ => {
+                return Err(super::refused(
+                    orch,
+                    &request,
+                    format!(
+                    "MCP server `{server}` is not the server this card shows; nothing was stored"
+                ),
+                ))
+            }
         }
     }
     let scope = input.binding.scope.clone();
@@ -617,8 +670,12 @@ pub async fn supply(
         target: request.target.clone(),
         target_identity: request.target_identity.clone(),
         binding: ActBinding::fresh(&act_digest(&stored)),
-        facts_version: input.facts_version,
-        revision: input.revision,
+        facts_version: now_facts.latest.version,
+        shown_facts_version: (now_facts.latest.version != input.facts_version
+            || !changes.is_empty())
+        .then_some(input.facts_version),
+        rebound: changes.clone(),
+        revision: request.revision,
         candidate_commit: None,
         base_commit: None,
         policy_project_id: None,
@@ -630,7 +687,7 @@ pub async fn supply(
         appearance: appearance.clone(),
         accepted_at: at,
     };
-    cairn_db::storage::requests::supply_secret_slot(
+    let supplied = cairn_db::storage::requests::supply_secret_slot(
         &orch.db.local,
         &cairn_db::storage::requests::SecretSlotSupply {
             acceptance,
@@ -639,9 +696,20 @@ pub async fn supply(
             evidence,
         },
     )
-    .await
-    .map_err(|error| error.to_string())?;
-    super::require_request(orch, &input.id).await
+    .await;
+    match supplied {
+        Ok(_) => {
+            super::delivery::kick();
+            Ok(AcceptOutcome::Accepted {
+                request: super::require_request(orch, &input.id).await?,
+            })
+        }
+        // A republish or a join landed after the comparison.
+        Err(error) if error.to_string().contains("stale") => {
+            super::changed(orch, &request, vec![], super::FACTS_REPLACED.into()).await
+        }
+        Err(error) => Err(super::refused(orch, &request, error.to_string())),
+    }
 }
 
 /// The resume text of a supplied slot: presence only. No value, and no

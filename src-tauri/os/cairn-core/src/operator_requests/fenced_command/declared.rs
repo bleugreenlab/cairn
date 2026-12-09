@@ -44,7 +44,7 @@ use crate::config::tree_readers::JjStoreTree;
 /// The trailer naming the act a declared command's sealed commit performs.
 pub(crate) const REQUEST_ACT_TRAILER: &str = "Cairn-Request-Act";
 
-pub(crate) const DECLARATION_CHANGED: &str = "the declaration changed since this card was shown; nothing ran. Refresh the card and accept again to run what main declares now";
+pub(crate) const DECLARATION_CHANGED: &str = "the declaration changed since this card was shown; nothing ran. The card is current; accept again to run what main declares now";
 
 /// Refuses a declared command that lands a commit on a project whose
 /// `human_base_merge_policy` is anything but `disabled`: a desktop acceptance

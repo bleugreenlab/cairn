@@ -1568,6 +1568,10 @@ pub mod slot {
         provenance: Provenance,
         fields: &[(String, Zeroizing<String>)],
     ) -> Result<SlotMeta, String> {
+        // Another card for this slot now replaces a stored value.
+        crate::operator_requests::republish::signal(
+            crate::operator_requests::republish::FactsInput::SecretSlots,
+        );
         let value = fields
             .iter()
             .fold(SlotValue::empty(), |value, (field, text)| {

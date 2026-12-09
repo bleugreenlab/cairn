@@ -456,7 +456,8 @@ fn median(values: &[i64]) -> Option<i64> {
 }
 
 /// Shape the card's facts. Every fact carries when it was true: the document's
-/// `observedAt`, and each check result's own run time and age. Check results
+/// `observedAt`, and each check result's own run time (the card computes its
+/// age, so a stored version does not go stale by the clock alone). Check results
 /// and compile status are reported for the operator, never gated (readiness is
 /// "builds only").
 pub(crate) fn assemble_facts(inputs: FactsInputs, now: i64) -> ActorFacts {
@@ -467,7 +468,6 @@ pub(crate) fn assemble_facts(inputs: FactsInputs, now: i64) -> ActorFacts {
             json!({
                 "check": check.check, "platform": check.platform, "verdict": check.verdict,
                 "commit": check.commit, "ranAt": check.ran_at_ms / 1000,
-                "ageSeconds": (now - check.ran_at_ms / 1000).max(0),
             })
         })
         .collect();

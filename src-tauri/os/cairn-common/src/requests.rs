@@ -3,6 +3,8 @@ use crate::authorization::ActBinding;
 use crate::identity::{AppearanceSnapshot, PrincipalRef};
 use serde::{Deserialize, Serialize};
 
+pub mod materiality;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestKind {
@@ -153,6 +155,11 @@ pub struct RequestFacts {
     pub revision: i64,
     pub observed_at: i64,
     pub document: serde_json::Value,
+    /// Why the request cannot be accepted as of this version, and what would
+    /// make it acceptable again. An unavailable version keeps the last
+    /// available document, so the card still shows the act.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -312,8 +319,11 @@ pub struct FencedCommandAct {
 
 /// The executor's credential floor as measured when the operator accepted.
 /// Containment is measured at executor start and replayed, so the act is bound
-/// to this exact measurement and connection: any of these moving before the
-/// claim is a fresh acceptance, never a silent retarget.
+/// to this exact measurement and connection. At the press the server may bind
+/// the measurement standing then in place of the one the card showed, since
+/// none of these fields is printed and the verdict is unchanged
+/// (`materiality`). After acceptance any of them moving before the claim is a
+/// fresh acceptance, never a silent retarget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutorFloorWitness {
@@ -330,11 +340,10 @@ pub struct ExecutorFloorWitness {
 pub struct FencedCommandAcceptance {
     pub act: FencedCommandAct,
     pub witness: ExecutorFloorWitness,
-    /// The head of the requesting node's `$TMPDIR` scratch when the card's
-    /// facts were read, or `None` when that node has none or it is empty. The
-    /// act brings the scratch current and runs whatever it holds, which the
-    /// card cannot show, so a change after acceptance refuses before anything
-    /// runs.
+    /// The head of the requesting node's `$TMPDIR` scratch at the press, or
+    /// `None` when that node has none or it is empty. The act brings the
+    /// scratch current and runs whatever it holds, which the card cannot show,
+    /// so a change after acceptance refuses before anything runs.
     #[serde(default)]
     pub scratch_head: Option<String>,
 }
@@ -371,8 +380,6 @@ impl ActorFacts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FencedCommandFacts {
-    /// The requesting node's `$TMPDIR` scratch, when it has one.
-    pub scratch: Option<FencedCommandScratchFacts>,
     pub executor: FencedCommandExecutorFacts,
     pub commit: FencedCommandCommitFacts,
     /// Repository-relative; empty for the repository root.
@@ -396,13 +403,6 @@ pub struct FencedCommandFacts {
     /// The declared command this card is, when it is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration: Option<DeclaredAct>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FencedCommandScratchFacts {
-    pub head: Option<String>,
-    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,7 +526,22 @@ pub struct RequestAcceptance {
     pub target: Option<String>,
     pub target_identity: String,
     pub binding: ActBinding,
+    /// The facts version standing when the acceptance was written; the bound
+    /// facts are the ones recomputed at the press.
     pub facts_version: i64,
+    /// The version the operator's card showed, whenever the server bound facts
+    /// other than the ones it showed (`rebound` says which). An immaterial
+    /// difference publishes no version, so this can equal `facts_version`.
+    /// Absent means the operator accepted exactly what stood, so every earlier
+    /// acceptance encodes byte-for-byte as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_facts_version: Option<i64>,
+    /// What the server bound past on the operator's behalf: each difference
+    /// between the shown and the bound facts, every one of them immaterial
+    /// or a printed label. The operator's attribution stays with the act; this
+    /// is the server's rebind, recorded beside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rebound: Vec<materiality::FactChange>,
     pub revision: i64,
     #[serde(deserialize_with = "required_option")]
     pub candidate_commit: Option<String>,
@@ -663,6 +678,30 @@ pub struct OperatorRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headline: Option<crate::headlines::HeadlineAbout>,
 }
+/// The answer to an acceptance or a supply that was not refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum AcceptOutcome {
+    Accepted {
+        request: OperatorRequest,
+    },
+    /// Something the operator must read again changed since the card was
+    /// shown. Nothing was accepted; `request` carries the current facts.
+    Changed {
+        request: OperatorRequest,
+        changes: Vec<materiality::FactChange>,
+        summary: String,
+    },
+}
+
+impl AcceptOutcome {
+    pub fn request(&self) -> &OperatorRequest {
+        match self {
+            AcceptOutcome::Accepted { request } | AcceptOutcome::Changed { request, .. } => request,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct RequestFilter {

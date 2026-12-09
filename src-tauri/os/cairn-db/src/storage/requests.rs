@@ -193,20 +193,7 @@ async fn get_conn(conn: &TrackedConnection, request: &str) -> DbResult<Option<Op
             out.member_request_ids.push(row.text(0)?);
         }
     }
-    let mut rows=conn.query("SELECT version,schema_version,revision,observed_at,document_json FROM request_facts WHERE cohort_id=?1 ORDER BY version DESC LIMIT 1",params![out.cohort_id.clone()]).await?;
-    if let Some(r) = rows.next().await? {
-        out.facts = Some(RequestFacts {
-            version: r.i64(0)?,
-            schema_version: r
-                .i64(1)?
-                .try_into()
-                .map_err(|_| error("invalid facts schema"))?,
-            revision: r.i64(2)?,
-            observed_at: r.i64(3)?,
-            document: decode(&r.text(4)?)?,
-        });
-    }
-    drop(rows);
+    out.facts = facts_conn(conn, &out.cohort_id, None).await?;
     let mut rows=conn.query(format!("SELECT DISTINCT {ATTEMPT_COLUMNS} FROM request_attempts a JOIN request_attempt_members m ON m.attempt_id=a.id WHERE m.request_id IN (SELECT request_id FROM request_cohort_members WHERE cohort_id=?1) ORDER BY a.updated_at,a.id"),params![out.cohort_id.clone()]).await?;
     while let Some(r) = rows.next().await? {
         out.attempts.push(attempt_row(&r)?);
@@ -232,6 +219,58 @@ async fn get_conn(conn: &TrackedConnection, request: &str) -> DbResult<Option<Op
     }
     Ok(Some(out))
 }
+/// A cohort's facts at `version`, or its latest when `version` is `None`.
+async fn facts_conn(
+    conn: &TrackedConnection,
+    cohort: &str,
+    version: Option<i64>,
+) -> DbResult<Option<RequestFacts>> {
+    const COLUMNS: &str =
+        "version,schema_version,revision,observed_at,document_json,unavailable_reason";
+    let mut rows = match version {
+        None => conn.query(format!("SELECT {COLUMNS} FROM request_facts WHERE cohort_id=?1 ORDER BY version DESC LIMIT 1"), params![cohort.to_string()]).await?,
+        Some(version) => conn.query(format!("SELECT {COLUMNS} FROM request_facts WHERE cohort_id=?1 AND version=?2"), params![cohort.to_string(), version]).await?,
+    };
+    let Some(r) = rows.next().await? else {
+        return Ok(None);
+    };
+    Ok(Some(RequestFacts {
+        version: r.i64(0)?,
+        schema_version: r
+            .i64(1)?
+            .try_into()
+            .map_err(|_| error("invalid facts schema"))?,
+        revision: r.i64(2)?,
+        observed_at: r.i64(3)?,
+        document: decode(&r.text(4)?)?,
+        unavailable: r.opt_text(5)?,
+    }))
+}
+
+/// The facts `request`'s cohort published as `version`, if that version is
+/// still kept: what a card showing that version showed.
+pub async fn get_facts_version(
+    db: &LocalDb,
+    request: &str,
+    version: i64,
+) -> DbResult<Option<RequestFacts>> {
+    let request = request.to_string();
+    db.read(move |conn| {
+        let request = request.clone();
+        Box::pin(async move {
+            let cohort = text(
+                conn,
+                "SELECT cohort_id FROM requests WHERE id=?1",
+                params![request],
+            )
+            .await?
+            .ok_or_else(|| error("request not found"))?;
+            facts_conn(conn, &cohort, Some(version)).await
+        })
+    })
+    .await
+}
+
 pub async fn get_request(db: &LocalDb, request: &str) -> DbResult<Option<OperatorRequest>> {
     let request_owned = request.to_string();
 
@@ -784,25 +823,35 @@ pub async fn withdraw_request(
         get_conn(conn,request).await?.ok_or_else(||error("request missing"))
     }) }).await
 }
+/// Publish a facts version for an open request at `revision`. A version equal
+/// to the latest in document, unavailability, revision and schema is not
+/// written, and neither is its change event: the core decides materiality,
+/// and this is the last guard against byte-identical writes. Returns the
+/// latest version either way.
 pub async fn refresh_facts(
     db: &LocalDb,
     request: &str,
     revision: i64,
     schema_version: u32,
     document: Value,
+    unavailable: Option<String>,
     now: i64,
 ) -> DbResult<RequestFacts> {
     let request_owned = request.to_string();
 
     db.exclusive(move |conn| {
         let document=document.clone();
+        let unavailable=unavailable.clone();
         let request=request_owned.clone(); Box::pin(async move {let request=request.as_str();
             let r=get_conn(conn,request).await?.ok_or_else(||error("request not found"))?;
             if r.state!=RequestState::Open||r.revision!=revision {return Err(error("stale request card revision"));}
+            if let Some(latest)=r.facts.as_ref().filter(|f| f.document==document && f.unavailable==unavailable && f.revision==revision && f.schema_version==schema_version) {
+                return Ok(latest.clone());
+            }
             let version=r.facts.map_or(1,|f|f.version+1);
-            let f=RequestFacts {version,schema_version,revision,observed_at:now,document};
-            conn.execute("INSERT INTO request_facts(cohort_id,version,revision,schema_version,observed_at,document_json) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![r.cohort_id,version,revision,i64::from(schema_version),now,encode(&f.document)?]).await?;
+            let f=RequestFacts {version,schema_version,revision,observed_at:now,document,unavailable};
+            conn.execute("INSERT INTO request_facts(cohort_id,version,revision,schema_version,observed_at,document_json,unavailable_reason) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![r.cohort_id,version,revision,i64::from(schema_version),now,encode(&f.document)?,f.unavailable.clone()]).await?;
             changed(conn,request,Told::Nobody,now).await?;
             Ok(f)
         })
@@ -2510,6 +2559,7 @@ mod tests {
             r.revision,
             1,
             json!({"candidate":"a".repeat(40)}),
+            None,
             2,
         )
         .await
@@ -2528,6 +2578,8 @@ mod tests {
             target_identity: r.target_identity,
             binding: ActBinding::fresh(&ActDigest::of("request", |e| e.field("id", request))),
             facts_version: f.version,
+            shown_facts_version: None,
+            rebound: vec![],
             revision: r.revision,
             candidate_commit: Some("a".repeat(40)),
             base_commit: Some("b".repeat(40)),
@@ -2632,6 +2684,7 @@ mod tests {
             fresh.revision,
             1,
             json!({"new":true}),
+            None,
             5,
         )
         .await
@@ -2639,6 +2692,42 @@ mod tests {
         assert!(accept_request(&db, &fresh).await.is_err());
         fresh.facts_version += 1;
         assert!(accept_request(&db, &fresh).await.is_ok());
+    }
+    #[tokio::test]
+    async fn an_identical_refresh_writes_no_version_and_no_change_event() {
+        let db = db().await;
+        let filed = file_request(&db, &input(RequestKind::Rebuild, "a", None), 1)
+            .await
+            .unwrap();
+        let id = &filed.request.id;
+        let revision = filed.request.revision;
+        let publish = |unavailable: Option<&str>, now: i64| {
+            refresh_facts(
+                &db,
+                id,
+                revision,
+                1,
+                json!({"n":1}),
+                unavailable.map(str::to_string),
+                now,
+            )
+        };
+        let first = publish(None, 2).await.unwrap();
+        let outbox = pending_outbox(&db, 1000).await.unwrap().len();
+        let again = publish(None, 3).await.unwrap();
+        assert_eq!(again, first, "the latest version is returned unwritten");
+        assert_eq!(pending_outbox(&db, 1000).await.unwrap().len(), outbox);
+        let gone = publish(Some("offline"), 4).await.unwrap();
+        assert_eq!(gone.version, first.version + 1);
+        assert_eq!(gone.unavailable.as_deref(), Some("offline"));
+        assert_eq!(
+            get_facts_version(&db, id, first.version).await.unwrap(),
+            Some(first)
+        );
+        assert_eq!(
+            get_request(&db, id).await.unwrap().unwrap().facts,
+            Some(gone)
+        );
     }
     #[tokio::test]
     async fn claim_compares_every_frozen_field_and_rejects_duplicate_and_replay() {
@@ -2989,6 +3078,7 @@ mod tests {
                 unaccepted.request.revision,
                 1,
                 json!({"n":n}),
+                None,
                 n,
             )
             .await
@@ -4501,13 +4591,15 @@ mod tests {
             .iter()
             .find(|m| m.name() == "drop_bump_version_requests")
             .unwrap();
-        // The store this drives reads the columns a later migration added to
-        // request_requesters; 0511 only deletes that table's rows, so they
-        // survive it.
+        // The store this drives reads the columns later migrations added to
+        // request_requesters and request_facts; 0511 only deletes rows, so
+        // they survive it.
         let prior = TURSO_MIGRATIONS
             .iter()
             .filter(|m| {
-                m.version() < migration.version() || m.name() == "request_outcome_reaches_its_filer"
+                m.version() < migration.version()
+                    || m.name() == "request_outcome_reaches_its_filer"
+                    || m.name() == "request_facts_unavailable"
             })
             .copied()
             .collect::<Vec<_>>();

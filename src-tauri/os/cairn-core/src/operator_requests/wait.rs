@@ -875,6 +875,8 @@ pub mod testing {
                 &super::super::registry::act_digest(RequestKind::FencedCommand, None, None),
             ),
             facts_version: 1,
+            shown_facts_version: None,
+            rebound: vec![],
             revision: 1,
             candidate_commit: None,
             base_commit: None,

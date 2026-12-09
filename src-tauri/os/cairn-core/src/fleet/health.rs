@@ -225,11 +225,24 @@ impl Fleet {
         }
         let scratches_changed = advertisement.node_scratches != entry.advertisement.node_scratches;
         let replicas = scratches_changed.then(|| advertisement.node_scratches.clone());
+        // A run-request card prints the credential floor this measures, and
+        // is unavailable while the link is stale: a beat that brings a stale
+        // link back on the same connection is the only event that says so.
+        let containment_changed =
+            advertisement.capabilities.containment != entry.advertisement.capabilities.containment;
+        let was_stale = executor_link_status(entry, unix_time_ms()) == ExecutorHealthStatus::Stale;
         entry.advertisement = Arc::new(advertisement);
         entry.last_progress_unix_ms = unix_time_ms();
         update(entry);
+        let recovered = was_stale
+            && executor_link_status(entry, unix_time_ms()) == ExecutorHealthStatus::Online;
         self.observe_shared_memory(entry, super::host_memory::elapsed_ms());
         drop(connections);
+        if containment_changed || recovered {
+            crate::operator_requests::republish::signal(
+                crate::operator_requests::republish::FactsInput::Executor(executor_id.to_owned()),
+            );
+        }
         if let Some(replicas) = replicas {
             self.emit_node_scratch_event(NodeScratchEvent::Advertised {
                 executor_id: executor_id.to_owned(),

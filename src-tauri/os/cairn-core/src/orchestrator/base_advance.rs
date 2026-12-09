@@ -3246,6 +3246,15 @@ async fn reconcile_store_default_bookmark_with_budget(
     match reconciled {
         Ok(outcome) => {
             log::debug!("{ctx}: default bookmark `{branch}` reconcile: {outcome:?}");
+            // A rebuild card names main's tip as its candidate. Every path
+            // that moves the default bookmark comes through here, and this is
+            // after the move, so the recomputation reads the new tip however
+            // long the fetch and import before it took.
+            crate::operator_requests::republish::signal(
+                crate::operator_requests::republish::FactsInput::ProjectMain(
+                    project_id.to_string(),
+                ),
+            );
             Ok(())
         }
         Err(error) => {
@@ -7006,6 +7015,15 @@ mod tests {
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("production reconcile reached the injected fetch stall");
+        let main_moved = || {
+            crate::operator_requests::republish::signalled().contains(
+                &crate::operator_requests::republish::FactsInput::ProjectMain("proj-1".into()),
+            )
+        };
+        assert!(
+            !main_moved(),
+            "rebuild cards are not recomputed while the fetch holds the old tip"
+        );
 
         let store = crate::jj::project_store_dir(&orch.config_dir, Path::new("/repo"));
         orch.acquire_jj_store_lock_with_timeout(
@@ -7021,6 +7039,7 @@ mod tests {
         // `/repo` is not a real repository, so the import after the fetch
         // fails; what this test owns is that the fetch held no store lock.
         let _ = reconcile.await.unwrap();
+        assert!(!main_moved(), "a bookmark that never moved signals nothing");
     }
 
     /// THE REGRESSION. A merge lands on origin with NOTHING else in flight, which
@@ -7110,6 +7129,12 @@ mod tests {
         .await
         .unwrap();
 
+        assert!(
+            crate::operator_requests::republish::signalled().contains(
+                &crate::operator_requests::republish::FactsInput::ProjectMain("proj-jj".into()),
+            ),
+            "rebuild cards are recomputed once the bookmark has moved"
+        );
         assert_eq!(
             crate::jj::bookmark_commit(&jj, &store, "main").as_deref(),
             Some(landed.as_str()),

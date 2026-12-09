@@ -2844,6 +2844,7 @@ impl Orchestrator {
             tracing::error!(%error, "rebuild adapter registration failed");
         }
         crate::operator_requests::delivery::spawn(self.clone());
+        crate::operator_requests::republish::spawn(self.clone());
         crate::orchestrator::wakes::conditions::install_evaluator(self.clone());
         crate::orchestrator::inference_control::spawn_deployment_control(self.clone());
         crate::fleet::models::spawn(self.clone());

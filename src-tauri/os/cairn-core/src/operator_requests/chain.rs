@@ -18,7 +18,7 @@ use cairn_db::storage::requests as store;
 use serde_json::json;
 
 use super::registry::{self, ActorFacts, RequestConsumer};
-use super::{consumer, now, refresh_facts_for};
+use super::{consumer, now, publish};
 use crate::orchestrator::Orchestrator;
 
 /// What a chain past its window says. The chained request stays open, so the
@@ -201,9 +201,12 @@ async fn accept_child(
             request.state.as_str()
         )));
     }
-    refresh_facts_for(orch, &request, adapter.as_ref())
+    let published = publish(orch, &request, adapter.as_ref())
         .await
         .map_err(Stop::Refuse)?;
+    if let Some(why) = published.unavailable {
+        return Err(Stop::Refuse(why));
+    }
     let request = store::get_request(db, child)
         .await
         .map_err(read)?
@@ -257,6 +260,8 @@ async fn accept_child(
             None,
         )),
         facts_version: shown.version,
+        shown_facts_version: None,
+        rebound: vec![],
         revision: request.revision,
         candidate_commit: Some(chain.commit.clone()),
         base_commit: facts.base_commit.clone(),

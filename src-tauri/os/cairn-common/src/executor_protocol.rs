@@ -7348,6 +7348,12 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8629 does not move the number. The runner now tells its operator
+/// request worker when an executor attaches, detaches or reports a changed
+/// containment measurement, and when the drain set is published, so run-request
+/// cards republish their facts. It only observes frames and fields every
+/// executor already sends; nothing it sends an executor changes.
+///
 /// cairn/8620 does not move the number. The runner now judges whether a
 /// completion was built from nothing by its command class as well: only a
 /// Rust compile is held to `BuildJobProcesses::speaks_for_a_typical_job`, so a

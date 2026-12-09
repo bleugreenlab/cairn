@@ -307,7 +307,7 @@ async fn file(orch: &Orchestrator) -> OperatorRequest {
 
 async fn accept(orch: &Orchestrator, request: &OperatorRequest) -> Result<OperatorRequest, String> {
     let (principal, appearance) = operator();
-    requests::accept(
+    let outcome = requests::accept(
         orch,
         &request.id,
         request.revision,
@@ -315,7 +315,13 @@ async fn accept(orch: &Orchestrator, request: &OperatorRequest) -> Result<Operat
         &principal,
         &appearance,
     )
-    .await
+    .await?;
+    match outcome {
+        cairn_common::requests::AcceptOutcome::Accepted { request } => Ok(request),
+        cairn_common::requests::AcceptOutcome::Changed { summary, .. } => {
+            Err(format!("changed: {summary}"))
+        }
+    }
 }
 
 async fn get(orch: &Orchestrator, id: &str) -> OperatorRequest {

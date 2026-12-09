@@ -2669,6 +2669,9 @@ impl Fleet {
     /// A machine's link was made. It has no room until it announces; what
     /// each waiting entry needs there is worked out now.
     pub(super) fn dispatcher_attached(&self, executor_id: &str, generation: u64) {
+        crate::operator_requests::republish::signal(
+            crate::operator_requests::republish::FactsInput::Executor(executor_id.to_string()),
+        );
         {
             let connections = self.lock_connections();
             let facts = connections
@@ -2703,6 +2706,9 @@ impl Fleet {
         generation: u64,
         released_offers: &[String],
     ) {
+        crate::operator_requests::republish::signal(
+            crate::operator_requests::republish::FactsInput::Executor(executor_id.to_string()),
+        );
         let connections = self.lock_connections();
         let mut placing = self.lock_placing();
         if placing.core.generation(executor_id) == Some(generation) {

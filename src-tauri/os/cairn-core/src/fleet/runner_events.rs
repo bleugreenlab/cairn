@@ -92,10 +92,16 @@ pub enum RunnerEventKind {
     /// One retention evictor pass: its line as the cause, and its end, rows,
     /// duration and per-rule rows, bytes and write times as the detail.
     RetentionPass,
+    /// An operator's press on a request card was answered `changed`: the
+    /// detail names the request, its kind and the fields that moved.
+    OperatorRequestAcceptChanged,
+    /// An operator's press on a request card was refused; the cause is the
+    /// refusal shown.
+    OperatorRequestAcceptRefused,
 }
 
 impl RunnerEventKind {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::RunnerStarted,
         Self::RunnerHandoff,
         Self::RuntimeStall,
@@ -114,6 +120,8 @@ impl RunnerEventKind {
         Self::JournalGap,
         Self::MemoryEvidenceUnreadable,
         Self::RetentionPass,
+        Self::OperatorRequestAcceptChanged,
+        Self::OperatorRequestAcceptRefused,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -136,6 +144,8 @@ impl RunnerEventKind {
             Self::JournalGap => "journal_gap",
             Self::MemoryEvidenceUnreadable => "memory_evidence_unreadable",
             Self::RetentionPass => "retention_pass",
+            Self::OperatorRequestAcceptChanged => "operator_request_accept_changed",
+            Self::OperatorRequestAcceptRefused => "operator_request_accept_refused",
         }
     }
 }
