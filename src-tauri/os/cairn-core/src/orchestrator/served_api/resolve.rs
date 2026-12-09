@@ -18,7 +18,7 @@ use cairn_inference::served::ServedModel;
 use cairn_models::interface::relay::RelayDoor;
 use cairn_models::interface::{ambiguous, Catalog, CatalogOffer, SelectedOffer};
 
-use super::{relays_to, LOCAL_PROVIDER};
+use super::{door_relays_to, LOCAL_PROVIDER};
 
 /// The names bgllm answered to and the upstream slug each stood for
 /// (`deploy/bgllm.toml`). Kept only so a client still sending one is told the
@@ -119,7 +119,9 @@ pub fn resolve(
     catalog: &Catalog,
     may_use: impl Fn(&str) -> bool,
 ) -> Result<Resolved, ServedRefusal> {
-    resolve_relaying(name, door, served, catalog, may_use, relays_to)
+    resolve_relaying(name, door, served, catalog, may_use, |provider| {
+        door_relays_to(door, provider)
+    })
 }
 
 fn resolve_relaying(
@@ -150,6 +152,17 @@ fn resolve_relaying(
     let mut admitted = |offer: &CatalogOffer| -> Option<SelectedOffer> {
         let provider = catalog.provider(&offer.provider)?;
         match provider.admit(&offer.model, verb) {
+            Ok(served) if !door.answered_over(served.wire) => {
+                refusals.push(format!(
+                    "'{}' on {} answers {} over {}, not {}",
+                    offer.model,
+                    offer.provider,
+                    verb.as_str(),
+                    served.wire.as_str(),
+                    door.wire().as_str()
+                ));
+                None
+            }
             Ok(served) => Some(SelectedOffer {
                 provider: offer.provider.clone(),
                 model: offer.model.clone(),
@@ -219,6 +232,7 @@ mod tests {
         claude_models, descriptor, DiscoveredModel, Modalities, Modality, ProviderModelCatalog,
         ServedVerb, Verb, Wire,
     };
+    use cairn_models::types::decision::MeasuredBy;
 
     fn discovered(id: &str, slug: Option<&str>, embed: bool) -> DiscoveredModel {
         let mut model = claude_models().remove(0);
@@ -553,6 +567,63 @@ mod tests {
         ));
         assert!(matches!(
             resolve(DSV4, RelayDoor::Embeddings, &lab_served(), &lab(), |_| true),
+            Err(ServedRefusal::Unserved { .. })
+        ));
+    }
+
+    fn deciding(id: &str, wire: Wire, measured_by: MeasuredBy) -> DiscoveredModel {
+        let mut model = discovered(id, None, false);
+        model.serves = Some(vec![ServedVerb {
+            verb: Verb::Decide { measured_by },
+            wire,
+        }]);
+        model
+    }
+
+    #[test]
+    fn system_one_reaches_only_local_deployments_that_decide_over_it() {
+        const JEV: &str = "openjev/OpenJev-1.1";
+        const QWEN: &str = "Qwen/Qwen3-8B";
+        const REMOTE_JEV: &str = "typesafe/jev-1.1";
+        let catalog = Catalog {
+            providers: vec![
+                provider(
+                    LOCAL_PROVIDER,
+                    vec![
+                        deciding(JEV, Wire::SystemOne, MeasuredBy::Native),
+                        deciding(QWEN, Wire::OpenAiChatCompletions, MeasuredBy::Logprobs),
+                    ],
+                ),
+                provider(
+                    "openrouter",
+                    vec![deciding(REMOTE_JEV, Wire::SystemOne, MeasuredBy::Native)],
+                ),
+            ],
+        };
+        let decide = |name: &str| resolve(name, RelayDoor::SystemOne, &[], &catalog, |_| true);
+
+        let jev = decide(&format!("inference/{JEV}")).unwrap();
+        assert_eq!(jev.offer.provider, LOCAL_PROVIDER);
+        assert_eq!(jev.offer.served.wire, Wire::SystemOne);
+        assert_eq!(decide(JEV).unwrap().offer.model, JEV);
+
+        match decide(QWEN) {
+            Err(ServedRefusal::Unserved { detail, .. }) => assert!(
+                detail.contains("answers decide over openai-chat, not systemone"),
+                "{detail}"
+            ),
+            other => panic!("a logprobs decider must not take a System One body: {other:?}"),
+        }
+        // A remote decision offer is not relayed, even to a granted client.
+        assert_eq!(
+            decide(REMOTE_JEV),
+            Err(ServedRefusal::NotFound {
+                model: REMOTE_JEV.into()
+            })
+        );
+        // A decide-only model is not a chat model.
+        assert!(matches!(
+            resolve(JEV, RelayDoor::ChatCompletions, &[], &catalog, |_| true),
             Err(ServedRefusal::Unserved { .. })
         ));
     }

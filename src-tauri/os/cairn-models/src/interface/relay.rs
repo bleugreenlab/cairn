@@ -1,6 +1,6 @@
-//! The facet's relay door: an outside client's OpenAI-compatible request sent
-//! to the provider that serves its model, with the provider's bytes returned
-//! unchanged.
+//! The facet's relay door: an outside client's OpenAI-compatible or System One
+//! request sent to the provider that serves its model, with the provider's
+//! bytes returned unchanged.
 //!
 //! The other verbs build their own bodies and read typed replies. A relay does
 //! neither, because an outside client sends the whole OpenAI surface (tools,
@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 
 pub use crate::relay::RelayBody;
 
-/// Which OpenAI-compatible endpoint a client called.
+/// Which endpoint a client called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RelayDoor {
     ChatCompletions,
@@ -27,16 +27,20 @@ pub enum RelayDoor {
     Completions,
     Responses,
     Embeddings,
+    /// TypeSafe's System One decision endpoint, which a decision server such
+    /// as oMLX answers beside its OpenAI routes.
+    SystemOne,
 }
 
 impl RelayDoor {
-    /// The path below the provider's OpenAI base URL (the URL ending `/v1`).
+    /// The path below the provider's base URL (the URL ending `/v1`).
     pub fn path(self) -> &'static str {
         match self {
             Self::ChatCompletions => "chat/completions",
             Self::Completions => "completions",
             Self::Responses => "responses",
             Self::Embeddings => "embeddings",
+            Self::SystemOne => "systemone",
         }
     }
 
@@ -44,6 +48,7 @@ impl RelayDoor {
     pub fn verb(self) -> VerbKind {
         match self {
             Self::Embeddings => VerbKind::Embed,
+            Self::SystemOne => VerbKind::Decide,
             _ => VerbKind::Complete,
         }
     }
@@ -54,7 +59,25 @@ impl RelayDoor {
             Self::ChatCompletions | Self::Completions => Wire::OpenAiChatCompletions,
             Self::Responses => Wire::OpenAiResponses,
             Self::Embeddings => Wire::OpenAiEmbeddings,
+            Self::SystemOne => Wire::SystemOne,
         }
+    }
+
+    /// Whether an offer that serves the door's verb over `wire` can answer
+    /// it. The OpenAI doors take any such offer, since every provider they
+    /// relay to speaks OpenAI's API whatever wire its offer names; a System
+    /// One body means nothing to a server that decides over chat logprobs.
+    pub fn answered_over(self, wire: Wire) -> bool {
+        match self {
+            Self::SystemOne => wire == Wire::SystemOne,
+            _ => true,
+        }
+    }
+
+    /// Whether the door's reply is always one whole body, so a client asking
+    /// for a stream is refused.
+    pub fn answers_whole(self) -> bool {
+        matches!(self, Self::Embeddings | Self::SystemOne)
     }
 
     /// The name usage rows and logs use.
@@ -64,6 +87,7 @@ impl RelayDoor {
             Self::Completions => "completions",
             Self::Responses => "responses",
             Self::Embeddings => "embeddings",
+            Self::SystemOne => "systemone",
         }
     }
 
@@ -73,9 +97,23 @@ impl RelayDoor {
             Self::Completions,
             Self::Responses,
             Self::Embeddings,
+            Self::SystemOne,
         ]
         .into_iter()
         .find(|candidate| candidate.as_str() == door)
+    }
+
+    /// Why a stream cannot be asked of a door that [answers whole](Self::answers_whole).
+    pub fn whole_only_refusal(self) -> String {
+        match self {
+            Self::Embeddings => {
+                "embeddings are answered whole; a stream cannot be asked for".to_string()
+            }
+            door => format!(
+                "/v1/{} is answered whole; a stream cannot be asked for",
+                door.path()
+            ),
+        }
     }
 
     /// Whether a streamed reply is read for usage chunk by chunk, with
@@ -213,10 +251,8 @@ pub fn prepare_body(
     mut body: Map<String, Value>,
 ) -> Result<PreparedBody, RelayError> {
     let stream = body.get("stream").and_then(Value::as_bool) == Some(true);
-    if stream && door == RelayDoor::Embeddings {
-        return Err(RelayError::InvalidRequest(
-            "embeddings are answered whole; a stream cannot be asked for".into(),
-        ));
+    if stream && door.answers_whole() {
+        return Err(RelayError::InvalidRequest(door.whole_only_refusal()));
     }
     body.insert("model".into(), Value::String(sent_model.to_string()));
     let mut strip_usage_chunk = false;
@@ -302,11 +338,13 @@ mod tests {
     }
 
     #[test]
-    fn an_embeddings_stream_is_refused() {
-        let body = object(serde_json::json!({"model": "m", "stream": true}));
-        assert!(matches!(
-            prepare_body(RelayDoor::Embeddings, "m", body),
-            Err(RelayError::InvalidRequest(_))
-        ));
+    fn a_stream_is_refused_on_a_door_answered_whole() {
+        for door in [RelayDoor::Embeddings, RelayDoor::SystemOne] {
+            let body = object(serde_json::json!({"model": "m", "stream": true}));
+            assert!(matches!(
+                prepare_body(door, "m", body),
+                Err(RelayError::InvalidRequest(_))
+            ));
+        }
     }
 }

@@ -1,5 +1,6 @@
-//! Cairn's served OpenAI-compatible API: the facet's second door (tenet 963),
-//! for clients outside Cairn on the local network.
+//! Cairn's served OpenAI-compatible API, with TypeSafe's System One decision
+//! route beside it: the facet's second door (tenet 963), for clients outside
+//! Cairn on the local network.
 //!
 //! A client authenticates with its own key ([`clients`]) and names a model by
 //! its real name (tenet 1336), never one of Cairn's tiers ([`resolve`]). A
@@ -27,6 +28,7 @@ pub use serve::{serve_blocking, ServedAnswer, ServedError, ServedEvent, ServedRe
 use std::collections::BTreeSet;
 
 use cairn_db::storage::served_api::ServedApiClient;
+use cairn_models::interface::relay::RelayDoor;
 use cairn_models::interface::{ModelScope, Models};
 
 use crate::orchestrator::Orchestrator;
@@ -98,4 +100,12 @@ pub const REMOTE_PROVIDER: &str = crate::backends::openrouter::OPENROUTER_BACKEN
 /// together with a way to grant it.
 pub fn relays_to(provider: &str) -> bool {
     provider == LOCAL_PROVIDER || provider == REMOTE_PROVIDER
+}
+
+/// Whether requests through `door` are relayed to `provider`. System One goes
+/// only to Cairn's own deployments: OpenRouter answers decisions at a base of
+/// its own rather than below its OpenAI API, and no grant covers a remote
+/// decision provider.
+pub fn door_relays_to(door: RelayDoor, provider: &str) -> bool {
+    relays_to(provider) && (door != RelayDoor::SystemOne || provider == LOCAL_PROVIDER)
 }

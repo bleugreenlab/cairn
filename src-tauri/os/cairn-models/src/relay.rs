@@ -217,12 +217,12 @@ impl RelayBody {
     }
 }
 
-/// The provider's usage object in the neutral shape. Responses name their
-/// counts `input_tokens`/`output_tokens`; chat, completions and embeddings use
-/// OpenAI's `prompt_tokens`/`completion_tokens`.
+/// The provider's usage object in the neutral shape. Responses and System One
+/// name their counts `input_tokens`/`output_tokens`; chat, completions and
+/// embeddings use OpenAI's `prompt_tokens`/`completion_tokens`.
 fn turn_usage(door: RelayDoor, usage: &Value) -> TurnUsage {
     let cost = usage.get("cost").and_then(Value::as_f64);
-    if door == RelayDoor::Responses {
+    if matches!(door, RelayDoor::Responses | RelayDoor::SystemOne) {
         return serde_json::from_value::<ResponsesUsage>(usage.clone())
             .unwrap_or_default()
             .into_turn_usage(cost);
