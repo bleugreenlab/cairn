@@ -8,6 +8,7 @@ use crate::mcp::diff::PatchEnvelopeFileChange;
 use crate::mcp::file_targets::{
     did_you_mean_block, normalize_change_target, resolve_change_target, resolve_logical_file_target,
 };
+use crate::mcp::text_match;
 use crate::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use crate::orchestrator::Orchestrator;
 use crate::storage::RowExt;
@@ -718,26 +719,47 @@ pub(super) struct RecordFileChange {
     pub(super) deletions: i32,
 }
 
-/// Build a helpful message when a literal (non-wildcard) `old_string` is not
-/// found. Detects a malformed/unescaped wildcard marker and suggests collapsing
-/// a shared-prefix/suffix edit with `~~*~~`.
-pub(crate) fn literal_not_found_diagnostic(old: &str, new: &str) -> String {
-    let mut msg = String::from("old_string not found; make sure the text matches exactly.");
-
-    // A tilde run that isn't a valid `~~*~~` marker is almost always a typo.
-    if old.contains("~~") && !old.contains(crate::mcp::wildcard::WILDCARD_TOKEN) {
-        msg.push_str(
-            "\nThat `~~` looks like a wildcard marker — use `~~*~~` to punch a hole between two anchors, or escape a literal with `\\~~*~~`.",
-        );
-    } else if let Some((prefix, suffix)) = shared_affixes(old, new) {
-        msg.push_str(&format!(
-            "\nold_string and new_string share a head (`{}`) and tail (`{}`) — you can collapse the differing middle with `~~*~~`, keeping just the shared head and tail as anchors.",
-            truncate_for_hint(prefix),
-            truncate_for_hint(suffix),
-        ));
+/// Add to a file patch's old_string miss that an earlier item of the same
+/// write edited the text away, when old_string is in the file as it stood at
+/// the write's start. A non-atomic write prepares each item against the text
+/// its predecessors left, so only the caller holding the write's starting
+/// snapshot can tell.
+pub(super) fn note_text_edited_away(
+    batch: &[IndexedChange<'_>],
+    batch_start: &LogicalSnapshot,
+    allow_escape: bool,
+    failure: &mut IndexedFailure,
+) {
+    if !failure.failure.error.starts_with(text_match::NOT_FOUND) {
+        return;
     }
-
-    msg
+    let Some(change) = batch
+        .iter()
+        .find(|change| change.index == failure.failure.index)
+    else {
+        return;
+    };
+    let Some(old) = change
+        .item
+        .payload
+        .as_ref()
+        .and_then(|payload| payload.get("old_string"))
+        .and_then(|old| old.as_str())
+    else {
+        return;
+    };
+    if crate::mcp::wildcard::parse_wildcard(old).is_some() {
+        return;
+    }
+    let old = crate::mcp::wildcard::unescape_literal(old);
+    let Ok(target) = normalize_change_target(&change.item.target, allow_escape) else {
+        return;
+    };
+    if snapshot_text(batch_start, &target).is_some_and(|text| text.contains(old.as_str())) {
+        failure.failure.error.push_str(
+            "\nold_string is in the file as it stood before this write: an earlier change in the same write edited it away.",
+        );
+    }
 }
 
 const MAX_AMBIGUOUS_MATCH_EXCERPTS: usize = 10;
@@ -959,63 +981,6 @@ fn diagnostic_line_excerpt(
     };
 
     DiagnosticLineExcerpt { text, focus_marker }
-}
-
-/// Shorten a hint fragment so diagnostics stay readable.
-fn truncate_for_hint(s: &str) -> String {
-    const MAX: usize = 40;
-    let first_line = s.lines().next().unwrap_or("");
-    if first_line.chars().count() > MAX {
-        let truncated: String = first_line.chars().take(MAX).collect();
-        format!("{truncated}…")
-    } else if first_line.len() < s.len() {
-        format!("{first_line}…")
-    } else {
-        first_line.to_string()
-    }
-}
-
-/// If `old` and `new` share a nontrivial common prefix and suffix with a
-/// differing middle, return the shared prefix and suffix (a replace-the-middle
-/// edit that a wildcard could express more robustly).
-fn shared_affixes<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> {
-    if old == new {
-        return None;
-    }
-
-    // Common prefix (char-aligned).
-    let mut prefix_end = 0;
-    for (a, b) in old.char_indices().zip(new.char_indices()) {
-        let ((oi, oc), (_, nc)) = (a, b);
-        if oc != nc {
-            break;
-        }
-        prefix_end = oi + oc.len_utf8();
-    }
-
-    // Common suffix (char-aligned), not overlapping the prefix on either side.
-    let mut suffix_len = 0;
-    let old_rest = &old[prefix_end..];
-    let new_rest = &new[prefix_end..];
-    for (oc, nc) in old_rest.chars().rev().zip(new_rest.chars().rev()) {
-        if oc != nc {
-            break;
-        }
-        suffix_len += oc.len_utf8();
-    }
-
-    let prefix = &old[..prefix_end];
-    let suffix = &old[old.len() - suffix_len..];
-
-    // Require a meaningful shared head and tail, and an actually-differing middle.
-    let nontrivial = prefix.trim().len() >= 4 && suffix.trim().len() >= 4;
-    let differing_middle =
-        prefix_end < old.len() - suffix_len || prefix_end < new.len() - suffix_len;
-    if nontrivial && differing_middle {
-        Some((prefix, suffix))
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -1564,7 +1529,11 @@ pub(super) fn prepare_file_changes_with_snapshot(
                             return Err(build_failure(
                                 change.index,
                                 item,
-                                literal_not_found_diagnostic(&literal_old, new),
+                                text_match::not_found(
+                                    &literal_old,
+                                    new,
+                                    &[text_match::Searched::whole(&content)],
+                                ),
                             ));
                         } else if matches > 1 && !replace_all {
                             return Err(build_failure(

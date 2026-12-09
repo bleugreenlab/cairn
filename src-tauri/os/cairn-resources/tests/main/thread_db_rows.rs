@@ -278,6 +278,34 @@ async fn a_text_edit_without_field_lands_in_the_one_column_containing_old_string
         "{absent}"
     );
 
+    // A near miss names the column holding the nearest text and where it differs.
+    let near = write(
+        &fixture,
+        &row,
+        "patch",
+        Some(json!({ "old_string": "Ship the fixes", "new_string": "x" })),
+    )
+    .await;
+    assert!(
+        near.contains(
+            "No lines of `current_intent` agree with old_string; the most similar is line 1, which first differs at column 13:"
+        ),
+        "{near}"
+    );
+    let spaced = write(
+        &fixture,
+        &row,
+        "patch",
+        Some(json!({ "old_string": "Ship the fix.  Shared note.", "new_string": "x" })),
+    )
+    .await;
+    assert!(
+        spaced.contains(
+            "It matches line 1 of `current_intent` if whitespace is ignored: the spacing within line 1 differs."
+        ),
+        "{spaced}"
+    );
+
     // Neither refusal changed the row.
     let after = common::read_resource(&fixture.orch, format!("{row}?format=json")).await;
     assert_eq!(json_document(&after)["row"], json_document(&read)["row"]);

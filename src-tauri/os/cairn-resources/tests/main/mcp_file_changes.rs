@@ -2231,6 +2231,53 @@ async fn a_preview_whose_tool_use_never_lands_is_a_plain_success_without_apply_u
     assert!(!repo.logical_exists("late.rs"));
 }
 
+/// A missed file patch says what the file holds instead of old_string: a
+/// whitespace-only difference is located and named (and not applied), and text
+/// an earlier item of the same write edited away is reported as such.
+#[tokio::test]
+async fn a_missed_file_patch_says_what_the_file_holds_instead() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    repo.write("lib.rs", "fn main() {\n\tlet total = 1;\n}\n");
+
+    let report = repo
+        .change_report(json!({
+            "changes": [{ "target": "file:lib.rs", "mode": "patch", "payload": {
+                "old_string": "    let total = 1;", "new_string": "    let total = 2;" } }],
+            "commit_msg": "spaces for tabs"
+        }))
+        .await;
+    let error = report["failures"][0]["error"].as_str().unwrap_or_default();
+    assert!(
+        error.starts_with("old_string not found; make sure the text matches exactly.\nIt matches line 2 if whitespace is ignored: the target indents with tabs; old_string uses spaces."),
+        "{report:?}"
+    );
+    assert_eq!(repo.read("lib.rs"), "fn main() {\n\tlet total = 1;\n}\n");
+
+    let report = repo
+        .change_report(json!({
+            "changes": [
+                { "target": "file:lib.rs", "mode": "patch", "payload": {
+                    "old_string": "let total = 1;", "new_string": "let sum = 1;" } },
+                { "target": "file:lib.rs", "mode": "patch", "payload": {
+                    "old_string": "\tlet total = 1;\n}", "new_string": "\tlet total = 3;\n}" } }
+            ],
+            "commit_msg": "two edits of one line"
+        }))
+        .await;
+    let error = report["failures"][0]["error"].as_str().unwrap_or_default();
+    assert!(
+        error.starts_with("old_string not found; make sure the text matches exactly.\nThe nearest text is lines 2–3; it first differs from old_string at line 2, column 6:"),
+        "{report:?}"
+    );
+    assert!(
+        error.ends_with("old_string is in the file as it stood before this write: an earlier change in the same write edited it away."),
+        "{report:?}"
+    );
+}
+
 #[tokio::test]
 async fn change_atomic_true_preserves_file_group_fail_fast() {
     let Some(repo) = ChangeTestRepo::try_new().await else {

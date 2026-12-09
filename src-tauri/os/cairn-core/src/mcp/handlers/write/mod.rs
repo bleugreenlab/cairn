@@ -289,6 +289,32 @@ fn apply_file_changes<'a>(
     logical_snapshot: &mut logical_snapshot::LogicalSnapshot,
     effects: &file_mutations::ItemFileEffects,
 ) -> Vec<Result<FileBatchSuccess, Box<IndexedFailure>>> {
+    let batch_start = logical_snapshot.clone();
+    let mut results = apply_file_changes_from(
+        request,
+        batch,
+        allow_escape,
+        atomic,
+        logical_snapshot,
+        effects,
+    );
+    for failure in results
+        .iter_mut()
+        .filter_map(|result| result.as_mut().err())
+    {
+        file_mutations::note_text_edited_away(batch, &batch_start, allow_escape, failure);
+    }
+    results
+}
+
+fn apply_file_changes_from<'a>(
+    request: &McpCallbackRequest,
+    batch: &'a [IndexedChange<'a>],
+    allow_escape: bool,
+    atomic: bool,
+    logical_snapshot: &mut logical_snapshot::LogicalSnapshot,
+    effects: &file_mutations::ItemFileEffects,
+) -> Vec<Result<FileBatchSuccess, Box<IndexedFailure>>> {
     if atomic {
         let result =
             apply_logical_file_batch(request, batch, allow_escape, logical_snapshot, effects);

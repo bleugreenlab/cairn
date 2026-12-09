@@ -4,12 +4,14 @@
 //! Each caller decides WHICH text the edit applies to (an artifact field, a
 //! recipe's YAML source, an issue's description or title); this module owns the
 //! operation itself, so every target matches, refuses and explains a miss or an
-//! ambiguous match the same way. When the caller names no field and the target
+//! ambiguous match the same way; a miss is explained by
+//! [`crate::mcp::text_match`], which file patches share. When the caller names no field and the target
 //! has several, [`TextReplacement::apply_where_found`] is the one rule that
 //! chooses among them.
 
 use cairn_common::adjustment::Adjustment;
 
+use crate::mcp::text_match::{self, Searched};
 use crate::mcp::wildcard;
 
 /// What a [`FieldSearch`]'s candidates are called in its reply.
@@ -173,12 +175,11 @@ impl<'a> TextReplacement<'a> {
 
         let literal_old = wildcard::unescape_literal(self.old);
         if !current.contains(literal_old.as_str()) {
-            return Err(
-                crate::mcp::handlers::write::file_mutations::literal_not_found_diagnostic(
-                    &literal_old,
-                    self.new,
-                ),
-            );
+            return Err(text_match::not_found(
+                &literal_old,
+                self.new,
+                &[Searched::whole(current)],
+            ));
         }
 
         let matches = current.matches(literal_old.as_str()).count();
@@ -297,10 +298,19 @@ impl<'a> TextReplacement<'a> {
     fn matched_nowhere(&self, search: &FieldSearch<'_>) -> String {
         let noun = search.noun.as_str();
         let mut message = match wildcard::parse_wildcard(self.old) {
-            None => crate::mcp::handlers::write::file_mutations::literal_not_found_diagnostic(
-                &wildcard::unescape_literal(self.old),
-                self.new,
-            ),
+            None => {
+                let texts: Vec<Searched<'_>> = search
+                    .texts
+                    .iter()
+                    .filter_map(|(name, text)| {
+                        Some(Searched {
+                            name: Some(name),
+                            text: (*text)?,
+                        })
+                    })
+                    .collect();
+                text_match::not_found(&wildcard::unescape_literal(self.old), self.new, &texts)
+            }
             Some(anchors) => {
                 let head = anchors[0].trim_end();
                 let partial: Vec<String> = search
