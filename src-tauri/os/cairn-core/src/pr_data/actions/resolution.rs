@@ -3629,6 +3629,7 @@ mod tests {
                     } else {
                         PrNodeResolution::Merge
                     },
+                    HoldWait::Wait,
                 )
                 .await
                 .unwrap();
@@ -3658,6 +3659,7 @@ mod tests {
                 } else {
                     PrNodeResolution::Merge
                 },
+                HoldWait::Wait,
             )
             .await
             .unwrap();
