@@ -74,6 +74,8 @@ pub enum RunnerEventKind {
     RunnerHandoff,
     RuntimeStall,
     RuntimeRecovered,
+    DatabaseWriteStalled,
+    DatabaseWriteRecovered,
     ExecutorAttached,
     ExecutorReachProbed,
     ExecutorAttachRefused,
@@ -101,11 +103,13 @@ pub enum RunnerEventKind {
 }
 
 impl RunnerEventKind {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::RunnerStarted,
         Self::RunnerHandoff,
         Self::RuntimeStall,
         Self::RuntimeRecovered,
+        Self::DatabaseWriteStalled,
+        Self::DatabaseWriteRecovered,
         Self::ExecutorAttached,
         Self::ExecutorReachProbed,
         Self::ExecutorAttachRefused,
@@ -130,6 +134,8 @@ impl RunnerEventKind {
             Self::RunnerHandoff => "runner_handoff",
             Self::RuntimeStall => "runtime_stall",
             Self::RuntimeRecovered => "runtime_recovered",
+            Self::DatabaseWriteStalled => "database_write_stalled",
+            Self::DatabaseWriteRecovered => "database_write_recovered",
             Self::ExecutorAttached => "executor_attached",
             Self::ExecutorReachProbed => "executor_reach_probed",
             Self::ExecutorAttachRefused => "executor_attach_refused",
@@ -708,7 +714,22 @@ struct Writer {
 }
 
 impl Writer {
-    fn run(mut self, receiver: Receiver<Message>, initial: Vec<RunnerEvent>) {
+    fn run(mut self, receiver: Receiver<Message>, mut initial: Vec<RunnerEvent>) {
+        // Read before queued transitions or retention can hide the previous
+        // incarnation's last edge. Keep all startup I/O off the runner runtime.
+        match self.runtime.block_on(database_write_restart_recovery(
+            &self.db,
+            &self.runner_incarnation,
+            initial
+                .first()
+                .map_or_else(super::unix_time_ms, |event| event.occurred_at_ms),
+        )) {
+            Ok(Some(recovery)) => initial.insert(1.min(initial.len()), recovery),
+            Ok(None) => {}
+            Err(error) => self.note_error(format!(
+                "database write restart reconciliation failed: {error}"
+            )),
+        }
         self.write(initial, Vec::new());
         self.sweep();
         let mut last_sweep = Instant::now();
@@ -897,6 +918,54 @@ impl Writer {
     }
 }
 
+/// The last persisted edge defines whether a stall is still open. Ordering by
+/// id breaks same-millisecond ties in the same way as journal readers.
+async fn database_write_restart_recovery(
+    db: &LocalDb,
+    runner_incarnation: &str,
+    now: u64,
+) -> DbResult<Option<RunnerEvent>> {
+    let latest = db
+        .query_opt(
+            "SELECT kind, runner_incarnation, id, occurred_at_ms, detail_json FROM runner_events
+             WHERE kind IN ('database_write_stalled', 'database_write_recovered')
+             ORDER BY occurred_at_ms DESC, id DESC LIMIT 1",
+            (),
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.text(1)?,
+                    row.text(2)?,
+                    row.i64(3)?,
+                    row.text(4)?,
+                ))
+            },
+        )
+        .await?;
+    let Some((kind, previous_incarnation, stall_id, stalled_at_ms, detail)) = latest else {
+        return Ok(None);
+    };
+    if kind != RunnerEventKind::DatabaseWriteStalled.as_str()
+        || previous_incarnation == runner_incarnation
+    {
+        return Ok(None);
+    }
+    let detail: Value = serde_json::from_str(&detail)
+        .map_err(|error| crate::storage::DbError::internal(error.to_string()))?;
+    Ok(Some(
+        RunnerEvent::new(RunnerEventKind::DatabaseWriteRecovered)
+            .at(now)
+            .cause("runner restarted")
+            .detail(json!({
+                "restarted": true,
+                "stall_event_id": stall_id,
+                "stalled_event_write_started_at_ms": detail.get("journal_write_started_at_ms"),
+                "previous_runner_incarnation": previous_incarnation,
+                "stalled_for_ms": now.saturating_sub(stalled_at_ms.max(0) as u64),
+            })),
+    ))
+}
+
 #[derive(Clone)]
 struct EventRow {
     id: String,
@@ -937,7 +1006,11 @@ async fn insert_events(
                     "INSERT INTO runner_events(
                          id, runner_incarnation, kind, occurred_at_ms,
                          executor_id, generation, cause, detail_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                         CASE WHEN ?3 IN ('database_write_stalled', 'database_write_recovered')
+                           THEN json_set(?8, '$.journal_write_started_at_ms', ?9)
+                           ELSE ?8
+                         END)",
                     (
                         row.id.as_str(),
                         incarnation.as_str(),
@@ -947,6 +1020,10 @@ async fn insert_events(
                         row.generation,
                         row.cause.as_deref(),
                         row.detail_json.as_str(),
+                        // Inside the write closure: a queued row has acquired
+                        // its pooled slot, rather than merely been detected.
+                        // A lower bound only: INSERT and COMMIT have not finished.
+                        super::unix_time_ms() as i64,
                     ),
                 )
                 .await?;
@@ -1822,6 +1899,168 @@ mod tests {
         assert!(events.recent().is_empty());
         assert_eq!(events.journal_state().last_error, None);
         assert!(events.attach_journal(db, "runner-1").is_err());
+    }
+
+    #[test]
+    fn database_write_stall_is_paired_once_across_restarts() {
+        let runtime = runtime();
+        let db = test_db(&runtime, "database_write_restart.db");
+        let first = RunnerEvents::default();
+        first.attach_journal(db.clone(), "boot-1").unwrap();
+        first.record(RunnerEvent::new(RunnerEventKind::DatabaseWriteStalled));
+        assert!(first.flush(Duration::from_secs(10)));
+        assert!(runtime
+            .block_on(database_write_restart_recovery(
+                &db,
+                "boot-1",
+                crate::fleet::unix_time_ms()
+            ))
+            .unwrap()
+            .is_none());
+        let stall = stored(&runtime, &db)
+            .into_iter()
+            .find(|row| row.0 == "database_write_stalled")
+            .unwrap();
+        assert!(stall.3["journal_write_started_at_ms"].as_u64().is_some());
+        let restarted = RunnerEvents::default();
+        restarted.attach_journal(db.clone(), "boot-2").unwrap();
+        assert!(restarted.flush(Duration::from_secs(10)));
+        let again = RunnerEvents::default();
+        again.attach_journal(db.clone(), "boot-3").unwrap();
+        assert!(again.flush(Duration::from_secs(10)));
+        let rows = runtime
+            .block_on(db.query_all(
+                "SELECT runner_incarnation, cause, detail_json FROM runner_events
+             WHERE kind = 'database_write_recovered'",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+            ))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "boot-2");
+        assert_eq!(rows[0].1, "runner restarted");
+        let detail: Value = serde_json::from_str(&rows[0].2).unwrap();
+        assert_eq!(detail["restarted"], true);
+        assert_eq!(detail["previous_runner_incarnation"], "boot-1");
+        assert_eq!(
+            detail["stalled_event_write_started_at_ms"],
+            stall.3["journal_write_started_at_ms"]
+        );
+        assert!(
+            detail["journal_write_started_at_ms"].as_u64().unwrap()
+                >= stall.3["journal_write_started_at_ms"].as_u64().unwrap()
+        );
+    }
+
+    #[test]
+    fn database_write_paired_stall_is_unchanged_at_startup() {
+        let runtime = runtime();
+        let db = test_db(&runtime, "database_write_paired.db");
+        let first = RunnerEvents::default();
+        first.attach_journal(db.clone(), "boot-1").unwrap();
+        first.record(RunnerEvent::new(RunnerEventKind::DatabaseWriteStalled));
+        first.record(RunnerEvent::new(RunnerEventKind::DatabaseWriteRecovered));
+        assert!(first.flush(Duration::from_secs(10)));
+        let before = stored(&runtime, &db);
+        let restarted = RunnerEvents::default();
+        restarted.attach_journal(db.clone(), "boot-2").unwrap();
+        assert!(restarted.flush(Duration::from_secs(10)));
+        let after: Vec<_> = stored(&runtime, &db)
+            .into_iter()
+            .filter(|row| row.0.starts_with("database_write_"))
+            .collect();
+        let before: Vec<_> = before
+            .into_iter()
+            .filter(|row| row.0.starts_with("database_write_"))
+            .collect();
+        assert_eq!(after, before);
+        assert_eq!(after.len(), 2);
+
+        assert_eq!(RunnerEventKind::ALL.len(), 22);
+        assert!(RunnerEventKind::ALL.contains(&RunnerEventKind::DatabaseWriteStalled));
+        assert!(RunnerEventKind::ALL.contains(&RunnerEventKind::DatabaseWriteRecovered));
+    }
+
+    #[test]
+    fn database_write_restart_orders_equal_time_edges_by_id() {
+        let runtime = runtime();
+        let db = test_db(&runtime, "database_write_equal_time.db");
+        for (id, kind) in [
+            ("edge-1", "database_write_stalled"),
+            ("edge-2", "database_write_recovered"),
+        ] {
+            runtime
+                .block_on(db.execute(
+                    "INSERT INTO runner_events
+                 (id, runner_incarnation, kind, occurred_at_ms, detail_json)
+                 VALUES (?1, 'previous', ?2, 100, '{}')",
+                    (id, kind),
+                ))
+                .unwrap();
+        }
+        assert!(runtime
+            .block_on(database_write_restart_recovery(&db, "next", 200))
+            .unwrap()
+            .is_none());
+        runtime
+            .block_on(db.execute(
+                "INSERT INTO runner_events
+             (id, runner_incarnation, kind, occurred_at_ms, detail_json)
+             VALUES ('edge-3', 'previous', 'database_write_stalled', 100, '{}')",
+                (),
+            ))
+            .unwrap();
+        let recovery = runtime
+            .block_on(database_write_restart_recovery(&db, "next", 200))
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovery.detail["stall_event_id"], "edge-3");
+        assert_eq!(recovery.detail["stalled_for_ms"], 100);
+    }
+
+    #[test]
+    fn database_write_restart_precedes_preattach_stall_and_retention() {
+        let runtime = runtime();
+        let db = test_db(&runtime, "database_write_startup_order.db");
+        // Deliberately beyond retention: startup must inspect before sweeping.
+        runtime
+            .block_on(insert_events(
+                &db,
+                "previous",
+                &[RunnerEvent::new(RunnerEventKind::DatabaseWriteStalled).at(1)],
+            ))
+            .unwrap();
+        let events = RunnerEvents::default();
+        // Explicit time makes this ordering independent of wall-clock resolution.
+        events.record(
+            RunnerEvent::new(RunnerEventKind::DatabaseWriteStalled).at(events.inner.created_at_ms),
+        );
+        events.attach_journal(db.clone(), "current").unwrap();
+        assert!(events.flush(Duration::from_secs(10)));
+        let edges = runtime
+            .block_on(db.query_all(
+                "SELECT kind, occurred_at_ms, detail_json FROM runner_events
+             WHERE kind IN ('database_write_stalled', 'database_write_recovered')
+             ORDER BY occurred_at_ms, id",
+                (),
+                |row| Ok((row.text(0)?, row.i64(1)?, row.text(2)?)),
+            ))
+            .unwrap();
+        assert_eq!(edges.len(), 2, "{edges:?}");
+        assert_eq!(edges[0].0, "database_write_recovered");
+        assert_eq!(edges[1].0, "database_write_stalled");
+        assert_eq!(edges[0].1, events.inner.created_at_ms as i64);
+        let detail: Value = serde_json::from_str(&edges[0].2).unwrap();
+        assert_eq!(detail["restarted"], true);
+        let next = runtime
+            .block_on(database_write_restart_recovery(
+                &db,
+                "next",
+                events.inner.created_at_ms + 1,
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.detail["previous_runner_incarnation"], "current");
     }
 
     #[test]

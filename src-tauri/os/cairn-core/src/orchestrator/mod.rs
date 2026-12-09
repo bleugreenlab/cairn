@@ -729,6 +729,8 @@ impl OrchestratorBuilder {
         // the incarnation's first: that row is where this process's connection
         // generations begin, which is what makes them joinable at all.
         let runner_incarnation = format!("runner-{}", crate::fleet::unix_time_ms());
+        // Its writer also pairs any previous incarnation's unclosed database
+        // write stall before processing this process's queued transitions.
         fleet.attach_runner_event_journal(self.db.local.clone(), runner_incarnation.clone());
         // The execution queue explains its own bindings durably, keyed by this
         // process. Entries a previous incarnation left open are closed rather

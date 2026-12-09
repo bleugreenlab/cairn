@@ -6469,6 +6469,7 @@ pub(crate) fn render_runner_events(
     journal: &cairn_core::internal::fleet::runner_events::JournalState,
     executor_name: impl Fn(&str) -> String,
     captured_at_unix_ms: u64,
+    write_path_reason: Option<&str>,
 ) -> String {
     use cairn_core::internal::fleet::runner_events::{
         RECENT_EVENTS_SHOWN, RETENTION_MS, RETENTION_ROWS,
@@ -6479,6 +6480,9 @@ pub(crate) fn render_runner_events(
             .unwrap_or_else(|| "an unknown time".to_string())
     };
     let mut out = String::from("\n## Runner events (last hour)\n\n");
+    if let Some(reason) = write_path_reason {
+        out.push_str(&format!("Database writes: degraded: {reason}\n\n"));
+    }
     let window = match window {
         Ok(window) => window,
         Err(error) => {
@@ -10010,8 +10014,13 @@ pub(crate) mod tests {
             oldest_retained_ms: Some(300_000),
             last_gap: Some(gap),
         };
-        let rendered =
-            render_runner_events(&Ok(window), &attached_journal(), executor_name, CAPTURED_AT);
+        let rendered = render_runner_events(
+            &Ok(window),
+            &attached_journal(),
+            executor_name,
+            CAPTURED_AT,
+            None,
+        );
         assert!(rendered.contains("executor_detached fedora gen 5: read executor message failed: Connection reset by peer; 3 check lanes ended on this generation"), "{rendered}");
         assert!(
             rendered.contains("last gap pruned_age, 12 rows, "),
@@ -10030,7 +10039,8 @@ pub(crate) mod tests {
             dropped: 7,
             last_error: Some("runner event journal write failed: disk full".into()),
         };
-        let rendered = render_runner_events(&Ok(window), &journal, executor_name, CAPTURED_AT);
+        let rendered =
+            render_runner_events(&Ok(window), &journal, executor_name, CAPTURED_AT, None);
         assert!(
             rendered.contains("Journal writer: runner event journal write failed: disk full."),
             "{rendered}"
@@ -10044,7 +10054,11 @@ pub(crate) mod tests {
             &attached_journal(),
             executor_name,
             CAPTURED_AT,
+            Some("database writes stuck: pooled write held 61 s"),
         );
+        assert!(rendered.starts_with(
+            "\n## Runner events (last hour)\n\nDatabase writes: degraded: database writes stuck:"
+        ));
         assert!(rendered.contains(
             "Unavailable: could not read the runner event journal (no such table: runner_events)."
         ));

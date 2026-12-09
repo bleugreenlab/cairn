@@ -4538,6 +4538,12 @@ mod tests {
             hold_the_only_write_slot, until, waiting_from,
         };
         let (mut orch, snapshot) = empty_lane_fixture("lane-floor-handback.db", roomy_gc()).await;
+        // The transaction counter also counts this fixture's startup journal
+        // insert and retention sweep, not just admission claims.
+        assert!(orch
+            .fleet
+            .runner_events()
+            .flush(std::time::Duration::from_secs(10)));
         orch.measure_pipe_floor_for_test();
         queue_launch(&orch, &snapshot, 1, "starting").await;
         let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));

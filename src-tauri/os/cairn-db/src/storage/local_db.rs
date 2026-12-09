@@ -403,6 +403,7 @@ struct HolderShared {
     /// `query` whose [`TrackedRows`] are still alive. What tells a connection
     /// that is executing apart from one parked between statements.
     in_flight: AtomicUsize,
+    commit_pending_since: Mutex<Option<Instant>>,
     /// Set by [`TrackedConnection::exempt_from_plan_audit`] for the rest of
     /// this call.
     plan_audit_exempt: AtomicBool,
@@ -464,6 +465,7 @@ impl Holder {
                 handle: None,
             }),
             in_flight: AtomicUsize::new(0),
+            commit_pending_since: Mutex::new(None),
             plan_audit_exempt: AtomicBool::new(false),
             ad_hoc,
             maintenance,
@@ -1180,7 +1182,16 @@ impl LocalDb {
     /// once-per-holder bookkeeping alone, which [`Self::overdue_holders`] and
     /// [`Self::overdue_write_waiters`] both advance.
     pub fn write_path(&self) -> WritePathSnapshot {
-        let now = Instant::now();
+        self.write_path_at(Instant::now())
+    }
+
+    /// Inject the observation clock without changing holder or waiter state.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn write_path_at_for_test(&self, now: Instant) -> WritePathSnapshot {
+        self.write_path_at(now)
+    }
+
+    fn write_path_at(&self, now: Instant) -> WritePathSnapshot {
         let (oldest_pooled_write, pooled_writes_held, pooled_writes_waiting, oldest_waiter_age) = {
             let state = self.gate.lock();
             let mut held = 0;
@@ -1199,6 +1210,13 @@ impl LocalDb {
                 caller: live.caller,
                 statement: live.holder.statement(),
                 age: now.saturating_duration_since(live.since),
+                in_watched_commit: live
+                    .holder
+                    .0
+                    .commit_pending_since
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some(),
             });
             let oldest_waiter_age = state
                 .waiting
@@ -2749,6 +2767,8 @@ pub struct HeldPooledWrite {
     /// The statement it last issued, as the gate watch names it.
     pub statement: Arc<str>,
     pub age: Duration,
+    /// Whether the holder is currently awaiting an engine commit or row step.
+    pub in_watched_commit: bool,
 }
 
 /// Why [`WritePathSnapshot::stuck`] judged the write path stuck.
@@ -2778,6 +2798,12 @@ impl std::fmt::Display for StuckReason {
 }
 
 impl WritePathSnapshot {
+    /// The operator-facing cause shared by health, events and executor state.
+    pub fn stuck_reason_sentence(&self) -> Option<String> {
+        self.stuck()
+            .map(|_| format!("database writes stuck: {}", self.describe()))
+    }
+
     /// Whether the write path is stuck, and by which bound. The one
     /// definition: everything that reports a stuck write path asks this.
     pub fn stuck(&self) -> Option<StuckReason> {
@@ -4444,6 +4470,30 @@ fn watched_commit<T>(
     watched_commit_parts(commit, &slot.holder, &slot.gate)
 }
 
+struct PendingCommit<'a>(&'a Holder);
+
+impl<'a> PendingCommit<'a> {
+    fn new(holder: &'a Holder) -> Self {
+        *holder
+            .0
+            .commit_pending_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        Self(holder)
+    }
+}
+
+impl Drop for PendingCommit<'_> {
+    fn drop(&mut self) {
+        *self
+            .0
+             .0
+            .commit_pending_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
 fn watched_commit_parts<'s, T>(
     commit: impl Future<Output = turso::Result<T>>,
     holder: &'s Holder,
@@ -4453,6 +4503,7 @@ fn watched_commit_parts<'s, T>(
     // timer state off-frame so each caller carries only a pointer, including
     // in unoptimized builds where Box::pin alone leaves construction inline.
     off_frame(move || async move {
+        let _pending = PendingCommit::new(holder);
         let bounds = CommitWatchBounds::PRODUCTION;
         let (result, watch) = watch_commit(commit, bounds, |pending, repolls| {
             log::info!(
@@ -6544,6 +6595,58 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn watched_commit_snapshot_clears_on_completion_and_cancellation() {
+        let db = Arc::new(test_db().await.unwrap());
+        let observed = db.clone();
+        db.write(move |conn| {
+            let db = observed.clone();
+            Box::pin(async move {
+                assert!(
+                    !db.write_path()
+                        .oldest_pooled_write
+                        .unwrap()
+                        .in_watched_commit
+                );
+                let pending = watched_commit_parts(
+                    std::future::pending::<turso::Result<()>>(),
+                    &conn.slot.holder,
+                    &conn.slot.gate,
+                );
+                let mut pending = Box::pin(pending);
+                assert!(
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(
+                        pending.as_mut().poll(cx).is_pending()
+                    ))
+                    .await
+                );
+                assert!(
+                    db.write_path()
+                        .oldest_pooled_write
+                        .unwrap()
+                        .in_watched_commit
+                );
+                drop(pending);
+                assert!(
+                    !db.write_path()
+                        .oldest_pooled_write
+                        .unwrap()
+                        .in_watched_commit
+                );
+                watched_commit_parts(async { Ok(()) }, &conn.slot.holder, &conn.slot.gate).await?;
+                assert!(
+                    !db.write_path()
+                        .oldest_pooled_write
+                        .unwrap()
+                        .in_watched_commit
+                );
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    }
+
     /// The write-path snapshot names the oldest pooled write and counts the
     /// held and the waiting, without advancing the gate watch's bookkeeping:
     /// the watch still reports the same holder and waiter afterwards.
@@ -6615,6 +6718,7 @@ mod tests {
             caller: Location::caller(),
             statement: Arc::from("queue.rs:1493 INSERT"),
             age: Duration::from_secs(secs),
+            in_watched_commit: false,
         };
         let snapshot = |held: Option<u64>, waited: Option<u64>| WritePathSnapshot {
             oldest_pooled_write: held.map(holder),
