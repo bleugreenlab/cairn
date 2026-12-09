@@ -31,6 +31,17 @@ const LIST_COLUMNS: &str = "id, project_id, number, title, NULL, status, progres
     merged_at, closed_at, parent_issue_id, parent_thread_id, author_principal_json,
     appearance_snapshot_json, done_at, done_artifact_uri, done_title";
 
+/// `n` listed issues of a project (`?1`), the ids bound one per placeholder
+/// so each is one seek on the `id` key. Read through `json_each`, Turso
+/// reaches `issues` through `idx_issues_project_id` and walks the whole
+/// project, whether the list is an `IN` subquery or the outer side of a join.
+fn ids_list_sql(n: usize) -> String {
+    format!(
+        "SELECT {LIST_COLUMNS} FROM issues WHERE project_id = ? AND id IN ({})",
+        cairn_db::sql::placeholders(n)
+    )
+}
+
 /// The project an issue belongs to, for announcing a stored change to that
 /// project's readers. An issue's project never changes.
 pub(crate) async fn issue_project_conn(
@@ -733,14 +744,17 @@ pub async fn list_page(
             let mut issues = Vec::new();
             let mut older_cursor = None;
             if let IssueListQuery::Ids(ids) = &query {
-                let ids_json = serde_json::to_string(ids).map_err(|e| db_internal(e.to_string()))?;
-                let mut rows = conn.query(
-                    &format!("SELECT {LIST_COLUMNS} FROM issues WHERE project_id = ?1 AND id IN (SELECT value FROM json_each(?2)) ORDER BY number DESC"),
-                    params![project_id.as_str(), ids_json],
-                ).await?;
-                while let Some(row) = rows.next().await? {
-                    issues.push(issue_from_row(&row)?);
+                use cairn_db::turso::Value as SqlValue;
+                for chunk in ids.chunks(cairn_db::sql::IN_LIST_CHUNK) {
+                    let params = std::iter::once(SqlValue::Text(project_id.to_string()))
+                        .chain(chunk.iter().map(|id| SqlValue::Text(id.clone())))
+                        .collect::<Vec<_>>();
+                    let mut rows = conn.query(&ids_list_sql(chunk.len()), params).await?;
+                    while let Some(row) = rows.next().await? {
+                        issues.push(issue_from_row(&row)?);
+                    }
                 }
+                issues.sort_by(|a, b| b.number.cmp(&a.number));
             } else {
                 if matches!(query, IssueListQuery::Head { .. }) {
                     let mut rows = conn.query(
@@ -1622,6 +1636,22 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(page.issues.len(), 4);
+        let numbers = page.issues.iter().map(|i| i.number).collect::<Vec<_>>();
+        assert!(numbers.windows(2).all(|w| w[0] > w[1]), "{numbers:?}");
+        let plan = db
+            .query_all(
+                format!("EXPLAIN QUERY PLAN {}", ids_list_sql(2)),
+                params!["p", "f10", "u6"],
+                |row| row.text(3),
+            )
+            .await
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains("USING INDEX sqlite_autoindex_issues_1 (id=?)"),
+            "{plan}"
+        );
+        assert!(!plan.contains("idx_issues_project_id"), "{plan}");
         assert!(page.issues.iter().any(|i| i.id == "dismissed"));
         assert!(page.issues.iter().any(|i| i.id == "dismissed-finished"));
         assert!(!page.issues.iter().any(|i| i.id == "foreign"));

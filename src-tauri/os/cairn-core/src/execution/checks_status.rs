@@ -2815,6 +2815,19 @@ pub(crate) fn observation_citation(
     )
 }
 
+/// The citation columns of `n` listed observations of a project (`?1`), the
+/// ids bound one per placeholder so each is one seek on the unique `id` index.
+/// Read through `json_each`, Turso walks the project's whole ledger through
+/// `(project_id, number)` instead, which on 221k observations held the runtime
+/// for tens of seconds per call.
+fn observation_citations_sql(n: usize) -> String {
+    format!(
+        "SELECT id, check_name, commit_sha, number FROM check_result_observations
+          WHERE project_id = ? AND number IS NOT NULL AND id IN ({})",
+        cairn_db::sql::placeholders(n)
+    )
+}
+
 /// Each named observation's citation, by observation id. An id the project's
 /// ledger does not hold (or holds without a number) is absent, and an
 /// unreadable ledger answers with none: a lane line without its citation is
@@ -2828,26 +2841,26 @@ pub(crate) async fn observation_citations(
     if ids.is_empty() {
         return HashMap::new();
     }
-    let ids = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
+    use cairn_db::turso::Value as SqlValue;
     let (project_id, project_key) = (project_id.to_string(), project_key.to_string());
     db.read(|conn| {
         let (project_id, project_key, ids) = (project_id.clone(), project_key.clone(), ids.clone());
         Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT id, check_name, commit_sha, number FROM check_result_observations
-                      WHERE project_id = ?1 AND number IS NOT NULL
-                        AND id IN (SELECT value FROM json_each(?2))",
-                    cairn_db::turso::params![project_id, ids],
-                )
-                .await?;
             let mut citations = HashMap::new();
-            while let Some(row) = rows.next().await? {
-                let number = u64::try_from(row.i64(3)?).unwrap_or_default();
-                citations.insert(
-                    row.text(0)?,
-                    observation_citation(&project_key, &row.text(1)?, &row.text(2)?, number),
-                );
+            for chunk in ids.chunks(cairn_db::sql::IN_LIST_CHUNK) {
+                let params = std::iter::once(SqlValue::Text(project_id.clone()))
+                    .chain(chunk.iter().cloned().map(SqlValue::Text))
+                    .collect::<Vec<_>>();
+                let mut rows = conn
+                    .query(&observation_citations_sql(chunk.len()), params)
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    let number = u64::try_from(row.i64(3)?).unwrap_or_default();
+                    citations.insert(
+                        row.text(0)?,
+                        observation_citation(&project_key, &row.text(1)?, &row.text(2)?, number),
+                    );
+                }
             }
             Ok(citations)
         })
@@ -3631,20 +3644,43 @@ mod tests {
     use std::sync::Arc;
 
     /// A lane's citation is read from its project's own ledger: an observation
-    /// another project numbered, or one never numbered, is cited nowhere.
+    /// another project numbered, or one never numbered, is cited nowhere. The
+    /// read seeks each listed id rather than walking the project's ledger.
     #[tokio::test]
     async fn citations_name_each_numbered_observation_of_the_project_only() {
         let db = crate::storage::migrated_test_db("citations.db").await;
-        db.execute_script(
+        const COLUMNS: &str =
+            "INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,
+            check_name,input_hash,environment_fingerprint,exit_code,verdict,complete,reusable,
+            parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail) VALUES";
+        db.execute_script(&format!(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
                VALUES('p','w','P','cairn','/unused',1,1),('q','w','Q','other','/unused',1,1);
-             INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
-                 environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,result_schema_version,
-                 ran_at,duration_ms,cadence,output_tail)
-               VALUES('red','p','060f1aee6d1690b4a17493abe12558ad51027309','t','rust-tests','i','e',1,'failed',1,1,1,1,1,1,'review',''),
-                     ('foreign','q','060f1aee6d1690b4a17493abe12558ad51027309','t','rust-tests','i','e',0,'passed',1,1,1,1,1,1,'review','');",
-        )
+             {COLUMNS} ('red','p','060f1aee6d1690b4a17493abe12558ad51027309','t','rust-tests','i','e',1,'failed',1,1,1,1,1,1,'review',''),
+                     ('foreign','q','060f1aee6d1690b4a17493abe12558ad51027309','t','rust-tests','i','e',0,'passed',1,1,1,1,1,1,'review','');"
+        ))
+        .await
+        .unwrap();
+        for chunk in 0..4 {
+            let rows = (0..500)
+                .map(|i| {
+                    format!(
+                        "('o{}','p','sha','t','rust-tests','i','e',0,'passed',1,1,1,1,1,1,'review','')",
+                        chunk * 500 + i
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            db.execute_script(&format!("{COLUMNS} {rows};"))
+                .await
+                .unwrap();
+        }
+        // Only an insert that bypasses the numbering trigger leaves a NULL number.
+        db.execute_script(&format!(
+            "DROP TRIGGER check_result_observations_number;
+             {COLUMNS} ('unnumbered','p','060f1aee6d1690b4a17493abe12558ad51027309','t','rust-tests','i','e',0,'passed',1,1,1,1,1,1,'review','');"
+        ))
         .await
         .unwrap();
         let number: i64 = db
@@ -3659,7 +3695,12 @@ mod tests {
             &db,
             "p",
             "cairn",
-            vec!["red".into(), "foreign".into(), "absent".into()],
+            vec![
+                "red".into(),
+                "foreign".into(),
+                "unnumbered".into(),
+                "absent".into(),
+            ],
         )
         .await;
         assert_eq!(
@@ -3668,6 +3709,23 @@ mod tests {
                 "red".to_string(),
                 format!("[rust-tests@060f1aee6d16](cairn://p/cairn/check-observations/{number})")
             )])
+        );
+        let plan = db
+            .query_all(
+                format!("EXPLAIN QUERY PLAN {}", observation_citations_sql(3)),
+                cairn_db::turso::params!["p", "red", "foreign", "unnumbered"],
+                |row| row.text(3),
+            )
+            .await
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains("USING INDEX sqlite_autoindex_check_result_observations_1 (id=?)"),
+            "{plan}"
+        );
+        assert!(
+            !plan.contains("idx_check_result_observations_number"),
+            "{plan}"
         );
     }
 
