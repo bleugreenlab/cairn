@@ -147,13 +147,6 @@ fn emit_labels_created(orch: &Orchestrator, created: &[Label]) {
     }
 }
 
-fn created_issue_summary(ctx: &ProjectContext, issue: &Issue) -> String {
-    format!(
-        "Created issue {}/{}: \"{}\"",
-        ctx.project_key, issue.number, issue.title
-    )
-}
-
 /// Outcome of creating an issue through the resource-mutation path: the
 /// human-readable summary plus the structured identifiers UI renderers need to
 /// resolve the created issue (drag target, live-node lookup) without parsing
@@ -164,6 +157,9 @@ pub struct CreatedIssueOutcome {
     pub project_key: String,
     pub number: i32,
     pub uri: String,
+    /// The started execution's record (`StartedExecution::record`), when the
+    /// create started one.
+    pub execution: Option<serde_json::Value>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -210,20 +206,25 @@ pub async fn create_issue_in_project(
         authorship,
     )
     .await?;
-    let summary = created_issue_summary(&ctx, &issue);
+    // The filer wrote the title moments ago, so the reply names the issue by
+    // its address alone.
+    let label = format!("{}/{}", ctx.project_key, issue.number);
     let issue_id = issue.id.clone();
     let uri = cairn_uri::build_issue_uri(&ctx.project_key, issue.number);
     let project_key = ctx.project_key.clone();
     let number = issue.number;
     let executions_uri = cairn_uri::build_issue_executions_uri(&ctx.project_key, issue.number);
 
-    let summary = match execution.zip(resolution) {
+    let (summary, started) = match execution.zip(resolution) {
         // Filing without work is legitimate, but the result has to say so: a
-        // bare "Created issue" reads the same as a started child to a caller who
+        // bare "Filed" reads the same as a started child to a caller who
         // believes it sent `execution`, and the child then sits idle unnoticed.
-        None => format!(
-            "{summary} (no execution started; append {{recipe}} to {executions_uri} to start \
-             one)"
+        None => (
+            format!(
+                "Filed {label} with no execution; append {{recipe}} to {executions_uri} to start \
+                 one."
+            ),
+            None,
         ),
         // Create+start is "create then start", not one transaction: the issue is
         // already durable here. Reuse the executions-collection start path so the
@@ -231,7 +232,7 @@ pub async fn create_issue_in_project(
         // and the watcher wake are identical. If the start fails (a recipe
         // that does not load), surface an error that names the created issue
         // so the caller can retry the start instead of silently dropping it.
-        Some((spec, resolution)) => match super::executions::start_execution_from_collection(
+        Some((spec, resolution)) => match super::executions::start_execution(
             orch,
             &ctx.project_key,
             issue.number,
@@ -251,10 +252,10 @@ pub async fn create_issue_in_project(
         )
         .await
         {
-            Ok(started) => format!("{summary}\n{started}"),
+            Ok(started) => (started.filing, Some(started.record)),
             Err(error) => {
                 return Err(format!(
-                    "{summary}\nIssue created, but starting the execution failed: {error} \
+                    "Filed {label}, but starting its execution failed: {error} \
                      Append {{recipe}} to {executions_uri} to start it."
                 ))
             }
@@ -267,6 +268,7 @@ pub async fn create_issue_in_project(
         project_key,
         number,
         uri,
+        execution: started,
     })
 }
 

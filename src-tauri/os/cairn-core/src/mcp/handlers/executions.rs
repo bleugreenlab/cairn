@@ -234,6 +234,21 @@ async fn queue_standing(orch: &Orchestrator, execution_id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The queue's own state phrase for a just-filed execution (`running 4/25`,
+/// `queued 3`), when this runner's queue holds it.
+async fn queue_state(orch: &Orchestrator, execution_id: &str) -> Option<String> {
+    let state = crate::execution::queue::read(orch).await.ok()?;
+    state.item(execution_id).map(|item| item.state(None))
+}
+
+/// The filing record's coarse state, from the queue's phrase.
+fn coarse_state(phrase: &str) -> String {
+    ["running", "queued", "held"]
+        .into_iter()
+        .find(|state| phrase.starts_with(state))
+        .map_or_else(|| phrase.to_string(), str::to_string)
+}
+
 fn standing_sentence(item: &crate::execution::queue::QueueItem) -> String {
     if item.runs {
         format!(" It is {}.", item.state(None))
@@ -319,6 +334,22 @@ pub fn resolution_lines(
     lines.join("\n")
 }
 
+/// What starting an execution did, rendered for each door that starts one.
+pub struct StartedExecution {
+    /// The executions-collection reply: the launch, where it stands, and the
+    /// resolution block with the ways to change it.
+    pub account: String,
+    /// The issue-filing reply: one sentence naming the issue, its recipe and
+    /// where it stands, then only what the filer may need to act on. The
+    /// reference material the account carries lives in the affordances of
+    /// the issues collection and in the execution's own read.
+    pub filing: String,
+    /// The filing reply's `data.execution`: `{uri, recipe, state, agent,
+    /// model}`, where `agent` and `model` are the first agent step's and
+    /// `state` is the execution's at filing.
+    pub record: serde_json::Value,
+}
+
 /// Start a new execution for an issue from an append to its executions
 /// collection, returning the caller-facing account of what the launch did.
 ///
@@ -338,6 +369,35 @@ pub async fn start_execution_from_collection(
     intent: crate::execution::recipe::LaunchIntent,
     after: Vec<crate::routes::TriggerClause>,
 ) -> Result<String, String> {
+    start_execution(
+        orch,
+        project_key,
+        number,
+        filing,
+        branch_target,
+        continuity,
+        overrides,
+        intent,
+        after,
+    )
+    .await
+    .map(|started| started.account)
+}
+
+/// [`start_execution_from_collection`], answering with every rendering of
+/// what the launch did.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_execution(
+    orch: &Orchestrator,
+    project_key: &str,
+    number: i32,
+    filing: ExecutionFiling,
+    branch_target: Option<crate::models::BranchTarget>,
+    continuity: Option<crate::models::Continuity>,
+    overrides: Option<crate::models::LaunchDeltas>,
+    intent: crate::execution::recipe::LaunchIntent,
+    after: Vec<crate::routes::TriggerClause>,
+) -> Result<StartedExecution, String> {
     // Route the issue lookup to the database that OWNS the project: a team
     // project's issue rows live wholly in its synced replica (CAIRN-2181), so
     // resolving against the private DB would never find a team issue and the
@@ -447,7 +507,16 @@ pub async fn start_execution_from_collection(
                 None
             }
         };
+    let first_step = steps
+        .as_ref()
+        .ok()
+        .and_then(|steps| steps.iter().find(|step| step.agent_id.is_some()));
+    let (first_agent, first_model) = (
+        first_step.and_then(|step| step.agent_id.clone()),
+        first_step.and_then(|step| step.model()),
+    );
     let mut resolved = resolution_lines(&filing, ends, &steps, &issue_uri, seq);
+    let mut replaced_lines = Vec::new();
     for replaced in &launched.superseded_execution_ids {
         let replaced_seq = owning_db
             .query_opt_i64(
@@ -457,21 +526,79 @@ pub async fn start_execution_from_collection(
             .await
             .map_err(|error| error.to_string())?;
         if let Some(replaced_seq) = replaced_seq {
-            resolved.push_str(&format!(
-                "\nReplaced execution snapshot {issue_uri}/executions/{replaced_seq}; it cannot start or resume."
+            replaced_lines.push(format!(
+                "Replaced execution snapshot {issue_uri}/executions/{replaced_seq}; it cannot start or resume."
             ));
         }
     }
+    for line in &replaced_lines {
+        resolved.push('\n');
+        resolved.push_str(line);
+    }
     let superseded = superseded.map(|(_, seq)| seq);
+    let held = evaluation
+        .as_ref()
+        .filter(|evaluation| !evaluation.released);
+    let held_until = held
+        .filter(|evaluation| !evaluation.waiting.is_empty())
+        .map(|evaluation| format!("after {}", evaluation.waiting.join("; after ")));
     // Capture only the snapshot used by this reply, after creation-time release.
     // Held filings need the same overlap check as filings that join the queue.
-    let snapshot =
-        crate::execution::placement::filing::filed(orch, &execution.id, &project_id).await;
+    let snapshot = crate::execution::placement::filing::filed_held(
+        orch,
+        &execution.id,
+        &project_id,
+        held_until.clone(),
+    )
+    .await;
 
-    if let Some(evaluation) = evaluation
-        .as_ref()
-        .filter(|evaluation| !evaluation.released)
+    // The issue-filing reply and its record. Without a snapshot (its capture
+    // missed the shared deadline) the queue's own phrase stands in.
+    let standing = match (held, &snapshot) {
+        (Some(_), _) => Some(crate::execution::placement::filing::held_standing(
+            held_until.as_deref(),
+        )),
+        (None, Some(snapshot)) => Some(snapshot.state.clone()),
+        (None, None) => queue_state(orch, &execution.id).await,
+    };
+    let mut filing_reply = match &snapshot {
+        Some(snapshot) => format!("Filed {}", snapshot.filing_line()),
+        None => format!(
+            "Filed {key}/{number} on recipe {}{}.",
+            execution.recipe_id,
+            standing
+                .as_deref()
+                .map(|standing| format!("; it is {standing}"))
+                .unwrap_or_default()
+        ),
+    };
+    if let Some(foreclosed) = held
+        .map(|evaluation| evaluation.foreclosed.len())
+        .filter(|n| *n > 0)
     {
+        filing_reply.push_str(&format!(
+            " {foreclosed} of its gates can never be satisfied as written; the filing thread \
+             has been told."
+        ));
+    }
+    for line in &replaced_lines {
+        filing_reply.push(' ');
+        filing_reply.push_str(line);
+    }
+    let record = serde_json::json!({
+        "uri": format!("{issue_uri}/executions/{seq}"),
+        "recipe": execution.recipe_id,
+        "state": standing.as_deref().map(coarse_state),
+        "agent": first_agent,
+        "model": first_model,
+    });
+    let started = |account: String| StartedExecution {
+        account,
+        filing: filing_reply.clone(),
+        record: record.clone(),
+    };
+
+    if let Some(evaluation) = held {
         let held = held_filing_summary(
             &format!("{key}/{number} \"{title}\""),
             seq,
@@ -484,12 +611,12 @@ pub async fn start_execution_from_collection(
         let overlap = snapshot
             .map(|snapshot| format!("\n{}", snapshot.line()))
             .unwrap_or_default();
-        return Ok(format!("{held}{overlap}\n{resolved}"));
+        return Ok(started(format!("{held}{overlap}\n{resolved}")));
     }
     // Say what starting this did to the issue's lineage. Starting an ordinary
     // execution IS the supersede decision, so the result has to report it — the
     // caller does not get a second chance to notice (CAIRN-4665).
-    let standing = match superseded {
+    let lineage = match superseded {
         Some(prior) => format!(
             " It supersedes execution {}, whose nodes are fenced: they take no further turns and \
              their effects are refused.",
@@ -510,10 +637,10 @@ pub async fn start_execution_from_collection(
         Some(snapshot) => format!(" {}", snapshot.line()),
         None => queue_standing(orch, &execution.id).await,
     };
-    Ok(format!(
+    Ok(started(format!(
         "Started execution {} for {}/{} \"{}\" (recipe '{}').{}{} Watch {} for attention.\n{}",
-        seq, key, number, title, execution.recipe_id, standing, queued, issue_uri, resolved
-    ))
+        seq, key, number, title, execution.recipe_id, lineage, queued, issue_uri, resolved
+    )))
 }
 
 /// What filing a held execution reports: that it is held, what it waits on and

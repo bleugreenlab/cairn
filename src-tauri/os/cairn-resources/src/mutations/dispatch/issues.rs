@@ -148,11 +148,15 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                *applied_data = Some(serde_json::json!({
+                let mut data = serde_json::json!({
                     "projectKey": outcome.project_key,
                     "number": outcome.number,
                     "uri": outcome.uri,
-                }));
+                });
+                if let Some(execution) = &outcome.execution {
+                    data["execution"] = execution.clone();
+                }
+                *applied_data = Some(data);
                 let mut summary = outcome.summary;
                 if endorse.is_some() {
                     let result =

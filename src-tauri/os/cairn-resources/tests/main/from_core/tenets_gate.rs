@@ -379,7 +379,14 @@ async fn only_the_tenets_append_reports_a_proposed_tenet() {
     )
     .await
     .unwrap();
-    let created = created.unwrap();
+    let mut created = created.unwrap();
+    // The filing's own record is the execution it started, held on the tenet;
+    // nothing in it reports a tenet.
+    let execution = created
+        .as_object_mut()
+        .and_then(|data| data.remove("execution"))
+        .expect("the filing records its execution");
+    assert_eq!(execution["state"], "held", "{execution}");
     assert_eq!(
         created,
         json!({"projectKey": "prj", "number": 10, "uri": "cairn://p/prj/10"})

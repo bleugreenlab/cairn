@@ -82,8 +82,9 @@ const RESULT_SCAN: i64 = 400;
 
 static CREATE_TARGET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^cairn:(?://p/([^/]+)|@)/issues/?$").expect("valid regex"));
-static CREATED_SUMMARY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"Created issue ([A-Za-z0-9_.-]+)/(\d+)").expect("valid regex"));
+static CREATED_SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:Created issue|Filed) ([A-Za-z0-9_.-]+)/(\d+)").expect("valid regex")
+});
 static ISSUE_URI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^cairn://p/([^/]+)/(\d+)$").expect("valid regex"));
 

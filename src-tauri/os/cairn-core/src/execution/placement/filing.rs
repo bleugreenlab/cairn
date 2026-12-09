@@ -44,8 +44,58 @@ pub struct FilingSnapshot {
     pub overlap_pending: bool,
     #[serde(default)]
     pub overlap_pending_reason: Option<String>,
+    /// The issue as the filing reply names it: `project/number`.
+    #[serde(default)]
+    pub issue: String,
+    #[serde(default)]
+    pub recipe: String,
+    /// What a held filing waits on, from its gates' census phrases. Set by the
+    /// filing door from its creation-time evaluation, never captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_until: Option<String>,
 }
+
+/// Where a held filing stands, for the issue-filing reply.
+pub fn held_standing(held_until: Option<&str>) -> String {
+    match held_until {
+        Some(until) => format!("held until {until}"),
+        None => "held until its after: gates are satisfied".to_string(),
+    }
+}
+
 impl FilingSnapshot {
+    /// The issue-filing reply this snapshot speaks for: one sentence naming the
+    /// issue, its recipe and where it stands, then one sentence per overlap
+    /// notice, and a missing forecast only when the filer can change why
+    /// (its text would not scrub of secrets). It leads with the issue, so
+    /// within a batch each filing's provisional text is unique and resolves
+    /// to its own enriched text.
+    pub fn filing_line(&self) -> String {
+        let standing = if self.state == "held" {
+            held_standing(self.held_until.as_deref())
+        } else {
+            self.state.clone()
+        };
+        let mut line = format!(
+            "{} on recipe {}; it is {standing}.",
+            self.issue, self.recipe
+        );
+        for note in &self.overlaps {
+            line.push(' ');
+            line.push_str(&note.line());
+        }
+        if let Some(ForecastOutcome::Unavailable(unavailable)) = &self.forecast {
+            if unavailable.reason == UnavailableReason::ScrubUnavailable {
+                line.push_str(&format!(
+                    " No size forecast was made because the filing text would not scrub of \
+                     secrets ({}).",
+                    unavailable.detail
+                ));
+            }
+        }
+        line
+    }
+
     pub fn line(&self) -> String {
         let mut line = match self.queued {
             Some(n) => {
@@ -103,7 +153,7 @@ fn ordinal(n: usize) -> String {
 #[derive(Default)]
 struct Batch {
     deadline: Option<Deadline>,
-    tasks: Vec<tokio::task::JoinHandle<(String, String)>>,
+    tasks: Vec<tokio::task::JoinHandle<Vec<(String, String)>>>,
     replacements: Vec<(String, String)>,
 }
 tokio::task_local! { static BATCH: Arc<Mutex<Batch>>; }
@@ -143,8 +193,8 @@ pub async fn finish() {
     };
     let mut replacements = Vec::new();
     for task in tasks {
-        if let Ok(pair) = task.await {
-            replacements.push(pair);
+        if let Ok(pairs) = task.await {
+            replacements.extend(pairs);
         }
     }
     let _ = BATCH.try_with(|batch| {
@@ -192,11 +242,29 @@ pub async fn filed(
     execution_id: &str,
     project_id: &str,
 ) -> Option<FilingSnapshot> {
-    filed_with_capture(orch, execution_id, project_id, async {
-        capture_placement(orch, execution_id, project_id, None)
-            .await
-            .map(|(snapshot, _)| snapshot)
-    })
+    filed_held(orch, execution_id, project_id, None).await
+}
+
+/// [`filed`] for a door that knows what a held filing waits on, so both the
+/// provisional and the enriched snapshot say it.
+pub async fn filed_held(
+    orch: &Orchestrator,
+    execution_id: &str,
+    project_id: &str,
+    held_until: Option<String>,
+) -> Option<FilingSnapshot> {
+    filed_with_capture_mode(
+        orch,
+        execution_id,
+        project_id,
+        async {
+            capture_placement(orch, execution_id, project_id, None)
+                .await
+                .map(|(snapshot, _)| snapshot)
+        },
+        true,
+        held_until,
+    )
     .await
 }
 
@@ -211,17 +279,19 @@ pub(crate) async fn filed_unreported(orch: &Orchestrator, execution_id: &str, pr
                 .map(|(snapshot, _)| snapshot)
         },
         false,
+        None,
     )
     .await;
 }
 
+#[cfg(test)]
 pub(super) async fn filed_with_capture(
     orch: &Orchestrator,
     execution_id: &str,
     project_id: &str,
     initial: impl Future<Output = Result<FilingSnapshot, String>>,
 ) -> Option<FilingSnapshot> {
-    filed_with_capture_mode(orch, execution_id, project_id, initial, true).await
+    filed_with_capture_mode(orch, execution_id, project_id, initial, true, None).await
 }
 
 async fn filed_with_capture_mode(
@@ -230,6 +300,7 @@ async fn filed_with_capture_mode(
     project_id: &str,
     initial: impl Future<Output = Result<FilingSnapshot, String>>,
     has_reply: bool,
+    held_until: Option<String>,
 ) -> Option<FilingSnapshot> {
     let deadline = deadline();
     let (enqueued_tx, enqueued_rx) = tokio::sync::oneshot::channel();
@@ -249,6 +320,7 @@ async fn filed_with_capture_mode(
     });
     // Capture the ranking fact before waiting on any advisory work.
     let mut provisional = deadline.timeout(initial).await.ok()?.ok()?;
+    provisional.held_until = held_until.clone();
     let enqueue_result = deadline
         .timeout(enqueued_rx)
         .await
@@ -281,7 +353,7 @@ async fn filed_with_capture_mode(
             provisional.clone(),
         );
         let task = cairn_common::task::spawn(async move {
-            let after = deadline
+            let mut after = deadline
                 .timeout(enrich_admitted(
                     &orch,
                     &id,
@@ -294,12 +366,17 @@ async fn filed_with_capture_mode(
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_else(|| before.clone());
+            after.held_until = before.held_until.clone();
             let _ = reply_tx.send(if overlap_enqueued {
                 Ok(after.clone())
             } else {
                 Err(enqueue_reason)
             });
-            (before.line(), after.line())
+            // Each door shows one of the two renderings; both resolve.
+            vec![
+                (before.line(), after.line()),
+                (before.filing_line(), after.filing_line()),
+            ]
         });
         let _ = BATCH.try_with(|batch| {
             batch
@@ -310,7 +387,7 @@ async fn filed_with_capture_mode(
         });
         Some(provisional)
     } else {
-        let snapshot = deadline
+        let mut snapshot = deadline
             .timeout(enrich_admitted(
                 orch,
                 execution_id,
@@ -323,6 +400,7 @@ async fn filed_with_capture_mode(
             .ok()
             .and_then(Result::ok)
             .unwrap_or(provisional);
+        snapshot.held_until = held_until;
         let _ = reply_tx.send(if overlap_enqueued {
             Ok(snapshot.clone())
         } else {
@@ -719,7 +797,7 @@ async fn capture_placement(
             concat!(
                 "SELECT p.key,i.parent_thread_id,COALESCE(t.name,p.key),CASE WHEN ",
                 cairn_db::gated_unreleased_sql!(),
-                " THEN 'held' ELSE e.status END,i.number,e.seq
+                " THEN 'held' ELSE e.status END,i.number,e.seq,e.recipe_id
          FROM executions e JOIN issues i ON i.id=e.issue_id JOIN projects p ON p.id=i.project_id
          LEFT JOIN threads t ON t.id=i.parent_thread_id WHERE e.id=?1"
             ),
@@ -732,6 +810,7 @@ async fn capture_placement(
                     r.text(3)?,
                     r.i64(4)?,
                     r.i64(5)?,
+                    r.text(6)?,
                 ))
             },
         )
@@ -779,6 +858,7 @@ async fn capture_placement(
         .unwrap_or((false, None));
     let execution_uri =
         cairn_uri::build_issue_execution_uri(&facts.0, facts.4 as i32, facts.5 as i32);
+    let (issue, recipe) = (format!("{}/{}", facts.0, facts.4), facts.6);
     let mut snapshot = from_queue(
         &state,
         execution_id,
@@ -794,6 +874,8 @@ async fn capture_placement(
     snapshot.ranking_pending = pending && snapshot.queued.is_some();
     snapshot.reason = reason;
     snapshot.forecast = forecast;
+    snapshot.issue = issue;
+    snapshot.recipe = recipe;
     Ok((snapshot, placement.map(|placement| placement.id)))
 }
 fn from_queue(
@@ -843,6 +925,9 @@ fn from_queue(
         overlaps: Vec::new(),
         overlap_pending: false,
         overlap_pending_reason: None,
+        issue: String::new(),
+        recipe: String::new(),
+        held_until: None,
     }
 }
 async fn persist_snapshot(
@@ -1082,6 +1167,86 @@ mod tests {
         assert!(seated.line().starts_with("It is running 1/1"));
         assert_eq!(seated.owner_ordinal, None);
     }
+    /// The issue-filing reply is one sentence naming the issue, its recipe and
+    /// where it stands; a second appears only for what the filer may act on.
+    /// No epoch, no forecast it cannot change, no pending overlap check (a
+    /// late finding arrives as its own passive line).
+    #[test]
+    fn filing_line_is_one_sentence_unless_the_filer_has_something_to_act_on() {
+        use crate::judgment::token_forecast::contract::NotApplicableReason;
+        let state = QueueState {
+            global_cap: 1,
+            items: vec![
+                item("seat", 1, Some(QueuePlace::Seat { place: 1, of: 1 })),
+                item("line", 2, Some(QueuePlace::Line { place: 3 })),
+            ],
+        };
+        let snapshot = |id: &str| {
+            let mut snapshot = from_queue(
+                &state,
+                id,
+                &HashMap::new(),
+                "harness".into(),
+                "cairn".into(),
+                "cairn://p/cairn/8639/executions/1".into(),
+                1_796_756_693,
+            );
+            snapshot.issue = "cairn/8639".into();
+            snapshot.recipe = "build".into();
+            snapshot
+        };
+
+        let mut running = snapshot("seat");
+        running.overlap_pending = true;
+        running.forecast = Some(ForecastOutcome::not_applicable(
+            NotApplicableReason::MakerNotAnthropic,
+            "its first step's model is made by openai",
+        ));
+        assert_eq!(
+            running.filing_line(),
+            "cairn/8639 on recipe build; it is running 1/1."
+        );
+        assert_eq!(
+            snapshot("line").filing_line(),
+            "cairn/8639 on recipe build; it is queued 3."
+        );
+
+        let mut held = snapshot("absent");
+        held.state = "held".into();
+        held.held_until = Some("after cairn://p/cairn/8629 resolves (no verdict yet)".into());
+        assert_eq!(
+            held.filing_line(),
+            "cairn/8639 on recipe build; it is held until after cairn://p/cairn/8629 resolves (no verdict yet)."
+        );
+
+        let mut overlapping = snapshot("seat");
+        overlapping
+            .overlaps
+            .push(super::super::overlap::OverlapNote {
+                uri: "cairn://p/cairn/8214".into(),
+                state: "queued 3".into(),
+                result: "same".into(),
+                similarity: 0.9,
+            });
+        assert_eq!(
+            overlapping.filing_line(),
+            "cairn/8639 on recipe build; it is running 1/1. Possibly the same work as cairn://p/cairn/8214 (queued 3)."
+        );
+
+        // A forecast missing for a reason the filer can change is said.
+        let mut unscrubbed = snapshot("seat");
+        unscrubbed.forecast = Some(ForecastOutcome::unavailable(
+            UnavailableReason::ScrubUnavailable,
+            "a token-shaped value",
+        ));
+        assert!(unscrubbed
+            .filing_line()
+            .ends_with("would not scrub of secrets (a token-shaped value)."));
+        for line in [running.filing_line(), unscrubbed.filing_line()] {
+            assert!(!line.contains("1796756693"), "{line}");
+        }
+    }
+
     /// The filer copies the move hint; a raw id is the one name it can neither
     /// reconstruct nor recognise later.
     #[test]
@@ -1256,7 +1421,7 @@ mod tests {
                 let task=cairn_common::task::spawn(async move {
                     tx.send(n).unwrap();
                     release.notified().await;
-                    (format!("provisional-{n}"),format!("applied-{n}"))
+                    vec![(format!("provisional-{n}"),format!("applied-{n}"))]
                 });
                 BATCH.with(|batch|batch.lock().unwrap().tasks.push(task));
             }

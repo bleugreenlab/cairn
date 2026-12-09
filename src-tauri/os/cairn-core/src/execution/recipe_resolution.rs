@@ -672,16 +672,24 @@ pub(crate) async fn record_resolution(
     .map_err(|error| format!("Failed to record the recipe resolution: {error}"))
 }
 
-/// The execution read's `## resolution` block: the recipe line the create
-/// reply showed, who filed it, and every live edit to an agent since. Empty
-/// for an execution created before resolutions were recorded, or by the
-/// composer.
+/// The execution read's `## resolution` block: the recipe and what decided
+/// it, who filed it, what the recipe ends in, the model each agent step would
+/// pick when it was filed, and every live edit to an agent since. Empty for an
+/// execution created before resolutions were recorded, or by the composer.
+/// The issue-filing reply is one sentence, so this is where its reader finds
+/// the rest.
 pub async fn resolution_block(
     conn: &crate::storage::TrackedConnection,
     execution_id: &str,
 ) -> String {
     use crate::storage::RowExt;
-    let line = stored_resolution_line(conn, execution_id).await;
+    let line = match stored_resolution_line(conn, execution_id).await {
+        Some(line) => Some(match filed_shape(conn, execution_id).await {
+            Some(shape) => format!("{line}\n{shape}"),
+            None => line,
+        }),
+        None => None,
+    };
     let mut edits = Vec::new();
     if let Ok(mut rows) = conn
         .query(
@@ -723,6 +731,58 @@ pub async fn resolution_block(
         block.push('\n');
     }
     block
+}
+
+/// What the recipe ends in (`recipe_end_line`) and, one line per agent step,
+/// the model it would pick when the execution was filed, from the stored
+/// preview. `None` when the snapshot cannot be read.
+async fn filed_shape(
+    conn: &crate::storage::TrackedConnection,
+    execution_id: &str,
+) -> Option<String> {
+    use crate::storage::RowExt;
+    let mut rows = conn
+        .query(
+            "SELECT e.snapshot, p.key,
+                    (SELECT r.preview FROM recipe_resolutions r WHERE r.execution_id = e.id)
+               FROM executions e JOIN issues i ON i.id = e.issue_id
+               JOIN projects p ON p.id = i.project_id
+              WHERE e.id = ?1",
+            params![execution_id],
+        )
+        .await
+        .ok()?;
+    let row = rows.next().await.ok()??;
+    let snapshot = crate::config::snapshot_migrate::load(&row.opt_text(0).ok()??).ok()?;
+    let key = row.text(1).ok()?;
+    let preview: Vec<serde_json::Value> = row
+        .opt_text(2)
+        .ok()
+        .flatten()
+        .and_then(|preview| serde_json::from_str(&preview).ok())
+        .unwrap_or_default();
+    let mut lines = vec![recipe_end_line(&snapshot.recipe, &key)];
+    for step in preview {
+        let Some(node) = step.get("node").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let name = snapshot
+            .recipe
+            .nodes
+            .iter()
+            .find(|candidate| candidate.id == node)
+            .map_or(node, |candidate| candidate.name.as_str());
+        let pick = match (
+            step.get("model").and_then(serde_json::Value::as_str),
+            step.get("error").and_then(serde_json::Value::as_str),
+        ) {
+            (Some(model), _) => model.to_string(),
+            (None, Some(error)) => format!("could not launch ({error})"),
+            (None, None) => "no prediction".to_string(),
+        };
+        lines.push(format!("{name} at filing: {pick}"));
+    }
+    Some(lines.join("\n"))
 }
 
 async fn stored_resolution_line(

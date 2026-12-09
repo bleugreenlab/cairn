@@ -189,13 +189,35 @@ mod doors {
             )
             .await,
         );
-        // A creator who wanted no PR is pointed at the pack's report recipe.
         assert!(
-            filed.contains(
-                "publishes a PR · for a result with no PR, file on the pack recipe `report`"
-            ),
+            filed.starts_with("Filed prj/100 on recipe build; "),
             "{filed}"
         );
+        // A creator who wanted no PR is pointed at the pack's report recipe by
+        // the execution's own read, where the one-sentence reply sends it.
+        let request = McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: "/".to_string(),
+            run_id: Some("run-coord".to_string()),
+            tool: "read".to_string(),
+            payload: json!({}),
+            tool_use_id: None,
+            origin: None,
+        };
+        let read = cairn_resources::testing::read_cairn_resource(
+            &env.orch,
+            &request,
+            "cairn://p/prj/100/executions/1",
+        )
+        .await;
+        assert!(
+            read.contains(
+                "publishes a PR · for a result with no PR, file on the pack recipe `report`"
+            ),
+            "{read}"
+        );
+        assert!(read.contains("\nBuilder at filing: "), "{read}");
         assert_eq!(
             text(
                 &env,

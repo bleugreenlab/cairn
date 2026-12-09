@@ -63,6 +63,13 @@ async fn public_batch_filing_lines_match_applied_snapshots() {
             .expect("the reply snapshot is persisted");
         let snapshot: FilingSnapshot = serde_json::from_str(&persisted).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
+        // The issue create answers with the short rendering, the executions
+        // append with the full one; each is the resolved enriched text.
+        let line = if number == created as i32 {
+            snapshot.filing_line()
+        } else {
+            snapshot.line()
+        };
         assert!(
             parsed["applied"]
                 .as_array()
@@ -70,9 +77,8 @@ async fn public_batch_filing_lines_match_applied_snapshots() {
                 .iter()
                 .any(|item| item["summary"]
                     .as_str()
-                    .is_some_and(|summary| summary.contains(&snapshot.line()))),
-            "reply: {report}\nrecord: {}",
-            snapshot.line()
+                    .is_some_and(|summary| summary.contains(&line))),
+            "reply: {report}\nrecord: {line}"
         );
         assert_eq!(
             snapshot.queued,
@@ -89,6 +95,131 @@ async fn public_batch_filing_lines_match_applied_snapshots() {
         assert_eq!(
             snapshot.ranking_pending,
             placement.status == "provisional" && snapshot.queued.is_some()
+        );
+    }
+}
+
+/// The issue-filing door answers in one sentence plus a record: the address,
+/// the recipe and where the execution stands, never the title back.
+mod issue_filing_reply {
+    use cairn_core::internal::execution::gates::sweep::testing::{env, Env, RECIPE};
+    use serde_json::{json, Value};
+
+    const TITLE: &str = "Sharpen the frobnicator's distinctive reply wording";
+
+    async fn filed(name: &str) -> Env {
+        let env = env(name).await;
+        env.orch
+            .fleet
+            .publish_drain_projection(&cairn_config::fleet::FleetConfig::default());
+        env.db
+            .execute(
+                "UPDATE projects SET next_issue_number = 100 WHERE id = 'p'",
+                (),
+            )
+            .await
+            .unwrap();
+        env
+    }
+
+    async fn file(env: &Env, payload: Value) -> Value {
+        let report = cairn_core::internal::mcp::handlers::write::handle_write(
+            &env.orch,
+            &cairn_core::internal::mcp::types::McpCallbackRequest {
+                answer_bound_ms: None,
+                thread_id: None,
+                cwd: "/".to_string(),
+                run_id: Some("run-coord".to_string()),
+                tool: "write".to_string(),
+                payload: json!({"changes": [
+                    {"target": "cairn://p/prj/issues", "mode": "append", "payload": payload}
+                ]}),
+                tool_use_id: None,
+                origin: None,
+            },
+        )
+        .await;
+        let report: Value = serde_json::from_str(&report).unwrap_or_else(|_| panic!("{report}"));
+        assert!(
+            report["applied"][0].is_object(),
+            "nothing applied: {report}"
+        );
+        report["applied"][0].clone()
+    }
+
+    /// Sentences outside the `Adjusted:` lines, which keep their own wording.
+    fn sentences(summary: &str) -> usize {
+        summary
+            .lines()
+            .filter(|line| !line.starts_with("Adjusted:"))
+            .map(|line| {
+                line.match_indices(['.', '!', '?'])
+                    .filter(|(at, _)| matches!(line[at + 1..].chars().next(), None | Some(' ')))
+                    .count()
+            })
+            .sum()
+    }
+
+    fn assert_reply(applied: &Value, standing: &str, state: &str) -> String {
+        let summary = applied["summary"].as_str().unwrap().to_string();
+        assert!(
+            summary.starts_with(&format!(
+                "Filed prj/100 on recipe {RECIPE}; it is {standing}"
+            )),
+            "{summary}"
+        );
+        assert_eq!(sentences(&summary), 1, "{summary}");
+        assert!(!summary.contains(TITLE), "{summary}");
+        let data = &applied["data"];
+        assert_eq!(data["uri"], "cairn://p/prj/100", "{data}");
+        assert_eq!(data["number"], 100, "{data}");
+        let execution = &data["execution"];
+        assert_eq!(execution["uri"], "cairn://p/prj/100/executions/1", "{data}");
+        assert_eq!(execution["recipe"], RECIPE, "{data}");
+        assert_eq!(execution["state"], state, "{data}");
+        assert_eq!(execution["agent"], "build", "{data}");
+        assert!(execution["model"].is_string(), "{data}");
+        summary
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn started_at_once() {
+        let env = filed("filing-reply-started.db").await;
+        let applied = file(
+            &env,
+            json!({"title": TITLE, "description": "Body.", "execution": {"recipe": RECIPE}}),
+        )
+        .await;
+        assert_reply(&applied, "running ", "running");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_behind_a_gate() {
+        let env = filed("filing-reply-held.db").await;
+        let applied = file(
+            &env,
+            json!({"title": TITLE, "execution": {"recipe": RECIPE, "after": [
+                {"fact": "issue_resolution", "issue": "cairn://p/prj/1", "resolution": "merged"}
+            ]}}),
+        )
+        .await;
+        let summary = assert_reply(&applied, "held until after ", "held");
+        assert!(summary.contains("cairn://p/prj/1"), "{summary}");
+    }
+
+    /// A lifted key keeps its `Adjusted:` line, unshortened, after the reply.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn filed_with_an_adjusted_key() {
+        let env = filed("filing-reply-adjusted.db").await;
+        let applied = file(
+            &env,
+            json!({"title": TITLE, "descriptoin": "Body.", "execution": {"recipe": RECIPE}}),
+        )
+        .await;
+        let summary = assert_reply(&applied, "running ", "running");
+        assert!(
+            summary.contains("\nAdjusted: `changes[0].payload.descriptoin`"),
+            "{summary}"
         );
     }
 }

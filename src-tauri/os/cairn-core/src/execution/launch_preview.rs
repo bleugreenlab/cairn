@@ -73,7 +73,7 @@ impl StepPreview {
     }
 
     /// The model the step runs or would run.
-    fn model(&self) -> Option<String> {
+    pub(crate) fn model(&self) -> Option<String> {
         self.pin
             .as_ref()
             .map(model_ref)
