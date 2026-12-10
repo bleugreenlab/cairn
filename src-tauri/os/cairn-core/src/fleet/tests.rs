@@ -14727,6 +14727,7 @@ fn a_silent_home_within_the_grace_is_held_and_says_when_it_will_be_rebuilt() {
         kind,
         diagnostic,
         cell_outcome,
+        ..
     } = &refusal
     else {
         panic!("a home inside its grace refuses with a classified failure");

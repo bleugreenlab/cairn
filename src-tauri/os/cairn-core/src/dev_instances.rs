@@ -1253,6 +1253,7 @@ async fn run_launch_session_from(
             kind,
             diagnostic,
             cell_outcome,
+            ..
         } => {
             fail(
                 &events,
@@ -1360,6 +1361,7 @@ async fn run_launch_session_from(
             kind,
             diagnostic,
             cell_outcome,
+            ..
         } => {
             fail(
                 &events,

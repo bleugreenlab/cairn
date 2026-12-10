@@ -1498,6 +1498,7 @@ pub(crate) mod tests {
             kind,
             diagnostic: "no connected executor reports this execution environment".into(),
             cell_outcome: None,
+            contended: false,
         };
         assert!(matches!(
             process_generation(&refused(ResidencyFailureKind::Unavailable), "svc-1"),
@@ -1530,6 +1531,7 @@ pub(crate) mod tests {
                 slot_retired: false,
                 evidence: None,
             })),
+            contended: false,
         };
         assert!(matches!(
             process_generation(&guarded, "svc-1"),

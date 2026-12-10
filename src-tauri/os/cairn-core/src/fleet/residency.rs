@@ -444,6 +444,7 @@ async fn acquire_with_logging(
             kind,
             diagnostic,
             cell_outcome,
+            ..
         } => {
             // The link this failure came from is the one holding this
             // environment, which for a job placed on a remote is not the

@@ -6630,6 +6630,7 @@ mod terminal_finalize_tests {
                             kind: ResidencyFailureKind::NotFound,
                             diagnostic: "residency not found for fence".into(),
                             cell_outcome: None,
+                            contended: false,
                         }
                     }
                     ResidencyOperation::RefreshCheckout { .. }
@@ -6639,6 +6640,7 @@ mod terminal_finalize_tests {
                             kind: ResidencyFailureKind::Cleanup,
                             diagnostic: "injected refresh failure".into(),
                             cell_outcome: None,
+                            contended: false,
                         }
                     }
                     ResidencyOperation::StartProcess { process_key, .. } => match behavior {
@@ -6647,6 +6649,7 @@ mod terminal_finalize_tests {
                                 kind: ResidencyFailureKind::Process,
                                 diagnostic: "injected start failure".into(),
                                 cell_outcome: None,
+                                contended: false,
                             }
                         }
                         FakeTerminalStart::RecordRowAtStart | FakeTerminalStart::StaysRunning => {
@@ -7101,6 +7104,7 @@ mod terminal_finalize_tests {
                                 kind: ResidencyFailureKind::Process,
                                 diagnostic: "injected stop failure".into(),
                                 cell_outcome: None,
+                                contended: false,
                             }
                         } else {
                             surviving = false;
@@ -9012,6 +9016,7 @@ mod terminal_finalize_tests {
             kind,
             diagnostic: diagnostic.into(),
             cell_outcome: None,
+            contended: false,
         };
         let fence = match &operation {
             ResidencyOperation::StartProcess { fence, .. }
@@ -9681,6 +9686,7 @@ mod terminal_finalize_tests {
                     kind: ResidencyFailureKind::InvalidState,
                     diagnostic: "renewal refused".into(),
                     cell_outcome: None,
+                    contended: false,
                 },
                 "session",
                 Some(7)
@@ -11058,6 +11064,7 @@ mod terminal_finalize_tests {
             kind,
             diagnostic: "x".into(),
             cell_outcome: None,
+            contended: false,
         };
 
         let mut running = cell_holding(&fence, "sess", 7, 2, running_status());

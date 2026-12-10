@@ -582,6 +582,7 @@ fn branch_process_output_cannot_claim_an_infrastructure_failure() {
             kind,
             diagnostic: "executor unavailable: No space left on device".into(),
             cell_outcome: None,
+            contended: false,
         };
         assert_eq!(
             resident_failure_attribution(&result, Attribution::Branch),

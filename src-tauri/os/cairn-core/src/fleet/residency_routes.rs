@@ -243,10 +243,12 @@ pub(super) fn naming_earlier_refusals(
             kind,
             diagnostic,
             cell_outcome,
+            contended,
         } if !refused.is_empty() => ResidencyResult::Failed {
             kind,
             diagnostic: format!("{}. {diagnostic}", refused.join(". ")),
             cell_outcome,
+            contended,
         },
         other => other,
     }
@@ -2989,16 +2991,20 @@ impl Fleet {
             kind,
             diagnostic,
             cell_outcome,
+            contended,
         } = result
         else {
             return (result, false);
         };
-        if !placement::residency_failure_withdraws_home(&kind) {
+        // A wait out on a lock the machine shares with other work is answered
+        // differently the next time it is asked, so it withdraws nothing.
+        if contended || !placement::residency_failure_withdraws_home(&kind) {
             return (
                 ResidencyResult::Failed {
                     kind,
                     diagnostic,
                     cell_outcome,
+                    contended,
                 },
                 false,
             );
@@ -3010,6 +3016,7 @@ impl Fleet {
                     kind,
                     diagnostic: home_refusal_sentence(holder, &machine, &diagnostic),
                     cell_outcome,
+                    contended,
                 },
                 false,
             );
@@ -3047,6 +3054,7 @@ impl Fleet {
                 kind,
                 diagnostic: home_withdrawal_diagnostic(holder, &machine, &diagnostic),
                 cell_outcome,
+                contended,
             },
             true,
         )
@@ -4082,5 +4090,6 @@ pub(super) fn residency_core_failure(
         kind,
         diagnostic: diagnostic.into(),
         cell_outcome: outcome.map(Box::new),
+        contended: false,
     }
 }

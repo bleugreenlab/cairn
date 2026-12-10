@@ -11228,6 +11228,19 @@ pub struct LearnedResourceEstimate {
 /// elsewhere through the existing Release and Acquire operations. All of it is
 /// runner-side placement; no frame, field or executor obligation changes, so
 /// an older executor gets nothing wrong talking to this runner.
+///
+/// cairn/8724 does not move the number. [`ResidencyResult::Failed`] gains a
+/// defaulted `contended`: the operation changed nothing because a lock it
+/// shares with other work on the machine stayed held past its wait (so far,
+/// the Git worktree registry lock a held checkout's recovery takes), so the
+/// lease is as it was and the same request may succeed later. A base
+/// advance's terminal refresh that meets it keeps the checkout held and
+/// retries it, instead of reporting a failure nothing retries. The registry
+/// lock's timeout refusal also names every acquisition the waiter saw, in the
+/// existing diagnostic text. What a runner gets wrong talking to an older
+/// executor: nothing new; that executor omits the field, so such a refresh is
+/// reported failed and left for the next command or advance, as before. An
+/// older runner ignores the field.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 197;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -29566,6 +29579,13 @@ pub enum ResidencyResult {
             skip_serializing_if = "Option::is_none"
         )]
         cell_outcome: Option<Box<CellOutcome>>,
+        /// The operation changed nothing because a lock it shares with other
+        /// work on the machine stayed held past its wait (so far, the Git
+        /// worktree registry lock a held checkout's recovery takes). The lease
+        /// is as it was, so the same request may succeed later. An executor
+        /// that predates the field reports the same wait unmarked.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        contended: bool,
     },
     /// A [`ResidencyOperation::RefreshCheckout`] carrying
     /// `hold_for_terminal_command` that moved nothing, because a terminal in

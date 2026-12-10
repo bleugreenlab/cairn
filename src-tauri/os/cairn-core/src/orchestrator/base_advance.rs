@@ -1800,7 +1800,9 @@ pub fn mutation_boundary_hold(
 
 /// The terminal half of [`mutation_boundary_hold`], said on its own where no
 /// rebase was deferred: the branch moved, and these checkouts did not follow it
-/// because a command is running in one of their terminals.
+/// because a command is running in one of their terminals, or because their
+/// executor could not take a lock it shares with other work and a retry is
+/// pending.
 pub fn terminal_checkout_hold(holds: &[TerminalCheckoutHold]) -> Option<String> {
     if holds.is_empty() {
         return None;
@@ -1809,20 +1811,31 @@ pub fn terminal_checkout_hold(holds: &[TerminalCheckoutHold]) -> Option<String> 
         holds
             .iter()
             .map(|hold| {
-                format!(
-                    "The branch is at `{head}`, but a terminal checkout on it stays at {at}, held \
-                     by {held_by}: a base advance does not rewrite a tree under a running \
-                     command. It moves when that command ends, and the terminal's output then \
-                     says `checkout advanced`. Until then, a command sent to that terminal \
-                     aligns the checkout to the branch first, and a run batch in that job's home \
-                     moves it as the batch enters, under whatever is still running there.",
-                    head = short_commit(&hold.head),
-                    at = hold.checkout.as_deref().map_or_else(
-                        || "an earlier commit".to_string(),
-                        |at| format!("`{}`", short_commit(at))
+                let head = short_commit(&hold.head);
+                let at = hold.checkout.as_deref().map_or_else(
+                    || "an earlier commit".to_string(),
+                    |at| format!("`{}`", short_commit(at)),
+                );
+                match &hold.cause {
+                    CheckoutHoldCause::Command(held_by) => format!(
+                        "The branch is at `{head}`, but a terminal checkout on it stays at {at}, \
+                         held by {held_by}: a base advance does not rewrite a tree under a \
+                         running command. It moves when that command ends, and the terminal's \
+                         output then says `checkout advanced`. Until then, a command sent to that \
+                         terminal aligns the checkout to the branch first, and a run batch in \
+                         that job's home moves it as the batch enters, under whatever is still \
+                         running there."
                     ),
-                    held_by = hold.held_by,
-                )
+                    CheckoutHoldCause::Contended(diagnostic) => format!(
+                        "The branch is at `{head}`, but a terminal checkout on it stays at {at}: \
+                         its executor waited out a lock it shares with other work on the machine \
+                         and moved nothing ({diagnostic}). A retry is pending: Cairn tries the \
+                         refresh again, backing off to every 30 seconds, and the terminal's \
+                         output says `checkout advanced` when it moves. A command sent to that \
+                         terminal tries to align the checkout first, and a run batch in that \
+                         job's home moves it as the batch enters."
+                    ),
+                }
             })
             .collect::<Vec<_>>()
             .join(" "),
@@ -2306,9 +2319,9 @@ struct ResidencyRefresh {
     held: Vec<TerminalCheckoutHold>,
 }
 
-/// A live terminal lease whose checkout a base advance did not move, because
-/// a command is running in one of its terminals (or whether one is cannot be
-/// told). The branch moved; this checkout follows it once the command ends.
+/// A live terminal lease whose checkout a base advance did not move
+/// ([`CheckoutHoldCause`]). The branch moved; a recheck moves this checkout
+/// once what held it has passed.
 ///
 /// Held in this process only. After a restart nothing rechecks it: the
 /// checkout stays where it is until a command is delivered to one of its
@@ -2322,8 +2335,20 @@ pub struct TerminalCheckoutHold {
     pub checkout: Option<String>,
     /// The branch head it is owed.
     pub head: String,
-    /// What holds it, as a phrase: the terminals and why each does.
-    pub held_by: String,
+    pub cause: CheckoutHoldCause,
+}
+
+/// Why a base advance left a terminal checkout where it was. Either way the
+/// refresh is owed, and the recheck watcher asks for it again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckoutHoldCause {
+    /// A command is running in one of its terminals, or whether one is cannot
+    /// be told; the phrase names the terminals and why each holds it.
+    Command(String),
+    /// Its executor waited out a lock it shares with other work on the
+    /// machine and moved nothing (`ResidencyResult::Failed::contended`); the
+    /// executor's diagnostic. Passing by nature, so a retry is pending.
+    Contended(String),
 }
 
 /// One runner's held terminal checkouts, keyed by lease, and the jobs a
@@ -2391,30 +2416,41 @@ const HELD_RECHECK_FIRST: std::time::Duration = std::time::Duration::from_secs(2
 const HELD_RECHECK_CEILING: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Record `hold` for the lease `holder_key`, telling the job's owner when it
-/// starts holding, and keep one watcher rechecking the job until its holds end.
+/// starts holding or what holds it changes kind (a running command, or a
+/// pending retry), and keep one watcher rechecking the job until its holds end.
 fn hold_terminal_checkout(
     orch: &Orchestrator,
     db: &LocalDb,
     holder_key: &str,
     hold: TerminalCheckoutHold,
 ) {
-    let newly = terminal_holds(orch)
-        .insert(holder_key.to_string(), hold.clone())
-        .is_none();
-    if newly {
+    let previous = terminal_holds(orch).insert(holder_key.to_string(), hold.clone());
+    let changed = previous.is_none_or(|previous| {
+        std::mem::discriminant(&previous.cause) != std::mem::discriminant(&hold.cause)
+    });
+    if changed {
         log::info!(
-            "terminal lease {holder_key} kept at {:?} behind `{}` at {}: held by {}",
+            "terminal lease {holder_key} kept at {:?} behind `{}` at {}: {:?}",
             hold.checkout,
             hold.branch,
             hold.head,
-            hold.held_by
+            hold.cause
         );
         if let Some(run_id) = latest_run_for_job(db, &hold.job_id) {
+            // A command holding the checkout is the owner's to know about
+            // before its next compile; a pending retry needs nothing from it.
+            let (label, urgency) = match hold.cause {
+                CheckoutHoldCause::Command(_) => ("Terminal checkout held", DeliveryUrgency::Steer),
+                CheckoutHoldCause::Contended(_) => (
+                    "Terminal checkout refresh pending",
+                    DeliveryUrgency::Passive,
+                ),
+            };
             let note = format!(
-                "⏸ [Terminal checkout held] {}",
+                "⏸ [{label}] {}",
                 terminal_checkout_hold(std::slice::from_ref(&hold)).unwrap_or_default()
             );
-            if let Err(error) = queue_system_direct(orch, &run_id, &note, DeliveryUrgency::Steer) {
+            if let Err(error) = queue_system_direct(orch, &run_id, &note, urgency) {
                 log::error!(
                     "could not tell job {} its terminal checkout is held: {error}",
                     hold.job_id
@@ -2448,10 +2484,18 @@ async fn release_terminal_checkout_hold(
         crate::mcp::handlers::terminal::announce_in_terminal(orch, &session, &marker);
     }
     if let Some(run_id) = latest_run_for_job(db, &hold.job_id) {
+        let why = match hold.cause {
+            CheckoutHoldCause::Command(_) => {
+                "The command that held this job's terminal checkout has ended"
+            }
+            CheckoutHoldCause::Contended(_) => {
+                "The pending retry of this job's terminal checkout refresh got the lock it was \
+                 waiting on"
+            }
+        };
         let note = format!(
-            "[Terminal checkout advanced] The command that held this job's terminal checkout \
-             has ended, and the checkout advanced {from} -> {}, the head of `{}`. The \
-             terminal's output carries the same line.",
+            "[Terminal checkout advanced] {why}, and the checkout advanced {from} -> {}, the \
+             head of `{}`. The terminal's output carries the same line.",
             short_commit(head),
             hold.branch
         );
@@ -2535,22 +2579,31 @@ async fn announce_batch_moved_checkout(
 
 /// Recheck job `job_id`'s held terminal checkouts, backing off to
 /// [`HELD_RECHECK_CEILING`], until none is held or the runner stops. One
-/// watcher per job. Unit tests drive the recheck themselves and start none.
+/// watcher per job. A unit test starts one only for a job it drives
+/// (`tests::drive_watcher`), whose pauses end on the test's tick instead of
+/// the clock.
 fn watch_held_terminal_checkouts(orch: Orchestrator, job_id: String) {
-    if cfg!(test)
-        || !orch
-            .pty_state
-            .terminal_checkouts
-            .watches()
-            .insert(job_id.clone())
+    #[cfg(test)]
+    let Some(tick) = tests::watcher_tick(&job_id) else {
+        return;
+    };
+    if !orch
+        .pty_state
+        .terminal_checkouts
+        .watches()
+        .insert(job_id.clone())
     {
         return;
     }
     cairn_common::task::spawn(async move {
         let mut wait = HELD_RECHECK_FIRST;
         loop {
+            #[cfg(not(test))]
+            let pause = tokio::time::sleep(wait);
+            #[cfg(test)]
+            let pause = tick.notified();
             tokio::select! {
-                () = tokio::time::sleep(wait) => {}
+                () = pause => {}
                 () = orch.fleet.runner_stopped() => break,
             }
             wait = (wait * 2).min(HELD_RECHECK_CEILING);
@@ -2785,28 +2838,35 @@ async fn refresh_terminal_residencies(
                 continue;
             }
         };
-        let hold_at = |checkout: Option<String>, held_by: String| TerminalCheckoutHold {
+        let hold_at = |checkout: Option<String>, cause: CheckoutHoldCause| TerminalCheckoutHold {
             project_id: project_id.to_string(),
             branch: branch.to_string(),
             job_id: job_id.clone(),
             checkout,
             head: current_head.clone(),
-            held_by,
+            cause,
         };
         // Fail closed: an executor that cannot hold the refresh would move the
         // tree under whatever runs there, so it is sent none.
         if orch.fleet.holds_refresh_for_terminal_command(&holder) == Some(false) {
             let hold = hold_at(
                 None,
-                "its machine's executor, which predates the check for a running command, so \
-                 whether one is running there cannot be told"
-                    .into(),
+                CheckoutHoldCause::Command(
+                    "its machine's executor, which predates the check for a running command, so \
+                     whether one is running there cannot be told"
+                        .into(),
+                ),
             );
             hold_terminal_checkout(orch, &db, &residency_holder, hold.clone());
             refresh.held.push(hold);
             continue;
         }
-        let held_at = hold_at(None, String::new());
+        // Where an earlier hold saw the checkout, a later one that cannot see
+        // it still says so.
+        let known_checkout = terminal_holds(orch)
+            .get(&residency_holder)
+            .and_then(|hold| hold.checkout.clone());
+        let held_at = hold_at(known_checkout, CheckoutHoldCause::Command(String::new()));
         // Dispatch transfers ownership before the first send. Dropping the
         // observing JoinHandle (for example, after_install's timeout) cannot
         // release the home or let a newer refresh overtake this remote work.
@@ -2839,20 +2899,40 @@ async fn refresh_terminal_residencies(
             {
                 let hold = TerminalCheckoutHold {
                     checkout: Some(checkout),
-                    held_by: held_by
-                        .iter()
-                        .map(|hold| format!("terminal `{}` ({})", hold.slug, hold.reason))
-                        .collect::<Vec<_>>()
-                        .join(" and "),
+                    cause: CheckoutHoldCause::Command(
+                        held_by
+                            .iter()
+                            .map(|hold| format!("terminal `{}` ({})", hold.slug, hold.reason))
+                            .collect::<Vec<_>>()
+                            .join(" and "),
+                    ),
                     ..held_at
                 };
                 hold_terminal_checkout(&orch, &db, &residency_holder, hold.clone());
                 return LeaseRefresh::Held(hold);
             }
             if let ResidencyResult::Failed {
-                kind, diagnostic, ..
+                kind,
+                diagnostic,
+                contended,
+                ..
             } = result
             {
+                // The executor waited out a lock it shares with other work and
+                // changed nothing, so the lease is as it was and the same
+                // refresh is safe to ask again: held, the recheck watcher
+                // retries it until it moves.
+                if contended {
+                    log::warn!(
+                        "terminal lease {residency_holder} was not refreshed to {new_tip}: its executor waited out a shared lock ({diagnostic}); retrying"
+                    );
+                    let hold = TerminalCheckoutHold {
+                        cause: CheckoutHoldCause::Contended(diagnostic),
+                        ..held_at
+                    };
+                    hold_terminal_checkout(&orch, &db, &residency_holder, hold.clone());
+                    return LeaseRefresh::Held(hold);
+                }
                 if kind == cairn_common::executor_protocol::ResidencyFailureKind::Unavailable {
                     log::warn!(
                     "terminal lease {residency_holder} could not be refreshed while its executor is disconnected: {diagnostic}"
@@ -2878,9 +2958,20 @@ async fn refresh_terminal_residencies(
                     return LeaseRefresh::Settled;
                 }
                 log::error!("committed branch advance could not refresh terminal lease {residency_holder}: {diagnostic}");
+                // A failure no retry outlives ends any hold, so the recheck
+                // watcher stops asking and the owner is not told a retry is
+                // still pending.
+                let stopped = terminal_holds(&orch)
+                    .remove(&residency_holder)
+                    .is_some_and(|hold| matches!(hold.cause, CheckoutHoldCause::Contended(_)));
                 if let Some(run_id) = latest_run_for_job(&db, &job_id) {
+                    let stopped = if stopped {
+                        " Cairn has stopped retrying this refresh."
+                    } else {
+                        ""
+                    };
                     let note = format!(
-                    "⛔ BLOCKING [Terminal head reconciliation] The branch commit succeeded, but Cairn could not advance terminal lease {residency_holder} to {new_tip}. The committed branch was not rolled back. Exact executor diagnostic: {diagnostic}"
+                    "⛔ BLOCKING [Terminal head reconciliation] The branch commit succeeded, but Cairn could not advance terminal lease {residency_holder} to {new_tip}. The committed branch was not rolled back.{stopped} Exact executor diagnostic: {diagnostic}"
                 );
                     if let Err(error) =
                         queue_system_direct(&orch, &run_id, &note, DeliveryUrgency::Steer)
@@ -6426,6 +6517,25 @@ mod tests {
         .await
     }
 
+    static WATCHER_TICKS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>,
+    > = std::sync::LazyLock::new(Default::default);
+
+    /// Let `job`'s held checkouts start a real recheck watcher, each of whose
+    /// pauses ends when the returned tick is notified.
+    fn drive_watcher(job: &str) -> Arc<tokio::sync::Notify> {
+        WATCHER_TICKS
+            .lock()
+            .unwrap()
+            .entry(job.to_string())
+            .or_default()
+            .clone()
+    }
+
+    pub(super) fn watcher_tick(job: &str) -> Option<Arc<tokio::sync::Notify>> {
+        WATCHER_TICKS.lock().unwrap().get(job).cloned()
+    }
+
     pub(super) async fn pause_vacancy_after_head(job: &str) {
         let gate = VACANCY_GATES.lock().unwrap().remove(job);
         if let Some((captured, resume)) = gate {
@@ -6735,9 +6845,12 @@ mod tests {
     /// recheck that finds the terminal at its prompt moves it, writes
     /// `checkout advanced X -> Y by base advance` into the transcript and leaves
     /// the owner a note. An idle terminal is then refreshed at once and
-    /// silently, as before.
+    /// silently, as before. A refresh its executor answers `contended` (a
+    /// shared lock waited out, nothing changed) is held the same way with a
+    /// retry pending, rechecked at the same head until it moves, and a
+    /// refusal no retry outlives ends the hold so nothing retries forever.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_running_terminal_command_holds_the_refresh_until_its_prompt_returns() {
+    async fn a_held_terminal_refresh_is_rechecked_until_the_checkout_moves() {
         use super::preparation::tests::{harness_or_skip, BRANCH};
         use cairn_common::executor_protocol::{ExecutorMessage, TerminalCommandHold};
         let h = harness_or_skip!("terminal-command-hold.db");
@@ -6840,6 +6953,85 @@ mod tests {
         assert_eq!((idle.failed, idle.held.len()), (0, 0));
         assert_eq!(transcript_text(&transcript).matches("[cairn]").count(), 1);
         assert_eq!(owner_messages(&h.db, job).await.len(), 2);
+
+        let contended = || ResidencyResult::Failed {
+            kind: cairn_common::executor_protocol::ResidencyFailureKind::Persistence,
+            diagnostic: "recover missing resident checkout: registry lock held".into(),
+            cell_outcome: None,
+            contended: true,
+        };
+        let contended_holds = || {
+            terminal_checkout_holds(&h.orch, "proj-1", BRANCH)
+                .into_iter()
+                .filter(|hold| matches!(hold.cause, CheckoutHoldCause::Contended(_)))
+                .count()
+        };
+        // Contention holds the checkout instead of failing the refresh, and
+        // the owner learns once that a retry is pending. From here the job's
+        // recheck watcher runs for real, paced by `tick`.
+        let tick = drive_watcher(job);
+        let refreshing = refresh_job();
+        let (correlation_id, base_commit, _) = next_refresh(&mut executor).await;
+        assert_eq!(base_commit, head);
+        answer(correlation_id, contended());
+        let refresh = refreshing.await.unwrap();
+        assert_eq!((refresh.failed, refresh.held.len()), (0, 1));
+        assert_eq!(contended_holds(), 1);
+        assert_eq!(owner_messages(&h.db, job).await.len(), 3);
+        // The same contention on the recheck says nothing new.
+        let rechecking = refresh_job();
+        let (correlation_id, _, _) = next_refresh(&mut executor).await;
+        answer(correlation_id, contended());
+        assert_eq!(rechecking.await.unwrap().failed, 0);
+        assert_eq!(contended_holds(), 1);
+        assert_eq!(owner_messages(&h.db, job).await.len(), 3);
+        // The watcher, not the test, asks again: its next pause ends, it
+        // reissues the refresh at the committed head, and the lock free, the
+        // checkout moves and the owner hears so.
+        tick.notify_one();
+        let (correlation_id, base_commit, _) = next_refresh(&mut executor).await;
+        assert_eq!(base_commit, head, "the retry asks for the committed head");
+        answer(
+            correlation_id,
+            ResidencyResult::State { cell: cell.clone() },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while owner_messages(&h.db, job).await.len() < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the watcher's retry moves the checkout and says so");
+        assert!(terminal_checkout_holds(&h.orch, "proj-1", BRANCH).is_empty());
+        assert_eq!(
+            transcript_text(&transcript)
+                .matches(&format!("-> {} by base advance", &head[..12]))
+                .count(),
+            2
+        );
+        assert_eq!(owner_messages(&h.db, job).await.len(), 4);
+
+        // A refusal no retry outlives ends a pending retry: the hold goes, so
+        // the watcher stops asking.
+        let refreshing = refresh_job();
+        let (correlation_id, _, _) = next_refresh(&mut executor).await;
+        answer(correlation_id, contended());
+        refreshing.await.unwrap();
+        assert_eq!(contended_holds(), 1);
+        let failing = refresh_job();
+        let (correlation_id, _, _) = next_refresh(&mut executor).await;
+        answer(
+            correlation_id,
+            ResidencyResult::Failed {
+                kind: cairn_common::executor_protocol::ResidencyFailureKind::Persistence,
+                diagnostic: "held checkout integrity failure".into(),
+                cell_outcome: None,
+                contended: false,
+            },
+        );
+        assert_eq!(failing.await.unwrap().failed, 1);
+        assert!(terminal_checkout_holds(&h.orch, "proj-1", BRANCH).is_empty());
+        assert_eq!(owner_messages(&h.db, job).await.len(), 6);
     }
 
     /// An executor that does not advertise the hold would move the tree under
@@ -6873,7 +7065,11 @@ mod tests {
         let holds = terminal_checkout_holds(&h.orch, "proj-1", BRANCH);
         assert_eq!(holds.len(), 1);
         assert_eq!(holds[0].checkout, None);
-        assert!(holds[0].held_by.contains("predates"), "{:?}", holds[0]);
+        assert!(
+            matches!(&holds[0].cause, CheckoutHoldCause::Command(held_by) if held_by.contains("predates")),
+            "{:?}",
+            holds[0]
+        );
         let told = owner_messages(&h.db, job).await;
         assert!(
             told.len() == 1 && told[0].contains("stays at an earlier commit"),

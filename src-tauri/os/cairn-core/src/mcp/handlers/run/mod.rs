@@ -19418,6 +19418,7 @@ pub(crate) mod host_batch_tests {
                                         },
                                         diagnostic: "capacity acceptance refusal".into(),
                                     })),
+                                    contended: false,
                                 },
                             },
                         );
