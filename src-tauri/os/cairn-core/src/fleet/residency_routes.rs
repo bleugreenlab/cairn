@@ -1741,6 +1741,12 @@ impl Fleet {
             );
         }
         dispatch.correlation_id = correlation_id.clone();
+        // The acquisition's object authority follows its claim onto this link
+        // when the machine fetches on it, so the guard's retirement must name
+        // this generation to reach it.
+        if let Some(authority) = dispatch.authority.as_mut() {
+            authority.4 = generation;
+        }
         log::info!(
             "executor_id={executor_id} generation={generation} asking the returning machine to converge on claimed acquisition {entry_id}"
         );

@@ -1906,6 +1906,20 @@ impl ExecutionQueue {
         .flatten()
     }
 
+    /// The machine and link generation a claim on `identity` is bound to now;
+    /// `None` while it is only offered, or once it has settled.
+    pub(crate) fn claim_binding_of(&self, identity: &RequestIdentity) -> Option<(String, u64)> {
+        self.with_entry_by_identity(identity, |entry| match &entry.state {
+            EntryState::Claimed {
+                executor_id,
+                generation,
+                ..
+            } => Some((executor_id.clone(), *generation)),
+            _ => None,
+        })
+        .flatten()
+    }
+
     /// Every bound entry a job owns at a priority `ends` selects, for
     /// cancelling that job's work.
     pub(crate) fn bindings_for_job(

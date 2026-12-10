@@ -1528,6 +1528,100 @@ async fn work_running_on_a_machine_outlives_the_link_that_ordered_it() {
     );
 }
 
+/// A committing batch whose machine's link bounces mid-run uploads its sealed
+/// delta on the link it finishes on (bug sink #910). Its claim is carried
+/// across the gap and its upload authority goes with it, while an attempt
+/// retired before the bounce stays refused and says why.
+#[tokio::test]
+async fn upload_authority_follows_a_claim_carried_across_a_link_bounce() {
+    let temp = tempfile::tempdir().unwrap();
+    let orch = test_orchestrator(temp.path()).await;
+    let (granted_on, _first_link) = residency_queue_attach(&orch.fleet, "remote");
+    let attempt = |request_id: &str| {
+        let mut request = provenance_request();
+        request.request_id = request_id.into();
+        request
+    };
+    let coordinate = |request: &CellRequest, generation: u64| ObjectTransferCoordinate {
+        repository: request.repository.identity(),
+        request_id: request.request_id.clone(),
+        attempt_id: request.attempt_id.clone(),
+        executor_id: "remote".into(),
+        connection_generation: generation,
+    };
+    let (live, cancelling, cancelled, unclaimed) = (
+        attempt("live"),
+        attempt("cancelling"),
+        attempt("cancelled"),
+        attempt("unclaimed"),
+    );
+    for request in [&live, &cancelling, &cancelled] {
+        let key = (request.request_id.clone(), request.attempt_id.clone());
+        let _ = claim_entry(&orch.fleet, &key, "remote", granted_on, None);
+    }
+    for request in [&live, &cancelling, &cancelled, &unclaimed] {
+        orch.object_plane
+            .authorize_request(request, "remote", granted_on);
+    }
+    let cancel =
+        "cancelled by cairn://p/cairn/8686/1/builder at 00:58 UTC; its commit was discarded";
+    for request_id in ["cancelling", "cancelled"] {
+        orch.object_plane
+            .note_request_refusal(request_id, "attempt", "remote", granted_on, cancel);
+    }
+    orch.object_plane
+        .revoke_request("cancelled", "attempt", "remote", granted_on);
+
+    assert!(orch
+        .fleet
+        .disconnect_advertised_executor("remote", granted_on));
+    let (finished_on, _second_link) = residency_queue_attach(&orch.fleet, "remote");
+    assert_ne!(finished_on, granted_on);
+
+    let upload = coordinate(&live, finished_on);
+    assert!(
+        !orch.object_plane.authorizes(&upload, &live.base_commit),
+        "authority stays with the grant's generation until something carries it"
+    );
+    assert!(
+        orch.authorizes_object_transfer(&upload, &live.base_commit),
+        "the batch publishes on the link its claim was carried to"
+    );
+    orch.object_plane
+        .revoke_request("live", "attempt", "remote", granted_on);
+    assert!(
+        orch.authorizes_object_transfer(&upload, &live.base_commit),
+        "settlement of the old generation cannot revoke the reattached one"
+    );
+    orch.object_plane
+        .revoke_request("live", "attempt", "remote", finished_on);
+    assert!(!orch.authorizes_object_transfer(&upload, &live.base_commit));
+
+    // A requested cancel is not settlement: publication may still win it, and
+    // once settlement on the new link retires the grant, the cancel says why.
+    let racing = coordinate(&cancelling, finished_on);
+    assert!(orch.authorizes_object_transfer(&racing, &cancelling.base_commit));
+    orch.object_plane
+        .revoke_request("cancelling", "attempt", "remote", finished_on);
+    assert!(!orch.authorizes_object_transfer(&racing, &cancelling.base_commit));
+    assert_eq!(orch.object_plane.request_refusal_reason(&racing), cancel);
+
+    let retired = coordinate(&cancelled, finished_on);
+    assert!(!orch.authorizes_object_transfer(&retired, &cancelled.base_commit));
+    assert_eq!(orch.object_plane.request_refusal_reason(&retired), cancel);
+
+    // No claim was carried, so nothing carries the authority, and the refusal
+    // names both generations rather than a generic loss of authority.
+    let stranded = coordinate(&unclaimed, finished_on);
+    assert!(!orch.authorizes_object_transfer(&stranded, &unclaimed.base_commit));
+    let reason = orch.object_plane.request_refusal_reason(&stranded);
+    assert!(
+        reason.contains(&format!("reattached as generation {finished_on}"))
+            && reason.contains(&format!("stayed with generation {granted_on}")),
+        "{reason}"
+    );
+}
+
 /// The machine's own account of what it is running is what keeps held work
 /// held, and the result then arrives on the new connection like any other.
 #[tokio::test]

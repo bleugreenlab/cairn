@@ -7371,6 +7371,15 @@ pub struct LearnedResourceEstimate {
 /// runner state only: the `Granted` frame, and every field an executor reads
 /// or sends, are unchanged.
 ///
+/// cairn/8686 does not move the number. A runner now carries an attempt's
+/// object-transfer authority onto the link generation its claim was carried to
+/// across a gap, so a batch that outlives a link bounce can still upload its
+/// sealed delta. The executor already stamps its current generation on every
+/// transfer coordinate and the runner only changes which coordinates it
+/// accepts. The executor's own diagnostic for a refused upload now says the
+/// delta is not kept; that is free text inside an existing field, so an older
+/// executor just keeps the shorter wording.
+///
 /// cairn/8629 does not move the number. The runner now tells its operator
 /// request worker when an executor attaches, detaches or reports a changed
 /// containment measurement, and when the drain set is published, so run-request

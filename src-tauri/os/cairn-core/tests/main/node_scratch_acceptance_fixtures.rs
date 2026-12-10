@@ -336,7 +336,10 @@ pub(crate) async fn upload_delta(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let object_plane = &server.orch.object_plane;
-    if !object_plane.authorizes(&coordinate, &base_commit) {
+    if !server
+        .orch
+        .authorizes_object_transfer(&coordinate, &base_commit)
+    {
         let reason = object_plane.request_refusal_reason(&coordinate);
         return (StatusCode::FORBIDDEN, reason).into_response();
     }

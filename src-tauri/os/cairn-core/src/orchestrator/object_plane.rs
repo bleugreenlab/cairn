@@ -868,19 +868,65 @@ impl ObjectPlaneState {
         }
     }
 
+    /// Why `coordinate` was refused, in words its batch can act on. A cause
+    /// recorded for the exact coordinate wins; otherwise the authority this
+    /// runner holds for the attempt, or the cause recorded when it was
+    /// retired on another link, says what happened.
     pub fn request_refusal_reason(&self, coordinate: &ObjectTransferCoordinate) -> String {
-        self.request_refusals
+        let held = self
+            .authorized
             .lock()
             .unwrap()
-            .iter()
-            .rev()
-            .find(|(retired, _)| retired == coordinate)
-            .map(|(_, reason)| reason.clone())
-            .unwrap_or_else(|| {
-                "its request no longer holds upload authority; its commit was discarded".to_owned()
+            .get(&(coordinate.request_id.clone(), coordinate.attempt_id.clone()))
+            .map(|transfer| transfer.coordinate.clone());
+        let refusals = self.request_refusals.lock().unwrap();
+        let recorded = |matches: &dyn Fn(&ObjectTransferCoordinate) -> bool| {
+            refusals
+                .iter()
+                .rev()
+                .find(|(retired, _)| matches(retired))
+                .map(|(_, reason)| reason.clone())
+        };
+        if let Some(reason) = recorded(&|retired| retired == coordinate) {
+            return reason;
+        }
+        let presented = coordinate.connection_generation;
+        match held {
+            Some(held) if held.executor_id != coordinate.executor_id => format!(
+                "its upload authority belongs to executor {}, not to {}; its commit was discarded",
+                held.executor_id, coordinate.executor_id
+            ),
+            Some(held) if held.connection_generation < presented => format!(
+                "its machine's link reattached as generation {presented}, but its upload authority \
+                 stayed with generation {}: this runner no longer holds its claim on the new link, \
+                 so the attempt was already settled here; its commit was discarded",
+                held.connection_generation
+            ),
+            Some(held) if held.connection_generation > presented => format!(
+                "its upload authority moved to its machine's link generation {}, and generation \
+                 {presented} is superseded; its commit was discarded",
+                held.connection_generation
+            ),
+            Some(_) => "its upload does not match the repository or base commit its attempt was \
+                         granted on; its commit was discarded"
+                .to_owned(),
+            None => recorded(&|retired| {
+                retired.request_id == coordinate.request_id
+                    && retired.attempt_id == coordinate.attempt_id
             })
+            .unwrap_or_else(|| {
+                "this runner holds no upload authority for its attempt: the attempt was settled \
+                 or retired, or this runner never granted it; its commit was discarded"
+                    .to_owned()
+            }),
+        }
     }
 
+    /// Retire an attempt's authority as settlement on `generation` of
+    /// `executor_id`. Authority the attempt holds on an earlier generation
+    /// goes too, since it was never carried onto the link that settled;
+    /// authority carried onto a later generation is out of an older
+    /// settlement's reach.
     pub fn revoke_request(
         &self,
         request_id: &str,
@@ -892,10 +938,63 @@ impl ObjectPlaneState {
         let mut authorized = self.authorized.lock().unwrap();
         if authorized.get(&key).is_some_and(|transfer| {
             transfer.coordinate.executor_id == executor_id
-                && transfer.coordinate.connection_generation == generation
+                && transfer.coordinate.connection_generation <= generation
         }) {
             authorized.remove(&key);
         }
+    }
+
+    /// Move an attempt's authority from an earlier link generation of the same
+    /// machine onto `coordinate`'s, with any refusal already recorded against
+    /// it, and say whether it moved.
+    ///
+    /// The caller establishes that the attempt's live claim is bound to
+    /// `coordinate`'s generation. A machine keeps running its cells through a
+    /// link gap and offers what they produce on whatever link it holds when
+    /// they finish, so authority that stayed with the grant's generation would
+    /// refuse the publication of every batch that outlived a bounce. Authority
+    /// already retired is not here to move, so a cancelled or settled attempt
+    /// stays refused.
+    pub fn carry_request(&self, coordinate: &ObjectTransferCoordinate) -> bool {
+        let mut authorized = self.authorized.lock().unwrap();
+        let Some(transfer) =
+            authorized.get_mut(&(coordinate.request_id.clone(), coordinate.attempt_id.clone()))
+        else {
+            return false;
+        };
+        if transfer.coordinate.executor_id != coordinate.executor_id
+            || transfer.coordinate.connection_generation >= coordinate.connection_generation
+        {
+            return false;
+        }
+        let previous = transfer.coordinate.clone();
+        transfer.coordinate.connection_generation = coordinate.connection_generation;
+        log::info!(
+            "object authority for request {} attempt {} carried from executor_id={} generation {} to generation {}: its claim was carried across a link gap",
+            previous.request_id,
+            previous.attempt_id,
+            previous.executor_id,
+            previous.connection_generation,
+            coordinate.connection_generation,
+        );
+        let mut refusals = self.request_refusals.lock().unwrap();
+        let carried_reason = refusals
+            .iter()
+            .rev()
+            .find(|(retired, _)| *retired == previous)
+            .map(|(_, reason)| reason.clone());
+        if let Some(reason) = carried_reason {
+            if !refusals
+                .iter()
+                .any(|(retired, _)| *retired == transfer.coordinate)
+            {
+                refusals.push_back((transfer.coordinate.clone(), reason));
+                while refusals.len() > RETIRED_CREDENTIAL_CAP {
+                    refusals.pop_front();
+                }
+            }
+        }
+        true
     }
 
     pub fn authorizes(&self, coordinate: &ObjectTransferCoordinate, base_commit: &str) -> bool {
@@ -1136,6 +1235,35 @@ impl ObjectPlaneState {
         for upload in expired {
             let _ = std::fs::remove_file(upload.path);
         }
+    }
+}
+
+impl super::Orchestrator {
+    /// Whether `coordinate` may transfer objects for `base_commit`: the one
+    /// authority check every object route makes.
+    ///
+    /// Authority follows its attempt's live claim. When the fleet has carried
+    /// that claim onto `coordinate`'s link generation across a gap, authority
+    /// granted on an earlier generation of the same machine is carried with it
+    /// before the check.
+    pub fn authorizes_object_transfer(
+        &self,
+        coordinate: &ObjectTransferCoordinate,
+        base_commit: &str,
+    ) -> bool {
+        if self.object_plane.authorizes(coordinate, base_commit) {
+            return true;
+        }
+        let claimed_here = self
+            .fleet
+            .claim_binding(&coordinate.request_id, &coordinate.attempt_id)
+            .is_some_and(|(executor_id, generation)| {
+                executor_id == coordinate.executor_id
+                    && generation == coordinate.connection_generation
+            });
+        claimed_here
+            && self.object_plane.carry_request(coordinate)
+            && self.object_plane.authorizes(coordinate, base_commit)
     }
 }
 

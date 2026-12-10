@@ -4948,6 +4948,14 @@ impl Fleet {
         results.pending.push(result);
     }
 
+    /// The machine and link generation an attempt's claim is bound to now,
+    /// which moves to the returning link when the claim is carried across a
+    /// gap. `None` once the attempt has settled or was never claimed here.
+    pub fn claim_binding(&self, request_id: &str, attempt_id: &str) -> Option<(String, u64)> {
+        self.queue
+            .claim_binding_of(&(request_id.to_string(), attempt_id.to_string()))
+    }
+
     /// Ask a machine to re-offer an attempt's transfers on its current link.
     /// The caller authorizes them on that generation first.
     pub(crate) fn reauthorize_transfers(
