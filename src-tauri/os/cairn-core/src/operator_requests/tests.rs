@@ -3749,6 +3749,54 @@ mod raw_act_recovery {
         );
     }
 
+    /// The executor stops a command whose build volume went away and reports
+    /// that as its outcome. The command started, so the attempt settles
+    /// inconclusive, as a lost act does: the filer is told whether it ran is
+    /// unknown and that it is never retried, never that nothing ran.
+    #[tokio::test]
+    async fn a_build_volume_lost_under_the_command_is_inconclusive_not_nothing_ran() {
+        let (orch, card, attempt) = started().await;
+        let (orch, consumer) = restart(orch).await;
+        let _executor = orch.fleet.attach_unreported_machine_for_test("exec-1");
+        let request_id = format!("fenced_command:{attempt}");
+        orch.fleet.handle_executor_message(
+            "exec-1",
+            orch.fleet.link_generation("exec-1").unwrap(),
+            ExecutorMessage::Result {
+                request_id,
+                attempt_id: attempt.clone(),
+                outcome: CellOutcome::Unavailable {
+                    reason:
+                        cairn_common::executor_protocol::CellUnavailableReason::BuildVolumeLost {
+                            path: "/Volumes/Builds/cairn-executor".into(),
+                        },
+                    diagnostic: "the build volume went away while this work ran".into(),
+                },
+            },
+        );
+        account(&orch, None);
+        consumer.recover(&orch).await.unwrap();
+        let settled = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(
+            settled.attempts[0].outcome,
+            Some(RequestAttemptOutcome::Inconclusive)
+        );
+        assert_eq!(settled.attempts.len(), 1);
+        let detail = settled.attempts[0].report.as_ref().unwrap()["evidence"]["detail"]
+            .as_str()
+            .unwrap();
+        assert!(detail.contains("the command started"), "{detail}");
+        assert!(!detail.contains("nothing ran"), "{detail}");
+        let told = crate::operator_requests::wait::render_outcome(&settled);
+        assert!(
+            told.contains("whether the command ran is unknown"),
+            "{told}"
+        );
+        assert!(told.contains("never retried automatically"), "{told}");
+        assert!(!told.contains("did not run"), "{told}");
+        assert!(orch.fleet.operator_act_state(&attempt).is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_executor_that_never_accounts_is_not_lost_to_a_shorter_timer() {
         let (orch, card, attempt) = started().await;

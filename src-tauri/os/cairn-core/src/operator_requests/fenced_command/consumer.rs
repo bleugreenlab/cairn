@@ -36,8 +36,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cairn_common::executor_protocol::{
-    CellOutcome, CellRequest, MutationPolicy, NodeScratchGrant, OperatorEnvironment,
-    ProcessBatchItemOutcome, ProcessSandboxMode, ProfileRefusal, ScratchWriteBackOutcome,
+    CellOutcome, CellRequest, CellUnavailableReason, MutationPolicy, NodeScratchGrant,
+    OperatorEnvironment, ProcessBatchItemOutcome, ProcessSandboxMode, ProfileRefusal,
+    ScratchWriteBackOutcome,
 };
 use cairn_common::requests::{
     FencedCommandAcceptance, FencedCommandAct, FencedCommandExecutorReport,
@@ -200,17 +201,7 @@ fn observe(outcome: &CellOutcome) -> Observed {
                 profile_refusal: item.profile_refusal,
             }
         }
-        // A runner stopping says nothing about the machine, which may be
-        // running the command: whether it ran is established after restart.
-        CellOutcome::Unavailable {
-            reason: cairn_common::executor_protocol::CellUnavailableReason::RunnerStopping { .. },
-            diagnostic,
-        } => Observed::Unknown(format!(
-            "the runner stopped while the act was in flight ({diagnostic}); whether the command ran is established when it restarts"
-        )),
-        CellOutcome::Unavailable { reason, diagnostic } => {
-            Observed::NotRun(format!("{reason:?}: {diagnostic}"))
-        }
+        CellOutcome::Unavailable { reason, diagnostic } => unavailable(reason, diagnostic),
         CellOutcome::FailedAfterExecution { diagnostic, .. } => Observed::Unknown(format!(
             "the executor failed after the command started: {diagnostic}"
         )),
@@ -222,6 +213,59 @@ fn observe(outcome: &CellOutcome) -> Observed {
         CellOutcome::Cancelled { .. } => {
             Observed::Unknown("the cell was cancelled; the command may have started".into())
         }
+    }
+}
+
+/// What an unavailable cell says about the act's command.
+///
+/// `NotRun` settles the attempt as a pre-effect failure, which reopens the
+/// request for a fresh acceptance, so a reason is `NotRun` only when its
+/// definition guarantees that no process of the act started. The match has no
+/// catch-all so that a new reason is placed here on purpose.
+fn unavailable(reason: &CellUnavailableReason, diagnostic: &str) -> Observed {
+    use CellUnavailableReason as Reason;
+    match reason {
+        // A runner stopping says nothing about the machine, which may be
+        // running the command: whether it ran is established after restart.
+        Reason::RunnerStopping { .. } => Observed::Unknown(format!(
+            "the runner stopped while the act was in flight ({diagnostic}); whether the command ran is established when it restarts"
+        )),
+        // Emitted only for work that started: the executor stops the command
+        // when the volume goes, and this is the attempt's final outcome. The
+        // cell's later adoption takes back its tree for other work and reports
+        // nothing more for this attempt.
+        Reason::BuildVolumeLost { path } => Observed::Unknown(format!(
+            "the command started, and the build volume at {path} went away while it ran, so the executor stopped it; what it did before then is unknown ({diagnostic})"
+        )),
+        Reason::ClaimedAttemptSilent {
+            executor_name,
+            quiet_ms,
+            ..
+        } => Observed::Unknown(format!(
+            "{executor_name} was sent the command and then gave no account of it for {}s, so whether it ran is unknown ({diagnostic})",
+            quiet_ms / 1000
+        )),
+        // Refused before the act's own process: in placement, admission,
+        // provisioning, materialization, setup or the spawn itself. A
+        // `Deadline` or `ExecutorUnavailable` the runner raises after a grant
+        // never reaches a raw act: once its grant crosses, the fleet answers
+        // it with the machine's own outcome or with its loss
+        // (`Fleet::await_operator_act_cell`).
+        Reason::Deadline { .. }
+        | Reason::Provisioning
+        | Reason::Checkout
+        | Reason::Spawn
+        | Reason::RunnerContext
+        | Reason::Preparation
+        | Reason::PreparationCommandNotFound { .. }
+        | Reason::SlotUnhealthy
+        | Reason::ExecutorUnavailable
+        | Reason::NoMatchingExecutor { .. }
+        | Reason::AdmissionRejected { .. }
+        | Reason::ObjectInfrastructure(_)
+        | Reason::HomeCannotHold { .. }
+        | Reason::BuildVolumeAbsent { .. }
+        | Reason::ResidencySuperseded => Observed::NotRun(format!("{reason:?}: {diagnostic}")),
     }
 }
 
@@ -1988,6 +2032,51 @@ mod tests {
         assert_eq!(partial.outcome, RequestAttemptOutcome::Inconclusive);
         assert_eq!(read(&partial).output, "iteration 4 finished\n");
         assert!(read(&partial).detail.unwrap().contains("ordered account"));
+    }
+
+    /// A reason whose definition has the command started is never "nothing
+    /// ran": the attempt is inconclusive and the request is not reopened. One
+    /// refused before the start still reopens it.
+    #[test]
+    fn an_unavailable_cell_is_nothing_ran_only_when_its_reason_rules_out_a_start() {
+        use cairn_common::executor_protocol::ClaimedAttemptAccount;
+        let unavailable = |reason| CellOutcome::Unavailable {
+            reason,
+            diagnostic: "executor says".into(),
+        };
+        for (reason, says) in [
+            (
+                CellUnavailableReason::BuildVolumeLost {
+                    path: "/Volumes/Builds/cairn-executor".into(),
+                },
+                "the command started",
+            ),
+            (
+                CellUnavailableReason::ClaimedAttemptSilent {
+                    executor_name: "mac".into(),
+                    quiet_ms: 600_000,
+                    last_progress: Some(ClaimedAttemptAccount::Executing),
+                    final_account: ClaimedAttemptAccount::LinkDown,
+                },
+                "whether it ran is unknown",
+            ),
+        ] {
+            let observed = observe(&unavailable(reason));
+            assert!(matches!(observed, Observed::Unknown(_)), "{observed:?}");
+            let report = report_for(observed, &accepted(), "mac", "att", None);
+            assert_eq!(report.outcome, RequestAttemptOutcome::Inconclusive);
+            let detail = read(&report).detail.unwrap();
+            assert!(detail.contains(says), "{detail}");
+            assert!(!detail.contains("nothing ran"), "{detail}");
+        }
+
+        let absent = observe(&unavailable(CellUnavailableReason::BuildVolumeAbsent {
+            path: "/Volumes/Builds/cairn-executor".into(),
+        }));
+        assert!(matches!(absent, Observed::NotRun(_)), "{absent:?}");
+        let report = report_for(absent, &accepted(), "mac", "att", None);
+        assert_eq!(report.outcome, RequestAttemptOutcome::Failed);
+        assert!(read(&report).detail.unwrap().starts_with("nothing ran: "));
     }
 
     /// A lands act lands nothing unless its command ran cleanly on the
