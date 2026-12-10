@@ -46,6 +46,8 @@ and plan for the builder to write `cairn:~/preview` with those paths and
 descriptive labels before handing off the PR; the screenshots help the
 reviewer, and a preview never holds a merge.
 
+In the plan’s **Measure** section, use [the metrics skill](cairn://skills/metrics) to propose the metric and issue criterion, or say why none applies.
+
 Ask the operator through `cairn:~/questions` whenever intent is unclear, at any
 point and not only at the end. Your
 turn ends only when you've either asked a question or recorded the plan; don't stop
