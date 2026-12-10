@@ -175,6 +175,14 @@ pub(crate) const CODEX_TURN_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(
 pub(crate) const CODEX_POST_TOOL_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
 pub(crate) const CODEX_TURN_WATCHDOG_POLL: Duration = Duration::from_secs(1);
 pub(crate) const CODEX_TURN_WATCHDOG_HEARTBEAT: Duration = Duration::from_secs(15);
+// The ledger's progress coalescing is derived from the shortest phase deadline.
+const _: () = assert!(
+    CODEX_POST_TOOL_SILENCE_TIMEOUT.as_secs() as i64
+        >= crate::runs::watchdog_ledger::WATCHDOG_SHORTEST_PHASE_SECS
+        && CODEX_TURN_NO_PROGRESS_TIMEOUT.as_secs() as i64
+            >= crate::runs::watchdog_ledger::WATCHDOG_SHORTEST_PHASE_SECS
+        && CODEX_TURN_WATCHDOG_POLL.as_secs() <= 1
+);
 
 pub(crate) fn is_deferred_goal_turn(
     deferred: &HashSet<String>,
@@ -464,6 +472,7 @@ pub(crate) enum WorkerTick {
 pub(crate) struct WatchdogWorker {
     last_phase: Option<CodexTurnWatchdogPhase>,
     last_persisted_progress: u64,
+    progress_writer: crate::runs::watchdog_ledger::WatchdogProgressWriter,
     last_heartbeat: Instant,
     /// The lease generation this worker already expired. Its recovery owns
     /// that lease from then on, and the worker carries on with the next turn
@@ -478,6 +487,7 @@ impl Default for WatchdogWorker {
         Self {
             last_phase: None,
             last_persisted_progress: 0,
+            progress_writer: Default::default(),
             last_heartbeat: Instant::now(),
             expired_generation: None,
         }
@@ -485,8 +495,13 @@ impl Default for WatchdogWorker {
 }
 
 impl WatchdogWorker {
-    /// Persist the watched turn's phase and deadline when they move, heartbeat
-    /// the lease, and on expiry hand it to `recover`.
+    /// Persist the watched turn's phase and deadline when they move (coalesced
+    /// by the ledger's [`WatchdogProgressWriter`]), heartbeat the lease, and
+    /// on expiry hand it to `recover`. A coalesced refresh leaves the progress
+    /// unpersisted, so later polls retry it and the final deadline of a turn
+    /// that stopped progressing lands within one write interval.
+    ///
+    /// [`WatchdogProgressWriter`]: crate::runs::watchdog_ledger::WatchdogProgressWriter
     pub(crate) fn tick(
         &mut self,
         state: &Mutex<CodexTurnProgressWatchdog>,
@@ -518,18 +533,28 @@ impl WatchdogWorker {
             if self.last_phase != Some(phase) || self.last_persisted_progress != progress {
                 let id = current_identity.clone();
                 let phase_db = db.clone();
-                match watchdog_db(phase_db.clone(), async move {
-                    crate::runs::watchdog_ledger::refresh_watchdog_progress(
-                        &phase_db,
-                        &id,
-                        phase.into(),
-                        deadline,
-                        wall_now,
-                        wall_now,
-                    )
-                    .await
-                }) {
-                    Ok(true) => {
+                let refreshed = self.progress_writer.refresh(
+                    &current_identity,
+                    phase.into(),
+                    deadline,
+                    wall_now,
+                    || {
+                        watchdog_db(phase_db.clone(), async move {
+                            crate::runs::watchdog_ledger::refresh_watchdog_progress(
+                                &phase_db,
+                                &id,
+                                phase.into(),
+                                deadline,
+                                wall_now,
+                                wall_now,
+                            )
+                            .await
+                        })
+                    },
+                );
+                match refreshed {
+                    None => {}
+                    Some(Ok(true)) => {
                         let phase_changed =
                             self.last_phase.is_some() && self.last_phase != Some(phase);
                         self.last_persisted_progress = progress;
@@ -550,11 +575,11 @@ impl WatchdogWorker {
                             }
                         }
                     }
-                    Ok(false) if self.last_phase.is_some() => {
+                    Some(Ok(false)) if self.last_phase.is_some() => {
                         log::error!("Codex watchdog phase CAS lost for {:?}", current_identity)
                     }
-                    Ok(false) => {}
-                    Err(error) => log::error!(
+                    Some(Ok(false)) => {}
+                    Some(Err(error)) => log::error!(
                         "Failed to persist Codex watchdog phase for {:?}: {}",
                         current_identity,
                         error

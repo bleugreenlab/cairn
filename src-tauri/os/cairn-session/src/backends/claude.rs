@@ -300,20 +300,42 @@ pub fn arm_claude_watchdog_lease(
     .ok_or_else(|| "Claude watchdog lease was not armed".to_string())
 }
 
+// The ledger's progress coalescing is derived from the shortest phase deadline.
+const _: () = assert!(
+    CLAUDE_TURN_NO_PROGRESS_TIMEOUT.as_secs() as i64
+        >= crate::runs::watchdog_ledger::WATCHDOG_SHORTEST_PHASE_SECS
+);
+
+/// Write the lease's phase and deadline now, uncoalesced.
 pub fn update_claude_watchdog_lease(
     db: Arc<LocalDb>,
     identity: &crate::runs::watchdog_ledger::WatchdogIdentity,
     phase: crate::runs::watchdog_ledger::WatchdogPhase,
 ) {
+    refresh_claude_watchdog_lease(db, &mut Default::default(), identity, phase);
+}
+
+/// Refresh the lease for one provider event, through the reader's coalescer:
+/// the stream reports every delta, and the lease needs at most one write per
+/// write interval.
+pub(crate) fn refresh_claude_watchdog_lease(
+    db: Arc<LocalDb>,
+    writer: &mut crate::runs::watchdog_ledger::WatchdogProgressWriter,
+    identity: &crate::runs::watchdog_ledger::WatchdogIdentity,
+    phase: crate::runs::watchdog_ledger::WatchdogPhase,
+) {
     use crate::runs::watchdog_ledger::refresh_watchdog_progress;
-    let identity = identity.clone();
     let now = chrono::Utc::now().timestamp();
     let deadline = now + CLAUDE_TURN_NO_PROGRESS_TIMEOUT.as_secs() as i64;
-    if let Err(error) = run_backend_db(CLAUDE_BACKEND_NAME, async move {
-        refresh_watchdog_progress(&db, &identity, phase, deadline, now, now)
-            .await
-            .map_err(|error| error.to_string())
-    }) {
+    let refreshed = writer.refresh(identity, phase, deadline, now, || {
+        let identity = identity.clone();
+        run_backend_db(CLAUDE_BACKEND_NAME, async move {
+            refresh_watchdog_progress(&db, &identity, phase, deadline, now, now)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    });
+    if let Some(Err(error)) = refreshed {
         log::error!("Failed to update durable Claude watchdog lease: {error}");
     }
 }
@@ -1169,6 +1191,9 @@ impl ClaudeRuntime {
             CLAUDE_TURN_NO_PROGRESS_TIMEOUT,
         )));
         let durable_watchdog = Arc::new(Mutex::new(None));
+        let mut lease_progress = crate::runs::watchdog_ledger::WatchdogProgressWriter::default();
+        // The phase the lease should hold: tool events move it, deltas keep it.
+        let mut lease_phase = crate::runs::watchdog_ledger::WatchdogPhase::ProviderProgress;
         if let Ok(mut watchdog) = progress_watchdog.lock() {
             let current_turn = host.process_state.get_current_turn_id(run_id);
             watchdog.observe_turn(current_turn.as_deref(), Instant::now());
@@ -1410,10 +1435,11 @@ impl ClaudeRuntime {
                         } else if let Some(identity) =
                             durable_watchdog.lock().ok().and_then(|guard| guard.clone())
                         {
-                            update_claude_watchdog_lease(
+                            refresh_claude_watchdog_lease(
                                 run_db.clone(),
+                                &mut lease_progress,
                                 &identity,
-                                crate::runs::watchdog_ledger::WatchdogPhase::ProviderProgress,
+                                lease_phase,
                             );
                         }
                     }
@@ -1997,17 +2023,19 @@ impl ClaudeRuntime {
                             }
                         }
                     }
+                    lease_phase = if pending_tool_ids.is_empty() {
+                        crate::runs::watchdog_ledger::WatchdogPhase::PostToolContinuation
+                    } else {
+                        crate::runs::watchdog_ledger::WatchdogPhase::ToolOutstanding
+                    };
                     if let Some(identity) =
                         durable_watchdog.lock().ok().and_then(|guard| guard.clone())
                     {
-                        update_claude_watchdog_lease(
+                        refresh_claude_watchdog_lease(
                             run_db.clone(),
+                            &mut lease_progress,
                             &identity,
-                            if pending_tool_ids.is_empty() {
-                                crate::runs::watchdog_ledger::WatchdogPhase::PostToolContinuation
-                            } else {
-                                crate::runs::watchdog_ledger::WatchdogPhase::ToolOutstanding
-                            },
+                            lease_phase,
                         );
                     }
 

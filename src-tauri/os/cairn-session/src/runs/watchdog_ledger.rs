@@ -446,6 +446,105 @@ pub async fn refresh_watchdog_progress(
     .map(|changed| changed == 1)
 }
 
+/// The shortest phase deadline any lease writer stores: Codex's post-tool
+/// silence window. Each writer asserts its own timeouts are at least this.
+pub const WATCHDOG_SHORTEST_PHASE_SECS: i64 = 45;
+
+/// The least lead a progressing lease's durable deadline keeps over now.
+///
+/// One periodic reconciler sweep (cairn-core asserts its sweep interval is no
+/// longer): a refresh that falls due when the lead reaches this margin can be
+/// held up by a stalled pooled write for a whole sweep period and still land
+/// before any sweep could see the deadline pass.
+pub const WATCHDOG_PROGRESS_DEADLINE_MARGIN_SECS: i64 = 30;
+
+/// The longest a progressing lease goes between durable progress writes.
+///
+/// Derived so that interval writes alone keep the margin in the shortest
+/// phase: a deadline written `INTERVAL` ago still leads now by
+/// `SHORTEST - INTERVAL - 2` (one second for the worker's poll, one for
+/// whole-second wall-clock rounding), which is exactly the margin.
+pub const WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS: i64 =
+    WATCHDOG_SHORTEST_PHASE_SECS - WATCHDOG_PROGRESS_DEADLINE_MARGIN_SECS - 2;
+
+const _: () = assert!(WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS > 0);
+
+/// Coalesces one writer's progress refreshes of its lease.
+///
+/// The owning worker knows the true phase and deadline in memory; the row only
+/// has to stay safe for the reconciler. So a refresh is written when the phase
+/// changes, when the deadline moves earlier (the owner's own expiry CAS needs
+/// the stored deadline not to be later than the true one), when the stored
+/// deadline's lead over now falls under
+/// [`WATCHDOG_PROGRESS_DEADLINE_MARGIN_SECS`], or when
+/// [`WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS`] has passed since the last write;
+/// and never when phase and deadline equal what was last written. Writing per
+/// provider event instead made one Claude lease row take 41 commits a second.
+#[derive(Debug, Default)]
+pub struct WatchdogProgressWriter {
+    stored: Option<StoredProgress>,
+}
+
+#[derive(Debug)]
+struct StoredProgress {
+    generation: String,
+    phase: WatchdogPhase,
+    deadline_at: i64,
+    written_at: i64,
+}
+
+impl WatchdogProgressWriter {
+    pub fn is_due(
+        &self,
+        identity: &WatchdogIdentity,
+        phase: WatchdogPhase,
+        deadline_at: i64,
+        now: i64,
+    ) -> bool {
+        let Some(stored) = self
+            .stored
+            .as_ref()
+            .filter(|stored| stored.generation == identity.generation)
+        else {
+            return true;
+        };
+        if stored.phase != phase || deadline_at < stored.deadline_at {
+            return true;
+        }
+        if deadline_at == stored.deadline_at {
+            return false;
+        }
+        stored.deadline_at - now < WATCHDOG_PROGRESS_DEADLINE_MARGIN_SECS
+            || now - stored.written_at >= WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS
+    }
+
+    /// Run `write` (a [`refresh_watchdog_progress`] call) when the refresh is
+    /// due, and remember what it stored. `None` means the refresh was
+    /// coalesced. A failed write is not remembered, so the next call retries.
+    pub fn refresh<E>(
+        &mut self,
+        identity: &WatchdogIdentity,
+        phase: WatchdogPhase,
+        deadline_at: i64,
+        now: i64,
+        write: impl FnOnce() -> Result<bool, E>,
+    ) -> Option<Result<bool, E>> {
+        if !self.is_due(identity, phase, deadline_at, now) {
+            return None;
+        }
+        let outcome = write();
+        if outcome.is_ok() {
+            self.stored = Some(StoredProgress {
+                generation: identity.generation.clone(),
+                phase,
+                deadline_at,
+                written_at: now,
+            });
+        }
+        Some(outcome)
+    }
+}
+
 pub async fn expire_watchdog(
     db: &LocalDb,
     identity: &WatchdogIdentity,
@@ -1091,5 +1190,126 @@ mod tests {
             .unwrap();
         assert_eq!(lease.phase_deadline_at, 260);
         assert_eq!(lease.last_provider_progress_at, 160);
+    }
+
+    /// A thousand provider events inside one second, against the shortest
+    /// phase, write the lease a handful of times and never let the stored
+    /// deadline's lead fall under the margin.
+    #[tokio::test]
+    async fn a_second_of_provider_events_writes_the_lease_a_handful_of_times() {
+        let db = migrated_db().await;
+        let identity = seed_identity(&db).await;
+        let phase = WatchdogPhase::PostToolContinuation;
+        arm_watchdog(
+            &db,
+            NewWatchdogLease {
+                identity: identity.clone(),
+                runner_boot_id: "boot-a".into(),
+                phase,
+                phase_deadline_at: 1_000 + WATCHDOG_SHORTEST_PHASE_SECS,
+                now: 1_000,
+            },
+            "event-armed".into(),
+        )
+        .await
+        .unwrap();
+
+        let mut writer = WatchdogProgressWriter::default();
+        let mut writes = 0;
+        for event in 0..1_000 {
+            // Whole-second wall clock: the second ticks over mid-burst.
+            let now = 1_000 + i64::from(event >= 500);
+            let deadline = now + WATCHDOG_SHORTEST_PHASE_SECS;
+            if let Some(outcome) = writer.refresh(&identity, phase, deadline, now, || {
+                writes += 1;
+                Ok::<_, DbError>(true)
+            }) {
+                outcome.unwrap();
+                assert!(
+                    refresh_watchdog_progress(&db, &identity, phase, deadline, now, now)
+                        .await
+                        .unwrap()
+                );
+            }
+            let lease = get_watchdog_lease(&db, "run", "session", "provider-turn")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                lease.phase_deadline_at - now >= WATCHDOG_PROGRESS_DEADLINE_MARGIN_SECS,
+                "event {event}: stored deadline {} leads now {now} by less than the margin",
+                lease.phase_deadline_at
+            );
+        }
+        assert!(writes <= 2, "{writes} durable writes for 1,000 events");
+    }
+
+    /// The before/after count for one synthetic stream: a lease receiving 41
+    /// progress events a second for ten minutes, the measured worst row.
+    #[test]
+    fn ten_minutes_of_streaming_coalesce_to_one_write_per_interval() {
+        let identity = WatchdogIdentity {
+            run_id: "run".into(),
+            session_id: "session".into(),
+            provider_turn_id: "provider-turn".into(),
+            generation: "generation-a".into(),
+        };
+        let timeout = 300;
+        let mut writer = WatchdogProgressWriter::default();
+        let (mut events, mut writes) = (0, 0);
+        for now in 0..600 {
+            for _ in 0..41 {
+                events += 1;
+                writer.refresh(
+                    &identity,
+                    WatchdogPhase::ProviderProgress,
+                    now + timeout,
+                    now,
+                    || {
+                        writes += 1;
+                        Ok::<_, ()>(true)
+                    },
+                );
+            }
+        }
+        assert_eq!(events, 24_600);
+        // One first write, then one every interval: 0, 13, ..., 598.
+        assert_eq!(writes, 1 + 599 / WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS);
+    }
+
+    #[test]
+    fn phase_change_and_earlier_deadline_write_at_once_and_unchanged_rows_never() {
+        let identity = WatchdogIdentity {
+            run_id: "run".into(),
+            session_id: "session".into(),
+            provider_turn_id: "provider-turn".into(),
+            generation: "generation-a".into(),
+        };
+        let mut writer = WatchdogProgressWriter::default();
+        let ok = || Ok::<_, ()>(true);
+        assert!(writer
+            .refresh(&identity, WatchdogPhase::ProviderProgress, 400, 100, ok)
+            .is_some());
+        // Unchanged, however long after.
+        assert!(!writer.is_due(&identity, WatchdogPhase::ProviderProgress, 400, 300));
+        // A phase change, a second later.
+        assert!(writer.is_due(&identity, WatchdogPhase::PostToolContinuation, 146, 101));
+        // An earlier deadline in the same phase.
+        assert!(writer.is_due(&identity, WatchdogPhase::ProviderProgress, 399, 101));
+        // A later deadline inside the interval is coalesced.
+        assert!(!writer.is_due(&identity, WatchdogPhase::ProviderProgress, 401, 101));
+        // A new generation is always written.
+        let mut successor = identity.clone();
+        successor.generation = "generation-b".into();
+        assert!(writer.is_due(&successor, WatchdogPhase::ProviderProgress, 400, 100));
+        // A failed write is retried on the next call.
+        writer.refresh(
+            &successor,
+            WatchdogPhase::ProviderProgress,
+            401,
+            101,
+            || Err::<bool, ()>(()),
+        );
+        assert!(writer.is_due(&successor, WatchdogPhase::ProviderProgress, 401, 101));
     }
 }

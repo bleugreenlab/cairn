@@ -982,6 +982,11 @@ const FLEET_STARTUP_GRACE_SECS: i64 = 90;
 /// warm trim). A recovery that sweep owes is due within one interval of
 /// becoming eligible.
 pub(crate) const PROCESS_SWEEP_INTERVAL_SECS: u64 = 30;
+// A progressing watchdog lease keeps its durable deadline one sweep ahead.
+const _: () = assert!(
+    PROCESS_SWEEP_INTERVAL_SECS as i64
+        <= crate::runs::watchdog_ledger::WATCHDOG_PROGRESS_DEADLINE_MARGIN_SECS
+);
 
 fn fleet_is_warming(executor_count: usize, boot_at: i64, captured_at_unix_ms: u64) -> bool {
     executor_count == 0
