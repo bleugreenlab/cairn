@@ -215,17 +215,24 @@ pub fn is_database_read(target: &str) -> bool {
     }
 }
 
+/// The client profile's storage restriction, shared by direct reads and derived
+/// views such as search. It does not apply to installation credentials.
+pub(crate) fn database_read_refusal(request: &McpCallbackRequest) -> Option<&'static str> {
+    request.api_client().map(|_| DB_READ_REFUSAL)
+}
+
 /// Why a client may not read `target`, judged before it is resolved, at every
 /// read entry point a client reaches: a deictic address, a database
 /// projection, or anything a run-less request may not read (a host file, the
 /// web, a web search, an MCP server).
-pub fn read_target_refusal(origin: &ApiClientOrigin, target: &str) -> Option<String> {
+pub fn read_target_refusal(request: &McpCallbackRequest, target: &str) -> Option<String> {
     use crate::mcp::handlers::read::batch::{is_run_less_readable, RUN_LESS_HOST_READ_REFUSAL};
+    let origin = request.api_client()?;
     if is_deictic(target) {
         return Some(deictic(origin, target, false));
     }
     if is_database_read(target) {
-        return Some(DB_READ_REFUSAL.to_string());
+        return database_read_refusal(request).map(str::to_owned);
     }
     (!is_run_less_readable(target)).then(|| RUN_LESS_HOST_READ_REFUSAL.to_string())
 }
@@ -370,7 +377,7 @@ pub async fn refuse_call(orch: &Orchestrator, request: &McpCallbackRequest) -> O
     }
     if request.tool != "read_batch" {
         if let Some(refusal) =
-            single_target(request).and_then(|target| read_target_refusal(origin, target))
+            single_target(request).and_then(|target| read_target_refusal(request, target))
         {
             journal_refusal(orch, origin, &read, &summary(&request.tool), false).await;
             return Some(refusal);
@@ -473,13 +480,15 @@ mod tests {
         );
         assert!(grant_missing(&origin, &clients::read_scope(), NOTHING_RAN)
             .contains("workspace/default:read, so it cannot read or watch"));
+        let mut request = McpCallbackRequest::default();
+        bind(&mut request, origin);
         assert_eq!(
-            read_target_refusal(&origin, "cairn://db?sql=SELECT 1").as_deref(),
+            read_target_refusal(&request, "cairn://db?sql=SELECT 1").as_deref(),
             Some(DB_READ_REFUSAL)
         );
-        assert!(read_target_refusal(&origin, "cairn:~/todos")
+        assert!(read_target_refusal(&request, "cairn:~/todos")
             .unwrap()
             .ends_with("instead of cairn:~/…."));
-        assert!(read_target_refusal(&origin, "cairn://p/cairn/8011").is_none());
+        assert!(read_target_refusal(&request, "cairn://p/cairn/8011").is_none());
     }
 }

@@ -194,12 +194,13 @@ The 5 s statement execution bound still applies to both audiences.
 ### What a caller may see
 
 Search returns only what a plain read would. Reads are workspace-open, so a
-workspace search shows every project. The exception is thread-database rows,
-which a caller that speaks for no run (an enrolled API client, or an unverified
-local process) cannot read, because its grant covers rendered resources and not
-storage. Search excludes `thread_row` from both keys for such a caller, and
-naming `thread_rows` or `row` in its SQL is refused (`grant.rs`). Every body, snippet and row the reader hydrates
-passes through the secret scrubber before it is rendered.
+workspace search shows every project. An enrolled API client's read grant
+covers rendered resources, not storage. Search excludes `thread_row` hits
+for those clients and refuses SQL that names `thread_rows` or `row`. Local
+callers using installation credentials, including relayed processes without a
+run, can search thread rows because those credentials allow direct reads of
+thread databases. Every body, snippet and row the reader hydrates passes
+through the secret scrubber before it is rendered.
 
 The retired spellings (`cairn://p/PROJECT?search=`, `cairn://posts?search=`,
 `/issues?search=`) are refused with a message naming the search resource.

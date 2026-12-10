@@ -13,8 +13,7 @@ use crate::mcp::types::McpCallbackRequest;
 pub(crate) const THREAD_ROW_KIND: &str = "thread_row";
 
 /// The refusal an outside client gets when it names thread-database content.
-pub(crate) const THREAD_ROWS_REFUSAL: &str = "Refused: this request speaks for no run, and its \
-     read grant covers rendered resources, not thread databases, so search returns it no \
+pub(crate) const THREAD_ROWS_REFUSAL: &str = "Refused: this client's read grant covers rendered resources, not thread databases, so search returns it no \
      thread_row hits and has no thread_rows view or row column for it.";
 
 /// What search may return to one caller.
@@ -42,12 +41,10 @@ impl SearchGrant {
 
 /// The grant search applies to `request`.
 ///
-/// A caller that speaks for no run (an enrolled API client, or an unverified
-/// local process) is held to the client profile in `mcp::api_client`, which
-/// never reads a thread's database; search must not hand those rows over
-/// either.
+/// Only the enrolled API client profile excludes storage. Unattributed
+/// local callers can read thread databases directly, so search includes them.
 pub(crate) fn for_caller(request: &McpCallbackRequest) -> SearchGrant {
-    if request.speaks_for_no_run() {
+    if crate::mcp::api_client::database_read_refusal(request).is_some() {
         SearchGrant {
             excluded_kinds: vec![THREAD_ROW_KIND],
         }

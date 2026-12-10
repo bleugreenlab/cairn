@@ -1267,10 +1267,44 @@ mod tests {
     /// the reason, and its rewrite merges into the statement's own `WITH`.
     #[tokio::test]
     async fn the_planner_keeps_statements_to_the_views() {
-        let agent = SearchGrant::default();
-        let client = SearchGrant {
-            excluded_kinds: vec![grant::THREAD_ROW_KIND],
+        use cairn_common::protocol::{DispatchOrigin, RelayedProcess};
+        use cairn_common::wire_vocabulary::ResidentRelayId;
+        use cairn_db::storage::served_api::ServedApiClient;
+
+        use crate::mcp::{api_client, run_bearer};
+
+        let read_request = || McpCallbackRequest {
+            tool: "read_batch".into(),
+            ..Default::default()
         };
+        let mut local = read_request();
+        run_bearer::hold_to_machine_credential(&mut local).unwrap();
+        let mut relay = read_request();
+        run_bearer::hold_to_run_less_process(&mut relay).unwrap();
+        relay.origin = Some(DispatchOrigin::RelayedRunLessProcess(RelayedProcess {
+            relay_id: ResidentRelayId("relay".into()),
+            process_key: "terminal".into(),
+        }));
+        let mut enrolled = read_request();
+        let origin = api_client::origin(&ServedApiClient {
+            id: "cli_00aa".into(),
+            workspace_id: "default".into(),
+            name: "Outside search reader".into(),
+            key_hash: "fixture".into(),
+            key_hint: None,
+            source: "minted".into(),
+            created_at: 1,
+            revoked_at: None,
+            revoked_by: None,
+        })
+        .unwrap();
+        api_client::bind(&mut enrolled, origin);
+        let agent_request = McpCallbackRequest {
+            run_id: Some("run-a".into()),
+            ..read_request()
+        };
+        let agent = grant::for_caller(&agent_request);
+        let client = grant::for_caller(&enrolled);
         for sql in [
             "SELECT kind, count(*) FROM documents GROUP BY kind",
             "SELECT d.issue, count(*) n, max(d.created_at) last FROM hits('cairn-ext', \
@@ -1477,5 +1511,63 @@ mod tests {
         assert!(refusal.contains("from 0 to 100000"), "{refusal}");
         // A read from code has no offset ceiling.
         assert_eq!(parse_offset(&overflow, None, "why"), Ok(usize::MAX));
+
+        // Exercise the same caller grant against the ranked index and the SQL
+        // planner. Both local doors admit direct reads of the indexed row's URI.
+        let row_key = "thread_row:th:journal:1";
+        let row_uri = "cairn://p/p/thread/db/journal/1";
+        let mut row = index
+            .document_metadata(&[row_key.to_owned()])
+            .await
+            .unwrap();
+        index
+            .load_fixture(
+                vec![(row.remove(row_key).unwrap(), "pelagine".into())],
+                0,
+                "",
+            )
+            .await
+            .unwrap();
+        for (request, may_read_row) in [
+            (&local, true),
+            (&relay, true),
+            (&enrolled, false),
+            (&agent_request, true),
+        ] {
+            assert!(crate::mcp::handlers::read::batch::is_run_less_readable(
+                row_uri
+            ));
+            assert_eq!(
+                api_client::read_target_refusal(request, row_uri).as_deref(),
+                if may_read_row {
+                    None
+                } else {
+                    Some(api_client::DB_READ_REFUSAL)
+                }
+            );
+            let grant = grant::for_caller(request);
+            let filters = index_filters(&metadata, &scope, &FilterArgs::default(), &grant)
+                .await
+                .unwrap();
+            let hits = index
+                .search_in_projects("pelagine", Some(filters), &scope.project_ids)
+                .unwrap();
+            let expected = if may_read_row { vec![row_key] } else { vec![] };
+            assert_eq!(
+                hits.iter().map(|hit| hit.key.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+            match plan(
+                "SELECT * FROM thread_rows LIMIT 5",
+                &grant,
+                ReadLimits::Paged,
+            ) {
+                Ok(_) => assert!(may_read_row),
+                Err(error) => {
+                    assert!(!may_read_row);
+                    assert_eq!(error, grant::THREAD_ROWS_REFUSAL);
+                }
+            }
+        }
     }
 }

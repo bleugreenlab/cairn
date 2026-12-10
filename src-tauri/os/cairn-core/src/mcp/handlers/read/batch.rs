@@ -363,7 +363,7 @@ async fn produce_segment(
     fence_ask: FenceAsk,
 ) -> Produced {
     if let Some(origin) = request.api_client() {
-        if let Some(refusal) = crate::mcp::api_client::read_target_refusal(origin, target) {
+        if let Some(refusal) = crate::mcp::api_client::read_target_refusal(request, target) {
             crate::mcp::api_client::journal_refusal(
                 orch,
                 origin,
