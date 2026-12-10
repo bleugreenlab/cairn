@@ -523,7 +523,6 @@ async fn replay_attempt(
             ) {
                 persist_budget_refusal(
                     db,
-                    &orch.config_dir,
                     &project_id,
                     &store,
                     ask,
@@ -566,7 +565,6 @@ async fn replay_attempt(
             };
             let planned = match plan_take_committed_tip(
                 db,
-                &orch.config_dir,
                 &jj,
                 &store,
                 &project.id,
@@ -622,10 +620,9 @@ async fn replay_attempt(
             Some(planned)
         } else {
             if marker.is_none() {
-                let (base_branch, live, head) =
-                    literal_coordinates(db, &orch.config_dir, &project.id, &store, ask)
-                        .await
-                        .map_err(with_preamble)?;
+                let (base_branch, live, head) = literal_coordinates(db, &project.id, &store, ask)
+                    .await
+                    .map_err(with_preamble)?;
                 // Accepted at the base the preparer will judge it against: an
                 // open session's base still ahead of the branch, else the
                 // live base. Its following round is then its own row.
@@ -666,7 +663,7 @@ async fn replay_attempt(
             PreparationPurpose::OwnerCommit,
         );
         request.explicit_replay = true;
-        request.compute_budget = Some(compute_budget);
+        request.compute_budget = compute_budget;
         request.lock_wait = compute_budget;
         request.deadline = Some(budget.deadline);
         request.explicit_cost = Some(super::replay_cost::ExplicitCost {
@@ -970,12 +967,11 @@ async fn session_base_ahead(
 /// without the lock: the coordinate a plain request is accepted against.
 async fn literal_coordinates(
     db: &LocalDb,
-    home: &Path,
     project_id: &str,
     store: &Path,
     ask: &ExplicitReplay<'_>,
 ) -> Result<(String, String, String), String> {
-    let relationship = load_relationship(db, home, project_id, ask.branch, Some(ask.job_id), None)
+    let relationship = load_relationship(db, project_id, ask.branch, Some(ask.job_id), None)
         .await
         .map_err(|refusal| refusal.to_string())?;
     let resolve = |name: String| async move {
@@ -1615,7 +1611,6 @@ enum PlanStop {
 #[allow(clippy::too_many_arguments)]
 async fn plan_take_committed_tip(
     db: &LocalDb,
-    home: &Path,
     jj: &crate::jj::JjEnv,
     store: &Path,
     project_id: &str,
@@ -1746,7 +1741,7 @@ async fn plan_take_committed_tip(
     // base's history. The relationship is read here without the lock only to
     // choose what to plan onto; the preparer re-reads it under the lock,
     // captures exactly this commit and refuses a carry planned onto any other.
-    let relationship = load_relationship(db, home, project_id, branch, Some(ask.job_id), None)
+    let relationship = load_relationship(db, project_id, branch, Some(ask.job_id), None)
         .await
         .map_err(|refusal| PlanStop::Refused(refusal.to_string()))?;
     let live = cairn_vcs::resolve_coordinate(store, &relationship.base_branch)
@@ -1809,28 +1804,10 @@ async fn plan_take_committed_tip(
             )
             .len(),
     };
-    // The landing rules the carry settles by come from the project's selected
-    // config source; an unknown source is a refusal, never an in-tree guess.
-    let config =
-        crate::config::project_source_context::ProjectSourceContext::load_in(db, home, project_id)
-            .await
-            .map_err(|error| {
-                PlanStop::Refused(format!(
-                    "The project's config source could not be selected, so the base's landing \
-                 rules are unknown: {error}. Nothing was installed."
-                ))
-            })?;
     let (planned_store, planned_base) = (store.to_path_buf(), base.clone());
     let carry_paths = scope.candidate_paths;
     let plan = conflict_session::bounded_store_assessment_measured(jj, left, scope, move |jj| {
-        plan_resolution_carry(
-            jj,
-            &planned_store,
-            &session,
-            &planned_base,
-            &tip,
-            &config.source(),
-        )
+        plan_resolution_carry(jj, &planned_store, &session, &planned_base, &tip)
     })
     .await;
     budget.record_assessment(CARRY, carry_paths, &plan, plan.outcome.is_ok());
@@ -1860,10 +1837,8 @@ async fn plan_take_committed_tip(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn persist_budget_refusal(
     db: &LocalDb,
-    home: &Path,
     project_id: &str,
     store: &Path,
     ask: &ExplicitReplay<'_>,
@@ -1872,8 +1847,7 @@ async fn persist_budget_refusal(
     answer: &str,
 ) {
     let coordinate = budget.coordinate.lock().unwrap().clone();
-    let relationship =
-        load_relationship(db, home, project_id, ask.branch, Some(ask.job_id), None).await;
+    let relationship = load_relationship(db, project_id, ask.branch, Some(ask.job_id), None).await;
     let base_branch = relationship
         .as_ref()
         .map(|r| r.base_branch.as_str())

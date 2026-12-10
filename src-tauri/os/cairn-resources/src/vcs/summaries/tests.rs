@@ -124,68 +124,11 @@ async fn absent_store_is_unknown_and_is_not_initialized() {
         &orch,
         &orch.db.local,
         "p",
-        BranchSummaryScope::Thread("t".into(), ChildSelection::Live),
+        BranchSummaryScope::Thread("topic".into()),
     )
     .await;
     assert!(thread.contains("| 2 | `agent/nested`"), "{thread}");
     assert!(thread.contains("`agent/literal` | unknown"), "{thread}");
-    // The table follows the root read's child selection: a merged child's
-    // branches leave the default listing and stay under `children=resolved`.
-    orch.db
-        .local
-        .execute("UPDATE issues SET status = 'merged' WHERE id = 'i2'", ())
-        .await
-        .unwrap();
-    let scoped = |selection| {
-        branch_summaries(
-            &orch,
-            &orch.db.local,
-            "p",
-            BranchSummaryScope::Thread("t".into(), selection),
-        )
-    };
-    let live = scoped(ChildSelection::Live).await;
-    assert!(!live.contains("| 2 |") && live.contains("| 1 |"), "{live}");
-    let resolved = scoped(ChildSelection::Resolved).await;
-    assert!(
-        resolved.contains("| 2 |") && !resolved.contains("| 1 |"),
-        "{resolved}"
-    );
-    // Through the read frame, the root's `children` key reaches both sections.
-    let request = cairn_core::internal::mcp::types::McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: String::new(),
-        run_id: None,
-        tool: "read".to_string(),
-        payload: serde_json::json!({}),
-        tool_use_id: None,
-        origin: None,
-    };
-    let default_root = crate::produce_cairn_resource(&orch, &request, "cairn://p/p/topic")
-        .await
-        .content;
-    assert!(
-        default_root.contains(
-            "1 resolved child (merged, closed or done) → `cairn://p/p/topic?children=resolved`"
-        ) && !default_root.contains("`agent/nested`"),
-        "{default_root}"
-    );
-    let resolved_root =
-        crate::produce_cairn_resource(&orch, &request, "cairn://p/p/topic?children=resolved")
-            .await
-            .content;
-    assert!(
-        resolved_root.contains("`cairn://p/p/2` **merged**")
-            && !resolved_root.contains("`cairn://p/p/1`")
-            && resolved_root.contains("`agent/nested`"),
-        "{resolved_root}"
-    );
-    orch.db
-        .local
-        .execute("UPDATE issues SET status = 'active' WHERE id = 'i2'", ())
-        .await
-        .unwrap();
     let request = cairn_core::internal::mcp::types::McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,

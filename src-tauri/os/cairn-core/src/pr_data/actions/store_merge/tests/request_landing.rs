@@ -103,7 +103,6 @@ fn request_delta(
         verdict_platforms: Vec::new(),
         avoided_executor_ids: Vec::new(),
         project_requirements: Default::default(),
-        sealed_workspace_check: None,
         command_resource_identity: None,
         resource_reservation: Default::default(),
         learned_estimate: None,
@@ -111,7 +110,6 @@ fn request_delta(
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
-        fenced_spawn: false,
     };
     let delta = crate::fleet::MutationDelta {
         base_commit: base.to_string(),
@@ -418,7 +416,7 @@ async fn an_unknown_request_publication_settles_through_the_request_arm() {
     };
     let db = fx.orch.db.local.clone();
     drop(
-        begin_landing_publication(&db, &journal, publication.clone(), true, false)
+        begin_landing_publication(&db, &journal, publication.clone(), true)
             .await
             .unwrap(),
     );
@@ -562,7 +560,7 @@ mod declared_lands {
     }
 
     async fn fixture(bin: &str) -> MergeFixture {
-        let fx = setup_clean_merge_seeded(
+        setup_clean_merge_seeded(
             bin,
             crate::services::RealGitClient,
             &[
@@ -570,9 +568,7 @@ mod declared_lands {
                 ("package.json", &package("1.2.3")),
             ],
         )
-        .await;
-        crate::projects::library_trust::trust_for_test(&fx.orch.db.local, "proj-1").await;
-        fx
+        .await
     }
 
     /// The act a filing of `bump <asked>` freezes at the store's tip now.
@@ -603,7 +599,6 @@ mod declared_lands {
             command: resolved.command,
             timeout_ms: 1_000,
             node: "cairn://p/proj/1/1/builder".into(),
-            sandbox: None,
             declaration: Some(resolved.declaration),
         }
     }
@@ -674,7 +669,6 @@ mod declared_lands {
                     output: String::new(),
                     duration_ms: None,
                     environment: None,
-                    profile_refusal: None,
                     device_id: String::new(),
                     connection_generation: 4,
                 },

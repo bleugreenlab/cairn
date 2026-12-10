@@ -13,7 +13,7 @@
 pub use cairn_workflow::effects::types::WakeCause;
 
 use crate::agent_process::stream::TranscriptEvent;
-use crate::config::{agents as config_agents, ConfigResult};
+use crate::config::{self, agents as config_agents, ConfigResult};
 use crate::db_records::{db_job_from_row, DbJob, DbRecipeNode, JOB_COLUMNS};
 use crate::execution::step_behavior::resolve_node_behavior;
 use crate::models::{
@@ -47,7 +47,6 @@ pub(crate) use node_selection::{pinned, probe_launch_supply};
 mod ordinary_admission;
 pub mod persistence;
 mod private_lane;
-pub(crate) mod replacement;
 pub use private_lane::{
     boot_ramp_active, call_lane_budgets, describe_call_lane, describe_job_launch, describe_lane,
     describe_shortfall, private_lane_budgets, private_lane_budgets_from,
@@ -63,8 +62,62 @@ pub fn promote_private_lanes_for_test(orch: &Orchestrator) {
     orch.private_lanes.wait_for_passes();
 }
 
+/// Park a database's pooled writes so admission tests can hold a claim or a
+/// renewal inside the database layer, the way an engine that parks its
+/// statements does, and count what waits behind it.
 #[cfg(test)]
-pub(crate) mod parked_writes;
+pub(crate) mod parked_writes {
+    use crate::storage::LocalDb;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// Limit `db` to one pooled write in flight and hold that slot with an
+    /// open write transaction until `release` gets a permit.
+    pub(crate) async fn hold_the_only_write_slot(
+        db: &Arc<LocalDb>,
+    ) -> (Arc<tokio::sync::Semaphore>, tokio::task::JoinHandle<()>) {
+        db.limit_pooled_writes_for_test(1);
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let held = Arc::new(tokio::sync::Semaphore::new(0));
+        let holder = {
+            let (db, release, held) = (db.clone(), release.clone(), held.clone());
+            cairn_common::task::spawn(async move {
+                db.write(move |_conn| {
+                    let (release, held) = (release.clone(), held.clone());
+                    Box::pin(async move {
+                        held.add_permits(1);
+                        release.acquire().await.expect("open").forget();
+                        Ok(())
+                    })
+                })
+                .await
+                .unwrap();
+            })
+        };
+        // A background writer can hold a slot before this transaction does.
+        // Only this transaction entering proves the slot we will release is held.
+        held.acquire().await.expect("open").forget();
+        (release, holder)
+    }
+
+    /// Pooled writes waiting for a slot whose call site is in `file`.
+    pub(crate) fn waiting_from(db: &LocalDb, file: &str) -> usize {
+        db.overdue_write_waiters(Duration::ZERO, Duration::ZERO)
+            .iter()
+            .filter(|waiter| waiter.caller.file().ends_with(file))
+            .count()
+    }
+
+    pub(crate) async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..2_000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out waiting until {what}");
+    }
+}
 
 #[cfg(test)]
 pub(crate) use persistence::prepare_session_for_test;
@@ -88,7 +141,7 @@ pub use calls::restart_call;
 // Startup call recovery (CAIRN-2548): the always-on hosts call this via
 // `cairn_core::internal::...` through the Orchestrator method.
 pub(crate) use calls::fail_orphaned_calls_on_startup;
-pub use child_tasks::{create_child_task, create_child_task_attributed};
+pub use child_tasks::create_child_task;
 pub(crate) use goal_intent::{goal_intent_for_job, goal_intent_for_run, record_goal_intent};
 pub use goal_intent::{job_goal_state, set_job_goal_intent, GoalDisplay, GoalIntent, JobGoalState};
 pub(crate) use inputs::{
@@ -123,8 +176,6 @@ pub use persistence::live_run_for_job;
 pub use persistence::load_job_conn;
 pub(crate) use slash_commands::resolve_skill_slash_command;
 pub(crate) use snapshots::queued_transcript_event;
-#[cfg(test)]
-pub(crate) use snapshots::{store_attention_push_event, AttentionDelivery};
 pub(crate) use turns::{admit_codex_goal_turn, CodexGoalTurnAdmission};
 // Delegation reaches the host-execution invariant here: a job that arrives at
 // delegation with no execution gets one carrying its OWN agent, not an empty
@@ -465,24 +516,23 @@ pub async fn mark_job_start_failed(
         }
     }
 
-    wake_waiters_of_settled_job(orch, job_id, latest_run_id.as_deref());
+    wake_waiters_after_start_failure(orch, job_id, latest_run_id.as_deref());
 }
 
-/// Answer whoever is waiting on a job that just settled without its run
-/// finalizing: one that failed to start, or a task its spawner stopped.
+/// Answer whoever is waiting on a job that just failed to start.
 ///
-/// A delegated parent is normally woken by its child's run finalizing, which
-/// such a child never does, so a parent parked on it would sit there until the
-/// boot heal. The completion broadcast tells an inline waiter to re-read its
-/// children; the resume gate wakes a parked one. The gate is idempotent and
-/// self-gating, so for a job no delegated packet names — or a sibling batch
-/// still in flight — it is a no-op.
+/// A delegated parent is normally woken by its child's run finalizing, which a
+/// child that failed to start never does, so a parent parked on it would sit
+/// there until the boot heal. The completion broadcast tells an inline waiter
+/// to re-read its children; the resume gate wakes a parked one. The gate is
+/// idempotent and self-gating, so for a job no delegated packet names — or a
+/// sibling batch still in flight — it is a no-op.
 ///
-/// The gate runs on its own thread, after every piece of the caller's
-/// bookkeeping. It may launch the parent's next turn, and that launch must
+/// The gate runs on its own thread, after every piece of the failure's
+/// bookkeeping above. It may launch the parent's next turn, and that launch must
 /// neither re-enter the admission path a promoted start failure arrives from
 /// nor make that path's bookkeeping wait on it.
-pub(crate) fn wake_waiters_of_settled_job(orch: &Orchestrator, job_id: &str, run_id: Option<&str>) {
+fn wake_waiters_after_start_failure(orch: &Orchestrator, job_id: &str, run_id: Option<&str>) {
     if let Some(run_id) = run_id {
         let _ = orch.run_completions.send(run_id.to_string());
     }
@@ -490,7 +540,7 @@ pub(crate) fn wake_waiters_of_settled_job(orch: &Orchestrator, job_id: &str, run
     let job_id = job_id.to_string();
     let thread_job_id = job_id.clone();
     let spawned = std::thread::Builder::new()
-        .name("settled-job-wake".to_string())
+        .name("start-failure-wake".to_string())
         .spawn(move || {
             if let Err(error) =
                 crate::execution::delegation::resume_suspended_parent_after_task_completion(
@@ -499,12 +549,12 @@ pub(crate) fn wake_waiters_of_settled_job(orch: &Orchestrator, job_id: &str, run
                 )
             {
                 log::warn!(
-                    "Failed to wake the parent of job {thread_job_id} after it settled: {error}"
+                    "Failed to wake the parent of job {thread_job_id} after its start failed: {error}"
                 );
             }
         });
     if let Err(error) = spawned {
-        log::error!("Could not wake the parent of job {job_id} after it settled: {error}");
+        log::error!("Could not wake the parent of job {job_id} after its start failed: {error}");
     }
 }
 
@@ -714,7 +764,6 @@ fn run_start_mode(session_start: &crate::backends::SessionStart) -> &'static str
     match session_start {
         crate::backends::SessionStart::New { .. } => "fresh",
         crate::backends::SessionStart::Resume { .. } => "resume",
-        crate::backends::SessionStart::Rewind { .. } => "rewind",
         crate::backends::SessionStart::Fork { .. } => "fork",
     }
 }

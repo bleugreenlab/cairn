@@ -1383,490 +1383,10 @@ fn hook_settings_file(mcp_callback_port: u16) -> cairn_models::interface::sessio
 /// Claude CLI agent backend.
 pub struct ClaudeBackend;
 
-/// What opening a Claude process needs, and nothing about persisting or
-/// registering it: the open half of a start, separable so a process can be
-/// opened for a run whose row does not exist yet (a held replacement).
-/// An ordinary start derives it from its [`SessionConfig`].
-#[derive(Debug, Clone)]
-pub(crate) struct ClaudeOpenConfig {
-    /// The run the process speaks for: its `CAIRN_RUN_ID` and lineage root.
-    pub(crate) run_id: String,
-    pub(crate) working_dir: String,
-    pub(crate) session_start: crate::backends::SessionStart,
-    pub(crate) model: Option<crate::models::Model>,
-    pub(crate) reasoning_effort: Option<String>,
-    pub(crate) max_thinking_tokens: Option<i32>,
-    pub(crate) permissions: super::AgentPermissions,
-    pub(crate) output_schema: Option<serde_json::Value>,
-    pub(crate) mcp: cairn_models::session::mcp::McpServer,
-    /// Minted for `run_id`.
-    pub(crate) mcp_bearer: Option<crate::mcp::run_bearer::RunBearer>,
-    pub(crate) identity: Option<crate::identity::UserIdentity>,
-    /// `None` for an interactive process, whose input arrives on stdin.
-    pub(crate) one_shot_prompt: Option<String>,
-    pub(crate) prompt_profile: crate::system_prompt::PromptProfile,
-    pub(crate) system_prompt_content: Option<String>,
-    pub(crate) system_prompt_dynamic_tail: Option<String>,
-}
-
-impl ClaudeOpenConfig {
-    fn of(config: &SessionConfig) -> Self {
-        Self {
-            run_id: config.run_id.clone(),
-            working_dir: config.working_dir.clone(),
-            session_start: config.session_start.clone(),
-            model: config.model.clone(),
-            reasoning_effort: config.reasoning_effort.clone(),
-            max_thinking_tokens: config.max_thinking_tokens,
-            permissions: config.permissions.clone(),
-            output_schema: config.output_schema.clone(),
-            mcp: config.mcp.clone(),
-            mcp_bearer: config.mcp_bearer.clone(),
-            identity: config.identity.clone(),
-            one_shot_prompt: (!config.bidirectional).then(|| config.prompt.clone()),
-            prompt_profile: config.prompt_profile,
-            system_prompt_content: config.system_prompt_content.clone(),
-            system_prompt_dynamic_tail: config.system_prompt_dynamic_tail.clone(),
-        }
-    }
-
-    /// The uniform system-prompt stack (cairn + workspace + project + role +
-    /// orientation) shared by every backend, delivered to Claude as ONE file via
-    /// --system-prompt-file, fully replacing CC's default. The file bytes equal
-    /// the persisted segment concatenation exactly. Project/local CLAUDE.md
-    /// native memory is suppressed via --setting-sources user in the CLI args,
-    /// so the project instruction layer reaches Claude exactly once.
-    pub(crate) fn prompt_segments(&self) -> Vec<crate::orchestrator::session::PromptSegment> {
-        let workspace_instructions = crate::workspace::instructions::read_workspace_instructions();
-        let project_instructions = crate::workspace::instructions::read_project_instructions(
-            std::path::Path::new(&self.working_dir),
-        );
-        assemble_prompt_segments(
-            &crate::system_prompt::cairn_system_prompt(self.prompt_profile),
-            workspace_instructions.as_deref(),
-            project_instructions.as_deref(),
-            self.system_prompt_content.as_deref(),
-            self.system_prompt_dynamic_tail.as_deref(),
-        )
-    }
-}
-
-/// A Claude process spawned for a run and given nothing yet: no input, no
-/// transcript row, no registration. [`attach_claude`] makes it the run's
-/// process; until then whoever holds it is responsible for stopping it.
-pub(crate) struct OpenedClaude {
-    pub(crate) launched: cairn_models::interface::session::LaunchedSession,
-    /// The prompt the process was launched with, recorded when it attaches.
-    pub(crate) prompt_segments: Vec<crate::orchestrator::session::PromptSegment>,
-    effective_model: Option<String>,
-    credential_generation: Option<u64>,
-    resume_predates_api_key_home: bool,
-}
-
-/// Why [`open_claude`] opened nothing. A spawn failure is the one an ordinary
-/// start reports on its run's transcript.
-#[derive(Debug)]
-pub(crate) enum OpenFailure {
-    Spawn(String),
-    Refused(String),
-}
-
-impl std::fmt::Display for OpenFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Spawn(reason) => {
-                write!(f, "{}", SessionError::Spawn(reason.clone()))
-            }
-            Self::Refused(reason) => f.write_str(reason),
-        }
-    }
-}
-
-impl From<String> for OpenFailure {
-    fn from(reason: String) -> Self {
-        Self::Refused(reason)
-    }
-}
-
-/// Open the Claude process `open` describes: settle its credential, repair a
-/// replayed conversation, resolve the managed CLI, spawn it, and record its
-/// lineage root for `open.run_id`. Writes no row about the run and sends no
-/// input. The one open path of every Claude session, ordinary or held.
-pub(crate) fn open_claude(
-    orch: &Orchestrator,
-    open: &ClaudeOpenConfig,
-    prompt_segments: Vec<crate::orchestrator::session::PromptSegment>,
-    start_time: std::time::Instant,
-) -> Result<OpenedClaude, OpenFailure> {
-    let session_id = Some(open.session_start.session_id().to_string());
-    // Effective model recorded on the process handle for warm-reuse
-    // reconciliation.
-    let effective_model = open.model.as_ref().map(|m| m.as_str().to_string());
-    // `working_dir` is this run's process residence — the job scratch dir the
-    // CLI runs in, which is writable under the fence and reclaimed with the job.
-    let system_prompt = system_prompt_placement(
-        std::path::Path::new(&open.working_dir),
-        &open.run_id,
-        flatten_prompt_segments(&prompt_segments),
-    );
-
-    let mcp_bearer = open
-        .mcp_bearer
-        .as_ref()
-        .ok_or_else(|| format!("run {} has no MCP bearer to attach Cairn with", open.run_id))?;
-    let mcp_credential = crate::mcp::run_bearer::mcp_credential_env(&open.mcp, mcp_bearer)?;
-
-    // Prefer the pre-resolved identity (includes project overrides).
-    let identity = open.identity.clone().or_else(|| orch.get_identity());
-
-    // The Cairn-managed Claude profile, when the identity carries one.
-    let managed_account = identity.as_ref().and_then(|user| match &user.claude_auth {
-        Some(crate::credentials::ClaudeAuth::ManagedProfile { account_id }) => {
-            Some(account_id.clone())
-        }
-        _ => None,
-    });
-
-    // Fail closed. A session that spawns without an explicit credential
-    // runs on whatever account is signed in at the user level: invisible to
-    // usage routing, unattributable, and impossible to switch away from
-    // when it runs out. Refusing to start says so; starting anyway looks
-    // like it worked and quietly spends someone else's subscription.
-    let user = identity.ok_or_else(|| NO_CLAUDE_CREDENTIAL.to_string())?;
-    let on_api_key = matches!(
-        user.claude_auth,
-        Some(crate::credentials::ClaudeAuth::ApiKey(_))
-    );
-    let mut secrets = match mcp_credential {
-        Some((var, value)) => {
-            log::info!("Using {} for run {}", var, open.run_id);
-            SecretEnv::new().with(var, value)
-        }
-        None => SecretEnv::new(),
-    };
-    // The home is also where the CLI keeps the conversation a resume
-    // replays, so the transcript repair below reads the same path.
-    let ClaudeLaunchCredential {
-        secrets: credential,
-        generation: credential_generation,
-        config_dir: claude_config_dir,
-    } = claude_launch_credential(orch, &user)?;
-    secrets.extend(credential);
-
-    log::info!(
-        "Injected user identity into session: {} <{}>",
-        user.name,
-        user.email
-    );
-
-    let spec = SessionSpec {
-        start: open.session_start.clone(),
-        model: open.model.as_ref().map(|model| model.to_string()),
-        // Claude's CLI replaced --max-thinking-tokens with --effort. Prefer an
-        // explicit effort; fall back to "high" for legacy presets that still
-        // only carry a (now-ignored) max_thinking_tokens budget.
-        effort: open
-            .reasoning_effort
-            .clone()
-            .or_else(|| open.max_thinking_tokens.map(|_| "high".to_string())),
-        // The three verbs are always allow-listed and native tools are
-        // disallowed, so no CLI permission prompt is ever needed: escape
-        // gating happens inside the verb handlers (the worktree fence).
-        approval: super::approval_mode(open.permissions.fence),
-        output_schema: open.output_schema.clone(),
-        cwd: open.working_dir.clone(),
-        env: claude_launch_env(&open.run_id, &user),
-        mcp: Some(super::cairn_servers(&open.mcp)),
-        secrets,
-        account_id: managed_account,
-        provider: ProviderSpec::Claude(ClaudeSpec {
-            system_prompt,
-            hook_settings: Some(hook_settings_file(orch.mcp_callback_port)),
-            mode: match &open.one_shot_prompt {
-                None => ClaudeMode::Interactive,
-                Some(prompt) => ClaudeMode::OneShot {
-                    prompt: prompt.clone(),
-                },
-            },
-        }),
-    };
-
-    let mut event =
-        crate::resume_timing::ResumeTimingEvent::new("claude_args_ready").elapsed(start_time);
-    event.run_id = Some(&open.run_id);
-    event.session_id = session_id.as_deref();
-    event.emit();
-
-    // A resume hands the CLI its own persisted conversation to replay, and a
-    // single content block the API rejects there kills the session for good:
-    // every later resume, including a well-formed operator message, fails
-    // with the same 400 (CAIRN-3263). Repair it now, while no CLI process
-    // holds the file open.
-    let mut resume_predates_api_key_home = false;
-    if let Some(backend_id) = open.session_start.replayed_backend_id() {
-        let repair_started = std::time::Instant::now();
-        let repair = super::claude_transcript::repair_before_resume(
-            &claude_config_dir,
-            std::path::Path::new(&open.working_dir),
-            backend_id,
-        );
-        // An API-key conversation from before API-key launches had a home
-        // of their own is in the operator's `~/.claude`, which is never
-        // read: its absence here is the whole test.
-        resume_predates_api_key_home = on_api_key && !repair.transcript_found;
-        let mut event = crate::resume_timing::ResumeTimingEvent::new("claude_transcript_repair")
-            .elapsed(repair_started);
-        event.run_id = Some(&open.run_id);
-        event.session_id = session_id.as_deref();
-        event.mode = Some(if repair.used_full_scan {
-            "full"
-        } else {
-            "incremental"
-        });
-        event.count = Some(repair.lines_parsed);
-        event.bytes = Some(repair.bytes_read.min(usize::MAX as u64) as usize);
-        event.emit();
-    }
-
-    // Check if we need to evict a warm process to make room
-    orch.collect_warm_if_needed();
-    let spawn_started = std::time::Instant::now();
-
-    let runtime = orch.models_runtime();
-    // Resolved here, against the run, so a launch held by the first
-    // install says so on its transcript and a refusal is written there;
-    // `open` then finds the release in place.
-    crate::orchestrator::models::resolve_managed_cli(
-        orch,
-        runtime.host.as_ref(),
-        cairn_models::interface::session::Cli::Claude,
-        &open.run_id,
-        session_id.as_deref(),
-    )?;
-    let root = orch.run_bearers.pending_root(
-        &open.mcp,
-        crate::mcp::run_bearer::BearerScope::Run(open.run_id.clone()),
-    );
-    let launched =
-        runtime
-            .claude
-            .open(runtime.host.as_ref(), spec)
-            .map_err(|error| match error {
-                SessionError::Spawn(reason) => {
-                    log::debug!("ClaudeBackend: spawn failed: {}", reason);
-                    OpenFailure::Spawn(reason)
-                }
-                other => OpenFailure::Refused(other.to_string()),
-            })?;
-    orch.run_bearers.record_root(
-        root,
-        launched
-            .process
-            .lock()
-            .ok()
-            .and_then(|child| child.as_ref().map(|child| child.id())),
-    );
-    let mut event = crate::resume_timing::ResumeTimingEvent::new("claude_process_spawned")
-        .elapsed(spawn_started);
-    event.run_id = Some(&open.run_id);
-    event.session_id = session_id.as_deref();
-    event.emit();
-    Ok(OpenedClaude {
-        launched,
-        prompt_segments,
-        effective_model,
-        credential_generation,
-        resume_predates_api_key_home,
-    })
-}
-
-/// Open the process `config` describes and attach it, with `first_input` as its
-/// first message: every Claude start that adopts no held process.
-fn start_fresh(
-    orch: &Orchestrator,
-    config: &SessionConfig,
-    run_db: Arc<LocalDb>,
-    first_input: &crate::agent_process::stdin::MessageContent,
-    start_time: std::time::Instant,
-) -> Result<(), String> {
-    let session_id = Some(config.session_start.session_id().to_string());
-    let open = ClaudeOpenConfig::of(config);
-    let prompt_segments = open.prompt_segments();
-    persist_system_prompt_event(
-        orch,
-        &config.run_id,
-        session_id.as_deref(),
-        "claude",
-        &prompt_segments,
-    );
-    orch.start_attempts.handshake_began(&config.run_id);
-    if !config.bidirectional {
-        // A one-shot's prompt rides its spawn.
-        orch.start_attempts.delivering_input(&config.run_id);
-    }
-    let opened = open_claude(orch, &open, prompt_segments, start_time).map_err(|failure| {
-        if let OpenFailure::Spawn(reason) = &failure {
-            insert_error_event(
-                orch,
-                &config.run_id,
-                session_id.as_deref(),
-                &format!("Failed to start Claude: {}", reason),
-            );
-        }
-        failure.to_string()
-    })?;
-    attach_claude(orch, config, opened, run_db, first_input, start_time)
-}
-
-/// Make `opened` the process of `config.run_id`: the run goes live, the
-/// process is registered (with its credential feed), `first_input` is its first
-/// message, and its reader starts. The attach half of every Claude start.
-fn attach_claude(
-    orch: &Orchestrator,
-    config: &SessionConfig,
-    opened: OpenedClaude,
-    run_db: Arc<LocalDb>,
-    first_input: &crate::agent_process::stdin::MessageContent,
-    start_time: std::time::Instant,
-) -> Result<(), String> {
-    let session_id = Some(config.session_start.session_id().to_string());
-    let OpenedClaude {
-        launched,
-        prompt_segments: _,
-        effective_model,
-        credential_generation,
-        resume_predates_api_key_home,
-    } = opened;
-    let bidirectional = config.bidirectional;
-
-    // Transition run to Running AFTER successful spawn (sets started_at accurately)
-    if let Err(e) = transition_run_to_live(CLAUDE_BACKEND_NAME, orch, &run_db, &config.run_id) {
-        log::warn!("Failed to transition run to running: {}", e);
-        // The job is already Running: the cold start's compare-and-set or the
-        // resume's `transition_job_to_running` wrote it before the spawn.
-    }
-
-    let SessionEvents::ClaudeStream { stdout, stderr } = launched.events else {
-        return Err("the Claude CLI opened a session with no stream-json output".to_string());
-    };
-    let confirm_backend_id_after_init = should_confirm_backend_id_after_init(&config.session_start);
-
-    // Drain stderr on its own thread, keeping a joinable handle so the
-    // reader thread can read any typed failure it classified before
-    // deciding what stdout EOF meant.
-    let stderr_watch = stderr.map(StderrWatch::spawn);
-
-    let control = Arc::new(Mutex::new(Some(launched.control)));
-
-    // Get job_id for warm process tracking
-    let process_job_id: Option<String> = run_job_id(CLAUDE_BACKEND_NAME, &run_db, &config.run_id);
-
-    {
-        let mut active_process = crate::agent_process::process::ActiveProcess::new(
-            launched.process,
-            control.clone(),
-            session_id.clone(),
-            process_job_id,
-        );
-        active_process.model = effective_model.clone();
-        active_process.account_id = config.account_id.clone();
-        record_run_account(
-            CLAUDE_BACKEND_NAME,
-            &run_db,
-            &config.run_id,
-            config.account_id.as_deref(),
-        );
-        let fed_account = launched.facts.account_id.clone();
-        active_process.facts = Some(launched.facts);
-        // Only a process with a live stdin can take a renewed credential;
-        // a one-shot runs out its turn on the one it launched with. If
-        // registering the process fails, the handle and its registration
-        // drop together.
-        active_process.credential_feed = credential_generation
-            .filter(|_| bidirectional)
-            .zip(fed_account)
-            .map(|(generation, account)| {
-                orch.claude_feeds().register(
-                    config.run_id.clone(),
-                    account,
-                    generation,
-                    control.clone(),
-                )
-            });
-        orch.process_state
-            .register_process(config.run_id.clone(), active_process)?;
-    }
-
-    // In bidirectional mode, the first turn goes in over stdin.
-    if bidirectional {
-        let mut guard = control.lock().map_err(|e| e.to_string())?;
-        if let Some(control) = guard.as_mut() {
-            orch.start_attempts.delivering_input(&config.run_id);
-            control.open_turn(first_input, config.opening_author)?;
-            super::rewind_checkpoint::bind_delivered_turn(
-                &run_db,
-                &config.run_id,
-                None,
-                control.delivery_receipt(),
-            );
-            let mut event =
-                crate::resume_timing::ResumeTimingEvent::new("claude_initial_stdin_written")
-                    .elapsed(start_time);
-            event.run_id = Some(&config.run_id);
-            event.session_id = session_id.as_deref();
-            event.emit();
-            log::info!(
-                "Sent initial prompt via stdin ({} chars)",
-                first_input.text.len()
-            );
-        }
-    }
-
-    // Clone what we need for the reader thread
-    let run_id = config.run_id.clone();
-    let orch = orch.clone();
-    let emitter = orch.services.emitter.clone();
-
-    let thread_session_id = session_id.clone();
-
-    // The reader below reports this process's first output, so a boot-ramp
-    // spawn keeps warming past registration until it does. Marked here,
-    // before the reader exists and before this start returns, so the
-    // promoter never reads it unset.
-    crate::execution::jobs::spawn_reports_first_output(&orch, &run_id);
-
-    // Spawn thread to read stdout and emit events
-    thread::spawn(move || {
-        ClaudeBackend::reader_thread(
-            &orch,
-            &emitter,
-            &run_id,
-            thread_session_id,
-            effective_model,
-            confirm_backend_id_after_init,
-            resume_predates_api_key_home,
-            stdout,
-            stderr_watch,
-            run_db,
-        );
-    });
-
-    let mut event =
-        crate::resume_timing::ResumeTimingEvent::new("claude_reader_started").elapsed(start_time);
-    event.run_id = Some(&config.run_id);
-    event.session_id = session_id.as_deref();
-    event.emit();
-    Ok(())
-}
-
-/// A rewind continues the same Claude session, but under a new Cairn session
-/// row that has no backend id yet, so its init confirms one like a new start.
 fn should_confirm_backend_id_after_init(session_start: &crate::backends::SessionStart) -> bool {
     matches!(
         session_start,
-        crate::backends::SessionStart::New { .. }
-            | crate::backends::SessionStart::Rewind { .. }
-            | crate::backends::SessionStart::Fork { .. }
+        crate::backends::SessionStart::New { .. } | crate::backends::SessionStart::Fork { .. }
     )
 }
 
@@ -1938,6 +1458,7 @@ impl AgentBackend for ClaudeBackend {
         _admitted: crate::backends::Admitted,
     ) -> Result<(), String> {
         let start_time = std::time::Instant::now();
+
         let session_id = Some(config.session_start.session_id().to_string());
         let mut event = crate::resume_timing::ResumeTimingEvent::new("claude_prepare_start");
         event.run_id = Some(&config.run_id);
@@ -1950,6 +1471,46 @@ impl AgentBackend for ClaudeBackend {
         event.bytes = Some(config.prompt.len());
         event.emit();
 
+        // Effective model recorded on the process handle for warm-reuse
+        // reconciliation (captured before `config.model` is moved into args).
+        let effective_model = config.model.as_ref().map(|m| m.as_str().to_string());
+
+        let workspace_instructions = crate::workspace::instructions::read_workspace_instructions();
+        let project_instructions = crate::workspace::instructions::read_project_instructions(
+            std::path::Path::new(&config.working_dir),
+        );
+
+        // Assemble the uniform system-prompt stack (cairn + workspace + project +
+        // role + orientation) shared by every backend, then deliver it as ONE
+        // file via --system-prompt-file, fully replacing CC's default. The file
+        // bytes equal the persisted segment concatenation exactly. Project/local
+        // CLAUDE.md native memory (a separate context-injection mechanism) is
+        // suppressed via --setting-sources user in the CLI args, so the project
+        // instruction layer reaches Claude exactly once — through the assembled
+        // `project` segment, not also through CC auto-discovery.
+        let prompt_segments = assemble_prompt_segments(
+            &crate::system_prompt::cairn_system_prompt(config.prompt_profile),
+            workspace_instructions.as_deref(),
+            project_instructions.as_deref(),
+            config.system_prompt_content.as_deref(),
+            config.system_prompt_dynamic_tail.as_deref(),
+        );
+        // `working_dir` is this run's process residence — the job scratch dir the
+        // CLI runs in, which is writable under the fence and reclaimed with the job.
+        let system_prompt = system_prompt_placement(
+            std::path::Path::new(&config.working_dir),
+            &config.run_id,
+            flatten_prompt_segments(&prompt_segments),
+        );
+
+        persist_system_prompt_event(
+            orch,
+            &config.run_id,
+            session_id.as_deref(),
+            "claude",
+            &prompt_segments,
+        );
+
         // Resolve the run's owning DB ONCE (CAIRN-2208) and thread it through the
         // transcript/stream/run-state writes below. A team run lives wholly in its
         // synced replica; targeting the private DB would fail the
@@ -1957,67 +1518,295 @@ impl AgentBackend for ClaudeBackend {
         // closed replica fails fast rather than orphaning a live agent.
         let run_db = resolve_run_db(CLAUDE_BACKEND_NAME, orch, &config.run_id)?;
 
-        // An installed replacement's successor is decided here, at the actual
-        // start, however long admission held it and from the durable record
-        // rather than anything the launch carried: the process prepared for it
-        // while the replacement was reserved is adopted and given the corrected
-        // message as its first input, or, when that process is gone, the
-        // config's own fresh start runs from the recorded safe prefix.
-        if let Some(held) =
-            crate::execution::jobs::replacement::held_start_for_run(&run_db, &config.run_id)?
-        {
-            if !matches!(
-                config.session_start,
-                crate::backends::SessionStart::New { .. }
-            ) {
-                return Err(
-                    "a held replacement's fallback must be a fresh conversation, never a resume of the uncut one"
-                        .to_string(),
-                );
+        let mcp_bearer = config.mcp_bearer.as_ref().ok_or_else(|| {
+            format!(
+                "run {} has no MCP bearer to attach Cairn with",
+                config.run_id
+            )
+        })?;
+        let mcp_credential = crate::mcp::run_bearer::mcp_credential_env(&config.mcp, mcp_bearer)?;
+
+        // Inject user identity into Claude process environment
+        // Prefer pre-resolved identity from SessionConfig (includes project overrides)
+        let identity = config
+            .identity
+            .as_ref()
+            .cloned()
+            .or_else(|| orch.get_identity());
+
+        // The Cairn-managed Claude profile, when the identity carries one.
+        let managed_account = identity.as_ref().and_then(|user| match &user.claude_auth {
+            Some(crate::credentials::ClaudeAuth::ManagedProfile { account_id }) => {
+                Some(account_id.clone())
             }
-            let successor = config.session_start.session_id().to_string();
-            let model = config
-                .model
-                .as_ref()
-                .map(|model| model.as_str().to_string());
-            match super::claude_held::launch(&held, &config.run_id, &config.message_content) {
-                super::claude_held::HeldLaunch::Adopt(opened, first_input) => {
-                    persist_system_prompt_event(
+            _ => None,
+        });
+
+        // Fail closed. A session that spawns without an explicit credential
+        // runs on whatever account is signed in at the user level: invisible to
+        // usage routing, unattributable, and impossible to switch away from
+        // when it runs out. Refusing to start says so; starting anyway looks
+        // like it worked and quietly spends someone else's subscription.
+        let user = identity.ok_or_else(|| NO_CLAUDE_CREDENTIAL.to_string())?;
+        let on_api_key = matches!(
+            user.claude_auth,
+            Some(crate::credentials::ClaudeAuth::ApiKey(_))
+        );
+        let mut secrets = match mcp_credential {
+            Some((var, value)) => {
+                log::info!("Using {} for run {}", var, config.run_id);
+                SecretEnv::new().with(var, value)
+            }
+            None => SecretEnv::new(),
+        };
+        // The home is also where the CLI keeps the conversation a resume
+        // replays, so the transcript repair below reads the same path.
+        let ClaudeLaunchCredential {
+            secrets: credential,
+            generation: credential_generation,
+            config_dir: claude_config_dir,
+        } = claude_launch_credential(orch, &user)?;
+        secrets.extend(credential);
+
+        log::info!(
+            "Injected user identity into session: {} <{}>",
+            user.name,
+            user.email
+        );
+
+        let bidirectional = config.bidirectional;
+        let spec = SessionSpec {
+            start: config.session_start.clone(),
+            model: config.model.as_ref().map(|model| model.to_string()),
+            // Claude's CLI replaced --max-thinking-tokens with --effort. Prefer an
+            // explicit effort; fall back to "high" for legacy presets that still
+            // only carry a (now-ignored) max_thinking_tokens budget.
+            effort: config
+                .reasoning_effort
+                .clone()
+                .or_else(|| config.max_thinking_tokens.map(|_| "high".to_string())),
+            // The three verbs are always allow-listed and native tools are
+            // disallowed, so no CLI permission prompt is ever needed: escape
+            // gating happens inside the verb handlers (the worktree fence).
+            approval: super::approval_mode(config.permissions.fence),
+            output_schema: config.output_schema.clone(),
+            cwd: config.working_dir.clone(),
+            env: claude_launch_env(&config.run_id, &user),
+            mcp: Some(super::cairn_servers(&config.mcp)),
+            secrets,
+            account_id: managed_account,
+            provider: ProviderSpec::Claude(ClaudeSpec {
+                system_prompt,
+                hook_settings: Some(hook_settings_file(orch.mcp_callback_port)),
+                mode: if bidirectional {
+                    ClaudeMode::Interactive
+                } else {
+                    ClaudeMode::OneShot {
+                        prompt: config.prompt.clone(),
+                    }
+                },
+            }),
+        };
+
+        let mut event =
+            crate::resume_timing::ResumeTimingEvent::new("claude_args_ready").elapsed(start_time);
+        event.run_id = Some(&config.run_id);
+        event.session_id = session_id.as_deref();
+        event.emit();
+
+        // A resume hands the CLI its own persisted conversation to replay, and a
+        // single content block the API rejects there kills the session for good:
+        // every later resume, including a well-formed operator message, fails
+        // with the same 400 (CAIRN-3263). Repair it now, while no CLI process
+        // holds the file open.
+        let mut resume_predates_api_key_home = false;
+        if let Some(backend_id) = config.session_start.replayed_backend_id() {
+            let repair_started = std::time::Instant::now();
+            let repair = super::claude_transcript::repair_before_resume(
+                &claude_config_dir,
+                std::path::Path::new(&config.working_dir),
+                backend_id,
+            );
+            // An API-key conversation from before API-key launches had a home
+            // of their own is in the operator's `~/.claude`, which is never
+            // read: its absence here is the whole test.
+            resume_predates_api_key_home = on_api_key && !repair.transcript_found;
+            let mut event =
+                crate::resume_timing::ResumeTimingEvent::new("claude_transcript_repair")
+                    .elapsed(repair_started);
+            event.run_id = Some(&config.run_id);
+            event.session_id = session_id.as_deref();
+            event.mode = Some(if repair.used_full_scan {
+                "full"
+            } else {
+                "incremental"
+            });
+            event.count = Some(repair.lines_parsed);
+            event.bytes = Some(repair.bytes_read.min(usize::MAX as u64) as usize);
+            event.emit();
+        }
+
+        // Check if we need to evict a warm process to make room
+        orch.collect_warm_if_needed();
+        let spawn_started = std::time::Instant::now();
+
+        let runtime = orch.models_runtime();
+        // Resolved here, against the run, so a launch held by the first
+        // install says so on its transcript and a refusal is written there;
+        // `open` then finds the release in place.
+        crate::orchestrator::models::resolve_managed_cli(
+            orch,
+            runtime.host.as_ref(),
+            cairn_models::interface::session::Cli::Claude,
+            &config.run_id,
+            session_id.as_deref(),
+        )?;
+        let root = orch.run_bearers.pending_root(
+            &config.mcp,
+            crate::mcp::run_bearer::BearerScope::Run(config.run_id.clone()),
+        );
+        let launched = runtime
+            .claude
+            .open(runtime.host.as_ref(), spec)
+            .map_err(|error| {
+                if let SessionError::Spawn(reason) = &error {
+                    log::debug!("ClaudeBackend: spawn failed: {}", reason);
+                    insert_error_event(
                         orch,
                         &config.run_id,
                         session_id.as_deref(),
-                        "claude",
-                        &opened.prompt_segments,
+                        &format!("Failed to start Claude: {}", reason),
                     );
-                    crate::execution::jobs::replacement::record_held_start(
-                        orch,
-                        &held,
-                        &config.run_id,
-                        &successor,
-                        model.as_deref(),
-                        true,
-                    )?;
-                    return attach_claude(orch, &config, opened, run_db, &first_input, start_time);
                 }
-                super::claude_held::HeldLaunch::Fallback(first_input) => {
-                    log::warn!(
-                        "replacement {} for run {}: its prepared Claude process is gone; starting from the recorded safe prefix",
-                        held.operation_id,
-                        config.run_id
-                    );
-                    crate::execution::jobs::replacement::record_held_start(
-                        orch,
-                        &held,
-                        &config.run_id,
-                        &successor,
-                        model.as_deref(),
-                        false,
-                    )?;
-                    return start_fresh(orch, &config, run_db, &first_input, start_time);
-                }
+                error.to_string()
+            })?;
+        orch.run_bearers.record_root(
+            root,
+            launched
+                .process
+                .lock()
+                .ok()
+                .and_then(|child| child.as_ref().map(|child| child.id())),
+        );
+        let mut event = crate::resume_timing::ResumeTimingEvent::new("claude_process_spawned")
+            .elapsed(spawn_started);
+        event.run_id = Some(&config.run_id);
+        event.session_id = session_id.as_deref();
+        event.emit();
+
+        // Transition run to Running AFTER successful spawn (sets started_at accurately)
+        if let Err(e) = transition_run_to_live(CLAUDE_BACKEND_NAME, orch, &run_db, &config.run_id) {
+            log::warn!("Failed to transition run to running: {}", e);
+            // The job is already Running: the cold start's compare-and-set or the
+            // resume's `transition_job_to_running` wrote it before the spawn.
+        }
+
+        let SessionEvents::ClaudeStream { stdout, stderr } = launched.events else {
+            return Err("the Claude CLI opened a session with no stream-json output".to_string());
+        };
+        let confirm_backend_id_after_init =
+            should_confirm_backend_id_after_init(&config.session_start);
+
+        // Drain stderr on its own thread, keeping a joinable handle so the
+        // reader thread can read any typed failure it classified before
+        // deciding what stdout EOF meant.
+        let stderr_watch = stderr.map(StderrWatch::spawn);
+
+        let control = Arc::new(Mutex::new(Some(launched.control)));
+
+        // Get job_id for warm process tracking
+        let process_job_id: Option<String> =
+            run_job_id(CLAUDE_BACKEND_NAME, &run_db, &config.run_id);
+
+        {
+            let mut active_process = crate::agent_process::process::ActiveProcess::new(
+                launched.process,
+                control.clone(),
+                session_id.clone(),
+                process_job_id,
+            );
+            active_process.model = effective_model.clone();
+            active_process.account_id = config.account_id.clone();
+            record_run_account(
+                CLAUDE_BACKEND_NAME,
+                &run_db,
+                &config.run_id,
+                config.account_id.as_deref(),
+            );
+            let fed_account = launched.facts.account_id.clone();
+            active_process.facts = Some(launched.facts);
+            // Only a process with a live stdin can take a renewed credential;
+            // a one-shot runs out its turn on the one it launched with. If
+            // registering the process fails, the handle and its registration
+            // drop together.
+            active_process.credential_feed = credential_generation
+                .filter(|_| bidirectional)
+                .zip(fed_account)
+                .map(|(generation, account)| {
+                    orch.claude_feeds().register(
+                        config.run_id.clone(),
+                        account,
+                        generation,
+                        control.clone(),
+                    )
+                });
+            orch.process_state
+                .register_process(config.run_id.clone(), active_process)?;
+        }
+
+        // In bidirectional mode, the first turn goes in over stdin.
+        if bidirectional {
+            let mut guard = control.lock().map_err(|e| e.to_string())?;
+            if let Some(control) = guard.as_mut() {
+                control.open_turn(&config.message_content, config.opening_author)?;
+                let mut event =
+                    crate::resume_timing::ResumeTimingEvent::new("claude_initial_stdin_written")
+                        .elapsed(start_time);
+                event.run_id = Some(&config.run_id);
+                event.session_id = session_id.as_deref();
+                event.emit();
+                log::info!(
+                    "Sent initial prompt via stdin ({} chars)",
+                    config.prompt.len()
+                );
             }
         }
-        start_fresh(orch, &config, run_db, &config.message_content, start_time)
+
+        // Clone what we need for the reader thread
+        let run_id = config.run_id.clone();
+        let orch = orch.clone();
+        let emitter = orch.services.emitter.clone();
+
+        let thread_session_id = session_id.clone();
+
+        // The reader below reports this process's first output, so a boot-ramp
+        // spawn keeps warming past registration until it does. Marked here,
+        // before the reader exists and before this start returns, so the
+        // promoter never reads it unset.
+        crate::execution::jobs::spawn_reports_first_output(&orch, &run_id);
+
+        // Spawn thread to read stdout and emit events
+        thread::spawn(move || {
+            Self::reader_thread(
+                &orch,
+                &emitter,
+                &run_id,
+                thread_session_id,
+                effective_model,
+                confirm_backend_id_after_init,
+                resume_predates_api_key_home,
+                stdout,
+                stderr_watch,
+                run_db,
+            );
+        });
+
+        let mut event = crate::resume_timing::ResumeTimingEvent::new("claude_reader_started")
+            .elapsed(start_time);
+        event.run_id = Some(&config.run_id);
+        event.session_id = session_id.as_deref();
+        event.emit();
+        Ok(())
     }
 
     fn response_completion_availability(

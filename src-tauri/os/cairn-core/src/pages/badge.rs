@@ -73,7 +73,7 @@ pub(crate) struct BadgeSubject<'a> {
     pub project_key: &'a str,
     pub page_uri: String,
     /// The owning thread's name and id; `None` for a draft.
-    pub thread: Option<(cairn_uri::ThreadHome, &'a str)>,
+    pub thread: Option<(&'a str, &'a str)>,
     pub artifact_id: &'a str,
     pub version: i32,
     /// The stored `badge` value, when the version declares one.
@@ -87,8 +87,8 @@ impl<'a> BadgeSubject<'a> {
         owner: &'a PageOwner,
         row: &'a PageRow,
     ) -> Self {
-        let thread = match (owner, address.thread_home()) {
-            (PageOwner::Thread { thread_id }, Some(home)) => Some((home, thread_id.as_str())),
+        let thread = match (owner, address.thread_name()) {
+            (PageOwner::Thread { thread_id }, Some(name)) => Some((name, thread_id.as_str())),
             _ => None,
         };
         Self {
@@ -126,15 +126,14 @@ pub(crate) async fn evaluate(
         None => return None,
     };
     state.tone = badge.tone.as_str();
-    let Some((thread_home, thread_id)) = subject.thread.clone() else {
+    let Some((thread_name, thread_id)) = subject.thread else {
         let why =
             "a draft page has no thread database for its badge to count; its thread adopts it first";
         return Some(fail(orch, subject, actor, state, None, why.to_string()).await);
     };
-    state.scope =
-        json!({ "store": "thread", "thread": thread_home.path(), "tables": [badge.table] });
+    state.scope = json!({ "store": "thread", "thread": thread_name, "tables": [badge.table] });
     let project = cairn_uri::canonical_project(subject.project_key);
-    let db_root = format!("{}/db", cairn_uri::build_thread_uri(&project, &thread_home));
+    let db_root = format!("{}/db", cairn_uri::build_thread_uri(&project, thread_name));
     let table_uri = cairn_uri::build_db_table_uri(&db_root, &badge.table);
 
     // The count is a read of the owning thread's table, so it is narrowed
@@ -143,7 +142,7 @@ pub(crate) async fn evaluate(
         uri: table_uri.clone(),
         store: PageStore::Thread {
             project,
-            home: thread_home.clone(),
+            name: thread_name.to_string(),
         },
         shape: PageReadShape::Rows {
             table: badge.table.clone(),

@@ -13,7 +13,7 @@ pub struct Reporter {
 pub(crate) const MAIN_CADENCE: Reporter = Reporter {
     name: "main cadence",
     uri: "cairn://reporters/main-cadence",
-    reports: "News from default-branch check lanes, one message per bout (every lane armed for a main tip, told once they settle or at a 45-minute cap): new red results, deaths and no-verdicts, removed or newly green tests (once across hosts), restart streaks, recovery, and lanes overdue at the six-hourly heartbeat, with unchanged and quiet lanes counted. A bout that changed nothing, including a heartbeat whose every lane is quiet, is delivered passively, at most one awaiting the thread's next turn. Incident filing notes post as each lane reports.",
+    reports: "News from default-branch check lanes, including new red results, infrastructure failures, restart streaks, and recovery.",
     urgency: DeliveryUrgency::Steer,
     urgency_reason: "Check news needs prompt triage; a new red must not wait behind the thread's current work.",
 };
@@ -34,17 +34,4 @@ pub(crate) const DEFAULT_BRANCH_WATCH: Reporter = Reporter {
     urgency_reason: "The incident blocks landings and risks carrying unreviewed commits into other work.",
 };
 
-pub(crate) const CHILD_THREADS: Reporter = Reporter {
-    name: "child threads",
-    uri: "cairn://reporters/child-threads",
-    reports: "A child thread's failed turn, told to its parent instead of the operator (tenet 1510). A child's questions come from its asking run instead.",
-    urgency: DeliveryUrgency::Steer,
-    urgency_reason: "A failed child is stopped until its parent steers or closes it.",
-};
-
-pub const ALL: &[Reporter] = &[
-    MAIN_CADENCE,
-    JJ_BRANCH_RECOVERY,
-    DEFAULT_BRANCH_WATCH,
-    CHILD_THREADS,
-];
+pub const ALL: &[Reporter] = &[MAIN_CADENCE, JJ_BRANCH_RECOVERY, DEFAULT_BRANCH_WATCH];

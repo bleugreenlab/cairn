@@ -1,26 +1,21 @@
-//! The Turso migration lineage, `TURSO_MIGRATIONS`, and everything derived
-//! from it.
+//! The two Turso migration lineages and everything derived from them.
 //!
 //! A migration's identity is written exactly once, as the name of its SQL file.
-//! `migration!` below turns that one filename stem into the registered version,
-//! the registered name, and the `include_str!` path, so the three can never
-//! disagree.
+//! `migration!` and `team_migration!` below turn that one filename stem into the
+//! registered version, the registered name, and the `include_str!` path, so the
+//! three can never disagree.
 //!
 //! Everything composed in this file is frozen history, up to and including
 //! migration [`CUTOVER`](super::migration_files::CUTOVER). Every later migration
 //! is a file in `turso_migrations/` and nothing else: `build.rs` derives the tail
-//! from the directory and each file's `-- lineage:` header (see
-//! `storage/migration_files.rs`). Nobody edits the composer, the per-migration
-//! macros, or the lineage pin below again; a new migration is authored as
-//! `NEXT_name.sql` and numbered by the landing.
-//!
-//! The per-migration macros carry a `shared_tail_` or `private_` prefix, and many
-//! carry a note on why. Both record which database the migration was written
-//! for when it was composed, not a distinction this build still draws: the one
-//! lineage applies every one of them, in the order `private_lineage!` lists.
+//! each lineage appends from the directory and the file's `-- lineage:` header
+//! (see `storage/migration_files.rs`). Nobody edits the composers, the per-
+//! migration macros, or the lineage pins below again; a new migration is
+//! authored as `NEXT_name.sql` and numbered by the landing.
 
-// The derived tail: `with_private_tail!`, which closes the lineage's array, and
-// the stems it appends (`DERIVED_PRIVATE_TAIL`).
+// The derived tail: `with_private_tail!` and `with_team_tail!`, which close each
+// lineage's array, and the stems they append (`DERIVED_PRIVATE_TAIL`,
+// `DERIVED_TEAM_TAIL`).
 include!(concat!(env!("OUT_DIR"), "/migration_tail.rs"));
 
 /// Registers a private-lineage migration (`turso_migrations/`) from its SQL
@@ -770,7 +765,8 @@ macro_rules! shared_tail_attention_push_retirement {
 }
 
 /// CAIRN-4182: the one-time retirement backfill's keyset cursor. Runner-transient
-/// per-install progress, like `analytics_rollup_backfill_state`.
+/// per-install progress, like `analytics_rollup_backfill_state`, so it is absent
+/// from the team lineage.
 macro_rules! private_attention_push_retirement_backfill {
     () => {
         migration!("0197_attention_push_retirement_backfill")
@@ -958,15 +954,28 @@ macro_rules! shared_tail_check_result_cache_row_family {
     };
 }
 
-/// The first migration `private_lineage!` appends after the head (0001..0083).
+/// Composes a migration lineage from its head migrations plus the shared tail.
 ///
-/// Each frozen migration after the head is its own single-expression macro
-/// because a `macro_rules!` invocation in array-element position must expand to
-/// exactly one expression, not a multi-item list.
+/// The private (`TURSO_MIGRATIONS`) and team (`TEAM_MIGRATIONS`) lineages diverge
+/// only at their heads — the private head is the frozen 0001.. history rooted at
+/// `workspaces`; the team head is a one-time snapshot of the same shared tables
+/// re-rooted at `teams`. Shipped private history can never be rewritten, so that
+/// one-time divergence is unavoidable. From here forward, every FUTURE
+/// shared-table change is written ONCE as its own `shared_tail*!` macro below and
+/// both lineages compose them IN ORDER — the single source of truth that the
+/// schema-equivalence test enforces. Each shared migration is a separate
+/// single-expression macro because a `macro_rules!` invocation in array-element
+/// position must expand to exactly one expression, not a multi-item list.
 macro_rules! shared_tail {
     () => {
-        // CAIRN-2188: `execution_history.pack_hash` points at the
-        // per-execution range pack in the content store.
+        // ── SHARED_TAIL ─────────────────────────────────────────────────
+        // CAIRN-2188 is the FIRST shared-tail migration: `execution_history.
+        // pack_hash` is a pointer to the per-execution range pack in the shared
+        // per-team content store. It is a shared-table change (both the private
+        // and team `execution_history` gain the column identically), so it is
+        // written once here. The SQL file lives in `turso_migrations/`; it is
+        // numbered 0084 to follow the private head (0082 + the 0083 cas_cache
+        // private head), and the team lineage records it after its 0002 head.
         migration!("0084_archival_pack_hash")
     };
 }
@@ -1145,7 +1154,9 @@ macro_rules! shared_tail_agent_waits {
     };
 }
 
-/// Canonical pack metadata and durable references.
+/// Canonical, synced pack metadata and durable references. This is deliberately
+/// shared between lineages: the team replica is the authority consumed by the
+/// API-owned mark-and-sweep, while local projects retain the same data model.
 macro_rules! shared_tail_pack_catalog {
     () => {
         migration!("0112_pack_catalog")
@@ -1167,10 +1178,12 @@ macro_rules! shared_tail_jj_reconcile_intents {
 }
 
 /// CAIRN-2270: re-grain token_rollup from the UTC-day floor to the UTC-hour floor
-/// (the `day` column becomes `bucket_start`) by dropping and recreating it. The
-/// backfill-marker reset that forces the historical fold to re-derive every run
-/// into the recreated table is the separate migration
-/// 0088_reopen_analytics_backfill, which applies after it.
+/// (the `day` column becomes `bucket_start`). token_rollup is a project-scoped
+/// SHARED table — present in both lineages, with `team_schema_matches_private`
+/// enforcing identical schema — so the drop-and-recreate is written once here and
+/// reaches both. The private-only backfill-marker reset that forces the
+/// historical fold to re-derive every run lives in the sibling private migration
+/// 0088_reopen_analytics_backfill.
 macro_rules! shared_tail_token_rollup_hourly {
     () => {
         migration!("0087_token_rollup_hourly")
@@ -1370,7 +1383,8 @@ macro_rules! shared_tail_repl_exchanges {
 }
 
 /// CAIRN-3112: a terminal is a process inside an execution environment, so its
-/// durable fence becomes (holder, incarnation, cell epoch).
+/// durable fence becomes (holder, incarnation, cell epoch). `job_terminals` is
+/// carried by the synced team lineage, so this reaches both.
 macro_rules! shared_tail_rebind_terminals_to_residencies {
     () => {
         migration!("0125_rebind_terminals_to_residencies")
@@ -1540,8 +1554,8 @@ macro_rules! private_lineage {
             shared_tail!(),
             shared_tail_token_rollup_hourly!(),
             // ── PRIVATE_TAIL ────────────────────────────────────────────────
-            // From here on, `private_*` and `shared_tail_*` entries interleave
-            // in the order they were written, which is the order they apply.
+            // Private-only migrations that must apply after the shared tail go
+            // here. They are intentionally absent from `TEAM_MIGRATIONS`.
             //
             // CAIRN-2223: per-machine repository clone path for team projects.
             // The synced `projects.repo_path` is the creator's path and cannot be
@@ -1586,13 +1600,16 @@ macro_rules! private_lineage {
             shared_tail_executions_runner_device_id!(),
             shared_tail_clear_invalid_job_worktree_paths!(),
             // CAIRN-2487: durable journal for the workflow harness's agent()
-            // calls. A per-machine runner-transient replay cache.
+            // calls. A per-machine runner-transient replay cache (never synced),
+            // so it lives ONLY in the private lineage's tail -- absent from
+            // TEAM_MIGRATIONS.
             migration!("0099_workflow_journal"),
             // CAIRN-2498: workflow restart durability. workflow_run records the
             // durable spawn params for startup re-dispatch; workflow_call links
             // an in-flight ephemeral call back to its journal key. Both are
-            // per-machine runner-transient replay state, like workflow_journal
-            // above.
+            // per-machine runner-transient replay state (never synced), so they
+            // live ONLY in the private lineage's tail -- absent from
+            // TEAM_MIGRATIONS, like workflow_journal above.
             migration!("0100_workflow_restart_durability"),
             shared_tail_add_turn_end_reason!(),
             shared_tail_index_hot_gui_status_queries!(),
@@ -1675,9 +1692,10 @@ macro_rules! private_lineage {
             // Must follow `private_thread_compaction!()`: they alter that table.
             migration!("0140_thread_compaction_seed_bytes"),
             migration!("0141_thread_compaction_capacity_trigger"),
-            // Data-only clear of a derived cache. Nothing here is schema, and a
-            // stale row would self-heal anyway: an unparseable row is a cache
-            // miss that rebuilds in the compact shape.
+            // Data-only clear of a derived cache. The table is shared with the
+            // team lineage, but nothing here is schema, and a team replica's
+            // stale rows self-heal: an unparseable row is a cache miss that
+            // rebuilds in the compact shape.
             migration!("0161_clear_skyline_cache_for_compact_bars"),
             // CAIRN-3810: per-turn semantic vectors backing the search lane.
             // Private-only for the same reason `resource_embeddings` is.
@@ -1938,9 +1956,12 @@ pub const TURSO_MIGRATIONS: &[Migration] = private_lineage![
     migration!("0080_token_rollup"),
     migration!("0081_drop_runs_backend"),
     migration!("0082_team_routing"),
-    // CAIRN-2188: the local read-through cache for content-store objects
-    // (packs and blobs fetched by hash). A rebuildable cache: its rows can be
-    // dropped and refetched.
+    // PRIVATE-ONLY (CAIRN-2188): the local read-through cache for content-store
+    // objects (team-run packs/blobs fetched by hash). Fetched bytes must never
+    // land on the synced team replica, so this is a private head entry, not a
+    // SHARED_TAIL change. Classified `Private(PrivateReason::RebuildableCache)` in
+    // `TABLE_SCOPES`; the `team_schema_matches_private` projection test proves it
+    // stays out of the team lineage.
     migration!("0083_cas_cache"),
 ];
 
@@ -1953,7 +1974,7 @@ mod tests {
 
     /// The name half of every `version_name` entry `MigrationRunner::run` reports.
     ///
-    /// The lineage pin below lists names rather than full stems on purpose.
+    /// The two lineage pins below list names rather than full stems on purpose.
     /// What they exist to catch is a silent change in apply ORDER or MEMBERSHIP,
     /// and neither is derivable from the registry: order here is authored, not
     /// ascending. The private tail interleaves shared-tail migrations with
@@ -1962,7 +1983,7 @@ mod tests {
     /// correct order from one somebody quietly changed. Versions are the opposite
     /// — wholly derivable, and already checked twice over: `migration!` splits
     /// each one out of its filename at compile time, and `check:migrations` proves
-    /// the files have unique numbers and are each registered. Restating them
+    /// the files are contiguously numbered and each registered. Restating them
     /// here would buy nothing and would mean that renumbering a migration, routine
     /// while the version is a globally contended counter, had to be retyped in
     /// every entry below.
@@ -1993,31 +2014,31 @@ mod tests {
     /// pins ambiguous about which had moved.
     #[test]
     fn each_migration_is_registered_once_per_lineage() {
-        let lineage = "private";
-        let registry = TURSO_MIGRATIONS;
-        for (field, values) in [
-            (
-                "version",
-                registry.iter().map(|m| m.version).collect::<Vec<_>>(),
-            ),
-            (
-                "name",
-                registry.iter().map(|m| m.name()).collect::<Vec<_>>(),
-            ),
-        ] {
-            let mut sorted = values;
-            sorted.sort_unstable();
-            let mut duplicates = sorted
-                .windows(2)
-                .filter(|pair| pair[0] == pair[1])
-                .map(|pair| pair[0])
-                .collect::<Vec<_>>();
-            duplicates.dedup();
+        for (lineage, registry) in [("private", TURSO_MIGRATIONS)] {
+            for (field, values) in [
+                (
+                    "version",
+                    registry.iter().map(|m| m.version).collect::<Vec<_>>(),
+                ),
+                (
+                    "name",
+                    registry.iter().map(|m| m.name()).collect::<Vec<_>>(),
+                ),
+            ] {
+                let mut sorted = values;
+                sorted.sort_unstable();
+                let mut duplicates = sorted
+                    .windows(2)
+                    .filter(|pair| pair[0] == pair[1])
+                    .map(|pair| pair[0])
+                    .collect::<Vec<_>>();
+                duplicates.dedup();
 
-            assert!(
-                duplicates.is_empty(),
-                "the {lineage} lineage registers {field} more than once: {duplicates:?}"
-            );
+                assert!(
+                    duplicates.is_empty(),
+                    "the {lineage} lineage registers {field} more than once: {duplicates:?}"
+                );
+            }
         }
     }
 
@@ -2041,6 +2062,7 @@ mod tests {
         crate::storage::migration_files::derive_tail(&files)
             .unwrap()
             .into_iter()
+            .filter(|migration| migration.headers.lineage.reaches_private())
             .map(|migration| migration.stem)
             .collect()
     }
@@ -2050,7 +2072,7 @@ mod tests {
     ///
     /// The pin is history: every migration up to the cutover, in the order the
     /// lineage composes them. Nothing is added to it again. Every migration after
-    /// it is a file appended in number order
+    /// it is a file whose header names its lineage, appended in number order
     /// (provisional `NEXT` stems last); the tail is asserted against the
     /// directory rather than written down here, which is what lets two branches
     /// add migrations without touching one shared line.
@@ -2071,14 +2093,10 @@ mod tests {
              `NEXT_name.sql` file with a `-- lineage:` header",
             crate::storage::migration_files::CUTOVER
         );
-        // The runner applied every registered migration once, in registry
-        // order, so the tail's stems are the registry's past the pin.
+        // The runner applied the registry in order (`migrated_db` holds it to
+        // that), so the tail's stems are the registry's past the pin.
         let registry = TURSO_MIGRATIONS;
-        let registered: Vec<String> = registry
-            .iter()
-            .map(|migration| format!("{}_{}", migration.version(), migration.name()))
-            .collect();
-        assert_eq!(applied, registered);
+        assert_eq!(applied.len(), registry.len());
         let tail: Vec<String> = registry[pinned.len()..]
             .iter()
             .map(|migration| {
@@ -2118,18 +2136,24 @@ mod tests {
         assert_eq!(registered, expected);
     }
 
-    /// The full private lineage applied to a fresh database, copied from the
-    /// run's migrated template rather than replayed.
+    /// The full private lineage applied to a fresh database.
     ///
-    /// That the runner applies every registered migration once, in registry
-    /// order, and which migrations those are, is
-    /// `private_migrations_apply_in_order`'s replay and pin, so adding a
-    /// migration fails that one test rather than every test that merely needs
-    /// the real schema.
+    /// Checks only that the runner applied every registered migration once, in
+    /// registry order. Which migrations those are, and in what order, is
+    /// `private_migrations_apply_in_order`'s pin, so adding a migration fails
+    /// that one test rather than every test that merely needs the real schema.
     async fn migrated_db() -> DbResult<LocalDb> {
         let temp = tempdir()?;
         let path = temp.keep().join("cairn-real-turso-schema.db");
-        let db = LocalDb::open_migrated_for_test(path).await?;
+        let db = LocalDb::open(path).await?;
+        let applied = MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
+            .run(&db)
+            .await?;
+        let registered: Vec<String> = TURSO_MIGRATIONS
+            .iter()
+            .map(|migration| format!("{}_{}", migration.version(), migration.name()))
+            .collect();
+        assert_eq!(applied, registered);
         assert_eq!(
             query_i64(
                 &db,
@@ -2152,7 +2176,7 @@ mod tests {
     #[tokio::test]
     async fn pending_withdrawal_migration_deduplicates_deterministically() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("pending-migration.db"))
+        let db = LocalDb::open(temp.path().join("pending-migration.db"))
             .await
             .unwrap();
         db.execute_script(
@@ -2238,7 +2262,7 @@ mod tests {
     #[tokio::test]
     async fn misfired_legacy_write_requests_are_deleted_and_their_consumers_cancelled() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("legacy-write-misfire.db"))
+        let db = LocalDb::open(temp.path().join("legacy-write-misfire.db"))
             .await
             .unwrap();
         db.execute_script(
@@ -2292,59 +2316,13 @@ mod tests {
     #[tokio::test]
     async fn private_migrations_apply_in_order() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("private.turso.db"))
+        let db = LocalDb::open(temp.path().join("private.turso.db"))
             .await
             .unwrap();
-        let provenance = TURSO_MIGRATIONS
-            .iter()
-            .position(|m| m.name() == "check_config_revision")
-            .unwrap();
-        let mut applied = MigrationRunner::new(TURSO_MIGRATIONS[..provenance].to_vec())
+        let applied = MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
             .run(&db)
             .await
             .unwrap();
-        db.execute_script("INSERT INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at)
-            VALUES ('provenance','default','Provenance','PROV','/repo',1,1);
-            INSERT INTO check_result_observations
-              (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,exit_code,verdict,
-               complete,reusable,parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail,defined_by_commit_sha)
-            VALUES ('known','provenance','code','tree','known','known','env',0,'passed',1,1,1,1,1,1,'write','ok','config'),
-                   ('unknown','provenance','code','tree','unknown','unknown','env',0,'passed',1,1,1,1,1,1,'write','ok',NULL),
-                   ('empty','provenance','code','tree','empty','empty','env',0,'passed',1,1,1,1,1,1,'write','ok','');
-            INSERT INTO check_result_cache (project_id,tree_hash,input_hash,check_name,exit_code,passed,output_tail,duration_ms,ran_at,defined_by_commit_sha)
-                SELECT project_id,tree_hash,input_hash,check_name,exit_code,1,output_tail,duration_ms,ran_at,defined_by_commit_sha
-                FROM check_result_observations WHERE project_id='provenance';
-            INSERT INTO check_result_commit_aliases (project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,
-                source_observation_id,tree_hash,input_hash,disposition,evaluated_at,defined_by_commit_sha)
-                SELECT project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,id,tree_hash,input_hash,'fresh',1,defined_by_commit_sha
-                FROM check_result_observations WHERE project_id='provenance';").await.unwrap();
-        applied.extend(
-            MigrationRunner::new(TURSO_MIGRATIONS[provenance..].to_vec())
-                .run(&db)
-                .await
-                .unwrap(),
-        );
-        for table in ["check_result_observations", "check_result_cache"] {
-            assert_eq!(db.query_text(format!("SELECT config_source || ':' || defined_by_commit_sha FROM {table} WHERE project_id='provenance' AND check_name='known'"), ()).await.unwrap().as_deref(), Some("in_tree:config"));
-            assert_eq!(db.query_text(format!("SELECT CAST(COUNT(*) AS TEXT) FROM {table} WHERE project_id='provenance' AND check_name IN ('unknown','empty') AND config_source IS NULL AND defined_by_commit_sha IS NULL"), ()).await.unwrap().as_deref(), Some("2"));
-            assert!(db.execute(format!("UPDATE {table} SET config_source='workspace', config_project_id='another-project', config_store_sha='store' WHERE project_id='provenance' AND check_name='known'"), ()).await.is_err());
-        }
-        assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM check_result_commit_aliases WHERE project_id='provenance' AND check_name IN ('unknown','empty') AND defined_by_commit_sha IS NULL").await.unwrap(), 2);
-        assert!(db.execute("INSERT INTO check_result_workspace_aliases (project_id,commit_sha,config_store_sha,check_name,environment_fingerprint,result_schema_version,source_observation_id,tree_hash,input_hash,disposition,evaluated_at)
-            VALUES ('provenance','code','store','known','env',1,'known','tree','known','cached',2)", ()).await.is_err());
-        for (source, commit, project, store) in [
-            ("workspace", "'config'", "'provenance'", "'store'"),
-            ("workspace", "NULL", "'other-project'", "'store'"),
-            ("in_tree", "'config'", "NULL", "'store'"),
-            ("unknown-source", "NULL", "NULL", "NULL"),
-        ] {
-            assert!(db.execute(format!("INSERT INTO check_result_observations
-                (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,exit_code,verdict,
-                 complete,reusable,parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail,
-                 config_source,defined_by_commit_sha,config_project_id,config_store_sha)
-                VALUES ('bad','provenance','code','tree','bad','bad','env',0,'passed',1,1,1,1,1,1,'write','ok',
-                  '{source}',{commit},{project},{store})"), ()).await.is_err());
-        }
         assert_lineage_pin(
             "private",
             &applied,
@@ -2653,7 +2631,7 @@ mod tests {
     #[tokio::test]
     async fn snapshot_child_wakes_are_retired_without_touching_deliberate_rows() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("retire-child-wakes.turso.db"))
+        let db = LocalDb::open(temp.path().join("retire-child-wakes.turso.db"))
             .await
             .unwrap();
         let before = TURSO_MIGRATIONS
@@ -2719,10 +2697,9 @@ mod tests {
     #[tokio::test]
     async fn invalid_job_worktree_paths_are_cleared() {
         let temp = tempdir().unwrap();
-        let db =
-            LocalDb::open_unsynced_for_test(temp.path().join("invalid-worktree-paths.turso.db"))
-                .await
-                .unwrap();
+        let db = LocalDb::open(temp.path().join("invalid-worktree-paths.turso.db"))
+            .await
+            .unwrap();
         let before_0104 = TURSO_MIGRATIONS
             .iter()
             .take_while(|migration| migration.version != "0104")
@@ -2770,7 +2747,7 @@ mod tests {
     #[tokio::test]
     async fn virtual_coordinates_preserve_job_and_reconcile_state() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("virtual-coordinates.turso.db"))
+        let db = LocalDb::open(temp.path().join("virtual-coordinates.turso.db"))
             .await
             .unwrap();
         let before_0118 = TURSO_MIGRATIONS
@@ -2881,11 +2858,12 @@ mod tests {
         );
         // Deliberately NOT asserting the absence of "SCAN": this engine labels
         // an ordered covering-index read SCAN even though `LIMIT 1` stops it at
-        // the first entry. No test measures that the cost is constant; what
+        // the first entry. That the cost really is constant is measured by
+        // `assigning_a_vibe_revision_costs_the_same_at_any_table_size`; what
         // this test pins is that the index supplies the order, which is what
         // lets the limit stop early at all.
         assert!(
-            !plan.iter().any(|step| crate::storage::plan_has_sort(step)),
+            !plan.iter().any(|step| step.contains("SORTER")),
             "the index order must satisfy ORDER BY without a sort, got {plan:?}"
         );
     }
@@ -2922,7 +2900,7 @@ mod tests {
     async fn uri_segment_backfill_handles_natural_suffix_collisions() {
         let temp = tempdir().unwrap();
         let path = temp.keep().join("cairn-uri-collision.db");
-        let db = LocalDb::open_unsynced_for_test(path).await.unwrap();
+        let db = LocalDb::open(path).await.unwrap();
         MigrationRunner::new(TURSO_MIGRATIONS[..5].to_vec())
             .run(&db)
             .await
@@ -3049,7 +3027,7 @@ mod tests {
     async fn migration_0042_backfills_memory_spine_columns() {
         let temp = tempdir().unwrap();
         let path = temp.keep().join("cairn-memory-0042.db");
-        let db = LocalDb::open_unsynced_for_test(path).await.unwrap();
+        let db = LocalDb::open(path).await.unwrap();
 
         let pre = MigrationRunner::new(TURSO_MIGRATIONS[..41].to_vec())
             .run(&db)
@@ -3243,7 +3221,7 @@ mod tests {
     async fn migration_0025_removes_managers_with_referencing_data() {
         let temp = tempdir().unwrap();
         let path = temp.keep().join("cairn-remove-managers.db");
-        let db = LocalDb::open_unsynced_for_test(path).await.unwrap();
+        let db = LocalDb::open(path).await.unwrap();
 
         // Everything before 0025 (manager tables + manager_id columns present).
         let pre = MigrationRunner::new(TURSO_MIGRATIONS[..24].to_vec())
@@ -3391,7 +3369,7 @@ mod tests {
     #[tokio::test]
     async fn migrates_issue_backed_threads_to_first_class_ownership() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("thread-cutover.turso.db"))
+        let db = LocalDb::open(temp.path().join("thread-cutover.turso.db"))
             .await
             .unwrap();
         let before = TURSO_MIGRATIONS
@@ -3531,10 +3509,9 @@ mod tests {
     #[tokio::test]
     async fn backfills_thread_ownership_onto_children_of_thread_jobs() {
         let temp = tempdir().unwrap();
-        let db =
-            LocalDb::open_unsynced_for_test(temp.path().join("thread-child-backfill.turso.db"))
-                .await
-                .unwrap();
+        let db = LocalDb::open(temp.path().join("thread-child-backfill.turso.db"))
+            .await
+            .unwrap();
         let before = TURSO_MIGRATIONS
             .iter()
             .take_while(|migration| migration.version != "0167")
@@ -3604,10 +3581,9 @@ mod tests {
     #[tokio::test]
     async fn backfill_closes_only_the_sessions_something_replaced() {
         let temp = tempdir().unwrap();
-        let db =
-            LocalDb::open_unsynced_for_test(temp.path().join("close-replaced-sessions.turso.db"))
-                .await
-                .unwrap();
+        let db = LocalDb::open(temp.path().join("close-replaced-sessions.turso.db"))
+            .await
+            .unwrap();
         let before = TURSO_MIGRATIONS
             .iter()
             .take_while(|migration| migration.version != "0224")
@@ -3677,86 +3653,12 @@ mod tests {
         );
     }
 
-    /// Settled and still-pending ledger rows survive the digest column, which
-    /// leaves them NULL rather than inventing a digest for an input it never saw.
-    #[tokio::test]
-    async fn write_replay_input_digest_keeps_existing_rows_without_a_digest() {
-        let temp = tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("replay-digest.turso.db"))
-            .await
-            .unwrap();
-        let name = "write_replay_input_digest";
-        let before: Vec<_> = TURSO_MIGRATIONS
-            .iter()
-            .take_while(|migration| migration.name() != name)
-            .copied()
-            .collect();
-        let migration = *TURSO_MIGRATIONS
-            .iter()
-            .find(|migration| migration.name() == name)
-            .unwrap();
-        MigrationRunner::new(before).run(&db).await.unwrap();
-        db.execute_script(
-            "INSERT INTO runs(id, status, created_at, updated_at) VALUES('r','running',1,1);
-             INSERT INTO write_replay_ledger(run_id, tool_use_id, report, created_at)
-               VALUES('r','settled','{\"applied\":[]}',1),
-                     ('r','pending','__cairn_write_resource_pending__',2);
-             INSERT INTO write_replay_ledger(run_id, tool_use_id, report, created_at,
-                                             owner_token, finalized, claimed_at)
-               VALUES('r','owned','{\"applied\":[]}',3,'owner',0,3);",
-        )
-        .await
-        .unwrap();
-        MigrationRunner::new(vec![migration])
-            .run(&db)
-            .await
-            .unwrap();
-        let rows = db
-            .query_all(
-                "SELECT tool_use_id, report, finalized, owner_token, input_digest
-                 FROM write_replay_ledger ORDER BY created_at",
-                (),
-                |row| {
-                    Ok((
-                        row.text(0)?,
-                        row.text(1)?,
-                        row.i64(2)?,
-                        row.opt_text(3)?,
-                        row.opt_text(4)?,
-                    ))
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                ("settled".into(), "{\"applied\":[]}".into(), 1, None, None),
-                (
-                    "pending".into(),
-                    "__cairn_write_resource_pending__".into(),
-                    1,
-                    None,
-                    None
-                ),
-                (
-                    "owned".into(),
-                    "{\"applied\":[]}".into(),
-                    0,
-                    Some("owner".into()),
-                    None
-                ),
-            ]
-        );
-    }
-
     #[tokio::test]
     async fn queued_answer_authorship_backfills_only_prompt_rows() {
         let temp = tempdir().unwrap();
-        let db =
-            LocalDb::open_unsynced_for_test(temp.path().join("queued-answer-authorship.turso.db"))
-                .await
-                .unwrap();
+        let db = LocalDb::open(temp.path().join("queued-answer-authorship.turso.db"))
+            .await
+            .unwrap();
         let name = "queued_answer_authorship";
         let before: Vec<_> = TURSO_MIGRATIONS
             .iter()
@@ -3834,7 +3736,7 @@ mod tests {
     #[tokio::test]
     async fn message_recipients_backfill_moves_each_direct_s_recipient_off_messages() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("message-recipients.turso.db"))
+        let db = LocalDb::open(temp.path().join("message-recipients.turso.db"))
             .await
             .unwrap();
         let name = "message_recipients";
@@ -3957,7 +3859,7 @@ mod tests {
     #[tokio::test]
     async fn address_numbers_backfill_in_creation_order_and_are_never_reused() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("address-numbers.turso.db"))
+        let db = LocalDb::open(temp.path().join("address-numbers.turso.db"))
             .await
             .unwrap();
         let named = |name: &str| {
@@ -4097,21 +3999,28 @@ mod tests {
         // swallowed the counter's bump, so its row repeated the number before
         // it. The repair keeps the earliest holder and renumbers the rest past
         // their scope's highest number, and the new triggers keep counting.
-        // The engine no longer swallows the bump, so the rows it left are
-        // written with their repeated numbers directly, which leaves the
-        // counters unbumped just as it did.
         db.execute_script(
             "
-            INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms, number)
-              VALUES('r5','j','run','p',5,2);
-            INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms, number)
-              VALUES('r4','j','run','p',4,2);
-            INSERT INTO messages(id, channel_type, sender_name, content, created_at, number)
-              VALUES('m4','project','a','fourth',4,3);
+            INSERT OR IGNORE INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms)
+              VALUES('r5','j','run','p',5);
+            INSERT OR IGNORE INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms)
+              VALUES('r4','j','run','p',4);
+            INSERT OR IGNORE INTO messages(id, channel_type, sender_name, content, created_at)
+              VALUES('m4','project','a','fourth',4);
             ",
         )
         .await
         .unwrap();
+        assert_eq!(
+            query_text(
+                &db,
+                "SELECT group_concat(request_id || ':' || number, ' ') FROM (SELECT * FROM run_batch_requests WHERE job_id = 'j' ORDER BY request_id)"
+            )
+            .await
+            .unwrap(),
+            "r1:1 r2:2 r4:2 r5:2",
+            "the first triggers repeat a number under OR IGNORE"
+        );
         let repair = TURSO_MIGRATIONS
             .iter()
             .filter(|migration| migration.name().ends_with("address_numbers_policy_safe"))
@@ -4230,10 +4139,9 @@ mod tests {
     #[tokio::test]
     async fn pin_backfill_separates_pin_outcomes_from_delivery_failures() {
         let temp = tempdir().unwrap();
-        let db =
-            LocalDb::open_unsynced_for_test(temp.path().join("state-card-pin-attempts.turso.db"))
-                .await
-                .unwrap();
+        let db = LocalDb::open(temp.path().join("state-card-pin-attempts.turso.db"))
+            .await
+            .unwrap();
         let before = TURSO_MIGRATIONS
             .iter()
             .take_while(|migration| migration.name() != "state_card_pin_attempts")
@@ -4318,7 +4226,7 @@ mod tests {
     #[tokio::test]
     async fn memory_kill_migration_retires_only_unsupported_host_inference() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("kill-cause.db"))
+        let db = LocalDb::open(temp.path().join("kill-cause.db"))
             .await
             .unwrap();
         let previous = TURSO_MIGRATIONS
@@ -4544,7 +4452,7 @@ mod tests {
     const PENDING_FOREIGN_KEY_INDEXES: &[(&str, &str, &str, &str)] = &[];
 
     /// `docs/database.md` ("Deleting Rows With Dependents"): every foreign-key
-    /// child column needs a full index. See
+    /// child column needs a full index, in both lineages. See
     /// `uncovered_foreign_keys` for what covers a key and the one exemption,
     /// and `PENDING_FOREIGN_KEY_INDEXES` for the indexes an issue owes.
     #[tokio::test]
@@ -4552,19 +4460,20 @@ mod tests {
         let private = migrated_db().await.unwrap();
         let mut uncovered = Vec::new();
         let mut pending_seen = std::collections::BTreeSet::new();
-        let lineage = "private";
-        let db = &private;
-        for key in uncovered_foreign_keys(db).await {
-            let pending = PENDING_FOREIGN_KEY_INDEXES.iter().position(
-                |(pending_lineage, table, column, _)| {
-                    *pending_lineage == lineage && key.starts_with(&format!("{table}({column}) ->"))
-                },
-            );
-            match pending {
-                Some(index) => {
-                    pending_seen.insert(index);
+        for (lineage, db) in [("private", &private)] {
+            for key in uncovered_foreign_keys(db).await {
+                let pending = PENDING_FOREIGN_KEY_INDEXES.iter().position(
+                    |(pending_lineage, table, column, _)| {
+                        *pending_lineage == lineage
+                            && key.starts_with(&format!("{table}({column}) ->"))
+                    },
+                );
+                match pending {
+                    Some(index) => {
+                        pending_seen.insert(index);
+                    }
+                    None => uncovered.push(format!("{lineage}: {key}")),
                 }
-                None => uncovered.push(format!("{lineage}: {key}")),
             }
         }
         let stale: Vec<String> = PENDING_FOREIGN_KEY_INDEXES
@@ -4584,7 +4493,7 @@ mod tests {
             uncovered.is_empty(),
             "{} foreign key(s) lead no full index, so each parent delete walks the \
              whole child table. Add a full index (no WHERE) leading with the child \
-             column(s) in a migration:\n  {}",
+             column(s) in a migration, shared when both lineages carry the table:\n  {}",
             uncovered.len(),
             uncovered.join("\n  ")
         );
@@ -4597,7 +4506,7 @@ mod tests {
     #[tokio::test]
     async fn unsalted_act_digests_are_scrubbed_from_cards_and_grants() {
         let temp = tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("scrub-act-digests.turso.db"))
+        let db = LocalDb::open(temp.path().join("scrub-act-digests.turso.db"))
             .await
             .unwrap();
         let name = "scrub_unsalted_act_digests";
@@ -4703,8 +4612,8 @@ mod tests {
     }
 
     /// The resource-embedding sweep's artifact walk reads only
-    /// `idx_artifacts_embedding_scan`, on a freshly migrated database and on
-    /// one upgraded to it. The statement is byte-for-byte
+    /// `idx_artifacts_embedding_scan`, on both lineages and on a database
+    /// upgraded to it. The statement is byte-for-byte
     /// `embeddings::resources::ARTIFACT_VERSIONS_SQL`. A plan line saying
     /// `COVERING INDEX` is not enough on its own: the bytecode must open no
     /// cursor on `artifacts` and never seek from an index entry into the table.
@@ -4754,26 +4663,25 @@ mod tests {
         let private = migrated_db().await.unwrap();
         assert_index_only(&private, "private").await;
 
-        let lineage = "private";
-        let migrations = TURSO_MIGRATIONS.to_vec();
-        let temp = tempdir().unwrap();
-        let db =
-            LocalDb::open_unsynced_for_test(temp.path().join("artifact-embedding-scan.turso.db"))
+        for (lineage, migrations) in [("private", TURSO_MIGRATIONS.to_vec())] {
+            let temp = tempdir().unwrap();
+            let db = LocalDb::open(temp.path().join("artifact-embedding-scan.turso.db"))
                 .await
                 .unwrap();
-        let before = migrations
-            .iter()
-            .take_while(|migration| migration.name() != MIGRATION)
-            .copied()
-            .collect::<Vec<_>>();
-        assert!(
-            before.len() < migrations.len(),
-            "{lineage} carries {MIGRATION}"
-        );
-        MigrationRunner::new(before).run(&db).await.unwrap();
-        assert_eq!(index_sql(&db, INDEX).await, None, "{lineage}");
-        MigrationRunner::new(migrations).run(&db).await.unwrap();
-        assert_index_only(&db, &format!("{lineage} upgraded")).await;
+            let before = migrations
+                .iter()
+                .take_while(|migration| migration.name() != MIGRATION)
+                .copied()
+                .collect::<Vec<_>>();
+            assert!(
+                before.len() < migrations.len(),
+                "{lineage} carries {MIGRATION}"
+            );
+            MigrationRunner::new(before).run(&db).await.unwrap();
+            assert_eq!(index_sql(&db, INDEX).await, None, "{lineage}");
+            MigrationRunner::new(migrations).run(&db).await.unwrap();
+            assert_index_only(&db, &format!("{lineage} upgraded")).await;
+        }
     }
 
     /// Deleting an event runs the `message_streams.final_event_id` foreign-key
@@ -4906,7 +4814,7 @@ mod camps_conversations_migration_tests {
     #[tokio::test]
     async fn camps_migrate_to_conversations_and_keep_their_mutes() {
         let temp = tempfile::tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.keep().join("camps-conversations.db"))
+        let db = LocalDb::open(temp.keep().join("camps-conversations.db"))
             .await
             .unwrap();
         let at = TURSO_MIGRATIONS
@@ -5025,97 +4933,6 @@ mod camps_conversations_migration_tests {
         );
     }
 
-    /// `child_threads` rebuilds `threads`, which thirteen tables reference.
-    /// Existing threads and the rows hanging off them survive by id (a plain
-    /// key, a CASCADE key and a SET NULL key), arrive top-level at revision 0,
-    /// and the two partial unique indexes replace the table-wide name rule.
-    #[tokio::test]
-    async fn child_threads_rebuild_keeps_threads_and_their_referencing_rows() {
-        let temp = tempfile::tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("child-threads.turso.db"))
-            .await
-            .unwrap();
-        let name = "child_threads";
-        let before: Vec<_> = TURSO_MIGRATIONS
-            .iter()
-            .take_while(|migration| migration.name() != name)
-            .copied()
-            .collect();
-        let target = *TURSO_MIGRATIONS
-            .iter()
-            .find(|migration| migration.name() == name)
-            .expect("child_threads is in the private lineage");
-        MigrationRunner::new(before).run(&db).await.unwrap();
-        db.execute_script(
-            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-               VALUES('p','default','P','p','/tmp/p',1,1);
-             INSERT INTO threads(id, project_id, name, created_at, updated_at)
-               VALUES('t-exec','p','execution',1,1), ('t-harness','p','harness',1,1);
-             INSERT INTO issues(id, project_id, number, title, parent_thread_id, created_at, updated_at)
-               VALUES('i1','p',1,'Owned','t-exec',1,1), ('i2','p',2,'Owned too','t-harness',1,1);
-             INSERT INTO thread_db_grants(id, project_id, thread_id, issue_id, tables_json, granted_by, granted_at)
-               VALUES('g1','p','t-exec','i2','[\"journal\"]','t-exec',1);
-             INSERT INTO metrics(id, project_id, name, owner_thread_id, owner_name, source_kind,
-                                 created_by, created_at_ms, updated_at_ms)
-               VALUES(1,'p','latency.p95','t-harness','harness','push','t-harness',1,1);",
-        )
-        .await
-        .unwrap();
-
-        MigrationRunner::new(vec![target]).run(&db).await.unwrap();
-
-        assert_eq!(
-            count(
-                &db,
-                "SELECT COUNT(*) FROM threads WHERE id IN ('t-exec','t-harness')
-                   AND parent_thread_id IS NULL AND hierarchy_revision = 0"
-            )
-            .await,
-            2
-        );
-        for (sql, expected) in [
-            (
-                "SELECT COUNT(*) FROM issues i JOIN threads t ON t.id = i.parent_thread_id",
-                2,
-            ),
-            (
-                "SELECT COUNT(*) FROM thread_db_grants g JOIN threads t ON t.id = g.thread_id
-                  WHERE g.id = 'g1' AND t.name = 'execution'",
-                1,
-            ),
-            (
-                "SELECT COUNT(*) FROM metrics m JOIN threads t ON t.id = m.owner_thread_id
-                  WHERE m.id = 1 AND t.name = 'harness'",
-                1,
-            ),
-        ] {
-            assert_eq!(count(&db, sql).await, expected, "{sql}");
-        }
-
-        // A second top-level `execution` is still refused.
-        assert!(db
-            .execute_script(
-                "INSERT INTO threads(id, project_id, name, created_at, updated_at)
-                   VALUES('t-dup','p','execution',2,2);"
-            )
-            .await
-            .is_err());
-        // A child of that name is accepted under each parent, once.
-        db.execute_script(
-            "INSERT INTO threads(id, project_id, name, parent_thread_id, created_at, updated_at)
-               VALUES('c-exec','p','execution','t-exec',2,2), ('c-harness','p','execution','t-harness',2,2);",
-        )
-        .await
-        .unwrap();
-        assert!(db
-            .execute_script(
-                "INSERT INTO threads(id, project_id, name, parent_thread_id, created_at, updated_at)
-                   VALUES('c-dup','p','execution','t-exec',3,3);"
-            )
-            .await
-            .is_err());
-    }
-
     /// The `operator` kind rebuilds `channel_outbound`: every row of every
     /// earlier kind and status keeps every value (attempts, guids, schedules),
     /// gains a NULL `read_at`, and the CHECK still refuses a kind it never
@@ -5123,7 +4940,7 @@ mod camps_conversations_migration_tests {
     #[tokio::test]
     async fn operator_messages_rebuild_keeps_every_outbound_row() {
         let temp = tempfile::tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("operator-messages.turso.db"))
+        let db = LocalDb::open(temp.path().join("operator-messages.turso.db"))
             .await
             .unwrap();
         let name = "operator_messages";
@@ -5248,7 +5065,7 @@ mod camps_conversations_migration_tests {
     #[tokio::test]
     async fn decision_feedback_preserves_seeded_ambient_labels_and_cursor() {
         let temp = tempfile::tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("decision-feedback.turso.db"))
+        let db = LocalDb::open(temp.path().join("decision-feedback.turso.db"))
             .await
             .unwrap();
         let name = "route_decision_feedback";
@@ -5330,7 +5147,7 @@ mod camps_conversations_migration_tests {
     #[tokio::test]
     async fn retiring_channel_following_drops_follows_and_keeps_every_inbound_row() {
         let temp = tempfile::tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("retire-following.turso.db"))
+        let db = LocalDb::open(temp.path().join("retire-following.turso.db"))
             .await
             .unwrap();
         let name = "retire_channel_following";
@@ -5455,353 +5272,6 @@ mod camps_conversations_migration_tests {
             assert_eq!(count(&db, &index_count(index)).await, 1, "{index} exists");
         }
     }
-
-    /// The `queue_placement_retirement` rebuild of `attention_pushes` keeps
-    /// every row and every value, delivery receipts included, and retires only
-    /// the pending legacy placement bundle (no `$.placements`), clearing its
-    /// fingerprint. The widened CHECK, the four indexes and the conflict-episode
-    /// delivery trigger all work on the rebuilt table.
-    #[tokio::test]
-    async fn queue_placement_retirement_conserves_pushes_and_retires_pending_legacy_bundles() {
-        let temp = tempfile::tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("placement-retire.turso.db"))
-            .await
-            .unwrap();
-        let name = "queue_placement_retirement";
-        let before = TURSO_MIGRATIONS
-            .iter()
-            .take_while(|migration| migration.name() != name)
-            .copied()
-            .collect::<Vec<_>>();
-        let target = TURSO_MIGRATIONS
-            .iter()
-            .find(|migration| migration.name() == name)
-            .copied()
-            .expect("queue_placement_retirement is in the private lineage");
-        MigrationRunner::new(before).run(&db).await.unwrap();
-
-        const S_PEND: &str =
-            r#"{"text":"A: queued 1","placements":[{"issue":"cairn://p/prj/1","position":1}]}"#;
-        const S_DELIV: &str =
-            r#"{"text":"B: queued 2","placements":[{"issue":"cairn://p/prj/2","position":2}]}"#;
-        const L_PEND: &str = r#"{"text":"C: queued 3"}"#;
-        const L_DELIV: &str = r#"{"text":"D: queued 4"}"#;
-        db.execute_script(format!(
-            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-               VALUES ('p', 'default', 'P', 'prj', '/tmp/p', 1, 1);
-             INSERT INTO jobs(id, project_id, status, created_at, updated_at)
-               VALUES ('j1', 'p', 'running', 1, 1), ('j2', 'p', 'running', 1, 1);
-             INSERT INTO branch_conflict_episodes(id, project_id, branch, source_head, base_head,
-               paths_json, delivery, message_key, reason, created_at)
-               VALUES ('e1', 'p', 'b', 'h1', 'h0', '[]', 'queued', 'conflict-episode:e1', 'waiting', 1);
-             INSERT INTO attention_pushes(id, recipient, content_ref, wake, boundary, \"key\",
-               created_at, delivered_event_id, fingerprint, retired_at, retirement_reason, generation)
-             VALUES ('s-pend', 'j1', '{S_PEND}', 'passive', 'turn', 'queue-placement:thread:t1', 10, NULL, 'fp-s', NULL, NULL, 3),
-                    ('s-deliv', 'j1', '{S_DELIV}', 'passive', 'turn', 'queue-placement:thread:t2', 11, 'ev-s', 'fp-sd', NULL, NULL, 2),
-                    ('l-pend', 'j2', '{L_PEND}', 'passive', 'turn', 'queue-placement:thread:t1', 12, NULL, 'fp-l', NULL, NULL, 5),
-                    ('l-deliv', 'j2', '{L_DELIV}', 'passive', 'turn', 'queue-placement:thread:t2', 13, 'ev-l', 'fp-ld', NULL, NULL, 4),
-                    ('r-old', 'j1', 'cairn://p/prj/3', 'wake', 'event', 'review:cairn://p/prj/3', 14, NULL, NULL, 77, 'review_resolved', 1),
-                    ('c-conf', 'j1', 'cairn://p/prj/b', 'wake', 'event', 'direct:reconcile:conflict-episode:e1', 15, NULL, NULL, NULL, NULL, 1),
-                    ('u-pend', 'j2', 'not json', 'passive', 'turn', 'queue-placement:thread:t3', 16, NULL, 'fp-u', NULL, NULL, 1);"
-        ))
-        .await
-        .unwrap();
-        assert!(
-            db.execute_script(
-                "UPDATE attention_pushes SET retired_at = 1, retirement_reason = 'queue_placement_settled'
-                 WHERE id = 's-pend';"
-            )
-            .await
-            .is_err(),
-            "the reason is new with this migration"
-        );
-        let indexes = "SELECT name FROM sqlite_master WHERE type = 'index'
-                         AND name LIKE 'idx_attention_pushes_%' ORDER BY name";
-        let indexes_before = db.query_all(indexes, (), |row| row.text(0)).await.unwrap();
-        let migrated_from = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-
-        MigrationRunner::new(vec![target]).run(&db).await.unwrap();
-
-        let survived = db
-            .query_all(
-                "SELECT id || '|' || recipient || '|' || content_ref || '|' || wake || '|' ||
-                        boundary || '|' || \"key\" || '|' || created_at || '|' ||
-                        COALESCE(delivered_event_id, '-') || '|' || COALESCE(fingerprint, '-')
-                        || '|' || COALESCE(retirement_reason, '-') || '|' || generation
-                   FROM attention_pushes ORDER BY created_at",
-                (),
-                |row| row.text(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            survived,
-            [
-                format!("s-pend|j1|{S_PEND}|passive|turn|queue-placement:thread:t1|10|-|fp-s|-|3"),
-                format!("s-deliv|j1|{S_DELIV}|passive|turn|queue-placement:thread:t2|11|ev-s|fp-sd|-|2"),
-                format!("l-pend|j2|{L_PEND}|passive|turn|queue-placement:thread:t1|12|-|-|queue_placement_settled|5"),
-                format!("l-deliv|j2|{L_DELIV}|passive|turn|queue-placement:thread:t2|13|ev-l|fp-ld|-|4"),
-                "r-old|j1|cairn://p/prj/3|wake|event|review:cairn://p/prj/3|14|-|-|review_resolved|1".to_string(),
-                "c-conf|j1|cairn://p/prj/b|wake|event|direct:reconcile:conflict-episode:e1|15|-|-|-|1".to_string(),
-                "u-pend|j2|not json|passive|turn|queue-placement:thread:t3|16|-|fp-u|-|1".to_string(),
-            ]
-        );
-        let retired = db
-            .query_all(
-                format!(
-                    "SELECT id || '|' || CASE WHEN retired_at >= {migrated_from} THEN 'now' ELSE retired_at END
-                       FROM attention_pushes WHERE retired_at IS NOT NULL ORDER BY id"
-                ),
-                (),
-                |row| row.text(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(retired, ["l-pend|now", "r-old|77"]);
-
-        assert_eq!(
-            db.query_all(indexes, (), |row| row.text(0)).await.unwrap(),
-            indexes_before
-        );
-        assert_eq!(
-            indexes_before,
-            [
-                "idx_attention_pushes_delivered_event",
-                "idx_attention_pushes_key",
-                "idx_attention_pushes_recipient",
-                "idx_attention_pushes_supersede",
-            ]
-        );
-        for (index, column, value, ids) in [
-            ("delivered_event", "delivered_event_id", "ev-l", "l-deliv"),
-            (
-                "key",
-                "\"key\"",
-                "queue-placement:thread:t1",
-                "l-pend,s-pend",
-            ),
-            ("recipient", "recipient", "j2", "l-deliv,l-pend,u-pend"),
-        ] {
-            let found = db
-                .query_all(
-                    format!(
-                        "SELECT id FROM attention_pushes INDEXED BY idx_attention_pushes_{index}
-                          WHERE {column} = '{value}' ORDER BY id"
-                    ),
-                    (),
-                    |row| row.text(0),
-                )
-                .await
-                .unwrap();
-            assert_eq!(found.join(","), ids, "idx_attention_pushes_{index}");
-        }
-        let push = |id: &str, recipient: &str, key: &str| {
-            format!(
-                "INSERT INTO attention_pushes(id, recipient, content_ref, wake, boundary, \"key\", created_at)
-                 VALUES ('{id}', '{recipient}', 'x', 'passive', 'turn', '{key}', 20);"
-            )
-        };
-        assert!(
-            db.execute_script(push("dup", "j1", "queue-placement:thread:t1"))
-                .await
-                .is_err(),
-            "the pending structured push still holds its supersession slot"
-        );
-        db.execute_script(push("republish", "j2", "queue-placement:thread:t1"))
-            .await
-            .unwrap();
-
-        db.execute_script(
-            "UPDATE attention_pushes SET retired_at = 30, retirement_reason = 'queue_placement_settled'
-             WHERE id = 's-pend';",
-        )
-        .await
-        .unwrap();
-        for refused in [
-            "UPDATE attention_pushes SET retired_at = 30, retirement_reason = 'bogus' WHERE id = 'u-pend';",
-            "UPDATE attention_pushes SET retirement_reason = 'queue_placement_settled' WHERE id = 'u-pend';",
-        ] {
-            assert!(db.execute_script(refused).await.is_err(), "{refused}");
-        }
-
-        assert_eq!(
-            count(
-                &db,
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'
-                   AND name = 'branch_conflict_episode_consumed' AND tbl_name = 'attention_pushes'"
-            )
-            .await,
-            1
-        );
-        db.execute_script(
-            "UPDATE attention_pushes SET delivered_event_id = 'ev-c' WHERE id = 'c-conf';",
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            text(
-                &db,
-                "SELECT delivery || '|' || COALESCE(reason, '-') FROM branch_conflict_episodes WHERE id = 'e1'"
-            )
-            .await
-            .as_deref(),
-            Some("delivered|-")
-        );
-    }
-
-    /// The `queue_placements_plain_rowid` rebuild keeps every placement with
-    /// its `sequence`, the same columns, both UNIQUE constraints and every
-    /// index, and leaves the table out of `sqlite_sequence`: a placement
-    /// insert neither reads nor writes the row every AUTOINCREMENT table shares.
-    #[tokio::test]
-    async fn queue_placements_plain_rowid_conserves_placements_and_leaves_sqlite_sequence() {
-        let temp = tempfile::tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.path().join("placement-rowid.turso.db"))
-            .await
-            .unwrap();
-        let name = "queue_placements_plain_rowid";
-        let before = TURSO_MIGRATIONS
-            .iter()
-            .take_while(|migration| migration.name() != name)
-            .copied()
-            .collect::<Vec<_>>();
-        let target = TURSO_MIGRATIONS
-            .iter()
-            .find(|migration| migration.name() == name)
-            .copied()
-            .expect("queue_placements_plain_rowid is in the private lineage");
-        MigrationRunner::new(before).run(&db).await.unwrap();
-
-        // Gapped explicit sequences, every column set or left to its default,
-        // two NULL application keys, an archived row and an allocated one.
-        db.execute_script(
-            "INSERT INTO queue_placements(sequence, id, project_id, owner_key, execution_id,
-               membership_id, job_id, generation, status, context_version, scorer, scorer_version,
-               reason, application_key, applied_at, created_at, payload, terminal_at, archive_hash)
-             VALUES (3, 'p-applied', 'prj', 'thread:t', 'e1', 'm1', 'j1', 2, 'applied', 'v2',
-                     'pairwise', 1, 'Ranked by pairwise v1', 'j1:e1', 40, 30, '{\"rank\":2}', NULL, NULL),
-                    (7, 'p-archived', 'prj', 'thread:t', 'e1', 'm0', 'j0', 1, 'applied', 'v1',
-                     'demand', 1, 'demand', 'demand:e1', 20, 10, '{}', 50, 'hash-1'),
-                    (12, 'p-provisional', 'prj', 'thread:t', 'e2', 'm2', 'j2', 0, 'provisional', '',
-                     'pairwise', 1, '', NULL, NULL, 60, '{\"forecast\":{}}', NULL, NULL);
-             INSERT INTO queue_placements(id) VALUES ('p-defaults');",
-        )
-        .await
-        .unwrap();
-        let sequenced = "SELECT COUNT(*) FROM sqlite_sequence WHERE name = 'queue_placements'";
-        assert_eq!(count(&db, sequenced).await, 1, "AUTOINCREMENT before");
-
-        let rows = "SELECT json_array(sequence, id, project_id, owner_key, execution_id,
-                      membership_id, job_id, generation, status, context_version, scorer,
-                      scorer_version, reason, application_key, applied_at, created_at, payload,
-                      terminal_at, archive_hash)
-                      FROM queue_placements ORDER BY sequence";
-        let columns = "SELECT json_array(cid, name, type, \"notnull\", dflt_value, pk)
-                         FROM pragma_table_info('queue_placements') ORDER BY cid";
-        let indexes = "SELECT name || '|' || COALESCE(sql, '-') FROM sqlite_master
-                         WHERE type = 'index' AND tbl_name = 'queue_placements' ORDER BY name";
-        let triggers = "SELECT COUNT(*) FROM sqlite_master
-                          WHERE type = 'trigger' AND tbl_name = 'queue_placements'";
-        let all = |sql: &'static str| {
-            let db = &db;
-            async move { db.query_all(sql, (), |row| row.text(0)).await.unwrap() }
-        };
-        let (rows_before, columns_before, indexes_before) =
-            (all(rows).await, all(columns).await, all(indexes).await);
-        assert_eq!(rows_before.len(), 4);
-        assert_eq!(count(&db, triggers).await, 0);
-
-        MigrationRunner::new(vec![target]).run(&db).await.unwrap();
-
-        assert_eq!(
-            all(rows).await,
-            rows_before,
-            "every row and sequence survives"
-        );
-        assert_eq!(all(columns).await, columns_before, "same columns");
-        assert_eq!(all(indexes).await, indexes_before, "same indexes");
-        assert_eq!(count(&db, triggers).await, 0);
-        assert_eq!(
-            indexes_before
-                .iter()
-                .filter(|index| index.starts_with("idx_"))
-                .count(),
-            7,
-            "{indexes_before:?}"
-        );
-        let table_sql = text(
-            &db,
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'queue_placements'",
-        )
-        .await
-        .unwrap();
-        assert!(
-            !table_sql.to_uppercase().contains("AUTOINCREMENT"),
-            "{table_sql}"
-        );
-        assert_eq!(
-            count(&db, sequenced).await,
-            0,
-            "the rebuild leaves no counter"
-        );
-
-        for duplicate in [
-            "INSERT INTO queue_placements(id) VALUES ('p-applied')",
-            "INSERT INTO queue_placements(id, application_key) VALUES ('p-dup-key', 'j1:e1')",
-        ] {
-            assert!(db.execute_script(duplicate).await.is_err(), "{duplicate}");
-        }
-        db.execute_script(
-            "INSERT INTO queue_placements(id) VALUES ('p-new');
-             INSERT OR IGNORE INTO queue_placements(id) VALUES ('p-new');",
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            count(
-                &db,
-                "SELECT (SELECT sequence FROM queue_placements WHERE id = 'p-new')
-                      > (SELECT MAX(sequence) FROM queue_placements WHERE id <> 'p-new')"
-            )
-            .await,
-            1,
-            "a new placement sorts after every surviving one"
-        );
-        assert_eq!(count(&db, sequenced).await, 0, "inserts take no counter");
-        for (index, sql, ids) in [
-            (
-                "job",
-                "WHERE job_id = 'j1' AND status = 'applied'",
-                "p-applied",
-            ),
-            (
-                "membership",
-                "WHERE execution_id = 'e1'",
-                "p-applied,p-archived",
-            ),
-            (
-                "archive",
-                "WHERE terminal_at IS NULL AND archive_hash IS NULL AND id LIKE 'p-%'",
-                "p-applied,p-defaults,p-new,p-provisional",
-            ),
-        ] {
-            let found = db
-                .query_all(
-                    format!(
-                        "SELECT id FROM queue_placements INDEXED BY idx_queue_placements_{index}
-                           {sql} ORDER BY id"
-                    ),
-                    (),
-                    |row| row.text(0),
-                )
-                .await
-                .unwrap();
-            assert_eq!(found.join(","), ids, "idx_queue_placements_{index}");
-        }
-    }
 }
 
 /// cairn/7751: the production store recorded 0455 as applied while its three
@@ -5860,7 +5330,7 @@ mod publication_triggers_migration_tests {
     #[tokio::test]
     async fn the_0455_publication_triggers_replace_the_0438_text() {
         let temp = tempfile::tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(temp.keep().join("publication-triggers.db"))
+        let db = LocalDb::open(temp.keep().join("publication-triggers.db"))
             .await
             .unwrap();
         let at = TURSO_MIGRATIONS

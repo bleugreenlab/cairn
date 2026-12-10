@@ -141,8 +141,6 @@ pub(super) struct SelectedExecutor {
 /// complete account of how it was chosen.
 #[derive(Debug)]
 pub(super) struct Placement {
-    /// Exact runner-local obligation, retained independently of queue retries.
-    pub(super) shared_charge_id: Option<u64>,
     pub(super) selected: SelectedExecutor,
     pub(super) reservation: Option<resource_profiles::ResolvedResourceProfile>,
     pub(super) decision: PlacementDecision,
@@ -723,45 +721,40 @@ impl Fleet {
     /// with [`decision_signature`], for facts the decision does not carry.
     fn record_signed_placement_decision(&self, decision: PlacementDecision, signature: String) {
         self.queue.record_placement_signed(&decision, signature);
-        // The log is a witness to each verdict, not to each pass: a request
-        // re-placed every few hundred milliseconds would otherwise restate
-        // every machine's rejection every time. A verdict is logged when its
-        // kind changes and summarized periodically while it holds, with its
-        // typed numbers; the bounded placement record and the queue journal
-        // keep every pass. Only the decision is taken under the lock: every
-        // placement pass contends for it, so serializing and logging (which
-        // takes the logger's own lock and may write a file) happen after.
-        let due = if decision.rejected.is_empty() {
-            Vec::new()
-        } else {
-            let now = std::time::Instant::now();
-            let mut logged = self.placement_rejection_log.lock().unwrap();
-            decision
-                .rejected
-                .iter()
-                .filter_map(|rejection| {
-                    logged
-                        .note(
-                            now,
-                            (decision.request_id.clone(), rejection.executor_id.clone()),
-                            &placement_rejection_signature(&rejection.reason),
-                        )
-                        .map(|due| (rejection, due))
-                })
-                .collect()
-        };
-        for (rejection, due) in due {
-            let line = due.line(&placement_rejection_line(
-                &decision.request_id,
-                &decision.attempt_id,
-                rejection,
-            ));
-            log::log!(
-                target: "cairn::fleet::placement",
-                placement_rejection_log_level(rejection),
-                "{line}"
-            );
+        let now = std::time::Instant::now();
+        let mut logged = self.placement_rejection_log.lock().unwrap();
+        for rejection in &decision.rejected {
+            // The log is a witness to each verdict, not to each pass: a request
+            // re-placed every few hundred milliseconds would otherwise restate
+            // every machine's rejection every time. A verdict is logged when
+            // its kind changes and summarized periodically while it holds,
+            // with its typed numbers; the bounded placement record and the
+            // queue journal keep every pass.
+            let signature = placement_rejection_signature(&rejection.reason);
+            let line = match serde_json::to_string(rejection) {
+                Ok(rejection) => format!(
+                    "placement rejection request_id={} attempt_id={} rejection={}",
+                    decision.request_id, decision.attempt_id, rejection
+                ),
+                Err(error) => format!(
+                    "placement rejection request_id={} attempt_id={} serialization_error={}",
+                    decision.request_id, decision.attempt_id, error
+                ),
+            };
+            if let Some(line) = logged.record(
+                now,
+                (decision.request_id.clone(), rejection.executor_id.clone()),
+                &signature,
+                &line,
+            ) {
+                log::log!(
+                    target: "cairn::fleet::placement",
+                    placement_rejection_log_level(rejection),
+                    "{line}"
+                );
+            }
         }
+        drop(logged);
         let mut recent = self.recent_placements.lock().unwrap();
         if recent.len() >= RECENT_PLACEMENT_DECISIONS {
             recent.pop_front();
@@ -822,7 +815,6 @@ impl Fleet {
         selected: &SelectedExecutor,
         decision: &mut PlacementDecision,
         headroom: Option<cairn_common::executor_protocol::HeadroomAuthorization>,
-        shared_charge_id: Option<u64>,
     ) -> OfferAnswer {
         let executor_name = self
             .executor_public_name(&selected.executor_id)
@@ -854,16 +846,9 @@ impl Fleet {
                     .and_then(|estimate| estimate.upper_duration_ms),
             )
         });
-        let grant_id = shared_charge_id.and_then(|id| {
-            self.shared_memory_grant_id(id, entry_id, &selected.executor_id, selected.generation)
-        });
-        let summary = summary.and_then(|mut summary| {
-            if shared_charge_id.is_some() && grant_id.is_none() {
-                return None;
-            }
+        let summary = summary.map(|mut summary| {
             summary.headroom = headroom;
-            summary.shared_memory_grant_id = grant_id;
-            Some(summary)
+            summary
         });
         let reserving = summary
             .as_ref()
@@ -1028,8 +1013,76 @@ impl Fleet {
     ) -> CellOutcome {
         let connections = self.lock_connections().clone();
         let unattached = self.unattached_enrolled_remotes();
-        let rejected = horizon_rows(&connections, &unattached, request, declined, unix_time_ms());
-        horizon_outcome(&connections, &unattached, request, &rejected)
+        let inventory = format!(
+            "{} {}",
+            known_executor_inventory(&connections),
+            absent_enrolled_inventory(&connections, &unattached, request)
+        );
+        // A machine passed over because it cannot prepare the project is the
+        // likeliest reason nothing became usable, and the one an operator can
+        // act on, so it is named whatever else the refusal says.
+        let surveyed = match survey_candidates(&connections, &unattached, request, unix_time_ms()) {
+            Ok(survey) => survey.rejected,
+            Err(failure) => failure.rejected,
+        };
+        let rejected = account_from_journal(surveyed, declined);
+        let declines = format!(
+            "{}{}{}{}",
+            describe_memory_rejections(declined)
+                .map(|memory| format!(" Not placed where it cannot run: {memory}."))
+                .unwrap_or_default(),
+            describe_declines(declined),
+            describe_preparation_rejections(&rejected),
+            rejected
+                .iter()
+                .filter(|row| !row.drain_blockers.is_empty())
+                .map(|row| format!(
+                    " {} Blocking records/fences: {}.",
+                    row.executor_name,
+                    row.drain_blockers
+                        .iter()
+                        .map(|blocker| blocker.describe())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ))
+                .collect::<String>()
+        );
+        let targeted = request.pinned_executor_id.is_some()
+            || request
+                .executor
+                .as_ref()
+                .is_some_and(|selector| !selector.is_empty());
+        CellOutcome::Unavailable {
+            reason: CellUnavailableReason::NoMatchingExecutor {
+                rejected: rejected.iter().map(Into::into).collect(),
+            },
+            diagnostic: if targeted {
+                format!(
+                    "no executor satisfying {} became usable before this request's wait horizon. Known executors: {inventory}.{declines} Read cairn://executors for live state.",
+                    request
+                        .executor
+                        .as_ref()
+                        .filter(|selector| !selector.is_empty())
+                        .map(|selector| selector.describe())
+                        .unwrap_or_else(|| "the machine holding this job's working tree".to_string())
+                )
+            } else if !request.verdict_platforms.is_empty() {
+                // Trust is why nothing here was usable, so trust is what the
+                // diagnostic has to name. An operator reading "no executor
+                // became usable" beside a fleet of idle machines would have no
+                // way to tell that they were passed over deliberately.
+                format!(
+                    "no executor on {} — the platform(s) this verdict counts from — became usable before this request's wait horizon. Known executors: {inventory}.{declines} Read cairn://executors for live state.",
+                    request.verdict_platforms.join(", ")
+                )
+            } else if !declines.is_empty() {
+                format!(
+                    "no executor became usable before this request's wait horizon. Known executors: {inventory}.{declines} Read cairn://executors for live state."
+                )
+            } else {
+                "no executor became usable before this request's wait horizon".to_string()
+            },
+        }
     }
 
     /// Answer, and record, a request whose horizon arrived before anything
@@ -1052,16 +1105,7 @@ impl Fleet {
         if let Some(entry_id) = entry_id {
             rejected = account_from_journal(rejected, &self.recorded_declines(entry_id));
         }
-        let connections = self.lock_connections().clone();
-        let unattached = self.unattached_enrolled_remotes();
-        let rejected = horizon_rows(
-            &connections,
-            &unattached,
-            request,
-            &rejected,
-            unix_time_ms(),
-        );
-        let outcome = horizon_outcome(&connections, &unattached, request, &rejected);
+        let outcome = self.wait_horizon_outcome(request, &rejected);
         if let CellOutcome::Unavailable { diagnostic, .. } = &outcome {
             let mut decision = placement_decision(
                 request,
@@ -1079,23 +1123,6 @@ impl Fleet {
             self.record_placement_decision(decision);
         }
         outcome
-    }
-
-    pub(super) fn unanswered_offer_rejection(&self, executor_id: &str) -> PlacementRejection {
-        PlacementRejection {
-            unreadable_memory: Vec::new(),
-            drain_blockers: Vec::new(),
-            prediction: None,
-            executor_id: executor_id.into(),
-            executor_name: self
-                .executor_public_name(executor_id)
-                .unwrap_or_else(|| executor_id.into()),
-            reason: PlacementRejectionReason::WaitingForRoom {
-                account:
-                    "offered to this machine, but the offer remained unanswered at the wait horizon"
-                        .into(),
-            },
-        }
     }
 
     /// Every machine's latest refusal of this entry, as placement rejections.
@@ -1134,8 +1161,8 @@ impl Fleet {
 
     /// The public names of the machines whose freed room the request queued
     /// as `identity` takes first, because it is main's cadence lane for a tip
-    /// with no complete row, past its freshness ceiling (tenet 1502), and it
-    /// waits for those machines' room. Empty for every other request.
+    /// with no complete row and it waits for those machines' room. Empty for
+    /// every other request.
     pub(crate) fn room_taken_first_on(
         &self,
         identity: &RequestIdentity,
@@ -1170,8 +1197,7 @@ impl Fleet {
     }
 
     /// `executor_id`'s room line on its current link: the main-cadence lanes
-    /// past their freshness ceiling that take its next freed room, and how
-    /// many requests wait behind them.
+    /// that take its next freed room, and how many requests wait behind them.
     pub fn room_line(&self, executor_id: &str, now_unix_ms: u64) -> queue::RoomLine {
         let Some(generation) = self
             .lock_connections()
@@ -1213,193 +1239,6 @@ impl Fleet {
             None => phrase.push_str(", and no machine has refused it yet"),
         }
         Some(phrase)
-    }
-}
-
-/// Every machine's row of a refusal owed at a request's horizon: the survey's
-/// structural reasons, with `rows` (the request's own account and declines)
-/// leading where they answer it, and a row for every machine that could have
-/// taken the work and is named by neither. A machine the request was waiting
-/// on is never the one missing from its decision.
-pub(super) fn horizon_rows(
-    connections: &HashMap<String, ExecutorConnectionState>,
-    unattached: &[EnrolledRemote],
-    request: &CellRequest,
-    rows: &[PlacementRejection],
-    now_unix_ms: u64,
-) -> Vec<PlacementRejection> {
-    // A machine passed over because it cannot prepare the project is the
-    // likeliest reason nothing became usable, and the one an operator can
-    // act on, so it is named whatever else the refusal says.
-    let (usable, surveyed): (Vec<(String, String)>, _) =
-        match survey_candidates(connections, unattached, request, now_unix_ms) {
-            Ok(survey) => (
-                survey
-                    .usable
-                    .iter()
-                    .map(|entry| {
-                        (
-                            entry.identity.executor_id.clone(),
-                            executor_public_name(entry),
-                        )
-                    })
-                    .collect(),
-                survey.rejected,
-            ),
-            Err(failure) => (Vec::new(), failure.rejected),
-        };
-    let mut rejected = account_from_journal(surveyed, rows);
-    for (executor_id, executor_name) in usable {
-        if rejected.iter().all(|row| row.executor_id != executor_id) {
-            rejected.push(PlacementRejection {
-                unreadable_memory: Vec::new(),
-                drain_blockers: Vec::new(),
-                prediction: None,
-                executor_name,
-                executor_id,
-                reason: PlacementRejectionReason::WaitingForRoom {
-                    account: "eligible now, but this request was never in line for its room".into(),
-                },
-            });
-        }
-    }
-    rejected
-}
-
-/// Whether `row` is about a machine this targeted request could have run on:
-/// its pin, or a machine its selector names. Only those bear on a refusal of
-/// work the caller tied to a machine; every other machine would only say it
-/// is not that one.
-fn bears_on_target(
-    connections: &HashMap<String, ExecutorConnectionState>,
-    request: &CellRequest,
-    row: &PlacementRejection,
-) -> bool {
-    if let Some(pinned) = request.pinned_executor_id.as_deref() {
-        return row.executor_id == pinned;
-    }
-    let Some(selector) = request
-        .executor
-        .as_ref()
-        .filter(|selector| !selector.is_empty())
-    else {
-        return true;
-    };
-    match connections.get(&row.executor_id) {
-        Some(entry) => matches_selector(entry, selector),
-        None => !matches!(
-            row.reason,
-            PlacementRejectionReason::SelectorMismatch { .. }
-                | PlacementRejectionReason::PinMismatch { .. }
-        ),
-    }
-}
-
-/// The drain blockers `rows` carry, as trailing sentences.
-fn describe_drain_blockers<'a>(rows: impl Iterator<Item = &'a PlacementRejection>) -> String {
-    rows.filter(|row| !row.drain_blockers.is_empty())
-        .map(|row| {
-            format!(
-                " {} Blocking records/fences: {}.",
-                row.executor_name,
-                row.drain_blockers
-                    .iter()
-                    .map(|blocker| blocker.describe())
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )
-        })
-        .collect()
-}
-
-/// The refusal owed at a request's horizon, from the rows its decision
-/// records ([`horizon_rows`]).
-///
-/// Work tied to a machine (pinned, or a selector) is told only that machine's
-/// rows: what it was waiting on there, in the account's words. The fleet's
-/// inventory answers a different question and stays on cairn://executors.
-pub(super) fn horizon_outcome(
-    connections: &HashMap<String, ExecutorConnectionState>,
-    unattached: &[EnrolledRemote],
-    request: &CellRequest,
-    rejected: &[PlacementRejection],
-) -> CellOutcome {
-    let targeted = request.pinned_executor_id.is_some()
-        || request
-            .executor
-            .as_ref()
-            .is_some_and(|selector| !selector.is_empty());
-    let diagnostic = if targeted {
-        let target = request
-            .executor
-            .as_ref()
-            .filter(|selector| !selector.is_empty())
-            .map(|selector| selector.describe())
-            .unwrap_or_else(|| "the machine holding this job's working tree".to_string());
-        let bearing: Vec<&PlacementRejection> = rejected
-            .iter()
-            .filter(|row| bears_on_target(connections, request, row))
-            .collect();
-        let account = if bearing.is_empty() {
-            format!(
-                ". No attached machine is {target}. {}",
-                absent_enrolled_inventory(connections, unattached, request)
-            )
-        } else {
-            format!(
-                ": {}.",
-                bearing
-                    .iter()
-                    .map(|row| format!("{}: {}", row.executor_name, row.reason.describe()))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )
-        };
-        let live = match bearing.as_slice() {
-            [only] => format!("cairn://executors/{}", only.executor_name),
-            _ => "cairn://executors".to_string(),
-        };
-        format!(
-            "no executor satisfying {target} became usable before this request's wait horizon{account}{} Read {live} for live state.",
-            describe_drain_blockers(bearing.iter().copied())
-        )
-    } else {
-        let inventory = format!(
-            "{} {}",
-            known_executor_inventory(connections, request),
-            absent_enrolled_inventory(connections, unattached, request)
-        );
-        let declines = format!(
-            "{}{}{}{}",
-            describe_memory_rejections(rejected)
-                .map(|memory| format!(" Not placed where it cannot run: {memory}."))
-                .unwrap_or_default(),
-            describe_declines(rejected),
-            describe_preparation_rejections(rejected),
-            describe_drain_blockers(rejected.iter())
-        );
-        if !request.verdict_platforms.is_empty() {
-            // Trust is why nothing here was usable, so trust is what the
-            // diagnostic has to name. An operator reading "no executor
-            // became usable" beside a fleet of idle machines would have no
-            // way to tell that they were passed over deliberately.
-            format!(
-                "no executor on {} — the platform(s) this verdict counts from — became usable before this request's wait horizon. Known executors: {inventory}.{declines} Read cairn://executors for live state.",
-                request.verdict_platforms.join(", ")
-            )
-        } else if !declines.is_empty() {
-            format!(
-                "no executor became usable before this request's wait horizon. Known executors: {inventory}.{declines} Read cairn://executors for live state."
-            )
-        } else {
-            "no executor became usable before this request's wait horizon".to_string()
-        }
-    };
-    CellOutcome::Unavailable {
-        reason: CellUnavailableReason::NoMatchingExecutor {
-            rejected: rejected.iter().map(Into::into).collect(),
-        },
-        diagnostic,
     }
 }
 
@@ -1458,31 +1297,10 @@ pub(crate) struct PlacementScope<'a> {
     /// ([`CellRequest::required_peer_features`]); an older executor that
     /// lacks one is waited out rather than offered the work.
     pub(crate) required_peer_features: &'a [PeerFeature],
-    /// Whether the work spawns under a fence profile
-    /// ([`CellRequest::fenced_spawn`]); a machine that reported it cannot
-    /// fence is never offered it.
-    pub(crate) fenced_spawn: bool,
-}
-
-/// Why this machine cannot take fenced work, or `None`: the work spawns
-/// under a fence profile and the machine reported it cannot apply one. A fact
-/// about the machine's kernel, so it binds a pin and an explicit name alike:
-/// offered, the work could only fail at spawn.
-pub(super) fn fence_rejection(
-    entry: &ExecutorConnectionState,
-    scope: PlacementScope<'_>,
-) -> Option<PlacementRejectionReason> {
-    if !scope.fenced_spawn {
-        return None;
-    }
-    entry
-        .advertisement
-        .capabilities
-        .fence_unavailable
-        .as_ref()
-        .map(|reason| PlacementRejectionReason::FenceUnavailable {
-            reason: reason.clone(),
-        })
+    /// The work's memory reservation, which an executor older than
+    /// [`PeerFeature::WholeMemoryCharge`] can take only where both versions
+    /// charge it the same. `None` for a scope asked before a request exists.
+    pub(crate) reservation: Option<&'a ResourceReservation>,
 }
 
 /// Why an executor older than this runner cannot take this work, or `None`:
@@ -1490,6 +1308,12 @@ pub(super) fn fence_rejection(
 /// predates. The runner does not budget or run an older executor by that
 /// version's old meaning; it places only work whose meaning both versions
 /// share there, and waits for the update for the rest.
+///
+/// [`PeerFeature::WholeMemoryCharge`] is a property of the reservation on
+/// this machine: an older executor budgets `memoryBytes` alone and refuses
+/// one above the cap of its own budget, so it is offered only a reservation
+/// whose measured peak does not exceed its request and whose request is
+/// under that cap, for which the two ledgers hold the same figure.
 pub(super) fn peer_protocol_rejection(
     entry: &ExecutorConnectionState,
     scope: PlacementScope<'_>,
@@ -1498,10 +1322,27 @@ pub(super) fn peer_protocol_rejection(
     if peer.is_current() {
         return None;
     }
+    let charged_alike = |reservation: &ResourceReservation| {
+        reservation.memory_charge_bytes() == reservation.memory_bytes
+            && (reservation.memory_bytes == 0
+                || entry
+                    .advertisement
+                    .capabilities
+                    .memory_budget_bytes
+                    .is_some_and(|budget| {
+                        reservation.memory_bytes
+                            <= cairn_common::executor_protocol::memory_reservation_cap(budget)
+                    }))
+    };
+    let memory = scope
+        .reservation
+        .filter(|reservation| !charged_alike(reservation))
+        .map(|_| PeerFeature::WholeMemoryCharge);
     scope
         .required_peer_features
         .iter()
         .copied()
+        .chain(memory)
         .find(|feature| !peer.supports(*feature))
         .map(|feature| PlacementRejectionReason::PeerProtocol {
             speaks: peer.version(),
@@ -1527,14 +1368,14 @@ pub(crate) fn project_config_refusal(error: &str) -> String {
     )
 }
 
-/// The selected configuration's placement requirements, for eligibility before
-/// a request exists. `project_path` remains the code population root. A policy
-/// that cannot be read requires nothing here; preparation refuses the request.
+/// A project's placement requirements as its checkout at `project_path`
+/// declares them, for a caller asking the eligibility question before a
+/// request exists. A policy that cannot be read requires nothing here: the
+/// request itself is refused at preparation with that error.
 pub(super) fn declared_project_requirements_at(
-    source: &crate::config::project_source::ProjectConfigSource<'_>,
     project_path: &Path,
 ) -> ProjectPlacementRequirements {
-    crate::config::project_settings::load_execution_project_policy(source)
+    crate::config::project_settings::load_execution_project_policy(project_path)
         .map(|policy| {
             project_placement_requirements(&policy.setup_commands, &policy.requires, project_path)
         })
@@ -1564,7 +1405,7 @@ impl<'a> PlacementScope<'a> {
             pipe_floor: pipe_floor_work(request),
             publication: request.publication,
             required_peer_features: &request.required_peer_features,
-            fenced_spawn: request.fenced_spawn,
+            reservation: Some(&request.resource_reservation),
         }
     }
 
@@ -1724,11 +1565,6 @@ pub(super) fn candidate_rejection(
                 .map(|selector| selector.describe())
                 .unwrap_or_default(),
         })
-    } else if let Some(reason) = fence_rejection(entry, scope) {
-        // Beside the selector: a machine that cannot fence can never run this
-        // work, so reporting a drain or an update hold would make it a machine
-        // to wait for, and a name or a pin would only see it fail at spawn.
-        Some(reason)
     } else if !scope.verdict_platforms.is_empty()
         && !scope
             .verdict_platforms
@@ -2082,9 +1918,6 @@ fn immobile_home_refusal(request: &CellRequest, home: &PlacementRejection) -> Op
         PlacementRejectionReason::GithubCredentialMissing { .. } => Some(format!(
             "this request cannot leave {name}, and {name} {reason}. Nothing was run. Read cairn://executors/{name} for its credentials."
         )),
-        PlacementRejectionReason::FenceUnavailable { .. } => Some(format!(
-            "this request cannot leave {name}, and {name} {reason}. Nothing was run. Read cairn://executors/{name} for its fence."
-        )),
         // Only an operator ends this drain, and only a new link a closed or
         // expired one; neither is a wait with an end.
         PlacementRejectionReason::Drained
@@ -2137,7 +1970,6 @@ pub(super) fn waits_on_machine(reason: &PlacementRejectionReason) -> bool {
             | PlacementRejectionReason::ModelResident { .. }
             | PlacementRejectionReason::ProvisioningTurn { .. }
             | PlacementRejectionReason::CadenceTurn { .. }
-            | PlacementRejectionReason::WaitingForRoom { .. }
             | PlacementRejectionReason::PeerProtocol { .. }
     )
 }
@@ -2234,7 +2066,7 @@ pub(super) fn process_fit(
     judge_process_evidence(
         evidence,
         entry.health.machine.memory.value()?.total_bytes,
-        effective_standing_bytes(entry, super::host_memory::elapsed_ms()),
+        entry.health.memory_record.standing_bytes,
         entry.advertisement.capabilities.memory_budget_bytes,
         executor_memory_bound(entry),
         &format!(
@@ -2348,7 +2180,7 @@ pub(super) fn judge_process_fit(
 /// free (cairn/6994). A 15.4 GiB machine whose executor is bound at 11.25 GiB
 /// cannot finish a 21.6 GiB rustc, and saying 13 GiB would admit one that
 /// cannot fit there and is killed.
-pub fn single_process_capacity(
+pub(super) fn single_process_capacity(
     total_bytes: u64,
     standing_bytes: Option<u64>,
     memory_budget_bytes: Option<u64>,
@@ -2388,21 +2220,12 @@ pub(super) fn executor_bound_rejection(
     })
 }
 
-/// A warmed runner projection or the untouched account-local record.
-pub(super) fn effective_standing_bytes(entry: &ExecutorConnectionState, now: u64) -> Option<u64> {
-    entry
-        .host_memory_history
-        .lock()
-        .unwrap()
-        .projection(&entry.identity.executor_id, now)
-        .and_then(|projection| projection.standing_bytes)
-        .or(entry.health.memory_record.standing_bytes)
-}
-
+/// [`single_process_capacity`] for a connected machine, `None` while its
+/// total is unread.
 pub(super) fn entry_process_capacity(entry: &ExecutorConnectionState) -> Option<u64> {
     Some(single_process_capacity(
         entry.health.machine.memory.value()?.total_bytes,
-        effective_standing_bytes(entry, super::host_memory::elapsed_ms()),
+        entry.health.memory_record.standing_bytes,
         entry.advertisement.capabilities.memory_budget_bytes,
         executor_memory_bound(entry),
     ))
@@ -2490,23 +2313,6 @@ pub(super) type PlacementRejectionLog = crate::repeat_report::KeyedRepeatReporte
 /// How long an unchanged rejection goes between log lines.
 pub(super) const PLACEMENT_REJECTION_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
-/// The log line for one machine's rejection of one placement attempt, before
-/// any repeat summary is appended.
-pub(super) fn placement_rejection_line(
-    request_id: &str,
-    attempt_id: &str,
-    rejection: &PlacementRejection,
-) -> String {
-    match serde_json::to_string(rejection) {
-        Ok(rejection) => format!(
-            "placement rejection request_id={request_id} attempt_id={attempt_id} rejection={rejection}"
-        ),
-        Err(error) => format!(
-            "placement rejection request_id={request_id} attempt_id={attempt_id} serialization_error={error}"
-        ),
-    }
-}
-
 impl Default for crate::repeat_report::KeyedRepeatReporter<(String, String)> {
     fn default() -> Self {
         Self::new(PLACEMENT_REJECTION_REPORT_INTERVAL)
@@ -2572,7 +2378,6 @@ pub(super) fn placement_rejection_signature(reason: &PlacementRejectionReason) -
         }
         PlacementRejectionReason::ProvisioningTurn { .. } => "provisioningTurn",
         PlacementRejectionReason::CadenceTurn { .. } => "cadenceTurn",
-        PlacementRejectionReason::WaitingForRoom { .. } => "waitingForRoom",
         PlacementRejectionReason::PreparationToolchainMissing { .. } => {
             "preparationToolchainMissing"
         }
@@ -2580,7 +2385,6 @@ pub(super) fn placement_rejection_signature(reason: &PlacementRejectionReason) -
         PlacementRejectionReason::BuildPrerequisitesMissing { .. } => "buildPrerequisitesMissing",
         PlacementRejectionReason::GithubCredentialMissing { .. } => "githubCredentialMissing",
         PlacementRejectionReason::NotPublishEligible { .. } => "notPublishEligible",
-        PlacementRejectionReason::FenceUnavailable { .. } => "fenceUnavailable",
     };
     kind.to_string()
 }
@@ -2600,8 +2404,7 @@ pub(super) fn placement_rejection_log_level(rejection: &PlacementRejection) -> l
         PlacementRejectionReason::Declined { .. }
         | PlacementRejectionReason::Held { .. }
         | PlacementRejectionReason::ProvisioningTurn { .. }
-        | PlacementRejectionReason::CadenceTurn { .. }
-        | PlacementRejectionReason::WaitingForRoom { .. } => log::Level::Debug,
+        | PlacementRejectionReason::CadenceTurn { .. } => log::Level::Debug,
         // A standing fact about the machine and the project, restated on every
         // placement for as long as it holds; the refusal itself was logged
         // at WARN when it was recorded, and the placement record keeps it.
@@ -2609,8 +2412,7 @@ pub(super) fn placement_rejection_log_level(rejection: &PlacementRejection) -> l
         | PlacementRejectionReason::PreparationRefused { .. }
         | PlacementRejectionReason::BuildPrerequisitesMissing { .. }
         | PlacementRejectionReason::GithubCredentialMissing { .. }
-        | PlacementRejectionReason::NotPublishEligible { .. }
-        | PlacementRejectionReason::FenceUnavailable { .. } => log::Level::Info,
+        | PlacementRejectionReason::NotPublishEligible { .. } => log::Level::Info,
         _ => log::Level::Warn,
     }
 }
@@ -2642,7 +2444,6 @@ pub(super) fn answered_by_journal(reason: &PlacementRejectionReason) -> bool {
             | PlacementRejectionReason::TelemetryStale { .. }
             | PlacementRejectionReason::InsufficientMemory { .. }
             | PlacementRejectionReason::InsufficientVolume { .. }
-            | PlacementRejectionReason::WaitingForRoom { .. }
     )
 }
 
@@ -2910,27 +2711,7 @@ pub(super) fn unresolved_rationale(stated: &ResourceReservation) -> ReservationR
         fallback: Some(ReservationFallback::CallerDeclared),
         memory_kill: None,
         slot_price: None,
-        class_prior: None,
         unreadable_memory: Vec::new(),
-    }
-}
-
-/// The most a prior may charge on a machine with `capabilities`: the
-/// single-request share of its memory budget, and of the bound its
-/// executor's service unit enforces where it reports one, whichever is less.
-/// A prior charged to the bound itself could never be admitted, since the
-/// executor's own working set sits under the same bound.
-pub(super) fn prior_share_ceiling(capabilities: &ExecutorCapabilities) -> Option<u64> {
-    let budget = capabilities
-        .memory_budget_bytes
-        .map(resource_profiles::memory_reservation_cap);
-    let bound = capabilities
-        .service_bounds
-        .and_then(|bounds| bounds.memory_max_bytes)
-        .map(resource_profiles::memory_reservation_cap);
-    match (budget, bound) {
-        (Some(budget), Some(bound)) => Some(budget.min(bound)),
-        (budget, bound) => budget.or(bound),
     }
 }
 
@@ -3033,26 +2814,10 @@ struct WorkedOutNeeds {
 }
 
 impl ReservationPlan {
-    #[cfg(test)]
     pub(super) fn new(
         db: Arc<cairn_db::storage::LocalDb>,
         request: &CellRequest,
         batch: Option<&ProcessBatch>,
-    ) -> Self {
-        Self::with_memory_classes(db, request, batch, &[])
-    }
-
-    /// [`Self::new`] for a batch whose items' memory classes its submitter
-    /// proved (`narrow_compile`), index-aligned with the batch's items. An
-    /// item with no identity of its own that compiles the project's Rust and
-    /// is proved narrow is placed, and learned, under its class's narrow
-    /// suite; every other item, and every item past `memory_classes`, under
-    /// the suite it always had.
-    pub(super) fn with_memory_classes(
-        db: Arc<cairn_db::storage::LocalDb>,
-        request: &CellRequest,
-        batch: Option<&ProcessBatch>,
-        memory_classes: &[crate::execution::selection::MemoryClass],
     ) -> Self {
         // A submitter can honestly declare its CONCURRENCY demand -- it knows
         // whether its command drives its own machine-wide job server -- while
@@ -3074,29 +2839,21 @@ impl ReservationPlan {
                 batch
                     .items
                     .iter()
-                    .enumerate()
-                    .map(|(index, item)| {
-                        let command = super::narrow_compile::item_command(item);
+                    .map(|item| {
+                        let command = std::iter::once(item.program.as_str())
+                            .chain(item.args.iter().map(String::as_str))
+                            .collect::<Vec<_>>()
+                            .join(" ");
                         let class =
                             cairn_common::executor_protocol::CellCommandClass::classify(&command);
-                        let narrow = item.command_resource_identity.is_none()
-                            && class.compiles_rust()
-                            && memory_classes.get(index)
-                                == Some(&crate::execution::selection::MemoryClass::Narrow);
                         let identity = item.command_resource_identity.clone().or_else(|| {
                             resource_profiles::ad_hoc_identity(&request.project_id, &command, class)
                         });
-                        let suite = match narrow {
-                            true => Some(resource_profiles::narrow_class_suite_key(
-                                &request.project_id,
-                                class,
-                            )),
-                            false => resource_profiles::suite_key(
-                                &request.project_id,
-                                identity.as_ref(),
-                                class,
-                            ),
-                        };
+                        let suite = resource_profiles::suite_key(
+                            &request.project_id,
+                            identity.as_ref(),
+                            class,
+                        );
                         (identity, suite, class)
                     })
                     .collect()
@@ -3344,8 +3101,7 @@ impl ReservationPlan {
             // about how fast any particular host is.
             //
             // Whether one process fits is the machine's size, which no
-            // caller's statement changes, and what the work was measured to
-            // hold is charged whatever it states.
+            // caller's statement changes.
             let process_evidence = self.process_evidence(&context).await;
             let mut reservation = self.stated.clone();
             if let Some(units) = self.declared_concurrency {
@@ -3354,7 +3110,7 @@ impl ReservationPlan {
             if compile {
                 reservation.concurrency_units = reservation.concurrency_units.max(slot_width);
             }
-            let mut resolved = resource_profiles::ResolvedResourceProfile {
+            return resource_profiles::ResolvedResourceProfile {
                 reservation,
                 learned_estimate: request.learned_estimate.clone(),
                 rationale: resource_profiles::declared_rationale(&context, self.stated.clone()),
@@ -3364,8 +3120,6 @@ impl ReservationPlan {
                 memory_fit: resource_profiles::MemoryFit::Unknown,
                 process_evidence,
             };
-            resolved.stamp_measured_peak(capabilities.memory_budget_bytes, slot_width);
-            return resolved;
         }
         // Whether the caller declared concurrency is decided here, before the
         // learned lookup, because the two answers must both survive onto the
@@ -3430,7 +3184,6 @@ impl ReservationPlan {
         if self.batch_suites.is_empty() || self.parallel_width > 1 {
             resolved.process_evidence = self.process_evidence(&context).await;
             resolved.charge_measured_peak(capabilities.memory_budget_bytes, slot_width);
-            resolved.charge_class_prior(prior_share_ceiling(capabilities));
         }
         resolved
     }
@@ -3570,7 +3323,6 @@ impl ReservationPlan {
                 )
                 .await;
                 item.charge_measured_peak(memory_budget_bytes, slot_width);
-                item.charge_class_prior(prior_share_ceiling(capabilities));
                 process_evidence = Some(match process_evidence {
                     Some(held) => {
                         resource_profiles::ProcessEvidence::max(held, item.process_evidence.clone())
@@ -3776,18 +3528,9 @@ pub(super) fn environment_identity(entry: &ExecutorConnectionState, repair_epoch
     format!("{:x}", sha2::Sha256::digest(facts.join("\n").as_bytes()))
 }
 
-/// Every attached machine as a refusal lists it: platform, role, toolchains,
-/// and, only for work that needs a nested Seatbelt write, that capability's
-/// state. Why a machine lacks it (its credential floor, the homes it covers)
-/// is the machine's own page, cairn://executors/<name>, never the refusal's.
 pub(super) fn known_executor_inventory(
     connections: &HashMap<String, ExecutorConnectionState>,
-    request: &CellRequest,
 ) -> String {
-    let needs_nesting = request
-        .executor
-        .as_ref()
-        .is_some_and(|selector| selector.requires_macos_nested_sandbox_write);
     let mut rows: Vec<String> = connections
         .values()
         .filter(|entry| !entry.sender.is_closed())
@@ -3798,17 +3541,10 @@ pub(super) fn known_executor_inventory(
             } else {
                 format!("toolchains {}", capabilities.toolchains.join(", "))
             };
-            let sandbox = if needs_nesting {
-                format!(
-                    ", {}",
-                    capabilities.sandbox.as_ref().map_or_else(
-                        || "nested Seatbelt write capability not reported".to_string(),
-                        nested_sandbox_summary,
-                    )
-                )
-            } else {
-                String::new()
-            };
+            let sandbox = capabilities.sandbox.as_ref().map_or_else(
+                || "nested Seatbelt write capability not reported".to_string(),
+                nested_sandbox_summary,
+            );
             // A role other than general is part of what the machine is, so a
             // reader of the inventory sees why it took nothing.
             let role = match entry.machine_role {
@@ -3816,7 +3552,7 @@ pub(super) fn known_executor_inventory(
                 role => format!("{}, ", role.label()),
             };
             format!(
-                "{} ({}, {role}{toolchains}{sandbox})",
+                "{} ({}, {role}{toolchains}, {sandbox})",
                 executor_public_name(entry),
                 capabilities.os
             )
@@ -4287,7 +4023,7 @@ fn no_matching_executor_diagnostic_inner(
     format!(
         "no live enrolled executor satisfies {wanted} for project {}.{account}{other_name} Known executors: {}. {}{containment} Read cairn://executors for live state.",
         request.project_id,
-        known_executor_inventory(connections, request),
+        known_executor_inventory(connections),
         absent_enrolled_inventory(connections, unattached, request),
     )
 }

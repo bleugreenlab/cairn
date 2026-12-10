@@ -768,53 +768,23 @@ impl Fleet {
     /// completeness not reported.
     ///
     /// [`ExecutorCapabilities::resident_output_end`]: cairn_common::executor_protocol::ExecutorCapabilities::resident_output_end
-    /// The attached executor serving `holder`'s residency: its route's, or
-    /// else the one whose snapshot reports the residency's cell.
-    fn holder_executor(
-        &self,
-        holder: &cairn_common::executor_protocol::ResidencyHolder,
-    ) -> Option<String> {
-        let routed = self.residency_route_executor(holder);
-        let connections = self.lock_connections();
-        routed
-            .filter(|id| connections.contains_key(id))
-            .or_else(|| {
-                connections
-                    .iter()
-                    .find(|(_, connection)| {
-                        connection.snapshot.cells.iter().any(|cell| {
-                            cell.residency
-                                .as_ref()
-                                .is_some_and(|residency| residency.holder == *holder)
-                        })
-                    })
-                    .map(|(id, _)| id.clone())
-            })
-    }
-
     pub(crate) fn reports_resident_output_end(
         &self,
         holder: &cairn_common::executor_protocol::ResidencyHolder,
     ) -> bool {
-        let Some(id) = self.holder_executor(holder) else {
-            return false;
-        };
-        self.lock_connections()
-            .get(&id)
+        let routed = self.residency_route_executor(holder);
+        let connections = self.lock_connections();
+        let connection = routed.and_then(|id| connections.get(&id)).or_else(|| {
+            connections.values().find(|connection| {
+                connection.snapshot.cells.iter().any(|cell| {
+                    cell.residency
+                        .as_ref()
+                        .is_some_and(|residency| residency.holder == *holder)
+                })
+            })
+        });
+        connection
             .is_some_and(|connection| connection.advertisement.capabilities.resident_output_end)
-    }
-
-    /// Whether the executor serving `holder` can hold a checkout refresh while
-    /// a terminal there runs a command; `None` when no attached executor
-    /// serves it, so an operation sent there finds it unavailable.
-    pub(crate) fn holds_refresh_for_terminal_command(
-        &self,
-        holder: &cairn_common::executor_protocol::ResidencyHolder,
-    ) -> Option<bool> {
-        let id = self.holder_executor(holder)?;
-        self.lock_connections()
-            .get(&id)
-            .map(|connection| connection.advertisement.capabilities.terminal_command_hold)
     }
 
     pub(super) fn resident_event_is_current(

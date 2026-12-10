@@ -1373,7 +1373,7 @@ async fn file_child_with_pending_prompts(
         ),
     )
     .await;
-    assert!(result.contains("Filed tpa/"), "{result}");
+    assert!(result.contains("Created issue tpa/"), "{result}");
     let id = db
         .query_opt_text("SELECT id FROM issues WHERE title = ?1", params![title])
         .await

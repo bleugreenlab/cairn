@@ -797,7 +797,7 @@ const TUTOR: &str = "cairn://p/cairn/spanish/services/tutor";
 fn spanish() -> ServiceOwner {
     ServiceOwner::Thread {
         id: "t-1".into(),
-        home: cairn_uri::ThreadHome::top("spanish"),
+        name: "spanish".into(),
     }
 }
 fn tutor() -> ServiceRef {
@@ -1029,7 +1029,7 @@ async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
         ServiceRunRole::Delegated {
             scope: DelegatedScope::PageCall { thread },
             ..
-        } if *thread == cairn_uri::ThreadHome::top("spanish")
+        } if thread == "spanish"
     ));
     let attempt = |tool: &str, payload: Value| McpCallbackRequest {
         tool: tool.into(),
@@ -1083,7 +1083,7 @@ async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
         ServiceRunRole::Delegated {
             scope: DelegatedScope::Owner { thread },
             ..
-        } if *thread == cairn_uri::ThreadHome::top("spanish")
+        } if thread == "spanish"
     ));
     h.host.release_slow();
     assert!(in_flight.await.unwrap().is_ok());
@@ -1178,7 +1178,7 @@ async fn a_scheduled_method_runs_as_its_thread_with_no_turn() {
         ServiceRunRole::Delegated {
             scope: DelegatedScope::Owner { thread },
             ..
-        } if *thread == cairn_uri::ThreadHome::top("spanish")
+        } if thread == "spanish"
     ));
     let write_to = |target: &str| McpCallbackRequest {
         tool: "write".into(),
@@ -1840,7 +1840,7 @@ async fn a_held_owner_at_boot_holds_neither_another_owners_schedule_nor_its_serv
     let h = thread_harness().await;
     let french = ServiceOwner::Thread {
         id: "t-2".into(),
-        home: cairn_uri::ThreadHome::top("french"),
+        name: "french".into(),
     };
     let write =
         |owner: ServiceOwner, service: &'static str, writer: &'static str, payload: Value| {

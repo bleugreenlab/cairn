@@ -85,12 +85,7 @@ impl AttachmentKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachmentAnchor {
     Issue(i32),
-    /// A thread by id, with its name and, for a child thread, its parent's.
-    Thread {
-        id: String,
-        name: String,
-        parent: Option<String>,
-    },
+    Thread { id: String, name: String },
     Project,
 }
 
@@ -129,9 +124,7 @@ impl AttachmentAnchor {
     pub fn as_scope_ref(&self) -> AttachmentScopeRef {
         match self {
             Self::Issue(number) => AttachmentScopeRef::Issue(*number),
-            Self::Thread { name, parent, .. } => AttachmentScopeRef::Thread(
-                cairn_db::lineage::thread_home(name.clone(), parent.clone()),
-            ),
+            Self::Thread { name, .. } => AttachmentScopeRef::Thread(name.clone()),
             Self::Project => AttachmentScopeRef::Project,
         }
     }
@@ -173,30 +166,20 @@ impl AttachmentScope {
     pub async fn for_job(mut self, db: &LocalDb, job_id: &str) -> Self {
         let anchored = db
             .query_opt(
-                "SELECT issues.number, threads.id, threads.name,
-                        (SELECT parent.name FROM threads parent WHERE parent.id = threads.parent_thread_id)
+                "SELECT issues.number, threads.id, threads.name
                  FROM jobs
                  LEFT JOIN issues ON jobs.issue_id = issues.id
                  LEFT JOIN threads ON jobs.thread_id = threads.id
                  WHERE jobs.id = ?1
                  LIMIT 1",
                 (job_id.to_string(),),
-                |row| {
-                    Ok((
-                        row.opt_i64(0)?,
-                        row.opt_text(1)?,
-                        row.opt_text(2)?,
-                        row.opt_text(3)?,
-                    ))
-                },
+                |row| Ok((row.opt_i64(0)?, row.opt_text(1)?, row.opt_text(2)?)),
             )
             .await
             .unwrap_or_default();
         self.anchor = match anchored {
-            Some((Some(number), _, _, _)) if number > 0 => AttachmentAnchor::Issue(number as i32),
-            Some((_, Some(id), Some(name), parent)) => {
-                AttachmentAnchor::Thread { id, name, parent }
-            }
+            Some((Some(number), _, _)) if number > 0 => AttachmentAnchor::Issue(number as i32),
+            Some((_, Some(id), Some(name))) => AttachmentAnchor::Thread { id, name },
             _ => AttachmentAnchor::Project,
         };
         self
@@ -533,15 +516,17 @@ async fn scope_key_of(
     Ok(match scope {
         AttachmentScopeRef::Issue(number) => Some(("issue", number.to_string())),
         AttachmentScopeRef::Project => Some(("project", PROJECT_SCOPE_KEY.to_string())),
-        AttachmentScopeRef::Thread(home) => {
-            crate::threads::thread_id_in_project(db, project_id, home)
-                .await
-                .map_err(|error| AttachmentError::Reference {
-                    operation: "resolve scope",
-                    message: error.to_string(),
-                })?
-                .map(|id| ("thread", id))
-        }
+        AttachmentScopeRef::Thread(name) => db
+            .query_text(
+                "SELECT id FROM threads WHERE project_id = ?1 AND name = ?2 LIMIT 1",
+                (project_id.to_string(), name.clone()),
+            )
+            .await
+            .map_err(|error| AttachmentError::Reference {
+                operation: "resolve scope",
+                message: error.to_string(),
+            })?
+            .map(|id| ("thread", id)),
     })
 }
 
@@ -1126,8 +1111,7 @@ struct HashReference {
 async fn references_to(db: &LocalDb, hash: &str) -> Result<Vec<HashReference>, AttachmentError> {
     db.query_all(
         "SELECT a.project_id, a.scope, a.scope_key, a.ordinal, a.kind, a.issue_number,
-                t.name, p.key, a.retired_at,
-                (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id)
+                t.name, p.key, a.retired_at
          FROM attachments a
          JOIN projects p ON p.id = a.project_id
          LEFT JOIN threads t ON t.id = a.thread_id
@@ -1136,13 +1120,10 @@ async fn references_to(db: &LocalDb, hash: &str) -> Result<Vec<HashReference>, A
         |row| {
             let scope = match row.text(1)?.as_str() {
                 "issue" => AttachmentScopeRef::Issue(row.opt_i64(5)?.unwrap_or_default() as i32),
-                "thread" => AttachmentScopeRef::Thread(cairn_db::lineage::thread_home(
-                    match row.opt_text(6)? {
-                        Some(name) => name,
-                        None => row.text(2)?,
-                    },
-                    row.opt_text(9)?,
-                )),
+                "thread" => AttachmentScopeRef::Thread(match row.opt_text(6)? {
+                    Some(name) => name,
+                    None => row.text(2)?,
+                }),
                 _ => AttachmentScopeRef::Project,
             };
             let ordinal = row.i64(3)? as i32;
@@ -1532,7 +1513,6 @@ mod tests {
         AttachmentAnchor::Thread {
             id: "t1".into(),
             name: "harness".into(),
-            parent: None,
         }
     }
 
@@ -1646,7 +1626,7 @@ mod tests {
                 &db,
                 "p",
                 "cairn",
-                &AttachmentScopeRef::Thread(cairn_uri::ThreadHome::top("absent")),
+                &AttachmentScopeRef::Thread("absent".into()),
                 1
             )
             .await,
@@ -1736,10 +1716,7 @@ mod tests {
             "an issue's attachments enumerate densely from 1, in order"
         );
         for (scope, expected) in [
-            (
-                AttachmentScopeRef::Thread(cairn_uri::ThreadHome::top("harness")),
-                vec![1],
-            ),
+            (AttachmentScopeRef::Thread("harness".into()), vec![1]),
             (AttachmentScopeRef::Project, vec![1]),
         ] {
             let rows = list_attachments(&db, "p", &scope).await.unwrap();
@@ -2001,14 +1978,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(list_attachments(
-            &db,
-            "p",
-            &AttachmentScopeRef::Thread(cairn_uri::ThreadHome::top("harness"))
-        )
-        .await
-        .unwrap()
-        .is_empty());
+        assert!(
+            list_attachments(&db, "p", &AttachmentScopeRef::Thread("harness".into()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
         for scope in [AttachmentScopeRef::Issue(3), AttachmentScopeRef::Project] {
             assert_eq!(
                 list_attachments(&db, "p", &scope).await.unwrap().len(),

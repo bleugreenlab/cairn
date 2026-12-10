@@ -89,11 +89,11 @@ pub async fn issue_recipients(
     .await
 }
 
-pub async fn coordinated_children_for_job(
+pub async fn coordinated_child_issue_uris_for_job(
     db: &crate::storage::LocalDb,
     job_id: &str,
-) -> Result<cairn_attention::wakes::CoordinatedChildren, String> {
-    cairn_attention::wakes::coordinated_children_for_job(
+) -> Result<Vec<String>, String> {
+    cairn_attention::wakes::coordinated_child_issue_uris_for_job(
         std::sync::Arc::new(crate::attention_host::CoreRecipients),
         db,
         job_id,

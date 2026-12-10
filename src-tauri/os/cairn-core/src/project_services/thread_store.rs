@@ -58,14 +58,13 @@ const COLUMNS: &str = "name, version, data, source_hash, created_at";
 pub async fn resolve_owner(
     db: &LocalDb,
     project_key: &str,
-    thread: &cairn_uri::ThreadHome,
+    thread: &str,
 ) -> Result<(String, ServiceOwner), String> {
-    let (key, home) = (project_key.to_string(), thread.clone());
+    let (key, name) = (project_key.to_string(), thread.to_string());
     db.read(move |conn| {
-        let (key, home) = (key.clone(), home.clone());
-        let name = home.path();
+        let (key, name) = (key.clone(), name.clone());
         Box::pin(async move {
-            let id = match crate::threads::thread_id_for_coordinate_conn(conn, &key, &home).await {
+            let id = match crate::threads::thread_id_for_coordinate_conn(conn, &key, &name).await {
                 Ok(id) => id,
                 Err(DbError::Internal(message)) => return Ok(Err(message)),
                 Err(error) => return Err(error),
@@ -80,7 +79,7 @@ pub async fn resolve_owner(
                 Some(row) => row.text(0)?,
                 None => return Ok(Err(format!("Thread '{name}' not found"))),
             };
-            Ok(Ok((project_id, ServiceOwner::Thread { id, home })))
+            Ok(Ok((project_id, ServiceOwner::Thread { id, name })))
         })
     })
     .await
@@ -201,10 +200,8 @@ pub(crate) async fn owners(db: &LocalDb) -> Result<Vec<(String, ServiceOwner)>, 
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "SELECT s.project_id, t.id, t.name, parent.name FROM thread_services s
-                     JOIN threads t ON t.id = s.thread_id
-                     LEFT JOIN threads parent ON parent.id = t.parent_thread_id
-                     GROUP BY s.project_id, t.id, t.name, parent.name ORDER BY MIN(s.rowid)",
+                    "SELECT DISTINCT s.project_id, t.id, t.name FROM thread_services s
+                     JOIN threads t ON t.id = s.thread_id",
                     (),
                 )
                 .await?;
@@ -214,7 +211,7 @@ pub(crate) async fn owners(db: &LocalDb) -> Result<Vec<(String, ServiceOwner)>, 
                     row.text(0)?,
                     ServiceOwner::Thread {
                         id: row.text(1)?,
-                        home: cairn_db::lineage::thread_home(row.text(2)?, row.opt_text(3)?),
+                        name: row.text(2)?,
                     },
                 ));
             }
@@ -473,91 +470,6 @@ pub async fn write(
     outcome.map_err(|error| format!("Failed to store the service: {error}"))?
 }
 
-async fn count_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    sql: &str,
-    params: impl cairn_db::turso::IntoParams,
-) -> DbResult<i64> {
-    let mut rows = conn.query(sql, params).await?;
-    match rows.next().await? {
-        Some(row) => row.i64(0),
-        None => Ok(0),
-    }
-}
-
-/// What deleting a thread's service removed from the store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeletedRows {
-    /// Its stored versions; zero when the thread has written no such service.
-    pub versions: i64,
-    /// Its schedule entries, which no longer fire.
-    pub schedule_entries: i64,
-}
-
-/// Remove every version of `name`, its schedule rows, and its log in one
-/// transaction, so nothing is left under the name: a later write starts again
-/// at version 1 with an empty log. Removes nothing, and answers zero versions,
-/// when the thread has written no such service.
-pub(crate) async fn delete(
-    db: &LocalDb,
-    project_id: &str,
-    thread_id: &str,
-    name: &str,
-) -> Result<DeletedRows, String> {
-    let (project_id, thread_id, name) = (
-        project_id.to_string(),
-        thread_id.to_string(),
-        name.to_string(),
-    );
-    db.write(move |conn| {
-        let (project_id, thread_id, name) = (project_id.clone(), thread_id.clone(), name.clone());
-        Box::pin(async move {
-            let versions = count_conn(
-                conn,
-                "SELECT COUNT(*) FROM thread_services WHERE thread_id = ?1 AND name = ?2",
-                params![thread_id.as_str(), name.as_str()],
-            )
-            .await?;
-            if versions == 0 {
-                return Ok(DeletedRows {
-                    versions: 0,
-                    schedule_entries: 0,
-                });
-            }
-            let schedule_entries = count_conn(
-                conn,
-                "SELECT COUNT(*) FROM service_schedules
-                 WHERE project_id = ?1 AND owner_thread = ?2 AND service = ?3",
-                params![project_id.as_str(), thread_id.as_str(), name.as_str()],
-            )
-            .await?;
-            conn.execute(
-                "DELETE FROM thread_services WHERE thread_id = ?1 AND name = ?2",
-                params![thread_id.as_str(), name.as_str()],
-            )
-            .await?;
-            for sql in [
-                "DELETE FROM service_schedules
-                 WHERE project_id = ?1 AND owner_thread = ?2 AND service = ?3",
-                "DELETE FROM service_log
-                 WHERE project_id IS ?1 AND owner_thread = ?2 AND service = ?3",
-            ] {
-                conn.execute(
-                    sql,
-                    params![project_id.as_str(), thread_id.as_str(), name.as_str()],
-                )
-                .await?;
-            }
-            Ok(DeletedRows {
-                versions,
-                schedule_entries,
-            })
-        })
-    })
-    .await
-    .map_err(|error| format!("Failed to delete the service: {error}"))
-}
-
 /// A thread's services as they stand now: the second [`ServiceSource`].
 ///
 /// The newest version of each is read up front, so the source is a snapshot
@@ -573,7 +485,7 @@ impl ThreadSource {
         project_key: &str,
         owner: &ServiceOwner,
     ) -> Result<Self, String> {
-        let ServiceOwner::Thread { id, home } = owner else {
+        let ServiceOwner::Thread { id, name } = owner else {
             return Err("a project's services come from its repository".to_string());
         };
         let rows = list_latest(db, id).await?;
@@ -585,7 +497,7 @@ impl ThreadSource {
             })
             .collect();
         Ok(Self {
-            revision: format!("thread {}", home.path()),
+            revision: format!("thread {name}"),
             packages,
         })
     }

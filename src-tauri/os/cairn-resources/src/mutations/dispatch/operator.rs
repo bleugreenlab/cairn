@@ -127,28 +127,20 @@ struct SenderThread {
     thread_id: String,
     project_id: String,
     project: String,
-    home: cairn_uri::ThreadHome,
+    name: String,
 }
 
 async fn sender_thread(orch: &Orchestrator, home: &str) -> Result<Option<SenderThread>, String> {
-    let Some((project, home, _)) = parse_uri(home)
-        .as_ref()
-        .and_then(cairn_uri::thread_home_path)
-    else {
+    let Some(CairnResource::Thread { project, name, .. }) = parse_uri(home) else {
         return Ok(None);
     };
     let project = cairn_uri::canonical_project(&project);
     let db = orch.db.for_project(&project).await;
-    let Some(thread_id) = cairn_core::threads::thread_id_by_home(&db, &project, &home)
-        .await
-        .map_err(|error| error.to_string())?
-    else {
-        return Ok(None);
-    };
     let row = db
         .query_opt(
-            "SELECT id, project_id FROM threads WHERE id = ?1",
-            params![thread_id],
+            "SELECT t.id, t.project_id FROM threads t JOIN projects p ON p.id = t.project_id
+              WHERE LOWER(p.key) = ?1 AND t.name = ?2",
+            params![project.clone(), name.clone()],
             |row| Ok((row.text(0)?, row.text(1)?)),
         )
         .await
@@ -157,7 +149,7 @@ async fn sender_thread(orch: &Orchestrator, home: &str) -> Result<Option<SenderT
         thread_id,
         project_id,
         project,
-        home,
+        name,
     }))
 }
 
@@ -186,13 +178,12 @@ async fn headline_request(
             let refusal = || {
                 format!(
                     "payload.headline must be a row of your own headlines, cairn://p/{}/{}/db/headlines/ID; got '{uri}'",
-                    thread.project,
-                    thread.home.path()
+                    thread.project, thread.name
                 )
             };
             let Some(CairnResource::ThreadDbRow {
                 project,
-                home,
+                name,
                 table,
                 pk,
             }) = parse_uri(uri)
@@ -200,7 +191,7 @@ async fn headline_request(
                 return Err(refusal());
             };
             if cairn_uri::canonical_project(&project) != thread.project
-                || home != thread.home
+                || name != thread.name
                 || table != "headlines"
             {
                 return Err(refusal());
@@ -225,7 +216,7 @@ async fn headline_request(
             }
             Ok(HeadlineRequest::Existing(HeadlineLink {
                 uri: cairn_uri::build_db_row_uri(
-                    &format!("{}/db", cairn_uri::build_thread_uri(&thread.project, &thread.home)),
+                    &format!("{}/db", cairn_uri::build_thread_uri(&thread.project, &thread.name)),
                     "headlines",
                     &row_id.to_string(),
                 ),
@@ -264,17 +255,15 @@ async fn headline_request(
 }
 
 /// Write a new headline through the thread store's one write path, so its
-/// table triggers hold it to the ref and until rules and its change is
-/// announced like any other headline's. Past the live cap it retires the
-/// oldest line the thread's reader (the operator, or a child's parent) has
-/// read, as a row append does, and returns the `Adjusted:` line saying which.
+/// table triggers hold it to the cap, ref, and until rules and its change is
+/// announced like any other headline's.
 async fn write_headline(
     orch: &Orchestrator,
     thread: &SenderThread,
     line: &str,
     link: &str,
     until: Option<&str>,
-) -> Result<(HeadlineLink, Vec<cairn_common::adjustment::Adjustment>), String> {
+) -> Result<HeadlineLink, String> {
     use cairn_core::threads::db_store::{
         self, RowAction, RowKey, RowTarget, WriteScope, WriteStatement,
     };
@@ -296,25 +285,20 @@ async fn write_headline(
         thread_id: thread.thread_id.clone(),
         project_id: thread.project_id.clone(),
         project: thread.project.clone(),
-        home: thread.home.clone(),
-        attribution: None,
+        thread_name: thread.name.clone(),
     };
-    let room = super::headlines::make_room(&orch.db.local, &scope, 1).await?;
-    let retiring = room.statements.len();
-    let mut statements = room.statements;
-    statements.push(WriteStatement {
-        sql: sql.to_string(),
-        params,
-        row: Some(RowTarget {
-            table: "headlines".to_string(),
-            action: RowAction::Insert,
-            key: RowKey::Returned,
-            position: None,
-        }),
-    });
     let outcome = db_store::apply_write(
         &scope,
-        statements,
+        vec![WriteStatement {
+            sql: sql.to_string(),
+            params,
+            row: Some(RowTarget {
+                table: "headlines".to_string(),
+                action: RowAction::Insert,
+                key: RowKey::Returned,
+                position: None,
+            }),
+        }],
         orch.services.emitter.as_ref(),
         &orch.db.local,
     )
@@ -322,7 +306,6 @@ async fn write_headline(
     let uri = outcome
         .rows
         .into_iter()
-        .skip(retiring)
         .flatten()
         .next()
         .ok_or("the headline was written but returned no row")?;
@@ -331,14 +314,11 @@ async fn write_headline(
         .next()
         .and_then(|id| id.parse::<i64>().ok())
         .ok_or_else(|| format!("the headline row {uri} has no numeric id"))?;
-    Ok((
-        HeadlineLink {
-            uri,
-            thread_id: thread.thread_id.clone(),
-            row_id,
-        },
-        room.adjustments,
-    ))
+    Ok(HeadlineLink {
+        uri,
+        thread_id: thread.thread_id.clone(),
+        row_id,
+    })
 }
 
 /// The operator's own conversation on a phone channel, exactly as that
@@ -396,23 +376,10 @@ async fn send(
             })?;
     let content = bounded_text(payload, "content", true)?.expect("required");
     let default = bounded_text(payload, "default", false)?;
-    if let Some(line) = super::threads::child_reporting_line(orch, request).await? {
-        return claim_to_parent(
-            orch,
-            request,
-            &agent.home,
-            &line,
-            payload,
-            content,
-            default,
-            dry_run,
-        )
-        .await;
-    }
     let via_uri = payload
         .get("via")
         .and_then(serde_json::Value::as_str)
-        .ok_or("payload.via is required: the channel's URI, as cairn://operator lists it (only a child thread, whose claim goes to its parent, sends none)")?;
+        .ok_or("payload.via is required: the channel's URI, as cairn://operator lists it")?;
     let via = admit_via(orch, via_uri).await?;
     let header = agent_message::context_header(&agent.home);
     let body = operator_message::render(content, default);
@@ -449,20 +416,19 @@ async fn send(
         ));
     }
 
-    let (link, adjusted) = match headline {
-        None => (None, Vec::new()),
-        Some(HeadlineRequest::Existing(link)) => (Some(link), Vec::new()),
-        Some(HeadlineRequest::New { line, link, until }) => {
-            let (link, adjusted) = write_headline(
+    let link = match headline {
+        None => None,
+        Some(HeadlineRequest::Existing(link)) => Some(link),
+        Some(HeadlineRequest::New { line, link, until }) => Some(
+            write_headline(
                 orch,
                 thread.as_ref().expect("a new headline needs a thread"),
                 &line,
                 &link,
                 until.as_deref(),
             )
-            .await?;
-            (Some(link), adjusted)
-        }
+            .await?,
+        ),
     };
     let now = chrono::Utc::now();
     let id = uuid::Uuid::new_v4().to_string();
@@ -496,96 +462,16 @@ async fn send(
         .ok_or_else(|| format!("message {id} was written but cannot be read back"))?;
     let outbound = messages::delivery(&orch.db.local, &stored).await?;
     let state = messages::state(&stored, outbound.as_ref());
-    Ok(cairn_common::adjustment::with_summary(
-        format!(
-            "Sent {} via {} ({}){}.",
-            stored.uri(),
-            via.display_name(),
-            state.word(),
-            stored
-                .headline
-                .as_deref()
-                .map(|headline| format!(", linked to {headline}"))
-                .unwrap_or_default()
-        ),
-        &adjusted,
-    ))
-}
-
-/// A child thread's claim (tenet 1510), carried to its parent instead of the
-/// operator: one message to the parent with the content, the default and the
-/// headline it links, from the child's own run. It comes before channel
-/// admission, so a child needs no phone channel to reach its parent, and it
-/// mints no operator message and no phone delivery. `via` is not consulted, so
-/// a child need not send it (the contract leaves it optional and the operator
-/// path below requires it); one it does send is reported as not used.
-#[allow(clippy::too_many_arguments)]
-async fn claim_to_parent(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    home: &str,
-    line: &super::threads::ReportingLine,
-    payload: &serde_json::Value,
-    content: &str,
-    default: Option<&str>,
-    dry_run: bool,
-) -> Result<String, String> {
-    let thread = sender_thread(orch, home).await?;
-    let headline = match payload.get("headline") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => Some(headline_request(value, home, thread.as_ref()).await?),
-    };
-    if dry_run {
-        return Ok(format!(
-            "Would send this claim to your parent {} as a message, not to the operator: a child thread reports to its parent (tenet 1510).",
-            line.parent
-        ));
-    }
-    let (link, adjusted) = match headline {
-        None => (None, Vec::new()),
-        Some(HeadlineRequest::Existing(link)) => (Some(link), Vec::new()),
-        Some(HeadlineRequest::New {
-            line: text,
-            link,
-            until,
-        }) => {
-            let (link, adjusted) = write_headline(
-                orch,
-                thread.as_ref().expect("a new headline needs a thread"),
-                &text,
-                &link,
-                until.as_deref(),
-            )
-            .await?;
-            (Some(link), adjusted)
-        }
-    };
-    let mut message = format!(
-        "Claim for the operator from your child thread {}, delivered to you instead (tenet 1510): a child reports to its parent. Raise it with the operator yourself, in your own words, if it needs them.\n\n{}",
-        line.child,
-        operator_message::render(content, default)
-    );
-    if let Some(link) = &link {
-        message.push_str(&format!("\n\nHeadline: {}", link.uri));
-    }
-    let uri = line.send_to_parent(orch, request, &message).await?;
-    let mut adjusted = adjusted;
-    if let Some(via) = payload.get("via").filter(|via| !via.is_null()) {
-        adjusted.push(cairn_common::adjustment::Adjustment::new(
-            "payload.via",
-            via.as_str().map_or_else(|| via.to_string(), str::to_string),
-            "not used",
-            "a child thread's claim goes to its parent as a message, which no channel carries; a child need not send via",
-        ));
-    }
-    Ok(cairn_common::adjustment::with_summary(
-        format!(
-            "The operator was not told. A child thread reports to its parent (tenet 1510), so this claim went to your parent {} as {uri} instead, and your parent decides whether to raise it with the operator. No operator message or phone delivery was made{}.",
-            line.parent,
-            link.map(|link| format!(", and it links {}", link.uri))
-                .unwrap_or_default()
-        ),
-        &adjusted,
+    Ok(format!(
+        "Sent {} via {} ({}){}.",
+        stored.uri(),
+        via.display_name(),
+        state.word(),
+        stored
+            .headline
+            .as_deref()
+            .map(|headline| format!(", linked to {headline}"))
+            .unwrap_or_default()
     ))
 }
 
@@ -929,8 +815,7 @@ mod tests {
             &[],
             cairn_core::internal::resource_support::paging::ReadLimits::Paged,
         )
-        .await
-        .unwrap();
+        .await;
         #[allow(clippy::single_element_loop)]
         for expected in ["content: mine"] {
             assert!(body.contains(expected), "{expected}: {body}");
@@ -954,9 +839,7 @@ mod tests {
             ),
         )
         .await;
-        let body = crate::operator::render_message(&orch, &request(Some("r-live")), &plain)
-            .await
-            .unwrap();
+        let body = crate::operator::render_message(&orch, &request(Some("r-live")), &plain).await;
         assert!(body.contains("- content: FYI"), "{body}");
         assert!(entries(&orch).await.is_empty());
         assert_eq!(outbound_rows(&orch).await, 0);
@@ -1239,9 +1122,7 @@ mod tests {
     )
     .await;
         let uri = stored_uri(&orch, &id).await;
-        crate::operator::render_message(&orch, &request(Some("r-live")), &id)
-            .await
-            .unwrap();
+        crate::operator::render_message(&orch, &request(Some("r-live")), &id).await;
         assert_eq!(
             state_of(&orch, &id).await,
             State::Delivered,

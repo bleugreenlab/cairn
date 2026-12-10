@@ -23,12 +23,9 @@ pub const JOB_COLUMNS: &str = "id, execution_id, recipe_node_id, parent_job_id,
 /// rebases and the children it re-points with it, and retention asks it whether
 /// anything can still read a branch's records; a predicate written twice is a
 /// population that eventually differs.
-pub const LIVE_JOB_PREDICATE: &str = concat!(
-    "NOT EXISTS (
+pub const LIVE_JOB_PREDICATE: &str = "NOT EXISTS (
               SELECT 1 FROM issues i
-               WHERE i.id = j.issue_id AND i.status IN (",
-    crate::resolved_issue_statuses_sql!(),
-    ")
+               WHERE i.id = j.issue_id AND i.status IN ('merged', 'closed')
             )
             AND ( j.status NOT IN ('complete', 'failed', 'cancelled')
                   OR EXISTS (
@@ -36,8 +33,7 @@ pub const LIVE_JOB_PREDICATE: &str = concat!(
                      WHERE mr.source_branch = j.branch
                        AND mr.project_id = j.project_id
                        AND mr.status NOT IN ('merged', 'closed')
-                  ) )"
-);
+                  ) )";
 
 #[derive(Debug, Clone)]
 pub struct DbJob {

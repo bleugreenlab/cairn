@@ -129,38 +129,6 @@ impl<'a> TreeSnapshot<'a> {
     }
 }
 
-/// Validate support in the evaluated code, never in a live checkout or config
-/// view. Arbitrary shell commands and package aliases prevent reliable consumer
-/// detection, so a tree carrying our shared helper must support the protocol for
-/// every Workspace check. External projects without that helper remain valid.
-pub(crate) fn workspace_runner_support(tree: &TreeSnapshot<'_>) -> Result<(), String> {
-    let entries = tree.entries.ok_or_else(|| {
-        "Cannot verify Workspace runner support without the evaluated code tree".to_string()
-    })?;
-    let Some((_, blob)) = entries
-        .iter()
-        .find(|(path, _)| path == "scripts/lib/extra-inputs.ts")
-    else {
-        return Ok(());
-    };
-    let blobs = tree.blobs.read(&[blob.as_str()])?;
-    let bytes = blobs.get(blob).ok_or_else(|| {
-        "Cannot read evaluated scripts/lib/extra-inputs.ts to verify Workspace runner support"
-            .to_string()
-    })?;
-    let text = std::str::from_utf8(bytes)
-        .map_err(|error| format!("Invalid evaluated Workspace runner helper: {error}"))?;
-    if !text
-        .lines()
-        .any(|line| line.trim() == "export const CHECK_RUNNER_INPUTS_VERSION = 1;")
-    {
-        return Err(
-            "Evaluated scripts/lib/extra-inputs.ts does not declare sealed runner-input protocol v1; Workspace checks cannot use checkout configuration as a substitute".to_string(),
-        );
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // The selector
 // ---------------------------------------------------------------------------
@@ -288,10 +256,6 @@ impl std::fmt::Debug for InputSelector {
 pub(crate) struct ResolvedInputs {
     selectors: HashMap<String, InputSelector>,
     extra_inputs: HashMap<String, Vec<String>>,
-    /// The tree's Rust graph, derived only when a check declares
-    /// `narrowMemoryClass`, which asks it what a run's test build compiles, or
-    /// selects `{targets}`, which asks it which members a change affects.
-    rust_graph: Option<Arc<DomainGraph>>,
 }
 
 static EVERYTHING: OnceLock<InputSelector> = OnceLock::new();
@@ -304,21 +268,11 @@ impl ResolvedInputs {
         extra_inputs: &HashMap<String, Vec<String>>,
         tree: &TreeSnapshot<'_>,
     ) -> Self {
-        let graph = if checks.values().any(|check| {
-            check.scope.is_some()
-                || check.narrow_memory_class.is_some()
-                || check
-                    .command
-                    .contains(crate::execution::selection::TARGETS_PLACEHOLDER)
-        }) {
+        let graph = if checks.values().any(|check| check.scope.is_some()) {
             project_graph(tree)
         } else {
             None
         };
-        let rust_graph = graph
-            .as_ref()
-            .and_then(|graph| graph.domain(Domain::Rust))
-            .cloned();
         let selectors = checks
             .iter()
             .map(|(name, check)| {
@@ -331,80 +285,7 @@ impl ResolvedInputs {
         Self {
             selectors,
             extra_inputs: extra_inputs.clone(),
-            rust_graph,
         }
-    }
-
-    /// The memory class of a related run of `check` over `matched`.
-    ///
-    /// Narrow only when it is provable from this tree alone: the check declares
-    /// `narrowMemoryClass`, its every excluded crate is a workspace member, each
-    /// matched path is a `.rs` file under a member's `src/` or `tests/` that no
-    /// crate declares as an extra input, no such member is excluded as
-    /// selected, and the test build of those members reaches no excluded
-    /// crate. Every other run is heavy, which only ever costs a small machine a
-    /// lane it could have held.
-    ///
-    /// The runner plans from the same paths with more knowledge (reverse
-    /// references, source scans, a widened pass), and states the class it
-    /// actually compiled in its result. scripts/lib/rust-related.test.ts holds
-    /// that a path this calls narrow is planned narrow there too.
-    pub(crate) fn memory_class(
-        &self,
-        check: &CheckCommand,
-        matched: &[String],
-    ) -> crate::execution::selection::MemoryClass {
-        use crate::execution::selection::MemoryClass;
-        let Some(declaration) = check.narrow_memory_class.as_ref() else {
-            return MemoryClass::Heavy;
-        };
-        let Some(graph) = self.rust_graph.as_ref() else {
-            return MemoryClass::Heavy;
-        };
-        if matched.is_empty() {
-            return MemoryClass::Heavy;
-        }
-        let extra_globs: Vec<String> = self.extra_inputs.values().flatten().cloned().collect();
-        let extra = if extra_globs.is_empty() {
-            None
-        } else {
-            match build_glob_set(&extra_globs) {
-                Ok(set) => Some(set),
-                Err(_) => return MemoryClass::Heavy,
-            }
-        };
-        let mut owners = BTreeSet::new();
-        for path in matched {
-            if graph.globals.contains(path) || extra.as_ref().is_some_and(|set| set.is_match(path))
-            {
-                return MemoryClass::Heavy;
-            }
-            let Some(owner) = graph.owner(path) else {
-                return MemoryClass::Heavy;
-            };
-            let node = &graph.nodes[owner];
-            let within = node
-                .roots
-                .iter()
-                .filter_map(|root| path.strip_prefix(root.as_str()))
-                .max_by_key(|rest| std::cmp::Reverse(rest.len()));
-            let crate_source = within.is_some_and(|rel| {
-                rel.ends_with(".rs") && (rel.starts_with("src/") || rel.starts_with("tests/"))
-            });
-            if node.roots_unknown || !crate_source {
-                return MemoryClass::Heavy;
-            }
-            owners.insert(owner.to_string());
-        }
-        graph.selection_memory_class(declaration, &owners)
-    }
-
-    /// The Rust workspace members a change to `changed` affects, for a
-    /// `{targets}` selection ([`DomainGraph::affected_members`]). `None` when
-    /// the tree's Rust graph did not derive or cannot answer exactly, which
-    /// runs the whole suite.
-    pub(crate) fn affected_rust_members(&self, changed: &[String]) -> Option<Vec<String>> {
-        self.rust_graph.as_ref()?.affected_members(changed)
     }
 
     pub(crate) fn for_check(&self, name: &str) -> &InputSelector {
@@ -441,27 +322,6 @@ pub(crate) fn resolve_one(
         None
     };
     resolve_selector(check, extra_inputs, graph.as_ref())
-}
-
-/// The memory class of a compile that selects `packages` (`-p` each) in the
-/// tree of `snapshot`, judged by a `narrowMemoryClass` declaration: narrow only
-/// when the tree's crate graph derives, and the test build of the selection
-/// provably reaches none of the declaration's heavy crates
-/// ([`DomainGraph::selection_memory_class`]). An agent's ad hoc `cargo test -p`
-/// is priced by this before it has measured itself (docs/checks.md, "A learned
-/// resource profile").
-pub(crate) fn selection_memory_class(
-    snapshot: &TreeSnapshot<'_>,
-    declaration: &crate::config::project_settings::NarrowMemoryClass,
-    packages: &BTreeSet<String>,
-) -> crate::execution::selection::MemoryClass {
-    match project_graph(snapshot)
-        .as_ref()
-        .and_then(|graph| graph.domain(Domain::Rust))
-    {
-        Some(rust) => rust.selection_memory_class(declaration, packages),
-        None => crate::execution::selection::MemoryClass::Heavy,
-    }
 }
 
 /// Whether any configured check declares inputs at all. The check runners fetch
@@ -710,9 +570,6 @@ struct DomainNode {
     roots_unknown: bool,
     /// Names of nodes in the same domain this one depends on, directly.
     deps: BTreeSet<String>,
-    /// The subset of `deps` a dependent's build compiles too: a Rust node's
-    /// normal and build dependencies, without the ones only its own tests use.
-    built_deps: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -720,14 +577,6 @@ struct DomainGraph {
     nodes: BTreeMap<String, DomainNode>,
     /// Exact paths whose change invalidates every node in the domain.
     globals: BTreeSet<String>,
-    /// Rust only. Directories (each ending in `/`) of crates the workspace
-    /// compiles from a local path without making them members: `[patch]` and
-    /// `[replace]` targets and non-member `path` dependencies. A change under
-    /// one reaches members through an edge `deps` does not hold.
-    conduits: Vec<String>,
-    /// Rust only. Why this tree's manifests declare something the graph does
-    /// not model, which bars [`DomainGraph::affected_members`] from answering.
-    unmodeled: Option<String>,
 }
 
 impl DomainGraph {
@@ -761,120 +610,6 @@ impl DomainGraph {
             }
         }
         out
-    }
-
-    /// The workspace members a change to `changed` can affect: each path's
-    /// owning member and every member that transitively depends on one over
-    /// `deps` (all three dependency tables), sorted by name.
-    ///
-    /// This is `cache_distance::affected_crates` over `cargo metadata
-    /// --no-deps`, answered from the sealed tree. Under-selection is the
-    /// failure nobody sees, so wherever the graph is not an exact model the
-    /// answer is `None` and the check runs its whole suite: a manifest the
-    /// graph does not model ([`DomainGraph::unmodeled`]), a global invalidator
-    /// such as the lockfile, a path under a non-member local crate
-    /// ([`DomainGraph::conduits`]), or a path no member owns.
-    fn affected_members(&self, changed: &[String]) -> Option<Vec<String>> {
-        if let Some(reason) = &self.unmodeled {
-            log::debug!("{{targets}} selection widens to the whole suite: {reason}");
-            return None;
-        }
-        let mut seeds: Vec<String> = Vec::new();
-        for path in changed {
-            if self.globals.contains(path)
-                || self
-                    .conduits
-                    .iter()
-                    .any(|root| path.starts_with(root.as_str()))
-            {
-                return None;
-            }
-            seeds.push(self.owner(path)?.to_string());
-        }
-        let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (name, node) in &self.nodes {
-            for dep in &node.deps {
-                dependents
-                    .entry(dep.as_str())
-                    .or_default()
-                    .push(name.as_str());
-            }
-        }
-        let mut affected: BTreeSet<String> = BTreeSet::new();
-        while let Some(name) = seeds.pop() {
-            if !affected.insert(name.clone()) {
-                continue;
-            }
-            for dependent in dependents.get(name.as_str()).into_iter().flatten() {
-                if !affected.contains(*dependent) {
-                    seeds.push((*dependent).to_string());
-                }
-            }
-        }
-        Some(affected.into_iter().collect())
-    }
-
-    /// The nodes a test build of `roots` compiles: the roots, every dependency
-    /// of theirs (their tests are what is built, so dev-dependencies count),
-    /// and the normal and build dependencies of everything reached. A
-    /// dependency's own dev-dependencies are never built for a dependent.
-    /// `testBuildClosure` in scripts/lib/rust-related.ts is the runner's
-    /// answer to the same question, over `cargo metadata`.
-    fn test_build_closure(&self, roots: &BTreeSet<String>) -> BTreeSet<String> {
-        let mut out: BTreeSet<String> = roots.clone();
-        let mut stack: Vec<String> = roots
-            .iter()
-            .filter_map(|root| self.nodes.get(root))
-            .flat_map(|node| node.deps.iter().cloned())
-            .collect();
-        while let Some(name) = stack.pop() {
-            if !out.insert(name.clone()) {
-                continue;
-            }
-            if let Some(node) = self.nodes.get(&name) {
-                stack.extend(node.built_deps.iter().cloned());
-            }
-        }
-        out
-    }
-
-    /// The memory class of a build that selects the workspace crates
-    /// `selected`, under `declaration`. Narrow only when every name the
-    /// declaration and the selection give is a member of this graph, the
-    /// declaration names a heavy crate at all, nothing selected is the
-    /// generated workspace-hack or excluded as selected, and the test build of
-    /// the selection reaches no excluded crate. Every other answer is heavy,
-    /// which only ever costs a small machine work it could have held.
-    fn selection_memory_class(
-        &self,
-        declaration: &crate::config::project_settings::NarrowMemoryClass,
-        selected: &BTreeSet<String>,
-    ) -> crate::execution::selection::MemoryClass {
-        use crate::execution::selection::MemoryClass;
-        let unprovable = selected.is_empty()
-            || declaration.excludes_crates.is_empty()
-            || declaration
-                .excludes_crates
-                .iter()
-                .chain(&declaration.excludes_selected)
-                .chain(selected)
-                .any(|name| !self.nodes.contains_key(name))
-            || selected.iter().any(|name| {
-                name == RUST_WORKSPACE_HACK || declaration.excludes_selected.contains(name)
-            });
-        if unprovable {
-            return MemoryClass::Heavy;
-        }
-        let built = self.test_build_closure(selected);
-        if declaration
-            .excludes_crates
-            .iter()
-            .any(|name| built.contains(name))
-        {
-            MemoryClass::Heavy
-        } else {
-            MemoryClass::Narrow
-        }
     }
 }
 
@@ -1031,9 +766,6 @@ const RUST_GLOBALS: &[&str] = &[
 ];
 
 const RUST_WORKSPACE_MANIFEST: &str = "src-tauri/Cargo.toml";
-/// The generated crate that sets every scoped build's features (tenet 1503).
-/// An edit to it changes what every related build compiles.
-const RUST_WORKSPACE_HACK: &str = "cairn-workspace-hack";
 const RUST_WORKSPACE_ROOT: &str = "src-tauri";
 
 /// The Rust domain, or `None` if any part of the member list could not be read.
@@ -1097,44 +829,21 @@ fn derive_rust_graph(sources: &BTreeMap<&str, &str>) -> Option<DomainGraph> {
     }
 
     let member_names: BTreeSet<&str> = parsed.iter().map(|(name, _, _)| name.as_str()).collect();
-    let inherited = workspace
-        .get("workspace")
-        .and_then(|ws| ws.get("dependencies"))
-        .and_then(|deps| deps.as_table());
-
-    let mut locality = RustLocality {
-        member_dirs: parsed.iter().map(|(_, dir, _)| dir.clone()).collect(),
-        ..Default::default()
-    };
-    locality.workspace(&workspace, inherited);
-    for (_, dir, doc) in &parsed {
-        locality.member(dir, doc, inherited);
-    }
-    locality.check_conduits(sources);
-    graph.conduits = locality
-        .conduits
-        .iter()
-        .map(|dir| format!("{dir}/"))
-        .collect();
-    graph.unmodeled = locality.unmodeled;
 
     // Pass two: internal edges, now that every member name is known.
     for (name, dir, doc) in &parsed {
-        let internal = |tables: &[&str]| -> BTreeSet<String> {
-            let mut declared = BTreeSet::new();
-            collect_cargo_deps(doc, tables, inherited, &mut declared);
-            declared
-                .into_iter()
-                .filter(|dep| dep != name && member_names.contains(dep.as_str()))
-                .collect()
-        };
+        let mut declared = BTreeSet::new();
+        collect_cargo_deps(doc, &mut declared);
+        let deps = declared
+            .into_iter()
+            .filter(|dep| dep != name && member_names.contains(dep.as_str()))
+            .collect();
         graph.nodes.insert(
             name.clone(),
             DomainNode {
                 roots: vec![format!("{dir}/")],
                 roots_unknown: false,
-                deps: internal(CARGO_DEPENDENCY_TABLES),
-                built_deps: internal(CARGO_BUILT_DEPENDENCY_TABLES),
+                deps,
             },
         );
     }
@@ -1146,385 +855,34 @@ fn derive_rust_graph(sources: &BTreeMap<&str, &str>) -> Option<DomainGraph> {
 /// crate's own tests compile against it), a `[build-dependencies]` edge is real
 /// (its build script does), and a `[target.'cfg(unix)'.dependencies]` edge is
 /// real on the platforms the check runs on.
-const CARGO_DEPENDENCY_TABLES: &[&str] =
-    &["dependencies", "dev-dependencies", "build-dependencies"];
-
-/// The tables whose edges a dependent's build compiles as well.
-const CARGO_BUILT_DEPENDENCY_TABLES: &[&str] = &["dependencies", "build-dependencies"];
-
-/// Every name in `tables`, at the top level and under each `[target.*]`.
-/// `inherited` is the workspace's `[workspace.dependencies]`.
-fn collect_cargo_deps(
-    doc: &toml::Value,
-    tables: &[&str],
-    inherited: Option<&toml::Table>,
-    out: &mut BTreeSet<String>,
-) {
-    for table in tables {
+fn collect_cargo_deps(doc: &toml::Value, out: &mut BTreeSet<String>) {
+    const TABLES: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
+    for table in TABLES {
         if let Some(table) = doc.get(table).and_then(|value| value.as_table()) {
-            push_cargo_deps(table, inherited, out);
+            push_cargo_deps(table, out);
         }
     }
     if let Some(targets) = doc.get("target").and_then(|value| value.as_table()) {
         for cfg in targets.values() {
-            for table in tables {
+            for table in TABLES {
                 if let Some(table) = cfg.get(table).and_then(|value| value.as_table()) {
-                    push_cargo_deps(table, inherited, out);
+                    push_cargo_deps(table, out);
                 }
             }
         }
     }
 }
 
-fn push_cargo_deps(
-    table: &toml::Table,
-    inherited: Option<&toml::Table>,
-    out: &mut BTreeSet<String>,
-) {
-    let package = |value: &toml::Value| {
-        value
+fn push_cargo_deps(table: &toml::Table, out: &mut BTreeSet<String>) {
+    for (key, value) in table {
+        // `renamed = { package = "real-name", ... }` depends on `real-name`.
+        let name = value
             .as_table()
             .and_then(|detail| detail.get("package"))
             .and_then(|package| package.as_str())
-            .map(str::to_owned)
-    };
-    for (key, value) in table {
-        // `renamed = { package = "real-name", ... }` depends on `real-name`,
-        // and `renamed = { workspace = true }` on whatever package the
-        // workspace's own `renamed` entry names. Dropping the rename would
-        // read an edge into a member as one to an outside crate, and lose it.
-        let inherits = value
-            .as_table()
-            .and_then(|detail| detail.get("workspace"))
-            .and_then(|flag| flag.as_bool())
-            == Some(true);
-        let name = package(value)
-            .or_else(|| {
-                inherits
-                    .then(|| inherited.and_then(|deps| deps.get(key)).and_then(package))
-                    .flatten()
-            })
-            .unwrap_or_else(|| key.clone());
-        out.insert(name);
+            .unwrap_or(key.as_str());
+        out.insert(name.to_string());
     }
-}
-
-/// Every key Cargo documents for a detailed dependency entry. Anything else (a
-/// path `base`, a key a newer Cargo adds) changes resolution in a way the graph
-/// does not model.
-const CARGO_DEPENDENCY_KEYS: &[&str] = &[
-    "version",
-    "path",
-    "git",
-    "branch",
-    "tag",
-    "rev",
-    "features",
-    "optional",
-    "default-features",
-    "default_features",
-    "package",
-    "workspace",
-    "registry",
-    "registry-index",
-    "public",
-    "artifact",
-    "lib",
-    "target",
-];
-
-/// Spellings Cargo accepts for dependency tables that [`collect_cargo_deps`]
-/// does not read, so an edge declared under one would be missed.
-const CARGO_LEGACY_DEPENDENCY_TABLES: &[&str] = &["dev_dependencies", "build_dependencies"];
-
-/// What a Rust workspace's manifests say beyond member-to-member edges, as far
-/// as `{targets}` selection is concerned: which non-member crates are compiled
-/// from local paths ([`DomainGraph::conduits`]), and whether anything is
-/// declared that the graph cannot model ([`DomainGraph::unmodeled`]).
-#[derive(Default)]
-struct RustLocality {
-    /// Every member's directory, without a trailing `/`.
-    member_dirs: BTreeSet<String>,
-    conduits: BTreeSet<String>,
-    unmodeled: Option<String>,
-}
-
-impl RustLocality {
-    fn widen(&mut self, reason: String) {
-        self.unmodeled.get_or_insert(reason);
-    }
-
-    /// The workspace manifest's `[patch]`, `[replace]` and
-    /// `[workspace.dependencies]`, every path in them relative to the
-    /// workspace root.
-    fn workspace(&mut self, workspace: &toml::Value, inherited: Option<&toml::Table>) {
-        let origin = RUST_WORKSPACE_MANIFEST;
-        // Cargo makes the root package a member whether or not `members`
-        // lists it, and the graph holds only the listed ones.
-        if workspace.get("package").is_some() && !self.member_dirs.contains(RUST_WORKSPACE_ROOT) {
-            return self.widen(format!(
-                "{origin}: its root package is a member `members` does not list"
-            ));
-        }
-        if let Some(entries) = inherited {
-            for (key, value) in entries {
-                self.dependency(origin, key, value, RUST_WORKSPACE_ROOT, None);
-            }
-        }
-        match workspace.get("patch") {
-            None => {}
-            Some(toml::Value::Table(registries)) => {
-                for registry in registries.values() {
-                    let Some(entries) = registry.as_table() else {
-                        return self.widen(format!("{origin}: a [patch] source is not a table"));
-                    };
-                    for (key, value) in entries {
-                        self.replacement(origin, key, value);
-                    }
-                }
-            }
-            Some(_) => return self.widen(format!("{origin}: [patch] is not a table")),
-        }
-        match workspace.get("replace") {
-            None => {}
-            Some(toml::Value::Table(entries)) => {
-                for (key, value) in entries {
-                    self.replacement(origin, key, value);
-                }
-            }
-            Some(_) => self.widen(format!("{origin}: [replace] is not a table")),
-        }
-    }
-
-    /// A `[patch]` or `[replace]` entry. One that points at a member's
-    /// directory adds a member-to-member edge under an outside crate's name.
-    fn replacement(&mut self, origin: &str, key: &str, value: &toml::Value) {
-        let target = value
-            .as_table()
-            .and_then(|detail| detail.get("path"))
-            .and_then(|path| path.as_str())
-            .and_then(|path| join_manifest_path(RUST_WORKSPACE_ROOT, path));
-        if target.is_some_and(|dir| self.member_dirs.contains(&dir)) {
-            return self.widen(format!(
-                "{origin}: `{key}` is replaced by a workspace member"
-            ));
-        }
-        self.dependency(origin, key, value, RUST_WORKSPACE_ROOT, None);
-    }
-
-    /// A member manifest: its dependency tables at the top level and under
-    /// every `[target.*]`, and any build target that reads sources from
-    /// outside the member's own directory.
-    fn member(&mut self, dir: &str, doc: &toml::Value, inherited: Option<&toml::Table>) {
-        let origin = format!("{dir}/Cargo.toml");
-        // The root package shares its manifest with the workspace, whose
-        // `[patch]` and `[replace]` are classified by `workspace`.
-        for section in ["patch", "replace"] {
-            if dir != RUST_WORKSPACE_ROOT && doc.get(section).is_some() {
-                return self.widen(format!(
-                    "{origin}: declares [{section}] outside the workspace root"
-                ));
-            }
-        }
-        let mut scopes: Vec<(String, &toml::Value)> = vec![(origin.clone(), doc)];
-        match doc.get("target") {
-            None => {}
-            Some(toml::Value::Table(targets)) => {
-                for (cfg, table) in targets {
-                    scopes.push((format!("{origin} [target.{cfg}]"), table));
-                }
-            }
-            Some(_) => return self.widen(format!("{origin}: [target] is not a table")),
-        }
-        for (scope_origin, scope) in scopes {
-            if !scope.is_table() {
-                return self.widen(format!("{scope_origin}: is not a table"));
-            }
-            if let Some(legacy) = CARGO_LEGACY_DEPENDENCY_TABLES
-                .iter()
-                .find(|table| scope.get(**table).is_some())
-            {
-                return self.widen(format!("{scope_origin}: declares `{legacy}`"));
-            }
-            for table in CARGO_DEPENDENCY_TABLES {
-                match scope.get(*table) {
-                    None => {}
-                    Some(toml::Value::Table(entries)) => {
-                        for (key, value) in entries {
-                            self.dependency(&scope_origin, key, value, dir, inherited);
-                        }
-                    }
-                    Some(_) => {
-                        return self.widen(format!("{scope_origin}: [{table}] is not a table"))
-                    }
-                }
-            }
-        }
-        if let Some(path) = target_outside(dir, doc) {
-            self.widen(format!(
-                "{origin}: a build target reads `{path}` from outside the member"
-            ));
-        }
-    }
-
-    /// One dependency entry, declared by the manifest in `dir`. `inherited` is
-    /// the workspace's `[workspace.dependencies]`, absent when classifying
-    /// those entries themselves.
-    fn dependency(
-        &mut self,
-        origin: &str,
-        key: &str,
-        value: &toml::Value,
-        dir: &str,
-        inherited: Option<&toml::Table>,
-    ) {
-        let detail = match value {
-            toml::Value::String(_) => return,
-            toml::Value::Table(detail) => detail,
-            _ => {
-                return self.widen(format!(
-                    "{origin}: dependency `{key}` is neither a version nor a table"
-                ))
-            }
-        };
-        if let Some(unknown) = detail
-            .keys()
-            .find(|name| !CARGO_DEPENDENCY_KEYS.contains(&name.as_str()))
-        {
-            return self.widen(format!("{origin}: dependency `{key}` declares `{unknown}`"));
-        }
-        if let Some(flag) = detail.get("workspace") {
-            let resolves = flag.as_bool() == Some(true)
-                && !detail.contains_key("path")
-                && inherited.is_some_and(|entries| entries.contains_key(key));
-            if !resolves {
-                return self.widen(format!(
-                    "{origin}: dependency `{key}` inherits nothing the workspace declares"
-                ));
-            }
-            // The workspace entry it names was classified against the
-            // workspace root, where its `path` is relative to.
-            return;
-        }
-        let Some(path) = detail.get("path") else {
-            return;
-        };
-        let Some(target) = path.as_str().and_then(|path| join_manifest_path(dir, path)) else {
-            return self.widen(format!(
-                "{origin}: dependency `{key}` has a path outside the repository"
-            ));
-        };
-        if !self.member_dirs.contains(&target) {
-            self.conduits.insert(target);
-        }
-    }
-
-    /// A conduit carries only its own files' changes to members, provided it
-    /// cannot itself compile anything else local: one that declares a `path`
-    /// or workspace-inherited dependency, or whose build target reads a source
-    /// from outside its own directory (perhaps a member's), could carry a
-    /// member's change around the reverse closure, and one whose manifest is
-    /// not in the tree is unknowable.
-    fn check_conduits(&mut self, sources: &BTreeMap<&str, &str>) {
-        let conduits: Vec<String> = self.conduits.iter().cloned().collect();
-        for dir in conduits {
-            let manifest_path = format!("{dir}/Cargo.toml");
-            let Some(doc) = sources
-                .get(manifest_path.as_str())
-                .and_then(|text| text.parse::<toml::Value>().ok())
-            else {
-                return self.widen(format!(
-                    "non-member local crate {manifest_path} is absent or will not parse"
-                ));
-            };
-            if let Some(path) = target_outside(&dir, &doc) {
-                return self.widen(format!(
-                    "non-member local crate {manifest_path} builds `{path}` from outside itself"
-                ));
-            }
-            let mut scopes: Vec<&toml::Value> = vec![&doc];
-            scopes.extend(
-                doc.get("target")
-                    .and_then(|targets| targets.as_table())
-                    .into_iter()
-                    .flat_map(|targets| targets.values()),
-            );
-            let tables = CARGO_DEPENDENCY_TABLES
-                .iter()
-                .chain(CARGO_LEGACY_DEPENDENCY_TABLES);
-            for (scope, table) in scopes
-                .iter()
-                .flat_map(|scope| tables.clone().map(move |table| (scope, table)))
-            {
-                let local = scope
-                    .get(*table)
-                    .and_then(|entries| entries.as_table())
-                    .into_iter()
-                    .flat_map(|entries| entries.values())
-                    .any(|value| {
-                        value.as_table().is_some_and(|detail| {
-                            detail.contains_key("path") || detail.contains_key("workspace")
-                        })
-                    });
-                if local {
-                    return self.widen(format!(
-                        "non-member local crate {manifest_path} depends on a local crate"
-                    ));
-                }
-            }
-        }
-    }
-}
-
-/// The first build-target source (`build`, `[lib]`, `[[bin]]`, `[[test]]`,
-/// `[[bench]]`, `[[example]]` paths) the manifest in `dir` reads from outside
-/// `dir`. Targets Cargo discovers on its own always sit inside it.
-fn target_outside(dir: &str, doc: &toml::Value) -> Option<String> {
-    let mut target_paths: Vec<&toml::Value> = Vec::new();
-    if let Some(build) = doc.get("package").and_then(|package| package.get("build")) {
-        target_paths.push(build);
-    }
-    if let Some(path) = doc.get("lib").and_then(|lib| lib.get("path")) {
-        target_paths.push(path);
-    }
-    for kind in ["bin", "test", "bench", "example"] {
-        for target in doc
-            .get(kind)
-            .and_then(|targets| targets.as_array())
-            .into_iter()
-            .flatten()
-        {
-            target_paths.extend(target.get("path"));
-        }
-    }
-    target_paths
-        .into_iter()
-        .filter_map(|path| path.as_str())
-        .find(|path| {
-            !join_manifest_path(dir, path)
-                .is_some_and(|resolved| resolved.starts_with(&format!("{dir}/")))
-        })
-        .map(str::to_string)
-}
-
-/// `relative` resolved against the repository-relative directory `dir`, with
-/// `.` and `..` folded away. `None` for an absolute path or one that climbs out
-/// of the repository.
-fn join_manifest_path(dir: &str, relative: &str) -> Option<String> {
-    if relative.starts_with('/') || relative.contains('\\') || relative.contains(':') {
-        return None;
-    }
-    let mut parts: Vec<&str> = dir.split('/').filter(|part| !part.is_empty()).collect();
-    for segment in relative.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            segment => parts.push(segment),
-        }
-    }
-    Some(parts.join("/"))
 }
 
 /// Global invalidators of the TypeScript domain. The root `package.json` defines
@@ -1631,7 +989,7 @@ fn derive_ts_graph(sources: &BTreeMap<&str, &str>) -> Option<DomainGraph> {
         DomainNode {
             roots: root_roots,
             roots_unknown: root_roots_unknown,
-            ..Default::default()
+            deps: BTreeSet::new(),
         },
     );
     for (name, dir, _) in &packages {
@@ -1640,7 +998,7 @@ fn derive_ts_graph(sources: &BTreeMap<&str, &str>) -> Option<DomainGraph> {
             DomainNode {
                 roots: vec![format!("{dir}/")],
                 roots_unknown: false,
-                ..Default::default()
+                deps: BTreeSet::new(),
             },
         );
     }
@@ -1655,7 +1013,6 @@ fn derive_ts_graph(sources: &BTreeMap<&str, &str>) -> Option<DomainGraph> {
                 roots: vec!["scripts/".to_string()],
                 roots_unknown: false,
                 deps: BTreeSet::from([root_name.to_string()]),
-                ..Default::default()
             },
         );
     }
@@ -1985,17 +1342,6 @@ pub(crate) mod fixtures {
             }
         }
 
-        // Patched crates, whose manifests a sealed tree carries like any other.
-        // input-reads: src-tauri/vendor/*/Cargo.toml
-        if let Ok(vendored) = std::fs::read_dir(root.join("src-tauri/vendor")) {
-            for entry in vendored.filter_map(Result::ok) {
-                paths.push(format!(
-                    "src-tauri/vendor/{}/Cargo.toml",
-                    entry.file_name().to_string_lossy()
-                ));
-            }
-        }
-
         let mut fixture = TreeFixture::new();
         for path in paths {
             if let Ok(content) = std::fs::read_to_string(root.join(&path)) {
@@ -2032,32 +1378,7 @@ mod tests {
             base_relative: false,
             main_cadence: None,
             tree: Default::default(),
-            narrow_memory_class: None,
         }
-    }
-
-    #[test]
-    fn workspace_runner_support_uses_evaluated_helper_and_fails_closed() {
-        let verify = |fixture: &TreeFixture| {
-            let entries = fixture.entries();
-            workspace_runner_support(&TreeSnapshot::new(Some(&entries), fixture))
-        };
-        let supported = TreeFixture::new().file(
-            "scripts/lib/extra-inputs.ts",
-            "export const CHECK_RUNNER_INPUTS_VERSION = 1;",
-        );
-        assert!(verify(&supported).is_ok());
-        for old in [
-            "export function loadExtraInputs() { return checkoutConfig; }",
-            "export const CHECK_RUNNER_INPUTS_VERSION = 2;",
-        ] {
-            let fixture = TreeFixture::new().file("scripts/lib/extra-inputs.ts", old);
-            assert!(verify(&fixture).is_err());
-        }
-        let missing_blob = TreeFixture::new().source("scripts/lib/extra-inputs.ts", "missing");
-        assert!(verify(&missing_blob).is_err());
-        assert!(workspace_runner_support(&TreeSnapshot::empty()).is_err());
-        assert!(verify(&TreeFixture::new()).is_ok());
     }
 
     fn extra(pairs: &[(&str, &[&str])]) -> HashMap<String, Vec<String>> {
@@ -2452,222 +1773,6 @@ mid = { path = "os/mid", package = "cairn-mid" }
         );
     }
 
-    // --- {targets}: affected members ---------------------------------------
-
-    fn affected(fixture: &TreeFixture, files: &[&str]) -> Option<Vec<String>> {
-        let files: Vec<String> = files.iter().map(|file| file.to_string()).collect();
-        graph_of(fixture)
-            .domain(Domain::Rust)
-            .and_then(|rust| rust.affected_members(&files))
-    }
-
-    /// Every member's `src/lib.rs`, each through `cargo metadata --no-deps` on
-    /// this repository and through the tree graph. Where the tree answers it
-    /// must agree exactly; it must answer for every member, so the comparison
-    /// is never vacuous; and the cases the graph does not model must widen.
-    #[test]
-    fn affected_members_match_cargo_metadata_on_the_real_workspace() {
-        let root = repo_root();
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-        let output = std::process::Command::new(cargo)
-            .args(["metadata", "--format-version", "1", "--no-deps"])
-            .current_dir(root.join("src-tauri"))
-            .output()
-            .expect("cargo metadata runs");
-        assert!(
-            output.status.success(),
-            "cargo metadata: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let metadata = String::from_utf8(output.stdout).expect("metadata is UTF-8");
-        let cargo_says = |files: &[&str]| {
-            let files: Vec<String> = files.iter().map(|file| file.to_string()).collect();
-            cairn_common::cache_distance::affected_crates(&metadata, &files, &root)
-                .map(|fanout| fanout.transitive)
-        };
-
-        let fixture = real_workspace();
-        let rust = domain_of(&fixture, Domain::Rust);
-        assert_eq!(
-            rust.unmodeled, None,
-            "this workspace's manifests are fully modeled"
-        );
-        for (name, node) in &rust.nodes {
-            let file = format!("{}src/lib.rs", node.roots[0]);
-            let tree = affected(&fixture, &[&file]);
-            assert!(tree.is_some(), "the tree graph answers for {name}");
-            assert_eq!(tree, cargo_says(&[&file]), "{name}");
-        }
-        let several = [
-            "src-tauri/os/cairn-common/src/lib.rs",
-            "src-tauri/cairn-exec/src/lib.rs",
-        ];
-        assert_eq!(affected(&fixture, &several), cargo_says(&several));
-
-        // Unowned: both sides decline.
-        assert_eq!(affected(&fixture, &["docs/checks.md"]), None);
-        assert_eq!(cargo_says(&["docs/checks.md"]), None);
-        // A global invalidator and a patched crate's sources: cargo attributes
-        // both to the app crate by directory, which would under-select.
-        for widened in [
-            "src-tauri/Cargo.toml",
-            "src-tauri/Cargo.lock",
-            "src-tauri/vendor/wry/src/lib.rs",
-        ] {
-            assert_eq!(affected(&fixture, &[widened]), None, "{widened}");
-            assert!(cargo_says(&[widened]).is_some(), "{widened}");
-        }
-    }
-
-    /// `leaf` is reached by `cairn-mid` through a `[target.*]` table, by the
-    /// app through `cairn-mid` under a rename, and by `top` through a
-    /// workspace-inherited, renamed, dev-only dependency.
-    fn targets_workspace(extra_workspace: &str, extra_top: &str) -> TreeFixture {
-        TreeFixture::new()
-            .file(
-                "src-tauri/Cargo.toml",
-                &format!(
-                    "[workspace]\nmembers = [\".\", \"os/leaf\", \"os/mid\", \"os/top\"]\n\
-                     [workspace.dependencies]\n\
-                     leaf-renamed = {{ path = \"os/leaf\", package = \"leaf\" }}\n\
-                     [package]\nname = \"app\"\n\
-                     [dependencies]\nmid = {{ path = \"os/mid\", package = \"cairn-mid\" }}\n\
-                     {extra_workspace}"
-                ),
-            )
-            .file(
-                "src-tauri/os/leaf/Cargo.toml",
-                "[package]\nname = \"leaf\"\n",
-            )
-            .file(
-                "src-tauri/os/mid/Cargo.toml",
-                "[package]\nname = \"cairn-mid\"\n\
-                 [target.'cfg(unix)'.dependencies]\nleaf = { path = \"../leaf\" }\n",
-            )
-            .file(
-                "src-tauri/os/top/Cargo.toml",
-                &format!(
-                    "[package]\nname = \"top\"\n\
-                     [dev-dependencies]\nleaf-renamed = {{ workspace = true }}\n{extra_top}"
-                ),
-            )
-    }
-
-    #[test]
-    fn affected_members_follow_renamed_inherited_and_target_edges() {
-        let fixture = targets_workspace("", "");
-        let names = |list: &[&str]| -> Option<Vec<String>> {
-            Some(list.iter().map(|name| name.to_string()).collect())
-        };
-        assert_eq!(
-            affected(&fixture, &["src-tauri/os/leaf/src/lib.rs"]),
-            names(&["app", "cairn-mid", "leaf", "top"])
-        );
-        assert_eq!(
-            affected(&fixture, &["src-tauri/os/mid/src/lib.rs"]),
-            names(&["app", "cairn-mid"])
-        );
-        assert_eq!(
-            affected(&fixture, &["src-tauri/os/top/tests/it.rs"]),
-            names(&["top"])
-        );
-        assert_eq!(affected(&fixture, &["README.md"]), None);
-        assert_eq!(affected(&fixture, &["src-tauri/Cargo.lock"]), None);
-    }
-
-    #[test]
-    fn a_local_crate_outside_the_members_widens_changes_under_it() {
-        const VENDORED: &str = "[package]\nname = \"serde\"\n[dependencies]\nitoa = \"1\"\n";
-        // A `[patch]` target and a non-member path dependency each widen a
-        // change to their own files; the members' edges still answer.
-        for (fixture, conduit) in [
-            (
-                targets_workspace(
-                    "[patch.crates-io]\nserde = { path = \"vendor/serde\" }\n",
-                    "",
-                )
-                .file("src-tauri/vendor/serde/Cargo.toml", VENDORED),
-                "src-tauri/vendor/serde/src/lib.rs",
-            ),
-            (
-                targets_workspace(
-                    "",
-                    "[dependencies]\nauth = { path = \"../../vendor/authenticator\" }\n",
-                )
-                .file("src-tauri/vendor/authenticator/Cargo.toml", VENDORED),
-                "src-tauri/vendor/authenticator/src/lib.rs",
-            ),
-        ] {
-            assert_eq!(affected(&fixture, &[conduit]), None, "{conduit}");
-            assert!(affected(&fixture, &["src-tauri/os/mid/src/lib.rs"]).is_some());
-            // An edit to the `[patch]` table is an edit to the root manifest,
-            // which can redirect what any member compiles.
-            assert_eq!(affected(&fixture, &["src-tauri/Cargo.toml"]), None);
-        }
-    }
-
-    #[test]
-    fn manifests_the_graph_does_not_model_widen_every_change() {
-        let leaf = ["src-tauri/os/leaf/src/lib.rs"];
-        let cases = [
-            // A patch whose manifest is not in the tree is unknowable.
-            targets_workspace("[patch.crates-io]\nserde = { path = \"vendor/serde\" }\n", ""),
-            // So is a replacement.
-            targets_workspace("[replace]\n\"foo:1.0.0\" = { path = \"vendor/foo\" }\n", ""),
-            // A patched crate that itself depends on a local crate could carry
-            // a member's change around the reverse closure.
-            targets_workspace("[patch.crates-io]\nserde = { path = \"vendor/serde\" }\n", "")
-                .file(
-                    "src-tauri/vendor/serde/Cargo.toml",
-                    "[package]\nname = \"serde\"\n[dependencies]\nleaf = { path = \"../../os/leaf\" }\n",
-                ),
-            // A dependency key the graph does not recognise.
-            targets_workspace("", "[dependencies]\nleaf = { path = \"../leaf\", base = \"x\" }\n"),
-            // A dependency table spelling `collect_cargo_deps` does not read.
-            targets_workspace("", "[dev_dependencies]\nleaf = { path = \"../leaf\" }\n"),
-            // An inherited dependency the workspace does not declare.
-            targets_workspace("", "[dependencies]\nmissing = { workspace = true }\n"),
-            // A path dependency compiling a member's file as its own library:
-            // the file is owned by `leaf`, outside the conduit's directory,
-            // yet it reaches `top` without a `leaf` edge.
-            targets_workspace(
-                "",
-                "[dependencies]\nshim = { path = \"../../vendor/shim\" }\n",
-            )
-            .file(
-                "src-tauri/vendor/shim/Cargo.toml",
-                "[package]\nname = \"shim\"\n[lib]\npath = \"../../os/leaf/src/shared.rs\"\n",
-            ),
-        ];
-        for (index, fixture) in cases.iter().enumerate() {
-            assert_eq!(affected(fixture, &leaf), None, "case {index}");
-        }
-        // A root package `members` does not list is still a member to Cargo,
-        // with edges the graph would not hold.
-        let unlisted_root = TreeFixture::new()
-            .file(
-                "src-tauri/Cargo.toml",
-                "[workspace]\nmembers = [\"os/leaf\"]\n[package]\nname = \"app\"\n\
-                 [dependencies]\nleaf = { path = \"os/leaf\" }\n",
-            )
-            .file(
-                "src-tauri/os/leaf/Cargo.toml",
-                "[package]\nname = \"leaf\"\n",
-            );
-        assert_eq!(affected(&unlisted_root, &leaf), None);
-        // A glob member never derives a graph at all.
-        let globbed = TreeFixture::new()
-            .file(
-                "src-tauri/Cargo.toml",
-                "[workspace]\nmembers = [\"os/*\"]\n",
-            )
-            .file(
-                "src-tauri/os/leaf/Cargo.toml",
-                "[package]\nname = \"leaf\"\n",
-            );
-        assert!(graph_of(&globbed).domain(Domain::Rust).is_none());
-    }
-
     // --- partial derivation is never allowed to look like a small closure ---
 
     /// The three-crate workspace with one member's manifest replaced. The scoped
@@ -3012,193 +2117,5 @@ mid = { path = "os/mid", package = "cairn-mid" }
             None,
             Some(&["rust:cairn-core"])
         )]));
-    }
-
-    // --- the memory class of a related run -----------------------------------
-
-    /// rust-tests as `.cairn/config.yaml` declares it.
-    fn split_check() -> CheckCommand {
-        CheckCommand {
-            narrow_memory_class: Some(crate::config::project_settings::NarrowMemoryClass {
-                excludes_crates: vec!["cairn-core".into(), "cairn".into()],
-                excludes_selected: vec!["cairn-sandbox".into(), "cairn-vcs".into()],
-            }),
-            ..check(
-                "bun run test:rust {changedFiles}",
-                Some(&["src-tauri/**"]),
-                None,
-            )
-        }
-    }
-
-    fn memory_class_of(
-        check: &CheckCommand,
-        extra_inputs: &HashMap<String, Vec<String>>,
-        paths: &[&str],
-    ) -> crate::execution::selection::MemoryClass {
-        let fixture = real_workspace();
-        let entries = fixture.entries();
-        let snapshot = TreeSnapshot::new(Some(&entries), &fixture);
-        let checks = HashMap::from([("rust-tests".to_string(), check.clone())]);
-        let matched: Vec<String> = paths.iter().map(|path| path.to_string()).collect();
-        ResolvedInputs::resolve(&checks, extra_inputs, &snapshot).memory_class(check, &matched)
-    }
-
-    #[test]
-    fn a_test_build_closure_counts_dev_dependencies_of_its_roots_only() {
-        let fixture = TreeFixture::new()
-            .file(
-                "src-tauri/Cargo.toml",
-                "[workspace]\nmembers = [\"a\", \"b\", \"c\", \"d\"]\n",
-            )
-            .file(
-                "src-tauri/a/Cargo.toml",
-                "[package]\nname = \"a\"\n[dev-dependencies]\nb = { path = \"../b\" }\n",
-            )
-            .file(
-                "src-tauri/b/Cargo.toml",
-                "[package]\nname = \"b\"\n[dependencies]\nd = { path = \"../d\" }\n\
-                 [dev-dependencies]\nc = { path = \"../c\" }\n",
-            )
-            .file("src-tauri/c/Cargo.toml", "[package]\nname = \"c\"\n")
-            .file("src-tauri/d/Cargo.toml", "[package]\nname = \"d\"\n");
-        let rust = domain_of(&fixture, Domain::Rust);
-        assert_eq!(names(&rust.test_build_closure(&seed("a"))), ["a", "b", "d"]);
-        // A scope's input closure still follows every edge: b's own tests
-        // compile c, so c's files are inputs of a check scoped to a.
-        assert!(rust.forward_closure(&seed("a")).contains("c"));
-
-        // An edge renamed in `[workspace.dependencies]` and inherited with
-        // `workspace = true`, in each table, is an edge to the package it names.
-        for table in ["dependencies", "build-dependencies", "dev-dependencies"] {
-            let fixture = TreeFixture::new()
-                .file(
-                    "src-tauri/Cargo.toml",
-                    "[workspace]\nmembers = [\"leaf\", \"core\"]\n\
-                     [workspace.dependencies]\n\
-                     core_alias = { package = \"core\", path = \"core\" }\n",
-                )
-                .file(
-                    "src-tauri/leaf/Cargo.toml",
-                    &format!(
-                        "[package]\nname = \"leaf\"\n[{table}]\ncore_alias = {{ workspace = true }}\n"
-                    ),
-                )
-                .file("src-tauri/core/Cargo.toml", "[package]\nname = \"core\"\n");
-            let rust = domain_of(&fixture, Domain::Rust);
-            assert!(
-                rust.test_build_closure(&seed("leaf")).contains("core"),
-                "{table}"
-            );
-        }
-
-        let real = domain_of(&real_workspace(), Domain::Rust);
-        for (root, builds_core) in [
-            ("cairn-common", false),
-            ("cairn-models", false),
-            // cairn-exec's dev-dependency cairn-transport builds cairn-core.
-            ("cairn-exec", true),
-            ("cairn-orch", true),
-        ] {
-            assert_eq!(
-                real.test_build_closure(&seed(root)).contains("cairn-core"),
-                builds_core,
-                "{root}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_related_run_is_narrow_only_when_its_test_build_avoids_the_heavy_crates() {
-        use crate::execution::selection::MemoryClass;
-        let check = split_check();
-        let none = HashMap::new();
-        for narrow in [
-            &["src-tauri/os/cairn-common/src/paths.rs"][..],
-            &["src-tauri/os/cairn-uri/src/lib.rs"],
-            &["src-tauri/os/cairn-models/tests/pin.rs"],
-            // cairn-db's test build compiles cairn-sandbox, but does not run its tests.
-            &["src-tauri/os/cairn-db/src/storage/mod.rs"],
-            &[
-                "src-tauri/os/cairn-common/src/paths.rs",
-                "src-tauri/os/cairn-uri/src/lib.rs",
-            ],
-        ] {
-            assert_eq!(
-                memory_class_of(&check, &none, narrow),
-                MemoryClass::Narrow,
-                "{narrow:?}"
-            );
-        }
-        for heavy in [
-            &["src-tauri/os/cairn-core/src/lib.rs"][..],
-            &["src-tauri/cairn-orch/src/main.rs"],
-            &["src-tauri/os/cairn-resources/src/lib.rs"],
-            &["src-tauri/cairn-exec/src/lib.rs"],
-            &["src-tauri/src/lib.rs"],
-            // Their own tests need the app's prerequisites.
-            &["src-tauri/os/cairn-vcs/src/lib.rs"],
-            &["src-tauri/os/cairn-sandbox/src/lib.rs"],
-            // A narrow file beside a heavy one.
-            &[
-                "src-tauri/os/cairn-common/src/paths.rs",
-                "src-tauri/os/cairn-core/src/lib.rs",
-            ],
-            // Anything but a crate's own source.
-            &["src-tauri/os/cairn-common/Cargo.toml"],
-            &["src-tauri/os/cairn-common/build.rs"],
-            &["src-tauri/os/cairn-common/benches/fanout.rs"],
-            &["src-tauri/Cargo.lock"],
-            &["src-tauri/tauri.conf.json"],
-            &["src-tauri/os/cairn-workspace-hack/src/lib.rs"],
-            &["docs/checks.md"],
-            &[],
-        ] {
-            assert_eq!(
-                memory_class_of(&check, &none, heavy),
-                MemoryClass::Heavy,
-                "{heavy:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_extra_input_or_an_unprovable_declaration_keeps_a_run_heavy() {
-        use crate::execution::selection::MemoryClass;
-        let file = ["src-tauri/os/cairn-common/src/paths.rs"];
-        let none = HashMap::new();
-        // Another crate reads the file, so the runner selects that crate too.
-        let read_elsewhere = extra(&[("rust:cairn-core", &["src-tauri/os/cairn-common/src/**"])]);
-        assert_eq!(
-            memory_class_of(&split_check(), &read_elsewhere, &file),
-            MemoryClass::Heavy
-        );
-        // No split declared.
-        let undeclared = check(
-            "bun run test:rust {changedFiles}",
-            Some(&["src-tauri/**"]),
-            None,
-        );
-        assert_eq!(
-            memory_class_of(&undeclared, &none, &file),
-            MemoryClass::Heavy
-        );
-        // An excluded crate the workspace does not have: the declaration and the
-        // graph disagree, so nothing is proven.
-        let mut renamed = split_check();
-        renamed
-            .narrow_memory_class
-            .as_mut()
-            .unwrap()
-            .excludes_crates
-            .push("cairn-kernel".into());
-        assert_eq!(memory_class_of(&renamed, &none, &file), MemoryClass::Heavy);
-        // No tree, no graph.
-        let checks = HashMap::from([("rust-tests".to_string(), split_check())]);
-        let treeless = ResolvedInputs::resolve(&checks, &none, &TreeSnapshot::empty());
-        assert_eq!(
-            treeless.memory_class(&split_check(), &[file[0].to_string()]),
-            MemoryClass::Heavy
-        );
     }
 }

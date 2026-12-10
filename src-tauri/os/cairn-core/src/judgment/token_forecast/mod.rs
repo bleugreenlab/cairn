@@ -339,19 +339,8 @@ fn available(
 /// The production forecaster for `orch`: decide on the private database's
 /// active calibration.
 pub(crate) fn production(orch: &Orchestrator) -> Arc<dyn TokenForecaster> {
-    production_with_accounting(orch, Default::default())
-}
-
-/// Same forecast contract and calibrated answerer, with job-owned accounting.
-pub(crate) fn production_with_accounting(
-    orch: &Orchestrator,
-    accounting: crate::orchestrator::DecisionAccounting,
-) -> Arc<dyn TokenForecaster> {
     Arc::new(DecideScoreForecaster::new(
-        Arc::new(answerer::DecideAnswerer::with_accounting(
-            orch.clone(),
-            accounting,
-        )),
+        Arc::new(answerer::DecideAnswerer::new(orch.clone())),
         Arc::new(store::DbForecastStore::new(
             orch.db.local.clone(),
             orch.services.clock.clone(),

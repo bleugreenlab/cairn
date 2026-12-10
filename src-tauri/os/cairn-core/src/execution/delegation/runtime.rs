@@ -5,7 +5,6 @@ mod results;
 pub mod resume;
 mod return_followup;
 pub mod spawn;
-pub mod spawner_stop;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod return_followup_tests;
@@ -18,7 +17,3 @@ pub use return_followup::{
     latest_work_turn, settle_missing_return, system_direct_seen_by, MissingReturn,
 };
 pub use spawn::{spawn_call_packets, spawn_task_packets, spawn_workflow_packets, TaskSpawnOutcome};
-pub use spawner_stop::{
-    is_spawner_lineage, stop_task, task_stop_record, TaskStopOutcome, TaskStopRecord,
-    TaskStopReport, TaskStopRequest,
-};

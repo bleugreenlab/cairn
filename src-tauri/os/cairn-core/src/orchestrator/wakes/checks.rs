@@ -17,8 +17,7 @@ use super::routing::route_wake;
 use super::types::*;
 
 /// The resume message a subscriber sees: the node, the one-word verdict, the
-/// lane tally, the lanes as [`ChecksSnapshot::lane_lines`] orders and groups
-/// them, and the URI to read for the output.
+/// lane tally, every lane on a line, and the URI to read for the output.
 pub(crate) fn format_checks_settled_message(
     label: &str,
     uri: &str,
@@ -38,40 +37,24 @@ pub(crate) fn format_checks_settled_message(
         out.push_str("\n\n");
         out.push_str(&lanes.join("\n"));
     }
-    // With no lanes on record the headline's tally already says why.
-    let lanes_on_record = snapshot
-        .retired
-        .as_ref()
-        .is_none_or(|retired| retired.head.is_some());
-    if let Some(note) = snapshot.retirement_note().filter(|_| lanes_on_record) {
+    if let Some(note) = snapshot.retirement_note() {
         out.push_str("\n\n");
         out.push_str(&note);
+        return out;
     }
-    let verdictless = match &snapshot.settlement {
-        crate::execution::checks_settlement::Settlement::Settled { verdictless }
-            if !verdictless.is_empty() =>
-        {
-            Some(verdictless)
-        }
-        _ => None,
-    };
-    let wave = snapshot.wave_ending();
-    if let Some(verdictless) = verdictless {
-        out.push_str(&format!(
-            "\n\nThese lanes had no verdict: {}.",
-            verdictless.join(", ")
-        ));
-        // A retired node's note already says why nothing will run them.
-        if wave.is_none() && snapshot.retired.is_none() {
+    if let crate::execution::checks_settlement::Settlement::Settled { verdictless } =
+        &snapshot.settlement
+    {
+        if !verdictless.is_empty() {
             let reason = snapshot.terminal_reason.as_deref().unwrap_or(
                 "legacy check state has no durable attempt reason; the restart-protection dwell elapsed",
             );
-            out.push_str(&format!(" Terminal reason: {reason}."));
+            out.push_str(&format!(
+                "\n\nNo verdict was produced for: {}. Terminal reason: {}.",
+                verdictless.join(", "),
+                reason
+            ));
         }
-    }
-    if let Some(wave) = wave {
-        out.push_str(if verdictless.is_some() { " " } else { "\n\n" });
-        out.push_str(&wave);
     }
     out
 }
@@ -113,15 +96,8 @@ pub(crate) async fn route_checks_settled(
     .await
 }
 
-/// The settled-checks edge: called at the moments a node's lanes can newly
+/// The settled-checks edge: called at the two moments a node's lanes can newly
 /// stop moving, and a no-op at every other.
-///
-/// Those moments are a turn end, a wave's release (whatever state it ended
-/// in: completed, cancelled, withdrawn, skipped or failed), and the node's
-/// issue resolving while no wave of its was in flight
-/// ([`route_checks_settled_edges_for_issue`]). A wave cancelled because a newer
-/// commit replaced it arms its successor before this runs, so it reads as
-/// moving and fires nothing; the successor's release does.
 ///
 /// Ordering is what makes this correct without a dwell. The turn-end caller runs
 /// AFTER `spawn_turn_end_checks`, so a wave that is going to run has already
@@ -164,62 +140,21 @@ pub(crate) async fn route_checks_settled_edge(orch: &Orchestrator, job_id: &str)
     }
 }
 
-/// Route the settled edge for every node of an issue that has just resolved.
-///
-/// A resolution retires the issue's nodes, which settles their lanes for good,
-/// and is a settling moment no wave announces when none was in flight: the
-/// node had finished its turn and its wave long before the merge, or was
-/// mid-turn when it was stopped. A node whose wave IS in flight is left to that
-/// wave, which the resolution cancels and whose release routes the edge with
-/// the cancellation in its words.
-pub(crate) async fn route_checks_settled_edges_for_issue(orch: &Orchestrator, issue_id: &str) {
-    let db = match crate::issues::crud::owning_db_for_issue(&orch.db, issue_id).await {
-        Ok(db) => db,
-        Err(error) => {
-            log::warn!("checks-settled edges for resolved issue {issue_id}: no database ({error})");
-            return;
-        }
-    };
-    let jobs = db
-        .query_all(
-            "SELECT id FROM jobs WHERE issue_id = ?1",
-            (issue_id.to_string(),),
-            |row| {
-                use crate::storage::RowExt;
-                row.text(0)
-            },
-        )
-        .await;
-    let jobs = match jobs {
-        Ok(jobs) => jobs,
-        Err(error) => {
-            log::warn!("checks-settled edges for resolved issue {issue_id}: jobs unread ({error})");
-            return;
-        }
-    };
-    for job_id in jobs {
-        if orch.turn_end_checks_in_flight(&job_id) {
-            continue;
-        }
-        route_checks_settled_edge(orch, &job_id).await;
-    }
-}
-
-/// Who a settle wake Cairn armed on its own was created by: the one a checks
-/// wait that resolved `not_placed` leaves its waiter, and the one filing a
-/// check request leaves its requester. Taking one back takes back only these.
+/// Who a settle wake left by a checks wait that resolved `not_placed` was
+/// created by, so the next wait on the same target takes back only that one.
 /// `wake_subscriptions.created_by` admits only `agent`, `user` and `system`;
 /// subscriptions an agent or the operator files are `agent` or `user`, so a
 /// one-shot `system` subscription on a condition source is only ever this one.
 pub(crate) const NOT_PLACED_SETTLE_WAKE_BY: &str = "system";
 
-/// Subscribe `job_id`, once, to the checks at `uri` settling: a node's
-/// `/checks`, or one check request reaching a terminal state.
-pub(crate) async fn subscribe_settle_wake(
+/// Leave `job_id` a one-shot wake for the moment the checks at `uri` (a node's
+/// `/checks`, or one check request) settle. A checks wait that resolves
+/// `not_placed` hands its delivery over to this, so the verdict that wait
+/// stopped waiting for still reaches the agent.
+pub(crate) async fn hand_settle_wake_to(
     orch: &Orchestrator,
     job_id: &str,
     uri: &str,
-    created_by: &str,
 ) -> Result<(), String> {
     super::store::subscribe_one_shot(
         &orch.db.local,
@@ -227,28 +162,15 @@ pub(crate) async fn subscribe_settle_wake(
         SOURCE_KIND_CONDITION,
         Some(uri),
         Some(&[FACT_KIND_CHECKS_SETTLED.to_string()]),
-        created_by,
+        NOT_PLACED_SETTLE_WAKE_BY,
     )
     .await
     .map(|_| ())
 }
 
-/// Leave `job_id` a one-shot wake for the moment the checks at `uri` (a node's
-/// `/checks`, or one check request) settle. A checks wait that resolves
-/// `not_placed` hands its delivery over to this, so the verdict that wait
-/// stopped waiting for still reaches the agent, and filing a check request
-/// arms it for the requester.
-pub(crate) async fn hand_settle_wake_to(
-    orch: &Orchestrator,
-    job_id: &str,
-    uri: &str,
-) -> Result<(), String> {
-    subscribe_settle_wake(orch, job_id, uri, NOT_PLACED_SETTLE_WAKE_BY).await
-}
-
 /// Take back a settle wake [`hand_settle_wake_to`] left `job_id` on `uri`: a
-/// checks wait on the same target delivers that settlement itself, and the
-/// agent is told it once. A subscription the agent made itself stays.
+/// checks wait armed on the same target delivers that settlement itself, and
+/// the agent is told it once. A subscription the agent made itself stays.
 pub(crate) async fn take_settle_wake_back(orch: &Orchestrator, job_id: &str, uri: &str) {
     if let Err(error) = super::store::release_one_shot_created_by(
         &orch.db.local,
@@ -263,24 +185,23 @@ pub(crate) async fn take_settle_wake_back(orch: &Orchestrator, job_id: &str, uri
     }
 }
 
-/// Whether any job is subscribed to the settlement of the check request at
-/// `uri`. Asked before a notice is composed: the gate is one indexed read,
-/// and a notice reads the request's recorded observation.
-pub(crate) async fn check_request_watched(orch: &Orchestrator, uri: &str) -> bool {
+/// Route a check request's settlement to every job watching its URI. The
+/// subscriber gate comes first: almost no settlement is watched, and the
+/// gate is one indexed read.
+pub(crate) async fn route_check_request_settled(
+    orch: &Orchestrator,
+    uri: &str,
+    suite: &str,
+    answer_words: &str,
+) {
     match super::store::any_active_subscriber(&orch.db.local, SOURCE_KIND_CONDITION, uri).await {
-        Ok(watched) => watched,
+        Ok(true) => {}
+        Ok(false) => return,
         Err(error) => {
             log::warn!("check request {uri} settled: subscriber gate failed ({error})");
-            false
+            return;
         }
     }
-}
-
-/// Route a check request's settlement notice to every job watching its URI:
-/// its requester (unless a wait it is parked in answers it), and anyone who
-/// subscribed. Keyed by the request, so each recipient is told once however
-/// many times the settlement is routed.
-pub(crate) async fn route_check_request_settled(orch: &Orchestrator, uri: &str, notice: String) {
     let routed = route_wake(
         orch,
         WakeEvent {
@@ -289,7 +210,11 @@ pub(crate) async fn route_check_request_settled(orch: &Orchestrator, uri: &str, 
             },
             fact_kind: FACT_KIND_CHECKS_SETTLED.to_string(),
             detail_uri: Some(uri.to_string()),
-            delivery: WakeDelivery::Broadcast { message: notice },
+            delivery: WakeDelivery::Broadcast {
+                message: format!(
+                    "[Check request settled] `{suite}` \u{2014} {answer_words}. Read {uri} for its full answer."
+                ),
+            },
             urgency: DeliveryUrgency::Queue,
             muted: MutedDelivery::Drop,
             fact_key: Some(format!("condition:{uri}:settled")),
@@ -361,173 +286,26 @@ pub async fn subscribe_checks_settled_once(
     .await?;
     // Asked AFTER the row lands, so a node that settles between the caller's
     // decision to subscribe and this persist is still caught: the wave-side edge
-    // would have found no subscriber, and this read is the recovery. A read that
-    // fails refuses the subscription, so the row it would have left armed goes
-    // with it: the caller is told nothing was subscribed.
-    let snapshot = async {
-        let snapshot = node_checks_settlement(orch, target_job_id, None).await?;
-        // Subscribing is the moment a dormant node's verdict starts to matter;
-        // see `arm_wave_for_waiter`. Re-read after arming so the decision below
-        // sees the wave rather than the verdictless reading that prompted it.
-        if crate::execution::checks_settlement::arm_wave_for_waiter(orch, target_job_id, &snapshot)
-        {
-            return node_checks_settlement(orch, target_job_id, None).await;
-        }
-        Ok(snapshot)
+    // would have found no subscriber, and this read is the recovery.
+    let mut snapshot = node_checks_settlement(orch, target_job_id, None).await?;
+    // Subscribing is the moment a dormant node's verdict starts to matter; see
+    // `arm_wave_for_waiter`. Re-read after arming so the decision below sees
+    // the wave rather than the verdictless reading that prompted it.
+    if crate::execution::checks_settlement::arm_wave_for_waiter(orch, target_job_id, &snapshot) {
+        snapshot = node_checks_settlement(orch, target_job_id, None).await?;
     }
-    .await;
-    let snapshot = match snapshot {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            if let Err(release) = super::store::release_one_shot_created_by(
-                &orch.db.local,
-                subscriber_job_id,
-                SOURCE_KIND_CONDITION,
-                uri,
-                created_by,
-            )
-            .await
-            {
-                log::warn!("checks wake on {uri}: refused row not released ({release})");
-            }
-            return Err(error);
-        }
-    };
-    match fire_on_reading(orch, target_job_id, label, uri, &snapshot).await? {
-        Reading::Fired => Ok(ChecksSubscribeOutcome::AlreadySettled),
-        Reading::Confirming => Ok(ChecksSubscribeOutcome::ConfirmingVerdictless),
-        Reading::Moving => Ok(ChecksSubscribeOutcome::Subscribed),
-    }
-}
-
-/// What one out-of-edge settlement reading did with the watchers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reading {
-    /// Real verdicts, or a retired node: routed now.
-    Fired,
-    /// Verdictless on a live node: handed to the confirming re-read.
-    Confirming,
-    /// Still moving: the routing edges will fire it.
-    Moving,
-}
-
-/// Act on a settlement reading taken outside the ordered routing edges (at
-/// subscribe time, or by the startup sweep), with the protections that
-/// reading lacks.
-///
-/// A retired node's settled reading is final, verdictless or not: no wave can
-/// arm on a branch that is gone, so there is no window to confirm past.
-async fn fire_on_reading(
-    orch: &Orchestrator,
-    target_job_id: &str,
-    label: &str,
-    uri: &str,
-    snapshot: &ChecksSnapshot,
-) -> Result<Reading, String> {
+    // A retired node's settled reading is final, verdictless or not: no wave
+    // can arm on a branch that is gone, so there is no window to confirm past.
     let retired_and_settled = snapshot.retired.is_some() && snapshot.settlement.is_settled();
     if immediate_fire(&snapshot.settlement) || retired_and_settled {
-        route_checks_settled(orch, label, uri, snapshot).await?;
-        return Ok(Reading::Fired);
+        route_checks_settled(orch, label, uri, &snapshot).await?;
+        return Ok(ChecksSubscribeOutcome::AlreadySettled);
     }
     if snapshot.settlement.is_settled() {
         spawn_verdictless_confirm(orch, target_job_id, label, uri);
-        return Ok(Reading::Confirming);
+        return Ok(ChecksSubscribeOutcome::ConfirmingVerdictless);
     }
-    Ok(Reading::Moving)
-}
-
-/// What [`sweep_checks_settled_subscriptions`] found across the watched nodes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ChecksWakeSweep {
-    /// Distinct node `/checks` URIs with an active watcher.
-    pub targets: usize,
-    /// Settled with real verdicts or retired: routed.
-    pub fired: usize,
-    /// Verdictless on a live node: handed to the confirming re-read.
-    pub confirming: usize,
-    /// A review wave was owed and has been armed; its release fires them.
-    pub armed: usize,
-    /// Genuinely in flight: left to the routing edges.
-    pub moving: usize,
-    /// The target or its settlement did not resolve; left armed.
-    pub unresolved: usize,
-}
-
-/// Re-ask every watched node's settlement once, at startup.
-///
-/// The routing edges are in-memory moments, and a restart loses the ones that
-/// would have fired: a wave the reconciliation failed for its dead process
-/// routes nothing, and the verdictless confirm is a timer. Each watched target
-/// is read again here, after the startup re-arm has put back every wave a
-/// restart owes, and either left to a wave genuinely in flight, given the wave
-/// it is owed, or fired once with what its lanes now say. Running it twice
-/// fires nothing twice: a routed one-shot is consumed, and the broadcast is
-/// keyed by the settlement's identity.
-pub async fn sweep_checks_settled_subscriptions(orch: &Orchestrator) -> ChecksWakeSweep {
-    let mut sweep = ChecksWakeSweep::default();
-    let refs = orch
-        .db
-        .local
-        .query_all(
-            "SELECT DISTINCT source_ref FROM wake_subscriptions
-              WHERE source_kind = ?1 AND state = 'active' AND source_ref LIKE '%/checks'
-                AND fact_kinds_json LIKE ?2
-              ORDER BY source_ref",
-            (
-                SOURCE_KIND_CONDITION.to_string(),
-                format!("%\"{FACT_KIND_CHECKS_SETTLED}\"%"),
-            ),
-            |row| {
-                use crate::storage::RowExt;
-                row.text(0)
-            },
-        )
-        .await;
-    let refs = match refs {
-        Ok(refs) => refs,
-        Err(error) => {
-            log::warn!("checks-settled startup sweep: watched targets unread ({error})");
-            return sweep;
-        }
-    };
-    sweep.targets = refs.len();
-    for reference in refs {
-        let target = match crate::execution::checks_settlement::resolve_checks_target(
-            orch, &reference, None,
-        )
-        .await
-        {
-            Ok(target) => target,
-            Err(error) => {
-                log::info!("checks-settled startup sweep: {reference} unresolved ({error})");
-                sweep.unresolved += 1;
-                continue;
-            }
-        };
-        let snapshot = match node_checks_settlement(orch, &target.job_id, None).await {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                log::info!("checks-settled startup sweep: {reference} has no settlement ({error})");
-                sweep.unresolved += 1;
-                continue;
-            }
-        };
-        if crate::execution::checks_settlement::arm_wave_for_waiter(orch, &target.job_id, &snapshot)
-        {
-            sweep.armed += 1;
-            continue;
-        }
-        match fire_on_reading(orch, &target.job_id, &target.label, &target.uri, &snapshot).await {
-            Ok(Reading::Fired) => sweep.fired += 1,
-            Ok(Reading::Confirming) => sweep.confirming += 1,
-            Ok(Reading::Moving) => sweep.moving += 1,
-            Err(error) => {
-                log::warn!("checks-settled startup sweep: {reference} not routed ({error})");
-                sweep.unresolved += 1;
-            }
-        }
-    }
-    sweep
+    Ok(ChecksSubscribeOutcome::Subscribed)
 }
 
 /// Re-ask a verdictless subscribe-time reading once the window it could have

@@ -17,7 +17,6 @@ use cairn_exec::{ExecutorRuntime, Fleet as ExecutorPool};
 
 fn offer(request_id: &str, project_id: &str) -> OfferSummary {
     OfferSummary {
-        shared_memory_grant_id: None,
         headroom: None,
         request_id: request_id.into(),
         attempt_id: "attempt".into(),

@@ -47,11 +47,6 @@ pub const UNRECLAIMABLE_LIMIT: usize = 16;
 /// as a former root's, and `cairn-exec`'s `build_root_retirement` retires
 /// exactly these (plus a separate root's own cache home), so the two cannot
 /// disagree about what a former root holds.
-///
-/// `rebuilds/` is deliberately absent: under a build root it holds the release
-/// tree, which the next rebuild moves to the new root itself
-/// (`placeReleaseTree` in scripts/rebuild-lib.ts), and retiring it first would
-/// throw away its warm target.
 pub const FORMER_BUILD_ROOT_ENTRIES: &[&str] = &[
     crate::runtime::BUILD_SLOTS_DIR,
     crate::executor_paths::MANAGED_OBJECTS_DIR,
@@ -213,14 +208,10 @@ const TMP_CHILDREN: &[HomeEntry] = &[dir(
 const REBUILDS_CHILDREN: &[HomeEntry] = &[
     dir(
         "tree",
-        "scripts/rebuild-lib.ts release tree, or its link when the build root is another \
-         volume and the tree lives at {buildRoot}/rebuilds/tree (placeReleaseTree moves it)",
+        "scripts/rebuild-lib.ts release tree",
         "devops",
-        Budget {
-            enforcer:
-                "a verified rebuild's pruneReleaseTarget (scripts/rebuild-lib.ts): cargo units \
-                       its build did not use go past 7 days, then oldest first above 20 GiB, \
-                       and the target resets above 32 GiB",
+        Undecided {
+            issue: "cairn://p/cairn/7023",
         },
     ),
     dir(
@@ -228,25 +219,6 @@ const REBUILDS_CHILDREN: &[HomeEntry] = &[
         "scripts/rebuild-lib.ts lockReleaseTree",
         "devops",
         Singleton("the release tree's holder lock"),
-    ),
-];
-
-const INFERENCE_CHILDREN: &[HomeEntry] = &[
-    dir(
-        "engine-pins",
-        "cairn-core inference_pins (the orchestrator's followed engine pins)",
-        "models",
-        Replaced {
-            enforcer: "each follow replaces the last pin file that validated",
-        },
-    ),
-    dir(
-        crate::executor_paths::INFERENCE_SOURCES_DIR,
-        "cairn-inference render: container ranks' pinned source checkouts",
-        "models",
-        Undecided {
-            issue: "cairn://p/cairn/8359",
-        },
     ),
 ];
 
@@ -310,13 +282,10 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
     ),
     dir(
         crate::executor_paths::TOOL_CACHE_DIR,
-        "cairn-exec tool cache, written by fenced setup steps through CAIRN_TOOL_CACHE",
+        "cairn-exec tool cache, scripts/ensure-tursodb.ts",
         "execution",
-        Budget {
-            enforcer: "cairn-exec storage::tool_cache sweep_tool_cache on every storage sweep: \
-                       superseded versioned builds, entries idle 7 days, then least recently \
-                       used past 16 GiB or the pressure ask; never inside the 1-hour active \
-                       window or while a process holds it",
+        Undecided {
+            issue: "cairn://p/cairn/7020",
         },
     ),
     dir(
@@ -599,26 +568,13 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "models",
         Singleton("one lock file per credential scope"),
     ),
-    // The executor's inference directory in the default layout. Under a
-    // separate build root it moves there (`ExecutorPaths::inference_dir`), and
-    // the same pass prunes what is left here, never `engine-pins/`.
-    HomeEntry {
-        children: INFERENCE_CHILDREN,
-        ..dir(
-            crate::executor_paths::INFERENCE_DIR,
-            "cairn-exec inference deployments and the scripts cairn-inference renders for them",
-            "models",
-            Lifecycle {
-                keyed_on: "the native server, deployment command or runtime, kept a day after it was last used",
-                enforcer: "cairn-exec inference_retention (Deployments::retain, hourly)",
-            },
-        )
-    },
     dir(
-        "blob-server",
-        "cairn-exec blob_server: the self-signed identity LAN peers pin to pull weight files",
-        "execution",
-        Singleton("one certificate and key, kept for the life of the home"),
+        "inference",
+        "cairn-exec inference deployments",
+        "models",
+        Undecided {
+            issue: "cairn://p/cairn/7021",
+        },
     ),
     dir(
         "voice",
@@ -687,12 +643,6 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "cairn-credentials store",
         "models",
         Authored("stored credentials"),
-    ),
-    file(
-        "secrets.sealed",
-        "cairn-secret-store",
-        "identity",
-        Authored("sealed secrets; a reset after a lost key keeps the old file beside it as secrets.sealed.orphaned-<time>, and a restore over a store keeps the replaced file as secrets.sealed.replaced-<time>; both are the operator's to delete"),
     ),
     file(
         "mcp_tools.json",

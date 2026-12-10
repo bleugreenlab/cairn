@@ -443,33 +443,12 @@ pub async fn append_thread_message(
     thread_id: &str,
     content: &str,
 ) -> Result<String, String> {
-    append_thread_message_with_source(orch, request, project_key, thread_id, content, None).await
-}
-
-pub async fn append_thread_message_with_source(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    project_key: &str,
-    thread_id: &str,
-    content: &str,
-    source: Option<&cairn_db::operator_deliveries::OperatorSource>,
-) -> Result<String, String> {
     let owning_db = orch.db.for_project(project_key).await;
     let content =
         crate::durable_content::normalize_text(orch, request, project_key, content).await?;
     let (sender_run_id, sender_name) = sender_context(&orch.db.local, request).await?;
     let stamp = client_stamp(request);
-    let desktop_principal = cairn_common::identity::PrincipalRef::Machine {
-        device_id: orch.anon_device_manager.device_id().trim().to_string(),
-    };
     let sender = match &stamp {
-        None if request.is_desktop_operator() => {
-            crate::messages::delivery::ThreadSender::AuthenticatedOperator {
-                name: &sender_name,
-                principal: &desktop_principal,
-                source,
-            }
-        }
         Some(stamp) => crate::messages::delivery::ThreadSender::Client {
             uri: &sender_name,
             stamp,
@@ -490,10 +469,6 @@ pub async fn append_thread_message_with_source(
     .await
 }
 
-/// Record `content` on a project or issue channel, delivering it to no agent
-/// directly. Routes post here; an agent's or the operator's channel append goes
-/// through [`append_channel_message`], which also delivers an issue message to
-/// the issue's agent.
 pub async fn append_project_or_issue_message(
     orch: &Orchestrator,
     author: MessageAuthor<'_>,
@@ -501,36 +476,18 @@ pub async fn append_project_or_issue_message(
     issue_number: Option<i32>,
     content: &str,
 ) -> Result<String, String> {
-    append_channel_record(orch, author, project_key, issue_number, content, true, None)
+    append_project_or_issue_message_inner(orch, author, project_key, issue_number, content, true)
         .await
-        .map(|appended| appended.summary)
 }
 
-/// One channel append, as recorded.
-struct ChannelAppend {
-    /// The sentence naming the channel, carrying the resolved-issue note when
-    /// it was asked for.
-    summary: String,
-    /// The stored channel message's id.
-    message_id: String,
-    /// The issue is resolved, so nobody was woken.
-    resolved: bool,
-    /// How many of the issue's running agents were left a side-channel notice.
-    notified: usize,
-}
-
-/// Record `content` on a project or issue channel. An issue message also
-/// leaves a side-channel notice for each of the issue's running agents except
-/// its sender and `reader_job_id`, the agent it is delivered to directly.
-async fn append_channel_record(
+async fn append_project_or_issue_message_inner(
     orch: &Orchestrator,
     author: MessageAuthor<'_>,
     project_key: &str,
     issue_number: Option<i32>,
     content: &str,
     report_resolved: bool,
-    reader_job_id: Option<&str>,
-) -> Result<ChannelAppend, String> {
+) -> Result<String, String> {
     if content.is_empty() {
         return Err("Message content cannot be empty".to_string());
     }
@@ -583,7 +540,7 @@ async fn append_channel_record(
         ),
     };
 
-    let message = msg_db::insert_message_stamped(
+    msg_db::insert_message_stamped(
         &owning_db,
         &channel_type,
         Some(channel_id.as_str()),
@@ -599,19 +556,16 @@ async fn append_channel_record(
         serde_json::json!({"table": "messages", "action": "insert"}),
     );
 
-    let mut appended = ChannelAppend {
-        summary: success_message,
-        message_id: message.id,
-        resolved: false,
-        notified: 0,
-    };
     if let (Some(number), Some((canonical_key, status))) = (issue_number, &resolved) {
-        appended.resolved = true;
-        if report_resolved {
-            appended.summary =
-                resolved_issue_note(&appended.summary, canonical_key, number, status);
+        if !report_resolved {
+            return Ok(success_message);
         }
-        return Ok(appended);
+        return Ok(resolved_issue_note(
+            &success_message,
+            canonical_key,
+            number,
+            status,
+        ));
     }
     if let Some(number) = issue_number {
         let source = if sender_run_id.is_some() {
@@ -623,29 +577,22 @@ async fn append_channel_record(
         } else {
             "user"
         };
-        let excluded: Vec<&str> = exclude_job_id
-            .as_deref()
-            .into_iter()
-            .chain(reader_job_id)
-            .collect();
-        match crate::messages::side_channel::record_issue_message_side_channel_by_issue_number(
-            orch,
-            project_key,
-            number,
-            source,
-            &content,
-            &excluded,
-        )
-        .await
+        if let Err(error) =
+            crate::messages::side_channel::record_issue_message_side_channel_by_issue_number(
+                orch,
+                project_key,
+                number,
+                source,
+                &content,
+                exclude_job_id.as_deref(),
+            )
+            .await
         {
-            Ok(notified) => appended.notified = notified,
-            Err(error) => {
-                log::warn!("failed to record issue message side-channel notices: {error}")
-            }
+            log::warn!("failed to record issue message side-channel notices: {error}");
         }
     }
 
-    Ok(appended)
+    Ok(success_message)
 }
 
 /// Where a direct message can be sent: a node, a task beneath it, a thread's
@@ -708,10 +655,12 @@ impl DirectAddress {
                 node_id,
                 Some(task_name),
             )),
-            resource => {
-                let (project, home) = cairn_uri::thread_root(resource)?;
-                Some(Self::new(&project, 0, 0, &home.session_coordinate(), None))
-            }
+            CairnResource::Thread {
+                project,
+                name,
+                path,
+            } if path.is_empty() => Some(Self::new(project, 0, 0, name, None)),
+            _ => None,
         }
     }
 
@@ -730,17 +679,8 @@ impl DirectAddress {
     /// The short name a single-recipient reply uses: `node` or `node/task`.
     fn short_label(&self) -> String {
         match &self.task {
-            Some(task) => format!("{}/{}", self.node_label(), task),
-            None => self.node_label(),
-        }
-    }
-
-    /// The node as a reader names it: a thread session's coordinate is its
-    /// home's path, never the coordinate itself.
-    fn node_label(&self) -> String {
-        match cairn_uri::NodeAddress::new(self.number, self.exec_seq, &self.node) {
-            cairn_uri::NodeAddress::Thread { home } => home.path(),
-            cairn_uri::NodeAddress::Node { .. } => self.node.clone(),
+            Some(task) => format!("{}/{}", self.node, task),
+            None => self.node.clone(),
         }
     }
 
@@ -750,18 +690,15 @@ impl DirectAddress {
     fn addressed(&self) -> (String, String) {
         let project = self.project.as_str();
         let node = self.node.as_str();
-        if let cairn_uri::NodeAddress::Thread { home } =
-            cairn_uri::NodeAddress::new(self.number, self.exec_seq, node)
-        {
-            let name = home.path();
+        if self.is_thread() {
             match self.task.as_deref() {
                 Some(task) => (
-                    cairn_uri::build_thread_task_uri(project, &home, task),
-                    format!("no task '{task}' under thread '{name}'"),
+                    cairn_uri::build_thread_task_uri(project, node, task),
+                    format!("no task '{task}' under thread '{node}'"),
                 ),
                 None => (
-                    cairn_uri::build_thread_uri(project, &home),
-                    format!("no thread session for '{name}'"),
+                    format!("cairn://p/{project}/{node}"),
+                    format!("no thread session for '{node}'"),
                 ),
             }
         } else {
@@ -986,7 +923,17 @@ async fn resolve_recipients(
         return Ok(recipients);
     }
 
-    let sender_job = sender_job_id(orch, request).await;
+    // A team agent's run lives in its replica, so the sender's job is read
+    // from the database that owns the run.
+    let sender_job = match request.run_id.as_deref() {
+        Some(run_id) => {
+            let sender_db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
+                .await
+                .unwrap_or_else(|_| orch.db.local.clone());
+            crate::messages::side_channel::job_id_for_run(&sender_db, run_id).await
+        }
+        None => None,
+    };
     let mut failures: Vec<(String, String)> = Vec::new();
     if let Some(target) = target {
         match target {
@@ -1063,16 +1010,6 @@ async fn resolve_recipients(
         "{} of the {total} addresses cannot receive this message:\n{lines}\nNothing ran.",
         failures.len()
     ))
-}
-
-/// The sender's job, when the sender is an agent. A team agent's run lives in
-/// its replica, so it is read from the database that owns the run.
-async fn sender_job_id(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<String> {
-    let run_id = request.run_id.as_deref()?;
-    let sender_db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
-        .await
-        .unwrap_or_else(|_| orch.db.local.clone());
-    crate::messages::side_channel::job_id_for_run(&sender_db, run_id).await
 }
 
 /// A recipient ready to be written: resolved, and its own mute applied.
@@ -1177,17 +1114,15 @@ async fn record_on_issue_logs(
         if !recorded.contains(&issue) {
             recorded.push(issue);
             lines.push(
-                append_channel_record(
+                append_project_or_issue_message_inner(
                     orch,
                     MessageAuthor::Mcp(request),
                     issue.0,
                     Some(issue.1),
                     content,
                     false,
-                    None,
                 )
                 .await
-                .map(|appended| appended.summary)
                 .map_err(|error| {
                     format!(
                         "{}: not recorded on its issue's log: {error}",
@@ -1230,32 +1165,19 @@ pub async fn send_direct_message(
         send.cc,
     )
     .await?;
-    let identity = match send.mutation_key {
-        Some(key) => DirectIdentity::RemoteIntent(key),
-        None => DirectIdentity::Fresh,
-    };
     deliver_resolved_message(
         orch,
         request,
         send.content,
         send.urgency,
-        identity,
+        send.mutation_key,
         recipients,
     )
     .await
 }
 
-/// Append to a project or issue channel, and deliver an issue message to the
-/// agent that acts on it.
-///
-/// The channel row is the record: the operator's issue view and any later
-/// execution read it. An issue message is also delivered to the one agent of
-/// the issue that acts on it ([`issue_reader`]), through the delivery a node
-/// message takes ([`deliver_to_live`]), so its mutes, wait holds and wake
-/// ladder apply unchanged; the reply names that agent and what it does with the
-/// message now, or says that no agent of the issue will read it and why.
-/// Explicit cc addresses get their own direct copy. Everything is resolved
-/// before anything is written.
+/// Channel delivery stays on its existing path; only explicit cc addresses
+/// enter direct delivery. Resolve them before recording anything on the board.
 #[allow(clippy::too_many_arguments)]
 pub async fn append_channel_message(
     orch: &Orchestrator,
@@ -1272,330 +1194,46 @@ pub async fn append_channel_message(
         None => format!("cairn://p/{project}/messages"),
     };
     let recipients = resolve_recipients(orch, request, None, &channel_uri, cc).await?;
-    // Check the channel too, before any delivery or board write.
+    // Check the channel too, before any cc delivery or board write.
     let db = orch.db.for_project(project).await;
     resolve_channel_id(&db, project, number).await?;
-    let reader = match number {
-        Some(number) => {
-            Some(issue_reader(orch, request, &db, project, number, &recipients.live).await?)
-        }
-        None => None,
-    };
     if dry_run {
-        let mut preview = format!("Would append {} chars to {channel_uri}", content.len());
-        if let Some(IssueReader::Agent { recipient, .. }) = &reader {
-            preview.push_str(&format!(
-                " and deliver it ({}) to {}",
-                urgency.as_str(),
-                recipient.addressed_uri
-            ));
-        }
-        if !cc.is_empty() {
-            preview.push_str(&format!(
-                " and deliver cc ({}) to {}",
-                urgency.as_str(),
-                cc.join(", ")
-            ));
-        }
-        return Ok(preview);
+        return Ok(format!(
+            "Would append {} chars to {channel_uri} and deliver cc ({}) to {}",
+            content.len(),
+            urgency.as_str(),
+            cc.join(", ")
+        ));
     }
-    let reader_job_id = match &reader {
-        Some(IssueReader::Agent { recipient, .. }) => Some(recipient.job_id.clone()),
-        _ => None,
-    };
-    let appended = append_channel_record(
+    let summary = append_project_or_issue_message(
         orch,
         MessageAuthor::Mcp(request),
         project,
         number,
         content,
-        true,
-        reader_job_id.as_deref(),
     )
     .await?;
-    let mut reply = appended.summary.clone();
-    if let Some(reader) = reader.filter(|_| !appended.resolved) {
-        if let Some(line) = deliver_to_issue_reader(
-            orch,
-            request,
-            content,
-            urgency,
-            &appended.message_id,
-            reader,
-        )
-        .await
-        {
-            reply.push('\n');
-            reply.push_str(&line);
-        }
-        match appended.notified {
-            0 => {}
-            1 => reply.push_str(
-                "\nOne other running agent of this issue also sees it as a side-channel notice at its next tool call.",
-            ),
-            n => reply.push_str(&format!(
-                "\n{n} other running agents of this issue also see it as a side-channel notice at their next tool call."
-            )),
-        }
-    }
     if cc.is_empty() {
-        return Ok(reply);
+        return Ok(summary);
     }
-    match deliver_resolved_message(
-        orch,
-        request,
-        content,
-        urgency,
-        DirectIdentity::Fresh,
-        recipients,
-    )
-    .await
-    {
-        Ok(direct) => Ok(format!("{reply}\n{direct}")),
+    match deliver_resolved_message(orch, request, content, urgency, None, recipients).await {
+        Ok(direct) => Ok(format!("{summary}\\n{direct}")),
         Err(error) => Ok(format!(
-            "{reply}\nThe channel append applied, but cc delivery did not finish successfully: {error}\nDo not repeat the channel append. Inspect the cc recipients' /messages before retrying a direct send."
+            "{summary}\\nThe channel append applied, but cc delivery did not finish successfully: {error}\\nDo not repeat the channel append. Inspect the cc recipients' /messages before retrying a direct send."
         )),
     }
 }
 
-/// Who reads an issue-channel message beyond the channel itself, decided
-/// before anything is written.
-enum IssueReader {
-    /// The issue is resolved; the channel reply already says nobody reads it.
-    Resolved,
-    /// The agent the message is delivered to, and what makes it that agent.
-    Agent {
-        recipient: ResolvedRecipient,
-        role: &'static str,
-    },
-    /// The agent that would read it sent it.
-    Sender { uri: String },
-    /// The agent that would read it is a cc recipient, whose copy delivers it.
-    Cc { uri: String, role: &'static str },
-    /// The agent that would read it has no session yet, for the reason given.
-    NotStarted { condition: String },
-    /// No agent of the issue will read it.
-    Nobody { reason: &'static str },
-}
-
-/// The one agent an issue-channel message is delivered to.
-///
-/// That is the agent that produced the issue's current reviewable output (an
-/// open or drafted PR, or a plan or other output awaiting confirmation), the
-/// same answer the review push uses, when it can take a turn. Otherwise it is
-/// the newest top-level agent that is running, idle, held at a checkpoint, or
-/// about to start. Earlier and sibling agents are never fanned out to: whoever
-/// holds the issue's work is who acts on a message about it.
-async fn issue_reader(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    db: &LocalDb,
-    project: &str,
-    number: i32,
-    cc: &[ResolvedRecipient],
-) -> Result<IssueReader, String> {
-    if resolved_issue(db, project, number).await?.is_some() {
-        return Ok(IssueReader::Resolved);
-    }
-    let lookup_key = cairn_uri::canonical_project(project);
-    let issue_id = db
-        .query_all(
-            "SELECT i.id FROM issues i JOIN projects p ON i.project_id = p.id
-              WHERE p.key = ?1 AND i.number = ?2 LIMIT 1",
-            params![lookup_key.as_str(), number],
-            |row| row.text(0),
-        )
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("Issue {project}/{number} not found"))?;
-    let Some((job_id, role)) = issue_reader_job(db, &issue_id).await? else {
-        return Ok(IssueReader::Nobody {
-            reason: no_reader_reason(db, &issue_id).await?,
-        });
-    };
-    let uri = crate::jobs::queries::home_uri_for_job(db, &job_id)
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("the issue's agent (job {job_id}) has no address"))?;
-    if sender_job_id(orch, request).await.as_deref() == Some(job_id.as_str()) {
-        return Ok(IssueReader::Sender { uri });
-    }
-    if cc.iter().any(|recipient| recipient.job_id == job_id) {
-        return Ok(IssueReader::Cc { uri, role });
-    }
-    let address = cairn_uri::parse_uri(&uri)
-        .as_ref()
-        .and_then(DirectAddress::from_resource)
-        .ok_or_else(|| format!("{uri} is not an address a message can reach"))?;
-    Ok(
-        match resolve_recipient(orch, uri, "issue".to_string(), address).await {
-            Ok(Recipient::Live(recipient)) => IssueReader::Agent { recipient, role },
-            Ok(Recipient::IssueLog(_)) => IssueReader::Resolved,
-            Err(condition) => IssueReader::NotStarted { condition },
-        },
-    )
-}
-
-/// [`issue_reader`]'s choice of job, and the phrase naming why it is that job.
-async fn issue_reader_job(
-    db: &LocalDb,
-    issue_id: &str,
-) -> Result<Option<(String, &'static str)>, String> {
-    use crate::messages::delivery::delivery_refusal;
-    if let Some(job_id) =
-        crate::orchestrator::lifecycle::resolve_producing_job_for_issue(db, issue_id).await?
-    {
-        if delivery_refusal(db, &job_id).await?.is_none() {
-            return Ok(Some((
-                job_id,
-                "the agent that produced this issue's current reviewable output",
-            )));
-        }
-    }
-    let active = db
-        .query_all(
-            "SELECT j.id, j.status FROM jobs j
-               JOIN executions e ON e.id = j.execution_id
-              WHERE j.issue_id = ?1 AND j.parent_job_id IS NULL
-                AND j.status IN ('running', 'idle', 'blocked', 'pending')
-              ORDER BY e.seq DESC,
-                       CASE j.status WHEN 'pending' THEN 1 ELSE 0 END,
-                       j.created_at DESC, j.rowid DESC",
-            params![issue_id],
-            |row| Ok((row.text(0)?, row.text(1)?)),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    for (job_id, status) in active {
-        if delivery_refusal(db, &job_id).await?.is_some() {
-            continue;
-        }
-        let role = match status.as_str() {
-            "blocked" => "this issue's agent, held at a checkpoint awaiting approval",
-            "pending" => "this issue's next agent to start",
-            _ => "this issue's active agent",
-        };
-        return Ok(Some((job_id, role)));
-    }
-    Ok(None)
-}
-
-/// Why no agent of an open issue reads its channel messages.
-async fn no_reader_reason(db: &LocalDb, issue_id: &str) -> Result<&'static str, String> {
-    let (executions, unsettled) = db
-        .query_one(
-            "SELECT (SELECT COUNT(*) FROM executions WHERE issue_id = ?1),
-                    (SELECT COUNT(*) FROM jobs WHERE issue_id = ?1 AND parent_job_id IS NULL
-                        AND status NOT IN ('cancelled', 'failed'))",
-            params![issue_id],
-            |row| Ok((row.i64(0)?, row.i64(1)?)),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(if executions == 0 {
-        "it has no execution"
-    } else if unsettled == 0 {
-        "every agent of it was cancelled or failed"
-    } else {
-        "none of its agents is running or holds open work (an open pull request, or a plan or other output awaiting confirmation)"
-    })
-}
-
-/// Deliver an issue-channel message to its reader, and say who will read it.
-/// `None` for a resolved issue, whose channel reply already says so.
-async fn deliver_to_issue_reader(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    content: &str,
-    urgency: crate::messages::queued::DeliveryUrgency,
-    channel_message_id: &str,
-    reader: IssueReader,
-) -> Option<String> {
-    Some(match reader {
-        IssueReader::Resolved => return None,
-        IssueReader::Agent { recipient, role } => {
-            let uri = recipient.addressed_uri.clone();
-            match deliver_to_live(
-                orch,
-                request,
-                content,
-                urgency,
-                DirectIdentity::IssueChannelCopy(channel_message_id),
-                vec![recipient],
-            )
-            .await
-            {
-                Ok(delivered) => match delivered.outcomes.into_iter().next() {
-                    Some(outcome) => format!(
-                        "Delivered to {uri}, {role}. {}",
-                        recipient_outcome(outcome.wake)
-                    ),
-                    None => format!("Delivered to {uri}, {role}."),
-                },
-                Err(error) => format!(
-                    "It was not delivered to {uri}, {role}: {error}. It is recorded on the issue's channel for the operator and for any later execution."
-                ),
-            }
-        }
-        IssueReader::Sender { uri } => format!(
-            "You ({uri}) are the agent of this issue its messages are delivered to, so no other agent was sent it directly."
-        ),
-        IssueReader::Cc { uri, role } => {
-            format!("{uri}, {role}, receives it as a cc recipient.")
-        }
-        IssueReader::NotStarted { condition } => format!(
-            "No agent of this issue has started to read this: {condition} It is recorded on the issue's channel, and that agent reads it among the issue's recent messages when its first turn starts."
-        ),
-        IssueReader::Nobody { reason } => format!(
-            "No agent of this issue will read this: {reason}. It is recorded on the issue's channel for the operator and for any later execution."
-        ),
-    })
-}
-
-/// The id a direct message is stored under.
-#[derive(Clone, Copy)]
-enum DirectIdentity<'a> {
-    Fresh,
-    /// A team remote intent's id: the message id is stable, and a re-driven
-    /// intent writes nothing twice.
-    RemoteIntent(&'a str),
-    /// The copy of issue-channel message `id` delivered to the issue's agent.
-    /// Its id names the channel row, so that agent's channel catch-up skips the
-    /// row it was already handed (`orchestrator::session`).
-    IssueChannelCopy(&'a str),
-}
-
-impl DirectIdentity<'_> {
-    fn message_id(self) -> String {
-        match self {
-            Self::Fresh => uuid::Uuid::new_v4().to_string(),
-            Self::RemoteIntent(key) => format!("remote-intent-message:{key}"),
-            Self::IssueChannelCopy(id) => {
-                format!(
-                    "{}{id}",
-                    crate::orchestrator::session::ISSUE_CHANNEL_COPY_PREFIX
-                )
-            }
-        }
-    }
-
-    fn idempotent(self) -> bool {
-        matches!(self, Self::RemoteIntent(_))
-    }
-}
-
-/// Deliver one message to its resolved recipients and record it on the logs of
-/// the resolved issues it named, then say what became of each.
 async fn deliver_resolved_message(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     content: &str,
     urgency: crate::messages::queued::DeliveryUrgency,
-    identity: DirectIdentity<'_>,
+    mutation_key: Option<&str>,
     resolved: Recipients,
 ) -> Result<String, String> {
+    use crate::orchestrator::attention_push::{self, Boundary, Wake};
+
     if content.is_empty() {
         return Err("Message content cannot be empty".to_string());
     }
@@ -1604,93 +1242,19 @@ async fn deliver_resolved_message(
         issue_logs,
         adjustments,
     } = resolved;
-    if recipients.is_empty() {
+    let Some(first) = recipients.first() else {
         // Every address is on a resolved issue: the logs are the whole send.
         return record_on_issue_logs(orch, request, content, &issue_logs)
             .await
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .map(|lines| cairn_common::adjustment::with_summary(lines.join("\n"), &adjustments));
-    }
-    let delivered = deliver_to_live(orch, request, content, urgency, identity, recipients).await?;
-
-    let logged = record_on_issue_logs(orch, request, content, &issue_logs).await;
-    let with_logs = |mut reply: String| {
-        for line in &logged {
-            reply.push('\n');
-            reply.push_str(match line {
-                Ok(line) | Err(line) => line,
-            });
-        }
-        cairn_common::adjustment::with_summary(reply, &adjustments)
-    };
-    if delivered.outcomes.len() == 1 {
-        let outcome = delivered
-            .outcomes
-            .into_iter()
-            .next()
-            .expect("one recipient");
-        return Ok(with_logs(direct_message_reply(
-            &outcome.address.short_label(),
-            outcome.wake,
-        )));
-    }
-    let names = delivered
-        .outcomes
-        .iter()
-        .map(|outcome| outcome.addressed_uri.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut reply = format!(
-        "Sent direct message {} to {names}.",
-        message_uri(&delivered.project_key, delivered.message_number)
-    );
-    for outcome in delivered.outcomes {
-        reply.push_str(&format!(
-            "\n- {}: {}",
-            outcome.addressed_uri,
-            recipient_outcome(outcome.wake)
-        ));
-    }
-    Ok(with_logs(reply))
-}
-
-/// One send's live recipients, delivered.
-struct Delivered {
-    project_key: String,
-    message_number: u64,
-    outcomes: Vec<DeliveredTo>,
-}
-
-/// What became of one live recipient's copy by the time the reply was due.
-struct DeliveredTo {
-    address: DirectAddress,
-    addressed_uri: String,
-    wake: RecipientWake,
-}
-
-/// The one delivery of a direct message, whatever address the sender used: a
-/// node's `/messages`, a cc line, or an issue channel's agent. Each
-/// recipient's own mute decides its wake; the message row, one recipient row
-/// each, and one `direct:{id}` push each are written in one transaction; and
-/// recipients whose wake still wakes an idle agent are nudged after commit.
-async fn deliver_to_live(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    content: &str,
-    urgency: crate::messages::queued::DeliveryUrgency,
-    identity: DirectIdentity<'_>,
-    recipients: Vec<ResolvedRecipient>,
-) -> Result<Delivered, String> {
-    use crate::orchestrator::attention_push::{self, Boundary, Wake};
-
-    let Some(first) = recipients.first() else {
-        return Err("a direct message needs a recipient".to_string());
     };
     let project_key = first.address.project.clone();
     let project_key = project_key.as_str();
     let owning_db = first.db.clone();
 
+    let original_content = content;
     let content =
         crate::durable_content::normalize_text(orch, request, project_key, content).await?;
     let (sender_run_id, sender_name) = sender_context(&orch.db.local, request).await?;
@@ -1721,7 +1285,9 @@ async fn deliver_to_live(
         planned.push(PlannedRecipient { recipient, wake });
     }
 
-    let message_id = identity.message_id();
+    let message_id = mutation_key
+        .map(|key| format!("remote-intent-message:{key}"))
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let direct = cairn_attention::direct::NewDirect {
         cause: crate::models::WakeCause::Addressed,
         id: message_id.clone(),
@@ -1750,7 +1316,7 @@ async fn deliver_to_live(
             )
         })
         .collect();
-    let idempotent = identity.idempotent();
+    let idempotent = mutation_key.is_some();
     owning_db
         .write(|conn| {
             let direct = direct.clone();
@@ -1831,11 +1397,9 @@ async fn deliver_to_live(
     // node's issue a passive catch-up push (CAIRN-1894, CAIRN-3342): the watcher
     // is the one participant who would otherwise never see the operator intervene.
     // A sender with a run is an agent, and agent traffic inside a child is the
-    // child's own business. External run-less callers are stamped at the
-    // bearer boundary and excluded here, as they are from the user mute source
-    // above. In-process operator messages may still have no origin; requiring
-    // the channels-only desktop stamp would drop their watcher catch-ups.
-    if sender_run_id.is_none() && !request.speaks_for_no_run() {
+    // child's own business. A sender without a run is the operator (an external
+    // CLI/MCP session or a remote intent; see `sender_context`).
+    if sender_run_id.is_none() {
         for plan in &planned {
             let addressed_uri = &plan.recipient.addressed_uri;
             match crate::orchestrator::attention_delivery::create_catchup_pushes_for_watchers(
@@ -1903,7 +1467,7 @@ async fn deliver_to_live(
         })
         .collect();
     let reply_due = tokio::time::Instant::now() + WAKE_REPLY_BOUND;
-    let mut outcomes: Vec<DeliveredTo> = Vec::with_capacity(planned.len());
+    let mut outcomes: Vec<(String, RecipientWake)> = Vec::with_capacity(planned.len());
     for (plan, wake) in planned.iter().zip(wakes) {
         let wake = match wake {
             // A wake below the one asked for is a mute; a sender who asked
@@ -1927,17 +1491,37 @@ async fn deliver_to_live(
                 }
             },
         };
-        outcomes.push(DeliveredTo {
-            address: plan.recipient.address.clone(),
-            addressed_uri: plan.recipient.addressed_uri.clone(),
-            wake,
-        });
+        outcomes.push((plan.recipient.addressed_uri.clone(), wake));
     }
-    Ok(Delivered {
-        project_key: project_key.to_string(),
-        message_number,
-        outcomes,
-    })
+
+    let logged = record_on_issue_logs(orch, request, original_content, &issue_logs).await;
+    let with_logs = |mut reply: String| {
+        for line in &logged {
+            reply.push('\n');
+            reply.push_str(match line {
+                Ok(line) | Err(line) => line,
+            });
+        }
+        cairn_common::adjustment::with_summary(reply, &adjustments)
+    };
+    if planned.len() == 1 {
+        let label = planned[0].recipient.address.short_label();
+        let (_, wake) = outcomes.into_iter().next().expect("one recipient");
+        return Ok(with_logs(direct_message_reply(&label, wake)));
+    }
+    let names = planned
+        .iter()
+        .map(|plan| plan.recipient.addressed_uri.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut reply = format!(
+        "Sent direct message {} to {names}.",
+        message_uri(project_key, message_number)
+    );
+    for (addressed_uri, wake) in outcomes {
+        reply.push_str(&format!("\n- {addressed_uri}: {}", recipient_outcome(wake)));
+    }
+    Ok(with_logs(reply))
 }
 
 /// How long a direct message's reply waits on its recipients' wakes. Every
@@ -1996,11 +1580,7 @@ fn recipient_outcome(wake: RecipientWake) -> String {
         Ok(NudgeOutcome::Interrupted) => {
             "Its turn was interrupted and it is resuming with your message.".to_string()
         }
-        Ok(NudgeOutcome::Steered {
-            calls,
-            detached,
-            kept,
-        }) if !detached.is_empty() => {
+        Ok(NudgeOutcome::Steered { calls, detached }) if !detached.is_empty() => {
             let batches = detached
                 .iter()
                 .map(|batch| format!("`{batch}`"))
@@ -2008,17 +1588,11 @@ fn recipient_outcome(wake: RecipientWake) -> String {
                 .join(", ");
             let mut outcome = format!(
                 "It was in the middle of a `run` call, which was answered early with its batch's \
-                 handle ({batches}) so your message reaches it now. The batch carries on where it \
-                 was, queued or running, and nothing was cancelled; its result reaches the \
-                 recipient as a notice when it settles."
+                 handle ({batches}) so your message reaches it now. The batch keeps running and \
+                 nothing was cancelled; its result reaches the recipient as a notice when it \
+                 settles."
             );
-            if !kept.is_empty() {
-                outcome.push_str(&format!(
-                    " It is also in {}; it reads your message once that returns. If it never \
-                     returns, stop the node with action:\"stop\".",
-                    describe_unsteered(&kept)
-                ));
-            } else if calls.len() > detached.len() {
+            if calls.len() > detached.len() {
                 outcome.push_str(&format!(
                     " It also has other calls open ({}), and it reads your message once those \
                      return. If they never return, stop the node with action:\"stop\".",
@@ -2029,12 +1603,6 @@ fn recipient_outcome(wake: RecipientWake) -> String {
             }
             outcome
         }
-        Ok(NudgeOutcome::Steered { kept, .. }) if !kept.is_empty() => format!(
-            "It is in {}. It reads your message when that call returns, and nothing it has \
-             running was cancelled. If that is longer than you can wait, stop the node with \
-             action:\"stop\".",
-            describe_unsteered(&kept)
-        ),
         Ok(NudgeOutcome::Steered { calls, .. }) if calls.is_empty() => {
             "It is in the middle of its own work; it reads your message at its next tool \
              boundary, and nothing it has running was cancelled. If it never gets there, \
@@ -2060,52 +1628,5 @@ fn recipient_outcome(wake: RecipientWake) -> String {
         Ok(NudgeOutcome::Declined(reason)) => {
             format!("It was not woken: {reason}; the message stays queued.")
         }
-    }
-}
-
-/// The open `run` calls an escalation could not answer early, as one clause.
-fn describe_unsteered(kept: &[crate::messages::delivery::UnsteeredCall]) -> String {
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    kept.iter()
-        .map(|call| call.describe(now_ms))
-        .collect::<Vec<_>>()
-        .join(", and ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::messages::delivery::{NudgeOutcome, UnsteeredCall};
-
-    /// When an escalation reaches nothing, the sender learns which call holds
-    /// the message, why it was not answered early, and how long it has run,
-    /// rather than only that the message waits for the call.
-    #[test]
-    fn an_escalation_that_steers_nothing_names_the_call_its_reason_and_its_age() {
-        let since_ms = chrono::Utc::now().timestamp_millis() - 50 * 60_000;
-        let reply = recipient_outcome(RecipientWake::Settled(Ok(NudgeOutcome::Steered {
-            calls: vec!["run".into()],
-            detached: Vec::new(),
-            kept: vec![UnsteeredCall {
-                label: "slow review".into(),
-                why: "its batch runs inside Cairn on the runner".into(),
-                queued: false,
-                since_ms,
-            }],
-        })));
-        assert!(
-            reply.starts_with(
-                "It is in a `run` call (`slow review`) whose batch has been running for 50m "
-            ),
-            "{reply}"
-        );
-        assert!(
-            reply.contains(
-                "which was not answered early because its batch runs inside Cairn on the runner. \
-                 It reads your message when that call returns"
-            ),
-            "{reply}"
-        );
-        assert!(reply.contains("action:\"stop\""), "{reply}");
     }
 }

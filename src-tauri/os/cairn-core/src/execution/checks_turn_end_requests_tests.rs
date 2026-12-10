@@ -79,7 +79,6 @@ fn passed_batch(request: &CellRequest, header: &str, generation: u64) -> CellOut
         stop: None,
         build_jobs: None,
         unrecorded_cache_checkpoint: None,
-        profile_refusal: None,
         build_job_processes: None,
         operator_environment: None,
     };
@@ -230,7 +229,6 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
         )
         .await
         .unwrap();
-    crate::projects::library_trust::trust_for_test(&local, "proj").await;
     local
         .execute_script(
             "INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
@@ -249,7 +247,6 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
         config_dir.clone(),
         crate::resource_support::testing::port(),
     )
-    .fixture_compute_budgets()
     .jj_binary_path(bin.clone())
     .build();
 

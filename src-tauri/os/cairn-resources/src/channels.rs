@@ -273,23 +273,15 @@ pub enum ChannelReader {
 impl ChannelReader {
     pub fn from_home(home: &str, job_id: &str) -> Result<Self, String> {
         let canonical = |project: &str| cairn_uri::canonical_project(project);
-        let parsed = parse_uri(home);
-        // A thread's home or anything beneath it reads as that thread: a
-        // child as itself, never as its parent.
-        if let Some((project, thread_home, _)) =
-            parsed.as_ref().and_then(cairn_uri::thread_home_path)
-        {
-            return Ok(Self::Thread {
+        match parse_uri(home) {
+            Some(CairnResource::Thread { project, name, .. }) => Ok(Self::Thread {
                 home: home.to_string(),
                 job_id: job_id.to_string(),
                 thread: cairn_uri::canonicalize_uri_identity(&cairn_uri::build_thread_uri(
-                    &project,
-                    &thread_home,
+                    &project, &name,
                 )),
                 project: canonical(&project),
-            });
-        }
-        match parsed {
+            }),
             Some(
                 CairnResource::Node {
                     project, number, ..
@@ -648,14 +640,16 @@ pub async fn render_channels(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     params: &[QueryParam],
-) -> Result<String, String> {
-    channel_reader(orch, request).await?;
+) -> String {
+    if let Err(refusal) = channel_reader(orch, request).await {
+        return refusal;
+    }
     if let Some(param) = params.first() {
-        return Err(format!(
+        return format!(
             "Unsupported query parameter '{}' for {}",
             param.key,
             label::CHANNELS_URI
-        ));
+        );
     }
     let mut out = String::from(
         "# Channels\n\nThe channel providers: the in-app channel and the external transports. Each transport lists the conversations you can reach at its link; read a conversation for its messages and its send. The purpose line says which messages to the operator belong on it (cairn://operator).\n",
@@ -680,7 +674,7 @@ pub async fn render_channels(
         ));
     }
     out.push_str(&unaddressed_text_section(orch).await);
-    Ok(out)
+    out
 }
 
 /// How the operator sets the default project.
@@ -959,7 +953,7 @@ pub async fn operator_read(orch: &Orchestrator, target: &str) -> Result<String, 
     let (resource, params) = channels_target(target)?;
     let request = operator_request("read_batch");
     let limits = ReadLimits::for_request(&request);
-    match resource {
+    Ok(match resource {
         CairnResource::Channels => render_channels(orch, &request, &params).await,
         CairnResource::ChannelsProvider { provider } => {
             render_provider(orch, &request, &provider, &params, limits).await
@@ -977,7 +971,7 @@ pub async fn operator_read(orch: &Orchestrator, target: &str) -> Result<String, 
             crate::operator::render_message(orch, &request, &id).await
         }
         _ => unreachable!("channels_target admits only the channels tree and the operator"),
-    }
+    })
 }
 
 /// The verified desktop operator writing under `cairn://channels`, through the
@@ -1049,9 +1043,14 @@ pub async fn render_provider(
     provider: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> Result<String, String> {
-    let reader = channel_reader(orch, request).await?;
-    provider_listing(orch, &reader, provider, params, limits).await
+) -> String {
+    let listing = match channel_reader(orch, request).await {
+        Ok(reader) => provider_listing(orch, &reader, provider, params, limits).await,
+        Err(refusal) => Err(refusal),
+    };
+    match listing {
+        Ok(body) | Err(body) => body,
+    }
 }
 
 async fn provider_listing(
@@ -1162,9 +1161,14 @@ pub async fn render_conversation(
     path: &[String],
     params: &[QueryParam],
     limits: ReadLimits,
-) -> Result<String, String> {
-    let reader = channel_reader(orch, request).await?;
-    conversation_view(orch, &reader, provider, path, params, limits).await
+) -> String {
+    let view = match channel_reader(orch, request).await {
+        Ok(reader) => conversation_view(orch, &reader, provider, path, params, limits).await,
+        Err(refusal) => Err(refusal),
+    };
+    match view {
+        Ok(body) | Err(body) => body,
+    }
 }
 
 /// A conversation URI resolved, with the rows the reader reaches it through.
@@ -2211,11 +2215,11 @@ mod tests {
                 limits,
             )
             .await;
-            for refusal in [root, listing, history] {
-                let refusal = refusal.unwrap_err();
+            for body in [root, listing, history] {
                 assert!(
-                    refusal.starts_with("Refused: this request speaks for no run"),
-                    "{refusal}"
+                    body.starts_with("Refused: this request speaks for no run")
+                        && !body.contains("#ambient"),
+                    "{body}"
                 );
             }
         }
@@ -2525,7 +2529,7 @@ mod tests {
     async fn the_root_names_the_general_thread_unaddressed_text_reaches() {
         let orch = conversation_orchestrator().await;
         let request = operator_request("read_batch");
-        let closed = render_channels(&orch, &request, &[]).await.unwrap();
+        let closed = render_channels(&orch, &request, &[]).await;
         assert!(
             closed.contains("## Unaddressed text")
                 && closed.contains("reply-to wins")
@@ -2542,7 +2546,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let open = render_channels(&orch, &request, &[]).await.unwrap();
+        let open = render_channels(&orch, &request, &[]).await;
         assert!(
             open.contains(
                 "- general thread: cairn://p/prj/general (default project: prj, oldest project)"

@@ -32,34 +32,6 @@ pub const PACK_SCRATCH_DIR: &str = "pack-scratch";
 pub const DEPENDENCY_CATALOG_DIR: &str = "dependency-catalog";
 /// The tool cache's directory under the build root.
 pub const TOOL_CACHE_DIR: &str = "tool-cache";
-/// The inference directory under the build root: everything the inference
-/// deployments this executor heads write on it. One directory per deployment
-/// for the scripts the executor runs and what they said (`cairn-exec`'s
-/// `deployment`), and the rendered scripts' own [`INFERENCE_RUN_DIR`],
-/// [`INFERENCE_ARTIFACTS_DIR`] and [`INFERENCE_SOURCES_DIR`] (`cairn-inference`'s
-/// `render`). Model weights are not here: they live in the account's Hugging
-/// Face cache.
-pub const INFERENCE_DIR: &str = "inference";
-/// The variable every deployment script is run with, naming
-/// [`ExecutorPaths::inference_dir`]. The scripts are rendered orch-side, so
-/// this is the only way they learn where the executor keeps its state;
-/// `cairn-inference` spells the same name.
-pub const INFERENCE_DIR_ENV: &str = "CAIRN_INFERENCE_DIR";
-/// Native servers' pid files, logs and per-server state, by server name.
-pub const INFERENCE_RUN_DIR: &str = "run";
-/// Native runtimes made runnable, one directory per artifact hash.
-pub const INFERENCE_ARTIFACTS_DIR: &str = "artifacts";
-/// Pinned source checkouts container ranks mount, one per commit.
-pub const INFERENCE_SOURCES_DIR: &str = "sources";
-
-/// Where scripts rendered before [`INFERENCE_DIR_ENV`] kept their state, and
-/// where a peer reached over ssh (which the head's environment never reaches)
-/// still does: `~/.cairn/inference` under the user's home directory, whatever
-/// the executor's own home is.
-pub fn user_inference_dir(user_home: &Path) -> PathBuf {
-    user_home.join(".cairn").join(INFERENCE_DIR)
-}
-
 /// The environment variable naming the tool cache to the processes an executor
 /// runs. The confined cell's policy grants exactly the directory it names (see
 /// `cairn_sandbox::default_writable_extra`).
@@ -497,13 +469,6 @@ impl ExecutorPaths {
         self.build_root.join(TOOL_CACHE_DIR)
     }
 
-    /// See [`INFERENCE_DIR`]. On the build root: a stopped server's state
-    /// (an oMLX server's on-disk cache, a native runtime) is regenerable and
-    /// can run to hundreds of gigabytes.
-    pub fn inference_dir(&self) -> PathBuf {
-        self.build_root.join(INFERENCE_DIR)
-    }
-
     /// The build root's [`SCRATCH_TREES_DIR`]: where node scratch replicas
     /// live, beside the scratch of the build root's cells.
     pub fn scratch_trees(&self) -> PathBuf {
@@ -604,10 +569,6 @@ mod tests {
             vec![PathBuf::from("/Users/u/.cairn/tmp")]
         );
         assert_eq!(paths.cache_home(), Some(Path::new("/Users/u")));
-        assert_eq!(
-            paths.inference_dir(),
-            Path::new("/Users/u/.cairn/inference")
-        );
     }
 
     #[test]
@@ -632,10 +593,6 @@ mod tests {
         assert_eq!(
             paths.tool_cache(),
             Path::new("/Volumes/Builds/cairn/tool-cache")
-        );
-        assert_eq!(
-            paths.inference_dir(),
-            Path::new("/Volumes/Builds/cairn/inference")
         );
         assert_eq!(
             paths.cache_home(),

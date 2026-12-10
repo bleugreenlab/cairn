@@ -644,7 +644,7 @@ const SITES: &[Site] = &[
     },
     Site {
         file: "cairn-core/src/mcp/handlers/run/detached.rs",
-        function: "insert_converted_as",
+        function: "insert_converted",
         noted: Noted::Here,
     },
     Site {
@@ -663,7 +663,7 @@ const SITES: &[Site] = &[
     },
     Site {
         file: "cairn-core/src/execution/jobs/persistence.rs",
-        function: "insert_run_conn",
+        function: "insert_run",
         noted: Noted::Here,
     },
     Site {

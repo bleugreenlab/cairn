@@ -1343,7 +1343,7 @@ pub(super) fn create_initial_turn(
     Ok(())
 }
 
-pub(super) async fn create_successor_turn_conn(
+async fn create_successor_turn_conn(
     conn: &crate::storage::TrackedConnection,
     turn_id: &str,
     session_id: &str,
@@ -1386,7 +1386,6 @@ pub(crate) fn create_followup_turn(
     session_id: &str,
     job_id: &str,
     supersede_pending_retry: bool,
-    start_reason: TurnStartReason,
 ) -> Result<String, String> {
     let (db, turn_id, created) = run_db({
         let dbs = orch.db.clone();
@@ -1400,9 +1399,9 @@ pub(crate) fn create_followup_turn(
                 .write(|conn| {
                     let session_id = session_id.clone();
                     let job_id = job_id.clone();
-                    let start_reason = start_reason.clone();
                     Box::pin(async move {
                         let head_turn = get_head_turn_conn(conn, &job_id).await?;
+                        let start_reason = TurnStartReason::FollowUp;
                         let new_turn_id = ids::mint_child(&job_id);
                         if let Some(head) = head_turn {
                             if head.state == TurnState::Pending {

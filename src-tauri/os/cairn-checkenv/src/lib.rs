@@ -2,11 +2,8 @@
 //!
 //! Its source-sensitive build identity lives above the shared protocol and
 //! storage crates, so a workload implementation edit cannot invalidate them.
-//! The identity itself is computed in `cairn-build-id`, which only binary
-//! packages link, and installed here at startup: no library compiles against
-//! it. The walk and hash it computes live in [`source_identity`].
-
-pub mod source_identity;
+//! The identity itself is computed in `cairn-build-id`, which only binaries
+//! link, and installed here at startup: no library compiles against it.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -48,11 +45,9 @@ const UNRECORDED: &str = "unrecorded";
 static IMPLEMENTATION_IDENTITY: OnceLock<&'static str> = OnceLock::new();
 
 /// Install this process's source-sensitive implementation identity. Binaries
-/// call it through `cairn_build_id::install()`, first in `main`; examples
-/// through [`install_checkout_identity`].
+/// call it through `cairn_build_id::install()`, first in `main`.
 ///
-/// The value must be `cairn_build_id::IMPLEMENTATION_ID` or the same hash
-/// computed over the same tree, never a literal: that
+/// The value must be `cairn_build_id::IMPLEMENTATION_ID`, never a literal: that
 /// is what keeps it equal in every runner and executor built from the same
 /// workspace source, and different in any two builds that are not, which is
 /// what lets verdict reuse and the runner build id compare it across
@@ -64,32 +59,6 @@ pub fn set_implementation_identity(identity: &'static str) {
         installed, identity,
         "a second, different check implementation identity was installed"
     );
-}
-
-/// Install the identity of the source checkout containing `manifest_dir`,
-/// computed now: the nearest ancestor holding `Cargo.lock` is the workspace
-/// walked, exactly as `cairn-build-id`'s build script walks it.
-///
-/// For examples, which run from the checkout they were just built from and so
-/// report the identity a binary built from that tree would. They cannot link
-/// `cairn-build-id`: an example takes its package's dev-dependencies, and a
-/// dev-dependency reaches every test target of that package, so the library's
-/// tests would recompile on every edit in the workspace.
-pub fn install_checkout_identity(manifest_dir: impl AsRef<Path>) {
-    let manifest_dir = manifest_dir.as_ref();
-    let workspace = manifest_dir
-        .ancestors()
-        .find(|directory| directory.join("Cargo.lock").is_file())
-        .unwrap_or_else(|| {
-            panic!(
-                "no Cargo.lock at or above {}: not run from a checkout",
-                manifest_dir.display()
-            )
-        });
-    let identity = source_identity::source_inputs(workspace)
-        .and_then(|inputs| source_identity::source_identity(workspace, &inputs))
-        .unwrap_or_else(|error| panic!("{error}"));
-    set_implementation_identity(Box::leak(identity.into_boxed_str()));
 }
 
 /// The identity [`set_implementation_identity`] installed.

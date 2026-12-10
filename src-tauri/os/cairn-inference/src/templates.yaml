@@ -18,10 +18,6 @@
 # from family and runtime when the profile is rendered (`render.rs`): NVIDIA
 # through the container runtime's GPU support, AMD through its device nodes.
 #
-# Every server listens on `{host}`, the machine's own address as the orch
-# reaches it, never on every interface: on Linux before the fix for
-# CVE-2026-143532 a local process can take such a port over (render.rs).
-#
 # No template names an API key. Cairn mints one per deployment and the
 # renderer hands it to the server in the variable the server reads
 # (`Server::api_key_env`): vLLM's VLLM_API_KEY, llama.cpp's LLAMA_API_KEY,
@@ -41,7 +37,7 @@
   runtime: cuda
   arch: aarch64
   formats: [safetensors]
-  command: [vllm, serve, "{model}", --revision, "{revision}", --served-model-name, "{servedName}", --host, "{host}", --port, "{port}"]
+  command: [vllm, serve, "{model}", --revision, "{revision}", --served-model-name, "{servedName}", --host, 0.0.0.0, --port, "{port}"]
 
 # vLLM on x86_64 NVIDIA cards: the upstream release image.
 - id: vllm-openai
@@ -50,7 +46,7 @@
   runtime: cuda
   arch: x86_64
   formats: [safetensors]
-  command: [vllm, serve, "{model}", --revision, "{revision}", --served-model-name, "{servedName}", --host, "{host}", --port, "{port}"]
+  command: [vllm, serve, "{model}", --revision, "{revision}", --served-model-name, "{servedName}", --host, 0.0.0.0, --port, "{port}"]
 
 # llama.cpp's server on NVIDIA, for GGUF weights.
 - id: llamacpp-cuda
@@ -58,7 +54,7 @@
   family: nvidia
   runtime: cuda
   formats: [gguf]
-  command: [/app/llama-server, -m, "{weights}", --alias, "{servedName}", --host, "{host}", --port, "{port}", -ngl, "999"]
+  command: [/app/llama-server, -m, "{weights}", --alias, "{servedName}", --host, 0.0.0.0, --port, "{port}", -ngl, "999"]
 
 # llama.cpp's server on AMD through Vulkan, for GGUF weights.
 - id: llamacpp-vulkan
@@ -66,7 +62,7 @@
   family: amd
   runtime: vulkan
   formats: [gguf]
-  command: [/app/llama-server, -m, "{weights}", --alias, "{servedName}", --host, "{host}", --port, "{port}", -ngl, "999"]
+  command: [/app/llama-server, -m, "{weights}", --alias, "{servedName}", --host, 0.0.0.0, --port, "{port}", -ngl, "999"]
 
 # llama.cpp's server on AMD through ROCm (HIP), for GGUF weights: upstream's
 # server-rocm image, built by its .devops/rocm.Dockerfile. amd64 only.
@@ -76,7 +72,7 @@
   runtime: rocm
   arch: x86_64
   formats: [gguf]
-  command: [/app/llama-server, -m, "{weights}", --alias, "{servedName}", --host, "{host}", --port, "{port}", -ngl, "999"]
+  command: [/app/llama-server, -m, "{weights}", --alias, "{servedName}", --host, 0.0.0.0, --port, "{port}", -ngl, "999"]
   notes: >-
     Upstream's ROCm 7.2.1 build compiles gfx908, gfx90a, gfx942, gfx1030,
     gfx1100-gfx1102, gfx1150, gfx1151 (Strix Halo, Radeon 8060S), gfx1200 and
@@ -93,7 +89,7 @@
   runtime: rocm
   arch: x86_64
   formats: [safetensors]
-  command: [vllm, serve, "{model}", --revision, "{revision}", --served-model-name, "{servedName}", --host, "{host}", --port, "{port}"]
+  command: [vllm, serve, "{model}", --revision, "{revision}", --served-model-name, "{servedName}", --host, 0.0.0.0, --port, "{port}"]
   notes: >-
     The image's PyTorch is built for gfx90a, gfx942, gfx950, gfx1100, gfx1101,
     gfx1150, gfx1151 (Strix Halo), gfx1200 and gfx1201; its AITER kernels for
@@ -122,7 +118,7 @@
   runtime: metal
   arch: aarch64
   formats: [mlx]
-  args: [serve, --host, "{host}", --port, "{port}", --headless]
+  args: [serve, --host, 0.0.0.0, --port, "{port}", --headless]
   notes: >-
     The default engine on Apple silicon (tenet 1480): draft on it unless it
     cannot serve the model. Beside chat and text completions it serves
@@ -183,7 +179,7 @@
   runtime: metal
   arch: aarch64
   formats: [gguf]
-  args: [-m, "{weights}", --alias, "{servedName}", --host, "{host}", --port, "{port}", -ngl, "999"]
+  args: [-m, "{weights}", --alias, "{servedName}", --host, 0.0.0.0, --port, "{port}", -ngl, "999"]
   notes: >-
     On Apple silicon this is for a model oMLX cannot serve, such as one
     published only as GGUF; oMLX (omlx-metal) is the default there, images
@@ -191,9 +187,9 @@
     its projector, which the template wires as --mmproj. Metal lets the GPU
     wire about 84% of the machine's memory on macOS 26 (a 128 GiB M4 Max
     reports 110100 MiB to `llama-server --list-devices`); a model past that
-    fails to load rather than paging. The server listens on the machine's
-    own address as the executor's account, so if macOS's application
-    firewall is on it must allow llama-server once.
+    fails to load rather than paging. The server listens on every interface
+    as the executor's account, so if macOS's application firewall is on it
+    must allow llama-server once.
 
 # MLX on Apple silicon: mlx-lm's server, for the MLX quantizations
 # mlx-community publishes. The mlx-lm wheel from PyPI, installed by Cairn's uv
@@ -205,7 +201,7 @@
   runtime: metal
   arch: aarch64
   formats: [mlx]
-  args: [--model, "{snapshot}", --host, "{host}", --port, "{port}"]
+  args: [--model, "{snapshot}", --host, 0.0.0.0, --port, "{port}"]
   notes: >-
     On Apple silicon this is for an MLX model oMLX cannot serve; oMLX
     (omlx-metal) reads the same weights and is the default (tenet 1480).

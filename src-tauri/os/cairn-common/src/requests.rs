@@ -3,35 +3,22 @@ use crate::authorization::ActBinding;
 use crate::identity::{AppearanceSnapshot, PrincipalRef};
 use serde::{Deserialize, Serialize};
 
-pub mod materiality;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestKind {
     Rebuild,
     LiftDrain,
     FencedCommand,
-    /// The operator supplies a named secret on the card, typed or read from a
-    /// host file by the desktop, and binds it to one consumer. Answered by its
-    /// own supply path, never the generic accept: the generic path persists
-    /// its payload immutably, and a value must reach no persisted record.
-    SecretSlot,
 }
 impl RequestKind {
     /// Every kind, in the order the affordance lists them.
-    pub const ALL: [RequestKind; 4] = [
-        Self::Rebuild,
-        Self::LiftDrain,
-        Self::FencedCommand,
-        Self::SecretSlot,
-    ];
+    pub const ALL: [RequestKind; 3] = [Self::Rebuild, Self::LiftDrain, Self::FencedCommand];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Rebuild => "rebuild",
             Self::LiftDrain => "lift_drain",
             Self::FencedCommand => "fenced_command",
-            Self::SecretSlot => "secret_slot",
         }
     }
 
@@ -41,7 +28,7 @@ impl RequestKind {
     pub const fn acceptance_policy(self) -> AcceptancePolicy {
         match self {
             Self::Rebuild | Self::LiftDrain => AcceptancePolicy::OperatorCredential,
-            Self::FencedCommand | Self::SecretSlot => AcceptancePolicy::LocalUserVerification,
+            Self::FencedCommand => AcceptancePolicy::LocalUserVerification,
         }
     }
 }
@@ -127,18 +114,7 @@ pub struct RequestContribution {
     pub origin_uri: String,
     pub run_id: String,
     pub principal: PrincipalRef,
-    /// The filing run's own home (its node, task, or thread): where this
-    /// contribution's outcome wakes the filer.
     pub wake_destination: String,
-    /// The owning thread, or the issue when it has none. Told passively when
-    /// the request is filed and when it settles, and woken in the filer's
-    /// place when the filer is gone by then.
-    #[serde(default)]
-    pub owner_uri: String,
-    /// The filer's call holds for the outcome (a waiting filing), so the
-    /// outcome reaches it as that call's result and never as a separate wake.
-    #[serde(default)]
-    pub answered_by_call: bool,
     pub rationale: String,
     pub waiting: Vec<String>,
     pub requirements: RequestRequirements,
@@ -155,11 +131,6 @@ pub struct RequestFacts {
     pub revision: i64,
     pub observed_at: i64,
     pub document: serde_json::Value,
-    /// Why the request cannot be accepted as of this version, and what would
-    /// make it acceptable again. An unavailable version keeps the last
-    /// available document, so the card still shows the act.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unavailable: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -196,20 +167,6 @@ pub struct FencedCommandTarget {
     /// batch ceiling.
     #[serde(default)]
     pub timeout: Option<u64>,
-    /// `"none"` to run with no sandbox profile at all, for a tool that refuses
-    /// inside any (Apple's `log`, `ps`, `sudo`, `tccutil`). Omitted, the act
-    /// runs under the operator credential floor, and Cairn reruns it once with
-    /// none when its output shows such a refusal.
-    #[serde(default)]
-    pub sandbox: Option<FencedCommandSandbox>,
-}
-
-/// How a run request asks to be confined, when it asks for anything but the
-/// default credential floor. One value: no profile at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FencedCommandSandbox {
-    #[serde(rename = "none")]
-    Unsandboxed,
 }
 
 /// What an agent supplies to ask for a project-declared approved command
@@ -310,22 +267,12 @@ pub struct FencedCommandAct {
     /// when absent, so a raw act encodes byte-for-byte as it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration: Option<DeclaredAct>,
-    /// Present when the filing asked to run with no sandbox. Omitted when
-    /// absent, so a floored act encodes byte-for-byte as it did, and the
-    /// choice is part of what an acceptance binds and what coalesces.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox: Option<FencedCommandSandbox>,
 }
 
 /// The executor's credential floor as measured when the operator accepted.
 /// Containment is measured at executor start and replayed, so the act is bound
-/// to this exact measurement and connection. At the press the server may bind
-/// the measurement standing then in place of the one the card showed, since
-/// none of these fields is printed and the verdict is unchanged
-/// (`materiality`). After acceptance any of them moving before the claim is a
-/// fresh acceptance, never a silent retarget, within one runner boot. Across
-/// a restart that interrupted an act no machine was sent, the runner re-binds
-/// it by a recorded carry (`CarriedFrom`, `rebound`), never silently at claim.
+/// to this exact measurement and connection: any of these moving before the
+/// claim is a fresh acceptance, never a silent retarget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutorFloorWitness {
@@ -342,10 +289,11 @@ pub struct ExecutorFloorWitness {
 pub struct FencedCommandAcceptance {
     pub act: FencedCommandAct,
     pub witness: ExecutorFloorWitness,
-    /// The head of the requesting node's `$TMPDIR` scratch at the press, or
-    /// `None` when that node has none or it is empty. The act brings the
-    /// scratch current and runs whatever it holds, which the card cannot show,
-    /// so a change after acceptance refuses before anything runs.
+    /// The head of the requesting node's `$TMPDIR` scratch when the card's
+    /// facts were read, or `None` when that node has none or it is empty. The
+    /// act brings the scratch current and runs whatever it holds, which the
+    /// card cannot show, so a change after acceptance refuses before anything
+    /// runs.
     #[serde(default)]
     pub scratch_head: Option<String>,
 }
@@ -382,6 +330,8 @@ impl ActorFacts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FencedCommandFacts {
+    /// The requesting node's `$TMPDIR` scratch, when it has one.
+    pub scratch: Option<FencedCommandScratchFacts>,
     pub executor: FencedCommandExecutorFacts,
     pub commit: FencedCommandCommitFacts,
     /// Repository-relative; empty for the repository root.
@@ -397,14 +347,18 @@ pub struct FencedCommandFacts {
     pub sandbox: Option<crate::wire_vocabulary::ProcessSandboxMode>,
     pub timeout_ms: u64,
     pub node: String,
-    /// What a declared command does and can reach, in the operator's words.
-    /// Absent on a raw command. Facts stored before it was dropped from raw
-    /// cards still carry a sentence here, which the card does not show.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub consequence: Option<String>,
+    /// What the act can reach, in the operator's words.
+    pub consequence: String,
     /// The declared command this card is, when it is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration: Option<DeclaredAct>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FencedCommandScratchFacts {
+    pub head: Option<String>,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -483,33 +437,6 @@ pub struct FencedCommandReport {
     /// The default branch's tip the landed commit was sealed on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
-    /// The floored first attempt, when its output showed a sandbox refusal
-    /// and Cairn ran the whole command again with no sandbox. The fields
-    /// above are then that second attempt's: the one that counts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox_refusal: Option<FencedCommandRefusedAttempt>,
-}
-
-/// A run request's first attempt, which a sandbox profile refused and Cairn
-/// therefore ran again with no sandbox.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FencedCommandRefusedAttempt {
-    /// The confinement it ran under: always the credential floor.
-    pub sandbox: crate::wire_vocabulary::ProcessSandboxMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    #[serde(default)]
-    pub timed_out: bool,
-    pub refusal: crate::wire_vocabulary::ProfileRefusal,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
-    /// Its output, kept as a report's is: whole up to the stored cap, past it
-    /// its head and tail.
-    pub output: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_bytes: Option<u64>,
-    pub cell_attempt_id: String,
 }
 
 /// Mandatory, versioned authority inputs. No field is inferred from prose.
@@ -528,22 +455,7 @@ pub struct RequestAcceptance {
     pub target: Option<String>,
     pub target_identity: String,
     pub binding: ActBinding,
-    /// The facts version standing when the acceptance was written; the bound
-    /// facts are the ones recomputed at the press.
     pub facts_version: i64,
-    /// The version the operator's card showed, whenever the server bound facts
-    /// other than the ones it showed (`rebound` says which). An immaterial
-    /// difference publishes no version, so this can equal `facts_version`.
-    /// Absent means the operator accepted exactly what stood, so every earlier
-    /// acceptance encodes byte-for-byte as it did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shown_facts_version: Option<i64>,
-    /// What the server bound past on the operator's behalf: each difference
-    /// between the shown and the bound facts, every one of them immaterial
-    /// or a printed label. The operator's attribution stays with the act; this
-    /// is the server's rebind, recorded beside it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rebound: Vec<materiality::FactChange>,
     pub revision: i64,
     #[serde(deserialize_with = "required_option")]
     pub candidate_commit: Option<String>,
@@ -564,38 +476,9 @@ pub struct RequestAcceptance {
     /// so every operator-written acceptance encodes byte-for-byte as it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chained_from: Option<ChainedFrom>,
-    /// Present on an acceptance the runner wrote to continue one a restart
-    /// interrupted before any machine was sent its act. Its authority is the
-    /// root acceptance it names: the copied operator and appearance are
-    /// attribution only, `accepted_at` is the root's, and storage re-verifies
-    /// the root and the parent on every checked read. Omitted when absent, so
-    /// every other acceptance encodes byte-for-byte as it did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub carried_from: Option<CarriedFrom>,
-    /// Present exactly for `secret_slot`: what the supply stored and bound.
-    /// Names and the binding only, never a value. Omitted when absent so every
-    /// other kind's frozen acceptance encodes byte-for-byte as it did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret_slot: Option<SecretSlotAcceptance>,
     pub operator: PrincipalRef,
     pub appearance: AppearanceSnapshot,
     pub accepted_at: i64,
-}
-
-/// What a `secret_slot` supply stored and bound, frozen into its acceptance
-/// and journal event. Non-secret by construction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SecretSlotAcceptance {
-    pub slot_ref: String,
-    pub scope: crate::secret_slot::SlotScope,
-    pub name: String,
-    pub fields: Vec<String>,
-    pub consumer: crate::authorization::SlotConsumer,
-    pub audience: Option<crate::secret_slot::HttpOrigin>,
-    pub generation: u64,
-    pub source: crate::secret_slot::SlotSource,
-    pub grant_id: String,
 }
 /// The operator acceptance a chained acceptance derives from: the parent
 /// attempt whose verified `Done` report named the commit, the journal event
@@ -606,34 +489,6 @@ pub struct ChainedFrom {
     pub parent_attempt_id: String,
     pub parent_authorization_event_id: String,
     pub parent_binding_digest: String,
-}
-
-/// The acceptance a carried acceptance continues (tenet 1512). A runner
-/// restart left the parent accepted, or claimed with no machine ever sent its
-/// act; the new boot measured the facts again, found nothing the operator
-/// reads had changed (`materiality::carries_after_acceptance`), and wrote the
-/// carried acceptance bound to the facts measured now. The root is the
-/// operator acceptance at the start of the chain: a carry of a carried
-/// attempt names its own immediate parent and the same root, and a parent is
-/// carried at most once, so one acceptance is consumed once along the chain.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CarriedFrom {
-    pub parent_attempt_id: String,
-    pub parent_authorization_event_id: String,
-    pub parent_binding_digest: String,
-    pub root_authorization_event_id: String,
-    pub reason: CarryReason,
-    /// When the runner carried it (seconds). Expiry is never measured from
-    /// here: the acceptance's own `accepted_at` stays the root's.
-    pub carried_at: i64,
-}
-
-/// Why the runner carried an acceptance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CarryReason {
-    RunnerRestart,
 }
 
 /// Where one parent attempt's chain stands.
@@ -716,30 +571,6 @@ pub struct OperatorRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headline: Option<crate::headlines::HeadlineAbout>,
 }
-/// The answer to an acceptance or a supply that was not refused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum AcceptOutcome {
-    Accepted {
-        request: OperatorRequest,
-    },
-    /// Something the operator must read again changed since the card was
-    /// shown. Nothing was accepted; `request` carries the current facts.
-    Changed {
-        request: OperatorRequest,
-        changes: Vec<materiality::FactChange>,
-        summary: String,
-    },
-}
-
-impl AcceptOutcome {
-    pub fn request(&self) -> &OperatorRequest {
-        match self {
-            AcceptOutcome::Accepted { request } | AcceptOutcome::Changed { request, .. } => request,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct RequestFilter {
@@ -754,13 +585,6 @@ pub struct RequestFilter {
 pub struct FiledOperatorRequest {
     pub request: OperatorRequest,
     pub created: bool,
-    /// The filer's origin, which tells its own contribution from those of the
-    /// others already waiting on a joined request.
-    #[serde(default)]
-    pub origin_uri: String,
-    /// Where the request's outcome wakes the filer.
-    #[serde(default)]
-    pub wake_destination: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestOutbox {

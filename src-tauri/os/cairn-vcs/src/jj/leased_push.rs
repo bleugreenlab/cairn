@@ -44,12 +44,6 @@
 //! the new commit reports `=` and passes even with a stale lease, so re-sending
 //! an accepted publication is idempotent; an empty lease means "must not
 //! exist".
-//!
-//! GitHub can refuse a push `[remote rejected] (missing necessary objects)`
-//! when its receiving replica has not yet caught up with objects a thin pack
-//! was built against. With origin observed unchanged, the push is resent once,
-//! after a short pause, under the same leases with `--no-thin`; a second such
-//! refusal is reported as transient ([`LeasedPushError::MissingObjects`]).
 use super::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -192,12 +186,6 @@ pub enum LeasedPushError {
     /// The receiver refused the update for another reason (a hook, branch
     /// protection). Origin is unchanged.
     Rejected(String),
-    /// The receiver's connectivity check failed (`[remote rejected] (missing
-    /// necessary objects)`) and origin was observed unchanged, even after one
-    /// resend with a full pack. On GitHub this is a replica that has not yet
-    /// caught up with objects the pack was built against: transient, not
-    /// repository corruption, and a later retry is safe.
-    MissingObjects(String),
     /// The merge host could not authenticate; readback proved origin unchanged.
     CredentialUnavailable(String),
     /// Origin's expected target is not an ancestor of the landing (the store
@@ -264,13 +252,6 @@ impl std::fmt::Display for LeasedPushError {
                 name(expected)
             ),
             Self::Rejected(error) => write!(f, "origin refused the publication: {error}"),
-            Self::MissingObjects(error) => write!(
-                f,
-                "origin transiently refused the publication because it could not yet see objects \
-                 the push depended on (a replication delay on the host's side, not repository \
-                 corruption); a resend with a full pack was refused the same way. Origin is \
-                 unchanged and nothing was published: retry the merge. {error}"
-            ),
             Self::CredentialUnavailable(error) => write!(f, "{error}"),
             Self::RemoteNotAncestor {
                 branch,
@@ -825,30 +806,14 @@ fn refuse_remote_rewrite(
     Ok(())
 }
 
-/// How long to wait before resending a push origin refused for missing objects,
-/// giving the receiving replica time to catch up.
-const MISSING_OBJECTS_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// Whether the pack may be thin (deltas against objects the receiver is assumed
-/// to have) or must carry its own bases.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pack {
-    Thin,
-    Full,
-}
-
 /// The one network core: push the updates and classify the outcome. Writes no
 /// local ref; every probe only reads origin.
-///
-/// A refusal for missing objects with origin observed unchanged is resent once,
-/// after a pause, with the same leases and a full pack, so the resend is exactly
-/// as safe as the first push and no longer depends on the receiver already
-/// holding the thin pack's bases.
 fn send_refs(
     jj: &JjEnv,
     repo: &Path,
     updates: &[&LeasedRefUpdate],
 ) -> Result<AcceptedHeads, LeasedPushError> {
+    let heads = AcceptedHeads::of(updates);
     let url = run_git(
         jj,
         repo,
@@ -856,21 +821,6 @@ fn send_refs(
         "git remote get-url --push origin",
     )
     .map_err(LeasedPushError::Precondition)?;
-    reached_step("leased push: preconditions proven");
-    match push_once(jj, repo, &url, updates, Pack::Thin) {
-        Err(LeasedPushError::MissingObjects(error)) => {
-            log::warn!(
-                "leased push: origin refused for missing objects and is unchanged; resending \
-                 once with a full pack: {error}"
-            );
-            std::thread::sleep(MISSING_OBJECTS_RETRY_PAUSE);
-            push_once(jj, repo, &url, updates, Pack::Full)
-        }
-        outcome => outcome,
-    }
-}
-
-fn push_args(url: &str, updates: &[&LeasedRefUpdate], pack: Pack) -> Vec<String> {
     let mut args = vec![
         "push".to_string(),
         "--porcelain".into(),
@@ -882,9 +832,6 @@ fn push_args(url: &str, updates: &[&LeasedRefUpdate], pack: Pack) -> Vec<String>
     if updates.len() > 1 {
         args.push("--atomic".into());
     }
-    if pack == Pack::Full {
-        args.push("--no-thin".into());
-    }
     for update in updates {
         args.push(format!(
             "--force-with-lease=refs/heads/{}:{}",
@@ -892,7 +839,7 @@ fn push_args(url: &str, updates: &[&LeasedRefUpdate], pack: Pack) -> Vec<String>
             update.expected_old.as_deref().unwrap_or("")
         ));
     }
-    args.push(url.to_string());
+    args.push(url);
     for update in updates {
         args.push(format!(
             "{}:refs/heads/{}",
@@ -900,18 +847,8 @@ fn push_args(url: &str, updates: &[&LeasedRefUpdate], pack: Pack) -> Vec<String>
             update.branch
         ));
     }
-    args
-}
+    reached_step("leased push: preconditions proven");
 
-fn push_once(
-    jj: &JjEnv,
-    repo: &Path,
-    url: &str,
-    updates: &[&LeasedRefUpdate],
-    pack: Pack,
-) -> Result<AcceptedHeads, LeasedPushError> {
-    let heads = AcceptedHeads::of(updates);
-    let args = push_args(url, updates, pack);
     let output = match jj.command_output(
         cairn_platform::env::git()
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -1059,18 +996,6 @@ fn classify_rejection(
     // moved. Read-only.
     let heads = AcceptedHeads::of(updates);
     let observed = observe_origin_heads(jj, repo, &heads).ok();
-    judge_rejection(updates, rejections, stderr, observed)
-}
-
-/// The verdict on a refused push given origin's post-refusal heads (`None`
-/// when the probe could not run). Pure.
-fn judge_rejection(
-    updates: &[&LeasedRefUpdate],
-    rejections: &[&PorcelainStatus],
-    stderr: &str,
-    observed: Option<HashMap<String, String>>,
-) -> Result<AcceptedHeads, LeasedPushError> {
-    let heads = AcceptedHeads::of(updates);
     // Origin already in exactly the requested state (a retry after an earlier
     // acceptance; git refuses to delete what is already gone) is the
     // postcondition, not a refusal.
@@ -1079,32 +1004,6 @@ fn judge_rejection(
         .is_some_and(|observed| holds_every_head(observed, &heads))
     {
         return Ok(heads);
-    }
-    let reasons = || {
-        let reasons: Vec<String> = rejections
-            .iter()
-            .filter(|status| !status.summary.contains("atomic push failed"))
-            .map(|status| format!("{} {}", status.dst, status.summary))
-            .collect();
-        if stderr.is_empty() {
-            reasons.join("; ")
-        } else {
-            format!("{} ({stderr})", reasons.join("; "))
-        }
-    };
-    // Only a probe that saw every ref still at its lease proves the refusal
-    // left origin untouched, which is what makes resending safe.
-    let unchanged = observed.as_ref().is_some_and(|observed| {
-        updates
-            .iter()
-            .all(|update| observed.get(&update.branch) == update.expected_old.as_ref())
-    });
-    if unchanged
-        && rejections
-            .iter()
-            .any(|status| status.summary.contains("missing necessary objects"))
-    {
-        return Err(LeasedPushError::MissingObjects(reasons()));
     }
     let moved = |update: &&LeasedRefUpdate| {
         let stale = rejections.iter().any(|status| {
@@ -1155,7 +1054,16 @@ fn judge_rejection(
             observed,
         });
     }
-    Err(LeasedPushError::Rejected(reasons()))
+    let reasons: Vec<String> = rejections
+        .iter()
+        .filter(|status| !status.summary.contains("atomic push failed"))
+        .map(|status| format!("{} {}", status.dst, status.summary))
+        .collect();
+    Err(LeasedPushError::Rejected(if stderr.is_empty() {
+        reasons.join("; ")
+    } else {
+        format!("{} ({stderr})", reasons.join("; "))
+    }))
 }
 
 // ── Read back (network read) and record (local) ─────────────────────────────
@@ -2209,73 +2117,6 @@ mod tests {
             settle_exited_push(heads.clone(), "exit".into(), credential, Ok(landed)),
             Ok(heads)
         );
-    }
-
-    #[test]
-    fn missing_objects_with_unchanged_origin_is_transient_and_resent_with_a_full_pack() {
-        let target = LeasedRefUpdate {
-            branch: "main".into(),
-            expected_old: Some("old".into()),
-            new: Some("landing".into()),
-            role: LeasedRefRole::Target(TargetProof::Descends),
-        };
-        let source = LeasedRefUpdate {
-            branch: "source".into(),
-            expected_old: Some("source-old".into()),
-            new: Some("landing".into()),
-            role: LeasedRefRole::Source,
-        };
-        let updates = [&target, &source];
-        let statuses = parse_porcelain(
-            "To https://github.com/org/repo\n\
-             !\tlanding:refs/heads/main\t[remote rejected] (missing necessary objects)\n\
-             !\tlanding:refs/heads/source\t[remote rejected] (atomic push failed)\nDone\n",
-        );
-        let rejections: Vec<&PorcelainStatus> = statuses.iter().collect();
-        let stderr = "error: failed to push some refs to 'https://github.com/org/repo'";
-        let unchanged = HashMap::from([
-            ("main".into(), "old".into()),
-            ("source".into(), "source-old".into()),
-        ]);
-
-        let error =
-            judge_rejection(&updates, &rejections, stderr, Some(unchanged.clone())).unwrap_err();
-        let LeasedPushError::MissingObjects(reason) = &error else {
-            panic!("expected a transient refusal, got {error:?}");
-        };
-        assert!(reason.contains("refs/heads/main [remote rejected] (missing necessary objects)"));
-        assert!(!reason.contains("atomic push failed"));
-        let message = error.to_string();
-        assert!(message.contains("not repository corruption"), "{message}");
-        assert!(message.contains("Origin is unchanged"), "{message}");
-        assert!(message.contains("retry the merge"), "{message}");
-
-        // Without proof that origin is unchanged it is not resent.
-        assert!(matches!(
-            judge_rejection(&updates, &rejections, stderr, None),
-            Err(LeasedPushError::Rejected(_))
-        ));
-        let mut moved = unchanged;
-        moved.insert("main".into(), "other".into());
-        assert!(matches!(
-            judge_rejection(&updates, &rejections, stderr, Some(moved)),
-            Err(LeasedPushError::TargetMoved { .. })
-        ));
-
-        // The resend keeps every lease and refspec and adds only `--no-thin`.
-        let thin = push_args("url", &updates, Pack::Thin);
-        let full = push_args("url", &updates, Pack::Full);
-        assert!(!thin.iter().any(|arg| arg == "--no-thin"));
-        assert_eq!(
-            full.iter()
-                .filter(|arg| arg.as_str() != "--no-thin")
-                .collect::<Vec<_>>(),
-            thin.iter().collect::<Vec<_>>()
-        );
-        assert!(full.iter().any(|arg| arg == "--no-thin"));
-        assert!(full
-            .iter()
-            .any(|arg| arg == "--force-with-lease=refs/heads/main:old"));
     }
 
     /// A store whose `source` branch is published with real work and then

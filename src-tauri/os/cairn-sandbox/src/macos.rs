@@ -26,32 +26,17 @@ use std::time::{Duration, Instant, SystemTime};
 /// The account's own temp directory, `confstr(_CS_DARWIN_USER_TEMP_DIR)`, or
 /// `None` when the system cannot name one. See [`crate::account_temp_grant`].
 pub(crate) fn darwin_user_temp_dir() -> Option<PathBuf> {
-    const CS_DARWIN_USER_TEMP_DIR: libc::c_int = 65537;
-    darwin_user_dir(CS_DARWIN_USER_TEMP_DIR)
-}
-
-/// Resolve the existing system cache parent before appending the possibly
-/// absent Metal leaf: Seatbelt matches canonical paths, not `/var` aliases.
-pub(crate) fn darwin_user_metal_cache_dir() -> Option<PathBuf> {
-    const CS_DARWIN_USER_CACHE_DIR: libc::c_int = 65538;
-    metal_cache_leaf(&darwin_user_dir(CS_DARWIN_USER_CACHE_DIR)?)
-}
-
-fn metal_cache_leaf(parent: &Path) -> Option<PathBuf> {
-    Some(parent.canonicalize().ok()?.join("com.apple.metal"))
-}
-
-fn darwin_user_dir(name: libc::c_int) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt as _;
     // <unistd.h>; not exported by the libc crate.
+    const CS_DARWIN_USER_TEMP_DIR: libc::c_int = 65537;
     extern "C" {
         fn confstr(name: libc::c_int, buf: *mut libc::c_char, len: libc::size_t) -> libc::size_t;
     }
     let mut buf = vec![0u8; libc::PATH_MAX as usize];
     // SAFETY: `buf` is writable for `buf.len()` bytes, and confstr writes at
     // most that many, NUL included.
-    let needed = unsafe { confstr(name, buf.as_mut_ptr().cast(), buf.len()) };
-    if needed <= 1 || needed > buf.len() || buf[needed - 1] != 0 || buf[..needed - 1].contains(&0) {
+    let needed = unsafe { confstr(CS_DARWIN_USER_TEMP_DIR, buf.as_mut_ptr().cast(), buf.len()) };
+    if needed == 0 || needed > buf.len() {
         return None;
     }
     buf.truncate(needed - 1);
@@ -112,10 +97,8 @@ pub(crate) fn probe_nested_sandbox_write_under(outer: &Confinement) -> NestedSan
         let (program, args) = outer.wrap_argv(&inner_program, &inner_args);
         let mut command = Command::new(&program);
         command.args(&args).current_dir(&root).stdin(Stdio::null());
-        match outer
-            .install_pre_exec(&mut command)
-            .and_then(|()| command.output())
-        {
+        outer.install_pre_exec(&mut command);
+        match command.output() {
             Ok(output) if output.status.success() && probe.exists() => NestedSandboxWriteProbe {
                 available: true,
                 apply_refused: false,
@@ -151,15 +134,6 @@ pub(crate) fn probe_nested_sandbox_write_under(outer: &Confinement) -> NestedSan
 /// Generate the SBPL profile string for a policy, closed by the operator
 /// credential boundary `floor` describes.
 pub(crate) fn sbpl_profile(policy: &SandboxPolicy, floor: &OperatorCredentialFloor) -> String {
-    sbpl_profile_with_metal_leaf(policy, floor, crate::account_metal_cache_grant().as_deref())
-}
-
-fn sbpl_profile_with_metal_leaf(
-    policy: &SandboxPolicy,
-    floor: &OperatorCredentialFloor,
-    metal_leaf: Option<&Path>,
-) -> String {
-    let subpath_rules = |paths: &[PathBuf]| subpath_rules_with_metal_leaf(paths, metal_leaf);
     let mut out = String::new();
     out.push_str("(version 1)\n");
     out.push_str("(allow default)\n");
@@ -226,63 +200,6 @@ fn sbpl_profile_with_metal_leaf(
                 subpath_rules(&readable)
             ));
         }
-        crate::ReadScope::Withholding {
-            withheld,
-            carved,
-            listable,
-        } => {
-            out.push_str(&format!(
-                "(deny file-read* {} {report})\n",
-                subpath_rules(withheld)
-            ));
-            // Metadata stays visible everywhere, as the page-call profile
-            // keeps it: a tool walking up for a config file must hear "not
-            // found", not "not permitted" (bun install aborts on the second),
-            // and rustup's proxies stat their way down to the toolchain. What
-            // a file holds stays withheld.
-            out.push_str("(allow file-read-metadata)\n");
-            let mut readable: Vec<PathBuf> = carved.clone();
-            readable.extend(policy.writable_paths());
-            // The directories inside a listable root that lead down to an
-            // opened path can be listed (names only): bun reads its working
-            // directory's ancestors.
-            let ancestors = withheld_ancestors(&readable, listable);
-            if !ancestors.is_empty() {
-                out.push_str(&format!("(allow file-read* {ancestors})\n"));
-            }
-            readable.push(PathBuf::from("/dev"));
-            out.push_str(&format!(
-                "(allow file-read* {})\n",
-                subpath_rules(&readable)
-            ));
-        }
-    }
-
-    if let crate::NetworkScope::Loopback { ports } = &policy.reach.network {
-        // Loopback on the preview's own ports: it binds and accepts there,
-        // and dials only itself or a sibling preview process. Nothing else,
-        // so no host, no other loopback server (the operator's runner
-        // included), no unix socket and no Mach service: the keychain is a
-        // Mach service.
-        out.push_str(&format!("(deny network* {report})\n"));
-        for port in ports {
-            out.push_str(&format!(
-                "(allow network-bind network-inbound (local ip \"localhost:{port}\"))\n"
-            ));
-            out.push_str(&format!(
-                "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
-            ));
-        }
-        out.push_str(&format!("(deny mach-lookup {report})\n"));
-        // One Mach service back: the network configuration daemon, which
-        // serves interfaces, DNS and proxy settings and holds no credential.
-        // Every reqwest client asks it for the system proxy at build, and
-        // the SystemConfiguration binding panics when the store is refused,
-        // so without it the preview runner cannot start. The keychain
-        // (securityd) and every other service stay refused.
-        out.push_str(
-            "(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\"))\n",
-        );
     }
 
     if let crate::NetworkScope::RelayOnly { port } = policy.reach.network {
@@ -394,43 +311,14 @@ pub(crate) fn wrap_argv_with_profile(
 /// paths, each literal escaped for SBPL. A path that does not exist yet still
 /// gets a clause: the rule is inert until something appears there, and emitting
 /// it is what lets a confined process create a path the policy has granted.
-fn subpath_rules_with_metal_leaf(paths: &[PathBuf], metal_leaf: Option<&Path>) -> String {
+fn subpath_rules(paths: &[PathBuf]) -> String {
     let mut seen: Vec<String> = Vec::new();
     for p in paths {
-        // The system cache parent was canonicalized before appending this
-        // exact leaf. Following a leaf symlink would authorize its destination.
-        let canonical = if metal_leaf == Some(p.as_path()) {
-            p.clone()
-        } else {
-            canonicalize_best_effort(p)
-        };
+        let canonical = canonicalize_best_effort(p);
         let literal = escape_sbpl(&canonical.to_string_lossy());
         let clause = format!("(subpath \"{}\")", literal);
         if !seen.contains(&clause) {
             seen.push(clause);
-        }
-    }
-    seen.join(" ")
-}
-
-/// `(literal ...)` clauses for every directory strictly between a withheld root
-/// (inclusive) and a path opened beneath it, each once.
-fn withheld_ancestors(opened: &[PathBuf], withheld: &[PathBuf]) -> String {
-    let roots: Vec<PathBuf> = withheld
-        .iter()
-        .map(|root| canonicalize_best_effort(root))
-        .collect();
-    let mut seen: Vec<String> = Vec::new();
-    for path in opened {
-        let path = canonicalize_best_effort(path);
-        for ancestor in path.ancestors().skip(1) {
-            if !roots.iter().any(|root| ancestor.starts_with(root)) {
-                break;
-            }
-            let clause = format!("(literal \"{}\")", escape_sbpl(&ancestor.to_string_lossy()));
-            if !seen.contains(&clause) {
-                seen.push(clause);
-            }
         }
     }
     seen.join(" ")
@@ -657,9 +545,6 @@ pub(crate) struct ViolationStream {
 #[derive(Default)]
 struct Seen {
     violations: VecDeque<(SystemTime, String, SandboxViolation)>,
-    /// Inventory fixtures must not mistake a truncated buffer for no denials.
-    #[cfg(test)]
-    violation_evictions: u64,
     /// Every tagged kernel denial as `operation target`, path or not (a
     /// `mach-lookup` names a service). For telling a person what a profile
     /// refused; never a crossing's scope, which only `violations` supplies.
@@ -668,23 +553,6 @@ struct Seen {
     /// test to show.
     #[cfg(test)]
     rejected: VecDeque<String>,
-}
-
-impl Seen {
-    fn push_violation(&mut self, now: SystemTime, tag: String, violation: SandboxViolation) {
-        while self.violations.len() >= KEPT_VIOLATIONS
-            || self.violations.front().is_some_and(|(at, ..)| {
-                now.duration_since(*at).unwrap_or_default() > VIOLATION_RETENTION
-            })
-        {
-            self.violations.pop_front();
-            #[cfg(test)]
-            {
-                self.violation_evictions += 1;
-            }
-        }
-        self.violations.push_back((now, tag, violation));
-    }
 }
 
 struct RecoveryMeasurement {
@@ -1128,7 +996,15 @@ impl ViolationStream {
         match parse_violation_entry(line) {
             Some((tag, violation)) => {
                 let now = SystemTime::now();
-                seen.push_violation(now, tag, violation);
+                let violations = &mut seen.violations;
+                while violations.len() >= KEPT_VIOLATIONS
+                    || violations.front().is_some_and(|(at, ..)| {
+                        now.duration_since(*at).unwrap_or_default() > VIOLATION_RETENTION
+                    })
+                {
+                    violations.pop_front();
+                }
+                violations.push_back((now, tag, violation));
                 self.arrived.notify_all();
             }
             #[cfg(test)]
@@ -1420,434 +1296,6 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn metal_cache_parent_is_canonicalized_even_when_leaf_is_absent() {
-        use std::os::unix::fs::symlink;
-        let dir = tempdir().unwrap();
-        let parent = dir.path().join("C");
-        std::fs::create_dir(&parent).unwrap();
-        let alias = dir.path().join("alias");
-        symlink(&parent, &alias).unwrap();
-        let leaf = metal_cache_leaf(&alias).unwrap();
-        assert!(!leaf.exists());
-        assert_eq!(leaf, parent.canonicalize().unwrap().join("com.apple.metal"));
-        assert_eq!(metal_cache_leaf(&dir.path().join("missing")), None);
-        let elsewhere = dir.path().join("elsewhere");
-        std::fs::create_dir(&elsewhere).unwrap();
-        symlink(&elsewhere, &leaf).unwrap();
-        assert_eq!(metal_cache_leaf(&alias), Some(leaf.clone()));
-        let rules = subpath_rules_with_metal_leaf(std::slice::from_ref(&leaf), Some(&leaf));
-        assert!(rules.contains(&escape_sbpl(&leaf.to_string_lossy())));
-        assert!(!rules.contains(&escape_sbpl(
-            &elsewhere.canonicalize().unwrap().to_string_lossy()
-        )));
-        let actual = darwin_user_metal_cache_dir().expect("system cache parent resolves");
-        for mut policy in [
-            SandboxPolicy::for_run(Path::new("/project/wt"), &[], vec![]),
-            SandboxPolicy::for_readonly_checkout(Path::new("/project/wt"), &[], vec![]),
-            SandboxPolicy::for_service(Path::new("/service/state"), &[], vec![]),
-        ] {
-            let original = sbpl_profile(&policy, &test_floor());
-            assert!(original.contains(&format!(
-                "(subpath \"{}\")",
-                escape_sbpl(&actual.to_string_lossy())
-            )));
-            for grant in &mut policy.writable_extra {
-                if grant == &actual {
-                    *grant = leaf.clone();
-                }
-            }
-            let profile = sbpl_profile_with_metal_leaf(&policy, &test_floor(), Some(&leaf));
-            assert!(profile.contains(&format!(
-                "(subpath \"{}\")",
-                escape_sbpl(&leaf.to_string_lossy())
-            )));
-            assert!(!profile.contains(&escape_sbpl(
-                &elsewhere.canonicalize().unwrap().to_string_lossy()
-            )));
-        }
-        let policy = SandboxPolicy::for_run(Path::new("/project/wt"), &[], vec![]);
-        let profile = sbpl_profile(&policy, &test_floor());
-        assert_eq!(actual.file_name().unwrap(), "com.apple.metal");
-        assert_eq!(
-            actual.parent().unwrap().canonicalize().unwrap(),
-            actual.parent().unwrap()
-        );
-        assert!(profile.contains(&format!(
-            "(subpath \"{}\")",
-            escape_sbpl(&actual.to_string_lossy())
-        )));
-    }
-
-    /// Apply the same argv and pre-exec seam as an executor spawn, with its
-    /// normal cache environment but without session grants.
-    fn metal_fixture_spawn(
-        policy: &SandboxPolicy,
-        program: &str,
-        args: &[String],
-    ) -> std::process::Output {
-        let confinement = Confinement::Fenced(policy.clone());
-        let (program, args) = confinement.wrap_argv(program, args);
-        let cache = policy.worktree.join("spawn-cache");
-        std::fs::create_dir_all(&cache).unwrap();
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .current_dir(&policy.worktree)
-            .env("TMPDIR", &policy.worktree)
-            .envs(cairn_common::executor_paths::spawn_cache_env(&cache))
-            .stdin(Stdio::null());
-        let output = confinement
-            .install_pre_exec(&mut command)
-            .and_then(|()| command.output())
-            .expect("UNMEASURED: fixture could not launch");
-        eprintln!(
-            "fixture exit={:?}\nstdout={}\nstderr={}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output
-    }
-
-    fn metal_fixture_require_unconfined() {
-        assert_eq!(
-            process_confinement(),
-            Some(false),
-            "UNMEASURED: run from an unsandboxed macOS shell; a first Seatbelt profile is required"
-        );
-    }
-
-    fn metal_fixture_write(policy: &SandboxPolicy, path: &Path) -> bool {
-        metal_fixture_spawn(
-            policy,
-            "/bin/sh",
-            &[
-                "-c".into(),
-                "printf fixture > \"$1\"".into(),
-                "sh".into(),
-                path.to_string_lossy().into_owned(),
-            ],
-        )
-        .status
-        .success()
-    }
-
-    fn metal_fixture_build_swift(root: &Path) -> PathBuf {
-        // Build outside the measured fence. The executable is unbundled; its
-        // per-process source has a fresh function name and constant.
-        let swift = root.join("metal.swift");
-        std::fs::write(&swift, r#"
-import Foundation
-import Metal
-guard let device = MTLCreateSystemDefaultDevice() else { fatalError("GPU unavailable") }
-let nonce = UInt32(CommandLine.arguments[1])!
-let source = """
-#include <metal_stdlib>
-using namespace metal;
-kernel void probe_\(nonce)(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
-    out[i] = i + \(nonce);
-}
-"""
-let library = try device.makeLibrary(source: source, options: nil)
-let pipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "probe_\(nonce)")!)
-let buffer = device.makeBuffer(length: 64 * MemoryLayout<UInt32>.stride, options: .storageModeShared)!
-let queue = device.makeCommandQueue()!
-let command = queue.makeCommandBuffer()!
-let encoder = command.makeComputeCommandEncoder()!
-encoder.setComputePipelineState(pipeline)
-encoder.setBuffer(buffer, offset: 0, index: 0)
-encoder.dispatchThreads(MTLSize(width: 64, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
-encoder.endEncoding()
-command.commit()
-command.waitUntilCompleted()
-guard command.status == .completed else { fatalError("GPU failure: \(String(describing: command.error))") }
-let values = buffer.contents().bindMemory(to: UInt32.self, capacity: 64)
-for i in 0..<64 { precondition(values[i] == UInt32(i) + nonce) }
-print("Swift GPU output correct")
-"#).unwrap();
-        let binary = root.join("metal-unbundled");
-        let build = Command::new("/usr/bin/xcrun")
-            .args(["swiftc", "-module-cache-path"])
-            .arg(root.join("swift-modules"))
-            .arg(&swift)
-            .arg("-o")
-            .arg(&binary)
-            .output()
-            .expect("UNMEASURED: Swift compiler unavailable");
-        assert!(
-            build.status.success(),
-            "UNMEASURED: Swift build failed: {build:?}"
-        );
-        binary
-    }
-
-    /// Intentionally ignored: check lanes inherit a Seatbelt floor and cannot
-    /// measure a first profile. Failure to measure is not a passing skip.
-    #[test]
-    #[ignore = "requires an unsandboxed macOS shell; scripts/test-metal-cache-macos.sh"]
-    fn metal_cache_opt_in_live_boundary() {
-        metal_fixture_require_unconfined();
-        let worktree = tempdir().unwrap();
-        let root = worktree.path().canonicalize().unwrap();
-        let policy = SandboxPolicy::for_run(&root, &[], Vec::new());
-        let leaf =
-            crate::account_metal_cache_grant().expect("UNMEASURED: confstr cache unavailable");
-        std::fs::create_dir_all(&leaf).expect("UNMEASURED: cannot prepare Metal leaf");
-        // TempDir owns only its unique namespace, never the shared shader data.
-        let owned = tempfile::Builder::new()
-            .prefix("cairn-boundary-")
-            .tempdir_in(&leaf)
-            .unwrap();
-        let sibling = tempfile::Builder::new()
-            .prefix("cairn-metal-sibling-")
-            .tempdir_in(leaf.parent().unwrap())
-            .unwrap();
-        // Own the parent probe before a potentially broken policy writes it,
-        // so cleanup still runs if an assertion fails.
-        let parent_owned = tempfile::NamedTempFile::new_in(leaf.parent().unwrap()).unwrap();
-        let parent_probe = parent_owned.path();
-        let inside = metal_fixture_write(&policy, &root.join("positive"));
-        let metal = metal_fixture_write(&policy, &owned.path().join("probe"));
-        let other = metal_fixture_write(&policy, &sibling.path().join("probe"));
-        let parent = metal_fixture_write(&policy, parent_probe);
-        eprintln!("boundary: worktree allowed={inside}; Metal leaf allowed={metal}; sibling denied={}; cache parent denied={}", !other, !parent);
-        assert!(
-            inside && metal && !other && !parent,
-            "live Metal boundary mismatch"
-        );
-        // The real shared leaf is never replaced. Exercise the same profile
-        // builder with an already-resolved, exclusively owned stand-in leaf.
-        let stand_in = tempfile::Builder::new()
-            .prefix("cairn-metal-symlink-")
-            .tempdir_in(leaf.parent().unwrap())
-            .unwrap();
-        let stand_in_leaf = stand_in.path().join("com.apple.metal");
-        let outside = stand_in.path().join("outside");
-        std::fs::create_dir(&stand_in_leaf).unwrap();
-        std::fs::create_dir(&outside).unwrap();
-        let mut stand_in_policy = policy.clone();
-        for grant in &mut stand_in_policy.writable_extra {
-            if grant == &leaf {
-                *grant = stand_in_leaf.clone();
-            }
-        }
-        let write_stand_in = || {
-            let profile = sbpl_profile_with_metal_leaf(
-                &stand_in_policy,
-                &OperatorCredentialFloor::for_this_machine(),
-                Some(&stand_in_leaf),
-            );
-            let (program, args) = wrap_argv_with_profile(
-                "/bin/sh",
-                &[
-                    "-c".into(),
-                    "printf fixture > \"$1\"".into(),
-                    "sh".into(),
-                    stand_in_leaf.join("probe").to_string_lossy().into_owned(),
-                ],
-                profile,
-            );
-            let mut command = Command::new(program);
-            command.args(args).current_dir(&root).stdin(Stdio::null());
-            Confinement::Fenced(stand_in_policy.clone())
-                .install_pre_exec(&mut command)
-                .and_then(|()| command.output())
-                .expect("UNMEASURED: stand-in profile did not launch")
-        };
-        assert!(
-            write_stand_in().status.success(),
-            "stand-in leaf positive control failed"
-        );
-        std::fs::remove_file(stand_in_leaf.join("probe")).unwrap();
-        std::fs::remove_dir(&stand_in_leaf).unwrap();
-        std::os::unix::fs::symlink(&outside, &stand_in_leaf).unwrap();
-        let escaped = write_stand_in();
-        eprintln!(
-            "boundary: replaced stand-in leaf symlink escape denied={}; stderr={}",
-            !escaped.status.success(),
-            String::from_utf8_lossy(&escaped.stderr)
-        );
-        assert!(
-            !escaped.status.success() && !outside.join("probe").exists(),
-            "stand-in leaf symlink reopened its destination"
-        );
-
-        let binary = metal_fixture_build_swift(&root);
-        let nonce = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-        let gpu = metal_fixture_spawn(&policy, binary.to_str().unwrap(), &[nonce.to_string()]);
-        assert!(
-            gpu.status.success(),
-            "Swift GPU output incorrect or unavailable"
-        );
-    }
-
-    #[test]
-    #[ignore = "requires unsandboxed macOS, Swift, and pinned MLX; scripts/test-metal-cache-macos.sh"]
-    fn metal_cache_opt_in_gpu_denial_inventory() {
-        metal_fixture_require_unconfined();
-        let python = std::env::var("CAIRN_METAL_FIXTURE_PYTHON")
-            .expect("UNMEASURED: invoke scripts/test-metal-cache-macos.sh to prepare pinned MLX");
-        let worktree = tempdir().unwrap();
-        let root = worktree.path().canonicalize().unwrap();
-        let leaf =
-            crate::account_metal_cache_grant().expect("UNMEASURED: confstr cache unavailable");
-        let cache_base = leaf.parent().unwrap();
-        let machine = Command::new("/usr/bin/uname").arg("-a").output().unwrap();
-        let os = Command::new("/usr/bin/sw_vers").output().unwrap();
-        eprintln!(
-            "machine={}\nos={}",
-            String::from_utf8_lossy(&machine.stdout),
-            String::from_utf8_lossy(&os.stdout)
-        );
-        let version = Command::new(&python)
-            .args(["-c", "import importlib.metadata; v=importlib.metadata.version('mlx'); print(v); assert v == '0.30.0'"])
-            .output().expect("UNMEASURED: prepared Python unavailable");
-        eprintln!("MLX version={}", String::from_utf8_lossy(&version.stdout));
-        assert!(
-            version.status.success(),
-            "UNMEASURED: MLX 0.30.0 unavailable: {version:?}"
-        );
-
-        let binary = metal_fixture_build_swift(&root);
-        let mlx = root.join("mlx_probe.py");
-        std::fs::write(
-            &mlx,
-            r#"
-import importlib.metadata
-import mlx.core as mx
-import mlx.nn as nn
-assert importlib.metadata.version("mlx") == "0.30.0"
-assert mx.metal.is_available(), "Metal GPU unavailable"
-mx.set_default_device(mx.gpu)
-a = mx.arange(16, dtype=mx.float32).reshape(4, 4)
-lazy = a * 2 + 1
-matmul = a @ mx.ones((4, 4))
-net = nn.Sequential(nn.Linear(4, 4, bias=False), nn.ReLU())
-net.layers[0].weight = mx.eye(4)
-forward = net(a)
-mx.eval(lazy, matmul, forward)
-assert lazy.tolist() == [[float(2 * (4 * r + c) + 1) for c in range(4)] for r in range(4)]
-assert matmul.tolist() == [[float(16 * r + 6)] * 4 for r in range(4)]
-assert forward.tolist() == a.tolist()
-print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
-"#,
-        )
-        .unwrap();
-
-        let _lease = watch_violations();
-        let stream = watchers()
-            .current()
-            .unwrap_or_else(|| panic!("UNMEASURED: collector unavailable: {}", last_refusal()));
-        let sibling = tempfile::Builder::new()
-            .prefix("cairn-metal-control-")
-            .tempdir_in(cache_base)
-            .unwrap();
-        // Positive control proves both readiness and path recovery, not just a
-        // log process being alive. It has a tag no workload ever uses.
-        let control = |label: &str| {
-            let policy = SandboxPolicy::for_run(&root, &[], Vec::new());
-            let path = sibling.path().join(label);
-            let since = SystemTime::now();
-            assert!(
-                !metal_fixture_write(&policy, &path),
-                "sibling denial control unexpectedly writable"
-            );
-            let recovered =
-                stream.await_tagged(policy.violation_tag.as_str(), since, Duration::from_secs(5));
-            assert!(
-                matches!(&recovered, Some(v) if v.path == path),
-                "UNMEASURED: collector positive control failed: {recovered:?}; {}",
-                stream.describe(policy.violation_tag.as_str())
-            );
-        };
-        control("ready");
-        let mut passed = true;
-        for iteration in 0..2 {
-            for workload in ["swift", "mlx"] {
-                let policy = SandboxPolicy::for_run(&root, &[], Vec::new());
-                eprintln!(
-                    "workload={workload} iteration={iteration} tag={} grants={:?}",
-                    policy.violation_tag.as_str(),
-                    policy.writable_paths()
-                );
-                let evictions_before = stream.seen.lock().unwrap().violation_evictions;
-                let since = SystemTime::now();
-                let nonce = SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap()
-                    .subsec_nanos();
-                let output = if workload == "swift" {
-                    metal_fixture_spawn(&policy, binary.to_str().unwrap(), &[nonce.to_string()])
-                } else {
-                    metal_fixture_spawn(&policy, &python, &[mlx.to_string_lossy().into_owned()])
-                };
-                // Drain a full arrival window rather than returning after the
-                // first denial; report every recovered path, including optional
-                // cache writes from an otherwise successful workload.
-                std::thread::sleep(Duration::from_secs(2));
-                assert!(
-                    stream.alive.load(Ordering::Acquire),
-                    "UNMEASURED: collector stopped during workload"
-                );
-                let seen = stream.seen.lock().unwrap();
-                assert_eq!(
-                    seen.violation_evictions, evictions_before,
-                    "UNMEASURED: collector retention evicted denial evidence during workload"
-                );
-                let mut paths: Vec<_> = seen
-                    .violations
-                    .iter()
-                    .filter(|(at, tag, v)| {
-                        *at >= since
-                            && tag == policy.violation_tag.as_str()
-                            && v.path.starts_with(cache_base)
-                    })
-                    .map(|(_, _, v)| v.path.clone())
-                    .collect();
-                paths.sort();
-                paths.dedup();
-                drop(seen);
-                let metal_denied = paths.iter().any(|p| p.starts_with(&leaf));
-                eprintln!("{workload}[{iteration}]: GPU output correct={}; Metal-leaf denial={metal_denied}; other cache paths denied={:?}; com.apple.metalfe denied={}",
-                    output.status.success(), paths.iter().filter(|p| !p.starts_with(&leaf)).collect::<Vec<_>>(),
-                    paths.iter().any(|p| p.starts_with(cache_base.join("com.apple.metalfe"))));
-                passed &= output.status.success() && !metal_denied;
-            }
-        }
-        control("finished");
-        assert!(
-            passed,
-            "GPU output failed or Metal-leaf denial recovered; do not broaden cache grants"
-        );
-    }
-
-    #[test]
-    fn denial_inventory_detects_capacity_and_age_eviction() {
-        let mut seen = Seen::default();
-        let now = SystemTime::now();
-        let violation = || SandboxViolation {
-            operation: "file-write-create".into(),
-            path: PathBuf::from("/cache/com.apple.metal/early"),
-        };
-        for _ in 0..KEPT_VIOLATIONS {
-            seen.push_violation(now, "workload".into(), violation());
-        }
-        assert_eq!(seen.violation_evictions, 0);
-        seen.push_violation(now, "workload".into(), violation());
-        assert_eq!(seen.violation_evictions, 1);
-        seen.push_violation(
-            now + VIOLATION_RETENTION + Duration::from_secs(1),
-            "workload".into(),
-            violation(),
-        );
-        assert_eq!(seen.violation_evictions, 1 + KEPT_VIOLATIONS as u64);
-        assert_eq!(seen.violations.len(), 1);
-    }
-
-    #[test]
     fn relay_only_control_sockets_are_exact_endpoint_grants() {
         let mut policy = SandboxPolicy::for_page_call(Path::new("/job"), &[], 4321);
         policy.control_sockets = vec![
@@ -1904,67 +1352,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             "(allow file-write* (subpath \"/b/scratch/pc-1\") (subpath \"/dev\"))"
         );
         assert!(profile.contains("(allow network-outbound (remote ip \"localhost:4321\"))"));
-    }
-
-    /// The preview profile withholds whole roots and reopens only what it
-    /// carves and writes, with the directories down to them visible by
-    /// metadata alone; it serves and dials only its own loopback ports; and
-    /// the credential floor still closes it.
-    #[test]
-    fn a_preview_profile_withholds_its_roots_and_reaches_only_its_own_ports() {
-        let policy = SandboxPolicy::for_preview_on(
-            &crate::PreviewScope {
-                own: vec![PathBuf::from("/b/previews/p1")],
-                readable: Vec::new(),
-                withheld: vec![PathBuf::from("/b")],
-                toolchain: vec![PathBuf::from("/Users/tester/.cargo/registry")],
-                ports: vec![5390],
-            },
-            &test_floor(),
-        )
-        .unwrap();
-        let profile = sbpl_profile(&policy, &test_floor());
-        let report = format!("(with message \"{}\")", policy.violation_tag.as_str());
-        assert!(
-            profile.contains(&format!(
-                "(deny file-read* (subpath \"/Users/tester\") (subpath \"/b\") {report})"
-            )),
-            "{profile}"
-        );
-        assert!(
-            profile.contains(
-                "(allow file-read-metadata)\n(allow file-read* (literal \"/b/previews\") (literal \"/b\"))"
-            ),
-            "{profile}"
-        );
-        assert!(
-            profile.contains(
-                "(allow file-read* (subpath \"/Users/tester/.cargo/registry\") (subpath \"/b/previews/p1\") (subpath \"/dev\"))"
-            ),
-            "{profile}"
-        );
-        assert!(
-            profile.contains("(allow file-write* (subpath \"/b/previews/p1\") (subpath \"/dev\"))")
-        );
-        assert!(profile.contains(&format!("(deny network* {report})")));
-        assert!(
-            profile.contains("(allow network-bind network-inbound (local ip \"localhost:5390\"))")
-        );
-        assert!(profile.contains("(allow network-outbound (remote ip \"localhost:5390\"))"));
-        assert!(profile.contains(&format!("(deny mach-lookup {report})")));
-        let mach_allows: Vec<&str> = profile
-            .lines()
-            .filter(|line| line.starts_with("(allow mach-lookup"))
-            .collect();
-        assert_eq!(
-            mach_allows,
-            ["(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\"))"],
-            "the only Mach service a preview reaches is the network configuration daemon"
-        );
-        let floor_at = profile
-            .find(";; operator credential boundary")
-            .expect("the floor closes the profile");
-        assert!(profile.rfind("(allow file-read*").unwrap() < floor_at);
     }
 
     #[test]

@@ -139,9 +139,7 @@ async fn a_thread_session_keeps_no_artifacts_and_its_arc_reads_as_history() {
 
     for (target, lead) in [
         ("cairn:~/arc", "`cairn:~/arc` is retired."),
-        // A bare segment under a thread names a child thread (tenet 1510), so
-        // the artifact address a session reaches for is its generic one.
-        ("cairn:~/artifact", "A thread keeps no artifacts"),
+        ("cairn:~/plan", "A thread keeps no artifacts"),
     ] {
         let refused = common::change_resource_as_run(
             &orch,

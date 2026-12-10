@@ -94,211 +94,6 @@ pub async fn is_dormant_thread_session(db: &crate::storage::LocalDb, job_id: &st
 
 pub const SESSION_JOB_SHAPE: &str = "j.parent_job_id IS NULL AND j.uri_segment = 'thread'";
 
-/// Who a job's own attention (its questions, its failed turns) is for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReportingLine {
-    /// The operator: an issue's job or a task beneath one, a top-level
-    /// thread's session, task or service, or a job no thread owns.
-    Operator,
-    /// A child thread's session, a task beneath it at any depth, or its
-    /// service: a child reports to its parent (tenet 1510).
-    Parent {
-        child_thread_id: String,
-        parent_thread_id: String,
-    },
-}
-
-/// The one answer to "does this job report to the operator or to a parent
-/// thread", at any task depth. It walks `parent_job_id` up from the job: the
-/// first generation that belongs to an issue makes it the issue's (an issue
-/// under a child thread is still the operator's, as its attention always was),
-/// and the first that names a thread, as its session or task
-/// (`jobs.thread_id`) or as a service's owner (`jobs.service_thread_id`), is
-/// its owning thread. Every generation is stamped with its thread at creation
-/// ([`inherited_thread_id_conn`]), so the walk normally stops at the job
-/// itself; it does not depend on that.
-///
-/// A failed read is an error, never `Operator`: this chooses between two
-/// recipients, and an error must not route a child's attention to the
-/// operator. So is a lineage longer than [`MAX_TASK_DEPTH`], a cycle. A job,
-/// ancestor or thread that does not exist is `Operator`, the answer for any
-/// job no child thread owns.
-pub async fn reporting_line_conn(
-    conn: &crate::storage::TrackedConnection,
-    job_id: &str,
-) -> Result<ReportingLine, DbError> {
-    Ok(match owning_thread_conn(conn, job_id).await? {
-        Some(OwningThread {
-            thread_id,
-            parent_thread_id: Some(parent_thread_id),
-        }) => ReportingLine::Parent {
-            child_thread_id: thread_id,
-            parent_thread_id,
-        },
-        _ => ReportingLine::Operator,
-    })
-}
-
-/// The thread a job acts in, as its session, a task beneath it at any depth,
-/// or its service, with that thread's parent when it is a child thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OwningThread {
-    pub thread_id: String,
-    pub parent_thread_id: Option<String>,
-}
-
-/// The walk [`reporting_line_conn`] answers from: `None` for a job an issue
-/// owns (at any generation before a thread) or that no thread owns. The same
-/// errors as there: a failed read, or a lineage past [`MAX_TASK_DEPTH`].
-pub async fn owning_thread_conn(
-    conn: &crate::storage::TrackedConnection,
-    job_id: &str,
-) -> Result<Option<OwningThread>, DbError> {
-    let mut current = job_id.to_string();
-    for _ in 0..MAX_TASK_DEPTH {
-        let mut rows = conn
-            .query(
-                "SELECT j.parent_job_id, j.issue_id, th.id, th.parent_thread_id
-                   FROM jobs j
-                   LEFT JOIN threads th ON th.id = COALESCE(j.thread_id, j.service_thread_id)
-                  WHERE j.id = ?1",
-                params![current.as_str()],
-            )
-            .await?;
-        let Some(row) = rows.next().await? else {
-            return Ok(None);
-        };
-        let (parent_job, issue, thread, parent_thread) = (
-            row.opt_text(0)?,
-            row.opt_text(1)?,
-            row.opt_text(2)?,
-            row.opt_text(3)?,
-        );
-        drop(rows);
-        if issue.is_some() {
-            return Ok(None);
-        }
-        if let Some(thread_id) = thread {
-            return Ok(Some(OwningThread {
-                thread_id,
-                parent_thread_id: parent_thread,
-            }));
-        }
-        match parent_job {
-            Some(parent) => current = parent,
-            None => return Ok(None),
-        }
-    }
-    Err(DbError::internal(format!(
-        "job {job_id}'s lineage runs past {MAX_TASK_DEPTH} generations, so its reporting line cannot be read"
-    )))
-}
-
-/// The home of a thread row, from its own `name` and, for a child thread
-/// (tenet 1510), its parent's name: a query selects both, joining
-/// `threads parent ON parent.id = t.parent_thread_id`. Every place that turns
-/// a thread row into an address goes through here, so none can render a child
-/// as a top-level thread of its leaf name.
-pub fn thread_home(name: String, parent_name: Option<String>) -> cairn_uri::ThreadHome {
-    match parent_name {
-        Some(parent) => cairn_uri::ThreadHome::nested(parent, name),
-        None => cairn_uri::ThreadHome::top(name),
-    }
-}
-
-/// The one home-to-id resolver: the thread `home` names in the project with
-/// key `project_key`, or `None`. A top-level home matches only a top-level
-/// thread and a child home only that parent's child, so a leaf name is never
-/// looked up on its own.
-pub async fn thread_id_for_home_conn(
-    conn: &crate::storage::TrackedConnection,
-    project_key: &str,
-    home: &cairn_uri::ThreadHome,
-) -> Result<Option<String>, DbError> {
-    let key = cairn_uri::canonical_project(project_key);
-    let mut rows = match home.parts() {
-        (name, None) => {
-            conn.query(
-                "SELECT t.id FROM threads t JOIN projects p ON p.id = t.project_id
-                  WHERE p.key = ?1 AND t.name = ?2 AND t.parent_thread_id IS NULL",
-                params![key.as_str(), name],
-            )
-            .await?
-        }
-        (parent, Some(child)) => {
-            conn.query(
-                "SELECT c.id FROM threads c
-                   JOIN threads t ON t.id = c.parent_thread_id
-                   JOIN projects p ON p.id = t.project_id
-                  WHERE p.key = ?1 AND t.name = ?2 AND t.parent_thread_id IS NULL
-                    AND c.name = ?3",
-                params![key.as_str(), parent, child],
-            )
-            .await?
-        }
-    };
-    rows.next()
-        .await?
-        .map(|row| row.get::<String>(0))
-        .transpose()
-        .map_err(Into::into)
-}
-
-/// [`thread_id_for_home_conn`] within a project known by id.
-pub async fn thread_id_for_home_in_project_conn(
-    conn: &crate::storage::TrackedConnection,
-    project_id: &str,
-    home: &cairn_uri::ThreadHome,
-) -> Result<Option<String>, DbError> {
-    let mut rows = match home.parts() {
-        (name, None) => {
-            conn.query(
-                "SELECT id FROM threads
-                  WHERE project_id = ?1 AND name = ?2 AND parent_thread_id IS NULL",
-                params![project_id, name],
-            )
-            .await?
-        }
-        (parent, Some(child)) => {
-            conn.query(
-                "SELECT c.id FROM threads c JOIN threads t ON t.id = c.parent_thread_id
-                  WHERE t.project_id = ?1 AND t.name = ?2 AND t.parent_thread_id IS NULL
-                    AND c.name = ?3",
-                params![project_id, parent, child],
-            )
-            .await?
-        }
-    };
-    rows.next()
-        .await?
-        .map(|row| row.get::<String>(0))
-        .transpose()
-        .map_err(Into::into)
-}
-
-/// The inverse: thread id to its project key and home.
-pub async fn home_for_thread_conn(
-    conn: &crate::storage::TrackedConnection,
-    thread_id: &str,
-) -> Result<Option<(String, cairn_uri::ThreadHome)>, DbError> {
-    let mut rows = conn
-        .query(
-            "SELECT p.key, t.name, parent.name FROM threads t
-               JOIN projects p ON p.id = t.project_id
-               LEFT JOIN threads parent ON parent.id = t.parent_thread_id
-              WHERE t.id = ?1",
-            params![thread_id],
-        )
-        .await?;
-    let Some(row) = rows.next().await? else {
-        return Ok(None);
-    };
-    Ok(Some((
-        row.get::<String>(0)?,
-        thread_home(row.get::<String>(1)?, row.get::<Option<String>>(2)?),
-    )))
-}
-
 /// The job's canonical home URI. Issue jobs resolve to their node URI
 /// (`cairn://p/{KEY}/{number}/{seq}/{segment}`, nesting sub-agent tasks under
 /// their parent); a thread's session resolves to `cairn://p/{KEY}/{thread-name}`
@@ -328,14 +123,12 @@ pub async fn home_uri_for_job_conn(
                         parent.uri_segment, j.agent_config_id, t.name,
                         (j.thread_id IS NOT NULL AND {session}) AS is_thread_session,
                         j.service_thread_id, st.name AS service_thread_name,
-                        j.parent_job_id, tp.name, stp.name
+                        j.parent_job_id
                  FROM jobs j
                  LEFT JOIN issues i ON i.id = j.issue_id
                  LEFT JOIN jobs parent ON j.parent_job_id = parent.id
                  LEFT JOIN threads t ON t.id = COALESCE(j.thread_id, parent.thread_id)
-                 LEFT JOIN threads tp ON tp.id = t.parent_thread_id
                  LEFT JOIN threads st ON st.id = j.service_thread_id
-                 LEFT JOIN threads stp ON stp.id = st.parent_thread_id
                  JOIN projects p ON p.id = COALESCE(i.project_id, j.project_id)
                  LEFT JOIN executions e ON e.id = j.execution_id
                  WHERE j.id = ?1 LIMIT 1",
@@ -356,11 +149,9 @@ pub async fn home_uri_for_job_conn(
         return Ok(match row.opt_text(8)? {
             None => segment.map(|service| cairn_uri::build_project_service_uri(&key, &service)),
             Some(_) => match (row.opt_text(9)?, segment) {
-                (Some(thread), Some(service)) => Some(cairn_uri::build_thread_service_uri(
-                    &key,
-                    &thread_home(thread, row.opt_text(12)?),
-                    &service,
-                )),
+                (Some(thread), Some(service)) => {
+                    Some(cairn_uri::build_thread_service_uri(&key, &thread, &service))
+                }
                 _ => None,
             },
         });
@@ -375,10 +166,7 @@ pub async fn home_uri_for_job_conn(
     // Resolving a task here is what gives it a home URI at all: without one the
     // run cannot start, and every task spawned from a thread died at
     // `session_start_failed` before its agent spoke.
-    let thread_home = match row.opt_text(6)? {
-        Some(name) => Some(thread_home(name, row.opt_text(11)?)),
-        None => None,
-    };
+    let thread_name = row.opt_text(6)?;
     let is_session = row.opt_i64(7)?.unwrap_or_default() != 0;
     let issue_number = row.opt_i64(1)?;
     let seq = row.i64(2)? as i32;
@@ -386,8 +174,8 @@ pub async fn home_uri_for_job_conn(
     let parent_job_id = row.opt_text(10)?;
     drop(rows);
     let Some(segment) = segment else {
-        return Ok(match (thread_home, is_session) {
-            (Some(home), true) => Some(cairn_uri::build_thread_uri(&key, &home)),
+        return Ok(match (thread_name, is_session) {
+            (Some(name), true) => Some(cairn_uri::build_thread_uri(&key, &name)),
             _ => None,
         });
     };
@@ -410,11 +198,11 @@ pub async fn home_uri_for_job_conn(
             }),
         None => segment.clone(),
     };
-    if let Some(home) = thread_home {
+    if let Some(name) = thread_name {
         return Ok(Some(if is_session {
-            cairn_uri::build_thread_uri(&key, &home)
+            cairn_uri::build_thread_uri(&key, &name)
         } else {
-            cairn_uri::build_thread_task_uri(&key, &home, &task_path)
+            cairn_uri::build_thread_task_uri(&key, &name, &task_path)
         }));
     }
     let Some(number) = issue_number else {

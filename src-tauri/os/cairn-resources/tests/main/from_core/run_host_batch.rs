@@ -10,13 +10,12 @@ use std::time::Duration;
 /// cairn/6426 (b), the specimens' shape: a Codex nested batch with a
 /// `commit_msg` is still waiting for its job's home, which another batch
 /// occupies, when its call must answer. Its row is parked, names the batch
-/// it waits behind and the machine, and holds no branch: only a machine grant
-/// binds an execution base (the grant itself is `run_slot_publication`'s
-/// concern). Its result settles the parked row as usual.
+/// it waits behind and the machine, and retains its captured-base hold.
+/// Admission makes it running without changing that hold, and its result
+/// settles it as usual.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_committing_batch_waiting_for_its_home_detaches_parked_naming_its_predecessor() {
     let orch = env().await;
-    carried_by_codex(&orch).await;
     let mut request = call_request(declared_payload());
     request.tool_use_id = None;
     let deadlines = CallDeadlines::new(
@@ -45,7 +44,10 @@ async fn a_committing_batch_waiting_for_its_home_detaches_parked_naming_its_pred
     assert!(!text.contains("still running"), "{text}");
     let (state, holds, waiting_on) = detached_row(&orch, &control.request_id).await;
     assert_eq!(state, "parked", "never `running` while no machine has it");
-    assert_eq!(holds, 0, "no machine grant, so no branch hold");
+    assert_eq!(
+        holds, 1,
+        "commit authority holds the captured base before admission"
+    );
     assert_eq!(waiting_on.as_deref(), Some(waiting.as_str()));
     let rendered = cairn_resources::testing::request_lifecycle::read_request(
         &orch,
@@ -53,8 +55,7 @@ async fn a_committing_batch_waiting_for_its_home_detaches_parked_naming_its_pred
         &control.request_id,
         false,
     )
-    .await
-    .unwrap();
+    .await;
     assert!(
         rendered.contains("detached and not yet started"),
         "{rendered}"
@@ -64,15 +65,16 @@ async fn a_committing_batch_waiting_for_its_home_detaches_parked_naming_its_pred
         "{rendered}"
     );
 
-    deliver_and_expect_one_notice(&orch, &control.request_id, tx, "never placed").await;
+    control.admit().await;
+    let (state, holds, waiting_on) = detached_row(&orch, &control.request_id).await;
+    assert_eq!((state.as_str(), holds), ("running", 1));
+    assert_eq!(waiting_on, None);
+    deliver_and_expect_one_notice(&orch, &control.request_id, tx, "committed").await;
 }
 
 fn write_request(run_id: Option<&str>) -> McpCallbackRequest {
     McpCallbackRequest {
         run_id: run_id.map(str::to_string),
-        origin: run_id
-            .is_none()
-            .then_some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
         tool: "write".into(),
         tool_use_id: Some("tool-write".into()),
         ..call_request(json!({}))
@@ -176,7 +178,6 @@ async fn the_owner_cancels_one_parked_batch_and_releases_its_branch() {
             notified_ms: None,
             settlement: None,
             late_report: None,
-            published_ms: None,
             number: None,
         },
     )
@@ -193,10 +194,8 @@ async fn the_owner_cancels_one_parked_batch_and_releases_its_branch() {
     .expect("the parked commit-capable batch holds its branch")
     .with_live_progress(&orch);
     assert_eq!(hold.request_id, a.request_id);
-    let said = cairn_core::internal::orchestrator::base_advance::mutation_boundary_hold(
-        &Ok(Some(hold)),
-        &[],
-    );
+    let said =
+        cairn_core::internal::orchestrator::base_advance::mutation_boundary_hold(&Ok(Some(hold)));
     assert!(
         said.contains("now running item 1 of 1 (`cargo nextest run`)"),
         "{said}"

@@ -10,7 +10,7 @@ use cairn_core::models::{CommentSource, CreateComment, CreateIssue, CreateProjec
 use cairn_core::projects::crud as project_crud;
 use std::sync::Arc;
 
-pub(super) async fn seeded_orch() -> Orchestrator {
+async fn seeded_orch() -> Orchestrator {
     let local = LocalDb::open_migrated_for_test(tempfile::tempdir().unwrap().keep().join("t.db"))
         .await
         .unwrap();
@@ -444,7 +444,7 @@ async fn seed_issue(orch: &Orchestrator) -> (String, i32) {
     (issue.id, issue.number)
 }
 
-pub(super) fn request() -> McpCallbackRequest {
+fn request() -> McpCallbackRequest {
     McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
@@ -501,15 +501,7 @@ async fn creating_an_issue_with_an_unknown_label_creates_the_label() {
         vec!["execution-fabric"]
     );
 
-    let rendered = crate::issue::read_issue(
-        &orch.db.local,
-        &orch.db.local,
-        &orch.db.all_dbs().await,
-        "cairn",
-        2,
-    )
-    .await
-    .unwrap();
+    let rendered = crate::issue::read_issue(&orch.db.local, &orch.db.local, "cairn", 2).await;
     assert!(rendered.contains("execution-fabric"), "in: {rendered}");
 }
 
@@ -580,15 +572,7 @@ async fn patching_labels_whose_names_share_a_long_slug_prefix_attaches_each() {
     vocabulary_names.sort();
     assert_eq!(vocabulary_names, names.to_vec());
 
-    let rendered = crate::issue::read_issue(
-        &orch.db.local,
-        &orch.db.local,
-        &orch.db.all_dbs().await,
-        "cairn",
-        number,
-    )
-    .await
-    .unwrap();
+    let rendered = crate::issue::read_issue(&orch.db.local, &orch.db.local, "cairn", number).await;
     for name in &names {
         assert!(rendered.contains(name.as_str()), "{name} in: {rendered}");
     }
@@ -610,9 +594,7 @@ async fn read_collection_lists_comments_with_seq_source_and_content() {
     let (issue_id, number) = seed_issue(&orch).await;
     let c1 = seed_comment(&orch, &issue_id, "first comment").await;
     let _c2 = seed_comment(&orch, &issue_id, "second comment").await;
-    let rendered = crate::issue::read_issue_comments(&orch.db.local, "cairn", number)
-        .await
-        .unwrap();
+    let rendered = crate::issue::read_issue_comments(&orch.db.local, "cairn", number).await;
     assert!(rendered.contains("first comment"));
     assert!(rendered.contains("second comment"));
     // The raw UUID must NOT be surfaced as the comment identifier.
@@ -750,10 +732,7 @@ pub(super) fn change_item(
     }
 }
 
-pub(super) async fn apply(
-    orch: &Orchestrator,
-    item: &ChangeItem,
-) -> ResourceMutationResult<String> {
+async fn apply(orch: &Orchestrator, item: &ChangeItem) -> ResourceMutationResult<String> {
     dispatch_resource_change(orch, &request(), 0, item, false)
         .await
         .map(|change| change.summary)
@@ -761,7 +740,7 @@ pub(super) async fn apply(
 
 /// Apply a change as if it came from `run_id`, so re-parenting records the
 /// caller's root job in `parent_job_id`.
-pub(super) async fn apply_as_run(
+async fn apply_as_run(
     orch: &Orchestrator,
     item: &ChangeItem,
     run_id: &str,
@@ -782,7 +761,7 @@ pub(super) async fn apply_as_run(
 }
 
 /// Create an extra issue in `project_id`; returns (issue id, number).
-pub(super) async fn add_issue(orch: &Orchestrator, project_id: &str, title: &str) -> (String, i32) {
+async fn add_issue(orch: &Orchestrator, project_id: &str, title: &str) -> (String, i32) {
     let issue = issue_crud::create(
         &orch.db.local,
         &RealClock,
@@ -816,7 +795,7 @@ async fn parent_issue_id_of(orch: &Orchestrator, issue_id: &str) -> Option<Strin
         .parent_issue_id
 }
 
-pub(super) async fn parent_thread_id_of(orch: &Orchestrator, issue_id: &str) -> Option<String> {
+async fn parent_thread_id_of(orch: &Orchestrator, issue_id: &str) -> Option<String> {
     issue_crud::get(&orch.db.local, issue_id)
         .await
         .unwrap()
@@ -868,7 +847,7 @@ async fn parent_job_id_of(orch: &Orchestrator, issue_id: &str) -> Option<String>
 /// Seed a thread in `project_id` together with its session job and a live run
 /// on that session — the shape an agent actually holds a thread in. Returns
 /// (thread id, session job id, run id).
-pub(super) async fn seed_thread_session_run(
+async fn seed_thread_session_run(
     orch: &Orchestrator,
     project_id: &str,
     name: &str,
@@ -945,7 +924,7 @@ async fn parent_branch_of(orch: &Orchestrator, issue_id: &str) -> Option<String>
 }
 
 /// Run a SQL statement against the local db in a test.
-pub(super) async fn exec_sql(orch: &Orchestrator, sql: String) {
+async fn exec_sql(orch: &Orchestrator, sql: String) {
     orch.db
         .local
         .write(move |conn| {
@@ -1758,13 +1737,12 @@ async fn an_adopted_child_wakes_the_thread_without_minting_a_subscription() {
     );
     // The child issue is also what the thread's session sees itself watching.
     assert_eq!(
-        cairn_core::internal::orchestrator::wakes::coordinated_children_for_job(
+        cairn_core::internal::orchestrator::wakes::coordinated_child_issue_uris_for_job(
             &orch.db.local,
             &session
         )
         .await
-        .unwrap()
-        .open_uris(),
+        .unwrap(),
         vec![format!("cairn://p/cairn/{child_num}")]
     );
 }
@@ -1864,366 +1842,6 @@ async fn a_subagent_of_a_thread_files_for_that_thread() {
     assert_eq!(
         parent_thread_id_of(&orch, &child_id).await.as_deref(),
         Some(thread_id.as_str())
-    );
-}
-
-/// A child thread is created only by a write positively proven to act for its
-/// parent (tenet 1510): the parent's session or a task it spawned. Another
-/// thread, an issue agent, and a write with no run identity are all refused,
-/// and nothing is created for them.
-#[tokio::test]
-async fn only_the_parent_thread_creates_its_child_threads() {
-    let orch = seeded_orch().await;
-    let (_number, _job, issue_run) = seed_running_node(&orch).await;
-    let project_id: String = orch
-        .db
-        .local
-        .query_opt_text("SELECT project_id FROM jobs WHERE id = 'job-stop'", ())
-        .await
-        .unwrap()
-        .unwrap();
-    let (parent_id, session, parent_run) =
-        seed_thread_session_run(&orch, &project_id, "execution").await;
-    let (_, _, other_run) = seed_thread_session_run(&orch, &project_id, "harness").await;
-    exec_sql(
-        &orch,
-        format!(
-            "INSERT INTO jobs(id, parent_job_id, project_id, status, node_name, uri_segment, \
-             created_at, updated_at) \
-             VALUES ('execution-task', '{session}', '{project_id}', 'running', 'Explore', 'explore', 2, 2)"
-        ),
-    )
-    .await;
-    exec_sql(
-        &orch,
-        format!(
-            "INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at) \
-             VALUES ('run-execution-task', '{project_id}', 'execution-task', 'live', 2, 2)"
-        ),
-    )
-    .await;
-    let create = |name: &str| {
-        change_item(
-            "cairn://p/cairn/execution/threads",
-            ChangeMode::Append,
-            Some(serde_json::json!({"name": name, "jurisdiction": "A narrow watch"})),
-        )
-    };
-    let children = || async {
-        orch.db
-            .local
-            .query_all(
-                "SELECT name FROM threads WHERE parent_thread_id = ?1 ORDER BY name",
-                (parent_id.clone(),),
-                |row| cairn_core::internal::storage::RowExt::text(row, 0),
-            )
-            .await
-            .unwrap()
-    };
-
-    for (run, name, acts_for) in [
-        (Some(other_run.as_str()), "from-harness", "acts for harness"),
-        (Some(issue_run.as_str()), "from-issue", "acts for no thread"),
-        (None, "from-nobody", "acts for no thread"),
-    ] {
-        let refused = match run {
-            Some(run) => apply_as_run(&orch, &create(name), run).await,
-            None => apply(&orch, &create(name)).await,
-        }
-        .unwrap_err()
-        .error;
-        assert!(
-            refused.contains("only cairn://p/cairn/execution itself") && refused.contains(acts_for),
-            "{name}: {refused}"
-        );
-    }
-    assert!(children().await.is_empty());
-
-    apply_as_run(&orch, &create("from-session"), &parent_run)
-        .await
-        .unwrap();
-    apply_as_run(&orch, &create("from-task"), "run-execution-task")
-        .await
-        .unwrap();
-    assert_eq!(children().await, vec!["from-session", "from-task"]);
-}
-
-/// A child thread's claim to the operator and its tenet proposal are carried to
-/// its parent as messages from the child (tenet 1510): nothing reaches the
-/// operator's channels, `via` is neither needed nor used, and no tenet is
-/// proposed. The child is created with `charter`, the one thing that key can
-/// mean being its jurisdiction.
-#[tokio::test]
-async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
-    let orch = seeded_orch().await;
-    let (_number, _job, _issue_run) = seed_running_node(&orch).await;
-    let project_id: String = orch
-        .db
-        .local
-        .query_opt_text("SELECT project_id FROM jobs WHERE id = 'job-stop'", ())
-        .await
-        .unwrap()
-        .unwrap();
-    let (parent_id, _session, parent_run) =
-        seed_thread_session_run(&orch, &project_id, "execution").await;
-    let created = apply_as_run(
-        &orch,
-        &change_item(
-            "cairn://p/cairn/execution/threads",
-            ChangeMode::Append,
-            Some(serde_json::json!({"name": "latency", "charter": "Latency metrics"})),
-        ),
-        &parent_run,
-    )
-    .await
-    .unwrap();
-    assert!(
-        created.starts_with("Created child thread cairn://p/cairn/execution/latency.")
-            && created.matches("Adjusted:").count() == 1
-            && created.contains("Adjusted: `payload` charter → jurisdiction"),
-        "{created}"
-    );
-    let (child_id, jurisdiction) = orch
-        .db
-        .local
-        .query_one(
-            "SELECT id, jurisdiction FROM threads WHERE parent_thread_id = ?1",
-            (parent_id.clone(),),
-            |row| {
-                Ok((
-                    cairn_core::internal::storage::RowExt::text(row, 0)?,
-                    cairn_core::internal::storage::RowExt::opt_text(row, 1)?,
-                ))
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(jurisdiction.as_deref(), Some("Latency metrics"));
-    let child_session = cairn_core::threads::ensure_thread_session(&orch.db.local, &child_id)
-        .await
-        .unwrap();
-    exec_sql(
-        &orch,
-        format!(
-            "INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at) \
-             VALUES ('run-latency', '{project_id}', '{child_session}', 'live', 3, 3)"
-        ),
-    )
-    .await;
-    exec_sql(
-        &orch,
-        format!(
-            "INSERT INTO jobs(id, parent_job_id, project_id, status, node_name, uri_segment, \
-             created_at, updated_at) \
-             VALUES ('latency-task', '{child_session}', '{project_id}', 'running', 'Explore', 'explore', 3, 3)"
-        ),
-    )
-    .await;
-    exec_sql(
-        &orch,
-        format!(
-            "INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at) \
-             VALUES ('run-latency-task', '{project_id}', 'latency-task', 'live', 3, 3)"
-        ),
-    )
-    .await;
-    let owner = cairn_core::internal::project_services::ServiceOwner::Thread {
-        id: child_id.clone(),
-        home: cairn_uri::ThreadHome::parse_child("execution", "latency").unwrap(),
-    };
-    let service_job = cairn_core::internal::project_services::rows::ensure_service_job(
-        &orch.db.local,
-        &project_id,
-        &owner,
-        "probe",
-    )
-    .await
-    .unwrap();
-    let service_run = cairn_core::internal::project_services::rows::mint_run(
-        &orch.db.local,
-        &project_id,
-        &service_job,
-    )
-    .await
-    .unwrap();
-
-    // Every attributable act from a child authenticates through
-    // `authenticated_agent`: its session, a task it spawned, and a service it
-    // owns are each a canonical agent home at the child's address.
-    for (run, home) in [
-        (
-            "run-latency",
-            "cairn://p/cairn/execution/latency".to_string(),
-        ),
-        (
-            "run-latency-task",
-            "cairn://p/cairn/execution/latency/task/explore".to_string(),
-        ),
-        (
-            service_run.as_str(),
-            "cairn://p/cairn/execution/latency/services/probe".to_string(),
-        ),
-    ] {
-        let request = McpCallbackRequest {
-            run_id: Some(run.to_string()),
-            tool: "write".into(),
-            ..Default::default()
-        };
-        let agent = cairn_core::internal::mcp::handlers::run_context::authenticated_agent(
-            &orch.db, &request,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("{run} did not authenticate: {error}"));
-        assert_eq!(agent.home, home, "{run}");
-    }
-    let to_parent = || async {
-        orch.db
-            .local
-            .query_all(
-                "SELECT content FROM messages WHERE channel_id = ?1 ORDER BY created_at",
-                (parent_id.clone(),),
-                |row| cairn_core::internal::storage::RowExt::text(row, 0),
-            )
-            .await
-            .unwrap()
-    };
-    async fn count(orch: &Orchestrator, sql: &str) -> i64 {
-        orch.db
-            .local
-            .query_opt_i64(sql, ())
-            .await
-            .unwrap()
-            .unwrap_or(0)
-    }
-
-    // A failed reporting-line read refuses both acts with nothing sent: it
-    // never falls through to the operator or to a real proposal.
-    threads::REPORTING_LINE_READ_FAILS.with(|fails| fails.set(true));
-    for item in [
-        change_item(
-            "cairn://operator",
-            ChangeMode::Append,
-            Some(serde_json::json!({"content": "Unread line", "via": "cairn://channels/app"})),
-        ),
-        change_item(
-            "cairn://p/cairn/tenets",
-            ChangeMode::Append,
-            Some(serde_json::json!({"statement": "Unread lines are refused."})),
-        ),
-    ] {
-        let refused = apply_as_run(&orch, &item, "run-latency")
-            .await
-            .unwrap_err()
-            .error;
-        assert!(
-            refused.contains("reporting line could not be read")
-                && refused.contains("Nothing was sent"),
-            "{refused}"
-        );
-    }
-    threads::REPORTING_LINE_READ_FAILS.with(|fails| fails.set(false));
-    assert_eq!(
-        count(&orch, "SELECT COUNT(*) FROM operator_messages").await,
-        0
-    );
-    assert_eq!(count(&orch, "SELECT COUNT(*) FROM tenets").await, 0);
-    assert!(to_parent()
-        .await
-        .iter()
-        .all(|message| !message.contains("Unread line")));
-
-    let claimed = apply_as_run(
-        &orch,
-        &change_item(
-            "cairn://operator",
-            ChangeMode::Append,
-            Some(serde_json::json!({
-                "content": "p99 regressed 40% on the merge route",
-                "default": "I keep watching it",
-                "via": "cairn://channels/imessage"
-            })),
-        ),
-        "run-latency",
-    )
-    .await
-    .unwrap();
-    assert!(
-        claimed.starts_with("The operator was not told.")
-            && claimed.contains(
-                "went to your parent cairn://p/cairn/execution as cairn://p/cairn/messages/"
-            )
-            && claimed.matches("Adjusted:").count() == 1
-            && claimed.contains("Adjusted: `payload.via` cairn://channels/imessage → not used"),
-        "{claimed}"
-    );
-    // Without `via`, which a child need not send, the claim is delivered and
-    // nothing is adjusted.
-    let from_task = apply_as_run(
-        &orch,
-        &change_item(
-            "cairn://operator",
-            ChangeMode::Append,
-            Some(serde_json::json!({
-                "content": "The probe found a second slow route"
-            })),
-        ),
-        "run-latency-task",
-    )
-    .await
-    .unwrap();
-    assert!(
-        from_task.starts_with("The operator was not told.") && !from_task.contains("Adjusted:"),
-        "a child's task reports to the parent too: {from_task}"
-    );
-    assert!(
-        to_parent()
-            .await
-            .iter()
-            .any(|message| message.contains("The probe found a second slow route")),
-        "delivered without via"
-    );
-    assert_eq!(
-        count(&orch, "SELECT COUNT(*) FROM operator_messages").await,
-        0
-    );
-    let delivered = to_parent().await;
-    assert!(
-        delivered.iter().any(
-            |message| message.contains("p99 regressed 40% on the merge route")
-                && message.contains("I keep watching it")
-                && message.contains("cairn://p/cairn/execution/latency")
-        ),
-        "{delivered:?}"
-    );
-
-    let proposed = apply_as_run(
-        &orch,
-        &change_item(
-            "cairn://p/cairn/tenets",
-            ChangeMode::Append,
-            Some(serde_json::json!({
-                "statement": "Latency budgets are set per route.",
-                "rationale": "One budget hides the slow route.",
-                "supersedes": [12]
-            })),
-        ),
-        "run-latency",
-    )
-    .await
-    .unwrap();
-    assert!(
-        proposed.starts_with("Sent proposal to parent; no tenet was proposed."),
-        "{proposed}"
-    );
-    assert_eq!(count(&orch, "SELECT COUNT(*) FROM tenets").await, 0);
-    let delivered = to_parent().await;
-    assert!(
-        delivered.iter().any(
-            |message| message.contains("Latency budgets are set per route.")
-                && message.contains("One budget hides the slow route.")
-                && message.contains("cairn://p/cairn/tenets/12")
-        ),
-        "{delivered:?}"
     );
 }
 
@@ -2818,7 +2436,7 @@ fn dummy_value(ty: cairn_common::contract::KeyType) -> serde_json::Value {
         KeyType::Bool => serde_json::json!(true),
         KeyType::Int => serde_json::json!(1),
         KeyType::Float => serde_json::json!(1.0),
-        KeyType::Array(_) => serde_json::json!([]),
+        KeyType::Array => serde_json::json!([]),
         KeyType::Object => serde_json::json!({}),
         KeyType::Any => serde_json::Value::Null,
     }
@@ -2889,10 +2507,6 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::NodeMessages => "cairn://p/cairn/1/1/builder/messages",
         K::NodeProgress => "cairn://p/cairn/1/1/builder/progress",
         K::NodeRebase => "cairn://p/cairn/1/1/builder/rebase",
-        K::NodePreview => "cairn://p/cairn/1/1/builder/preview",
-        K::IssuePreview => "cairn://p/cairn/1/preview",
-        K::ProjectMetrics => "cairn://p/cairn/metrics",
-        K::ProjectMetric => "cairn://p/cairn/metrics/execution.queue-wait-p95",
         K::NodeArtifact => "cairn://p/cairn/1/1/builder/plan",
         K::NodePage => "cairn://p/cairn/1/1/builder/pages/board",
         K::NodeTerminal => "cairn://p/cairn/1/1/builder/terminal/dev",
@@ -2952,7 +2566,6 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::Request => "cairn://requests/request-1",
         K::Grant => "cairn://grants/grant-1",
         K::ModelsSession => "cairn://models/sessions/session-1",
-        K::ModelsEmbeddings => "cairn://models/embeddings",
         K::Inference => "cairn://inference",
         K::InferenceDeployment => "cairn://inference/deployments/dsv4f-tp2",
         K::ModelsAccounts => "cairn://models/accounts",
@@ -2969,9 +2582,6 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::InferenceGeneration => "cairn://inference/generations/g1",
         K::InferenceRuns => "cairn://inference/runs",
         K::InferenceRun => "cairn://inference/runs/7",
-        K::InferenceVerification => {
-            "cairn://inference/verifications/4f0c1a2b-0000-4000-8000-000000000001"
-        }
         K::ProjectAttachment => "cairn://p/cairn/4647/attachments/1",
         K::ProjectImage => "cairn://p/cairn/4647/images/1",
         K::ProjectEventEndpoints => "cairn://p/cairn/events/endpoints",
@@ -2986,7 +2596,6 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         // the arm above: the parity check panics on the first unsampled kind and
         // never reaches any later one, so the whole tail of the table —
         // including attachments — was going unchecked.
-        K::ThreadChildren => "cairn://p/cairn/harness/threads",
         K::ThreadQueue => "cairn://p/cairn/harness/queue",
         K::ProjectQueue => "cairn://p/cairn/queue",
         K::ThreadDb => "cairn://p/cairn/harness/db",
@@ -3044,144 +2653,6 @@ async fn contract_mutations_all_have_dispatch_arms() {
             }
         }
     }
-}
-
-/// The reverse of `contract_mutations_all_have_dispatch_arms`: what the
-/// contract table does NOT advertise must be refused at the gate, and what it
-/// does advertise must never be refused as unsupported or read-only.
-///
-/// `advertises` stands in for the table so the negative control can hand it a
-/// table that has drifted from the dispatcher. Every mismatch is collected, so
-/// one drift cannot hide the next behind its panic.
-async fn gate_parity_mismatches(
-    orch: &Orchestrator,
-    kinds: &[cairn_uri::ResourceKind],
-    advertises: impl Fn(cairn_uri::ResourceKind, ChangeMode) -> Option<&'static MutationSpec>,
-) -> Vec<String> {
-    const UNSUPPORTED: &str = "Unsupported resource mutation";
-    // The tenet arm refuses every edit ahead of the gate, with a more
-    // instructive message. The exception covers only that exact refusal.
-    let pre_gate_refusal = |kind| match kind {
-        cairn_uri::ResourceKind::ProjectTenet => Some(cairn_core::tenets::IMMUTABLE_REFUSAL),
-        _ => None,
-    };
-    // An artifact `replace` is carried out as the create it means, so with no
-    // payload it is refused for carrying no body rather than as unsupported.
-    let carried_as_create = |kind, mode| {
-        mode == ChangeMode::Replace
-            && matches!(
-                kind,
-                cairn_uri::ResourceKind::NodeArtifact | cairn_uri::ResourceKind::TaskArtifact
-            )
-    };
-    // An append to an issue's /comments is carried out as the issue's comment
-    // append, so with no payload it is refused there for carrying no content.
-    let carried_as_comment = |kind, mode, error: &str| {
-        kind == cairn_uri::ResourceKind::IssueComments
-            && mode == ChangeMode::Append
-            && cairn_common::contract::mutation_spec(
-                cairn_uri::ResourceKind::Issue,
-                ChangeMode::Append,
-            )
-            .is_some_and(|spec| error.contains(&format!("for '{}'", spec.label)))
-    };
-    let samples = cairn_uri::samples::every_resource_variant();
-    let mut mismatches = Vec::new();
-    for &kind in kinds {
-        let Some(sample) = samples.iter().find(|sample| sample.resource.kind() == kind) else {
-            mismatches.push(format!("no canonical sample for {kind:?}"));
-            continue;
-        };
-        let uri = sample.resource.to_uri();
-        for &mode in ChangeMode::ALL {
-            // Apply is the preview->apply control mode and revert a commit-wide
-            // bare-file operation; both are refused before resource dispatch.
-            if matches!(mode, ChangeMode::Apply | ChangeMode::Revert) {
-                continue;
-            }
-            let context = format!("{uri} ({kind:?}) mode={}", mode_name(mode));
-            match advertises(kind, mode) {
-                Some(spec) => {
-                    let item = change_item(&uri, mode, Some(required_payload(spec)));
-                    if let Err(failure) = gate_resource_change(0, &item, &sample.resource) {
-                        if failure.error.contains(UNSUPPORTED) {
-                            mismatches.push(format!(
-                                "advertised mutation refused by the gate: {context}: {}",
-                                failure.error
-                            ));
-                        }
-                    }
-                }
-                None => {
-                    let item = change_item(&uri, mode, None);
-                    let refused =
-                        match dispatch_resource_change(orch, &request(), 0, &item, true).await {
-                            Ok(change) => Err(change.summary),
-                            Err(failure) => {
-                                if failure.error.contains(UNSUPPORTED)
-                                    || pre_gate_refusal(kind).is_some_and(|r| failure.error == r)
-                                    || (carried_as_create(kind, mode)
-                                        && failure
-                                            .error
-                                            .contains(super::artifacts::REPLACE_NEEDS_A_BODY))
-                                    || carried_as_comment(kind, mode, &failure.error)
-                                {
-                                    Ok(())
-                                } else {
-                                    Err(failure.error)
-                                }
-                            }
-                        };
-                    if let Err(outcome) = refused {
-                        mismatches.push(format!(
-                            "unadvertised mutation not refused at the gate: {context}: {outcome}"
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    mismatches
-}
-
-#[tokio::test]
-async fn unadvertised_mutations_are_refused_at_the_gate() {
-    let orch = seeded_orch().await;
-    let kinds: Vec<_> = cairn_common::contract::RESOURCE_CONTRACTS
-        .iter()
-        .map(|contract| contract.kind)
-        .collect();
-    let mismatches =
-        gate_parity_mismatches(&orch, &kinds, cairn_common::contract::mutation_spec).await;
-    assert!(
-        mismatches.is_empty(),
-        "{} contract/gate mismatches:\n{}",
-        mismatches.len(),
-        mismatches.join("\n")
-    );
-}
-
-/// Negative control: a table that omits a mode the dispatcher handles (an
-/// issue's patch) is caught, because the real gate lets that mode through.
-#[tokio::test]
-async fn gate_parity_catches_a_contract_that_omits_a_handled_mode() {
-    use cairn_uri::ResourceKind as K;
-    assert!(cairn_common::contract::mutation_spec(K::Issue, ChangeMode::Patch).is_some());
-    let orch = seeded_orch().await;
-    let drifted = |kind, mode| {
-        if (kind, mode) == (K::Issue, ChangeMode::Patch) {
-            None
-        } else {
-            cairn_common::contract::mutation_spec(kind, mode)
-        }
-    };
-    let mismatches = gate_parity_mismatches(&orch, &[K::Issue], drifted).await;
-    assert_eq!(mismatches.len(), 1, "{mismatches:#?}");
-    assert!(
-        mismatches[0].contains("not refused at the gate") && mismatches[0].contains("mode=patch"),
-        "{}",
-        mismatches[0]
-    );
 }
 
 /// The same parity claim, aimed at a THREAD's writable subtree.
@@ -3688,8 +3159,7 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
         &params,
         cairn_core::internal::resource_support::paging::ReadLimits::Paged,
     )
-    .await
-    .unwrap();
+    .await;
     assert!(rendered.contains("Newer two"), "{rendered}");
     assert!(!rendered.contains("Newer one") && !rendered.contains("Needle"));
     assert_eq!(
@@ -3707,8 +3177,7 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
         }],
         cairn_core::internal::resource_support::paging::ReadLimits::Paged,
     )
-    .await
-    .unwrap_err();
+    .await;
     assert!(searched.contains("/search?q="), "{searched}");
 
     for content in ["first comment", "second comment"] {
@@ -3725,9 +3194,7 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
         value: "json".into(),
     }];
     let json: serde_json::Value = serde_json::from_str(
-        &crate::posts::read_post(&orch.db.local, None, post.id, &json_params)
-            .await
-            .unwrap(),
+        &crate::posts::read_post(&orch.db.local, None, post.id, &json_params).await,
     )
     .unwrap();
     assert_eq!(json["post"]["content"], "old match");
@@ -3737,9 +3204,7 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
     assert!(json["comments"][0]["author"].is_object());
     assert!(json["comments"][0]["appearance"].is_object());
 
-    let markdown = crate::posts::read_post(&orch.db.local, None, post.id, &[])
-        .await
-        .unwrap();
+    let markdown = crate::posts::read_post(&orch.db.local, None, post.id, &[]).await;
     let first = markdown.find("first comment").unwrap();
     let second = markdown.find("second comment").unwrap();
     assert!(first < second, "comments must render in creation order");
@@ -3794,7 +3259,6 @@ async fn seed_post(
         None,
         VerificationStrength::new("strong").unwrap(),
         900,
-        vec![cairn_common::identity::ProofAlgorithm::Ed25519],
     )
     .unwrap();
     let evidence = AppearanceEvidence::new(
@@ -4054,9 +3518,7 @@ async fn a_thread_proposes_and_withdraws_tenets_but_never_answers_or_edits_them(
         tenet.row.rationale.as_deref(),
         Some("Rejected: Z, because it doubles the release time (cairn://p/cairn/1).")
     );
-    let entity = crate::tenets::read_entity(&orch.db.local, "cairn", "1", &[])
-        .await
-        .unwrap();
+    let entity = crate::tenets::read_entity(&orch.db.local, "cairn", "1", &[]).await;
     assert!(
         entity.contains(
             "X ships via Y.\n\n## Rationale\n\nRejected: Z, because it doubles the release time"
@@ -4346,8 +3808,7 @@ async fn question_resource_patch_names_the_actual_answering_node() {
     .unwrap();
     let rendered =
         crate::node::read_question(&orch.db.local, "cairn", number, 1, "builder", None, "q-1")
-            .await
-            .unwrap();
+            .await;
     assert!(
         rendered.contains("Resolved resource_patch by cairn://p/cairn/answerer"),
         "the receipt must name the answering node rather than the asker: {rendered}"
@@ -4407,26 +3868,9 @@ async fn question_resource_patch_requires_a_caller_instead_of_impersonating_the_
 }
 
 #[tokio::test]
-async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
+async fn issue_message_cc_keeps_channel_delivery_and_uses_direct_recipients() {
     let orch = seeded_orch().await;
     let (number, job, _) = seed_running_node(&orch).await;
-    // Keep the builder the newest top-level node, hence the issue's reader.
-    exec_sql(
-        &orch,
-        "INSERT INTO jobs(id, execution_id, recipe_node_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment) \
-         SELECT 'job-sibling', execution_id, 'reviewer', issue_id, project_id, 'Reviewer', 'running', 0, 0, 'reviewer' \
-         FROM jobs WHERE id = 'job-stop'"
-            .to_string(),
-    )
-    .await;
-    exec_sql(
-        &orch,
-        "INSERT INTO runs(id, issue_id, project_id, job_id, status, created_at, updated_at) \
-         SELECT 'run-sibling', issue_id, project_id, 'job-sibling', 'live', 0, 0 \
-         FROM jobs WHERE id = 'job-sibling'"
-            .to_string(),
-    )
-    .await;
     let project_id = cairn_core::internal::mcp::handlers::run_context::project_id_by_key(
         &orch.db.local,
         "cairn",
@@ -4459,49 +3903,15 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
             )
             .await
             .unwrap(),
-        Some(3)
+        Some(2)
     );
-    let channel_id = orch.db.local.query_one(
-        "SELECT id FROM messages WHERE channel_type = 'issue' AND channel_id = ?1 AND content = 'channel and cc'",
-        (format!("cairn/{number}"),),
-        |row| cairn_core::internal::storage::RowExt::text(row, 0),
-    ).await.unwrap();
-    let copy_id = format!("issue-channel:{channel_id}");
-    let copy = cairn_core::messages::db::get_message_by_id_async(&orch.db.local, &copy_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(copy.channel_type, cairn_core::models::ChannelType::Direct);
-    assert_eq!(
-        copy.urgency,
-        Some(cairn_core::messages::queued::DeliveryUrgency::Passive)
-    );
-    let copy_recipients = orch.db.local.query_all(
-        "SELECT recipient_job_id FROM message_recipients WHERE message_id = ?1 ORDER BY recipient_job_id",
-        (copy_id.clone(),),
-        |row| cairn_core::internal::storage::RowExt::text(row, 0),
-    ).await.unwrap();
-    assert_eq!(copy_recipients, vec![job.clone()]);
-
     let notices = cairn_core::messages::side_channel::peek_pending_side_channel_for_job_async(
         &orch.db.local,
         &job,
     )
     .await
     .unwrap();
-    assert!(!notices
-        .iter()
-        .any(|notice| serde_json::to_value(notice).unwrap()["content"]
-            .as_str()
-            .is_some_and(|content| content.contains("channel and cc"))));
-    let sibling_notices =
-        cairn_core::messages::side_channel::peek_pending_side_channel_for_job_async(
-            &orch.db.local,
-            "job-sibling",
-        )
-        .await
-        .unwrap();
-    assert!(sibling_notices
+    assert!(notices
         .iter()
         .any(|notice| serde_json::to_value(notice).unwrap()["content"]
             .as_str()
@@ -4517,8 +3927,8 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
         .db
         .local
         .query_one(
-            "SELECT id FROM messages WHERE channel_type = 'direct' AND content = 'channel and cc' AND id != ?1",
-            (copy_id,),
+            "SELECT id FROM messages WHERE channel_type = 'direct' AND content = 'channel and cc'",
+            (),
             |row| cairn_core::internal::storage::RowExt::text(row, 0),
         )
         .await
@@ -4531,14 +3941,6 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
         message.urgency,
         Some(cairn_core::messages::queued::DeliveryUrgency::Passive)
     );
-    let cc_recipients = orch.db.local.query_all(
-        "SELECT recipient_job_id FROM message_recipients WHERE message_id = ?1 ORDER BY recipient_job_id",
-        (message_id,),
-        |row| cairn_core::internal::storage::RowExt::text(row, 0),
-    ).await.unwrap();
-    let mut expected_cc = vec![cc_job.clone(), other_job.clone()];
-    expected_cc.sort();
-    assert_eq!(cc_recipients, expected_cc);
     for (reader, other) in [
         (&cc_job, "cairn://p/cairn/other"),
         (&other_job, "cairn://p/cairn/hillclimbing"),
@@ -4581,300 +3983,5 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
             .await
             .unwrap(),
         Some(0)
-    );
-}
-
-/// Seed a running `fix-carrier` task under the `builder` node that
-/// [`seed_running_node`] made, with a live run of its own.
-async fn seed_running_task(orch: &Orchestrator) {
-    exec_sql(
-        orch,
-        "INSERT INTO jobs(id, parent_job_id, execution_id, issue_id, project_id, status, node_name, uri_segment, created_at, updated_at) \
-         SELECT 'task-fix', id, execution_id, issue_id, project_id, 'running', 'Build', 'fix-carrier', 2, 2 FROM jobs WHERE id = 'job-stop'"
-            .to_string(),
-    )
-    .await;
-    exec_sql(
-        orch,
-        "INSERT INTO runs(id, issue_id, project_id, job_id, status, created_at, updated_at) \
-         SELECT 'run-task', issue_id, project_id, 'task-fix', 'live', 2, 2 FROM jobs WHERE id = 'job-stop'"
-            .to_string(),
-    )
-    .await;
-}
-
-/// The jobs a stored message with `content` was delivered to, in order.
-pub(super) async fn recipients_of(orch: &Orchestrator, content: &str) -> Vec<String> {
-    let content = content.to_string();
-    orch.db
-        .local
-        .read(move |conn| {
-            let content = content.clone();
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT r.recipient_job_id FROM message_recipients r \
-                         JOIN messages m ON m.id = r.message_id \
-                         WHERE m.content = ?1 ORDER BY r.position",
-                        (content.as_str(),),
-                    )
-                    .await?;
-                let mut jobs = Vec::new();
-                while let Some(job) =
-                    cairn_core::internal::storage::next_opt_text(&mut rows, 0).await?
-                {
-                    jobs.push(job);
-                }
-                Ok(jobs)
-            })
-        })
-        .await
-        .unwrap()
-}
-
-/// The agent instructions say a message is sent by appending `content` to a
-/// node or task URI. Each form delivers one message to that recipient through
-/// the `/messages` path and answers with that path's reply.
-#[tokio::test]
-async fn a_content_append_to_a_node_or_task_address_sends_the_message() {
-    let orch = seeded_orch().await;
-    let (number, node_job, run) = seed_running_node(&orch).await;
-    seed_running_task(&orch).await;
-    let node = format!("cairn://p/cairn/{number}/1/builder");
-    let task = format!("{node}/task/fix-carrier");
-
-    let append = |target: String, content: &str| {
-        change_item(
-            &target,
-            ChangeMode::Append,
-            Some(serde_json::json!({"content": content})),
-        )
-    };
-    let bare = apply(&orch, &append(node.clone(), "to the node"))
-        .await
-        .unwrap();
-    let via_messages = apply(&orch, &append(format!("{node}/messages"), "to the node"))
-        .await
-        .unwrap();
-    assert_eq!(bare, via_messages, "one path, one reply");
-    assert!(!bare.contains("Adjusted:"), "{bare}");
-    assert_eq!(
-        recipients_of(&orch, "to the node").await,
-        vec![node_job.clone(), node_job.clone()]
-    );
-
-    apply(&orch, &append(task.clone(), "to the task"))
-        .await
-        .unwrap();
-    assert_eq!(recipients_of(&orch, "to the task").await, vec!["task-fix"]);
-
-    apply_as_run(
-        &orch,
-        &append("cairn:~/task/fix-carrier".into(), "from the parent"),
-        &run,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        recipients_of(&orch, "from the parent").await,
-        vec!["task-fix"]
-    );
-}
-
-/// `escalate` and `cc` mean on a bare node what they mean on its `/messages`.
-#[tokio::test]
-async fn a_node_message_append_takes_escalate_and_cc() {
-    let orch = seeded_orch().await;
-    let (number, node_job, _) = seed_running_node(&orch).await;
-    seed_running_task(&orch).await;
-    let node = format!("cairn://p/cairn/{number}/1/builder");
-    apply(
-        &orch,
-        &change_item(
-            &node,
-            ChangeMode::Append,
-            Some(serde_json::json!({
-                "content": "look now",
-                "escalate": true,
-                "cc": [format!("{node}/task/fix-carrier")],
-            })),
-        ),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        recipients_of(&orch, "look now").await,
-        vec![node_job, "task-fix".to_string()]
-    );
-    let urgency = orch
-        .db
-        .local
-        .query_opt_text(
-            "SELECT urgency FROM messages WHERE content = 'look now'",
-            (),
-        )
-        .await
-        .unwrap();
-    assert_eq!(urgency.as_deref(), Some("interrupt"));
-}
-
-/// Without `content` the append is not one definite act, so it is refused; the
-/// refusal leads with the message action and its example, then names the
-/// node's patch actions, where a payload like `{action:"stop"}` belongs.
-#[tokio::test]
-async fn a_node_append_without_content_is_refused_naming_the_message_action_first() {
-    let orch = seeded_orch().await;
-    let (number, _, _) = seed_running_node(&orch).await;
-    let refusal = apply(
-        &orch,
-        &change_item(
-            &format!("cairn://p/cairn/{number}/1/builder"),
-            ChangeMode::Append,
-            Some(serde_json::json!({"action": "stop"})),
-        ),
-    )
-    .await
-    .unwrap_err()
-    .error;
-    let message = refusal.find("'send direct message'").expect(&refusal);
-    let example = refusal
-        .find("mode:\"append\",payload:{content:")
-        .expect(&refusal);
-    let stop = refusal.find("stop a running node").expect(&refusal);
-    let placement = refusal
-        .find("set or clear the node's placement default")
-        .expect(&refusal);
-    assert!(
-        message < example && example < stop && stop < placement,
-        "{refusal}"
-    );
-}
-
-/// An append to an issue's `/comments` is the comment append on the issue,
-/// and the reply names where it went.
-#[tokio::test]
-async fn a_content_append_to_issue_comments_adds_the_comment() {
-    let orch = seeded_orch().await;
-    let (issue_id, number) = seed_issue(&orch).await;
-    let summary = apply(
-        &orch,
-        &change_item(
-            &format!("cairn://p/cairn/{number}/comments"),
-            ChangeMode::Append,
-            Some(serde_json::json!({"content": "via the collection"})),
-        ),
-    )
-    .await
-    .unwrap();
-    let listed = comments::list(&orch.db.local, &issue_id).await.unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].content, "via the collection");
-    assert_eq!(summary.matches("Adjusted:").count(), 1, "{summary}");
-    assert!(
-        summary.contains(&format!("`cairn://p/cairn/{number}`")),
-        "{summary}"
-    );
-}
-
-/// An issue's success criteria ride the issue write itself (cairn/8651): the
-/// spellings with one meaning are mapped with an `Adjusted:` line, a key and
-/// its alias together are refused, the read shows the section, and a merge
-/// through the status patch freezes them.
-#[tokio::test]
-async fn success_criteria_ride_the_issue_write_and_freeze_at_merge() {
-    let orch = seeded_orch().await;
-    let (_, _, run_id) = seed_running_node(&orch).await;
-    let summary = apply_as_run(
-        &orch,
-        &change_item(
-            "cairn://p/cairn/issues",
-            ChangeMode::Append,
-            Some(serde_json::json!({
-                "title": "Refusals go to zero",
-                "criteria": {"metric": "harness.write-refused", "op": "<=", "threshold": 0, "within": "14d"},
-            })),
-        ),
-        &run_id,
-    )
-    .await
-    .unwrap();
-    assert!(
-        summary.contains(
-            "Adjusted: criteria → success; success {…} → [{…}]; success[0].op → success[0].comparison"
-        ),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("Filed the criterion: harness.write-refused <= 0 within 14d from live"),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("metric harness.write-refused is not defined yet"),
-        "{summary}"
-    );
-    let rendered = crate::issue::read_issue(
-        &orch.db.local,
-        &orch.db.local,
-        &orch.db.all_dbs().await,
-        "cairn",
-        2,
-    )
-    .await
-    .unwrap();
-    assert!(
-        rendered
-            .contains("## Success criteria\n\n- harness.write-refused <= 0 within 14d from live"),
-        "{rendered}"
-    );
-
-    let both = apply(
-        &orch,
-        &change_item(
-            "cairn://p/cairn/2",
-            ChangeMode::Patch,
-            Some(serde_json::json!({"success": [], "success_criteria": []})),
-        ),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        format!("{both:?}").contains("give `success` alone"),
-        "{both:?}"
-    );
-
-    apply(
-        &orch,
-        &change_item(
-            "cairn://p/cairn/2",
-            ChangeMode::Patch,
-            Some(serde_json::json!({"status": "merged"})),
-        ),
-    )
-    .await
-    .unwrap();
-    let late = apply(
-        &orch,
-        &change_item(
-            "cairn://p/cairn/2",
-            ChangeMode::Patch,
-            Some(serde_json::json!({"success": [{"metric": "harness.write-refused", "threshold": 1}]})),
-        ),
-    )
-    .await
-    .unwrap_err();
-    assert!(format!("{late:?}").contains("froze at merge"), "{late:?}");
-    // Never defined before the merge: dropped, and the read says why.
-    let rendered = crate::issue::read_issue(
-        &orch.db.local,
-        &orch.db.local,
-        &orch.db.all_dbs().await,
-        "cairn",
-        2,
-    )
-    .await
-    .unwrap();
-    assert!(
-        rendered.contains("dropped: metric harness.write-refused was never defined before merge"),
-        "{rendered}"
     );
 }

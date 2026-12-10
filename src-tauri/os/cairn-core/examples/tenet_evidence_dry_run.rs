@@ -33,10 +33,9 @@
 
 use std::io::Write;
 
-use cairn_core::internal::embeddings::{gateway_embedder, Corpus, Embed, Lane, Purpose};
+use cairn_core::internal::embeddings::{gateway_embedder, Corpus, Embed, Purpose};
 use cairn_core::internal::storage::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
-use cairn_core::tenets::evidence::candidates::prepare;
-use cairn_core::tenets::evidence::{events, vectors, EMBED_CHUNK, KNN_FLOOR, KNN_K};
+use cairn_core::tenets::evidence::{events, judge, vectors, EMBED_CHUNK, KNN_FLOOR, KNN_K};
 use cairn_core::tenets::{TenetFilter, TenetStatus, TenetView};
 use cairn_core::transitions::Resolution;
 
@@ -104,7 +103,7 @@ async fn embed_all(
         // A transient gateway failure is retried inside the facet, as it is
         // for the worker.
         match embedder
-            .embed(Lane::Background, Corpus::Resources, purpose, chunk.to_vec())
+            .embed(Corpus::Resources, purpose, chunk.to_vec())
             .await
         {
             Ok(embedded) => out.extend(embedded.vectors),
@@ -126,7 +125,7 @@ async fn bisect(jwt: &str, texts: &[String], purpose: Purpose) {
     let probe = gateway_embedder(jwt.to_string());
     let total: usize = texts.iter().map(String::len).sum();
     if probe
-        .embed(Lane::Background, Corpus::Resources, purpose, texts.to_vec())
+        .embed(Corpus::Resources, purpose, texts.to_vec())
         .await
         .is_ok()
     {
@@ -164,7 +163,7 @@ fn quantile(sorted: &[f32], q: f64) -> f32 {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    cairn_checkenv::install_checkout_identity(env!("CARGO_MANIFEST_DIR"));
+    cairn_build_id::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(db_path) = args.first() else {
         eprintln!("usage: tenet_evidence_dry_run <DB_PATH> [PROJECT_KEY] [N]");
@@ -284,21 +283,21 @@ async fn main() {
             let text: String = view.row.statement.chars().take(90).collect();
             println!("  {mark} {score:.3}  #{} {text}", view.row.number);
         }
-        let similarity = scored
+        let candidates: Vec<&TenetView> = scored
             .iter()
-            .map(|(score, view)| (view.uri.clone(), *score))
+            .filter(|(score, _)| *score >= KNN_FLOOR)
+            .take(KNN_K)
+            .map(|(_, view)| *view)
             .collect();
-        // Prose only: this calibration reads no merge digest.
-        let prepared = prepare(&event.text, &approved, &similarity, None);
-        if !prepared.candidates.is_empty() {
+        if !candidates.is_empty() {
             judged_events += 1;
-            judged_pairs += prepared.candidates.len();
+            judged_pairs += candidates.len();
             if let Some(file) = out.as_mut() {
                 let line = serde_json::json!({
                     "source": event.source_uri,
-                    "candidates": prepared.views().iter().map(|view| view.row.number).collect::<Vec<_>>(),
-                    "input": prepared.input,
-                    "decision": prepared.decision,
+                    "candidates": candidates.iter().map(|view| view.row.number).collect::<Vec<_>>(),
+                    "input": event.text,
+                    "decision": judge::decision(&candidates),
                 });
                 writeln!(file, "{line}").expect("write judge args");
             }

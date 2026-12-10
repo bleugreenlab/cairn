@@ -44,12 +44,6 @@ pub fn reconcile_stale_runs(
     boot_at: i64,
     processes: &dyn crate::agent_process::orphan::ProcessTable,
 ) {
-    // A message replacement the previous host reserved never installed: fail
-    // it, keeping its draft and the old history. Nothing replays its rewind or
-    // dispatches its text. Installed ones are pending turns the launch adopts.
-    if let Err(error) = recover_message_replacements(orch, boot_at) {
-        log::warn!("Could not recover interrupted message replacements: {error}");
-    }
     // Repair historical failed dependency projections before any ordinary
     // startup re-projection can announce their resolution as new work.
     let workflow = crate::workflow_host::runtime(orch);
@@ -203,6 +197,13 @@ fn answer_calls_cut_off_by_restart(
     }
 }
 
+/// The job's latest turn, as a scalar subquery over a `jobs j` row, in the
+/// order the job-status projection reads.
+const HEAD_WORK_TURN: &str = "(SELECT latest.id FROM turns latest
+      WHERE latest.job_id = j.id
+      ORDER BY latest.created_at DESC, latest.sequence DESC
+      LIMIT 1)";
+
 /// What one boot resume did, for its summary line and its tests.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RestartResumeSummary {
@@ -260,98 +261,8 @@ pub fn resume_jobs_interrupted_by_restart(
     boot_at: i64,
 ) -> RestartResumeSummary {
     let summary = restart_resume_pass(orch, boot_at);
-    launch_installed_replacements(orch);
     orch.mark_restart_resume_pass_over();
     summary
-}
-
-fn recover_message_replacements(
-    orch: &crate::orchestrator::Orchestrator,
-    boot_at: i64,
-) -> Result<(), CairnError> {
-    use crate::storage::RowExt as _;
-    let db = orch.db.local.clone();
-    let reservations = run_query_db(async move {
-        cairn_db::storage::message_replacements::invalidate_native_starts_on_start(&db, boot_at)
-            .await
-            .map_err(|error| CairnError::Internal(error.to_string()))?;
-        db.query_all(
-            "SELECT id, job_id FROM message_replacements WHERE stage = 'reserved'",
-            (),
-            |row| Ok((row.text(0)?, row.text(1)?)),
-        )
-        .await
-        .map_err(|error| CairnError::Internal(error.to_string()))
-    })?;
-    for (operation_id, job_id) in reservations {
-        let lock = orch.job_launch_lock(&job_id);
-        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Transport already serves during startup. A reservation this host
-        // accepted owns its fence, even if its timestamp equals the old boot's.
-        if crate::messages::replacement::launch_fenced(&job_id) {
-            continue;
-        }
-        let db = orch.db.local.clone();
-        run_query_db(async move {
-            db.write(move |conn| {
-                let operation_id = operation_id.clone();
-                Box::pin(async move {
-                    cairn_db::storage::message_replacements::fail_reserved_conn(
-                        conn,
-                        &operation_id,
-                        "restart_before_install",
-                    )
-                    .await
-                })
-            })
-            .await
-            .map_err(|error| CairnError::Internal(error.to_string()))
-        })?;
-    }
-    Ok(())
-}
-
-/// Launch every installed message replacement whose pending turn no launch
-/// started. A restart between installation and launch leaves that turn pending
-/// and its pre-allocated run claimed, so the stale-run sweep settles nothing
-/// and the restart pass above (which selects settled turns) never sees it. The
-/// launch derives its delivery from the operation; one already queued for
-/// admission is refused there, so the correction is never sent twice.
-fn launch_installed_replacements(orch: &crate::orchestrator::Orchestrator) {
-    use crate::storage::RowExt as _;
-    if !orch.startup_readiness.is_ready() {
-        return;
-    }
-    let db = orch.db.local.clone();
-    let jobs = crate::storage::run_db_blocking(move || async move {
-        db.query_all(
-            "SELECT DISTINCT m.job_id FROM message_replacements m
-             JOIN turns t ON t.id = m.new_turn_id
-             WHERE m.stage = 'installed' AND t.state = 'pending'",
-            (),
-            |row| row.text(0),
-        )
-        .await
-        .map_err(|error| error.to_string())
-    });
-    let jobs = match jobs {
-        Ok(jobs) => jobs,
-        Err(error) => {
-            log::warn!("boot could not select installed message replacements: {error}");
-            return;
-        }
-    };
-    for job_id in jobs {
-        let lock = orch.job_launch_lock(&job_id);
-        let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Err(error) =
-            crate::execution::jobs::lifecycle::continue_job_launch_locked_for_replacement(
-                orch, &job_id, guard,
-            )
-        {
-            log::warn!("boot launch of job {job_id}'s installed message replacement: {error}");
-        }
-    }
 }
 
 fn restart_resume_pass(
@@ -402,17 +313,14 @@ fn select_restart_resumes(
     orch: &crate::orchestrator::Orchestrator,
     boot_at: i64,
 ) -> Result<Vec<(String, String)>, String> {
-    use crate::jobs::queries::JOB_HEAD_JOIN_SQL;
     use crate::storage::RowExt as _;
     let db = orch.db.local.clone();
-    // `turns` and `runs` are reached from `j` through the canonical head join
-    // (`ht`, the job's own head pointer) and correlated subqueries, one
-    // indexed probe per candidate job (see the repair selections in the
-    // stale-run sweep for why). The head is never inferred from turn
-    // timestamps or session-local sequences, which tie across a rotation.
+    // Single-table shape: `turns` and `runs` are reached from `j` through
+    // correlated subqueries, one indexed probe per candidate job (see the
+    // repair selections in the stale-run sweep for why).
     let sql = format!(
-        "SELECT j.id, ht.id
-         FROM jobs j {JOB_HEAD_JOIN_SQL}
+        "SELECT j.id, {HEAD_WORK_TURN}
+         FROM jobs j
          WHERE j.status IN ('pending', 'idle')
            AND NOT EXISTS (
                SELECT 1 FROM runs r
@@ -420,7 +328,7 @@ fn select_restart_resumes(
            )
            AND EXISTS (
                SELECT 1 FROM turns t
-               WHERE t.id = ht.id
+               WHERE t.id = {HEAD_WORK_TURN}
                  AND t.end_reason IN ('host_restart', 'orphaned_pending')
                  AND NOT EXISTS (
                      SELECT 1 FROM events attempted
@@ -547,18 +455,8 @@ fn resume_restart_interrupted_job(
     if crate::threads::is_dormant_thread_session_sync(&orch.db.local, job_id) {
         return Err(crate::threads::dormant_thread_refusal());
     }
-    // The head this pass just compare-and-set is the only authority that may
-    // recover a message replacement its interrupted chain left unanswered.
-    let launch = crate::execution::jobs::continue_job_launch_locked_for_recovery(
-        orch,
-        job_id,
-        Some(crate::execution::jobs::ResumeContext {
-            restart_target_turn_id: Some(turn_id.to_string()),
-            suppress_self_suspend_note: true,
-            ..Default::default()
-        }),
-        guard,
-    )?;
+    let launch =
+        crate::execution::jobs::continue_job_launch_locked_for_recovery(orch, job_id, None, guard)?;
     let (run, successor, state) = match launch {
         crate::execution::jobs::RecoveryContinuation::Started { run, turn_id } => {
             (run, turn_id, "started")
@@ -592,26 +490,25 @@ fn resume_restart_interrupted_job(
 }
 
 /// The compare-and-set the boot resume makes under the job's launch lock: the
-/// job is still Pending or Idle, has no active run, and its canonical head turn
-/// is still the one selection saw.
+/// job is still Pending or Idle, has no active run, and its latest work turn is
+/// still the one selection saw.
 fn restart_head_still_matches(
     orch: &crate::orchestrator::Orchestrator,
     job_id: &str,
     turn_id: &str,
 ) -> Result<bool, String> {
-    use crate::jobs::queries::JOB_HEAD_JOIN_SQL;
     let db = orch.db.local.clone();
     let job_id = job_id.to_string();
     let turn_id = turn_id.to_string();
     let sql = format!(
-        "SELECT 1 FROM jobs j {JOB_HEAD_JOIN_SQL}
+        "SELECT 1 FROM jobs j
          WHERE j.id = ?1
            AND j.status IN ('pending', 'idle')
            AND NOT EXISTS (
                SELECT 1 FROM runs r
                WHERE r.job_id = j.id AND r.status IN ('starting', 'live')
            )
-           AND ht.id = ?2"
+           AND {HEAD_WORK_TURN} = ?2"
     );
     crate::storage::run_db_blocking(move || async move {
         db.query_opt_i64(&sql, (job_id, turn_id))

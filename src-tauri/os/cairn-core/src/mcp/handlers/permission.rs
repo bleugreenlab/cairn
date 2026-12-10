@@ -111,7 +111,6 @@ pub enum WithdrawalCause {
     OperatorStop,
     IssueMerged,
     IssueClosed,
-    IssueDone,
     /// A newer ask replaced it: what it asked about changed before anyone
     /// answered.
     Superseded,
@@ -151,7 +150,6 @@ impl WithdrawalCause {
             Self::OperatorStop => "the operator stopped the work that raised it",
             Self::IssueMerged => "its issue was merged",
             Self::IssueClosed => "its issue was closed",
-            Self::IssueDone => "its issue was resolved done",
             Self::Superseded => {
                 "what it asked about changed before it was answered, and a newer question replaced it"
             }
@@ -678,23 +676,8 @@ pub(crate) async fn await_permission_decision(
                         &error,
                     )
                     .await;
-                    let answer = answer_word(&response);
-                    let carried = if resumed_by_answer(&response) {
-                        "The answer's own resume carries the act to the job.".to_string()
-                    } else {
-                        tell_job_of_unperformed_answer(
-                            orch,
-                            run_id,
-                            &request_id,
-                            &unperformed_answer_notice(
-                                &prompt_subject(tool_name, tool_input),
-                                answer,
-                            ),
-                        )
-                        .await
-                    };
                     return PermissionWait::Unavailable(format!(
-                        "The permission answer ({answer}) was recorded, but this inline call no longer owns its continuation: {error}. {carried}"
+                        "The permission answer was recorded, but this inline call no longer owns its continuation: {error}"
                     ));
                 }
             }
@@ -754,152 +737,6 @@ pub async fn await_permission_for_test(
         PermissionWait::Unavailable(_) => "unavailable",
         PermissionWait::Withdrawn(_) => "withdrawn",
     }
-}
-
-/// Store a queue-only authority ask without transferring continuation ownership
-/// or yielding a provider turn. The normal permission answer gate still owns
-/// authentication, operator approval, duplicate answers, and grant issuance.
-pub(crate) async fn file_queue_move_ask(
-    orch: &Orchestrator,
-    detail: &super::authority::AuthorityPromptDetail,
-) -> Result<String, String> {
-    let run_id = detail
-        .request
-        .run_id
-        .as_deref()
-        .ok_or("Queue ask has no run")?;
-    let request_id = ids::mint_child(run_id);
-    let tool_use_id = detail
-        .request
-        .tool_use_id
-        .clone()
-        .unwrap_or_else(|| request_id.clone());
-    let input = serde_json::to_value(detail).map_err(|e| e.to_string())?;
-    let input_json = input.to_string();
-    let now = orch.services.clock.now();
-    let segment = orch.db.local.write(|conn| {
-        let (run_id, request_id, tool_use_id, input_json) = (
-            run_id.to_owned(), request_id.clone(), tool_use_id.clone(), input_json.clone(),
-        );
-        Box::pin(async move {
-            let mut rows = conn.query("SELECT job_id FROM runs WHERE id=?1", params![run_id.as_str()]).await?;
-            let job = rows.next().await?.ok_or_else(|| DbError::Row("Queue ask run not found".into()))?.opt_text(0)?;
-            drop(rows);
-            let job = job.ok_or_else(|| DbError::Row("Queue ask has no owning job".into()))?;
-            let mut rows = conn.query(
-                "SELECT COUNT(*) FROM permission_requests WHERE job_id=?1", params![job.as_str()]
-            ).await?;
-            let ordinal = rows.next().await?.map(|r| r.i64(0)).transpose()?.unwrap_or(0) + 1;
-            drop(rows);
-            let segment = format!("perm-{ordinal}");
-            conn.execute(
-                "INSERT INTO permission_requests(id,run_id,job_id,tool_use_id,tool_name,tool_input,status,created_at,uri_segment)
-                 VALUES(?1,?2,?3,?4,'write',?5,'pending',?6,?7)",
-                params![request_id.as_str(),run_id.as_str(),job.as_str(),tool_use_id.as_str(),input_json.as_str(),now,segment.as_str()],
-            ).await?;
-            let _ = cairn_db::stored_status::notifications::permission_filed(conn, &request_id, Some(&job), now).await?;
-            Ok(segment)
-        })
-    }).await.map_err(|e| format!("Could not file queue move ask: {e}"))?;
-    let change =
-        crate::notify::permission_request_db_change_for_id(&orch.db.local, &request_id, "insert")
-            .await;
-    let _ = orch.services.emitter.emit("db-change", change);
-    emit_permission_attention(orch, run_id, "write", &tool_use_id, &input, Some(&segment)).await;
-    Ok(request_id)
-}
-
-/// The answer a stored permission response carries, in the words the agent is
-/// told: `allow`, `deny`, or `answered` for a shape that names neither.
-fn answer_word(response_json: &str) -> &'static str {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(response_json) else {
-        return "answered";
-    };
-    let field = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
-    match (field("behavior"), field("decision"), field("action")) {
-        (Some("allow"), _, _) | (_, Some("accept" | "acceptForSession"), _) => "allow",
-        (_, _, Some("accept")) => "allow",
-        (Some("deny"), _, _) | (_, Some("decline" | "cancel"), _) => "deny",
-        (_, _, Some("decline" | "cancel")) => "deny",
-        _ => "answered",
-    }
-}
-
-/// The act a prompt asked about, as its card summarized it: an authority
-/// request's or a fence crossing's system-rendered summary, else the tool.
-fn prompt_subject(tool_name: &str, tool_input: &serde_json::Value) -> String {
-    tool_input
-        .get("summary")
-        .or_else(|| tool_input.pointer("/authority/summary"))
-        .and_then(serde_json::Value::as_str)
-        .map(|summary| format!("`{tool_name}`: {summary}"))
-        .unwrap_or_else(|| format!("`{tool_name}`"))
-}
-
-/// What the job is told when an answer arrived for a call that could no longer
-/// take it. An authority `once` allow minted a grant bound to the exact act and
-/// this run, which an identical reissue from this run spends without asking; a
-/// fence `once` allow held only for the gone call, so a reissue asks again.
-fn unperformed_answer_notice(subject: &str, answer: &str) -> String {
-    let next = match answer {
-        "deny" => "Do not reissue it unless the reason it was refused has changed.",
-        _ => {
-            "Reissue the call if you still need it. If it asks again, the earlier answer did \
-             not carry over to the new call."
-        }
-    };
-    format!(
-        "[cairn] Your permission request for {subject} was answered ({answer}), but the call \
-         that asked no longer owned its continuation, so the act was not performed. {next}"
-    )
-}
-
-/// Deliver [`unperformed_answer_notice`] to the job that asked, once (it is
-/// queued under the permission request's id, so a second delivery of the same
-/// answer adds nothing), and say whether it was: the sentence that ends the
-/// lost call's reply.
-pub(crate) async fn tell_job_of_unperformed_answer(
-    orch: &Orchestrator,
-    run_id: &str,
-    request_id: &str,
-    notice: &str,
-) -> String {
-    match notify_unperformed_answer(orch, run_id, request_id, notice).await {
-        Ok(()) => "The act was not performed; the job's next turn is told.".to_string(),
-        Err(why) => {
-            log::warn!("permission {request_id}: the job was not told its answer: {why}");
-            format!("The act was not performed, and the job could not be told: {why}.")
-        }
-    }
-}
-
-async fn notify_unperformed_answer(
-    orch: &Orchestrator,
-    run_id: &str,
-    request_id: &str,
-    notice: &str,
-) -> Result<(), String> {
-    let job_id = orch
-        .db
-        .local
-        .query_opt(
-            "SELECT job_id FROM runs WHERE id = ?1",
-            params![run_id],
-            |row| row.opt_text(0),
-        )
-        .await
-        .map_err(|error| format!("its job could not be read: {error}"))?
-        .flatten()
-        .ok_or_else(|| format!("run {run_id} has no owning job"))?;
-    crate::execution::jobs::continue_job_or_enqueue(
-        orch,
-        &job_id,
-        Some(notice),
-        None,
-        Some(request_id),
-    )
-    .map(|_| ())
-    .map_err(|error| format!("queueing the notice failed: {error}"))
 }
 
 /// Withdraw the request an inline wait raised, and say so to its caller.
@@ -2762,27 +2599,13 @@ async fn resolve_permission_request_impl(
         resolution_actor.as_deref(),
         resolution_provider.as_deref(),
     );
-    let mut response_json = build_permission_response_json(
+    let response_json = build_permission_response_json(
         &record,
         behavior,
         structured,
         &answered_by,
         answer.note.as_deref(),
     );
-    if authority
-        .as_ref()
-        .is_some_and(|detail| detail.queue_move_ask)
-    {
-        // The accepted answer must always have a deliverable outcome, including
-        // a process loss between applying the move and saving its exact result.
-        // A retry reports uncertainty rather than repeating an already-applied act.
-        let mut response: serde_json::Value =
-            serde_json::from_str(&response_json).map_err(|error| error.to_string())?;
-        response["queueMoveOutcome"] = format!(
-            "The operator answered your queue move request ({behavior}), but its final move outcome could not be confirmed. Read the queue before retrying."
-        ).into();
-        response_json = response.to_string();
-    }
 
     // "Allow all" is planned before the record and written BY it, so the fence
     // turns off exactly when the answer is accepted and never otherwise.
@@ -2869,71 +2692,6 @@ async fn resolve_permission_request_impl(
         }
     }
 
-    if let Some(detail) = authority.as_ref().filter(|detail| detail.queue_move_ask) {
-        let notice = if !resume.duplicate {
-            let mut notice = if let Some(error) = mint_failure.as_deref() {
-                format!("Queue move approval could not take effect: {error}. The entry keeps its current position.")
-            } else if matches!(decision, PermissionDecision::Allow) {
-                // Never re-enter write preflight: a revoked/expired approval
-                // must report refusal, not park a caller that already returned.
-                match serde_json::from_value::<crate::mcp::types::ChangeItem>(
-                    detail.request.payload["changes"][0].clone(),
-                ) {
-                    Ok(item) => match orch.resources().dispatch_change(
-                        orch, &detail.request, 0, &item, false, None,
-                    ).await {
-                        Ok(change) => format!("Queue move approved: {}", change.summary),
-                        Err(failure) => format!("Queue move approved but not applied: {}", failure.error),
-                    },
-                    Err(error) => format!("Queue move approved but not applied: the stored move could not be read: {error}"),
-                }
-            } else {
-                format!(
-                    "Queue move refused: {}. The entry keeps its current position.",
-                    detail.authority.summary
-                )
-            };
-            if matches!(decision, PermissionDecision::Allow)
-                && answer.grant_lifetime() == AuthorityLifetimeKind::Turn
-            {
-                notice.push_str(" This independent ask owns no turn; the turn-only answer approved this move once.");
-            }
-            // Save the result before delivering it, so a failed notification can
-            // be retried without performing the move again. The message itself
-            // is idempotently keyed by this permission request's id.
-            let mut stored: serde_json::Value =
-                serde_json::from_str(&response_json).map_err(|e| e.to_string())?;
-            stored["queueMoveOutcome"] = notice.clone().into();
-            owning_db
-                .execute(
-                    "UPDATE permission_requests SET response=?2 WHERE id=?1",
-                    params![request_id, stored.to_string()],
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            Some(notice)
-        } else {
-            record
-                .response
-                .as_deref()
-                .and_then(|response| serde_json::from_str::<serde_json::Value>(response).ok())
-                .and_then(|response| response["queueMoveOutcome"].as_str().map(str::to_owned))
-        };
-        if let Some(notice) = notice {
-            notify_unperformed_answer(orch, &resume.run_id, request_id, &notice).await?;
-        }
-        let change =
-            crate::notify::permission_request_db_change_for_id(&owning_db, request_id, "update")
-                .await;
-        let _ = orch.services.emitter.emit("db-change", change);
-        return Ok(ResolveOutcome {
-            duplicate: resume.duplicate,
-            issue_id: resume.issue_id,
-            withdrawn: None,
-            prior: None,
-        });
-    }
-
     // Containment session bookkeeping (only on allow + session). Authority
     // requests are excluded on purpose: their reuse is the journaled grant, not
     // a containment grant. The grant is held for the requesting run's session
@@ -2977,10 +2735,6 @@ async fn resolve_permission_request_impl(
     let inline_waiter_was_present = orch
         .process_state
         .is_awaiting_host(&resume.run_id, resume.predecessor_turn_id.as_deref());
-    // Slow path: no inline waiter was present before the answer was broadcast,
-    // so the run durably suspended and must be resumed from the stored response.
-    let should_resume =
-        should_resume_permission_response(crossing.as_ref(), &resume, inline_waiter_was_present);
 
     // Broadcast: wakes a handler still in its inline wait (fast path).
     //
@@ -2989,20 +2743,10 @@ async fn resolve_permission_request_impl(
     // answer as a refusal would be a lie in the durable row — but the waiter has
     // to learn that the approval did not take effect, or it would report
     // "requires operator approval" a moment after the operator approved.
-    //
-    // A waiter that wakes here although this answer resumes the run (its
-    // process was replaced, so none awaited the answer) learns that too: the
-    // resume below carries the act to the job, and the waiter must not also
-    // tell the job it was not performed.
     if !resume.duplicate {
         let broadcast_json = match mint_failure.as_deref() {
             None => response_json.clone(),
             Some(error) => with_grant_error(&response_json, error),
-        };
-        let broadcast_json = if should_resume {
-            with_resumed_by_answer(&broadcast_json)
-        } else {
-            broadcast_json
         };
         let _ = orch
             .permission_responses
@@ -3021,6 +2765,10 @@ async fn resolve_permission_request_impl(
         let _ = orch.services.emitter.emit("db-change", change);
     }
 
+    // Slow path: no inline waiter was present before the answer was broadcast,
+    // so the run durably suspended and must be resumed from the stored response.
+    let should_resume =
+        should_resume_permission_response(crossing.as_ref(), &resume, inline_waiter_was_present);
     if should_resume {
         let receipt = cairn_db::models::ResolutionReceipt {
             id: Some(resolution_id.clone()),
@@ -3256,26 +3004,6 @@ fn with_grant_error(response_json: &str, error: &str) -> String {
 /// Key carrying a grant-minting failure on an otherwise-allowing response.
 pub(crate) const GRANT_ERROR_KEY: &str = "grantError";
 
-/// Key marking a broadcast answer whose resolver resumes the run itself.
-const RESUMED_BY_ANSWER_KEY: &str = "resumedByAnswer";
-
-fn with_resumed_by_answer(response_json: &str) -> String {
-    match serde_json::from_str::<serde_json::Value>(response_json) {
-        Ok(serde_json::Value::Object(mut object)) => {
-            object.insert(RESUMED_BY_ANSWER_KEY.into(), true.into());
-            serde_json::Value::Object(object).to_string()
-        }
-        _ => response_json.to_string(),
-    }
-}
-
-fn resumed_by_answer(response_json: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(response_json)
-        .ok()
-        .and_then(|value| value.get(RESUMED_BY_ANSWER_KEY)?.as_bool())
-        .unwrap_or(false)
-}
-
 fn should_resume_permission_response(
     crossing: Option<&CrossingDetail>,
     resume: &PermissionResponseResume,
@@ -3369,14 +3097,14 @@ async fn resume_suspended_permission(
                 true,
             ),
             PermissionDecision::Allow => {
-                let reply = re_dispatch_request(orch, &detail.verb, &detail.request).await;
+                let result = re_dispatch_request(orch, &detail.verb, &detail.request).await;
                 // Another ungranted boundary in the same batch re-suspended the
                 // run on a fresh request; that request's answer drives the next
                 // resume.
                 if has_pending_permission_request(owning_db, &resume.run_id).await {
                     return Ok(());
                 }
-                reply
+                (result, false)
             }
         };
         return finish_resume(
@@ -3407,7 +3135,7 @@ async fn resume_suspended_permission(
                     })
                     .flatten()
                     .map(|(key, call)| orch.containment_grants.admit_once(call, key));
-                let reply = re_dispatch_verb(orch, detail).await;
+                let result = re_dispatch_verb(orch, detail).await;
                 drop(approved_call);
                 // If the re-dispatched verb tripped ANOTHER ungranted crossing
                 // it durably re-suspended the run on a fresh pending request.
@@ -3418,7 +3146,7 @@ async fn resume_suspended_permission(
                 if has_pending_permission_request(owning_db, &resume.run_id).await {
                     return Ok(());
                 }
-                reply
+                (result, false)
             }
         },
         // Legacy/Codex prompt: the decision JSON is the prompt call's result.
@@ -3566,12 +3294,7 @@ async fn mint_authority_grant(
     // the MCP configuration for an MCP write, and, for Once, the act itself. A
     // prompt that reached the operator without a fact its approval must bind
     // cannot be turned into a grant at all.
-    // An independent queue ask owns no provider turn to extend. A turn-only
-    // answer therefore approves this concrete act once, never a future turn.
-    let lifetime = match answer.grant_lifetime() {
-        AuthorityLifetimeKind::Turn if detail.queue_move_ask => AuthorityLifetimeKind::Once,
-        lifetime => lifetime,
-    };
+    let lifetime = answer.grant_lifetime();
     let constraints = cairn_common::authorization::AuthorityConstraintSet::for_approval(
         &detail.authority,
         detail.act.as_ref(),
@@ -3655,56 +3378,37 @@ async fn mint_issued_grant(
 /// True if the run has a still-pending permission request — used to detect that
 /// a slow-path re-dispatch tripped another crossing and re-suspended the run.
 async fn has_pending_permission_request(db: &LocalDb, run_id: &str) -> bool {
-    db.query_all(
-        "SELECT tool_input FROM permission_requests WHERE run_id=?1 AND status='pending'",
-        [run_id.to_owned()],
-        |row| row.text(0),
-    )
-    .await
-    .map(|inputs| {
-        inputs.iter().any(|input| {
-            !super::authority::parse_authority_detail(input)
-                .is_some_and(|detail| detail.queue_move_ask)
+    let run_id = run_id.to_string();
+    db.read(|conn| {
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT COUNT(*) FROM permission_requests WHERE run_id = ?1 AND status = 'pending'",
+                    params![run_id.as_str()],
+                )
+                .await?;
+            Ok(rows.next().await?.and_then(|row| row.i64(0).ok()).unwrap_or(0))
         })
     })
+    .await
+    .map(|count| count > 0)
     .unwrap_or(false)
 }
 
-/// Re-execute a fenced verb with the grant already in place. The verb's reply
-/// becomes the synthetic tool_result the resumed agent sees.
+/// Re-execute a fenced verb with the grant already in place. The verb's normal
+/// output string becomes the synthetic tool_result the resumed agent sees.
 ///
 /// The futures are boxed: a `write` that answers a `permissions` patch can
 /// resolve a fenced `write` crossing, which re-enters `handle_write` here — an
 /// indirectly recursive async fn that must be heap-allocated.
-async fn re_dispatch_verb(orch: &Orchestrator, detail: &CrossingDetail) -> (String, bool) {
+async fn re_dispatch_verb(orch: &Orchestrator, detail: &CrossingDetail) -> String {
     re_dispatch_request(orch, &detail.verb, &detail.request).await
 }
 
 /// Re-execute a verb from its stored request. Shared by the fence and authority
 /// resume paths: once the grant (of either kind) is in place, both simply
-/// re-drive the exact call the agent made. Answers the reply's text and whether
-/// it is an error, as [`re_dispatched_reply`] renders them.
+/// re-drive the exact call the agent made.
 async fn re_dispatch_request(
-    orch: &Orchestrator,
-    verb: &str,
-    request: &McpCallbackRequest,
-) -> (String, bool) {
-    let output = re_dispatch_output(orch, verb, request).await;
-    re_dispatched_reply(verb, output)
-}
-
-/// A re-dispatched verb's output as the agent is handed it: what its client
-/// renders for the same call answered inline. A write's report is led by its
-/// failure line and is an error whenever an item or its commit failed.
-fn re_dispatched_reply(verb: &str, output: String) -> (String, bool) {
-    if crate::mcp::handlers::write::is_change_tool_name(verb) {
-        let shown = cairn_common::delivery::change_result_text(&output);
-        return (shown.text, shown.is_error);
-    }
-    (output, false)
-}
-
-async fn re_dispatch_output(
     orch: &Orchestrator,
     verb: &str,
     request: &McpCallbackRequest,
@@ -3797,7 +3501,7 @@ async fn record_permission_response_with(
                     .query(
                         "
                         SELECT pr.run_id, r.issue_id, pr.turn_id, r.session_id, r.job_id, pr.status,
-                               pr.response, pr.tool_input
+                               pr.response
                         FROM permission_requests pr
                         JOIN runs r ON pr.run_id = r.id
                         WHERE pr.id = ?1
@@ -3828,12 +3532,9 @@ async fn record_permission_response_with(
                 // with no owning job legitimately has no turn and
                 // must NOT be force-resumed, so the fallback is gated on job
                 // ownership.
-                let queue_move_ask = super::authority::parse_authority_detail(&row.text(7)?)
-                    .is_some_and(|detail| detail.queue_move_ask);
-                let predecessor_turn_id = match (queue_move_ask, row.opt_text(2)?) {
-                    (true, _) => None,
-                    (false, Some(turn_id)) => Some(turn_id),
-                    (false, None) => match job_id.as_deref() {
+                let predecessor_turn_id = match row.opt_text(2)? {
+                    Some(turn_id) => Some(turn_id),
+                    None => match job_id.as_deref() {
                         Some(owning_job_id) => {
                             let mut turn_rows = conn
                                 .query(
@@ -4343,7 +4044,6 @@ pub mod testing {
             Some(CredentialRef::new("desktop_operator_credential").unwrap()),
             VerificationStrength::new("local_shared_secret").unwrap(),
             1,
-            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(
@@ -6087,50 +5787,6 @@ pub(crate) mod tests {
             successor_for(&orch, "run-chat").await,
             HostWaitSuccessor::Unowned
         );
-        use cairn_common::authorization::{
-            AuthorityAction, AuthorityAudience, AuthorityMutation, AuthorityPlace,
-            AuthorityPrincipal, AuthorityReason, AuthorityRequest, AuthorityScope,
-        };
-        let mut detail = super::super::authority::AuthorityPromptDetail::new(
-            "write",
-            &AuthorityRequest::new(
-                AuthorityScope::new(
-                    AuthorityPlace::ExecutionQueue {
-                        workspace_id: "default".into(),
-                    },
-                    AuthorityAction::Write,
-                ),
-                AuthorityMutation::Update,
-                "move execution".into(),
-            ),
-            AuthorityReason::QueueReorderAcrossThreads,
-            AuthorityPrincipal::default(),
-            AuthorityAudience::workspace("default"),
-            McpCallbackRequest::default(),
-        );
-        detail.queue_move_ask = true;
-        orch.db.local.execute(
-            "INSERT INTO permission_requests(id,run_id,tool_use_id,tool_name,tool_input,status,created_at)
-             VALUES('independent','run-1','independent','write',?1,'pending',1)",
-            [serde_json::to_string(&detail).unwrap()],
-        ).await.unwrap();
-        assert!(
-            !has_pending_permission_request(&orch.db.local, "run-1").await,
-            "a queue ask cannot suppress a different wait's resumed result"
-        );
-        detail.queue_move_ask = false;
-        orch.db
-            .local
-            .execute(
-                "UPDATE permission_requests SET tool_input=?1 WHERE id='independent'",
-                [serde_json::to_string(&detail).unwrap()],
-            )
-            .await
-            .unwrap();
-        assert!(
-            has_pending_permission_request(&orch.db.local, "run-1").await,
-            "ordinary authority prompts still own their suspended continuation"
-        );
     }
     #[test]
     fn permission_response_does_not_cold_resume_when_inline_waiter_was_present() {
@@ -6208,184 +5864,5 @@ pub(crate) mod tests {
         let augmented = with_grant_error("not json at all", "disk full");
         let value: serde_json::Value = serde_json::from_str(&augmented).unwrap();
         assert_eq!(value[GRANT_ERROR_KEY], "disk full");
-    }
-    /// A lost answer whose notice cannot be queued says so, with the reason,
-    /// rather than promising the job was told.
-    #[tokio::test]
-    async fn a_lost_permission_answer_the_job_cannot_be_told_says_so() {
-        let orch = test_orchestrator().await;
-        seed_permission_lineage(&orch).await;
-        orch.db
-            .local
-            .execute("DROP TABLE queued_messages", ())
-            .await
-            .unwrap();
-        let reply = tell_job_of_unperformed_answer(&orch, "run-1", "request-1", "notice").await;
-        assert!(
-            reply.starts_with(
-                "The act was not performed, and the job could not be told: queueing the notice failed:"
-            ),
-            "{reply}"
-        );
-        let reply = tell_job_of_unperformed_answer(&orch, "run-none", "request-2", "notice").await;
-        assert_eq!(
-            reply,
-            "The act was not performed, and the job could not be told: run run-none has no owning job."
-        );
-    }
-    /// The question form: a lost answer that cannot be queued says so and
-    /// carries the answer itself.
-    #[tokio::test]
-    async fn a_lost_question_answer_the_job_cannot_be_told_carries_the_answer() {
-        let orch = test_orchestrator().await;
-        seed_permission_lineage(&orch).await;
-        orch.db
-            .local
-            .execute("DROP TABLE queued_messages", ())
-            .await
-            .unwrap();
-        let reply = crate::mcp::handlers::planning::queue_lost_answer(
-            &orch,
-            &orch.db.local,
-            "run-1",
-            "prompt-1",
-            "Option A",
-        )
-        .await;
-        assert!(
-            reply.starts_with("The job could not be told: queueing the answer failed:"),
-            "{reply}"
-        );
-        assert!(reply.ends_with("The answer was: Option A"), "{reply}");
-    }
-    /// A re-dispatched write that failed reaches the agent as the error its
-    /// client would have shown inline, led by the count line; anything else is
-    /// handed over unchanged.
-    #[test]
-    fn a_re_dispatched_write_renders_as_its_inline_reply() {
-        let failed = r#"{"applied":[],"failures":[{"index":0,"target":"cairn://p/rs/queue","mode":"patch","kind":"resource","error":"refused"}]}"#;
-        let (text, is_error) = re_dispatched_reply("write", failed.to_string());
-        assert!(is_error);
-        assert!(
-            text.starts_with("1 of 1 changes failed: [0] cairn://p/rs/queue patch: refused"),
-            "{text}"
-        );
-        let landed = r#"{"applied":[{"index":0,"target":"cairn://p/rs/queue","mode":"patch","kind":"resource","summary":"moved"}]}"#;
-        assert_eq!(
-            re_dispatched_reply("write", landed.to_string()),
-            (landed.to_string(), false)
-        );
-        assert_eq!(
-            re_dispatched_reply("run", failed.to_string()),
-            (failed.to_string(), false)
-        );
-    }
-    /// Every path that hands an agent a `write`'s reply renders it through
-    /// `cairn_common::delivery::change_result_text`: the MCP edge
-    /// (`cairn-mcp-server`'s `change_callback_result`) for a call answered
-    /// inline, and the site's own rendering for a reply the host stores as a
-    /// synthetic tool result.
-    ///
-    /// What this protects, exactly: it counts the non-comment calls to four
-    /// named functions (`handle_write` and the three synthetic tool-result
-    /// writers) per file under `src/`, against the table below. A new caller
-    /// of any of them fails it, and must render a write's report through that
-    /// formatter before joining the table. It does not see a new helper under
-    /// another name that stores or returns a raw report.
-    #[test]
-    fn every_write_reply_path_renders_through_the_change_formatter() {
-        use std::collections::BTreeMap;
-        let names = [
-            "handle_write",
-            "store_tool_result_event_with_resolution",
-            "store_tool_result_event_with_turn",
-            "store_blocking_write_result_with_resolution",
-        ];
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut found: BTreeMap<(String, &str), usize> = BTreeMap::new();
-        let mut dirs = vec![root.clone()];
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    dirs.push(path);
-                    continue;
-                }
-                if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
-                    continue;
-                }
-                let file = path
-                    .strip_prefix(&root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let text = std::fs::read_to_string(&path).unwrap();
-                for line in text.lines().filter(|l| !l.trim_start().starts_with("//")) {
-                    for name in names {
-                        let call = format!("{name}(");
-                        let calls = line
-                            .match_indices(&call)
-                            .filter(|(at, _)| !line[..*at].ends_with("fn "))
-                            .count();
-                        if calls > 0 {
-                            *found.entry((file.clone(), name)).or_default() += calls;
-                        }
-                    }
-                }
-            }
-        }
-        let expected: BTreeMap<(String, &str), usize> = [
-            // The MCP edge renders the reply in `change_callback_result`.
-            ("dispatch.rs", "handle_write", 1),
-            // `re_dispatch_request` renders through `re_dispatched_reply`.
-            ("mcp/handlers/permission.rs", "handle_write", 1),
-            // A test fixture; its reply reaches no agent.
-            ("mcp/handlers/run/mod.rs", "handle_write", 1),
-            // Failure-injection fixtures inspect structured refusals; no reply
-            // from these calls reaches an agent.
-            ("mcp/handlers/write/replay.rs", "handle_write", 2),
-            // The operator's client and the page bridge read the report as
-            // data; neither is an agent's tool result.
-            ("mcp/handlers/write/client.rs", "handle_write", 1),
-            ("row_writes.rs", "handle_write", 1),
-            // `finish_resume`: its content comes from `re_dispatch_request` or
-            // is a denial sentence, never a raw report.
-            (
-                "mcp/handlers/permission.rs",
-                "store_tool_result_event_with_resolution",
-                1,
-            ),
-            // The two wrappers; the blocking one renders its report first.
-            (
-                "execution/jobs/snapshots.rs",
-                "store_tool_result_event_with_resolution",
-                2,
-            ),
-            // A run batch's or wait's result, never a write's report.
-            (
-                "mcp/handlers/durable_suspend.rs",
-                "store_tool_result_event_with_turn",
-                2,
-            ),
-            // Both go through the renderer in the function they call.
-            (
-                "execution/delegation/runtime/resume.rs",
-                "store_blocking_write_result_with_resolution",
-                1,
-            ),
-            (
-                "mcp/handlers/planning.rs",
-                "store_blocking_write_result_with_resolution",
-                1,
-            ),
-        ]
-        .into_iter()
-        .map(|(file, name, count)| ((file.to_string(), name), count))
-        .collect();
-        assert_eq!(
-            found, expected,
-            "a path that can hand an agent a write's reply changed; render the report through \
-             cairn_common::delivery::change_result_text and update this census"
-        );
     }
 }

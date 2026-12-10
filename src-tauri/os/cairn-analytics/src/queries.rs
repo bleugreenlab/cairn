@@ -2,7 +2,7 @@
 //!
 //! Everything hangs off the [`token_events_cte`]: one row per top-level turn
 //! event carrying its billable token total, broken out by component, with
-//! project / model / role / backend joined in. Codex and Antigravity bill `result%` events;
+//! project / model / role / backend joined in. Codex bills `result%` events;
 //! Claude and OpenRouter bill `assistant` events. Every backend stores disjoint
 //! token components and shares the same total formula.
 //!
@@ -42,23 +42,15 @@ use cairn_db::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 /// dropped in migration 0081), defaulting to claude when no session resolves.
 const BACKEND_EXPR: &str = "LOWER(COALESCE(s.backend, 'claude'))";
 
-/// Backends whose disjoint per-turn usage is recorded on result events.
-const RESULT_BILLING_BACKENDS: &[&str] = &["codex", "agy"];
-
 /// A billable top-level turn event: not a sub-agent event, and the backend's
-/// billing event type (result-billing backends use `result%`, others `assistant`).
-fn billable_predicate() -> String {
-    let backends = RESULT_BILLING_BACKENDS
-        .iter()
-        .map(|backend| format!("'{backend}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "e.parent_tool_use_id IS NULL
-         AND (({BACKEND_EXPR} IN ({backends}) AND e.event_type LIKE 'result%')
-           OR ({BACKEND_EXPR} NOT IN ({backends}) AND e.event_type = 'assistant'))"
-    )
-}
+/// billing event type (codex bills `result%`, everyone else `assistant`).
+const BILLABLE_PREDICATE: &str = "e.parent_tool_use_id IS NULL
+        AND (
+            (LOWER(COALESCE(s.backend, 'claude')) = 'codex'
+                AND e.event_type LIKE 'result%')
+         OR (LOWER(COALESCE(s.backend, 'claude')) <> 'codex'
+                AND e.event_type = 'assistant')
+        )";
 
 /// The billable token total for one event. Persisted components are disjoint.
 const BILLABLE_TOTAL: &str = "COALESCE(e.input_tokens, 0)
@@ -378,7 +370,7 @@ fn rollup_insert_sql() -> String {
                  {backend},
                  e.account_id",
         backend = BACKEND_EXPR,
-        billable = billable_predicate(),
+        billable = BILLABLE_PREDICATE,
         billable_total = BILLABLE_TOTAL,
         long = long_prompt_predicate(),
         model_key = model_key_expr(),
@@ -753,7 +745,7 @@ fn token_rollup_event_upsert_sql() -> String {
                 long_cache_create_tokens + excluded.long_cache_create_tokens,
             long_output_tokens = long_output_tokens + excluded.long_output_tokens",
         backend = BACKEND_EXPR,
-        billable = billable_predicate(),
+        billable = BILLABLE_PREDICATE,
         billable_total = BILLABLE_TOTAL,
         long = long_prompt_predicate(),
         model_key = model_key_expr(),
@@ -832,18 +824,10 @@ async fn maintain_tool_rollup_event(
             .await?;
         }
     } else if event_type == "tool_result" {
-        if let Some(link) = tool_extract::tool_result_link(data) {
-            let failure = link.failure.as_ref();
+        if let Some((tool_use_id, is_error)) = tool_extract::tool_result_error(data) {
             conn.execute(
                 TOOL_RESULT_UPDATE_SQL,
-                params![
-                    run_id,
-                    link.tool_use_id.as_str(),
-                    link.is_error as i64,
-                    created_at,
-                    failure.map(|failure| failure.excerpt.as_str()),
-                    failure.map(|failure| failure.shape.as_str())
-                ],
+                params![run_id, tool_use_id.as_str(), is_error as i64, created_at],
             )
             .await?;
         }
@@ -855,10 +839,8 @@ async fn maintain_tool_rollup_event(
 /// `tool_analytics_*_update` triggers, inside the transcript writer's
 /// transaction, once per tool result: their bodies must seek, never walk a
 /// table (cairn/5907; `tool_result_update_seeks_its_buckets` pins the plan).
-/// A failed result also records what it said (`tool_failure`); both columns
-/// are NULL for a result that succeeded.
-pub(crate) const TOOL_RESULT_UPDATE_SQL: &str = "UPDATE tool_invocations
-     SET is_error = ?3, result_ts = ?4, error_excerpt = ?5, error_shape = ?6
+pub(crate) const TOOL_RESULT_UPDATE_SQL: &str =
+    "UPDATE tool_invocations SET is_error = ?3, result_ts = ?4
      WHERE run_id = ?1 AND tool_use_id = ?2";
 
 /// Retained event-scan CTE: the `#[cfg(test)]` oracle the rollup read queries are
@@ -920,12 +902,17 @@ token_events AS (
      AND metered.model IS ({model_key})
      AND metered.backend = LOWER(COALESCE(s.backend, 'claude'))
      AND metered.agent_config_id IS j.agent_config_id
-    WHERE {billable}
+    WHERE e.parent_tool_use_id IS NULL
+      AND (
+            (LOWER(COALESCE(s.backend, 'claude')) = 'codex'
+                AND e.event_type LIKE 'result%')
+        OR (LOWER(COALESCE(s.backend, 'claude')) <> 'codex'
+                AND e.event_type = 'assistant')
+      )
 )",
         long = long_prompt_predicate(),
         model_key = model_key_expr(),
         model_read = model_read_key(&model_key_expr()),
-        billable = billable_predicate(),
     )
 }
 
@@ -1825,19 +1812,6 @@ pub(crate) async fn reconcile_tool_invocation_results(
     backfill_tool_invocation_runs(db, runs_needing_result_reconcile(db).await?).await
 }
 
-/// How far back [`backfill_tool_error_text`] reaches: 30 days.
-const ERROR_TEXT_BACKFILL_WINDOW_S: i64 = 30 * 86_400;
-
-/// Record the excerpt and shape of failed calls indexed before those columns
-/// existed. A one-time startup repair behind
-/// `analytics_rollup_backfill_state.tool_error_text_backfilled_at`: it
-/// revisits only runs with a failed call in the last 30 days and no shape,
-/// through the same run-level extractor as the normal backfill.
-pub(crate) async fn backfill_tool_error_text(db: &LocalDb) -> DbResult<ToolBackfillSummary> {
-    let since = chrono::Utc::now().timestamp() - ERROR_TEXT_BACKFILL_WINDOW_S;
-    backfill_tool_invocation_runs(db, runs_needing_error_text(db, since).await?).await
-}
-
 pub(crate) async fn backfill_tool_invocation_runs(
     db: &LocalDb,
     runs: Vec<String>,
@@ -1910,25 +1884,6 @@ async fn runs_needing_result_reconcile(db: &LocalDb) -> DbResult<Vec<String>> {
     .await
 }
 
-/// Runs with a failed invocation since `since` whose failure text was never
-/// recorded, archived runs left out: their events, and so the text, are gone.
-async fn runs_needing_error_text(db: &LocalDb, since: i64) -> DbResult<Vec<String>> {
-    db.query_all(
-        format!(
-            "SELECT g.run_id FROM (
-                SELECT DISTINCT run_id
-                FROM tool_invocations
-                WHERE ts > ?1 AND is_error = 1 AND error_shape IS NULL
-            ) g
-            WHERE NOT {archived}",
-            archived = archived_run_sql(db, "g.run_id")
-        ),
-        params![since],
-        |row| row.text(0),
-    )
-    .await
-}
-
 async fn load_run_events(db: &LocalDb, run_id: &str) -> DbResult<Vec<Event>> {
     let run_id = run_id.to_string();
     let events = db
@@ -1981,14 +1936,11 @@ async fn upsert_run_invocations(
                 conn.execute(
                     "INSERT INTO tool_invocations
                         (id, event_id, tool_use_id, run_id, ts, verb, tool_name,
-                         target_scheme, target_kind, target_path, is_error, result_ts,
-                         error_excerpt, error_shape)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                         target_scheme, target_kind, target_path, is_error, result_ts)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                      ON CONFLICT(id) DO UPDATE SET
                        is_error = excluded.is_error,
-                       result_ts = excluded.result_ts,
-                       error_excerpt = excluded.error_excerpt,
-                       error_shape = excluded.error_shape",
+                       result_ts = excluded.result_ts",
                     params![
                         row.id(),
                         row.event_id.as_str(),
@@ -2001,9 +1953,7 @@ async fn upsert_run_invocations(
                         row.target_kind.as_str(),
                         row.target_path.as_deref(),
                         row.is_error as i64,
-                        row.result_ts,
-                        row.error_excerpt(),
-                        row.error_shape()
+                        row.result_ts
                     ],
                 )
                 .await?;

@@ -158,23 +158,6 @@ pub trait ChildProcess: Send {
     }
 }
 
-/// Kill `child` and wait, at most `bound`, for the kernel to reap it. Answers
-/// whether it was reaped: only then is the process provably gone, rather than
-/// signalled and perhaps still holding what it had open.
-pub fn kill_and_reap(child: &mut dyn ChildProcess, bound: std::time::Duration) -> bool {
-    let _ = child.kill();
-    let deadline = std::time::Instant::now() + bound;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return true,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            _ => return false,
-        }
-    }
-}
-
 /// RAII guard that SIGKILLs an inline command's process group if it is dropped
 /// while still armed.
 ///
@@ -242,9 +225,8 @@ pub struct RealProcessSpawner;
 ///
 /// On macOS the argv is rewritten to run under `sandbox-exec`; on Linux a
 /// landlock `pre_exec` hook is installed. The cwd and env are applied after so
-/// they take effect inside the wrapped invocation. An `Err` is the sandbox's
-/// refusal to spawn under the config's confinement, with its reason.
-pub(super) fn build_command(config: &SpawnConfig) -> Result<std::process::Command, String> {
+/// they take effect inside the wrapped invocation.
+pub(super) fn build_command(config: &SpawnConfig) -> std::process::Command {
     let (program, args) = config.confinement.wrap_argv(&config.program, &config.args);
 
     // Resolve against the PATH the child will actually carry, so an overlay
@@ -282,10 +264,7 @@ pub(super) fn build_command(config: &SpawnConfig) -> Result<std::process::Comman
         cmd.env("CAIRN_SANDBOXED", "1");
     }
 
-    config
-        .confinement
-        .install_pre_exec(&mut cmd)
-        .map_err(|e| format!("Failed to spawn process: {e}"))?;
+    config.confinement.install_pre_exec(&mut cmd);
 
     // Windows takes a priority class at creation. Unix has no spawn attribute
     // for a nice, so `spawn` applies it once the child exists
@@ -300,7 +279,7 @@ pub(super) fn build_command(config: &SpawnConfig) -> Result<std::process::Comman
         }
     }
 
-    Ok(cmd)
+    cmd
 }
 
 /// Lower the group a spawn just started to its configured priority. Best
@@ -321,7 +300,7 @@ impl ProcessSpawner for RealProcessSpawner {
         if let Some(secret) = &config.inherited_secret {
             return super::inherited_secret::spawn(&config, secret);
         }
-        let mut cmd = build_command(&config)?;
+        let mut cmd = build_command(&config);
 
         if config.capture_stdout {
             cmd.stdout(Stdio::piped());
@@ -356,7 +335,7 @@ impl ProcessSpawner for RealProcessSpawner {
         if config.priority != SpawnPriority::Inherited {
             return Err("a spawn priority is applied only by spawn".to_string());
         }
-        let mut cmd = build_command(&config)?;
+        let mut cmd = build_command(&config);
 
         let output = crate::process::observed_output(&mut cmd)
             .map_err(|e| format!("Failed to run command: {}", e))?;
@@ -726,7 +705,7 @@ mod tests {
         let cfg = SpawnConfig::new("echo")
             .env("SCCACHE_SERVER_PORT", "4226")
             .confinement(Confinement::Fenced(policy));
-        let confined = envs(&build_command(&cfg).unwrap());
+        let confined = envs(&build_command(&cfg));
         assert_eq!(
             confined.get("CAIRN_SANDBOXED").map(String::as_str),
             Some("1")
@@ -737,7 +716,7 @@ mod tests {
         );
 
         // Unsandboxed spawn: CAIRN_SANDBOXED is absent.
-        let plain = envs(&build_command(&SpawnConfig::new("echo")).unwrap());
+        let plain = envs(&build_command(&SpawnConfig::new("echo")));
         assert!(!plain.contains_key("CAIRN_SANDBOXED"));
     }
 
@@ -781,7 +760,7 @@ mod tests {
             .env("KEEP", "1")
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("CAIRN_INSTANCE");
-        let cmd = build_command(&cfg).unwrap();
+        let cmd = build_command(&cfg);
 
         let mut removed: Vec<String> = cmd
             .get_envs()

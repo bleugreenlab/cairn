@@ -5,14 +5,10 @@
 //! components alone hold checked attempt references. Production adapters are
 //! intentionally absent until their physical enforcement is implemented.
 
-pub(crate) mod carry;
 pub(crate) mod chain;
 pub(crate) mod delivery;
 pub mod fenced_command;
 pub mod registry;
-pub(crate) mod republish;
-pub mod secret_slot;
-pub mod security_key;
 #[cfg(test)]
 mod tests;
 pub mod wait;
@@ -21,8 +17,7 @@ use std::sync::Arc;
 
 use cairn_common::authorization::ActBinding;
 use cairn_common::identity::{
-    AppearanceSnapshot, AppearanceTransport, PrincipalRef, SignedAct, VerificationMethod,
-    VerificationStatus,
+    AppearanceSnapshot, AppearanceTransport, PrincipalRef, VerificationMethod, VerificationStatus,
 };
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::*;
@@ -50,27 +45,18 @@ fn scrub_document(mut value: Value) -> Value {
     value
 }
 
-/// A request as served: its kind's availability, and for an open request the
-/// unavailability its latest facts version records. A request whose cohort
-/// revision moved past its facts (a join or a withdrawal) is republished here,
-/// so filing and withdrawal publish synchronously.
 async fn decorate(orch: &Orchestrator, mut request: OperatorRequest) -> OperatorRequest {
     let available = consumer(orch, request.kind).await;
     request.unavailable_reason = match available {
         Err(error) => Some(error),
-        // An acceptance a restart interrupted waits for its machine to come
-        // back before it is carried; the read says so.
-        Ok(_) if matches!(request.state, RequestState::Accepted | RequestState::Acting) => {
-            carry::waiting(orch, &request).await
-        }
-        Ok(_) if request.state != RequestState::Open => None,
         Ok(adapter) => {
-            let stale = request.facts.as_ref().is_none_or(|facts| {
-                facts.revision != request.revision || facts.schema_version != 1
-            });
+            let stale = request.state == RequestState::Open
+                && request.facts.as_ref().is_none_or(|facts| {
+                    facts.revision != request.revision || facts.schema_version != 1
+                });
             let refresh_error = if stale {
-                match publish(orch, &request, adapter.as_ref()).await {
-                    Ok(_) => match store::get_request(&orch.db.local, &request.id).await {
+                match refresh_facts_for(orch, &request, adapter.as_ref()).await {
+                    Ok(()) => match store::get_request(&orch.db.local, &request.id).await {
                         Ok(Some(refreshed)) => {
                             request = refreshed;
                             None
@@ -83,12 +69,7 @@ async fn decorate(orch: &Orchestrator, mut request: OperatorRequest) -> Operator
             } else {
                 None
             };
-            refresh_error.or_else(|| {
-                request
-                    .facts
-                    .as_ref()
-                    .and_then(|facts| facts.unavailable.clone())
-            })
+            refresh_error
         }
     };
     request.unavailable_reason = request.unavailable_reason.map(scrub_text);
@@ -211,15 +192,14 @@ pub async fn get(orch: &Orchestrator, id: &str) -> Result<Option<OperatorRequest
     }
 }
 
-/// Refresh asks the registered runner provider for new evidence, published
-/// under the same rule as every other recomputation ([`publish`]). It accepts
-/// no facts document from the caller. Nothing requires it: facts republish on
-/// the events that change them ([`republish`]).
+/// Refresh asks the registered runner provider for new evidence. It accepts no
+/// facts document from the caller, and ordinary reads do not continuously
+/// publish new facts versions in response to their own invalidation events.
 pub async fn refresh(orch: &Orchestrator, id: &str) -> Result<Option<OperatorRequest>, String> {
     if let Some(request) = lookup(orch, id).await? {
         if request.state == RequestState::Open {
             let adapter = consumer(orch, request.kind).await?;
-            publish(orch, &request, adapter.as_ref()).await?;
+            refresh_facts_for(orch, &request, adapter.as_ref()).await?;
         }
     }
     get(orch, id).await
@@ -240,33 +220,23 @@ async fn consumer(
     Ok(adapter)
 }
 
-/// Who files a request, resolved from a live run and its structural owners.
-pub(crate) struct Origin {
-    /// The filing issue, or the thread for a thread's own session: what
-    /// attribution, coalescing and withdrawal key on.
-    pub(crate) uri: String,
-    /// The filing run's own home (node, task or thread), where its outcome
-    /// wakes it.
-    pub(crate) home: String,
-    /// The owning thread, or the issue when it has none: told passively, and
-    /// woken when the filer is gone.
-    pub(crate) owner: String,
-    pub(crate) run_id: String,
-    pub(crate) principal: PrincipalRef,
-}
-
 /// Attribution is always resolved from a live run and its structural owners.
-/// The outcome belongs to the run that asked; the owning thread is told, and a
-/// parentless issue stands in as the owner instead of disappearing.
-async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin, String> {
+/// An issue's owning thread receives attention; a parentless issue remains an
+/// explicit issue destination instead of disappearing.
+async fn origin(
+    orch: &Orchestrator,
+    request: &CallbackRequest,
+) -> Result<(String, String, String, PrincipalRef), String> {
     if request.row_write_origin().is_some() {
         return Err("Operator requests must be filed by an authenticated issue or thread run, not a page or service".into());
     }
     let agent = crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request).await?;
-    let parsed = parse_uri(&agent.home);
-    let service_home = match parsed.as_ref().and_then(cairn_uri::thread_home_path) {
-        Some((_, _, path)) => path.first().is_some_and(|part| part == "services"),
-        None => matches!(parsed, Some(CairnResource::ProjectService { .. })),
+    let service_home = match parse_uri(&agent.home) {
+        Some(CairnResource::ProjectService { .. }) => true,
+        Some(CairnResource::Thread { path, .. }) => {
+            path.first().is_some_and(|part| part == "services")
+        }
+        _ => false,
     };
     if service_home {
         return Err("Services cannot file operator requests as a thread".into());
@@ -295,9 +265,8 @@ async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin
                  SELECT
                    (SELECT 'cairn://p/'||LOWER(p.key)||'/'||i.number
                     FROM issues_up i JOIN projects p ON p.id=i.project_id ORDER BY i.depth LIMIT 1),
-                   (SELECT 'cairn://p/'||LOWER(p.key)||'/'||COALESCE(pt.name||'/','')||t.name
+                   (SELECT 'cairn://p/'||LOWER(p.key)||'/'||t.name
                     FROM threads t JOIN projects p ON p.id=t.project_id
-                    LEFT JOIN threads pt ON pt.id=t.parent_thread_id
                     WHERE t.id=COALESCE(
                       (SELECT thread_id FROM jobs_up WHERE thread_id IS NOT NULL ORDER BY depth LIMIT 1),
                       (SELECT parent_thread_id FROM issues_up WHERE parent_thread_id IS NOT NULL ORDER BY depth LIMIT 1)))",
@@ -308,20 +277,14 @@ async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin
         })
     }).await.map_err(|error| error.to_string())?;
     let (issue, thread): (Option<String>, Option<String>) = owners;
-    let uri = issue.clone().or_else(|| thread.clone()).ok_or_else(|| {
+    let origin = issue.clone().or_else(|| thread.clone()).ok_or_else(|| {
         "Only an authenticated issue or thread run can file an operator request".to_string()
     })?;
-    let owner = thread
+    let destination = thread
         .or(issue)
-        .expect("the origin above proves an owner exists");
+        .expect("origin above proves a destination exists");
     let (principal, _) = agent.appearance(now().saturating_mul(1000))?;
-    Ok(Origin {
-        uri,
-        home: agent.home,
-        owner,
-        run_id: agent.run_id,
-        principal,
-    })
+    Ok((origin, destination, agent.run_id, principal))
 }
 
 fn waiting_uris(waiting: Vec<String>) -> Result<Vec<String>, String> {
@@ -333,8 +296,11 @@ fn waiting_uris(waiting: Vec<String>) -> Result<Vec<String>, String> {
         let resource = parse_uri(&uri).ok_or_else(|| {
             format!("Invalid waiting URI {uri}; use a canonical issue or thread URI")
         })?;
-        let allowed = matches!(resource, CairnResource::Issue { .. })
-            || cairn_uri::thread_root(&resource).is_some();
+        let allowed = match &resource {
+            CairnResource::Issue { .. } => true,
+            CairnResource::Thread { path, .. } => path.is_empty(),
+            _ => false,
+        };
         if !allowed {
             return Err(format!(
                 "Waiting URI {uri} must name a canonical issue or thread"
@@ -367,12 +333,10 @@ fn required_text<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str, S
         .ok_or_else(|| format!("Actor facts are unavailable: missing {name}"))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn identical_open_filing(
     orch: &Orchestrator,
     kind: RequestKind,
     origin: &str,
-    home: &str,
     install: &str,
     rationale: &str,
     filing: &Value,
@@ -402,7 +366,6 @@ async fn identical_open_filing(
             for contribution in card.requesters {
                 if contribution.active
                     && contribution.origin_uri == origin
-                    && contribution.wake_destination == home
                     && card.member_request_ids.contains(&contribution.request_id)
                     && contribution.rationale == rationale
                     && contribution.waiting.as_slice() == waiting
@@ -435,32 +398,13 @@ fn text_target(kind: RequestKind, target: Option<Value>) -> Result<Option<String
     }
 }
 
-/// Files (or joins) a request for the calling run, whose outcome wakes it.
 pub async fn file(
     orch: &Orchestrator,
     request: &CallbackRequest,
     input: FileOperatorRequest,
 ) -> Result<FiledOperatorRequest, String> {
-    file_for(orch, request, input, false).await
-}
-
-/// [`file`], where `answered_by_call` says the filing call holds for the
-/// outcome, which then reaches the filer as that call's result instead of a
-/// wake.
-pub(crate) async fn file_for(
-    orch: &Orchestrator,
-    request: &CallbackRequest,
-    input: FileOperatorRequest,
-    answered_by_call: bool,
-) -> Result<FiledOperatorRequest, String> {
     let adapter = consumer(orch, input.kind).await?;
-    let Origin {
-        uri: origin_uri,
-        home: wake_destination,
-        owner: owner_uri,
-        run_id,
-        principal,
-    } = origin(orch, request).await?;
+    let (origin_uri, wake_destination, run_id, principal) = origin(orch, request).await?;
     if input.rationale.trim().is_empty() || input.rationale.len() > 65_536 {
         return Err(
             "An operator request requires a nonblank rationale of at most 65536 bytes".into(),
@@ -470,38 +414,15 @@ pub(crate) async fn file_for(
     // A run request is the filer's own blocker, so with no waiting work named
     // its own issue or thread is the one waiting: the bell and the issue's
     // attention point at the requester.
-    if waiting.is_empty()
-        && matches!(
-            input.kind,
-            RequestKind::FencedCommand | RequestKind::SecretSlot
-        )
-    {
+    if waiting.is_empty() && input.kind == RequestKind::FencedCommand {
         waiting.push(origin_uri.clone());
     }
-    // A slot is checked against live configuration before anything is filed,
-    // and a filled slot this filing describes exactly answers it at once.
-    let slot = match input.kind {
-        RequestKind::SecretSlot => {
-            let slot = secret_slot::freeze(orch, input.target.as_ref()).await?;
-            if let Some(id) = secret_slot::already_filled(orch, &slot).await? {
-                return Ok(FiledOperatorRequest {
-                    request: require_request(orch, &id).await?,
-                    created: false,
-                    origin_uri,
-                    wake_destination,
-                });
-            }
-            Some(slot)
-        }
-        _ => None,
-    };
     // A structured target is frozen into its canonical stored form before
     // anything reads it, so facts, filing identity and storage name one act.
     let target_text = match input.kind {
         RequestKind::FencedCommand => Some(fenced_command::encode_act(
             &fenced_command::freeze(orch, request, input.target.as_ref()).await?,
         )?),
-        RequestKind::SecretSlot => slot.as_ref().map(|slot| slot.slot.name.clone()),
         kind => text_target(kind, input.target)?,
     };
     let facts = adapter.facts(orch, None, target_text.as_deref()).await?;
@@ -509,17 +430,13 @@ pub(crate) async fn file_for(
     let mut explicit_requirements = input.requirements.clone();
     explicit_requirements.commits.sort();
     explicit_requirements.commits.dedup();
-    let filing = match &slot {
-        Some(slot) => json!({"target":slot,"requirements":explicit_requirements}),
-        None => json!({"target":target_text,"requirements":explicit_requirements}),
-    };
+    let filing = json!({"target":target_text,"requirements":explicit_requirements});
     let rationale = scrub_text(input.rationale);
     if input.kind == RequestKind::Rebuild {
         if let Some(id) = identical_open_filing(
             orch,
             input.kind,
             &origin_uri,
-            &wake_destination,
             &install,
             &rationale,
             &filing,
@@ -530,8 +447,6 @@ pub(crate) async fn file_for(
             return Ok(FiledOperatorRequest {
                 request: require_request(orch, &id).await?,
                 created: false,
-                origin_uri,
-                wake_destination,
             });
         }
     }
@@ -617,19 +532,6 @@ pub(crate) async fn file_for(
                 json!({"act":act}),
             )
         }
-        RequestKind::SecretSlot => {
-            if !requirements.commits.is_empty() {
-                return Err("requirements.commits is supported only for rebuild".into());
-            }
-            let slot = slot.ok_or("secret_slot requires `slot`")?;
-            (
-                Some(slot.slot.name.clone()),
-                secret_slot::target_identity(&slot.slot),
-                secret_slot::coalescing_key(&slot.slot),
-                None,
-                json!({"slot":slot}),
-            )
-        }
     };
     // Filing identity describes what was asked, not the moving source state
     // that resolved its fixed minimum. A redelivery must preserve that minimum.
@@ -641,8 +543,6 @@ pub(crate) async fn file_for(
         run_id,
         principal,
         wake_destination,
-        owner_uri,
-        answered_by_call,
         rationale,
         waiting,
         requirements,
@@ -677,128 +577,44 @@ pub async fn withdraw(
     request: &CallbackRequest,
     id: &str,
 ) -> Result<OperatorRequest, String> {
-    let origin = origin(orch, request).await?;
-    let current = require_request(orch, id).await?;
-    if current.state != RequestState::Open {
-        // An acceptance a restart interrupted, still waiting for its machine,
-        // has had no effect: the filer may withdraw it. It settles with
-        // nothing run, and the withdrawal then applies to the open request.
-        let _gate = orch.operator_requests.carry_gate().lock().await;
-        let current = require_request(orch, id).await?;
-        if let Some(waiting) = carry::waiting(orch, &current).await {
-            let attempt = current
-                .attempts
-                .iter()
-                .find(|attempt| current.current_attempt.as_deref() == Some(attempt.id.as_str()))
-                .ok_or("the request has no current attempt")?;
-            carry::settle_unstarted(
-                orch,
-                attempt,
-                format!("withdrawn by its filer while it was {waiting}; nothing ran"),
-            )
-            .await?;
-        }
-    }
-    store::withdraw_request(&orch.db.local, id, &origin.uri, &origin.home, now())
+    let (origin, _, _, _) = origin(orch, request).await?;
+    store::withdraw_request(&orch.db.local, id, &origin, now())
         .await
         .map_err(|error| error.to_string())?;
     require_request(orch, id).await
 }
 
-/// The facts standing now for an open request, and the facts version a card
-/// should show for them.
-pub(crate) struct Recomputed {
-    /// The facts computed now, or the last available document when they
-    /// cannot be computed.
-    pub(crate) facts: ActorFacts,
-    /// Why the request cannot be accepted now, when it cannot.
-    pub(crate) unavailable: Option<String>,
-    /// The latest stored version after publishing.
-    pub(crate) latest: RequestFacts,
-}
-
-/// Recompute a request's facts and publish a version only when something the
-/// card prints or the operator authorises differs from the latest version
-/// (`materiality::needs_republish`), or the cohort revision or schema moved.
-/// An immaterial change writes nothing, so a card whose version is behind the
-/// machine is normal. Facts that cannot be computed publish an unavailable
-/// version that keeps the last available document and says why.
-pub(crate) async fn publish(
+async fn refresh_facts_for(
     orch: &Orchestrator,
     request: &OperatorRequest,
     adapter: &dyn RequestConsumer,
-) -> Result<Recomputed, String> {
-    use cairn_common::requests::materiality::{compare, needs_republish, Current, Shown};
-    let computed = adapter
+) -> Result<(), String> {
+    let facts = adapter
         .facts(orch, Some(&request.id), request.target.as_deref())
-        .await
-        .map_err(scrub_text);
-    let latest = request.facts.as_ref();
-    let (document, unavailable) = match computed {
-        Ok(facts) => (
-            scrub_document(serde_json::to_value(facts).map_err(|error| error.to_string())?),
-            None,
-        ),
-        Err(why) => match latest {
-            Some(latest) => (latest.document.clone(), Some(why)),
-            None => return Err(why),
-        },
-    };
-    let facts: ActorFacts = serde_json::from_value(document.clone())
-        .map_err(|error| format!("Actor facts are unreadable: {error}"))?;
-    let unchanged = latest
-        .filter(|latest| latest.revision == request.revision && latest.schema_version == 1)
-        .filter(|latest| {
-            serde_json::from_value::<ActorFacts>(latest.document.clone()).is_ok_and(|shown| {
-                !needs_republish(&compare(
-                    request.kind,
-                    &Shown {
-                        facts: &shown,
-                        unavailable: latest.unavailable.as_deref(),
-                        revision: latest.revision,
-                    },
-                    &Current {
-                        facts: &facts,
-                        unavailable: unavailable.as_deref(),
-                        revision: request.revision,
-                        uncovered_commits: &[],
-                    },
-                ))
-            })
-        });
-    let latest = match unchanged {
-        Some(latest) => latest.clone(),
-        None => {
-            let published = store::refresh_facts(
-                &orch.db.local,
-                &request.id,
-                request.revision,
-                1,
-                document,
-                unavailable.clone(),
-                now(),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-            delivery::kick();
-            published
-        }
-    };
-    Ok(Recomputed {
-        facts,
-        unavailable,
-        latest,
-    })
+        .await?;
+    let document = scrub_document(serde_json::to_value(facts).map_err(|error| error.to_string())?);
+    store::refresh_facts(
+        &orch.db.local,
+        &request.id,
+        request.revision,
+        1,
+        document,
+        now(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 /// Only runner code with a registered facts provider can publish actor facts.
+#[allow(dead_code)] // Runner adapter API; production providers land with their consumers.
 pub(crate) async fn refresh_facts(orch: &Orchestrator, id: &str) -> Result<(), String> {
     let request = store::get_request(&orch.db.local, id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or("Operator request does not exist")?;
     let adapter = consumer(orch, request.kind).await?;
-    publish(orch, &request, adapter.as_ref()).await.map(|_| ())
+    refresh_facts_for(orch, &request, adapter.as_ref()).await
 }
 
 /// How long a device-owner check counts for the acceptance it was run for.
@@ -821,16 +637,7 @@ fn meets_policy(
         registry::AcceptancePolicy::LocalUserVerification => {
             let evidence = appearance.evidence();
             let verification = &evidence.verification;
-            // A key record states the projection it signed. Storage admits
-            // one only beside the ceremony proof that settled it.
-            let key = verification.method() == VerificationMethod::Fido2SecurityKeyUserPresence
-                && verification.signed().is_some_and(|signed| {
-                    matches!(
-                        signed.coverage(),
-                        cairn_common::identity::SignedCoverage::MaterialProjection { .. }
-                    )
-                });
-            if !(verification.method() == VerificationMethod::DeviceOwnerAuthentication || key)
+            if verification.method() != VerificationMethod::DeviceOwnerAuthentication
                 || verification.status() != VerificationStatus::Verified
                 || evidence.transport != AppearanceTransport::AuthenticatedDesktop
             {
@@ -857,10 +664,7 @@ fn meets_policy(
 /// This is defense in depth, not a credential verifier. Only the invoke
 /// boundary can establish operator proof; a snapshot is immutable attribution,
 /// never a bearer granting authority.
-/// The principal and appearance an operator act is attributed to agree and
-/// were proven over an operator transport. Shared by every operator act that
-/// records its attribution.
-pub(crate) fn validate_operator(
+fn validate_operator(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<(), String> {
@@ -876,136 +680,6 @@ pub(crate) fn validate_operator(
     Ok(())
 }
 
-/// How many times an acceptance that lost its write to a concurrent republish
-/// recomputes before answering `changed`.
-const ACCEPT_RETRIES: usize = 2;
-
-pub(crate) const FACTS_REPLACED: &str =
-    "This card's facts were replaced while it was open; review what it shows now";
-
-/// Record an acceptance answer the operator saw, for the two-week measure of
-/// how often a press does not simply accept.
-pub(crate) fn record_accept_answer(
-    orch: &Orchestrator,
-    kind: crate::fleet::runner_events::RunnerEventKind,
-    request: &OperatorRequest,
-    changes: &[cairn_common::requests::materiality::FactChange],
-    cause: &str,
-) {
-    let fields: Vec<_> = changes.iter().map(|change| change.field).collect();
-    orch.fleet.runner_events().record(
-        crate::fleet::runner_events::RunnerEvent::new(kind)
-            .cause(scrub_text(cause.to_string()))
-            .detail(
-                json!({"request_id": request.id, "kind": request.kind.as_str(), "fields": fields}),
-            ),
-    );
-}
-
-/// A refusal, recorded and returned as the error to show.
-pub(crate) fn refused(orch: &Orchestrator, request: &OperatorRequest, why: String) -> String {
-    let why = scrub_text(why);
-    record_accept_answer(
-        orch,
-        crate::fleet::runner_events::RunnerEventKind::OperatorRequestAcceptRefused,
-        request,
-        &[],
-        &why,
-    );
-    why
-}
-
-/// The `changed` answer: nothing was accepted, and the request carries the
-/// facts standing now.
-pub(crate) async fn changed(
-    orch: &Orchestrator,
-    request: &OperatorRequest,
-    changes: Vec<cairn_common::requests::materiality::FactChange>,
-    summary: String,
-) -> Result<AcceptOutcome, String> {
-    record_accept_answer(
-        orch,
-        crate::fleet::runner_events::RunnerEventKind::OperatorRequestAcceptChanged,
-        request,
-        &changes,
-        &summary,
-    );
-    Ok(AcceptOutcome::Changed {
-        request: require_request(orch, &request.id).await?,
-        changes,
-        summary,
-    })
-}
-
-/// Name, in a `Requesters` change, the cohort the server is binding: each
-/// active contribution's origin and id beside the revision, so a rebind
-/// record says who was asking at the press and not only that the cohort moved.
-pub(crate) fn name_requesters(
-    changes: &mut [cairn_common::requests::materiality::FactChange],
-    request: &OperatorRequest,
-) {
-    use cairn_common::requests::materiality::FactField;
-    let asking: Vec<String> = request
-        .requesters
-        .iter()
-        .filter(|entry| entry.active && request.member_request_ids.contains(&entry.request_id))
-        .map(|entry| format!("{} ({})", entry.origin_uri, entry.id))
-        .collect();
-    for change in changes
-        .iter_mut()
-        .filter(|change| change.field == FactField::Requesters)
-    {
-        change.from = format!("revision {}", change.from);
-        change.to = format!("revision {}: asked by {}", change.to, asking.join(", "));
-    }
-}
-
-/// The commits the active requesters require that `facts`' candidate lacks.
-/// A containment that cannot be decided counts as lacking.
-async fn uncovered_commits(
-    orch: &Orchestrator,
-    request: &OperatorRequest,
-    facts: &ActorFacts,
-    adapter: &dyn RequestConsumer,
-) -> Vec<String> {
-    let Some(candidate) = facts
-        .candidate_commit
-        .as_deref()
-        .filter(|_| request.kind == RequestKind::Rebuild)
-    else {
-        return vec![];
-    };
-    let mut required: Vec<String> = request
-        .requesters
-        .iter()
-        .filter(|entry| {
-            entry.active
-                && entry.satisfied_by_attempt.is_none()
-                && request.member_request_ids.contains(&entry.request_id)
-        })
-        .flat_map(|entry| entry.requirements.commits.iter().cloned())
-        .collect();
-    required.sort();
-    required.dedup();
-    let mut lacking = Vec::new();
-    for commit in required {
-        if adapter
-            .contains_commits(orch, candidate, std::slice::from_ref(&commit))
-            .await
-            .is_err()
-        {
-            lacking.push(commit);
-        }
-    }
-    lacking
-}
-
-/// Accept what the card shows. The server recomputes the facts standing at the
-/// press and compares them with the version the card showed
-/// (`materiality::compare`): a frozen difference is refused; a material one,
-/// or any difference at all when the appearance's method signs the act,
-/// answers `changed` with the current facts; otherwise the acceptance binds
-/// the current facts, recording the shown version beside them.
 pub async fn accept(
     orch: &Orchestrator,
     id: &str,
@@ -1013,48 +687,9 @@ pub async fn accept(
     facts_version: i64,
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
-) -> Result<AcceptOutcome, String> {
-    if appearance.evidence().verification.method()
-        == VerificationMethod::Fido2SecurityKeyUserPresence
-    {
-        return Err(
-            "A security-key acceptance is settled only through its verified ceremony".into(),
-        );
-    }
-    accept_with(
-        orch,
-        id,
-        revision,
-        facts_version,
-        principal,
-        appearance,
-        None,
-    )
-    .await
-}
-
-/// [`accept`], settled with `key`'s ceremony proof when the appearance was
-/// raised by a verified security-key tap (`security_key`).
-pub(crate) async fn accept_with(
-    orch: &Orchestrator,
-    id: &str,
-    revision: i64,
-    facts_version: i64,
-    principal: &PrincipalRef,
-    appearance: &AppearanceSnapshot,
-    key: Option<&store::KeyProofSettlement>,
-) -> Result<AcceptOutcome, String> {
-    use cairn_common::requests::materiality::{
-        compare, needs_reask, summary, Class, Current, Shown,
-    };
+) -> Result<OperatorRequest, String> {
     let request = require_request(orch, id).await?;
     validate_operator(principal, appearance)?;
-    if request.kind == RequestKind::SecretSlot {
-        return Err(
-            "A secret_slot card is answered by storing the secret on the card, not by accepting it"
-                .into(),
-        );
-    }
     // Refused before any fact is read or anything is written: the kind's
     // code, not the request or the caller, sets the assurance required.
     meets_policy(
@@ -1066,205 +701,57 @@ pub(crate) async fn accept_with(
     if request.state != RequestState::Open {
         return Err("Only an open operator request can be accepted".into());
     }
-    let shown_row = store::get_facts_version(&orch.db.local, &request.id, facts_version)
-        .await
-        .map_err(|error| error.to_string())?
-        .filter(|row| row.schema_version == 1);
-    let Some((shown_row, shown)) = shown_row.and_then(|row| {
-        serde_json::from_value::<ActorFacts>(row.document.clone())
-            .ok()
-            .map(|facts| (row, facts))
-    }) else {
-        return changed(orch, &request, vec![], FACTS_REPLACED.into()).await;
-    };
-    for attempt in 0..=ACCEPT_RETRIES {
-        let request = store::get_request(&orch.db.local, id)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("Operator request {id} does not exist on this install"))?;
-        if request.state != RequestState::Open {
-            return Err(refused(
-                orch,
-                &request,
-                "Only an open operator request can be accepted".into(),
-            ));
-        }
-        let now_facts = publish(orch, &request, adapter.as_ref())
-            .await
-            .map_err(|error| {
-                refused(
-                    orch,
-                    &request,
-                    format!("Actor facts are unavailable: {error}"),
-                )
-            })?;
-        let uncovered = uncovered_commits(orch, &request, &now_facts.facts, adapter.as_ref()).await;
-        let current = Current {
-            facts: &now_facts.facts,
-            unavailable: now_facts.unavailable.as_deref(),
-            revision: request.revision,
-            uncovered_commits: &uncovered,
-        };
-        let mut changes = compare(
+    let shown = request
+        .facts
+        .as_ref()
+        .ok_or("Actor facts are unavailable; refresh before accepting")?;
+    if revision != request.revision || facts_version != shown.version || shown.revision != revision
+    {
+        return Err("Operator request view is stale; refresh the card before accepting".into());
+    }
+    if shown.schema_version != 1 {
+        return Err("Actor facts schema is unsupported; refresh before accepting".into());
+    }
+    let facts: ActorFacts = serde_json::from_value(shown.document.clone())
+        .map_err(|error| format!("Actor facts are unreadable: {error}"))?;
+    let mut ids = request.member_request_ids.clone();
+    ids.sort();
+    ids.dedup();
+    let envelope = RequestAcceptance {
+        schema_version: 1,
+        install_id: orch.anon_device_manager.device_id(),
+        workspace_id: request.workspace_id.clone(),
+        cohort_id: request.cohort_id.clone(),
+        request_ids: ids,
+        attempt_id: uuid::Uuid::new_v4().to_string(),
+        actor_id: registry::definition(request.kind.as_str())?.actor.into(),
+        kind: request.kind,
+        target: request.target.clone(),
+        target_identity: request.target_identity.clone(),
+        binding: ActBinding::fresh(&registry::act_digest(
             request.kind,
-            &Shown {
-                facts: &shown,
-                unavailable: shown_row.unavailable.as_deref(),
-                revision,
-            },
-            &current,
-        );
-        name_requesters(&mut changes, &request);
-        if changes.iter().any(|change| change.class == Class::Frozen) {
-            return Err(refused(
-                orch,
-                &request,
-                "The displayed act differs from the request's frozen act".into(),
-            ));
-        }
-        if let Some(why) = &now_facts.unavailable {
-            // A card already showing this request unavailable has no enabled
-            // accept, so this press did not come from it: say why, plainly.
-            if shown_row.unavailable.is_some() {
-                return Err(refused(orch, &request, why.clone()));
-            }
-            let line = summary(&changes);
-            return changed(orch, &request, changes, line).await;
-        }
-        let resign = signature_reasks(request.kind, appearance, &changes, &current)
-            .map_err(|error| refused(orch, &request, error))?;
-        if needs_reask(&changes) || resign {
-            return reask(orch, &request, &now_facts, changes).await;
-        }
-        let facts = &now_facts.facts;
-        let mut ids = request.member_request_ids.clone();
-        ids.sort();
-        ids.dedup();
-        let current_version = now_facts.latest.version;
-        let envelope = RequestAcceptance {
-            schema_version: 1,
-            install_id: orch.anon_device_manager.device_id(),
-            workspace_id: request.workspace_id.clone(),
-            cohort_id: request.cohort_id.clone(),
-            request_ids: ids,
-            attempt_id: uuid::Uuid::new_v4().to_string(),
-            actor_id: registry::definition(request.kind.as_str())?.actor.into(),
-            kind: request.kind,
-            target: request.target.clone(),
-            target_identity: request.target_identity.clone(),
-            // Computed after the rebind, from the facts actually accepted:
-            // the claim compares the live machine with exactly these.
-            binding: ActBinding::fresh(&registry::act_digest(
-                request.kind,
-                request.target.as_deref(),
-                facts.fenced_command.as_ref(),
-            )),
-            facts_version: current_version,
-            shown_facts_version: (current_version != facts_version || !changes.is_empty())
-                .then_some(facts_version),
-            rebound: changes.clone(),
-            revision: request.revision,
-            candidate_commit: facts.candidate_commit.clone(),
-            base_commit: facts.base_commit.clone(),
-            policy_project_id: facts.policy_project_id.clone(),
-            drain: facts.drain.clone(),
-            fenced_command: facts.fenced_command.clone(),
-            chained_from: None,
-            carried_from: None,
-            secret_slot: None,
-            operator: principal.clone(),
-            appearance: appearance.clone(),
-            accepted_at: now(),
-        };
-        check_snapshot(orch, &request, facts, &envelope, adapter.as_ref())
-            .await
-            .map_err(|error| refused(orch, &request, error))?;
-        let stored = match key {
-            None => store::accept_request(&orch.db.local, &envelope).await,
-            Some(settlement) => {
-                store::accept_request_with_key_proof(&orch.db.local, &envelope, settlement).await
-            }
-        };
-        match stored {
-            Ok(_) => {
-                delivery::kick();
-                return Ok(AcceptOutcome::Accepted {
-                    request: require_request(orch, id).await?,
-                });
-            }
-            // A republish or a join landed between the recomputation and the
-            // write: recompute against it.
-            Err(error) if error.to_string().contains("stale") => {
-                if attempt == ACCEPT_RETRIES {
-                    return changed(orch, &request, vec![], FACTS_REPLACED.into()).await;
-                }
-            }
-            Err(error) => return Err(refused(orch, &request, error.to_string())),
-        }
-    }
-    unreachable!("the last attempt answers")
-}
-
-/// Answer `changed` with the facts standing now. An immaterial difference
-/// publishes nothing, so the card would keep showing the version just refused
-/// and every signed press would answer `changed` again: publish what stands
-/// now first, so the next signature can cover it.
-pub(crate) async fn reask(
-    orch: &Orchestrator,
-    request: &OperatorRequest,
-    now_facts: &Recomputed,
-    changes: Vec<materiality::FactChange>,
-) -> Result<AcceptOutcome, String> {
-    if !materiality::needs_republish(&changes) {
-        let document = serde_json::to_value(&now_facts.facts)
-            .map_err(|error| refused(orch, request, error.to_string()))?;
-        store::refresh_facts(
-            &orch.db.local,
-            &request.id,
-            request.revision,
-            1,
-            scrub_document(document),
-            now_facts.unavailable.clone(),
-            now(),
-        )
+            request.target.as_deref(),
+            facts.fenced_command.as_ref(),
+        )),
+        facts_version,
+        revision,
+        candidate_commit: facts.candidate_commit.clone(),
+        base_commit: facts.base_commit.clone(),
+        policy_project_id: facts.policy_project_id.clone(),
+        drain: facts.drain.clone(),
+        fenced_command: facts.fenced_command.clone(),
+        chained_from: None,
+        operator: principal.clone(),
+        appearance: appearance.clone(),
+        accepted_at: now(),
+    };
+    check_snapshot(orch, &request, &facts, &envelope, adapter.as_ref()).await?;
+    store::accept_request(&orch.db.local, &envelope)
         .await
-        .map_err(|error| refused(orch, request, error.to_string()))?;
-        delivery::kick();
-    }
-    let line = materiality::summary(&changes);
-    changed(orch, request, changes, line).await
+        .map_err(|error| error.to_string())?;
+    require_request(orch, id).await
 }
 
-/// Whether the signature behind `appearance` asks the press again, beyond what
-/// the materiality ruling asks. A method that signs nothing never does. A
-/// signature over a material projection carries only when the current facts
-/// project to the digest it signed, under its version and ceremony. A
-/// signature that records no coverage shows nothing about what it covered, so
-/// any difference at all asks again. Refused when the signature covers a
-/// secret act or a projection version this runner cannot compute.
-pub(crate) fn signature_reasks(
-    kind: RequestKind,
-    appearance: &AppearanceSnapshot,
-    changes: &[materiality::FactChange],
-    current: &materiality::Current<'_>,
-) -> Result<bool, String> {
-    let verification = &appearance.evidence().verification;
-    match verification.signed_act() {
-        SignedAct::Unsigned => Ok(false),
-        SignedAct::Unrecorded => Ok(!changes.is_empty()),
-        SignedAct::Covers(signed) => {
-            let challenge = verification
-                .session()
-                .ok_or("The signed acceptance names no ceremony")?;
-            materiality::projection_carries(signed, kind, current, challenge)
-                .map(|carries| !carries)
-                .map_err(|error| error.to_string())
-        }
-    }
-}
-
-/// What the comparison does not decide: the shape each kind's acceptance must
-/// carry, and the frozen act. The kind's consumer then validates it.
 async fn check_snapshot(
     orch: &Orchestrator,
     request: &OperatorRequest,
@@ -1274,27 +761,52 @@ async fn check_snapshot(
 ) -> Result<(), String> {
     match request.kind {
         RequestKind::Rebuild => {
-            let commit = required_text(&facts.candidate_commit, "candidate commit")?;
+            let commit = required_text(&facts.candidate_commit, "displayed candidate commit")?;
             if !commit_id(commit) {
-                return Err("The rebuild candidate is not a full commit id".into());
+                return Err("Displayed rebuild candidate is not a full commit id".into());
             }
+            let commits = request
+                .requesters
+                .iter()
+                .filter(|entry| {
+                    entry.active
+                        && entry.satisfied_by_attempt.is_none()
+                        && request.member_request_ids.contains(&entry.request_id)
+                })
+                .flat_map(|entry| entry.requirements.commits.iter().cloned())
+                .collect::<Vec<_>>();
+            adapter.contains_commits(orch, commit, &commits).await?;
         }
         RequestKind::LiftDrain => {
             if acceptance.drain.is_none() {
-                return Err("lift_drain requires the operator drain's owner and generation".into());
+                return Err("lift_drain requires the displayed exact owner and generation".into());
+            }
+            // The card shows facts published earlier. Accepting must pair the
+            // operator's decision with the drain set standing now, or the stale
+            // view is refused here instead of burning an attempt later.
+            let current = adapter
+                .facts(orch, Some(&request.id), request.target.as_deref())
+                .await?;
+            if current.drain != acceptance.drain {
+                return Err("The drain state changed since this card's facts were published (an owner, generation or the machine revision moved); refresh the card before accepting".into());
             }
         }
         RequestKind::FencedCommand => {
             let accepted = acceptance
                 .fenced_command
                 .as_ref()
-                .ok_or("fenced_command requires the act and executor witness")?;
+                .ok_or("fenced_command requires the displayed act and executor witness")?;
             if accepted.act != fenced_command::decode_act(request.target.as_deref())? {
                 return Err("The displayed act differs from the request's frozen act".into());
             }
-        }
-        RequestKind::SecretSlot => {
-            return Err("A secret_slot card is answered only by its supply".into());
+            // The card's facts were published earlier. The operator's decision
+            // pairs only with the machine and measurement standing now.
+            let current = adapter
+                .facts(orch, Some(&request.id), request.target.as_deref())
+                .await?;
+            if current.fenced_command.as_ref() != Some(accepted) {
+                return Err("The executor's connection or credential-floor measurement changed since this card's facts were published; refresh the card before accepting".into());
+            }
         }
     }
     adapter.validate_snapshot(orch, acceptance).await
@@ -1308,41 +820,6 @@ pub async fn decline(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<OperatorRequest, String> {
-    decline_at(orch, id, revision, None, reason, principal, appearance).await
-}
-
-/// [`decline`], refused unless the request's published facts are still
-/// `facts_version`: for a decline justified by what those facts said.
-pub async fn decline_at_facts(
-    orch: &Orchestrator,
-    id: &str,
-    revision: i64,
-    facts_version: i64,
-    reason: &str,
-    principal: &PrincipalRef,
-    appearance: &AppearanceSnapshot,
-) -> Result<OperatorRequest, String> {
-    decline_at(
-        orch,
-        id,
-        revision,
-        Some(facts_version),
-        reason,
-        principal,
-        appearance,
-    )
-    .await
-}
-
-async fn decline_at(
-    orch: &Orchestrator,
-    id: &str,
-    revision: i64,
-    facts_version: Option<i64>,
-    reason: &str,
-    principal: &PrincipalRef,
-    appearance: &AppearanceSnapshot,
-) -> Result<OperatorRequest, String> {
     validate_operator(principal, appearance)?;
     if reason.trim().is_empty() {
         return Err("Declining an operator request requires a nonblank reason".into());
@@ -1351,7 +828,6 @@ async fn decline_at(
         &orch.db.local,
         id,
         revision,
-        facts_version,
         &scrub_text(reason.into()),
         principal,
         appearance,
@@ -1449,24 +925,6 @@ impl AcceptedRequestContext {
         orch: &Orchestrator,
         intended: &RequestAcceptance,
     ) -> Result<(), String> {
-        self.recheck_claim_for(orch, intended).await?;
-        self.adapter.validate_snapshot(orch, &self.acceptance).await
-    }
-
-    /// Everything [`Self::recheck`] checks except the adapter's own live
-    /// snapshot: the acceptance, its binding and policy, the stored claim, and
-    /// the kind's availability. For an adapter that rechecks its live state
-    /// itself against what its own earlier effect in this attempt left, which
-    /// the snapshot taken at acceptance no longer describes.
-    pub(crate) async fn recheck_claim(&self, orch: &Orchestrator) -> Result<(), String> {
-        self.recheck_claim_for(orch, &self.acceptance).await
-    }
-
-    async fn recheck_claim_for(
-        &self,
-        orch: &Orchestrator,
-        intended: &RequestAcceptance,
-    ) -> Result<(), String> {
         if intended != &self.acceptance {
             return Err(
                 "Intended privileged act differs from the frozen request acceptance".into(),
@@ -1491,7 +949,8 @@ impl AcceptedRequestContext {
         )
         .await
         .map_err(|error| error.to_string())?;
-        self.adapter.availability(orch).await
+        self.adapter.availability(orch).await?;
+        self.adapter.validate_snapshot(orch, &self.acceptance).await
     }
 
     #[allow(dead_code)] // Physical consumers supply decisive evidence through this API.
@@ -1563,11 +1022,6 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
             "Request acceptance has already been claimed or spent; no dispatch is repeated".into(),
         );
     }
-    // A runner stopping is no evidence about the act: leave the acceptance
-    // standing for the next runner, which dispatches or carries it.
-    if orch.fleet.runner_stopping_since().is_some() {
-        return Err("the runner is stopping; the acceptance stands for the next runner".into());
-    }
     let validation = async {
         let adapter = consumer(orch, expected.kind).await?;
         adapter.validate_snapshot(orch, &expected).await?;
@@ -1577,23 +1031,6 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
     let adapter = match validation {
         Ok(adapter) => adapter,
         Err(error) => {
-            // Accepted before this runner booted: the restart, not the
-            // operator's act, moved what the check compares. Measure again
-            // and carry it, reopen it, or wait for its machine.
-            let interrupted = store::get_attempt_by_event(&orch.db.local, event_id)
-                .await
-                .ok()
-                .flatten();
-            if let Some(interrupted) = interrupted {
-                match carry::evaluate_gated(orch, &interrupted).await {
-                    Ok(carry::Carry::Waiting(waiting)) => return Err(waiting),
-                    Ok(_) => return Ok(()),
-                    Err(_) => {}
-                }
-            }
-            if orch.fleet.runner_stopping_since().is_some() {
-                return Err(error);
-            }
             // No consumer claim or dispatch exists here. Positive knowledge
             // that no actor was launched permits settlement, not an old retry.
             store::fail_unclaimed_request(
@@ -1621,9 +1058,6 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
         adapter: adapter.clone(),
     };
     if let Err(error) = context.recheck(orch).await {
-        if orch.fleet.runner_stopping_since().is_some() {
-            return Err(error);
-        }
         store::report_request(
             &orch.db.local,
             &context.acceptance.attempt_id,

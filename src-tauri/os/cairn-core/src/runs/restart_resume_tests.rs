@@ -37,12 +37,6 @@ pub fn test_orchestrator(db: LocalDb, recovery_pending: bool) -> Orchestrator {
 pub struct RecordingBackend {
     prompts: Arc<Mutex<Vec<String>>>,
     starts: Arc<Mutex<Vec<crate::backends::SessionStart>>>,
-    /// Starts still to refuse before anything is recorded, as a provider that
-    /// fails to spawn would.
-    refuse: Arc<std::sync::atomic::AtomicUsize>,
-    /// Starts still to swallow: the process spawns and is registered, but the
-    /// host dies before it writes the prompt, so the provider receives nothing.
-    swallow: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl crate::backends::AgentBackend for RecordingBackend {
     fn name(&self) -> &str {
@@ -75,29 +69,11 @@ impl crate::backends::AgentBackend for RecordingBackend {
         orch: &Orchestrator,
         _admitted: crate::backends::Admitted,
     ) -> Result<(), String> {
-        use std::sync::atomic::Ordering;
-        if self
-            .refuse
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok()
-        {
-            return Err("the provider refused the start".into());
-        }
-        let swallowed = self
-            .swallow
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok();
-        if !swallowed {
-            self.prompts.lock().unwrap().push(config.prompt.clone());
-            self.starts
-                .lock()
-                .unwrap()
-                .push(config.session_start.clone());
-        }
+        self.prompts.lock().unwrap().push(config.prompt.clone());
+        self.starts
+            .lock()
+            .unwrap()
+            .push(config.session_start.clone());
         let session_id = config.session_start.session_id().to_string();
         orch.process_state
             .register_process(
@@ -105,7 +81,6 @@ impl crate::backends::AgentBackend for RecordingBackend {
                 RunHandle::test_handle(Some(&session_id), None),
             )
             .map_err(|error| error.to_string())?;
-        crate::backends::transition_recording_run_to_live(orch, &config.run_id)?;
         Ok(())
     }
 }
@@ -154,35 +129,18 @@ pub async fn host_recording(
     ))
     .await
     .unwrap();
-    let (prompts, starts, backend) = install_recording_backend(&orch);
-    (orch, db, prompts, starts, backend)
-}
-/// What the recording provider captured, one entry per launch.
-pub type Recorded<T> = Arc<Mutex<Vec<T>>>;
-/// Install the recording provider on an orchestrator another fixture built,
-/// handing back each launch's prompt and session start. Keep the returned
-/// guard alive for the test.
-pub fn install_recording_backend(
-    orch: &Orchestrator,
-) -> (
-    Recorded<String>,
-    Recorded<crate::backends::SessionStart>,
-    crate::orchestrator::session::OrchestratorTestSessionBackend,
-) {
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let starts = Arc::new(Mutex::new(Vec::new()));
     let recorded = prompts.clone();
     let recorded_starts = starts.clone();
     let backend =
-        crate::orchestrator::session::install_orchestrator_test_session_backend(orch, move || {
+        crate::orchestrator::session::install_orchestrator_test_session_backend(&orch, move || {
             Box::new(RecordingBackend {
                 prompts: recorded.clone(),
                 starts: recorded_starts.clone(),
-                refuse: Arc::default(),
-                swallow: Arc::default(),
             })
         });
-    (prompts, starts, backend)
+    (orch, db, prompts, starts, backend)
 }
 /// Builder job `job` on issue number `number` (in `issue_status`), its own
 /// execution of a builder recipe, a confirmed Claude session `s-{job}`, and a
@@ -228,7 +186,7 @@ pub async fn seed_node_job(db: &LocalDb, job: &str, number: i64, issue_status: &
 }
 /// The session job `job` of thread `thread` (`active` or `closed`), on the
 /// thread's host execution, with the same confirmed session and live run.
-pub async fn seed_thread_session(db: &LocalDb, job: &str, thread: &str, thread_status: &str) {
+async fn seed_thread_session(db: &LocalDb, job: &str, thread: &str, thread_status: &str) {
     let snapshot = serde_json::json!({
         "recipe": {
             "id": "host-thread", "name": "Session Host", "description": null,
@@ -633,8 +591,6 @@ fn terminal_cell(
         last_affinity_key: None,
         preparation_fingerprint: None,
         residency: Some(CellResidency {
-            shared_memory_acquisitions: Vec::new(),
-            retirement: None,
             holder: ResidencyHolder::Job { job_id: job.into() },
             repository: RepositoryLocator::ExistingCheckout {
                 project_id: "p".into(),
@@ -2552,96 +2508,18 @@ pub fn reboot(
     Orchestrator,
     crate::orchestrator::session::OrchestratorTestSessionBackend,
 ) {
-    reboot_with(predecessor, prompts, Arc::default(), 0, 0, false)
-}
-/// [`reboot`], also handing back each launch's session start, with the
-/// provider refusing its first `refused_starts` starts and then swallowing the
-/// input of the next `swallowed_starts`.
-pub fn reboot_recording(
-    predecessor: &Orchestrator,
-    prompts: Arc<Mutex<Vec<String>>>,
-    refused_starts: usize,
-    swallowed_starts: usize,
-) -> (
-    Orchestrator,
-    crate::orchestrator::session::OrchestratorTestSessionBackend,
-    Arc<Mutex<Vec<crate::backends::SessionStart>>>,
-) {
-    let starts = Arc::new(Mutex::new(Vec::new()));
-    let (orch, backend) = reboot_with(
-        predecessor,
-        prompts,
-        starts.clone(),
-        refused_starts,
-        swallowed_starts,
-        false,
-    );
-    (orch, backend, starts)
-}
-/// [`reboot`] into a host still inside startup recovery: its launches queue in
-/// admission until `mark_startup_recovery_ready`.
-pub fn reboot_in_recovery(
-    predecessor: &Orchestrator,
-    prompts: Arc<Mutex<Vec<String>>>,
-) -> (
-    Orchestrator,
-    crate::orchestrator::session::OrchestratorTestSessionBackend,
-) {
-    reboot_with(predecessor, prompts, Arc::default(), 0, 0, true)
-}
-/// [`reboot_in_recovery`], also handing back each launch's session start, with
-/// the provider swallowing the input of its first `swallowed_starts` starts.
-pub fn reboot_in_recovery_recording(
-    predecessor: &Orchestrator,
-    prompts: Arc<Mutex<Vec<String>>>,
-    swallowed_starts: usize,
-) -> (
-    Orchestrator,
-    crate::orchestrator::session::OrchestratorTestSessionBackend,
-    Arc<Mutex<Vec<crate::backends::SessionStart>>>,
-) {
-    let starts = Arc::new(Mutex::new(Vec::new()));
-    let (orch, backend) = reboot_with(
-        predecessor,
-        prompts,
-        starts.clone(),
-        0,
-        swallowed_starts,
-        true,
-    );
-    (orch, backend, starts)
-}
-fn reboot_with(
-    predecessor: &Orchestrator,
-    prompts: Arc<Mutex<Vec<String>>>,
-    starts: Arc<Mutex<Vec<crate::backends::SessionStart>>>,
-    refused_starts: usize,
-    swallowed_starts: usize,
-    recovery_pending: bool,
-) -> (
-    Orchestrator,
-    crate::orchestrator::session::OrchestratorTestSessionBackend,
-) {
-    let builder = Orchestrator::builder(
+    let orch = Orchestrator::builder(
         predecessor.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
         crate::resource_support::testing::port(),
-    );
-    let orch = if recovery_pending {
-        builder.startup_recovery_pending().build()
-    } else {
-        builder.build()
-    };
-    let refuse = Arc::new(std::sync::atomic::AtomicUsize::new(refused_starts));
-    let swallow = Arc::new(std::sync::atomic::AtomicUsize::new(swallowed_starts));
+    )
+    .build();
     let backend =
         crate::orchestrator::session::install_orchestrator_test_session_backend(&orch, move || {
             Box::new(RecordingBackend {
                 prompts: prompts.clone(),
-                starts: starts.clone(),
-                refuse: refuse.clone(),
-                swallow: swallow.clone(),
+                starts: Arc::default(),
             })
         });
     (orch, backend)

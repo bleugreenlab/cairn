@@ -3,6 +3,9 @@ use cairn_core::internal::execution::delegation::{
     SpawnTaskPacketsInput, TaskSpawnOutcome,
 };
 use cairn_core::internal::execution::jobs::{CallBranchPolicy, CreateChildTaskInput};
+#[cfg(test)]
+use cairn_core::internal::mcp::handlers::tool_use_correlation::claim_from_events;
+use cairn_core::internal::mcp::handlers::tool_use_correlation::{claim_tool_use_id, Claim};
 use cairn_core::internal::mcp::types::{
     AskUserPayload, CallBranchMode, CallPayload, ChangeItem, McpCallbackRequest, TaskPayload,
     TaskSessionMode,
@@ -47,17 +50,6 @@ fn task_spawn_group_outcome(indices: &[usize], outcome: TaskSpawnOutcome) -> Blo
             .map(|(index, error)| (indices[index], error))
             .collect(),
     }
-}
-
-/// The provider `write` call this group's effects belong to: the identity the
-/// write handler selected once for the whole delivery and keyed its replay
-/// ledger by. A question's tool result and a spawned child's parent link must
-/// name that same call, so the group never correlates a call of its own. When
-/// the delivery settled on no identity, nothing it creates is linked to a call;
-/// a transcript event that arrives later cannot give it one.
-fn delivery_tool_use_id(request: &McpCallbackRequest) -> Option<&str> {
-    request.run_id.as_ref()?;
-    request.tool_use_id.as_deref()
 }
 
 /// Run the validated blocking group without discarding structured spawn metadata.
@@ -138,7 +130,14 @@ pub(crate) async fn run_blocking_group(
                 },
                 None => None,
             };
-            let tool_use_id = delivery_tool_use_id(request);
+            let resolved_tool_use_id = match request.run_id.as_deref() {
+                Some(run_id) => claim_change_tool_use_id(orch, run_id, "/questions").await,
+                None => None,
+            };
+            let tool_use_id = request
+                .tool_use_id
+                .as_deref()
+                .or(resolved_tool_use_id.as_deref());
             let outcome = cairn_core::internal::mcp::handlers::planning::ask_questions_with(
                 orch,
                 request,
@@ -148,7 +147,6 @@ pub(crate) async fn run_blocking_group(
                 cairn_core::internal::mcp::handlers::planning::AskExtras {
                     context: mode.context.clone(),
                     moot_when,
-                    source: mode.source.clone(),
                 },
             )
             .await;
@@ -174,12 +172,9 @@ pub(crate) async fn run_blocking_group(
                 Some(prompt_id) => vec![BlockingApplied {
                     index: indices[0],
                     summary: cairn_common::adjustment::with_summary(
-                        match (outcome.uri.as_deref(), mode.source.as_deref()) {
-                            (Some(uri), Some(source)) => format!(
-                                "Asked question {uri}, forwarding {source}. Its answer reaches you, and {source} stays open for you to answer in your own words; if {source} is answered directly first, {uri} closes as moot and you are told."
-                            ),
-                            (Some(uri), None) => format!("Asked question {uri}"),
-                            (None, _) => "Asked a question that has no addressable home".to_string(),
+                        match outcome.uri.as_deref() {
+                            Some(uri) => format!("Asked question {uri}"),
+                            None => "Asked a question that has no addressable home".to_string(),
                         },
                         &mode.adjustments,
                     ),
@@ -213,8 +208,6 @@ struct QuestionAskMode {
     ordinal: Option<i64>,
     context: Option<String>,
     moot_when: Option<serde_json::Value>,
-    /// The child thread question a parent's question forwards, as given.
-    source: Option<String>,
     /// What was read differently from how it was written.
     adjustments: Vec<cairn_common::adjustment::Adjustment>,
 }
@@ -308,24 +301,11 @@ impl QuestionAskMode {
             None | Some(serde_json::Value::Null) => None,
             Some(value) => Some(value.clone()),
         };
-        let source = match payload.get("source") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(source)) if !source.trim().is_empty() => {
-                Some(source.trim().to_string())
-            }
-            Some(_) => {
-                return Err(
-                    "payload.source is the URI of the child thread's question this forwards"
-                        .to_string(),
-                )
-            }
-        };
         Ok(Self {
             blocking,
             ordinal,
             context,
             moot_when,
-            source,
             adjustments,
         })
     }
@@ -593,7 +573,14 @@ async fn run_calls_group(
         calls.push(delegated_call_payload(call));
     }
 
-    let parent_tool_use_id = delivery_tool_use_id(request);
+    let resolved_tool_use_id = match request.run_id.as_deref() {
+        Some(run_id) => claim_change_tool_use_id(orch, run_id, "/calls").await,
+        None => None,
+    };
+    let parent_tool_use_id = request
+        .tool_use_id
+        .as_deref()
+        .or(resolved_tool_use_id.as_deref());
     let response = cairn_core::internal::execution::delegation::spawn_call_packets(
         orch,
         SpawnCallPacketsInput {
@@ -710,9 +697,18 @@ async fn run_self_task_spawn(
         }
         payloads.push(delegated_task_payload(task.clone()));
     }
-    // The id the frontend links child jobs by, so the live task windows
-    // resolve under the call that spawned them.
-    let parent_tool_use_id = delivery_tool_use_id(request);
+    // cairn-cmd forwards no tool-use id on the callback, so correlate the
+    // originating `write` tool-use id from the run transcript (the same
+    // approach the preview→apply path uses). This is the id the frontend
+    // links child jobs by; without it the live task windows can't resolve.
+    let resolved_tool_use_id = match request.run_id.as_deref() {
+        Some(run_id) => claim_change_tool_use_id(orch, run_id, "/tasks").await,
+        None => None,
+    };
+    let parent_tool_use_id = request
+        .tool_use_id
+        .as_deref()
+        .or(resolved_tool_use_id.as_deref());
     let outcome = cairn_core::internal::execution::delegation::spawn_task_packets(
         orch,
         SpawnTaskPacketsInput {
@@ -805,6 +801,81 @@ async fn run_cross_node_task_spawn(
         );
     }
     result
+}
+
+/// Pure: given recent assistant-event `data` blobs (newest first), return the id
+/// of the `write` (or legacy `change`) tool-use whose input appends to a matching
+/// collection.
+fn change_matches_collection(
+    name: &str,
+    input: &serde_json::Value,
+    collection_suffix: &str,
+) -> bool {
+    (name == "write" || name.ends_with("__write") || name == "change" || name.ends_with("__change"))
+        && input
+            .get("changes")
+            .and_then(|c| c.as_array())
+            .map(|changes| {
+                changes.iter().any(|item| {
+                    let target = item.get("target").and_then(|t| t.as_str()).unwrap_or("");
+                    let mode = item.get("mode").and_then(|m| m.as_str()).unwrap_or("");
+                    let path = target.split('?').next().unwrap_or(target);
+                    mode == "append" && path.ends_with(collection_suffix)
+                })
+            })
+            .unwrap_or(false)
+}
+
+/// The matcher above applied to raw assistant-event blobs, so the shape rules
+/// can be pinned without a database behind them.
+#[cfg(test)]
+fn claim_change_tool_id(event_data: &[String], collection_suffix: &str) -> Claim {
+    claim_from_events(
+        event_data,
+        &std::collections::HashSet::new(),
+        |name, input| change_matches_collection(name, input, collection_suffix),
+    )
+}
+
+/// Claim the originating `write` tool-use id from the run's transcript. Briefly
+/// retries because the assistant event carrying the tool call may not be
+/// persisted at the instant the MCP callback fires.
+///
+/// This is the id the frontend links spawned child jobs by and the id a blocking
+/// append's result is later attributed to, so it must name THIS call rather than
+/// the newest one that looks like it. Two `write` calls in one assistant event
+/// appending to the same collection are indistinguishable at this boundary;
+/// taking the newest would hang one call's live task window off the other's
+/// children, so a tie is refused instead (CAIRN-3232).
+///
+/// Refusing costs that append its parent linkage — a visible degradation, and a
+/// much smaller one than attributing work to the wrong call. Every spawn path
+/// already handles `None`.
+///
+/// It is scoped to the CURRENT TURN, where the earlier recency lookup searched
+/// the whole run. A `write` recorded by an earlier turn is never the call this
+/// callback came from, and including it only widened what could be mistaken for
+/// one.
+async fn claim_change_tool_use_id(
+    orch: &Orchestrator,
+    run_id: &str,
+    collection_suffix: &str,
+) -> Option<String> {
+    let turn_id = orch.process_state.get_current_turn_id(run_id)?;
+    match claim_tool_use_id(&orch.db.local, run_id, &turn_id, |name, input| {
+        change_matches_collection(name, input, collection_suffix)
+    })
+    .await
+    {
+        Claim::One(id) => Some(id),
+        Claim::None => None,
+        Claim::Ambiguous(count) => {
+            log::warn!(
+                "a blocking {collection_suffix} append on run {run_id} matches {count} indistinguishable open write calls, so it cannot claim one without risking another call's linkage"
+            );
+            None
+        }
+    }
 }
 
 fn delegated_task_payload(task: TaskPayload) -> DelegatedTaskPayload {
@@ -960,8 +1031,7 @@ mod non_blocking_question_tests {
         .unwrap();
         let waited: serde_json::Value = serde_json::from_str(
             &crate::node::wait_for_question(&orch, &db, "prj", 7, 1, "flow", None, "q-1", None)
-                .await
-                .unwrap(),
+                .await,
         )
         .unwrap();
         assert_eq!(waited["state"], "answered");
@@ -1018,8 +1088,7 @@ mod non_blocking_question_tests {
         .unwrap();
         let waited: serde_json::Value = serde_json::from_str(
             &crate::node::wait_for_question(&orch, &db, "prj", 7, 1, "flow", None, "q-2", None)
-                .await
-                .unwrap(),
+                .await,
         )
         .unwrap();
         assert_eq!(
@@ -1074,8 +1143,7 @@ mod non_blocking_question_tests {
                 &target,
                 "append",
                 serde_json::json!({
-                    "question": format!("Which plan for {segment}?"),
-                    "options": ["Plan A", "Plan B"],
+                    "questions": [{"question": format!("Which plan for {segment}?"), "options": []}],
                     "blocking": false,
                 }),
             )
@@ -1135,33 +1203,16 @@ mod non_blocking_question_tests {
         mode: &str,
         payload: serde_json::Value,
     ) -> serde_json::Value {
-        write_as(orch, run, None, target, mode, payload).await
-    }
-
-    /// The `write` input a single-item delivery carries.
-    fn one_change(target: &str, mode: &str, payload: serde_json::Value) -> serde_json::Value {
-        serde_json::json!({
-            "changes": [{ "target": target, "mode": mode, "payload": payload }]
-        })
-    }
-
-    /// [`write_at`] as a delivery that carries the provider id `carried`.
-    async fn write_as(
-        orch: &Orchestrator,
-        run: &str,
-        carried: Option<&str>,
-        target: &str,
-        mode: &str,
-        payload: serde_json::Value,
-    ) -> serde_json::Value {
         let request = McpCallbackRequest {
             answer_bound_ms: None,
             thread_id: None,
             cwd: "/tmp/p".to_string(),
             run_id: Some(run.to_string()),
             tool: "write".to_string(),
-            tool_use_id: carried.map(str::to_string),
-            payload: one_change(target, mode, payload),
+            tool_use_id: None,
+            payload: serde_json::json!({
+                "changes": [{ "target": target, "mode": mode, "payload": payload }]
+            }),
             origin: None,
         };
         let result = cairn_core::internal::mcp::handlers::write::handle_write(orch, &request).await;
@@ -1250,9 +1301,7 @@ mod non_blocking_question_tests {
             "a long context is stored and reported, not refused: {stored}"
         );
 
-        let single = crate::node::read_question(&db, "prj", 0, 0, "platform", None, "q-1")
-            .await
-            .unwrap();
+        let single = crate::node::read_question(&db, "prj", 0, 0, "platform", None, "q-1").await;
         for expected in [
             "Status: open · non-blocking",
             "URI: cairn://p/prj/platform/questions/q-1",
@@ -1264,101 +1313,6 @@ mod non_blocking_question_tests {
                 "missing {expected:?} in {single}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn flat_and_nested_questions_store_the_same_form_and_report_adjustments() {
-        let (orch, db) = orch_with_db().await;
-        seed(&db).await;
-        seed_thread(&db).await;
-        let flat = serde_json::json!({
-            "blocking": false, "question": "Merge now?",
-            "context": "About cairn://p/prj/10", "moot_when": merged(10),
-            "options": ["Accept and merge", "Do not merge: explain"],
-            "header": "Merge", "multiSelect": false
-        });
-        let report = thread_ask(&orch, &db, flat).await;
-        let rendered = report.to_string();
-        assert!(rendered.contains("Adjusted:"), "{report}");
-        assert!(rendered.contains("flat single question"), "{report}");
-        assert_eq!(
-            rendered.matches("bare-string options").count(),
-            1,
-            "{report}"
-        );
-        assert_eq!(rendered.matches("Adjusted:").count(), 2, "{report}");
-        assert_eq!(prompt_count(&db).await, 1, "{report}");
-        let nested = serde_json::json!({
-            "blocking": false, "context": "About cairn://p/prj/10",
-            "moot_when": merged(10),
-            "questions": [{
-                "question": "Merge now?", "header": "Merge", "multiSelect": false,
-                "options": [
-                    {"label": "Accept and merge", "description": ""},
-                    {"label": "Do not merge: explain", "description": ""}
-                ]
-            }]
-        });
-        thread_ask(&orch, &db, nested.clone()).await;
-        let mut strings = nested;
-        strings["questions"][0]["options"] =
-            serde_json::json!(["Accept and merge", {"label": "Do not merge: explain"}]);
-        let report = thread_ask(&orch, &db, strings).await;
-        assert!(
-            report.to_string().contains("bare-string options"),
-            "{report}"
-        );
-        let stored = db
-            .query_all(
-                "SELECT questions FROM prompts WHERE job_id = 'j-th' ORDER BY uri_segment",
-                (),
-                |row| row.text(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(stored.len(), 3);
-        assert_eq!(stored[0], stored[1]);
-        assert_eq!(stored[1], stored[2]);
-    }
-
-    #[tokio::test]
-    async fn ambiguous_or_malformed_question_shapes_refuse_without_storing() {
-        let (orch, db) = orch_with_db().await;
-        seed(&db).await;
-        seed_thread(&db).await;
-        for (payload, expected) in [
-            (
-                serde_json::json!({"question": "Which?", "questions": []}),
-                vec!["question", "questions", "ambiguous"],
-            ),
-            (
-                serde_json::json!({"options": ["Yes"]}),
-                vec!["options", "requires a top-level question"],
-            ),
-            (
-                serde_json::json!({"question": "Which?", "options": [42, {}]}),
-                vec!["options[0]", "options[1]", "string label"],
-            ),
-            (
-                serde_json::json!({"questions": [{"question": "Which?", "options": [false]}]}),
-                vec!["options[0]", "string label"],
-            ),
-            (
-                serde_json::json!({"questions": [], "nonsense": 1, "unrecognized": 2}),
-                vec!["nonsense", "unrecognized", "Unknown payload key(s)"],
-            ),
-        ] {
-            let mut payload = payload;
-            payload["blocking"] = serde_json::json!(false);
-            let report = thread_ask(&orch, &db, payload).await;
-            for expected in expected {
-                assert!(
-                    report.to_string().contains(expected),
-                    "{expected}: {report}"
-                );
-            }
-        }
-        assert_eq!(prompt_count(&db).await, 0);
     }
 
     #[tokio::test]
@@ -1446,8 +1400,7 @@ mod non_blocking_question_tests {
         .await;
         let waited: serde_json::Value = serde_json::from_str(
             &crate::node::wait_for_question(&orch, &db, "prj", 0, 0, "platform", None, "q-1", None)
-                .await
-                .unwrap(),
+                .await,
         )
         .unwrap();
         assert_eq!(waited["state"], "handled");
@@ -1606,144 +1559,6 @@ mod non_blocking_question_tests {
                 .contains("\"question\":\"cairn://p/prj/platform/questions/q-1\""),
             "a blocking ask's report names the question too: {report}"
         );
-    }
-
-    /// Put the thread run on its live turn `th-turn` and record that turn's
-    /// assistant `write` call `id` with `input`, as the provider stream would.
-    async fn thread_write_call(
-        orch: &Orchestrator,
-        db: &LocalDb,
-        id: &str,
-        input: serde_json::Value,
-    ) {
-        let mut handle = cairn_core::internal::agent_process::process::RunHandle::test_handle(
-            Some("s-th"),
-            Some("j-th"),
-        );
-        handle.begin_turn("th-turn");
-        orch.process_state
-            .register_process("th-run".into(), handle)
-            .unwrap();
-        let data = serde_json::json!({"toolUses": [{"id": id, "name": "write", "input": input}]})
-            .to_string();
-        db.execute(
-            "INSERT INTO events (id, run_id, turn_id, event_type, data, timestamp, sequence, created_at)
-             VALUES (?1, 'th-run', 'th-turn', 'assistant', ?2, 1, 1, 1)",
-            cairn_db::turso::params![id, data],
-        )
-        .await
-        .unwrap();
-    }
-
-    /// Ask a blocking thread question, as a delivery carrying `carried`, and
-    /// settle it by mooting. Returns the call the question's tool result will
-    /// answer and the calls the write's replay ledger is keyed by.
-    async fn blocking_thread_ask(
-        orch: &Orchestrator,
-        db: &LocalDb,
-        carried: Option<&str>,
-        payload: serde_json::Value,
-    ) -> (Option<String>, Option<String>) {
-        db.execute(
-            "UPDATE jobs SET current_turn_id = 'th-turn' WHERE id = 'j-th'",
-            (),
-        )
-        .await
-        .unwrap();
-        let asking = {
-            let (orch, carried) = (orch.clone(), carried.map(str::to_string));
-            cairn_common::task::spawn(async move {
-                write_as(
-                    &orch,
-                    "th-run",
-                    carried.as_deref(),
-                    THREAD_QUESTIONS,
-                    "append",
-                    payload,
-                )
-                .await
-            })
-        };
-        for _ in 0..500 {
-            if prompt_count(db).await == 1 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let answers = text(db, "SELECT tool_use_id FROM prompts WHERE job_id = 'j-th'").await;
-        db.execute(
-            "UPDATE prompts SET turn_id = 'th-turn' WHERE job_id = 'j-th'",
-            (),
-        )
-        .await
-        .unwrap();
-        db.execute("UPDATE issues SET status = 'merged' WHERE id = 'i10'", ())
-            .await
-            .unwrap();
-        cairn_core::internal::execution::gates::sweep::sweep_at(
-            orch,
-            chrono::Utc::now().timestamp(),
-        )
-        .await
-        .unwrap();
-        let report = tokio::time::timeout(std::time::Duration::from_secs(10), asking)
-            .await
-            .expect("the waiting call returns once the question moots")
-            .unwrap();
-        assert!(
-            report.to_string().contains("questions/q-1"),
-            "the question was asked: {report}"
-        );
-        let ledger = text(
-            db,
-            "SELECT group_concat(tool_use_id) FROM write_replay_ledger WHERE run_id = 'th-run'",
-        )
-        .await;
-        (answers, ledger)
-    }
-
-    fn blocking_thread_question() -> serde_json::Value {
-        let mut payload = thread_question(None, Some(merged(10)));
-        payload["blocking"] = serde_json::json!(true);
-        payload
-    }
-
-    /// When the carried id and the transcript disagree, the question's tool
-    /// result answers the call the write's ledger row is keyed by.
-    #[tokio::test]
-    async fn a_blocking_question_answers_the_call_its_write_is_recorded_under() {
-        let (orch, db) = orch_with_db().await;
-        seed(&db).await;
-        seed_thread(&db).await;
-        let payload = blocking_thread_question();
-        let input = one_change(THREAD_QUESTIONS, "append", payload.clone());
-        thread_write_call(&orch, &db, "transcript-call", input).await;
-
-        let (answers, ledger) =
-            blocking_thread_ask(&orch, &db, Some("carried-call"), payload).await;
-
-        assert_eq!(ledger.as_deref(), Some("transcript-call"));
-        assert_eq!(answers, ledger, "one delivery, one identity");
-    }
-
-    /// A delivery that settled on no identity links its question to no call,
-    /// even though another open `write` in the turn appends to the same
-    /// collection and a looser match would have claimed it.
-    #[tokio::test]
-    async fn a_delivery_with_no_identity_links_its_question_to_no_call() {
-        let (orch, db) = orch_with_db().await;
-        seed(&db).await;
-        seed_thread(&db).await;
-        let payload = blocking_thread_question();
-        let mut other = payload.clone();
-        other["questions"][0]["question"] = serde_json::json!("A different question?");
-        let input = one_change(THREAD_QUESTIONS, "append", other);
-        thread_write_call(&orch, &db, "another-call", input).await;
-
-        let (answers, ledger) = blocking_thread_ask(&orch, &db, None, payload).await;
-
-        assert_eq!(ledger, None, "the delivery has no identity to record");
-        assert_eq!(answers, None, "so its question answers no call");
     }
 
     /// A condition on a question whose asker's work ended clears; nothing is
@@ -2011,17 +1826,6 @@ mod non_blocking_question_tests {
 #[cfg(test)]
 mod blocking_group_tests {
     use super::*;
-
-    #[test]
-    fn an_unscoped_carried_id_cannot_link_blocking_effects() {
-        let mut request = McpCallbackRequest {
-            tool_use_id: Some("asserted-id".into()),
-            ..Default::default()
-        };
-        assert_eq!(delivery_tool_use_id(&request), None);
-        request.run_id = Some("authenticated-run".into());
-        assert_eq!(delivery_tool_use_id(&request), Some("asserted-id"));
-    }
     use cairn_core::internal::mcp::types::ChangeMode;
     use cairn_core::internal::resource_support::blocking::{
         blocking_append_kind, validate_blocking_group,
@@ -2397,5 +2201,85 @@ mod blocking_group_tests {
             .await
             .unwrap();
         assert_eq!(parent_into_child.route, TaskRoute::CrossNode);
+    }
+
+    #[test]
+    fn finds_task_change_tool_id_from_transcript() {
+        // Newest-first: the in-flight change→tasks call is the latest assistant event.
+        let newest = serde_json::json!({
+            "toolUses": [{
+                "id": "toolu_change_abc",
+                "name": "mcp__cairn__change",
+                "input": { "changes": [
+                    { "target": "cairn:~/tasks", "mode": "append", "payload": { "subagentType": "Explore" } }
+                ] }
+            }]
+        })
+        .to_string();
+        let older = serde_json::json!({
+            "toolUses": [{ "id": "toolu_read", "name": "mcp__cairn__read", "input": {} }]
+        })
+        .to_string();
+        assert_eq!(
+            claim_change_tool_id(&[newest, older], "/tasks"),
+            Claim::One("toolu_change_abc".to_string())
+        );
+    }
+
+    #[test]
+    fn finds_question_change_tool_id_from_transcript() {
+        let newest = serde_json::json!({
+            "toolUses": [{
+                "toolUseId": "toolu_question_abc",
+                "name": "change",
+                "input": { "changes": [
+                    { "target": "cairn:~/questions", "mode": "append", "payload": { "questions": [] } }
+                ], "toolSummary": "Ask the operator" }
+            }]
+        })
+        .to_string();
+
+        assert_eq!(
+            claim_change_tool_id(&[newest], "/questions"),
+            Claim::One("toolu_question_abc".to_string())
+        );
+    }
+
+    #[test]
+    fn ignores_other_blocking_collections() {
+        let question_change = serde_json::json!({
+            "toolUses": [{
+                "id": "toolu_question",
+                "name": "change",
+                "input": { "changes": [
+                    { "target": "cairn:~/questions", "mode": "append", "payload": { "questions": [] } }
+                ] }
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            claim_change_tool_id(&[question_change], "/tasks"),
+            Claim::None
+        );
+    }
+
+    #[test]
+    fn finds_task_tool_id_under_write_name() {
+        // The current verb name is `write`; the matcher must recognize it just
+        // like the legacy `change` name covered by the tests above.
+        let newest = serde_json::json!({
+            "toolUses": [{
+                "toolUseId": "toolu_task_write",
+                "name": "write",
+                "input": { "changes": [
+                    { "target": "cairn:~/tasks", "mode": "append", "payload": {} }
+                ], "toolSummary": "Delegate the task" }
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            claim_change_tool_id(&[newest], "/tasks"),
+            Claim::One("toolu_task_write".to_string())
+        );
     }
 }

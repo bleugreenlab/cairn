@@ -6,7 +6,6 @@
 use crate::execution::check_parsers::CheckPhases;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{DbResult, LocalDb, RowExt};
-use cairn_config::project_source::ConfigRevision;
 use cairn_db::turso::{params, Value};
 use std::sync::Arc;
 
@@ -124,23 +123,7 @@ pub(crate) async fn list_check_results_for_inputs_conn(
             .await?;
         let mut lane = Vec::new();
         while let Some(row) = rows.next().await? {
-            let entry = row_to_check_result(&row)?;
-            let infrastructure = entry
-                .failure_kind
-                .as_deref()
-                .and_then(crate::execution::checks::CheckFailureKind::from_stored)
-                .is_some_and(crate::execution::checks::CheckFailureKind::is_infrastructure);
-            // Equal code is not equal governing configuration. Another snapshot's
-            // answer enters only through the reuse predicate, never as an own run.
-            if matches!(
-                head.governing_revision,
-                ConfigRevision::WorkspaceCommit { .. }
-            ) && !infrastructure
-                && entry.governing_revision.as_ref() != Some(head.governing_revision)
-            {
-                continue;
-            }
-            lane.push(entry);
+            lane.push(row_to_check_result(&row)?);
         }
         out.extend(crate::execution::checks_status::select_lane_row(lane));
     }
@@ -165,7 +148,7 @@ fn passing_row_sql() -> String {
                 executor_connection_generation, executor_slot_id, executor_lease_epoch,
                 executor_started_at_unix_ms, executor_finished_at_unix_ms,
                 toolchain_fingerprint, infra_failure_streak,
-                json_object('source',config_source,'commit',defined_by_commit_sha,'project',config_project_id,'store',config_store_sha), source_observation_id, source_observation_evicted
+                defined_by_commit_sha, source_observation_id, source_observation_evicted
            FROM check_result_cache INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
           WHERE project_id = ?1 AND check_name = ?2 AND input_hash = ?3
             AND {} AND passed = 1 AND failure_kind IS NULL",
@@ -179,16 +162,11 @@ fn passing_row_sql() -> String {
 /// red over its base and main's own whole-tree red record the same set for the
 /// same inputs. A row that recorded no set (written before sets were, or past
 /// the cap) is passed over rather than read as an empty one.
-///
-/// `workspace_provenance` admits only rows whose known Workspace provenance
-/// names this project, so neither an InTree nor a legacy row of unknown
-/// provenance can stand as a Workspace baseline. InTree lookups stay key-only.
 pub(crate) fn latest_lint_tree_findings(
     db: Arc<LocalDb>,
     project_id: &str,
     check_name: &str,
     input_hash: &str,
-    workspace_provenance: bool,
 ) -> Result<Option<Vec<String>>, String> {
     use crate::execution::check_parsers::{ParsedCheckResult, ESLINT_PARSER};
     let keys = (
@@ -205,14 +183,8 @@ pub(crate) fn latest_lint_tree_findings(
                        FROM check_result_cache INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
                       WHERE project_id = ?1 AND check_name = ?2 AND input_hash = ?3
                         AND {} AND failure_kind IS NULL AND target_results_json IS NOT NULL
-                        {}
                       ORDER BY ran_at DESC",
                     RowFamily::Verdict.predicate("row_family"),
-                    if workspace_provenance {
-                        "AND config_source = 'workspace' AND config_project_id = ?1"
-                    } else {
-                        ""
-                    },
                 );
                 let mut rows = conn
                     .query(
@@ -246,7 +218,7 @@ fn infra_rows_sql(scopes: usize) -> String {
                 job_id, cached, failure_kind, executor_id, executor_device_id,
                 executor_connection_generation, executor_slot_id, executor_lease_epoch,
                 executor_started_at_unix_ms, executor_finished_at_unix_ms,
-                toolchain_fingerprint, infra_failure_streak, json_object('source',config_source,'commit',defined_by_commit_sha,'project',config_project_id,'store',config_store_sha),
+                toolchain_fingerprint, infra_failure_streak, defined_by_commit_sha,
                 source_observation_id, source_observation_evicted, environment_fingerprint
            FROM check_result_cache INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
           WHERE project_id = ?1 AND check_name = ?2 AND input_hash = ?3
@@ -305,7 +277,7 @@ fn head_rows_sql() -> String {
                 r.job_id, r.cached, r.failure_kind, r.executor_id, r.executor_device_id,
                 r.executor_connection_generation, r.executor_slot_id, r.executor_lease_epoch,
                 r.executor_started_at_unix_ms, r.executor_finished_at_unix_ms,
-                r.toolchain_fingerprint, r.infra_failure_streak, json_object('source',r.config_source,'commit',r.defined_by_commit_sha,'project',r.config_project_id,'store',r.config_store_sha), r.source_observation_id, r.source_observation_evicted
+                r.toolchain_fingerprint, r.infra_failure_streak, r.defined_by_commit_sha, r.source_observation_id, r.source_observation_evicted
            FROM check_result_cache r INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
           WHERE r.project_id = ?1 AND r.check_name = ?2 AND r.input_hash = ?3
             AND (({} AND r.tree_hash = ?4)
@@ -327,7 +299,6 @@ pub(crate) struct HeadVerdictKeys<'a> {
     /// The head scope infrastructure rows are bound to.
     pub job_id: &'a str,
     pub commit_sha: &'a str,
-    pub governing_revision: &'a ConfigRevision,
     /// The toolchain identity this head's checks expect to run under
     /// (`cairn_checkenv::expected_toolchain_identity_in` at its checkout). A
     /// verdict borrowed from another tree answers only if it was produced
@@ -343,7 +314,6 @@ pub(crate) struct OwnedHeadVerdictKeys {
     pub input_hashes: std::collections::HashMap<String, String>,
     pub job_id: String,
     pub commit_sha: String,
-    pub governing_revision: ConfigRevision,
     pub expected_toolchain: String,
 }
 
@@ -354,7 +324,6 @@ impl OwnedHeadVerdictKeys {
             input_hashes: &self.input_hashes,
             job_id: &self.job_id,
             commit_sha: &self.commit_sha,
-            governing_revision: &self.governing_revision,
             expected_toolchain: &self.expected_toolchain,
         }
     }
@@ -367,7 +336,6 @@ impl From<HeadVerdictKeys<'_>> for OwnedHeadVerdictKeys {
             input_hashes: head.input_hashes.clone(),
             job_id: head.job_id.to_string(),
             commit_sha: head.commit_sha.to_string(),
-            governing_revision: head.governing_revision.clone(),
             expected_toolchain: head.expected_toolchain.to_string(),
         }
     }
@@ -413,26 +381,6 @@ pub(crate) struct RecordedCheckObservation {
     pub reusable: bool,
 }
 
-fn revision_source(revision: &ConfigRevision) -> &'static str {
-    match revision {
-        ConfigRevision::InTreeCommit(_) => "in_tree",
-        ConfigRevision::WorkspaceCommit { .. } => "workspace",
-        ConfigRevision::InTreeCheckout => "checkout",
-    }
-}
-
-fn read_revision(row: &cairn_db::turso::Row, column: usize) -> DbResult<Option<ConfigRevision>> {
-    let value: serde_json::Value = serde_json::from_str(&row.text(column)?)
-        .map_err(|e| crate::storage::DbError::internal(e.to_string()))?;
-    ConfigRevision::from_storage(
-        value["source"].as_str(),
-        value["commit"].as_str(),
-        value["project"].as_str(),
-        value["store"].as_str(),
-    )
-    .map_err(crate::storage::DbError::internal)
-}
-
 fn row_to_check_result(
     row: &cairn_db::turso::Row,
 ) -> Result<CheckResultCacheEntry, crate::storage::DbError> {
@@ -451,9 +399,7 @@ fn row_to_check_result(
         cached: row.opt_i64(11)?.map(|v| v != 0),
         failure_kind: row.opt_text(12)?,
         infra_failure_streak: row.opt_i64(21)?.unwrap_or(0),
-        defined_by_commit_sha: read_revision(row, 22)?
-            .and_then(|r| r.in_tree_commit().map(str::to_owned)),
-        governing_revision: read_revision(row, 22)?,
+        defined_by_commit_sha: row.opt_text(22)?,
         executor_id: row.opt_text(13)?,
         executor_device_id: row.opt_text(14)?,
         executor_connection_generation: row.opt_i64(15)?,
@@ -534,7 +480,6 @@ pub(crate) struct ReusableCheckLookup<'a> {
     pub implementation_identity: &'a str,
     pub verdict_environment_hash: &'a str,
     pub result_schema_version: i64,
-    pub governing_revision: &'a ConfigRevision,
 }
 
 impl ReusableCheckLookup<'_> {
@@ -560,7 +505,6 @@ struct OwnedReusableCheckLookup {
     implementation_identity: String,
     verdict_environment_hash: String,
     result_schema_version: i64,
-    governing_revision: ConfigRevision,
 }
 
 impl OwnedReusableCheckLookup {
@@ -574,7 +518,6 @@ impl OwnedReusableCheckLookup {
             implementation_identity: lookup.implementation_identity.to_string(),
             verdict_environment_hash: lookup.verdict_environment_hash.to_string(),
             result_schema_version: lookup.result_schema_version,
-            governing_revision: lookup.governing_revision.clone(),
         }
     }
 
@@ -588,7 +531,6 @@ impl OwnedReusableCheckLookup {
             implementation_identity: &self.implementation_identity,
             verdict_environment_hash: &self.verdict_environment_hash,
             result_schema_version: self.result_schema_version,
-            governing_revision: &self.governing_revision,
         }
     }
 }
@@ -597,12 +539,7 @@ pub(crate) fn get_reusable_check_result(
     db: Arc<LocalDb>,
     lookup: ReusableCheckLookup<'_>,
 ) -> Result<Option<ReusableCheckResult>, String> {
-    if !lookup.is_answerable()
-        || lookup
-            .governing_revision
-            .validate_for_project(lookup.project_id)
-            .is_err()
-    {
+    if !lookup.is_answerable() {
         return Ok(None);
     }
     let owned = OwnedReusableCheckLookup::new(&lookup);
@@ -617,11 +554,7 @@ pub(crate) fn get_reusable_check_result(
 
 /// The newest reusable verdict for one lane, admitted by `platforms` trusted
 /// verdict platforms and, when `executors` is set, only that many machines.
-fn reusable_check_result_sql(
-    platforms: usize,
-    executors: Option<usize>,
-    config_source: &str,
-) -> String {
+fn reusable_check_result_sql(platforms: usize, executors: Option<usize>) -> String {
     let placeholders = (0..platforms)
         .map(|i| format!("?{}", i + 7))
         .collect::<Vec<_>>()
@@ -642,7 +575,7 @@ fn reusable_check_result_sql(
                 c.job_id,c.cached,c.failure_kind,c.executor_id,c.executor_device_id,
                 c.executor_connection_generation,c.executor_slot_id,c.executor_lease_epoch,
                 c.executor_started_at_unix_ms,c.executor_finished_at_unix_ms,
-                c.toolchain_fingerprint,c.infra_failure_streak,json_object('source',c.config_source,'commit',c.defined_by_commit_sha,'project',c.config_project_id,'store',c.config_store_sha),
+                c.toolchain_fingerprint,c.infra_failure_streak,c.defined_by_commit_sha,
                 c.source_observation_id,c.source_observation_evicted,o.environment_fingerprint
            FROM check_result_cache c INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
            JOIN check_result_observations o ON o.id=c.source_observation_id
@@ -654,9 +587,8 @@ fn reusable_check_result_sql(
             AND {} AND c.failure_kind IS NULL AND o.reusable=1
             AND o.complete=1 AND o.failure_kind IS NULL
             AND o.verdict IN ('passed','failed')
-            AND ((o.config_source='in_tree' AND c.defined_by_commit_sha IS NOT NULL AND o.defined_by_commit_sha IS NOT NULL)
-                 OR (o.config_source='workspace' AND c.config_source='workspace' AND o.config_project_id=c.project_id AND c.config_project_id=c.project_id))
-            AND o.config_source = '{config_source}'
+            AND c.defined_by_commit_sha IS NOT NULL
+            AND o.defined_by_commit_sha IS NOT NULL
           ORDER BY o.ran_at DESC, o.rowid DESC LIMIT 1",
         RowFamily::Verdict.predicate("c.row_family"),
     )
@@ -667,18 +599,12 @@ pub(crate) async fn get_reusable_check_result_conn(
     conn: &crate::storage::TrackedConnection,
     lookup: ReusableCheckLookup<'_>,
 ) -> DbResult<Option<ReusableCheckResult>> {
-    if !lookup.is_answerable()
-        || lookup
-            .governing_revision
-            .validate_for_project(lookup.project_id)
-            .is_err()
-    {
+    if !lookup.is_answerable() {
         return Ok(None);
     }
     let sql = reusable_check_result_sql(
         lookup.verdict_platforms.len(),
         lookup.executor_ids.map(<[String]>::len),
-        revision_source(lookup.governing_revision),
     );
     let mut values: Vec<Value> = vec![
         Value::Text(lookup.project_id.to_string()),
@@ -1560,11 +1486,11 @@ pub fn store_check_result(
                         executor_started_at_unix_ms, executor_finished_at_unix_ms,
                         toolchain_fingerprint, defined_by_commit_sha, infra_failure_streak,
                         environment_fingerprint, verdict_platform, verdict_arch, verdict_environment_hash,
-                        row_family, config_source
+                        row_family
                     )
                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
                             ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?23,
-                            CASE WHEN ?22 IN (1, 2) THEN 1 ELSE 0 END, ?24, ?25, ?26, ?27, ?28, CASE WHEN ?23 IS NOT NULL THEN 'in_tree' END)
+                            CASE WHEN ?22 IN (1, 2) THEN 1 ELSE 0 END, ?24, ?25, ?26, ?27, ?28)
                     ON CONFLICT(project_id, check_name, input_hash, environment_fingerprint,
                                 result_schema_version) DO UPDATE SET
                         tree_hash = excluded.tree_hash,
@@ -1593,7 +1519,6 @@ pub fn store_check_result(
                         executor_finished_at_unix_ms = excluded.executor_finished_at_unix_ms,
                         toolchain_fingerprint = excluded.toolchain_fingerprint,
                         defined_by_commit_sha = excluded.defined_by_commit_sha,
-                        config_source=excluded.config_source, config_project_id=NULL, config_store_sha=NULL,
                         infra_failure_streak = CASE
                             WHEN ?22 = 0 THEN 0
                             WHEN ?22 IN (1, 2) AND check_result_cache.infra_failure_streak < 1 THEN 1
@@ -1686,7 +1611,7 @@ pub(crate) fn list_check_results(
                                executor_connection_generation, executor_slot_id, executor_lease_epoch,
                                executor_started_at_unix_ms, executor_finished_at_unix_ms,
                                toolchain_fingerprint, infra_failure_streak,
-                               json_object('source',config_source,'commit',defined_by_commit_sha,'project',config_project_id,'store',config_store_sha), source_observation_id, source_observation_evicted
+                               defined_by_commit_sha, source_observation_id, source_observation_evicted
                         FROM check_result_cache
                         WHERE project_id = ?1 AND tree_hash = ?2
                         ORDER BY check_name ASC
@@ -1751,7 +1676,7 @@ pub fn list_latest_check_results_for_project(
                                c.executor_slot_id, c.executor_lease_epoch,
                                c.executor_started_at_unix_ms, c.executor_finished_at_unix_ms,
                                c.toolchain_fingerprint, c.infra_failure_streak,
-                               json_object('source',c.config_source,'commit',c.defined_by_commit_sha,'project',c.config_project_id,'store',c.config_store_sha), c.source_observation_id, c.source_observation_evicted
+                               c.defined_by_commit_sha, c.source_observation_id, c.source_observation_evicted
                         FROM (
                             SELECT r.*,
                                    ROW_NUMBER() OVER (
@@ -1820,7 +1745,7 @@ pub(crate) fn list_latest_passing_check_results_for_job(
                                c.executor_slot_id, c.executor_lease_epoch,
                                c.executor_started_at_unix_ms, c.executor_finished_at_unix_ms,
                                c.toolchain_fingerprint, c.infra_failure_streak,
-                               json_object('source',c.config_source,'commit',c.defined_by_commit_sha,'project',c.config_project_id,'store',c.config_store_sha), c.source_observation_id, c.source_observation_evicted
+                               c.defined_by_commit_sha, c.source_observation_id, c.source_observation_evicted
                         FROM (
                             SELECT r.*,
                                    ROW_NUMBER() OVER (
@@ -1875,7 +1800,7 @@ pub(crate) async fn latest_check_results_for_job(
                            c.executor_slot_id, c.executor_lease_epoch,
                            c.executor_started_at_unix_ms, c.executor_finished_at_unix_ms,
                            c.toolchain_fingerprint, c.infra_failure_streak,
-                           json_object('source',c.config_source,'commit',c.defined_by_commit_sha,'project',c.config_project_id,'store',c.config_store_sha), c.source_observation_id, c.source_observation_evicted
+                           c.defined_by_commit_sha, c.source_observation_id, c.source_observation_evicted
                     FROM check_result_cache l
                     JOIN check_result_cache c
                       ON c.job_id = l.job_id
@@ -1943,7 +1868,7 @@ pub fn list_check_results_for_executor_generation(
                                 executor_connection_generation, executor_slot_id, executor_lease_epoch,
                                 executor_started_at_unix_ms, executor_finished_at_unix_ms,
                                 toolchain_fingerprint, infra_failure_streak,
-                                json_object('source',config_source,'commit',defined_by_commit_sha,'project',config_project_id,'store',config_store_sha), source_observation_id, source_observation_evicted
+                                defined_by_commit_sha, source_observation_id, source_observation_evicted
                          FROM check_result_cache
                          WHERE project_id = ?1 AND executor_id = ?2
                            AND executor_connection_generation = ?3
@@ -2003,7 +1928,6 @@ pub struct CheckResultCacheEntry {
     /// recorded; such a row is diagnostic only and is never an exact reusable
     /// hit, because nothing proves which definition produced it.
     pub(crate) defined_by_commit_sha: Option<String>,
-    pub(crate) governing_revision: Option<ConfigRevision>,
     /// The immutable observation a verdict row projects. `None` for an
     /// infrastructure row and for rows written before observations existed.
     pub(crate) source_observation_id: Option<String>,
@@ -2148,7 +2072,7 @@ impl From<&crate::execution::check_parsers::CheckTestResult> for CheckTestResult
 #[derive(Debug, Clone)]
 pub struct SealedCheckCoordinate {
     evaluated_commit: String,
-    governing_revision: ConfigRevision,
+    defined_by_commit: String,
     tree_hash: String,
     input_hash: String,
 }
@@ -2156,13 +2080,13 @@ pub struct SealedCheckCoordinate {
 impl SealedCheckCoordinate {
     pub(super) fn new(
         evaluated_commit: impl Into<String>,
-        governing_revision: ConfigRevision,
+        defined_by_commit: impl Into<String>,
         tree_hash: impl Into<String>,
         input_hash: impl Into<String>,
     ) -> Self {
         Self {
             evaluated_commit: evaluated_commit.into(),
-            governing_revision,
+            defined_by_commit: defined_by_commit.into(),
             tree_hash: tree_hash.into(),
             input_hash: input_hash.into(),
         }
@@ -2170,7 +2094,7 @@ impl SealedCheckCoordinate {
 
     fn matches(&self, observation: &FreshCheckObservationWrite) -> bool {
         self.evaluated_commit == observation.commit_sha
-            && self.governing_revision == observation.governing_revision
+            && self.defined_by_commit == observation.defined_by_commit_sha
             && self.tree_hash == observation.tree_hash
             && self.input_hash == observation.input_hash
     }
@@ -2178,8 +2102,8 @@ impl SealedCheckCoordinate {
     pub(super) fn evaluated_commit(&self) -> &str {
         &self.evaluated_commit
     }
-    pub(super) fn governing_revision(&self) -> &ConfigRevision {
-        &self.governing_revision
+    pub(super) fn defined_by_commit(&self) -> &str {
+        &self.defined_by_commit
     }
     pub(super) fn tree_hash(&self) -> &str {
         &self.tree_hash
@@ -2214,8 +2138,11 @@ pub struct FreshCheckObservationWrite {
     pub project_id: String,
     /// The commit whose content this execution evaluated.
     pub commit_sha: String,
-    /// Immutable configuration that governed the executed check, independent of code.
-    pub governing_revision: ConfigRevision,
+    /// The commit whose `.cairn/config.yaml` declared the executed check. The
+    /// same commit as `commit_sha` for every cadence; they diverge only where a
+    /// definition read from one commit is deliberately re-run against the commit
+    /// a fix produced.
+    pub defined_by_commit_sha: String,
     pub tree_hash: String,
     pub check_name: String,
     pub input_hash: String,
@@ -2376,7 +2303,7 @@ pub(crate) struct CachedCheckObservationWrite {
     /// The commit whose `.cairn/config.yaml` declared the check at `commit_sha`
     /// — the definition this reuse was admitted under. The source observation
     /// keeps its own defining commit, untouched.
-    pub governing_revision: ConfigRevision,
+    pub defined_by_commit_sha: String,
     pub tree_hash: String,
     pub check_name: String,
     pub input_hash: String,
@@ -2394,10 +2321,6 @@ pub struct CheckResultObservationProjection {
     /// The defining commit recorded on the SOURCE observation, which may be a
     /// different commit when the verdict was reused.
     pub source_defined_by_commit_sha: Option<String>,
-    /// Target configuration under which this evaluation or reuse was admitted.
-    pub governing_revision: Option<ConfigRevision>,
-    /// Original immutable evidence, never restamped to the reuse target's revision.
-    pub source_governing_revision: Option<ConfigRevision>,
     pub evaluated_tree_hash: String,
     pub evaluated_input_hash: String,
     pub evaluated_at: i64,
@@ -2804,38 +2727,13 @@ fn projected_verdict_row_sql() -> String {
     )
 }
 
-const CHECK_ALIASES: &str = "(SELECT project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,
-    source_observation_id,tree_hash,input_hash,disposition,evaluated_at,defined_by_commit_sha,
-    CASE WHEN defined_by_commit_sha IS NOT NULL THEN 'in_tree' END AS config_source,
-    NULL AS config_project_id,NULL AS config_store_sha FROM check_result_commit_aliases
-    UNION ALL SELECT project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,
-    source_observation_id,tree_hash,input_hash,disposition,evaluated_at,NULL,'workspace',project_id,config_store_sha
-    FROM check_result_workspace_aliases)";
-
-/// Whether `column`'s configuration source belongs to the family `param` names
-/// (`'in_tree'` or `'workspace'`). InTree is every source that is not Workspace:
-/// legacy rows whose defining commit is unknown carry a NULL source and remain
-/// InTree coordinates, while Workspace is only ever an explicit source.
-fn config_source_family_sql(param: &str, column: &str) -> String {
-    format!(
-        "(({param}='in_tree' AND {column} IS NOT 'workspace') \
-          OR ({param}='workspace' AND {column}='workspace'))"
-    )
-}
-
 /// The observation one commit alias names: its verdict, failure kind, and the
 /// input hash it judged.
-fn aliased_observation_sql() -> String {
-    format!(
-        "SELECT o.id, o.verdict, o.failure_kind, o.input_hash
-       FROM {CHECK_ALIASES} a
+const ALIASED_OBSERVATION_SQL: &str = "SELECT o.id, o.verdict, o.failure_kind, o.input_hash
+       FROM check_result_commit_aliases a
        JOIN check_result_observations o ON o.id = a.source_observation_id
       WHERE a.project_id = ?1 AND a.commit_sha = ?2 AND a.check_name = ?3
-        AND a.environment_fingerprint = ?4 AND a.result_schema_version = ?5
-        AND {} AND a.config_store_sha IS ?7",
-        config_source_family_sql("?6", "a.config_source"),
-    )
-}
+        AND a.environment_fingerprint = ?4 AND a.result_schema_version = ?5";
 
 /// The verdict row at one projection key, when it exists.
 struct ProjectedVerdict {
@@ -2901,18 +2799,13 @@ async fn alias_names_an_answer(
 ) -> DbResult<bool> {
     let mut rows = conn
         .query(
-            &aliased_observation_sql(),
+            ALIASED_OBSERVATION_SQL,
             params![
                 observation.project_id.as_str(),
                 observation.commit_sha.as_str(),
                 observation.check_name.as_str(),
                 observation.environment_fingerprint.as_str(),
-                observation.result_schema_version,
-                revision_source(&observation.governing_revision),
-                observation
-                    .governing_revision
-                    .workspace_commit()
-                    .map(|(_, s)| s)
+                observation.result_schema_version
             ],
         )
         .await?;
@@ -2959,13 +2852,9 @@ pub fn record_fresh_check_observation(
     db: Arc<LocalDb>,
     observation: FreshCheckObservationWrite,
 ) -> Result<HandleAttachment, ObservationWriteError> {
-    observation
-        .governing_revision
-        .validate_for_project(&observation.project_id)
-        .map_err(ObservationWriteError::Refused)?;
-    if !observation.sealed_coordinate.matches(&observation) {
+    if observation.reusable && !observation.sealed_coordinate.matches(&observation) {
         return Err(ObservationWriteError::Refused(
-            "check observation does not match its sealed check coordinate".to_string(),
+            "reusable check observation does not match its sealed check coordinate".to_string(),
         ));
     }
     let attachment = run_checkpoint_cache_db(async move {
@@ -3011,10 +2900,7 @@ async fn write_fresh_check_observation(
                 // bind limit by carrying the trailing provenance as one value.
                 let phases = observation.phases.as_ref();
                 let trailing_provenance = serde_json::json!({
-                    "definedByCommitSha": observation.governing_revision.in_tree_commit(),
-                    "configSource": revision_source(&observation.governing_revision),
-                    "configProjectId": observation.governing_revision.workspace_commit().map(|(p,_)| p),
-                    "configStoreSha": observation.governing_revision.workspace_commit().map(|(_,s)| s),
+                    "definedByCommitSha": observation.defined_by_commit_sha,
                     "publicHandle": observation.public_handle,
                     "publicationId": observation.publication_id,
                     "verdictResultJson": compact,
@@ -3065,9 +2951,6 @@ async fn write_fresh_check_observation(
                            AND executor_finished_at_unix_ms IS ?27 AND runner_build_id IS ?28
                            AND toolchain_fingerprint IS ?29 AND output_tail=?30
                            AND defined_by_commit_sha IS json_extract(?31,'$.definedByCommitSha')
-                           AND config_source IS json_extract(?31,'$.configSource')
-                           AND config_project_id IS json_extract(?31,'$.configProjectId')
-                           AND config_store_sha IS json_extract(?31,'$.configStoreSha')
                            AND public_handle IS json_extract(?31,'$.publicHandle')
                            AND publication_id IS json_extract(?31,'$.publicationId')
                            AND verdict_result_json IS json_extract(?31,'$.verdictResultJson')
@@ -3164,7 +3047,7 @@ async fn write_fresh_check_observation(
                         cell_origin_distance_crates, build_jobs, build_jobs_json,
                         failure_signature, placement_facts, substrate_shape, verdict_result_json, publication_id,
                         plan_audit_state, plan_audit_note, nested_sandbox_lane, number,
-                        cell_class_age_ms, executor_protocol_version, config_source, config_project_id, config_store_sha
+                        cell_class_age_ms, executor_protocol_version
                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,
                               ?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,
                               json_extract(?31,'$.definedByCommitSha'),
@@ -3198,10 +3081,7 @@ async fn write_fresh_check_observation(
                               json_extract(?31,'$.nestedSandboxLane'),
                               json_extract(?31,'$.number'),
                               json_extract(?31,'$.cellClassAgeMs'),
-                              json_extract(?31,'$.executorProtocolVersion'),
-                              json_extract(?31,'$.configSource'),
-                              json_extract(?31,'$.configProjectId'),
-                              json_extract(?31,'$.configStoreSha'))
+                              json_extract(?31,'$.executorProtocolVersion'))
                        ON CONFLICT(id) DO NOTHING",
                     Vec::<cairn_db::turso::Value>::from([
                         observation.id.as_str().into(), observation.project_id.as_str().into(),
@@ -3219,7 +3099,7 @@ async fn write_fresh_check_observation(
                         observation.executor_lease_epoch.into(), observation.executor_started_at_unix_ms.into(),
                         observation.executor_finished_at_unix_ms.into(), observation.runner_build_id.as_deref().into(),
                         observation.toolchain_fingerprint.as_deref().into(), observation.output_tail.as_str().into(),
-                        trailing_provenance.as_str().into()
+                        trailing_provenance.into()
                     ]),
                 ).await?;
                 // A plain pass is not a row: it joins the observation's pass
@@ -3297,13 +3177,28 @@ async fn write_fresh_check_observation(
                 // observations remain immutable and independently citable,
                 // unless the retry produced no verdict and the pointer holds one.
                 if answers || !alias_names_an_answer(conn, &observation).await? {
-                let alias_inserted = write_check_alias(conn, &CachedCheckObservationWrite {
-                    manual_handle: None, project_id: observation.project_id.clone(), commit_sha: observation.commit_sha.clone(),
-                    governing_revision: observation.governing_revision.clone(), tree_hash: observation.tree_hash.clone(),
-                    check_name: observation.check_name.clone(), input_hash: observation.input_hash.clone(),
-                    environment_fingerprint: observation.environment_fingerprint.clone(), result_schema_version: observation.result_schema_version,
-                    source_observation_id: observation.id.clone(), evaluated_at: observation.ran_at,
-                }, "fresh").await?;
+                conn.execute(
+                    "DELETE FROM check_result_commit_aliases
+                      WHERE project_id=?1 AND commit_sha=?2 AND check_name=?3
+                        AND environment_fingerprint=?4 AND result_schema_version=?5",
+                    params![observation.project_id.as_str(), observation.commit_sha.as_str(),
+                        observation.check_name.as_str(), observation.environment_fingerprint.as_str(),
+                        observation.result_schema_version],
+                ).await?;
+                let alias_inserted = conn.execute(
+                    "INSERT INTO check_result_commit_aliases (
+                        project_id, commit_sha, check_name, environment_fingerprint,
+                        result_schema_version, source_observation_id, tree_hash, input_hash,
+                        disposition, evaluated_at, defined_by_commit_sha
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'fresh',?9,?10)
+                     ON CONFLICT(project_id, commit_sha, check_name, environment_fingerprint,
+                                 result_schema_version) DO NOTHING",
+                    params![observation.project_id.as_str(), observation.commit_sha.as_str(),
+                        observation.check_name.as_str(), observation.environment_fingerprint.as_str(),
+                        observation.result_schema_version, observation.id.as_str(),
+                        observation.tree_hash.as_str(), observation.input_hash.as_str(), observation.ran_at,
+                        observation.defined_by_commit_sha.as_str()],
+                ).await?;
                 if alias_inserted != 1 {
                     return Err(crate::storage::DbError::internal(
                         "fresh observation could not establish its commit alias",
@@ -3320,9 +3215,9 @@ async fn write_fresh_check_observation(
                             executor_slot_id, executor_lease_epoch, executor_started_at_unix_ms,
                             executor_finished_at_unix_ms, toolchain_fingerprint,
                             defined_by_commit_sha, verdict_platform, verdict_arch, verdict_environment_hash,
-                            row_family, config_source, config_project_id, config_store_sha
+                            row_family
                          ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,
-                                   ?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27, json_extract(?28,'$.configSource'), json_extract(?28,'$.configProjectId'), json_extract(?28,'$.configStoreSha'))
+                                   ?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)
                          ON CONFLICT(project_id, check_name, input_hash, environment_fingerprint,
                                      result_schema_version) DO UPDATE SET
                             tree_hash=excluded.tree_hash, source_observation_id=excluded.source_observation_id,
@@ -3338,7 +3233,6 @@ async fn write_fresh_check_observation(
                             executor_finished_at_unix_ms=excluded.executor_finished_at_unix_ms,
                             toolchain_fingerprint=excluded.toolchain_fingerprint,
                             defined_by_commit_sha=excluded.defined_by_commit_sha,
-                            config_source=excluded.config_source, config_project_id=excluded.config_project_id, config_store_sha=excluded.config_store_sha,
                             verdict_platform=excluded.verdict_platform,
                             verdict_arch=excluded.verdict_arch,
                             verdict_environment_hash=excluded.verdict_environment_hash",
@@ -3353,9 +3247,9 @@ async fn write_fresh_check_observation(
                             observation.executor_cell_id.as_deref(), observation.executor_lease_epoch,
                             observation.executor_started_at_unix_ms, observation.executor_finished_at_unix_ms,
                             observation.toolchain_fingerprint.as_deref(),
-                            observation.governing_revision.in_tree_commit(),
+                            observation.defined_by_commit_sha.as_str(),
                             observation.verdict_platform.as_deref(), observation.verdict_arch.as_deref(),
-                            observation.verdict_environment_hash.as_deref(), RowFamily::Verdict.as_str(), trailing_provenance.as_str()],
+                            observation.verdict_environment_hash.as_deref(), RowFamily::Verdict.as_str()],
                     ).await?;
                     let target_sql = format!(
                         "UPDATE check_result_cache SET source_observation_evicted=0, target_results_json=?1
@@ -3666,54 +3560,6 @@ fn compact_result(
     json.and_then(|json| serde_json::from_str(&json).ok())
 }
 
-async fn write_check_alias(
-    conn: &crate::storage::TrackedConnection,
-    observation: &CachedCheckObservationWrite,
-    disposition: &str,
-) -> DbResult<u64> {
-    let workspace = observation.governing_revision.workspace_commit();
-    let (table, revision_column, revision_value) = match workspace {
-        Some((_, sha)) => (
-            "check_result_workspace_aliases",
-            "config_store_sha",
-            Some(sha),
-        ),
-        None => (
-            "check_result_commit_aliases",
-            "defined_by_commit_sha",
-            observation.governing_revision.in_tree_commit(),
-        ),
-    };
-    let revision_key = if workspace.is_some() {
-        " AND config_store_sha=?6"
-    } else {
-        ""
-    };
-    if disposition == "fresh" {
-        let mut values: Vec<Value> = vec![
-            observation.project_id.clone().into(),
-            observation.commit_sha.clone().into(),
-            observation.check_name.clone().into(),
-            observation.environment_fingerprint.clone().into(),
-            observation.result_schema_version.into(),
-        ];
-        if workspace.is_some() {
-            values.push(revision_value.into());
-        }
-        conn.execute(format!("DELETE FROM {table} WHERE project_id=?1 AND commit_sha=?2 AND check_name=?3 AND environment_fingerprint=?4 AND result_schema_version=?5{revision_key}"), values).await?;
-    }
-    conn.execute(format!("INSERT INTO {table} (project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,
-        source_observation_id,tree_hash,input_hash,disposition,evaluated_at,{revision_column})
-        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11 WHERE EXISTS (
-            SELECT 1 FROM check_result_observations WHERE id=?6 AND project_id=?1 AND check_name=?3
-              AND environment_fingerprint=?4 AND result_schema_version=?5 AND input_hash=?8
-              AND (?9='fresh' OR (reusable=1 AND config_source=?12)))
-        ON CONFLICT DO NOTHING"), params![observation.project_id.as_str(), observation.commit_sha.as_str(), observation.check_name.as_str(),
-        observation.environment_fingerprint.as_str(), observation.result_schema_version, observation.source_observation_id.as_str(),
-        observation.tree_hash.as_str(), observation.input_hash.as_str(), disposition, observation.evaluated_at, revision_value,
-        revision_source(&observation.governing_revision)]).await.map_err(Into::into)
-}
-
 /// Record reuse at another commit without mutating either the source observation
 /// or its original timestamp/provenance.
 #[allow(dead_code)]
@@ -3721,39 +3567,38 @@ pub(crate) fn record_cached_check_observation(
     db: Arc<LocalDb>,
     observation: CachedCheckObservationWrite,
 ) -> Result<HandleAttachment, ObservationWriteError> {
-    observation
-        .governing_revision
-        .validate_for_project(&observation.project_id)
-        .map_err(ObservationWriteError::Refused)?;
     let attachment = run_checkpoint_cache_db(async move {
         Ok(db
             .write(|conn| {
                 let observation = observation.clone();
                 Box::pin(async move {
-                    let mut source = conn
-                        .query(
-                            "SELECT 1 FROM check_result_observations
-                        WHERE id=?1 AND project_id=?2 AND check_name=?3 AND input_hash=?4
-                          AND environment_fingerprint=?5 AND result_schema_version=?6
-                          AND reusable=1 AND config_source=?7",
-                            params![
-                                observation.source_observation_id.as_str(),
-                                observation.project_id.as_str(),
-                                observation.check_name.as_str(),
-                                observation.input_hash.as_str(),
-                                observation.environment_fingerprint.as_str(),
-                                observation.result_schema_version,
-                                revision_source(&observation.governing_revision)
-                            ],
-                        )
-                        .await?;
-                    if source.next().await?.is_none() {
-                        return Err(crate::storage::DbError::internal(
-                            "cached alias requires eligible source provenance",
-                        ));
-                    }
-                    drop(source);
-                    write_check_alias(conn, &observation, "cached").await?;
+                    conn.execute(
+                        "INSERT INTO check_result_commit_aliases (
+                        project_id, commit_sha, check_name, environment_fingerprint,
+                        result_schema_version, source_observation_id, tree_hash, input_hash,
+                        disposition, evaluated_at, defined_by_commit_sha
+                     ) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,'cached',?9,?10
+                       WHERE EXISTS (
+                         SELECT 1 FROM check_result_observations
+                          WHERE id=?6 AND project_id=?1 AND check_name=?3
+                            AND environment_fingerprint=?4 AND result_schema_version=?5
+                            AND input_hash=?8 AND reusable=1)
+                     ON CONFLICT(project_id, commit_sha, check_name, environment_fingerprint,
+                                 result_schema_version) DO NOTHING",
+                        params![
+                            observation.project_id.as_str(),
+                            observation.commit_sha.as_str(),
+                            observation.check_name.as_str(),
+                            observation.environment_fingerprint.as_str(),
+                            observation.result_schema_version,
+                            observation.source_observation_id.as_str(),
+                            observation.tree_hash.as_str(),
+                            observation.input_hash.as_str(),
+                            observation.evaluated_at,
+                            observation.defined_by_commit_sha.as_str()
+                        ],
+                    )
+                    .await?;
                     attach_manual_check_observation_conn(
                         conn,
                         &observation.project_id,
@@ -3795,43 +3640,6 @@ pub fn get_check_result_observation(
     limit: Option<usize>,
     offset: usize,
 ) -> Result<Option<CheckResultObservationProjection>, String> {
-    get_check_result_observation_at_revision(
-        db,
-        project_id,
-        commit_sha,
-        check_name,
-        environment_fingerprint,
-        result_schema_version,
-        None,
-        status,
-        name,
-        limit,
-        offset,
-    )
-}
-
-/// Workspace aliases include the exact target store revision. InTree keeps its
-/// original coordinate (including folded definitions and unknown legacy aliases)
-/// while excluding Workspace evidence; the defining SHA is provenance, not an
-/// extra key on the pre-existing InTree relation.
-#[allow(clippy::too_many_arguments)]
-pub fn get_check_result_observation_at_revision(
-    db: Arc<LocalDb>,
-    project_id: &str,
-    commit_sha: &str,
-    check_name: &str,
-    environment_fingerprint: &str,
-    result_schema_version: i64,
-    revision: Option<&ConfigRevision>,
-    status: Option<&str>,
-    name: Option<&str>,
-    limit: Option<usize>,
-    offset: usize,
-) -> Result<Option<CheckResultObservationProjection>, String> {
-    if let Some(revision) = revision {
-        revision.validate_for_project(project_id)?;
-    }
-    let revision = revision.cloned();
     let keys = (
         project_id.to_string(),
         commit_sha.to_string(),
@@ -3843,10 +3651,7 @@ pub fn get_check_result_observation_at_revision(
     run_checkpoint_cache_db(async move {
         db.read(|conn| {
             let keys = keys.clone();
-            let revision = revision.clone();
             Box::pin(async move {
-                let alias_family = config_source_family_sql("?6", "a.config_source");
-                let source_family = config_source_family_sql("?6", "o.config_source");
                 let mut rows = conn.query(
                     format!("SELECT a.disposition,a.tree_hash,a.input_hash,a.evaluated_at,
                             o.id,o.project_id,o.commit_sha,o.tree_hash,o.check_name,o.input_hash,
@@ -3856,19 +3661,16 @@ pub fn get_check_result_observation_at_revision(
                             o.executor_device_id,o.executor_connection_generation,o.executor_slot_id,
                             o.executor_lease_epoch,o.executor_started_at_unix_ms,
                             o.executor_finished_at_unix_ms,o.runner_build_id,o.toolchain_fingerprint,
-                            o.output_tail,json_object('source',a.config_source,'commit',a.defined_by_commit_sha,'project',a.config_project_id,'store',a.config_store_sha),json_object('source',o.config_source,'commit',o.defined_by_commit_sha,'project',o.config_project_id,'store',o.config_store_sha),
+                            o.output_tail,a.defined_by_commit_sha,o.defined_by_commit_sha,
                             o.verdict_platform,o.verdict_arch,o.selection,o.deferred_count,
                             {OBSERVATION_PHASE_COLUMNS},o.verdict_result_json,o.number,
                             o.plan_audit_state,o.plan_audit_note,o.nested_sandbox_lane,
                             o.cell_class_age_ms,o.executor_protocol_version
-                       FROM {CHECK_ALIASES} a
+                       FROM check_result_commit_aliases a
                        JOIN check_result_observations o ON o.id=a.source_observation_id
                       WHERE a.project_id=?1 AND a.commit_sha=?2 AND a.check_name=?3
-                        AND a.environment_fingerprint=?4 AND a.result_schema_version=?5
-                        AND (?6 IS NULL
-                             OR ({alias_family} AND {source_family} AND a.config_store_sha IS ?7))
-                      ORDER BY a.evaluated_at DESC, o.ran_at DESC LIMIT 1"),
-                    params![keys.0.as_str(),keys.1.as_str(),keys.2.as_str(),keys.3.as_str(),result_schema_version, revision.as_ref().map(revision_source), revision.as_ref().and_then(ConfigRevision::workspace_commit).map(|(_,s)|s)]
+                        AND a.environment_fingerprint=?4 AND a.result_schema_version=?5"),
+                    params![keys.0.as_str(),keys.1.as_str(),keys.2.as_str(),keys.3.as_str(),result_schema_version]
                 ).await?;
                 let Some(row) = rows.next().await? else { return Ok(None); };
                 let observation_id = row.text(4)?;
@@ -3878,10 +3680,8 @@ pub fn get_check_result_observation_at_revision(
                     observation_audit_findings(conn, &observation_id).await?;
                 let mut projection = CheckResultObservationProjection {
                     disposition: row.text(0)?,
-                    defined_by_commit_sha: read_revision(&row, 34)?.and_then(|r| r.in_tree_commit().map(str::to_owned)),
-                    governing_revision: read_revision(&row, 34)?,
-                    source_defined_by_commit_sha: read_revision(&row, 35)?.and_then(|r| r.in_tree_commit().map(str::to_owned)),
-                    source_governing_revision: read_revision(&row, 35)?,
+                    defined_by_commit_sha: row.opt_text(34)?,
+                    source_defined_by_commit_sha: row.opt_text(35)?,
                     evaluated_tree_hash: row.text(1)?,
                     evaluated_input_hash: row.text(2)?, evaluated_at: row.i64(3)?,
                     observation_id: observation_id.clone(), project_id: row.text(5)?,
@@ -3948,7 +3748,7 @@ fn observation_row_sql(source: &str) -> String {
                 o.executor_device_id,o.executor_connection_generation,o.executor_slot_id,
                 o.executor_lease_epoch,o.executor_started_at_unix_ms,
                 o.executor_finished_at_unix_ms,o.runner_build_id,o.toolchain_fingerprint,
-                o.output_tail,json_object('source',o.config_source,'commit',o.defined_by_commit_sha,'project',o.config_project_id,'store',o.config_store_sha),o.verdict_platform,o.verdict_arch,
+                o.output_tail,o.defined_by_commit_sha,o.verdict_platform,o.verdict_arch,
                 o.selection,o.deferred_count,{OBSERVATION_PHASE_COLUMNS},o.verdict_result_json,
                 o.plan_audit_state,o.plan_audit_note,o.nested_sandbox_lane,o.number,
                 o.cell_class_age_ms,o.executor_protocol_version
@@ -4001,12 +3801,8 @@ fn load_observation_row(
                     observation_audit_findings(conn, &id).await?;
                 let mut projection = CheckResultObservationProjection {
                     disposition: "fresh".into(),
-                    defined_by_commit_sha: read_revision(&row, 30)?
-                        .and_then(|r| r.in_tree_commit().map(str::to_owned)),
-                    governing_revision: read_revision(&row, 30)?,
-                    source_defined_by_commit_sha: read_revision(&row, 30)?
-                        .and_then(|r| r.in_tree_commit().map(str::to_owned)),
-                    source_governing_revision: read_revision(&row, 30)?,
+                    defined_by_commit_sha: row.opt_text(30)?,
+                    source_defined_by_commit_sha: row.opt_text(30)?,
                     evaluated_tree_hash: row.text(3)?,
                     evaluated_input_hash: row.text(5)?,
                     evaluated_at: row.i64(15)?,
@@ -4140,7 +3936,6 @@ fn get_exact_reusable_check_result(
     get_reusable_check_result(
         db,
         ReusableCheckLookup {
-            governing_revision: &ConfigRevision::InTreeCommit("test".into()),
             project_id,
             check_name,
             input_hash,
@@ -4166,7 +3961,6 @@ fn get_reusable_check_observation_id(
     get_reusable_check_result(
         db,
         ReusableCheckLookup {
-            governing_revision: &ConfigRevision::InTreeCommit("test".into()),
             project_id,
             check_name,
             input_hash,
@@ -4429,7 +4223,7 @@ pub mod testing {
             publication_id: None,
             sealed_coordinate: SealedCheckCoordinate::new(
                 commit,
-                ConfigRevision::InTreeCommit(commit.into()),
+                commit,
                 format!("tree-{commit}"),
                 "input-rust",
             ),
@@ -4451,7 +4245,7 @@ pub mod testing {
             build_jobs: None,
             project_id: "project-a".to_string(),
             commit_sha: commit.to_string(),
-            governing_revision: ConfigRevision::InTreeCommit(commit.to_string()),
+            defined_by_commit_sha: commit.to_string(),
             tree_hash: format!("tree-{commit}"),
             check_name: "rust".to_string(),
             input_hash: "input-rust".to_string(),
@@ -4498,7 +4292,7 @@ pub mod testing {
         };
         observation.sealed_coordinate = SealedCheckCoordinate::new(
             observation.commit_sha.clone(),
-            observation.governing_revision.clone(),
+            observation.defined_by_commit_sha.clone(),
             observation.tree_hash.clone(),
             observation.input_hash.clone(),
         );
@@ -4708,11 +4502,7 @@ pub(crate) mod tests {
         let db = crate::storage::migrated_test_db("check-lookup-plan.db").await;
         for (label, sql, binds) in [
             ("head rows", head_rows_sql(), 5),
-            (
-                "reusable verdict",
-                reusable_check_result_sql(2, Some(1), "in_tree"),
-                9,
-            ),
+            ("reusable verdict", reusable_check_result_sql(2, Some(1)), 9),
             ("passing row", passing_row_sql(), 3),
             ("infra rows", infra_rows_sql(2), 5),
             ("claim escalation", claim_escalation_sql(), 6),
@@ -4991,11 +4781,8 @@ pub(crate) mod tests {
         let mut write = observation("obs-divergent", "commit-sealed", "env-a");
         write.tree_hash = "tree-from-dirty-checkout".to_string();
 
-        record_fresh_check_observation(db.clone(), write.clone())
-            .expect_err("mixed sealed and loose coordinates must not become reusable evidence");
-        write.reusable = false;
         record_fresh_check_observation(db, write)
-            .expect_err("diagnostic InTree writes must also match their seal");
+            .expect_err("mixed sealed and loose coordinates must not become reusable evidence");
     }
     /// A lane's phases land in their own columns, so one SQL query can divide
     /// minutes by phase; they read back on both observation paths, and a
@@ -6490,7 +6277,6 @@ pub(crate) mod tests {
             input_hashes,
             job_id: job_id.to_string(),
             commit_sha: commit_sha.to_string(),
-            governing_revision: ConfigRevision::InTreeCommit(commit_sha.into()),
             expected_toolchain: String::new(),
         };
         run_checkpoint_cache_db(async move {
@@ -6979,12 +6765,6 @@ pub(crate) mod tests {
         failure.tests = Vec::new();
         failure.failure_signature = Some(signature.to_string());
         failure.placement_facts = Some(facts.to_string());
-        failure.sealed_coordinate = SealedCheckCoordinate::new(
-            &failure.commit_sha,
-            failure.governing_revision.clone(),
-            &failure.tree_hash,
-            &failure.input_hash,
-        );
         failure
     }
     /// cairn/5357. Three identical infrastructure reds of a review lane are a
@@ -7088,12 +6868,6 @@ pub(crate) mod tests {
 
         let mut verdict = observation("v1", "commit-v1", "env-a");
         verdict.input_hash = "in".to_string();
-        verdict.sealed_coordinate = SealedCheckCoordinate::new(
-            &verdict.commit_sha,
-            verdict.governing_revision.clone(),
-            &verdict.tree_hash,
-            &verdict.input_hash,
-        );
         verdict.ran_at = 120;
         verdict.reusable = false;
         verdict.result_schema_version =
@@ -7823,7 +7597,7 @@ pub(crate) mod tests {
                 manual_handle: Some("cached-handle".into()),
                 project_id: "project-a".into(),
                 commit_sha: "commit-2".into(),
-                governing_revision: ConfigRevision::InTreeCommit("commit-2".into()),
+                defined_by_commit_sha: "commit-2".into(),
                 tree_hash: "tree-commit-2".into(),
                 check_name: "rust".into(),
                 input_hash: "input-rust".into(),
@@ -7879,7 +7653,7 @@ pub(crate) mod tests {
                 manual_handle: None,
                 project_id: "project-a".to_string(),
                 commit_sha: "commit-2".to_string(),
-                governing_revision: ConfigRevision::InTreeCommit("commit-2".into()),
+                defined_by_commit_sha: "commit-2".to_string(),
                 tree_hash: "tree-commit-2".to_string(),
                 check_name: "rust".to_string(),
                 input_hash: "input-rust".to_string(),
@@ -7891,7 +7665,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let cached = get_check_result_observation(
-            db.clone(),
+            db,
             "project-a",
             "commit-2",
             "rust",
@@ -7908,120 +7682,6 @@ pub(crate) mod tests {
         assert_eq!(cached.evaluated_at, 200);
         assert_eq!(cached.ran_at, 100);
         assert_eq!(cached.executor_id.as_deref(), Some("executor-1"));
-
-        let revision = |sha: &str| ConfigRevision::WorkspaceCommit {
-            project_id: "project-a".into(),
-            sha: sha.into(),
-        };
-        let original = revision("store-1");
-        let mut source = observation("workspace-source", "same-code", "env-w");
-        source.governing_revision = original.clone();
-        source.sealed_coordinate = SealedCheckCoordinate::new(
-            "same-code",
-            original.clone(),
-            source.tree_hash.clone(),
-            source.input_hash.clone(),
-        );
-        record_fresh_check_observation(db.clone(), source.clone()).unwrap();
-        assert!(db.execute("INSERT INTO check_result_commit_aliases (
-            project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,
-            source_observation_id,tree_hash,input_hash,disposition,evaluated_at,defined_by_commit_sha)
-            VALUES ('project-a','same-code','rust','env-w',1,'workspace-source',
-                    'tree-same-code','input-rust','cached',200,'same-code')", ()).await.is_err());
-        for (i, sha) in ["store-2", "store-3"].iter().enumerate() {
-            let target = revision(sha);
-            record_cached_check_observation(
-                db.clone(),
-                CachedCheckObservationWrite {
-                    manual_handle: None,
-                    project_id: "project-a".into(),
-                    commit_sha: "same-code".into(),
-                    governing_revision: target.clone(),
-                    tree_hash: source.tree_hash.clone(),
-                    check_name: "rust".into(),
-                    input_hash: source.input_hash.clone(),
-                    environment_fingerprint: "env-w".into(),
-                    result_schema_version: 1,
-                    source_observation_id: source.id.clone(),
-                    evaluated_at: 200 + i as i64,
-                },
-            )
-            .unwrap();
-            let alias = get_check_result_observation_at_revision(
-                db.clone(),
-                "project-a",
-                "same-code",
-                "rust",
-                "env-w",
-                1,
-                Some(&target),
-                None,
-                None,
-                None,
-                0,
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(alias.governing_revision, Some(target));
-            assert_eq!(alias.source_governing_revision, Some(original.clone()));
-            assert_eq!(alias.source_commit_sha, "same-code");
-        }
-        for sha in ["store-2", "store-3"] {
-            let target = revision(sha);
-            let alias = get_check_result_observation_at_revision(
-                db.clone(),
-                "project-a",
-                "same-code",
-                "rust",
-                "env-w",
-                1,
-                Some(&target),
-                None,
-                None,
-                None,
-                0,
-            )
-            .unwrap()
-            .expect("both target revisions remain independently addressable");
-            assert_eq!(alias.governing_revision, Some(target));
-            assert_eq!(alias.observation_id, source.id);
-        }
-        let source_row = get_check_result_observation_by_id(db.clone(), "project-a", &source.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(source_row.governing_revision, Some(original.clone()));
-        assert!(source_row.defined_by_commit_sha.is_none());
-        // Config revisions do not enter Workspace's reuse predicate, but the source family does.
-        let platforms = vec!["linux".into()];
-        let lookup = |revision| {
-            get_reusable_check_result(
-                db.clone(),
-                ReusableCheckLookup {
-                    project_id: "project-a",
-                    check_name: "rust",
-                    input_hash: &source.input_hash,
-                    verdict_platforms: &platforms,
-                    executor_ids: None,
-                    implementation_identity: cairn_checkenv::implementation_identity(),
-                    verdict_environment_hash: "env-w",
-                    result_schema_version: 1,
-                    governing_revision: revision,
-                },
-            )
-            .unwrap()
-        };
-        let another_workspace = revision("store-4");
-        let in_tree = ConfigRevision::InTreeCommit("same-code".into());
-        assert!(lookup(&another_workspace).is_some());
-        assert!(lookup(&in_tree).is_none());
-        // A relaxed reuse predicate must never relax fresh-write seal equality.
-        source.governing_revision = revision("store-4");
-        source.id = "workspace-mismatch".into();
-        source.public_handle = "workspace-mismatch000000".into();
-        source.reusable = false;
-        assert!(record_fresh_check_observation(db.clone(), source.clone()).is_err());
-        source.governing_revision = ConfigRevision::InTreeCheckout;
-        assert!(record_fresh_check_observation(db, source).is_err());
     }
     /// Three provenance values survive the round trip and stay distinguishable:
     /// the evaluated commit, the commit whose config declared the check at that
@@ -8037,7 +7697,7 @@ pub(crate) mod tests {
                 manual_handle: None,
                 project_id: "project-a".to_string(),
                 commit_sha: "commit-2".to_string(),
-                governing_revision: ConfigRevision::InTreeCommit("commit-2".into()),
+                defined_by_commit_sha: "commit-2".to_string(),
                 tree_hash: "tree-commit-2".to_string(),
                 check_name: "rust".to_string(),
                 input_hash: "input-rust".to_string(),
@@ -8097,68 +7757,13 @@ pub(crate) mod tests {
 
         // The hot row alone identifies one coherent commit: the check name, the
         // tree it was evaluated against, and the commit that defined it.
-        let row = list_check_results(db.clone(), "project-a", "tree-commit-1")
+        let row = list_check_results(db, "project-a", "tree-commit-1")
             .unwrap()
             .pop()
             .expect("a hot row for the evaluated tree");
         assert_eq!(row.check_name, "rust");
         assert_eq!(row.tree_hash, "tree-commit-1");
         assert_eq!(row.defined_by_commit_sha.as_deref(), Some("commit-1"));
-
-        // A newer Workspace answer at identical code cannot answer an InTree
-        // resource read. InTree's historical alias coordinate still admits folds
-        // and legacy unknown target provenance.
-        let mut workspace = observation("obs-workspace", "commit-2", "env-a");
-        workspace.governing_revision = ConfigRevision::WorkspaceCommit {
-            project_id: "project-a".into(),
-            sha: "store-newer".into(),
-        };
-        workspace.sealed_coordinate = SealedCheckCoordinate::new(
-            &workspace.commit_sha,
-            workspace.governing_revision.clone(),
-            &workspace.tree_hash,
-            &workspace.input_hash,
-        );
-        workspace.ran_at = 300;
-        record_fresh_check_observation(db.clone(), workspace).unwrap();
-        let read_in_tree = |commit: &str| {
-            get_check_result_observation_at_revision(
-                db.clone(),
-                "project-a",
-                commit,
-                "rust",
-                "env-a",
-                1,
-                Some(&ConfigRevision::InTreeCommit(commit.into())),
-                None,
-                None,
-                None,
-                0,
-            )
-            .unwrap()
-            .unwrap()
-        };
-        assert_eq!(read_in_tree("commit-2").observation_id, "obs-1");
-        let mut folded = observation("obs-folded", "fold-code", "env-a");
-        folded.governing_revision = ConfigRevision::InTreeCommit("before-fold".into());
-        folded.sealed_coordinate = SealedCheckCoordinate::new(
-            &folded.commit_sha,
-            folded.governing_revision.clone(),
-            &folded.tree_hash,
-            &folded.input_hash,
-        );
-        record_fresh_check_observation(db.clone(), folded).unwrap();
-        assert_eq!(
-            read_in_tree("fold-code").governing_revision,
-            Some(ConfigRevision::InTreeCommit("before-fold".into()))
-        );
-        db.execute("INSERT INTO check_result_commit_aliases
-            (project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,
-             source_observation_id,tree_hash,input_hash,disposition,evaluated_at,defined_by_commit_sha)
-            SELECT project_id,'legacy-code',check_name,environment_fingerprint,result_schema_version,
-             source_observation_id,tree_hash,input_hash,disposition,evaluated_at,NULL
-            FROM check_result_commit_aliases WHERE commit_sha='commit-2'", ()).await.unwrap();
-        assert_eq!(read_in_tree("legacy-code").governing_revision, None);
     }
     #[tokio::test]
     async fn observation_row_alone_retains_durable_evaluation_metadata() {
@@ -8308,7 +7913,7 @@ pub(crate) mod tests {
         assert!(hit(db.clone()), "a fully provenanced row is reusable");
 
         db.execute(
-            "UPDATE check_result_cache SET defined_by_commit_sha = NULL, config_source = NULL WHERE check_name='rust'",
+            "UPDATE check_result_cache SET defined_by_commit_sha = NULL WHERE check_name='rust'",
             (),
         )
         .await
@@ -8318,7 +7923,7 @@ pub(crate) mod tests {
         // Restore the hot row and strip the observation instead: an immutable
         // legacy observation is equally unusable as reuse evidence.
         db.execute(
-            "UPDATE check_result_cache SET defined_by_commit_sha = 'commit-1', config_source='in_tree' WHERE check_name='rust'",
+            "UPDATE check_result_cache SET defined_by_commit_sha = 'commit-1' WHERE check_name='rust'",
             (),
         )
         .await
@@ -8750,7 +8355,6 @@ pub(crate) mod tests {
             input_hashes: [("rust".to_string(), "input-rust".to_string())].into(),
             job_id: "job-1".to_string(),
             commit_sha: "commit-1".to_string(),
-            governing_revision: ConfigRevision::InTreeCommit("commit-1".into()),
             expected_toolchain: String::new(),
         };
         let reader = db.clone();
@@ -8786,54 +8390,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_infrastructure_death_keeps_the_red_it_did_not_judge() {
         assert_an_infrastructure_death_keeps("failed").await;
-    }
-    /// The migration keeps commit aliases whose defining commit is unknown as
-    /// InTree coordinates. Such an alias naming an answer is still an answer at
-    /// its coordinate: a fresh InTree attempt without a verdict there must not
-    /// replace it.
-    #[tokio::test]
-    async fn an_infrastructure_death_keeps_a_legacy_alias_answer() {
-        let db = cache_db().await;
-        record_fresh_check_observation(db.clone(), observation("obs-answer", "commit-1", "env-a"))
-            .unwrap();
-        db.execute(
-            "DELETE FROM check_result_commit_aliases
-              WHERE project_id='project-a' AND commit_sha='commit-1' AND check_name='rust'",
-            (),
-        )
-        .await
-        .unwrap();
-        db.execute(
-            "INSERT INTO check_result_commit_aliases
-                (project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,
-                 source_observation_id,tree_hash,input_hash,disposition,evaluated_at,defined_by_commit_sha)
-             VALUES ('project-a','commit-1','rust','env-a',1,'obs-answer','tree-commit-1',
-                     'input-rust','fresh',100,NULL)",
-            (),
-        )
-        .await
-        .unwrap();
-
-        record_infrastructure_death(&db, "obs-died", "env-a", 200);
-
-        assert_eq!(
-            pointers(&db, "env-a").await,
-            ("obs-answer".to_string(), "obs-answer".to_string()),
-            "the attempt without a verdict must not displace a legacy alias's answer"
-        );
-        let provenance = db
-            .query_one(
-                "SELECT defined_by_commit_sha FROM check_result_commit_aliases
-                  WHERE project_id='project-a' AND commit_sha='commit-1' AND check_name='rust'",
-                (),
-                |row| row.opt_text(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            provenance, None,
-            "the legacy alias itself is left unchanged"
-        );
     }
     /// An answer still replaces an attempt that had none, and the newest of
     /// several attempts without one still stands for the lane until an answer
@@ -9319,7 +8875,6 @@ pub(crate) mod tests {
         let reused = get_reusable_check_result(
             db,
             ReusableCheckLookup {
-                governing_revision: &ConfigRevision::InTreeCommit("test".into()),
                 project_id: "project-a",
                 check_name: "rust",
                 input_hash: "input-rust",
@@ -9351,7 +8906,6 @@ pub(crate) mod tests {
             get_reusable_check_result(
                 db.clone(),
                 ReusableCheckLookup {
-                    governing_revision: &ConfigRevision::InTreeCommit("test".into()),
                     project_id: "project-a",
                     check_name: "rust",
                     input_hash: "input-rust",

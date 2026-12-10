@@ -1,6 +1,6 @@
 use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
 use cairn_core::config::skills::{self as config_skills, FileSkill, SkillMetaUpdate};
-use cairn_core::internal::mcp::handlers::run_context;
+use cairn_core::internal::mcp::handlers::{run_context, skills_resources};
 use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_uri::{build_project_skill_uri, build_skill_uri};
@@ -97,9 +97,11 @@ pub(super) async fn apply_skill_create(
 
     let is_project_scoped = explicit_project.is_some();
     reject_project_skill_write_from_agent(request, name, is_project_scoped)?;
-    let roots = crate::library_scope::LibraryScope::for_project(orch, explicit_project)
-        .await?
-        .roots;
+    let project_path = match explicit_project {
+        Some(project) => Some(skills_resources::project_path_by_key(orch, project).await?),
+        None => None,
+    };
+    let roots = LibraryRoots::at(&orch.config_dir, project_path.as_deref());
     let layer = super::write_layer(payload, &roots, explicit_project)?.unwrap_or(Origin::Workspace);
 
     let conflict_exists = roots
@@ -204,7 +206,8 @@ pub(super) async fn apply_skill_patch(
         );
     }
 
-    let roots = super::scope_roots(orch, request, explicit_project).await?;
+    let project_path = super::scope_project_path(orch, request, explicit_project).await?;
+    let roots = LibraryRoots::at(&orch.config_dir, project_path.as_deref());
     let mut skill = addressed_skill(&roots, skill_id, explicit_project)?
         .ok_or_else(|| skill_not_found_message(skill_id, explicit_project))?;
     let layer = super::write_layer(payload, &roots, explicit_project)?
@@ -279,7 +282,8 @@ pub(super) async fn apply_skill_delete(
     skill_id: &str,
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
-    let roots = super::scope_roots(orch, request, explicit_project).await?;
+    let project_path = super::scope_project_path(orch, request, explicit_project).await?;
+    let roots = LibraryRoots::at(&orch.config_dir, project_path.as_deref());
     // Enforce scope before deleting: an explicit project URI must not delete the
     // shared workspace skill via get_skill/delete_skill's workspace fallthrough.
     let Some(skill) = addressed_skill(&roots, skill_id, explicit_project)? else {

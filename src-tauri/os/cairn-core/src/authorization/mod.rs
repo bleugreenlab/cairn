@@ -125,40 +125,6 @@ pub async fn resolve_actor(
     })
 }
 
-/// The principal a store-authoring mutation (a Workspace project config commit)
-/// is attributed to, taken only from the request's authenticated context: the
-/// verified actor behind an operator's row write, or the calling agent's node
-/// and run. A request carrying neither is refused rather than attributed to
-/// this installation, and payload-supplied author text is never consulted.
-pub async fn mutation_principal(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-) -> Result<cairn_common::identity::PrincipalRef, String> {
-    use cairn_common::identity::{PrincipalPosition, PrincipalRef};
-    let principal = if let Some(origin) = request.row_write_origin() {
-        origin.actor.clone()
-    } else {
-        let run_id = request.run_id.as_deref().ok_or(
-            "Refused: this change commits to the project's configuration store, which records \
-             who made it, and the request carries no authenticated run or operator identity. \
-             Nothing changed: send it from an agent's run, or make the change in the app.",
-        )?;
-        let node = crate::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request)
-            .await
-            .map_err(|error| {
-                format!("Refused: the calling run's identity could not be resolved: {error}")
-            })?;
-        PrincipalRef::Agent {
-            node,
-            run_id: Some(run_id.to_string()),
-        }
-    };
-    principal
-        .validate_at(PrincipalPosition::DecisionActor)
-        .map_err(|error| format!("Refused: the acting principal is not valid: {error}"))?;
-    Ok(principal)
-}
-
 /// The actor behind an operator's row write: the verified principal, acting
 /// through its instrument (a page version, or the database browser), with no
 /// run and no lifetime anchors.
@@ -244,10 +210,6 @@ pub async fn client_grant(
     scope: &AuthorityScope,
     reason: AuthorityReason,
 ) -> Result<AuthorityDecision, String> {
-    // A slot is used only through `slot_use`; no client holds one.
-    if matches!(scope.place, AuthorityPlace::SecretSlot { .. }) {
-        return Ok(AuthorityDecision::Forbidden(AuthorityReason::SecretSlotUse));
-    }
     let request = AuthorityRequest::new(scope.clone(), AuthorityMutation::Update, String::new());
     let at = now();
     let candidates =
@@ -266,78 +228,6 @@ pub async fn client_grant(
             reason,
         })
         .unwrap_or(AuthorityDecision::ApprovalRequired(reason)))
-}
-
-/// Whether a consumer may use a secret slot: allowed only by a live standing
-/// grant bound to no actor whose `SlotBinding` names exactly the consumer,
-/// audience and generation in `request`'s facts (the structural floor in
-/// `AuthorityConstraintSet::covers` refuses any grant without one).
-///
-/// The sole reader of slot grants. Policy classifies every slot place
-/// `Forbidden`, which is what every generic path (evaluation, approval cards,
-/// served-API client grants) answers; this function does not consult that
-/// classification, and it never returns `Direct` or `ApprovalRequired`.
-///
-/// Both outcomes are journaled. `run_id` is the run whose act triggered the
-/// resolution, recorded as provenance only: it is never part of the binding.
-pub async fn slot_use(
-    db: &Arc<LocalDb>,
-    request: &AuthorityRequest,
-    run_id: Option<&str>,
-) -> Result<AuthorityDecision, String> {
-    let decision = slot_grant(db, request).await?;
-    let actor = AuthorityActor {
-        principal: AuthorityPrincipal {
-            run_id: run_id.map(str::to_string),
-            ..Default::default()
-        },
-        audience: AuthorityAudience::workspace(WORKSPACE_ID),
-        context: slot_context(),
-        db: db.clone(),
-    };
-    journal(&actor, request, &decision).await;
-    Ok(decision)
-}
-
-fn slot_context() -> AuthorityContext {
-    AuthorityContext {
-        audience: Some(AuthorityAudience::workspace(WORKSPACE_ID)),
-        ..Default::default()
-    }
-}
-
-/// [`slot_use`]'s decision, unjournaled: what is asked by a readiness probe or
-/// a card's presence fact, which use nothing. The one reader of slot grants.
-/// It must never precede an unseal: an unseal is admitted only through
-/// [`slot_use`], which journals the decision.
-pub(crate) async fn slot_grant(
-    db: &LocalDb,
-    request: &AuthorityRequest,
-) -> Result<AuthorityDecision, String> {
-    let reason = AuthorityReason::SecretSlotUse;
-    if !request.requires_slot_binding() {
-        return Err("slot_use answers only for a secret slot".into());
-    }
-    let context = slot_context();
-    let at = now();
-    let candidates = store::candidate_grants(db, WORKSPACE_ID, &request.scope.shorthand())
-        .await
-        .map_err(|e| format!("could not read authority grants: {e}"))?;
-    let decision = candidates
-        .into_iter()
-        .find(|grant| {
-            matches!(grant.lifetime, AuthorityLifetime::Standing)
-                && grant.principal.actor.is_none()
-                && grant.matches(request, &context, at)
-        })
-        .map(|grant| AuthorityDecision::AllowedByGrant {
-            grant_id: grant.id,
-            reason,
-        })
-        // A refusal, never a prompt: nothing about a slot use is answered by
-        // approving the use. Only a new supply on a card binds a consumer.
-        .unwrap_or(AuthorityDecision::Forbidden(reason));
-    Ok(decision)
 }
 
 /// Journal one served-API remote-use decision, with the client's appearance.
@@ -613,7 +503,7 @@ pub async fn journal_instrumented_write(
 /// grant would never authorize the very write it was minted for — the operator
 /// would click "this turn" and be re-prompted. The durable row is the value that
 /// is correct on both the inline and the suspended path.
-pub(crate) async fn current_turn_for_run(
+async fn current_turn_for_run(
     orch: &Orchestrator,
     run_db: &LocalDb,
     run_id: &str,
@@ -858,11 +748,6 @@ pub struct GrantIssue {
 /// `Standing` one would hand the operator far more than they agreed to, and
 /// quietly turning it into `Once` would strand the run at the same prompt.
 pub async fn issue_grant(db: &LocalDb, issue: GrantIssue) -> Result<AuthorityGrant, String> {
-    if issue.request.requires_slot_binding() {
-        return Err(
-            "a secret slot is bound only by the operator storing it on a secret_slot card".into(),
-        );
-    }
     let lifetime = match issue.lifetime {
         AuthorityLifetimeKind::Once => AuthorityLifetime::Once {
             request_id: issue.request_id.clone().ok_or_else(|| {

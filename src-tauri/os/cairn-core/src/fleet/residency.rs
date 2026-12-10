@@ -244,7 +244,6 @@ pub(crate) async fn acquire_job_residency(
     selector: Option<&ExecutorSelector>,
     scratch_sync: Option<ScratchSyncEstimate>,
     required_peer_features: &[PeerFeature],
-    fenced_spawn: bool,
 ) -> Result<ResidencyFence, PlacementRefusal> {
     let mut request = job_residency_request(
         db,
@@ -258,7 +257,6 @@ pub(crate) async fn acquire_job_residency(
     request.executor = selector.cloned();
     let mut prices = job_home_prices(orch, db, &request.holder, job_id, scratch_sync).await;
     prices.required_peer_features = required_peer_features.to_vec();
-    prices.fenced_spawn = fenced_spawn;
     let fence = acquire_with_logging(orch, request, true, prices).await?;
     let _ = renew(orch, &fence).await;
     Ok(fence)
@@ -280,7 +278,6 @@ async fn job_home_prices(
         home_affinity,
         scratch_sync,
         required_peer_features: Vec::new(),
-        fenced_spawn: false,
     }
 }
 
@@ -421,11 +418,6 @@ async fn acquire_with_logging(
                 "acquisition returned an attachment materialization",
             ))
         }
-        ResidencyResult::CheckoutHeld { .. } => {
-            return Err(PlacementRefusal::structural(
-                "acquisition returned a held checkout refresh",
-            ))
-        }
         // An acquisition failure reaches the agent verbatim through the surface
         // that asked for the environment, so it carries the diagnostic sentence
         // alone. The typed kind describes machinery an agent cannot act on and
@@ -499,35 +491,17 @@ pub(crate) async fn refresh(
     fence: &ResidencyFence,
     commit: &str,
 ) -> Result<(), String> {
-    refreshed_cell(orch, fence, commit).await.map(|_| ())
-}
-
-/// Move the residency's checkout to `commit`, and return the cell as the
-/// executor holding it reports it once the move is done. The executor answers
-/// only after aligning the tree, so this reply, not the fleet snapshot, is
-/// what says the checkout has reached the commit.
-pub(crate) async fn refreshed_cell(
-    orch: &Orchestrator,
-    fence: &ResidencyFence,
-    commit: &str,
-) -> Result<cairn_common::executor_protocol::PersistentCellState, String> {
-    match operation(
+    operation(
         orch,
         ResidencyOperation::RefreshCheckout {
             fence: fence.clone(),
             base_commit: commit.to_string(),
             require_clean: false,
-            hold_for_terminal_command: false,
         },
         "checkout refresh",
     )
-    .await?
-    {
-        ResidencyResult::State { cell } => Ok(cell),
-        other => Err(format!(
-            "execution environment checkout refresh answered without its cell: {other:?}"
-        )),
-    }
+    .await?;
+    Ok(())
 }
 
 pub(crate) async fn renew(orch: &Orchestrator, fence: &ResidencyFence) -> Result<(), String> {
@@ -1210,9 +1184,7 @@ mod resident_callback_tests {
                         machine_services: Vec::new(),
                         credential_floor_service_residents: false,
                         resident_output_end: false,
-                        terminal_command_hold: false,
                         service_bounds: None,
-                        fence_unavailable: None,
                     },
                     current_load: 0,
                     observed_at_unix_ms: chrono::Utc::now().timestamp_millis() as u64,
@@ -1248,7 +1220,6 @@ mod resident_callback_tests {
 
     fn spec(env: Vec<(String, String)>) -> ResidentProcessSpec {
         ResidentProcessSpec {
-            preview: None,
             stdout_framing: cairn_common::executor_protocol::ResidentStreamFraming::Bytes,
             runtime_packages: Vec::new(),
             program: "/bin/sh".into(),

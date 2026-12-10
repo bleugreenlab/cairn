@@ -1211,7 +1211,6 @@ pub fn resolution_exit_reason(resolution: crate::transitions::Resolution) -> &'s
     match resolution {
         crate::transitions::Resolution::Merged => "issue_merged",
         crate::transitions::Resolution::Closed => "issue_closed",
-        crate::transitions::Resolution::Done => "issue_done",
     }
 }
 
@@ -1273,7 +1272,6 @@ pub fn stop_job_for_resolution_preserving_run(
                             match resolution {
                                 crate::transitions::Resolution::Merged => crate::mcp::handlers::permission::WithdrawalCause::IssueMerged,
                                 crate::transitions::Resolution::Closed => crate::mcp::handlers::permission::WithdrawalCause::IssueClosed,
-                                crate::transitions::Resolution::Done => crate::mcp::handlers::permission::WithdrawalCause::IssueDone,
                             }, now,
                         ).await?;
                         let mut rows = conn.query(
@@ -1306,7 +1304,7 @@ pub fn stop_job_for_resolution_preserving_run(
                         conn.execute(
                             "UPDATE sessions SET status = 'closed', terminal_reason = ?2, closed_at = ?3, updated_at = ?3
                              WHERE job_id = ?1 AND status != 'closed'",
-                            (job.as_str(), cairn_workflow::advancement::SessionCloseReason::from(resolution).as_str(), now),
+                            (job.as_str(), match resolution { crate::transitions::Resolution::Merged => "issue_merged", crate::transitions::Resolution::Closed => "issue_closed" }, now),
                         ).await?;
                         let ended = conn.execute(
                             "UPDATE jobs SET status = 'cancelled', completed_at = ?2, updated_at = ?2
@@ -1342,7 +1340,6 @@ pub fn stop_job_for_resolution_preserving_run(
             match resolution {
                 crate::transitions::Resolution::Merged => crate::fleet::CancelCause::IssueMerged,
                 crate::transitions::Resolution::Closed => crate::fleet::CancelCause::IssueClosed,
-                crate::transitions::Resolution::Done => crate::fleet::CancelCause::IssueDone,
             },
         );
     }
@@ -1619,73 +1616,7 @@ pub fn stop_session_internal(
     reason: StopReason,
 ) -> Result<(), String> {
     let intent = reason.pause_intent();
-    stop_session_with_pause_intent(orch, run_id, reason, intent, false, None)
-}
-
-fn replacement_head_matches(
-    orch: &Orchestrator,
-    run_id: &str,
-    expected_turn_id: &str,
-) -> Result<bool, String> {
-    let Some(job_id) = job_id_for_run(orch, run_id) else {
-        return Ok(false);
-    };
-    run_db_blocking({
-        let dbs = orch.db.clone();
-        let (run_id, expected) = (run_id.to_string(), expected_turn_id.to_string());
-        move || async move {
-            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            let head = crate::jobs::queries::get_head_turn_for_job(&db, &job_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok(head.is_some_and(|head| {
-                head.id == expected && head.run_id.as_deref() == Some(run_id.as_str())
-            }))
-        }
-    })
-}
-
-/// Stop the captured run and descendants without treating failed call settlement
-/// as success. This confirms call settlement, not detached-work completion or a
-/// provider interrupt acknowledgement; admission must still validate ownership.
-pub(crate) fn stop_session_with_confirmed_call_settlement(
-    orch: &Orchestrator,
-    run_id: &str,
-    expected_turn_id: Option<&str>,
-) -> Result<(), String> {
-    if let Some(expected) = expected_turn_id {
-        let job_id = job_id_for_run(orch, run_id)
-            .ok_or_else(|| "Replacement run has no owning job".to_string())?;
-        let lock = orch.job_launch_lock(&job_id);
-        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !replacement_head_matches(orch, run_id, expected)? {
-            return Err("Replacement canonical head changed before descendant stop".into());
-        }
-    }
-    let mut failures = Vec::new();
-    for child in child_run_ids_for_run(orch, run_id) {
-        if let Err(error) = stop_session_with_confirmed_call_settlement(orch, &child, None) {
-            failures.push(error);
-        }
-    }
-    let reason = StopReason::OperatorStop;
-    if let Err(error) = stop_session_with_pause_intent(
-        orch,
-        run_id,
-        reason.clone(),
-        reason.pause_intent(),
-        true,
-        expected_turn_id,
-    ) {
-        failures.push(error);
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; "))
-    }
+    stop_session_with_pause_intent(orch, run_id, reason, intent)
 }
 
 // Deferred parks already staked their owner before publishing the suspension.
@@ -1695,8 +1626,6 @@ fn stop_session_with_pause_intent(
     run_id: &str,
     reason: StopReason,
     intent: PauseIntent,
-    require_call_settlement: bool,
-    expected_turn_id: Option<&str>,
 ) -> Result<(), String> {
     let job_id = job_id_for_run(orch, run_id);
     let launch_lock = job_id.as_deref().map(|id| orch.job_launch_lock(id));
@@ -1711,47 +1640,23 @@ fn stop_session_with_pause_intent(
         // An owned failure keeps its turn active while draining calls after
         // closing the run. Its released occupancy is not a DB fallback to adopt.
         if orch.has_terminal_completion_claim(run_id) {
-            return if require_call_settlement {
-                Err(format!(
-                    "Run {run_id} is still settling its terminal completion"
-                ))
-            } else {
-                Ok(())
-            };
+            return Ok(());
         }
-        let mut turn_id = owner
+        let turn_id = owner
             .as_ref()
             .map(|owner| owner.turn_id().to_string())
             .or_else(|| active_turn_id_for_run(orch, run_id));
-        if let Some(expected) = expected_turn_id {
-            if turn_id
-                .as_deref()
-                .is_some_and(|current| current != expected)
-            {
-                return Err("Replacement head changed before stop captured ownership".into());
-            }
-            let matches_head = replacement_head_matches(orch, run_id, expected)?;
-            if !matches_head {
-                return Err("Replacement canonical head changed before stop".into());
-            }
-            turn_id = Some(expected.to_string());
-        }
         (identity, owner, turn_id)
     };
     // Calls can publish events, so settle only the captured turn here, outside
     // launch authority. Its durable outcome and accounting retirement follow
     // together under that authority after ownership is checked again.
-    let mut settlement_error = None;
-    let mut settle_active_turn = |orch: &Orchestrator, run_id: &str| {
+    let settle_active_turn = |orch: &Orchestrator, run_id: &str| {
         if let Some(turn_id) = turn_id.as_deref() {
-            let settled = if require_call_settlement {
-                settle_unanswered_calls(orch, run_id, turn_id, InterruptCause::UserStop).map(|_| ())
-            } else {
+            if let Err(error) =
                 settle_live_turn_calls(orch, Some(run_id), turn_id, TurnSettlement::UserStop)
-            };
-            if let Err(error) = settled {
+            {
                 log::warn!("Failed to settle stopped turn's tool calls for {run_id}: {error}");
-                settlement_error = Some(error);
             }
         }
     };
@@ -1771,13 +1676,7 @@ fn stop_session_with_pause_intent(
         .as_ref()
         .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
     if orch.has_terminal_completion_claim(run_id) {
-        return if require_call_settlement {
-            Err(format!(
-                "Run {run_id} acquired terminal completion ownership during settlement"
-            ))
-        } else {
-            Ok(())
-        };
+        return Ok(());
     }
     if match identity.as_ref() {
         Some(identity) => {
@@ -1800,7 +1699,7 @@ fn stop_session_with_pause_intent(
             Ok(())
         };
     }
-    let turn_change = if settle_turn && (!require_call_settlement || settlement_error.is_none()) {
+    let turn_change = if settle_turn {
         match turn_id
             .as_deref()
             .map(|turn_id| settle_live_turn_outcome(orch, turn_id, TurnSettlement::UserStop))
@@ -1819,13 +1718,12 @@ fn stop_session_with_pause_intent(
     // turn without changing its logical Running/Pending state. Unlike a
     // deferred park, that API does not require a separately published yield.
     // Stop and message interruption require durable settlement before retirement.
-    let disposed = (!require_call_settlement || settlement_error.is_none())
-        && (!settle_turn
-            || owner.as_ref().is_none_or(|owner| {
-                turn_state(orch, owner.turn_id())
-                    .and_then(|state| state.parse::<TurnState>().ok())
-                    .is_some_and(|state| state.is_terminal())
-            }));
+    let disposed = !settle_turn
+        || owner.as_ref().is_none_or(|owner| {
+            turn_state(orch, owner.turn_id())
+                .and_then(|state| state.parse::<TurnState>().ok())
+                .is_some_and(|state| state.is_terminal())
+        });
     if disposed {
         if let Some(owner) = owner.as_ref() {
             if !orch.process_state.retire_turn_accounting_if_owned(owner) {
@@ -1868,15 +1766,7 @@ fn stop_session_with_pause_intent(
             if let Some(change) = turn_change {
                 let _ = orch.services.emitter.emit("db-change", change);
             }
-            let killed =
-                kill_session_with_reason(orch, run_id, "user_stop", TerminalPolicy::Finalize);
-            return killed.and_then(|()| {
-                if require_call_settlement {
-                    settlement_error.map_or(Ok(()), Err)
-                } else {
-                    Ok(())
-                }
-            });
+            return kill_session_with_reason(orch, run_id, "user_stop", TerminalPolicy::Finalize);
         } else {
             log::warn!(
                 "Failed to send interrupt to run {}; preserving its warm state and its work: {}",
@@ -1925,9 +1815,9 @@ fn stop_session_with_pause_intent(
     }
 
     if !disposed {
-        return Err(settlement_error.unwrap_or_else(|| {
-            format!("Run {run_id} was interrupted but its turn could not be durably settled")
-        }));
+        return Err(format!(
+            "Run {run_id} was interrupted but its turn could not be durably settled"
+        ));
     }
     // Transition to warm state instead of killing
     if warmed {
@@ -1955,10 +1845,6 @@ fn stop_session_with_pause_intent(
             // Dequeue it explicitly; `release` is idempotent so the finalize hook
             // covering the normal path stays harmless.
             crate::execution::jobs::on_call_run_finalized(orch, run_id);
-            // Likewise finalize's retirement of a replacement process held
-            // for this run; it retires only once the run reads terminal, so a
-            // transition that failed above retires nothing.
-            crate::execution::jobs::replacement::retire_held_for_terminal_run(orch, run_id);
             let _ = orch
                 .services
                 .emitter
@@ -1998,26 +1884,15 @@ fn cleanup_job_terminals(orch: &Orchestrator, run_id: &str) {
         return;
     };
 
-    finalize_job_terminals(orch, &job_id);
-}
+    let running_terminals = running_terminals_for_job(orch, &job_id);
 
-/// Finalize every running background terminal of `job_id` through the single
-/// terminal finalize sink, returning how many it ended. The terminals stay
-/// readable as `exited`.
-pub(crate) fn finalize_job_terminals(orch: &Orchestrator, job_id: &str) -> usize {
-    running_terminals_for_job(orch, job_id)
-        .into_iter()
-        .filter(|(_terminal_id, session_id)| {
-            match crate::mcp::handlers::terminal::finalize_terminal_by_session_id(orch, session_id)
-            {
-                Ok(_) => true,
-                Err(error) => {
-                    log::warn!("failed to finalize terminal {session_id} of job {job_id}: {error}");
-                    false
-                }
-            }
-        })
-        .count()
+    for (_terminal_id, session_id) in running_terminals {
+        if let Err(error) =
+            crate::mcp::handlers::terminal::finalize_terminal_by_session_id(orch, &session_id)
+        {
+            log::warn!("failed to finalize terminal {session_id} on session kill: {error}");
+        }
+    }
 }
 
 /// Forcefully kill a backend session and finalize.
@@ -2258,20 +2133,14 @@ fn kill_session_with_reason_inner(
     // Set exit reason and finalize as Exited (clean kill) or Crashed
     let final_status = if matches!(
         exit_reason,
-        "crash"
-            | PROVIDER_SILENCE_RECOVERY_EXIT_REASON
-            | crate::runs::outage::RUNNER_OUTAGE_RECOVERY
-            | WATCHDOG_ARM_FAILED_EXIT_REASON
+        "crash" | PROVIDER_SILENCE_RECOVERY_EXIT_REASON | WATCHDOG_ARM_FAILED_EXIT_REASON
     ) {
         RunStatus::Crashed
     } else {
         RunStatus::Exited
     };
 
-    if matches!(
-        exit_reason,
-        PROVIDER_SILENCE_RECOVERY_EXIT_REASON | crate::runs::outage::RUNNER_OUTAGE_RECOVERY
-    ) {
+    if exit_reason == PROVIDER_SILENCE_RECOVERY_EXIT_REASON {
         super::finalize_run_for_recovery(orch, run_id, final_status)?;
     } else if exit_reason == OPERATOR_COMPACT_EXIT_REASON {
         super::finalize_run_for_operator_compact(orch, run_id, final_status, locked_job_id)?;
@@ -2295,13 +2164,11 @@ fn kill_session_with_reason_inner(
 pub(crate) fn kill_cut_off_reason(exit_reason: &str) -> Option<TurnEndReason> {
     match exit_reason {
         PROVIDER_SILENCE_RECOVERY_EXIT_REASON => Some(TurnEndReason::WatchdogRecovery),
-        crate::runs::outage::RUNNER_OUTAGE_RECOVERY => Some(TurnEndReason::RunnerOutageRecovery),
         // A provider change is the operator's edit; its stop settles the live
         // turn `user_stop` before the kill, and a turn started since ends so too.
         "user_stop" | "provider_change" => Some(TurnEndReason::UserStop),
         "issue_merged" => Some(TurnEndReason::IssueMerged),
         "issue_closed" => Some(TurnEndReason::IssueClosed),
-        "issue_done" => Some(TurnEndReason::IssueDone),
         // Agrees with the boot sweep's writer, which settled the run's turns
         // `host_restart` before this kill began.
         RUNNER_SHUTDOWN_EXIT_REASON => Some(TurnEndReason::HostRestart),
@@ -2395,50 +2262,4 @@ pub async fn stop_agents_for_host_shutdown(
         }
     }
     outcome
-}
-
-#[cfg(test)]
-mod replacement_stop_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn changed_head_rejects_before_stopping_descendants() {
-        let db = crate::storage::migrated_test_db("replacement-stale-stop-descendants").await;
-        crate::storage::history_pack::testing::seed_fixture_execution(
-            &db,
-            "replacement-stale-stop",
-        )
-        .await;
-        db.execute_script(
-            "UPDATE jobs SET current_turn_id='turn-2' WHERE id='job-1';
-             INSERT INTO jobs(id,parent_job_id,project_id,status,created_at,updated_at)
-             VALUES ('child','job-1','p','running',1,1);
-             INSERT INTO sessions(id,job_id,status,created_at,updated_at)
-             VALUES ('child-session','child','active',1,1);
-             INSERT INTO runs(id,job_id,session_id,project_id,status,created_at,updated_at)
-             VALUES ('child-run','child','child-session','p','starting',1,1);
-             INSERT INTO turns(id,job_id,session_id,run_id,sequence,state,created_at,updated_at)
-             VALUES ('child-turn','child','child-session','child-run',1,'running',1,1);
-             UPDATE jobs SET current_session_id='child-session',current_turn_id='child-turn'
-             WHERE id='child';",
-        )
-        .await
-        .unwrap();
-        let orch = super::super::warm_completion_tests::test_orchestrator(db);
-        let stopped = orch.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            stop_session_with_confirmed_call_settlement(&stopped, "run-1", Some("turn-1"))
-        })
-        .await
-        .unwrap();
-        assert!(result
-            .unwrap_err()
-            .contains("head changed before descendant stop"));
-        let state = orch.db.local.query_opt(
-            "SELECT t.state,r.status FROM turns t JOIN runs r ON r.id=t.run_id WHERE t.id='child-turn'",
-            (),
-            |row| Ok((row.text(0)?, row.text(1)?)),
-        ).await.unwrap().unwrap();
-        assert_eq!(state, ("running".into(), "starting".into()));
-    }
 }

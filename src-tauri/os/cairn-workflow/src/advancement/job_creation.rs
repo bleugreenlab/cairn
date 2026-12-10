@@ -14,35 +14,8 @@ async fn execution_is_fenced_conn(
     Ok(rows.next().await?.is_some())
 }
 
-/// A project's row as job creation reads it, inside the creating transaction.
-#[derive(Debug, Clone, Copy)]
-pub struct ProjectDefaultBranchRow<'a> {
-    pub project_id: &'a str,
-    pub project_key: &'a str,
-    /// The registered checkout, blank when none is registered on this machine.
-    pub checkout: &'a str,
-    /// The stored `projects.config_source`, unparsed: the host owns its meaning.
-    pub config_source: &'a str,
-    pub stored_default_branch: Option<&'a str>,
-}
-
-/// The host's resolution of a project's effective default branch through the
-/// configuration source its row selects: the checkout's live `.cairn/` for an
-/// InTree project, the config store's current HEAD for a Workspace one, either
-/// declaration winning over the stored column. The engine cannot select a
-/// source itself (the Workspace store lives in the host), so every job-creation
-/// entry point is handed this explicitly.
-#[async_trait::async_trait]
-pub trait ProjectDefaultBranches: Send + Sync {
-    async fn effective_default_branch(
-        &self,
-        project: ProjectDefaultBranchRow<'_>,
-    ) -> Result<String, String>;
-}
-
 pub fn create_jobs_for_new_nodes(
     db: Arc<LocalDb>,
-    defaults: Arc<dyn ProjectDefaultBranches>,
     execution_id: &str,
     new_node_ids: &HashSet<String>,
     snapshot: &ExecutionSnapshot,
@@ -52,19 +25,11 @@ pub fn create_jobs_for_new_nodes(
     let snapshot = snapshot.clone();
     run_advancement_db(async move {
         db.write(|conn| {
-            let defaults = defaults.clone();
             let execution_id = execution_id.clone();
             let new_node_ids = new_node_ids.clone();
             let snapshot = snapshot.clone();
             Box::pin(async move {
-                create_jobs_for_new_nodes_conn(
-                    conn,
-                    &*defaults,
-                    &execution_id,
-                    &new_node_ids,
-                    &snapshot,
-                )
-                .await
+                create_jobs_for_new_nodes_conn(conn, &execution_id, &new_node_ids, &snapshot).await
             })
         })
         .await
@@ -72,19 +37,12 @@ pub fn create_jobs_for_new_nodes(
     })
 }
 
-pub fn create_jobs_for_execution(
-    db: Arc<LocalDb>,
-    defaults: Arc<dyn ProjectDefaultBranches>,
-    execution_id: &str,
-) -> Result<Vec<Job>, String> {
+pub fn create_jobs_for_execution(db: Arc<LocalDb>, execution_id: &str) -> Result<Vec<Job>, String> {
     let execution_id = execution_id.to_string();
     run_advancement_db(async move {
         db.write(|conn| {
-            let defaults = defaults.clone();
             let execution_id = execution_id.clone();
-            Box::pin(async move {
-                create_jobs_for_execution_conn(conn, &*defaults, &execution_id).await
-            })
+            Box::pin(async move { create_jobs_for_execution_conn(conn, &execution_id).await })
         })
         .await
         .map_err(|e| format!("Failed to create jobs for execution: {e}"))
@@ -100,7 +58,6 @@ pub fn create_jobs_for_execution(
 /// projection reads as `complete`.
 pub async fn create_jobs_for_execution_conn(
     conn: &cairn_db::storage::TrackedConnection,
-    defaults: &dyn ProjectDefaultBranches,
     execution_id: &str,
 ) -> DbResult<Vec<Job>> {
     if execution_is_fenced_conn(conn, execution_id).await? {
@@ -113,12 +70,11 @@ pub async fn create_jobs_for_execution_conn(
         .iter()
         .map(|node| node.id.clone())
         .collect();
-    create_jobs_for_new_nodes_conn(conn, defaults, execution_id, &node_ids, &snapshot).await
+    create_jobs_for_new_nodes_conn(conn, execution_id, &node_ids, &snapshot).await
 }
 
 pub async fn create_jobs_for_new_nodes_conn(
     conn: &cairn_db::storage::TrackedConnection,
-    defaults: &dyn ProjectDefaultBranches,
     execution_id: &str,
     new_node_ids: &HashSet<String>,
     snapshot: &ExecutionSnapshot,
@@ -195,7 +151,6 @@ pub async fn create_jobs_for_new_nodes_conn(
 
         let job = insert_job_for_node_conn(
             conn,
-            defaults,
             execution_id,
             issue_id,
             project_id,
@@ -249,7 +204,6 @@ fn find_parent_agent_job_id(
 #[allow(clippy::too_many_arguments)]
 async fn insert_job_for_node_conn(
     conn: &cairn_db::storage::TrackedConnection,
-    defaults: &dyn ProjectDefaultBranches,
     execution_id: &str,
     issue_id: &str,
     project_id: &str,
@@ -324,7 +278,7 @@ async fn insert_job_for_node_conn(
             .await?
     };
 
-    let base_branch = base_branch_for_issue_job(conn, defaults, project_id, issue_id).await?;
+    let base_branch = base_branch_for_issue_job(conn, project_id, issue_id).await?;
 
     // Which job this one is spawned beneath. A delegated node names its
     // delegating parent in its packet, and that is the only place it is known
@@ -424,7 +378,6 @@ async fn insert_job_for_node_conn(
 
 async fn base_branch_for_issue_job(
     conn: &cairn_db::storage::TrackedConnection,
-    defaults: &dyn ProjectDefaultBranches,
     project_id: &str,
     issue_id: &str,
 ) -> DbResult<Option<String>> {
@@ -434,48 +387,31 @@ async fn base_branch_for_issue_job(
 
     match cairn_db::relations::resolve_parent_branch(conn, issue_id).await? {
         Some(branch) => Ok(Some(branch)),
-        None => Ok(Some(
-            default_branch_for_project(conn, defaults, project_id).await?,
-        )),
+        None => Ok(Some(default_branch_for_project(conn, project_id).await?)),
     }
 }
 
-/// The project's effective default, so branch preparation and the UI share one
-/// base coordinate. The row is read in this transaction (it may live in a team
-/// replica) and the host resolves it through the source the row selects.
 async fn default_branch_for_project(
     conn: &cairn_db::storage::TrackedConnection,
-    defaults: &dyn ProjectDefaultBranches,
     project_id: &str,
 ) -> DbResult<String> {
     let mut rows = conn
         .query(
-            "SELECT key, repo_path, config_source, default_branch FROM projects WHERE id = ?1",
+            "SELECT repo_path, default_branch FROM projects WHERE id = ?1",
             (project_id,),
         )
         .await?;
-    let row = rows
-        .next()
-        .await?
-        .ok_or_else(|| db_internal(format!("project {project_id} not found")))?;
-    let (project_key, checkout, config_source, stored_default_branch) =
-        (row.text(0)?, row.text(1)?, row.text(2)?, row.opt_text(3)?);
-    drop(rows);
+    let (repo_path, stored_default_branch) = match rows.next().await? {
+        Some(row) => (row.text(0)?, row.opt_text(1)?),
+        None => (String::new(), None),
+    };
 
-    defaults
-        .effective_default_branch(ProjectDefaultBranchRow {
-            project_id,
-            project_key: &project_key,
-            checkout: &checkout,
-            config_source: &config_source,
-            stored_default_branch: stored_default_branch.as_deref(),
-        })
-        .await
-        .map_err(|error| {
-            db_internal(format!(
-                "could not resolve the default branch of project {project_id}: {error}"
-            ))
-        })
+    // The project-config `defaultBranch` override wins over the stored column,
+    // so branch preparation and the UI share one base coordinate.
+    Ok(cairn_config::project_settings::effective_default_branch(
+        Some(std::path::Path::new(&repo_path)),
+        stored_default_branch.as_deref(),
+    ))
 }
 
 /// The backend the job's first session is opened on — the provider that serves
@@ -540,43 +476,8 @@ async fn insert_session_conn(
     Ok(())
 }
 
-/// Engine-test resolution. Every fixture project here selects its checkout, so
-/// this reads InTree and refuses any other source rather than guess at it.
-#[cfg(test)]
-pub(crate) mod testing {
-    use super::*;
-
-    struct InTreeDefaults;
-
-    #[async_trait::async_trait]
-    impl ProjectDefaultBranches for InTreeDefaults {
-        async fn effective_default_branch(
-            &self,
-            project: ProjectDefaultBranchRow<'_>,
-        ) -> Result<String, String> {
-            if project.config_source != "in_tree" || project.checkout.trim().is_empty() {
-                return Err(format!(
-                    "test resolver reads only an in_tree checkout, not {project:?}"
-                ));
-            }
-            let source = cairn_config::project_source::ProjectConfigSource::InTree {
-                checkout: std::path::Path::new(project.checkout),
-            };
-            Ok(cairn_config::project_settings::effective_default_branch(
-                Some(&source),
-                project.stored_default_branch,
-            ))
-        }
-    }
-
-    pub(crate) fn in_tree_defaults() -> Arc<dyn ProjectDefaultBranches> {
-        Arc::new(InTreeDefaults)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::testing::in_tree_defaults;
     use super::*;
     use crate::storage::LocalDb;
 
@@ -596,11 +497,9 @@ mod tests {
                         (lifecycle,),
                     )
                     .await?;
-                    assert!(
-                        create_jobs_for_execution_conn(conn, &*in_tree_defaults(), lifecycle)
-                            .await?
-                            .is_empty()
-                    );
+                    assert!(create_jobs_for_execution_conn(conn, lifecycle)
+                        .await?
+                        .is_empty());
                 }
                 let mut rows = conn.query("SELECT COUNT(*) FROM jobs", ()).await?;
                 assert_eq!(rows.next().await?.unwrap().i64(0)?, 0);
@@ -701,7 +600,6 @@ mod tests {
                 let nodes = snapshot_nodes_to_db(&snapshot);
                 let job = insert_job_for_node_conn(
                     conn,
-                    &*in_tree_defaults(),
                     "e",
                     "",
                     "proj-1",
@@ -746,7 +644,7 @@ mod tests {
                     (),
                 )
                 .await?;
-                let branch = base_branch_for_issue_job(conn, &*in_tree_defaults(), "proj-1", "issue-1").await?;
+                let branch = base_branch_for_issue_job(conn, "proj-1", "issue-1").await?;
                 assert_eq!(branch.as_deref(), Some("trunk"));
                 Ok(())
             })
@@ -790,7 +688,7 @@ mod tests {
                     (),
                 )
                 .await?;
-                let branch = base_branch_for_issue_job(conn, &*in_tree_defaults(), "proj-1", "child").await?;
+                let branch = base_branch_for_issue_job(conn, "proj-1", "child").await?;
                 assert_eq!(branch.as_deref(), Some("integration"));
                 Ok(())
             })
@@ -844,7 +742,7 @@ mod tests {
                     (),
                 )
                 .await?;
-                let branch = base_branch_for_issue_job(conn, &*in_tree_defaults(), "proj-1", "child").await?;
+                let branch = base_branch_for_issue_job(conn, "proj-1", "child").await?;
                 assert_eq!(branch.as_deref(), Some("agent/coord-integration"));
                 Ok(())
             })
@@ -895,7 +793,7 @@ mod tests {
                     (),
                 )
                 .await?;
-                let branch = base_branch_for_issue_job(conn, &*in_tree_defaults(), "proj-1", "child").await?;
+                let branch = base_branch_for_issue_job(conn, "proj-1", "child").await?;
                 assert_eq!(branch.as_deref(), Some("main"));
                 Ok(())
             })
@@ -933,7 +831,7 @@ mod tests {
                     (),
                 )
                 .await?;
-                let branch = base_branch_for_issue_job(conn, &*in_tree_defaults(), "proj-1", "issue-1").await?;
+                let branch = base_branch_for_issue_job(conn, "proj-1", "issue-1").await?;
                 assert_eq!(branch.as_deref(), Some("staging"));
                 Ok(())
             })

@@ -660,7 +660,7 @@ pub async fn repl_sandbox(
         Some(ctx) => Some(ctx.run_id.clone()),
         None => crate::jobs::queries::latest_run_id_for_job(&orch.db.local, job_id).await,
     };
-    let confinement = crate::mcp::handlers::run::resolve_resident_run_confinement(
+    let confinement = crate::mcp::handlers::run::resolve_run_confinement(
         orch,
         policy_checkout,
         checkout_kind,
@@ -757,9 +757,24 @@ pub async fn process_spec(
         run_context,
     )
     .await;
-    let sandbox_policy = policy
-        .as_ref()
-        .map(crate::mcp::handlers::run::resident_sandbox_policy);
+    let sandbox_policy =
+        policy
+            .as_ref()
+            .map(|p| cairn_common::executor_protocol::ResidentSandboxPolicy {
+                worktree: p.worktree.to_string_lossy().into_owned(),
+                writable_extra: p
+                    .writable_extra
+                    .iter()
+                    .map(|x| x.to_string_lossy().into_owned())
+                    .collect(),
+                deny_read: p
+                    .deny_read
+                    .iter()
+                    .map(|x| x.to_string_lossy().into_owned())
+                    .collect(),
+                writable_regex: p.writable_regex.clone(),
+                worktree_writable: p.worktree_writable,
+            });
     let home_uri = match run_context {
         Some(ctx) => crate::mcp::handlers::run::job_home_uri(orch, &ctx.run_id, &ctx.job_id).await,
         None => None,
@@ -780,7 +795,6 @@ pub async fn process_spec(
     .await
     .map(|(grant, _, _)| grant);
     Ok(ResidentProcessSpec {
-        preview: None,
         stdout_framing: ResidentStreamFraming::Lines,
         runtime_packages,
         program,
@@ -911,7 +925,6 @@ pub async fn spawn_session(
                 selector,
                 None,
                 &[],
-                false,
             )
             .await
             .map_err(|refusal| {
@@ -1017,7 +1030,7 @@ pub async fn spawn_session(
                 // grinding through a dataframe are the same live process, and
                 // only measurement can tell them apart.
                 reservation: None,
-                process: Box::new(process),
+                process,
             },
         )
         .await;

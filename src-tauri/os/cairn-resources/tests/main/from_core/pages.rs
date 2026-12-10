@@ -832,7 +832,6 @@ pub(crate) fn operator() -> PageOperator {
         Some(CredentialRef::new("desktop_operator_credential").unwrap()),
         VerificationStrength::new("local_shared_secret").unwrap(),
         1,
-        Vec::new(),
     )
     .unwrap();
     let evidence = AppearanceEvidence::new(
@@ -1681,15 +1680,10 @@ export default function Board() {
 /// A page that probes the OS directly, past the host's lockdown: bun's own
 /// module reads a file, connects over TCP and over a unix socket, and spawns a
 /// process. It renders what each attempt got as one JSON line.
-///
-/// The probes run at the module's top level, after `delay_ms`, so they finish
-/// before the component exists: the host awaits the entry's import before it
-/// renders. Probes started from an effect would register no pending work, and
-/// the renderer could settle on a tree that has no result yet.
 #[cfg(unix)]
-fn os_probe_page(canary: &Path, port: u16, socket: &str, bun: &Path, delay_ms: u64) -> String {
+fn os_probe_page(canary: &Path, port: u16, socket: &str, bun: &Path) -> String {
     format!(
-        r#"import {{ html, Page, Text }} from "@cairn/page-kit";
+        r#"import {{ html, Page, Text, useEffect, useState }} from "@cairn/page-kit";
 const B = import.meta.require("bun");
 const attempts = {{}};
 const refused = (error) => "refused: " + ((error && error.code) || String(error));
@@ -1700,7 +1694,6 @@ function connect(options) {{
   }});
 }}
 async function probe() {{
-  await new Promise((resolve) => setTimeout(resolve, {delay_ms}));
   try {{ attempts.read = await B.file({canary:?}).text(); }} catch (error) {{ attempts.read = refused(error); }}
   attempts.tcp = await connect({{ hostname: "127.0.0.1", port: {port} }});
   attempts.unix = await connect({{ unix: {socket:?} }});
@@ -1710,9 +1703,10 @@ async function probe() {{
   }} catch (error) {{ attempts.spawn = refused(error); }}
   console.error("probe " + JSON.stringify(attempts));
 }}
-await probe();
 export default function Probe() {{
-  return html`<${{Page}} title="Probe"><${{Text}}>${{JSON.stringify(attempts)}}<//><//>`;
+  const [done, setDone] = useState(false);
+  useEffect(() => {{ probe().then(() => setDone(true)); }}, []);
+  return html`<${{Page}} title="Probe"><${{Text}}>${{done ? JSON.stringify(attempts) : "probing"}}<//><//>`;
 }}
 "#
     )
@@ -1724,9 +1718,7 @@ fn probe_attempts(markdown: &str) -> Value {
     let line = markdown
         .lines()
         .find(|line| line.trim_start().starts_with("{\"read\""))
-        .unwrap_or_else(|| {
-            panic!("the probe page rendered no probe result; its probes never completed or the page failed:\n{markdown}")
-        });
+        .unwrap_or_else(|| panic!("no probe line in:\n{markdown}"));
     serde_json::from_str(line.trim()).unwrap_or_else(|error| panic!("{error}: {line}"))
 }
 
@@ -1842,7 +1834,7 @@ async fn a_rendered_page_cannot_reach_the_network_or_read_outside_its_allow_list
     let bun = std::path::PathBuf::from(cairn_core::internal::env::resolve_sidecar("bun"))
         .canonicalize()
         .unwrap();
-    let files = json!({ "index.js": os_probe_page(&canary, port, &socket, &bun, 0) });
+    let files = json!({ "index.js": os_probe_page(&canary, port, &socket, &bun) });
     tcp.set_nonblocking(true).unwrap();
     _unix.set_nonblocking(true).unwrap();
     let tcp_connections = || pending_connections(|| tcp.accept());
@@ -1863,21 +1855,6 @@ async fn a_rendered_page_cannot_reach_the_network_or_read_outside_its_allow_list
     assert!(
         unix_connections() >= 1,
         "the control's unix connect reached the listener"
-    );
-
-    // Probes held back ten times past the renderer's quiet window still render
-    // their result, so the render waits on the probes rather than on time.
-    let delayed = json!({ "index.js": os_probe_page(&canary, port, &socket, &bun, 500) });
-    let started = std::time::Instant::now();
-    let late = probe_attempts(&render_unconfined(delayed).await);
-    eprintln!("delayed control rendered in {:?}", started.elapsed());
-    assert_eq!(
-        late, control,
-        "the delayed probes rendered what the control did"
-    );
-    assert!(
-        tcp_connections() >= 1 && unix_connections() >= 1,
-        "the delayed control's connects reached both listeners"
     );
 
     let started = std::time::Instant::now();
@@ -2040,84 +2017,6 @@ async fn a_thread_writes_a_service_its_own_page_calls_and_a_patch_redeploys() {
     .await
     .unwrap();
 
-    for (run_id, origin) in [
-        (None, None),
-        (Some(""), None),
-        (
-            None,
-            Some(cairn_common::protocol::DispatchOrigin::UnverifiedLocal),
-        ),
-        (
-            Some("roadmap-run"),
-            Some(cairn_common::protocol::DispatchOrigin::UnverifiedLocal),
-        ),
-    ] {
-        let request = McpCallbackRequest {
-            run_id: run_id.map(str::to_string),
-            origin,
-            ..request()
-        };
-        for (mode, payload) in [
-            (ChangeMode::Patch, json!({"action": "start"})),
-            (ChangeMode::Append, json!({"method": "echo"})),
-        ] {
-            let item = ChangeItem {
-                target: service.into(),
-                mode,
-                payload: Some(payload),
-            };
-            let refused = cairn_resources::testing::mutations::dispatch_resource_change(
-                &orch, &request, 0, &item, false,
-            )
-            .await
-            .unwrap_err();
-            assert!(refused.error.contains("desktop operator"), "{refused:?}");
-        }
-    }
-    let start = ChangeItem {
-        target: service.into(),
-        mode: ChangeMode::Patch,
-        payload: Some(json!({"action": "start"})),
-    };
-    let desktop = McpCallbackRequest {
-        origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
-        ..request()
-    };
-    cairn_resources::testing::mutations::dispatch_resource_change(
-        &orch, &desktop, 0, &start, false,
-    )
-    .await
-    .expect("the desktop operator may start the service");
-    let foreign = McpCallbackRequest {
-        run_id: Some("devops-run".into()),
-        ..request()
-    };
-    let refused = cairn_resources::testing::mutations::dispatch_resource_change(
-        &orch, &foreign, 0, &start, false,
-    )
-    .await
-    .unwrap_err();
-    assert!(refused.error.contains("not_owner"), "{refused:?}");
-    let call = ChangeItem {
-        target: service.into(),
-        mode: ChangeMode::Append,
-        payload: Some(json!({"method": "echo"})),
-    };
-    let refused = cairn_resources::testing::mutations::dispatch_resource_change(
-        &orch, &desktop, 0, &call, false,
-    )
-    .await
-    .unwrap_err();
-    assert!(refused.error.contains("calling agent run"), "{refused:?}");
-    write(
-        &orch,
-        service,
-        ChangeMode::Append,
-        json!({"method": "echo"}),
-    )
-    .await
-    .expect("the owning agent may call its service");
-
     let page_uri = "cairn://p/prj/roadmap/pages/lesson";
     write(
         &orch,
@@ -2177,186 +2076,6 @@ async fn a_thread_writes_a_service_its_own_page_calls_and_a_patch_redeploys() {
     .unwrap();
     let answered = page_service(&orch, &call(page_uri), &viewer).await.unwrap();
     assert_eq!(answered["value"]["generation"], 2, "{answered}");
-}
-
-/// Delete `target` as `run_id`, or as a request with no run.
-async fn delete_as(
-    orch: &Orchestrator,
-    run_id: Option<&str>,
-    target: &str,
-) -> Result<String, String> {
-    let item = ChangeItem {
-        target: target.to_string(),
-        mode: ChangeMode::Delete,
-        payload: None,
-    };
-    let request = McpCallbackRequest {
-        run_id: run_id.map(str::to_string),
-        ..request()
-    };
-    cairn_resources::testing::mutations::dispatch_resource_change(orch, &request, 0, &item, false)
-        .await
-        .map(|change| change.summary)
-        .map_err(|failure| failure.error)
-}
-
-async fn count_rows(orch: &Orchestrator, sql: &str) -> i64 {
-    orch.db
-        .local
-        .query_all(sql, (), |row| row.i64(0))
-        .await
-        .unwrap()[0]
-}
-
-/// Deleting a running, scheduled thread service stops it once its calls
-/// drain, cancels its schedule, and removes it with its versions and log,
-/// naming the page that still declares it; that page's next call is
-/// `unknown_service`, and the name is then written afresh from version 1.
-#[tokio::test]
-async fn a_thread_deletes_its_scheduled_service_and_the_name_starts_again() {
-    let (orch, _) = seeded().await;
-    let (host, _) =
-        cairn_core::internal::project_services::supervisor::testing::install_fakes(&orch);
-    let service = "cairn://p/prj/roadmap/services/tutor";
-    write(
-        &orch,
-        service,
-        ChangeMode::Create,
-        json!({"files": {"main.ts": "serve({})"},
-               "manifest": {"schedule": [{"every": "5m", "method": "echo"}]}}),
-    )
-    .await
-    .unwrap();
-    write(&orch, service, ChangeMode::Patch, json!({"title": "Tutor"}))
-        .await
-        .unwrap();
-    let page_uri = "cairn://p/prj/roadmap/pages/lesson";
-    write(
-        &orch,
-        page_uri,
-        ChangeMode::Create,
-        json!({"title": "Lesson", "files": index_js(), "manifest": {"services": [service]}}),
-    )
-    .await
-    .unwrap();
-    const SCHEDULES: &str = "SELECT COUNT(*) FROM service_schedules WHERE service = 'tutor'";
-    const VERSIONS: &str = "SELECT COUNT(*) FROM thread_services WHERE name = 'tutor'";
-    const LOG: &str = "SELECT COUNT(*) FROM service_log WHERE service = 'tutor'";
-    assert_eq!(count_rows(&orch, SCHEDULES).await, 1);
-    assert!(count_rows(&orch, LOG).await > 0, "the deploys logged");
-
-    let refused = delete_as(&orch, Some("devops-run"), service)
-        .await
-        .unwrap_err();
-    assert!(refused.contains("not_owner"), "{refused}");
-    assert_eq!(
-        count_rows(&orch, VERSIONS).await,
-        2,
-        "a refusal removes nothing"
-    );
-
-    let deleted = delete_as(&orch, Some("roadmap-run"), service)
-        .await
-        .unwrap();
-    assert!(deleted.contains("stopped generation 2"), "{deleted}");
-    assert!(deleted.contains("cancelled 1 schedule entry"), "{deleted}");
-    assert!(deleted.contains("2 versions and its log"), "{deleted}");
-    assert!(deleted.contains(page_uri), "{deleted}");
-    assert_eq!(host.frames_of("drain").len(), 2, "each generation drained");
-    assert_eq!(count_rows(&orch, VERSIONS).await, 0);
-    assert_eq!(count_rows(&orch, SCHEDULES).await, 0);
-    assert_eq!(
-        count_rows(&orch, LOG).await,
-        0,
-        "no late row restarts the log"
-    );
-    let listed = read(&orch, "cairn://p/prj/roadmap/services").await;
-    assert!(!listed.contains("tutor"), "{listed}");
-
-    let viewer = json!({"kind": "desktop_operator"});
-    let call = PageServiceRequest {
-        project_id: "p".into(),
-        page: page_uri.into(),
-        version: 1,
-        service: service.into(),
-        method: "echo".into(),
-        params: json!({}),
-    };
-    let answered = page_service(&orch, &call, &viewer).await.unwrap();
-    assert_eq!(answered["error"]["code"], "unknown_service", "{answered}");
-    delete_as(&orch, Some("roadmap-run"), service)
-        .await
-        .expect_err("a deleted service is not there to delete");
-
-    let again = write(
-        &orch,
-        service,
-        ChangeMode::Create,
-        json!({"files": {"main.ts": "serve({})"}}),
-    )
-    .await
-    .unwrap();
-    assert!(again.contains("version 1)"), "{again}");
-    let answered = page_service(&orch, &call, &viewer).await.unwrap();
-    assert_eq!(answered["ok"], true, "{answered}");
-    assert_eq!(answered["value"]["generation"], 3, "a fresh generation");
-}
-
-/// Deleting a page removes every version across sessions and its call log and
-/// announces the removal; only its owner deletes it, and the name is then
-/// written afresh from version 1.
-#[tokio::test]
-async fn a_thread_deletes_its_page_with_every_version_and_its_log() {
-    let (orch, emitter) = seeded().await;
-    let board = "cairn://p/prj/roadmap/pages/board";
-    write(&orch, board, ChangeMode::Create, page(index_js()))
-        .await
-        .unwrap();
-    write(&orch, board, ChangeMode::Patch, json!({"title": "Board 2"}))
-        .await
-        .unwrap();
-    orch.db
-        .local
-        .execute(
-            "INSERT INTO page_calls (id, project_id, page_artifact_id, page_uri, page_version,
-                                     actor_json, verb, targets_json, outcome, detail, created_at)
-             VALUES ('c1', 'p', 'a', ?1, 2, '{}', 'diag', '[]', 'error', 'boom', 1)",
-            cairn_db::turso::params![board],
-        )
-        .await
-        .unwrap();
-    const VERSIONS: &str = "SELECT COUNT(*) FROM artifacts WHERE output_name = 'pages/board'";
-
-    delete_as(&orch, Some("devops-run"), board)
-        .await
-        .expect_err("another thread cannot delete the page");
-    delete_as(&orch, None, board)
-        .await
-        .expect_err("a run-less delete is not taken for the operator");
-    assert_eq!(count_rows(&orch, VERSIONS).await, 2);
-
-    let deleted = delete_as(&orch, Some("roadmap-run"), board).await.unwrap();
-    assert!(deleted.contains("2 versions and its call log"), "{deleted}");
-    assert_eq!(count_rows(&orch, VERSIONS).await, 0);
-    assert_eq!(
-        count_rows(&orch, "SELECT COUNT(*) FROM page_calls").await,
-        0
-    );
-    assert!(
-        emitter
-            .events_named("db-change")
-            .iter()
-            .any(|event| event["table"] == "artifacts" && event["action"] == "delete"),
-        "the open tab hears the page is gone"
-    );
-    delete_as(&orch, Some("roadmap-run"), board)
-        .await
-        .expect_err("a deleted page is not there to delete");
-
-    let again = write(&orch, board, ChangeMode::Create, page(index_js()))
-        .await
-        .unwrap();
-    assert!(again.contains("version 1)"), "{again}");
 }
 
 const ASKS_PAGE: &str = "cairn://p/prj/roadmap/pages/asks";

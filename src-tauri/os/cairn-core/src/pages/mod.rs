@@ -110,7 +110,6 @@ pub mod testing {
             crate::threads::crud::create(
                 &orch.db.local,
                 CreateThread {
-                    parent_thread_id: None,
                     project_id: "p".into(),
                     name: Some(name.into()),
                     jurisdiction: None,
@@ -202,7 +201,7 @@ pub use read::{
     PageReadRequest, PageReader,
 };
 pub use render::{read_page, read_page_log, read_pages, read_project_pages};
-pub use service::{page_service, pages_declaring_service, PageServiceRequest};
+pub use service::{page_service, PageServiceRequest};
 pub use store::named_artifact_for_job;
-pub use store::{delete_page, write_page, PageAddress, PageWriter};
+pub use store::{write_page, PageAddress, PageWriter};
 pub use write::{page_write, PageOperator, PageWriteRequest};

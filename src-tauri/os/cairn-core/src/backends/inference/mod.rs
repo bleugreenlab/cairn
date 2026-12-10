@@ -31,11 +31,8 @@
 //! a completion does, within the embedding timeout ([`embed_route`]).
 
 mod adapter;
-mod playground;
 #[cfg(test)]
 mod tests;
-
-pub(crate) use playground::try_trial;
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -93,10 +90,8 @@ fn family_embedding(model_id: &str, deployment: &ServedDeployment) -> EmbeddingC
 /// Only the native width is offered: whether an engine honours `dimensions`
 /// is not on the record (llama.cpp's server ignores it), and one that ignores
 /// it would answer every shorter request at full width. The limits are any
-/// local server's, with each text's token limit the smallest any embedding
-/// deployment takes: its measured context (vLLM's `max_model_len`), or the
-/// context and batch its profile launches it with (llama.cpp embeds an input
-/// in one physical batch, `-ub`). Vectors are keyed by model and width (tenets
+/// local server's, with the smallest context an embedding deployment measured
+/// as each text's token limit. Vectors are keyed by model and width (tenets
 /// 1151, 1163), so deployments that would return different widths, or that
 /// are not shown to load the same weights, cannot share one offer: a placement
 /// choice between them would mix vectors of different weights under one id.
@@ -124,10 +119,10 @@ fn embedding_offer(served: &ServedModel) -> Option<Result<EmbeddingCapabilities,
             )));
         }
     }
-    let input_limit = served
-        .embed_input_limit()
+    let context = served
+        .context_serving(VerbKind::Embed)
         .and_then(|tokens| u32::try_from(tokens).ok());
-    capabilities.limits = local_server_limits(input_limit);
+    capabilities.limits = local_server_limits(context);
     Some(Ok(capabilities))
 }
 

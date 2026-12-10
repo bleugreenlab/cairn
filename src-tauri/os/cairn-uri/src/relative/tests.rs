@@ -63,9 +63,10 @@ fn absolute_and_root_absolute_forms_ignore_the_cursor() {
 
 #[test]
 fn home_shorthand_is_forwarded_for_the_host_to_resolve() {
-    for target in ["cairn:~", "cairn:~/", "cairn:~?grep=x", "cairn:~/todos"] {
-        assert_eq!(resolve_relative(ROOT_URI, target).unwrap(), target);
-    }
+    assert_eq!(
+        resolve_relative(ROOT_URI, "cairn:~/todos").unwrap(),
+        "cairn:~/todos"
+    );
 }
 
 #[test]

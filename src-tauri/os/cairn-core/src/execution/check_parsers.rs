@@ -855,15 +855,18 @@ fn reconcile_nextest_summary(mut parsed: ParsedCheckResult, output: &str) -> Par
     if parsed.parser != "nextest" || parsed.selection != "full" {
         return parsed;
     }
-    let report = parsed.report.as_deref().unwrap_or("");
-    let Some(summary) = witnessed_pass_summary(report, output) else {
-        if format!("{output}\n{report}")
+    let witness = format!("{output}\n{}", parsed.report.as_deref().unwrap_or(""));
+    let Some(summary) = nextest_summary_counts(&witness) else {
+        if strip_ansi(&witness)
             .lines()
-            .any(|line| strip_ansi(line).trim_start().starts_with("Summary ["))
+            .any(|line| line.trim_start().starts_with("Summary ["))
         {
             parsed.complete = false;
             parsed.report = Some(head_chars(
-                &format!("nextest Summary witness is ambiguous or unsupported\n{report}"),
+                &format!(
+                    "nextest Summary witness is ambiguous or unsupported\n{}",
+                    parsed.report.as_deref().unwrap_or("")
+                ),
                 REPORT_CHARS,
             ));
         }
@@ -954,20 +957,6 @@ pub(crate) fn declared_empty_selection(output: &str) -> bool {
                 .map(|selection| selection == "empty")
         })
         .unwrap_or(false)
-}
-
-/// The memory class the runner declared it compiled (`memoryClass` in its
-/// result file), which decides the profile a configured check's run teaches.
-/// `None` when the result is missing, malformed, or makes no declaration.
-pub(crate) fn declared_memory_class(
-    output: &str,
-) -> Option<crate::execution::selection::MemoryClass> {
-    use crate::execution::selection::MemoryClass;
-    match structured_artifact(output)?.get("memoryClass")?.as_str()? {
-        "narrow" => Some(MemoryClass::Narrow),
-        "heavy" => Some(MemoryClass::Heavy),
-        _ => None,
-    }
 }
 
 /// Parse the result file. Only parsers this core understands are accepted: a
@@ -1816,36 +1805,6 @@ static NEXTEST_SUMMARY_ROW: LazyLock<Regex> =
 static NEXTEST_SUMMARY_QUALIFIER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\([^)]*\)").unwrap());
 
-/// The runner's own tally for the pass an artifact describes.
-///
-/// The producer leads its report with its pass's Summary line, so that line is
-/// the claim; the lane's output must witness it verbatim as the last Summary it
-/// printed. A lane that widens runs its related pass first, so an earlier,
-/// different Summary is a superseded pass and not a rival witness, while a
-/// report naming an earlier pass, a line the runner never printed, or two lines
-/// at once is not witnessed. A report that names no Summary (an older producer)
-/// needs the output's one unambiguous Summary.
-fn witnessed_pass_summary(report: &str, output: &str) -> Option<NextestSummaryCounts> {
-    let summary_rows = |text: &str| -> Vec<String> {
-        strip_ansi(text)
-            .lines()
-            .map(str::trim)
-            .filter(|line| NEXTEST_SUMMARY_ROW.is_match(line))
-            .map(str::to_string)
-            .collect()
-    };
-    let mut claimed = summary_rows(report);
-    claimed.sort_unstable();
-    claimed.dedup();
-    match claimed.as_slice() {
-        [] => nextest_summary_counts(output),
-        [line] => (summary_rows(output).last() == Some(line))
-            .then(|| nextest_summary_counts(line))
-            .flatten(),
-        _ => None,
-    }
-}
-
 /// One unambiguous Summary witness. The retained report may repeat the same
 /// line in the tail; different summaries belong to different passes and cannot
 /// silently stand in for the whole lane.
@@ -2349,30 +2308,6 @@ pub(crate) fn tail_chars(s: &str, max: usize) -> String {
     s.chars().skip(n - max).collect()
 }
 
-/// Bound single-line command echoes before they compete with diagnostics for
-/// the window. Preserve the suffix, which often carries the process exit code.
-fn abbreviated_lines(s: &str) -> std::borrow::Cow<'_, str> {
-    const LINE_CHARS: usize = 200;
-    if !s.lines().any(|line| line.chars().count() > LINE_CHARS) {
-        return std::borrow::Cow::Borrowed(s);
-    }
-    let mut result = String::new();
-    for line in s.split_inclusive('\n') {
-        let content = line.strip_suffix('\n').unwrap_or(line);
-        if content.chars().count() > LINE_CHARS {
-            result.push_str(&head_chars(content, LINE_CHARS / 2));
-            result.push('…');
-            result.push_str(&tail_chars(content, LINE_CHARS - LINE_CHARS / 2 - 1));
-        } else {
-            result.push_str(content);
-        }
-        if line.ends_with('\n') {
-            result.push('\n');
-        }
-    }
-    std::borrow::Cow::Owned(result)
-}
-
 /// What stands between an anchored error and the tail it leads.
 const ANCHOR_ELISION: &str = "\n…\n";
 
@@ -2389,11 +2324,9 @@ const ANCHOR_ELISION: &str = "\n…\n";
 /// and for how long.
 ///
 /// Each anchor the window misses (the first `error[`/`error:` line with its
-/// diagnostic block, and every `Summary [` line) leads in output order,
+/// `-->` location, and every `Summary [` line) leads verbatim in output order,
 /// within half of `max`, then an elision mark, then the end-anchored remainder.
 pub(crate) fn anchored_tail(s: &str, max: usize) -> String {
-    let abbreviated = abbreviated_lines(s);
-    let s = abbreviated.as_ref();
     let total = s.chars().count();
     if total <= max {
         return s.to_string();
@@ -2473,8 +2406,6 @@ const STDERR_SECTION: &str = "\n\nstderr:\n";
 /// header text itself splits early, and both parts are still kept within the
 /// window.
 pub(crate) fn stream_tail(s: &str, max: usize) -> String {
-    let abbreviated = abbreviated_lines(s);
-    let s = abbreviated.as_ref();
     let total = s.chars().count();
     if total <= max {
         return s.to_string();
@@ -2530,8 +2461,8 @@ fn summary_spans(s: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// The first error's diagnostic block, including source, note and help spans.
-/// A blank line or another top-level diagnostic ends the block.
+/// The byte span of `s`'s first error line, through its `-->` location when
+/// one follows within two lines.
 fn first_error_span(s: &str) -> Option<(usize, usize)> {
     let mut offset = 0;
     let mut lines = s.split_inclusive('\n').map(|line| {
@@ -2545,17 +2476,11 @@ fn first_error_span(s: &str) -> Option<(usize, usize)> {
         line.starts_with("error[") || line.starts_with("error:")
     })?;
     let mut end = start + first.len();
-    for (at, line) in lines {
-        let plain = strip_ansi(line);
-        if plain.trim().is_empty()
-            || plain.starts_with("error[")
-            || plain.starts_with("error:")
-            || plain.starts_with("warning[")
-            || plain.starts_with("warning:")
-        {
+    for (at, line) in lines.take(2) {
+        if strip_ansi(line).trim_start().starts_with("-->") {
+            end = at + line.len();
             break;
         }
-        end = at + line.len();
     }
     Some((start, end))
 }
@@ -2907,105 +2832,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         );
     }
 
-    /// A full-pass nextest artifact as the rust-tests producer publishes it: its
-    /// report leads with `summary`, the pass's own Summary line.
-    fn nextest_full_artifact(summary: &str, passed: usize, skipped: usize) -> serde_json::Value {
-        let tests: Vec<_> = (0..passed)
-            .map(|i| serde_json::json!({"id": format!("c::c$pass_{i}"), "status": "passed"}))
-            .chain((0..skipped).map(
-                |i| serde_json::json!({"id": format!("c::c$ignored_{i}"), "status": "skipped"}),
-            ))
-            .collect();
-        serde_json::json!({
-            "schemaVersion": 1, "parser": "nextest", "complete": true, "selection": "full",
-            "report": format!(
-                "{summary}\nnextest enumeration: {passed} passed, 0 failed, {skipped} skipped, 0 deferred; 0 filtered skips"
-            ),
-            "tests": tests,
-            "accounting": {
-                "version": 1,
-                "inventory": {"state": "unavailable", "reason": "x"},
-                "passes": [{"pass": "full", "filteredSkips": 0}],
-            },
-        })
-    }
-
-    const AMBIGUOUS_SUMMARY: &str = "nextest Summary witness is ambiguous or unsupported";
-
-    #[test]
-    fn a_lane_that_widens_from_related_to_full_reconciles_against_the_full_pass() {
-        // The shape of a real widened lane: the related pass's Summary, the
-        // runner's widening notice, then the full pass and its own Summary.
-        let full = "Summary [ 351.199s] 17023 tests run: 17023 passed, 23 skipped";
-        let artifact = nextest_full_artifact(full, 17023, 23);
-        let output = format!(
-            "ℹ️  related run (compiles the workspace's test targets once, runs the selection): cargo nextest run\n\
-             ℹ️  \"src/x.rs\" declares tests, but none of its resolved module `x` ran.\n\
-             ℹ️  the selection did not reach the change's own tests — running the full suite.\n\n\
-             stderr:\n\
-             \x1b[1;32m     Summary\x1b[0m [   2.971s] 176 tests run: 176 passed, 505 skipped\n\
-             …\n\
-             \x20       PASS [   0.562s] (17023/17023) cairn-workflow::dependencies workflow_runtime\n\
-             ────────────\n\
-             \x20    Summary [ 351.199s] 17023 tests run: 17023 passed, 23 skipped\n\
-             {RESULT_ARTIFACT_JSON_MARKER}{artifact}\n"
-        );
-        let parsed = parse_check_output("bun run test:rust", &output).unwrap();
-        assert!(parsed.complete, "{:?}", parsed.report);
-        assert_eq!(
-            (parsed.passed, parsed.failed, parsed.skipped),
-            (17023, 0, 23)
-        );
-        assert!(!parsed.report.unwrap().contains(AMBIGUOUS_SUMMARY));
-    }
-
-    #[test]
-    fn a_report_summary_the_lane_never_printed_last_is_not_witnessed() {
-        let related = "Summary [ 1s] 1 test run: 1 passed, 4 skipped";
-        let printed = "Summary [ 2s] 3 tests run: 2 passed, 1 failed, 0 skipped";
-        let fabricated = "Summary [ 2s] 3 tests run: 3 passed, 0 skipped";
-        let cases = [
-            // A Summary the runner never printed, beside the ones it did.
-            (fabricated, 3, 0, format!("{related}\n{printed}")),
-            // A single pass whose Summary is missing from the output.
-            (fabricated, 3, 0, "human output".to_string()),
-            // The superseded related pass passed off as the full one.
-            (related, 1, 4, format!("{related}\n{printed}")),
-        ];
-        for (claimed, passed, skipped, lane) in cases {
-            let artifact = nextest_full_artifact(claimed, passed, skipped);
-            let output = format!("{lane}\n{RESULT_ARTIFACT_JSON_MARKER}{artifact}\n");
-            let parsed = parse_check_output("bun run test:rust", &output).unwrap();
-            assert!(!parsed.complete, "{claimed} over {lane:?}");
-            assert!(parsed.report.unwrap().starts_with(AMBIGUOUS_SUMMARY));
-        }
-    }
-
-    #[test]
-    fn contradictory_summaries_for_one_pass_are_not_witnessed() {
-        let first = "Summary [ 2s] 3 tests run: 3 passed, 0 skipped";
-        let second = "Summary [ 2s] 3 tests run: 2 passed, 1 failed, 0 skipped";
-        // The report names two Summaries for its pass.
-        let mut both = nextest_full_artifact(first, 3, 0);
-        both["report"] = format!("{first}\n{second}").into();
-        // The report names one, and the runner printed a different one after it.
-        let later = nextest_full_artifact(first, 3, 0);
-        for artifact in [both, later] {
-            let output = format!("{first}\n{second}\n{RESULT_ARTIFACT_JSON_MARKER}{artifact}\n");
-            let parsed = parse_check_output("bun run test:rust", &output).unwrap();
-            assert!(!parsed.complete);
-            assert!(parsed.report.unwrap().starts_with(AMBIGUOUS_SUMMARY));
-        }
-        // The same line repeated (the stored tail echoes it) is one witness.
-        let repeated = nextest_full_artifact(first, 3, 0);
-        let output = format!("{first}\n{first}\n{RESULT_ARTIFACT_JSON_MARKER}{repeated}\n");
-        assert!(
-            parse_check_output("bun run test:rust", &output)
-                .unwrap()
-                .complete
-        );
-    }
-
     #[test]
     fn parses_versioned_nextest_artifact_as_canonical_per_test_result() {
         let json = r#"{"schemaVersion":1,"parser":"nextest","complete":true,"selection":"full","undeclaredSkips":1,"tests":[{"id":"crate test::passes","status":"passed","durationMs":12,"attempts":1,"retried":false,"flaky":false},{"id":"crate test::flaky","status":"passed","attempts":2,"retried":true,"flaky":true},{"id":"crate test::fails","status":"failed","attempts":1,"retried":false,"flaky":false,"failureMessage":"panic: expected true"},{"id":"crate test::skip","status":"skipped","attempts":1,"retried":false,"flaky":false,"skipReason":"worktree-fence","skipDeclaration":"undeclared"}]}"#;
@@ -3175,37 +3001,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         assert!(!declared_empty_selection(&format!(
             "{RESULT_ARTIFACT_JSON_MARKER}{{\"selection\":\"empty\""
         )));
-    }
-
-    #[test]
-    fn the_trailing_result_declares_the_memory_class() {
-        use crate::execution::selection::MemoryClass;
-        let result = |class: &str| {
-            format!(r#"{RESULT_ARTIFACT_JSON_MARKER}{{"schemaVersion":1,"memoryClass":"{class}"}}"#)
-        };
-        assert_eq!(
-            declared_memory_class(&result("narrow")),
-            Some(MemoryClass::Narrow)
-        );
-        // The executor's trailing marker speaks for the run.
-        assert_eq!(
-            declared_memory_class(&format!("{}\n{}", result("narrow"), result("heavy"))),
-            Some(MemoryClass::Heavy)
-        );
-        assert_eq!(declared_memory_class(&result("medium")), None);
-        assert_eq!(
-            declared_memory_class(&format!(
-                r#"{RESULT_ARTIFACT_JSON_MARKER}{{"schemaVersion":1,"selection":"full"}}"#
-            )),
-            None
-        );
-        assert_eq!(
-            declared_memory_class(&format!(
-                r#"{RESULT_ARTIFACT_JSON_MARKER}{{"schemaVersion":2,"memoryClass":"narrow"}}"#
-            )),
-            None
-        );
-        assert_eq!(declared_memory_class("no result\n"), None);
     }
 
     /// The executor appends its marker after the child exits, so a command that
@@ -3670,7 +3465,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
         assert!(excerpt.chars().count() <= 1_500, "{excerpt}");
         assert!(
             excerpt.starts_with(
-                "error[E0425]: cannot find value `turn_id` in this scope\n   --> os/cairn-core/src/execution/checks_main.rs:612:9\n    |\n612 |         turn_id,\n    |         ^^^^^^^ not found in this scope\n…\n"
+                "error[E0425]: cannot find value `turn_id` in this scope\n   --> os/cairn-core/src/execution/checks_main.rs:612:9\n…\n"
             ),
             "{excerpt}"
         );
@@ -3734,7 +3529,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
 
         // A build error and a Summary both above the window lead in output order.
         let both = format!(
-            "error[E0425]: cannot find value `x`\n   --> os/cairn-core/src/lib.rs:1:1\n\n{}     Summary [   1.000s] 1 test run: 1 passed\n{}",
+            "error[E0425]: cannot find value `x`\n   --> os/cairn-core/src/lib.rs:1:1\n{}     Summary [   1.000s] 1 test run: 1 passed\n{}",
             "noise\n".repeat(400),
             timeout_lines(100),
         );
@@ -3792,66 +3587,6 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
         let short = format!("ok{STDERR_SECTION}warn");
         assert_eq!(stream_tail(&short, 4_000), short);
         assert_eq!(stream_tail(&chatter, 300), anchored_tail(&chatter, 300));
-    }
-
-    #[test]
-    fn compile_blocked_tail_keeps_diagnostic_and_abbreviates_commands() {
-        let diagnostic = concat!(
-            "error: future cannot be sent between threads safely\n",
-            "   --> os/cairn-core/src/pr_data/actions/merge.rs:949:13\n",
-            "    |\n",
-            "949 |     spawn(async move { merge().await });\n",
-            "    |             ^^^^^^^^^^^^^^^^^^^^^^^^^ future is not Send\n",
-            "note: value is held across an await\n",
-            "   --> os/cairn-core/src/pr_data/actions/merge.rs:960:9\n",
-            "    |\n",
-            "958 |     let guard = state.lock();\n",
-            "    |         ----- has type MutexGuard which is not Send\n",
-            "960 |     merge().await;\n",
-            "    |             ^^^^^ await occurs here with guard still live\n",
-            "    = note: required by a bound in spawn\n",
-            "help: drop the guard before awaiting\n",
-            "    = help: move the lock into a separate scope\n",
-        );
-        let body = format!(
-            "nextest filter: {}\n{STDERR_SECTION}{}{diagnostic}\n{}cargo test --no-run --message-format json-render-diagnostics {} exited with code 101\nerror: script \"test:rust\" exited with code 101\n\nExit code: 101",
-            "binary_id(cairn-core) & test(merge) | ".repeat(100),
-            "   Compiling dependency v0.1.0\n".repeat(200),
-            "warning: unrelated warning\n\n".repeat(100),
-            "--package cairn-core --features test-utils ".repeat(60),
-        );
-        let kept = stream_tail(&body, 4_000);
-        assert!(kept.chars().count() <= 4_000, "{kept}");
-        assert!(kept.contains(diagnostic.trim_end()), "{kept}");
-        assert!(kept.contains("cargo test --no-run"), "{kept}");
-        assert!(kept.contains("exited with code 101"), "{kept}");
-        assert!(kept.ends_with("Exit code: 101"), "{kept}");
-        for boundary in [
-            "\n",
-            "warning: next diagnostic\n",
-            "error[E0308]: next error\n",
-        ] {
-            let text = format!("{diagnostic}{boundary}unrelated\n");
-            assert_eq!(first_error_span(&text), Some((0, diagnostic.len())));
-        }
-        let oversized = format!(
-            "{diagnostic}{}\n\n{}Exit code: 101",
-            "    = note: more detail\n".repeat(200),
-            "warning: unrelated\n".repeat(100),
-        );
-        let truncated = anchored_tail(&oversized, 1_000);
-        assert!(truncated.starts_with(&head_chars(diagnostic, 500)));
-        assert!(truncated.ends_with("Exit code: 101"));
-        assert!(truncated.chars().count() <= 1_000);
-        let unicode = format!("{} exited with code 101\n", "界".repeat(1_000));
-        let shortened = abbreviated_lines(&unicode);
-        assert_eq!(shortened.trim_end().chars().count(), 200);
-        assert!(shortened.starts_with("界"));
-        assert!(shortened.ends_with(" exited with code 101\n"));
-        assert!(
-            kept.lines().all(|line| line.chars().count() <= 200),
-            "{kept}"
-        );
     }
 
     #[test]

@@ -67,8 +67,7 @@ pub use process_lifetime::{
     RetireGrounds,
 };
 pub(crate) use review_push::{
-    arm_turn_end_successor, arm_turn_end_successor_now, resolve_producing_job_for_issue,
-    spawn_review_wave_unless_in_flight,
+    arm_turn_end_successor, arm_turn_end_successor_now, spawn_review_wave_unless_in_flight,
 };
 pub use review_push::{
     create_review_push_for_pr_open, evaluate_review_readiness, rearm_one_bounded_failed_review,
@@ -85,9 +84,8 @@ pub(crate) use stop::park_queue_boundary;
 pub(crate) use stop::suspend_owned_run_after_handoff_then;
 pub(crate) use stop::{displace_at_tool_boundary, Displacement};
 pub(crate) use stop::{
-    finalize_job_terminals, find_descendant_job_ids, kill_session_with_reason_launch_locked,
-    settle_live_turn, stop_session_with_confirmed_call_settlement, TurnSettlement,
-    OPERATOR_COMPACT_EXIT_REASON, PROVIDER_SILENCE_RECOVERY_EXIT_REASON,
+    find_descendant_job_ids, kill_session_with_reason_launch_locked, settle_live_turn,
+    TurnSettlement, OPERATOR_COMPACT_EXIT_REASON, PROVIDER_SILENCE_RECOVERY_EXIT_REASON,
     WATCHDOG_ARM_FAILED_EXIT_REASON,
 };
 pub use stop::{

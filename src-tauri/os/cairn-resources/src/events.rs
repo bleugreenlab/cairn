@@ -422,16 +422,20 @@ pub async fn list(
     project: Option<&str>,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> Result<String, String> {
-    let page = list_page(orch, project, params, limits).await?;
-    let mut out = page.body;
-    if page.more {
-        out.push_str(&format!(
-            "\nMore rows may follow: add `offset={}`.\n",
-            page.offset + page.shown
-        ));
+) -> String {
+    match list_page(orch, project, params, limits).await {
+        Ok(page) => {
+            let mut out = page.body;
+            if page.more {
+                out.push_str(&format!(
+                    "\nMore rows may follow: add `offset={}`.\n",
+                    page.offset + page.shown
+                ));
+            }
+            out
+        }
+        Err(error) => error,
     }
-    Ok(out)
 }
 
 /// One page of [`list`], counted in rows. The total is not counted: a `match=`
@@ -588,26 +592,26 @@ pub async fn member(
     project: Option<&str>,
     id: i64,
     params: &[QueryParam],
-) -> Result<String, String> {
+) -> String {
     let mut explain: Option<String> = None;
     for param in params {
         match param.key.as_str() {
             "explain" if explain.is_some() => {
-                return Err("Query parameter 'explain' must be specified once".to_string())
+                return "Query parameter 'explain' must be specified once".to_string()
             }
             "explain" => match cairn_uri::parse_uri(param.value.trim()) {
                 Some(resource) => explain = Some(resource.to_uri()),
                 None => {
-                    return Err(format!(
+                    return format!(
                         "Query parameter 'explain' must be a thread or node URI, got '{}'",
                         param.value
-                    ))
+                    )
                 }
             },
             other => {
-                return Err(format!(
+                return format!(
                     "Unsupported query parameter '{other}' for an event (accepted: explain)"
-                ))
+                )
             }
         }
     }
@@ -617,14 +621,14 @@ pub async fn member(
     };
     let row = match cairn_core::internal::storage::get_fact(&orch.db.local, id).await {
         Ok(Some(row)) => row,
-        Ok(None) => return Err(not_found()),
-        Err(error) => return Err(error.to_string()),
+        Ok(None) => return not_found(),
+        Err(error) => return error.to_string(),
     };
     if let Some(project) = project {
         match project_id_for_key(orch, project).await {
             Ok(project_id) if row.project_id.as_deref() == Some(project_id.as_str()) => {}
-            Ok(_) => return Err(not_found()),
-            Err(error) => return Err(error),
+            Ok(_) => return not_found(),
+            Err(error) => return error,
         }
     }
     let keys = project_keys(orch).await;
@@ -725,7 +729,7 @@ pub async fn member(
         Err(error) => out.push_str(&format!("\nReading event feedback failed: {error}\n")),
         _ => {}
     }
-    Ok(out)
+    out
 }
 
 /// Why this row did or did not wake the thread at `home`, clause by clause.
@@ -859,12 +863,11 @@ pub(crate) fn feedback_query(
                     FEEDBACK_OUTCOMES.join(", ")
                 ))
             }
-            "thread" => match cairn_uri::parse_uri(value)
-                .as_ref()
-                .and_then(cairn_uri::thread_root)
-            {
-                Some(_) => filter.thread = Some(cairn_uri::canonicalize_uri_identity(value)),
-                None => {
+            "thread" => match cairn_uri::parse_uri(value) {
+                Some(cairn_uri::CairnResource::Thread { path, .. }) if path.is_empty() => {
+                    filter.thread = Some(cairn_uri::canonicalize_uri_identity(value))
+                }
+                _ => {
                     return Err(format!(
                         "thread must be a thread URI such as cairn://p/PROJECT/THREAD for {FEEDBACK_URI}; got '{value}'"
                     ))
@@ -987,10 +990,10 @@ pub async fn render_feedback(
     project: &str,
     params: &[QueryParam],
     limits: cairn_core::internal::resource_support::paging::ReadLimits,
-) -> Result<String, String> {
+) -> String {
     feedback_page(orch, project, params, limits)
         .await
-        .map(|page| page.body)
+        .map_or_else(|error| error, |page| page.body)
 }
 
 /// One counted page of the label set, which the read view continues in rows.
@@ -1228,8 +1231,7 @@ mod tests {
             ]),
             ReadLimits::Paged,
         )
-        .await
-        .unwrap();
+        .await;
         let listed_ids: Vec<i64> = listed
             .lines()
             .filter_map(|line| line.strip_prefix("[#"))
@@ -1304,16 +1306,13 @@ mod tests {
             &params(&[("source", "thread_stream")]),
             ReadLimits::Paged,
         )
-        .await
-        .unwrap();
+        .await;
         assert!(listed.contains(&format!("[#{id}]")), "{listed}");
 
-        let page = member(&orch, Some("cairn"), id, &[]).await.unwrap();
+        let page = member(&orch, Some("cairn"), id, &[]).await;
         assert!(page.contains("\"threadUri\""), "{page}");
 
-        let history = super::super::routes::history(&orch, "followed-thread-stream", None)
-            .await
-            .unwrap();
+        let history = super::super::routes::history(&orch, "followed-thread-stream", None).await;
         assert!(history.contains("· fired · thread_stream ·"), "{history}");
     }
 }

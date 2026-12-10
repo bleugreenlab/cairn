@@ -1,4 +1,3 @@
-use crate::config::project_source_context::ConfigSourceKind;
 use crate::db_records::DbProject;
 use crate::error::CairnError;
 use crate::models::CreateProject;
@@ -26,98 +25,13 @@ pub struct StoreInit<'a> {
 /// - Creates `.cairn/config.yaml`.
 /// - Skips filesystem setup for remote project bookmarks.
 ///
-/// `device_id` is the installation identity a rollback's deletion records as
-/// the actor of the endorsements it releases.
 pub async fn create(
-    db: &LocalDb,
-    clock: &dyn Clock,
-    input: CreateProject,
-    projects_dir: Option<&Path>,
-    store_init: Option<StoreInit<'_>>,
-    device_id: &str,
-) -> Result<DbProject, CairnError> {
-    create_with_source(
-        db,
-        clock,
-        input,
-        projects_dir,
-        store_init,
-        NewConfigSource::InTree,
-        device_id,
-    )
-    .await
-}
-
-/// The effective default branch an in-tree project created at `checkout` is
-/// born with: the checkout's declared `defaultBranch`, else `fallback`, else
-/// `main`. Creation and the create mutation's pre-flight both answer it here,
-/// so a requested default is refused against the value the row would store.
-pub fn in_tree_creation_default(checkout: &Path, fallback: Option<&str>) -> String {
-    crate::config::project_settings::effective_default_branch(
-        Some(&crate::config::project_source::ProjectConfigSource::InTree { checkout }),
-        fallback,
-    )
-}
-
-/// Where a new project's configuration will live.
-#[derive(Clone, Copy)]
-enum NewConfigSource<'a> {
-    InTree,
-    Workspace {
-        home: &'a Path,
-        creator: &'a cairn_common::identity::PrincipalRef,
-    },
-}
-
-/// [`create`] for a project whose configuration lives in the workspace store
-/// at `<home>/project-config/<project-id>/` instead of its checkout's `.cairn/`.
-///
-/// The store is initialized with an empty commit authored by `creator`, the
-/// authenticated principal creating the project. No `.cairn/config.yaml` is
-/// written into the checkout, and none there is ever read, including for the
-/// initial default branch. A store failure rolls the row back; the store
-/// directory, if one was begun, is retained like every store.
-#[allow(clippy::too_many_arguments)]
-pub async fn create_with_workspace_config(
-    db: &LocalDb,
-    clock: &dyn Clock,
-    input: CreateProject,
-    projects_dir: Option<&Path>,
-    store_init: Option<StoreInit<'_>>,
-    home: &Path,
-    creator: &cairn_common::identity::PrincipalRef,
-    device_id: &str,
-) -> Result<DbProject, CairnError> {
-    if input.repo_path.is_empty() && projects_dir.is_none() {
-        return Err(CairnError::Internal(
-            "a workspace-configured project needs a checkout to populate code from".to_string(),
-        ));
-    }
-    create_with_source(
-        db,
-        clock,
-        input,
-        projects_dir,
-        store_init,
-        NewConfigSource::Workspace { home, creator },
-        device_id,
-    )
-    .await
-}
-
-async fn create_with_source(
     db: &LocalDb,
     clock: &dyn Clock,
     mut input: CreateProject,
     projects_dir: Option<&Path>,
     store_init: Option<StoreInit<'_>>,
-    source: NewConfigSource<'_>,
-    device_id: &str,
 ) -> Result<DbProject, CairnError> {
-    let source_kind = match source {
-        NewConfigSource::InTree => ConfigSourceKind::InTree,
-        NewConfigSource::Workspace { .. } => ConfigSourceKind::Workspace,
-    };
     input.key = cairn_uri::canonical_project(&input.key);
     if db
         .query_opt_text(
@@ -160,17 +74,12 @@ async fn create_with_source(
     // Establish that the row can be inserted before mutating a user-selected
     // folder. The default is part of that same insert, so creation cannot fail
     // later with a durable row left behind; it is the effective default, so a
-    // repository that declares one is mirrored from the first write. A
-    // Workspace project's store is born empty, so it declares none, and its
-    // checkout's `.cairn/` is never consulted.
-    let initial_default = if source_kind == ConfigSourceKind::InTree && !input.repo_path.is_empty()
-    {
-        in_tree_creation_default(Path::new(&input.repo_path), detected_branch.as_deref())
-    } else {
-        crate::config::project_settings::effective_default_branch(None, detected_branch.as_deref())
-    };
-    let db_project =
-        create_db_with_default_branch(db, clock, &input, &initial_default, source_kind).await?;
+    // repository that declares one is mirrored from the first write.
+    let initial_default = crate::config::project_settings::effective_default_branch(
+        (!input.repo_path.is_empty()).then(|| Path::new(&input.repo_path)),
+        detected_branch.as_deref(),
+    );
+    let db_project = create_db_with_default_branch(db, clock, &input, &initial_default).await?;
 
     if !input.repo_path.is_empty() {
         let repo_path = Path::new(&input.repo_path);
@@ -179,7 +88,7 @@ async fn create_with_source(
                 "project repository path does not exist: {}",
                 repo_path.display()
             ));
-            if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
+            if let Err(rollback_error) = delete_db(db, &db_project.id).await {
                 return Err(CairnError::Internal(format!(
                     "{error}; additionally failed to roll back project row: {rollback_error}"
                 )));
@@ -187,8 +96,8 @@ async fn create_with_source(
             return Err(error);
         }
 
-        if let Err(error) = ensure_project_repository(repo_path, source_kind) {
-            if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
+        if let Err(error) = ensure_project_repository(repo_path) {
+            if let Err(rollback_error) = delete_db(db, &db_project.id).await {
                 return Err(CairnError::Internal(format!(
                     "{error}; additionally failed to roll back project row: {rollback_error}"
                 )));
@@ -209,7 +118,7 @@ async fn create_with_source(
             .and_then(|result| result);
 
             if let Err(error) = store_result {
-                if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
+                if let Err(rollback_error) = delete_db(db, &db_project.id).await {
                     return Err(CairnError::Internal(format!(
                         "failed to initialize the Cairn-managed jj store for {}: {error}; additionally failed to roll back project row: {rollback_error}",
                         repo_path.display()
@@ -223,35 +132,6 @@ async fn create_with_source(
         }
     }
 
-    if let NewConfigSource::Workspace { home, creator } = source {
-        let home = home.to_path_buf();
-        let creator = creator.clone();
-        let project_id = db_project.id.clone();
-        let initialized = tokio::task::spawn_blocking(move || {
-            crate::config::project_config_store::ProjectConfigStore::initialize(
-                &home,
-                &project_id,
-                &creator,
-            )
-            .map(|_| ())
-        })
-        .await
-        .map_err(|error| format!("workspace config store initialization task failed: {error}"))
-        .and_then(|result| result);
-        if let Err(error) = initialized {
-            if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
-                return Err(CairnError::Internal(format!(
-                    "failed to initialize the workspace config store for project {}: {error}; additionally failed to roll back project row: {rollback_error}",
-                    db_project.key
-                )));
-            }
-            return Err(CairnError::Internal(format!(
-                "failed to initialize the workspace config store for project {}: {error}. The project row was rolled back",
-                db_project.key
-            )));
-        }
-    }
-
     // A project is born with its general thread and base camp, or not at all:
     // a usable project without base camp would have nowhere to deliver a
     // notice owed to all of its threads.
@@ -262,7 +142,7 @@ async fn create_with_source(
         Err(error) => Err(error),
     };
     if let Err(error) = born {
-        if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
+        if let Err(rollback_error) = delete_db(db, &db_project.id).await {
             return Err(CairnError::Internal(format!(
                 "failed to establish base camp for project {}: {error}; additionally failed to roll back project row: {rollback_error}",
                 db_project.key
@@ -297,7 +177,6 @@ async fn ensure_general_thread(db: &LocalDb, project_id: &str) -> Result<String,
     let created = crate::threads::crud::create(
         db,
         crate::models::CreateThread {
-            parent_thread_id: None,
             project_id: project_id.to_string(),
             name: Some(GENERAL_THREAD_NAME.to_string()),
             jurisdiction: None,
@@ -335,14 +214,7 @@ pub(crate) async fn reconcile_project_repositories(db: &LocalDb) {
         if !repo_path.exists() || repo_path.join(".git").exists() {
             continue;
         }
-        let source = match ConfigSourceKind::parse(&project.config_source) {
-            Ok(source) => source,
-            Err(e) => {
-                log::warn!("repository repair: skipping project {}: {e}", project.id);
-                continue;
-            }
-        };
-        match ensure_project_repository(repo_path, source) {
+        match ensure_project_repository(repo_path) {
             Ok(()) => log::info!(
                 "repository repair: initialized project {} at {}",
                 project.id,
@@ -443,20 +315,16 @@ fn is_disposable_execution_storage(canonical: &Path, config: &Path) -> bool {
             .any(|component| matches!(component, Component::Normal(name) if name == "build-slots"))
 }
 
-/// Make the selected folder a self-contained project repository with a usable
-/// HEAD. Only an in-tree project gets a default `.cairn/config.yaml`; a
-/// Workspace project's configuration lives in its store.
-fn ensure_project_repository(repo_path: &Path, source: ConfigSourceKind) -> Result<(), CairnError> {
+/// Make the selected folder a self-contained project repository with a usable HEAD.
+fn ensure_project_repository(repo_path: &Path) -> Result<(), CairnError> {
     if !repo_path.join(".git").exists() {
         // Inspect the selected root rather than rev-parse: a folder nested in a
         // parent repository is still its own Cairn project boundary.
         run_git(&["init", "-b", "main"], repo_path)?;
     }
 
-    if source == ConfigSourceKind::InTree {
-        crate::config::project_settings::create_default_project_config(repo_path)
-            .map_err(CairnError::Internal)?;
-    }
+    crate::config::project_settings::create_default_project_config(repo_path)
+        .map_err(CairnError::Internal)?;
     ensure_initial_commit(repo_path)
 }
 
@@ -618,7 +486,7 @@ pub async fn create_db(
     clock: &dyn Clock,
     input: &CreateProject,
 ) -> Result<DbProject, CairnError> {
-    create_db_with_default_branch(db, clock, input, "main", ConfigSourceKind::InTree).await
+    create_db_with_default_branch(db, clock, input, "main").await
 }
 
 async fn create_db_with_default_branch(
@@ -626,7 +494,6 @@ async fn create_db_with_default_branch(
     clock: &dyn Clock,
     input: &CreateProject,
     default_branch: &str,
-    config_source: ConfigSourceKind,
 ) -> Result<DbProject, CairnError> {
     let now = clock.now() as i32;
     let id = input.id.clone().unwrap_or_else(ids::mint_local);
@@ -650,9 +517,9 @@ async fn create_db_with_default_branch(
                 "INSERT INTO projects(
                     id, workspace_id, name, key, repo_path, repository_id, context, docs_enabled,
                     default_branch, next_issue_number, created_at, updated_at,
-                    is_workspace, config_source
+                    is_workspace
                  )
-                 VALUES (?1, 'default', ?2, ?3, ?4, ?5, '', 1, ?6, 1, ?7, ?8, 0, ?9)",
+                 VALUES (?1, 'default', ?2, ?3, ?4, ?5, '', 1, ?6, 1, ?7, ?8, 0)",
                 (
                     id.as_str(),
                     name.as_str(),
@@ -662,7 +529,6 @@ async fn create_db_with_default_branch(
                     default_branch.as_str(),
                     now,
                     now,
-                    config_source.as_str(),
                 ),
             )
             .await?;
@@ -730,7 +596,7 @@ fn projects_select(_db: &LocalDb, tail: &str) -> String {
         "SELECT id, workspace_id, name, key, repo_path, context, docs_enabled,
                 default_branch, next_issue_number, created_at, updated_at,
                 ci_commands, setup_commands, terminal_commands, config,
-                hidden, is_workspace, human_base_merge_policy, config_source
+                hidden, is_workspace, human_base_merge_policy
          FROM projects {tail}"
     )
 }
@@ -934,25 +800,8 @@ pub(crate) async fn reconcile_default_branches(orch: &crate::orchestrator::Orche
             continue;
         }
         let stored = project.default_branch.unwrap_or_default();
-        let context = match crate::config::project_source_context::ProjectSourceContext::load_in(
-            db,
-            &orch.config_dir,
-            &project.id,
-        )
-        .await
-        {
-            Ok(context) => context,
-            Err(e) => {
-                log::warn!(
-                    "default-branch backfill: skipping project {}: {e}",
-                    project.id
-                );
-                continue;
-            }
-        };
-        let declared =
-            crate::config::project_settings::load_project_settings_read_only(&context.source())
-                .default_branch;
+        let declared = crate::config::project_settings::load_project_settings_read_only(repo_path)
+            .default_branch;
         let target = match declared {
             Some(declared) => declared,
             None => {
@@ -1049,8 +898,7 @@ pub async fn set_hidden_db(db: &LocalDb, id: &str, hidden: bool) -> Result<(), C
     Ok(())
 }
 
-/// Returns whether endorsements were released; the caller settles after commit.
-pub async fn delete_db(db: &LocalDb, id: &str, device_id: &str) -> Result<bool, CairnError> {
+pub async fn delete_db(db: &LocalDb, id: &str) -> Result<(), CairnError> {
     let project_key = db
         .query_opt_text("SELECT key FROM projects WHERE id = ?1", (id.to_string(),))
         .await?
@@ -1058,9 +906,8 @@ pub async fn delete_db(db: &LocalDb, id: &str, device_id: &str) -> Result<bool, 
             entity: "project",
             id: id.to_string(),
         })?;
-    crate::projects::migrate::sweep_project_with_route(db, id, Some(&project_key), device_id)
-        .await
-        .map_err(CairnError::from)
+    crate::projects::migrate::sweep_project_with_route(db, id, Some(&project_key)).await?;
+    Ok(())
 }
 
 pub async fn repo_path(db: &LocalDb, id: &str) -> Result<Option<String>, CairnError> {
@@ -1090,7 +937,6 @@ fn db_project_from_row(row: &cairn_db::turso::Row) -> Result<DbProject, DbError>
         hidden: row.i64(15)? as i32,
         is_workspace: row.i64(16)? as i32,
         human_base_merge_policy: row.text(17)?,
-        config_source: row.text(18)?,
     })
 }
 
@@ -1132,76 +978,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_deletion_releases_target_and_cross_project_thread_endorsements() {
-        use crate::execution::placement::endorsement::{shares_of, support_for, Support};
-        let db = Arc::new(migrated_db().await);
-        db.execute_script(
-            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
-             VALUES('gone','default','Gone','gone','',1,1),('kept','default','Kept','kept','',1,1);
-             INSERT INTO threads(id,project_id,name,created_at,updated_at)
-             VALUES('gone-thread','gone','gone-thread',1,1),('kept-thread','kept','kept-thread',1,1);
-             INSERT INTO issues(id,project_id,number,title,created_at,updated_at)
-             VALUES('gone-issue','gone',1,'Gone',1,1),('kept-issue','kept',1,'Kept',1,1);
-             INSERT INTO issue_endorsements(issue_id,principal_key,reason,since)
-             VALUES('gone-issue','thread:kept-thread','target deleted',1),
-                   ('kept-issue','thread:kept-thread','survives',1),
-                   ('kept-issue','thread:gone-thread','pool deleted',1);"
-        ).await.unwrap();
-        let dbs = [db.clone()];
-        let before = shares_of(&dbs, "kept-thread").await.unwrap();
-        assert_eq!(before.len(), 2);
-        assert!(before.iter().all(|share| share.share == Support::share(2)));
-
-        // Invalid audit identity refuses the whole deletion, not just its history.
-        assert!(delete_db(&db, "gone", "").await.is_err());
-        assert!(get_db(&db, "gone").await.unwrap().is_some());
-        assert_eq!(
-            db.query_one(
-                "SELECT COUNT(*) FROM issue_endorsements WHERE ended_at IS NULL",
-                (),
-                |row| row.i64(0)
-            )
-            .await
-            .unwrap(),
-            3
-        );
-        assert!(delete_db(&db, "gone", "installation-delete").await.unwrap());
-        assert!(get_db(&db, "gone").await.unwrap().is_none());
-        assert!(shares_of(&dbs, "gone-thread").await.unwrap().is_empty());
-        let remaining = shares_of(&dbs, "kept-thread").await.unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].issue_id, "kept-issue");
-        assert_eq!(remaining[0].share, Support::share(1));
-        let supporters = support_for(&dbs, "kept-issue").await.unwrap();
-        assert_eq!(supporters.len(), 1);
-        assert_eq!(supporters[0].thread_id, "kept-thread");
-        assert_eq!(supporters[0].share, Support::share(1));
-        assert_eq!(db.query_one("SELECT COUNT(*) FROM issue_endorsements WHERE principal_key='thread:gone-thread' AND ended_at IS NULL", (), |row| row.i64(0)).await.unwrap(), 0);
-        let events = db.query_all(
-            "SELECT issue_id,cause,actor_json,appearance_json FROM issue_endorsement_events WHERE action='release' ORDER BY issue_id",
-            (), |row| Ok((row.text(0)?,row.text(1)?,row.text(2)?,row.text(3)?)),
-        ).await.unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!((&*events[0].0, &*events[0].1), ("gone-issue", "deleted"));
-        assert_eq!(
-            (&*events[1].0, &*events[1].1),
-            ("kept-issue", "thread_deleted")
-        );
-        for (_, _, actor, appearance) in events {
-            let authorship =
-                crate::issues::crud::decode_issue_authorship(Some(actor), Some(appearance))
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(
-                authorship.author,
-                cairn_common::identity::PrincipalRef::Machine {
-                    device_id: "installation-delete".into()
-                }
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn delete_releases_the_project_key_for_reuse() {
         let db = migrated_db().await;
         let input = |id: &str| CreateProject {
@@ -1211,11 +987,11 @@ mod tests {
             repo_path: String::new(),
         };
 
-        create(&db, &FixedClock, input("first"), None, None, "test-device")
+        create(&db, &FixedClock, input("first"), None, None)
             .await
             .unwrap();
-        delete_db(&db, "first", "test-device").await.unwrap();
-        let replacement = create(&db, &FixedClock, input("second"), None, None, "test-device")
+        delete_db(&db, "first").await.unwrap();
+        let replacement = create(&db, &FixedClock, input("second"), None, None)
             .await
             .unwrap();
 
@@ -1248,7 +1024,6 @@ mod tests {
                 jj_binary_path: &jj_binary_path,
                 config_dir: config_dir.path(),
             }),
-            "test-device",
         )
         .await
         .unwrap();
@@ -1270,7 +1045,6 @@ mod tests {
             },
             None,
             None,
-            "test-device",
         )
         .await
         .unwrap();
@@ -1305,7 +1079,6 @@ mod tests {
                 },
                 None,
                 None,
-                "test-device",
             )
             .await;
             if id == "first" {
@@ -1336,7 +1109,6 @@ mod tests {
             },
             None,
             None,
-            "test-device",
         )
         .await
         .unwrap();
@@ -1388,7 +1160,6 @@ mod tests {
             },
             None,
             None,
-            "test-device",
         )
         .await
         .unwrap();
@@ -1448,7 +1219,6 @@ mod tests {
             },
             None,
             None,
-            "test-device",
         )
         .await
         .unwrap();
@@ -1497,7 +1267,6 @@ mod tests {
             },
             None,
             None,
-            "test-device",
         )
         .await
         .unwrap();
@@ -1534,7 +1303,6 @@ mod tests {
             },
             None,
             None,
-            "test-device",
         )
         .await
         .unwrap();
@@ -1565,7 +1333,6 @@ mod tests {
             },
             None,
             None,
-            "test-device",
         )
         .await
         .unwrap_err();
@@ -1592,7 +1359,6 @@ mod tests {
             },
             None,
             None,
-            "test-device",
         )
         .await;
 
@@ -1633,7 +1399,6 @@ mod tests {
             },
             None,
             None,
-            "test-device",
         )
         .await;
 

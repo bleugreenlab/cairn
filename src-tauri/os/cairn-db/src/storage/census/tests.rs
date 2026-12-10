@@ -14,9 +14,7 @@ async fn private_db() -> (TempDir, LocalDb) {
 
 async fn bare_db() -> (TempDir, LocalDb) {
     let temp = tempdir().unwrap();
-    let db = LocalDb::open_unsynced_for_test(temp.path().join("bare.db"))
-        .await
-        .unwrap();
+    let db = LocalDb::open(temp.path().join("bare.db")).await.unwrap();
     (temp, db)
 }
 
@@ -441,7 +439,7 @@ async fn bounds_and_windows_seek_rather_than_scan() {
     let window = window_sql(&quoted, "1");
     let plan = query_plan(&db, &window).await;
     assert!(plan.contains("SEARCH"), "{window}: {plan}");
-    assert!(!crate::storage::plan_has_sort(&plan), "{window}: {plan}");
+    assert!(!plan.contains("SORT"), "{window}: {plan}");
     let program = program(&db, &window).await;
     assert!(
         program.iter().any(|(_, op, _)| op.starts_with("Seek")),
@@ -458,7 +456,7 @@ async fn history_event_pages_seek_the_run_sequence_index() {
     let sql = history_events_sql("1");
     let plan = query_plan(&db, &sql).await;
     assert!(plan.contains("idx_events_run_sequence"), "{plan}");
-    assert!(!crate::storage::plan_has_sort(&plan), "{plan}");
+    assert!(!plan.contains("SORT"), "{plan}");
 }
 
 async fn seed_project(db: &LocalDb) {

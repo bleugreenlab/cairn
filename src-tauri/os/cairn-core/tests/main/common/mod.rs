@@ -386,9 +386,7 @@ fn test_executor_advertisement(
             machine_services: Vec::new(),
             credential_floor_service_residents: false,
             resident_output_end: false,
-            terminal_command_hold: false,
             service_bounds: None,
-            fence_unavailable: None,
         },
         current_load: 0,
         node_scratches: pool.map(ExecutorPool::node_scratches).unwrap_or_default(),
@@ -801,7 +799,7 @@ async fn answer_batch(
 
 /// The lineage callback socket the in-process test executors serve, as the
 /// executor binary serves its own (`serve_callback_socket` in
-/// `cairn-exec-bin/src/main.rs`): a caller is attested to the batch item or
+/// `cairn-exec/src/main.rs`): a caller is attested to the batch item or
 /// resident process it descends from, and answered by the relay that owns that
 /// root, with no credential in its environment.
 ///
@@ -1620,19 +1618,11 @@ pub fn untrusted_refusal(kind: &str, name: &str, project: &str, path: &str) -> S
 }
 
 pub async fn read_resource(orch: &Orchestrator, uri: impl AsRef<str>) -> String {
-    read_resource_as_run(orch, uri, None).await
-}
-
-pub async fn read_resource_as_run(
-    orch: &Orchestrator,
-    uri: impl AsRef<str>,
-    run_id: Option<&str>,
-) -> String {
     let request = McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: String::new(),
-        run_id: run_id.map(str::to_string),
+        run_id: None,
         tool: "read_issue_resource".to_string(),
         payload: json!({ "uri": uri.as_ref() }),
         tool_use_id: None,

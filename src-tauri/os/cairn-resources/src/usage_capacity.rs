@@ -649,23 +649,21 @@ pub(crate) fn render(
 
 /// The read itself: the served fit (fitted once here when none is held yet),
 /// each window's current reading read now, and the workspace's accounts.
-pub(crate) async fn read_capacity(
-    orch: &Orchestrator,
-    query: &CapacityQuery,
-) -> Result<String, String> {
-    let fit = orch
-        .drain_fit()
-        .await
-        .map_err(|error| format!("Usage capacity is unavailable: {error}"))?;
-    let current = current_readings(&orch.db.local)
-        .await
-        .map(|readings| current_windows(&readings))
-        .map_err(|error| format!("Could not read the latest usage readings: {error}"))?;
+pub(crate) async fn read_capacity(orch: &Orchestrator, query: &CapacityQuery) -> String {
+    let fit = match orch.drain_fit().await {
+        Ok(fit) => fit,
+        Err(error) => return format!("Usage capacity is unavailable: {error}"),
+    };
+    let current = match current_readings(&orch.db.local).await {
+        Ok(readings) => current_windows(&readings),
+        Err(error) => return format!("Could not read the latest usage readings: {error}"),
+    };
     let now = chrono::Utc::now().timestamp();
-    let accounts = sorted_accounts(orch, &ModelScope::workspace())
-        .map(|accounts| live_accounts(&accounts, now))
-        .map_err(|error| format!("Could not read accounts: {error}"))?;
-    Ok(render(query, &fit, &current, &accounts, now))
+    let accounts = match sorted_accounts(orch, &ModelScope::workspace()) {
+        Ok(accounts) => live_accounts(&accounts, now),
+        Err(error) => return format!("Could not read accounts: {error}"),
+    };
+    render(query, &fit, &current, &accounts, now)
 }
 
 #[cfg(test)]

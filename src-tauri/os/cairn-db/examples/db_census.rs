@@ -70,7 +70,7 @@ const MAX_SPANS: i64 = 200_000;
 /// The production fold threshold (`db_maintenance::FOLD_THRESHOLD_BYTES`).
 const FOLD_BYTES: u64 = 16 * 1024 * 1024;
 /// Issue statuses after which an issue's executions are resolved history.
-const RESOLVED_ISSUE: &[&str] = &["merged", "closed", "done", "complete", "failed"];
+const RESOLVED_ISSUE: &[&str] = &["merged", "closed", "complete", "failed"];
 /// Resolution-age windows (days) the hot-window projection is reported for.
 const WINDOWS: &[i64] = &[7, 14, 30, 60, 90];
 
@@ -694,14 +694,6 @@ async fn history(path: &str, as_of: i64) -> Res<Json> {
     let embeddings = per_key(&conn, "turn_embeddings", "job_id", &embed_payload).await?;
     let sky_payload = payload_of(&conn, "session_skyline_cache").await?;
     let skyline = per_key(&conn, "session_skyline_cache", "session_id", &sky_payload).await?;
-    let sky_chunk_payload = payload_of(&conn, "session_skyline_cache_chunks").await?;
-    let skyline_chunks = per_key(
-        &conn,
-        "session_skyline_cache_chunks",
-        "session_id",
-        &sky_chunk_payload,
-    )
-    .await?;
     eprintln!("derived scanned at {:.1}s", started.elapsed().as_secs_f64());
     for (run, (_, bytes)) in tools {
         per_run.entry(run).or_default().derived_bytes += bytes;
@@ -719,7 +711,7 @@ async fn history(path: &str, as_of: i64) -> Res<Json> {
     for (job, (_, bytes)) in embeddings {
         *per_job.entry(job).or_default() += bytes;
     }
-    for (session, (_, bytes)) in skyline.into_iter().chain(skyline_chunks) {
+    for (session, (_, bytes)) in skyline {
         let job = session_job.get(&session).cloned().unwrap_or_default();
         *per_job.entry(job).or_default() += bytes;
     }

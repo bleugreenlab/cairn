@@ -324,65 +324,6 @@ async fn a_regenerable_conflict_lands_the_branch_side_and_one_batch_regenerates_
     h.prepare(PreparationPurpose::OwnerMerge).await.unwrap();
 }
 
-/// The `landing:` section of the repository's own `.cairn/config.yaml`: from
-/// its key to the next top-level key.
-fn repository_landing_section() -> String {
-    let config = include_str!("../../../../../../.cairn/config.yaml");
-    let mut lines = config.lines().skip_while(|line| *line != "landing:");
-    let mut section = format!(
-        "{}\n",
-        lines.next().expect("the repository declares landing")
-    );
-    for line in lines {
-        if !line.is_empty() && !line.starts_with(' ') && !line.starts_with('#') {
-            break;
-        }
-        section.push_str(line);
-        section.push('\n');
-    }
-    section
-}
-
-/// The repository's own rule: when a branch and main both move a lockfile,
-/// the third-party inventory's fingerprint is the replay's only conflict. It
-/// lands the branch's bytes and one batch regenerates them, under the
-/// third-party-notices lane, instead of stopping for the owner.
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(jj)]
-async fn the_repositorys_third_party_outputs_regenerate_instead_of_conflicting() {
-    const INVENTORY: &str = "web/src/pages/docs/third-party-inventory.json";
-    let h = harness_or_skip!("regenerate-third-party.db");
-    std::fs::create_dir_all(h.main_ws.join(".cairn")).unwrap();
-    std::fs::create_dir_all(h.main_ws.join("web/src/pages/docs")).unwrap();
-    h.advance_main(".cairn/config.yaml", &repository_landing_section());
-    h.advance_main(INVENTORY, "{\"fingerprint\": \"main's lockfiles\"}\n");
-    std::fs::create_dir_all(h.branch_ws.join("web/src/pages/docs")).unwrap();
-    h.commit(
-        &h.branch_ws,
-        BRANCH,
-        INVENTORY,
-        "{\"fingerprint\": \"the branch's lockfiles\"}\n",
-    );
-    let fake = Fake::install(&h, None, vec![Plan::Pass("{\"fingerprint\": \"both\"}\n")]);
-
-    let prepared = h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
-    assert!(prepared.advanced, "the replay lands rather than stopping");
-    let row = settled(&h).await;
-    assert_eq!(row.state, regenerate::SUCCEEDED, "{row:?}");
-    assert_eq!(fake.runs(), 1);
-    assert!(
-        row.rule.regenerate.ends_with("bun run third-party-notices"),
-        "{:?}",
-        row.rule
-    );
-    assert_eq!(row.rule.check, "bun run third-party-notices --check");
-    assert_eq!(row.rule.lane.as_deref(), Some("third-party-notices"));
-    assert_eq!(
-        show(&h, &h.tip(BRANCH), INVENTORY),
-        "{\"fingerprint\": \"both\"}"
-    );
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_conflict_outside_the_globs_is_a_conflict_as_before() {
@@ -844,43 +785,4 @@ async fn a_restart_resumes_a_regeneration_whose_batch_died_with_it() {
     assert_eq!(row.state, regenerate::SUCCEEDED, "{row:?}");
     assert_eq!(fake.runs(), 1);
     assert_eq!(show(&h, &h.tip(BRANCH), "out.gen"), "recovered");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(jj)]
-async fn failed_lane_lines_reads_impact_at_base_commit() {
-    use super::preparation::tests::JOB;
-    let h = harness_or_skip!("regenerate-impact-base.db");
-    std::fs::create_dir_all(h.main_ws.join(".cairn")).unwrap();
-    h.advance_main(
-        ".cairn/config.yaml",
-        "checks:\n  generated:\n    command: verify\n    impact: ['*.gen']\n",
-    );
-    let head = h.commit(&h.branch_ws, BRANCH, "out.gen", "taken\n");
-    let id = orphan(&h, &head).await;
-    let failure = serde_json::to_string(&regenerate::RegenerationFailure {
-        command: "derive".into(),
-        exit: Some(3),
-        output_tail: String::new(),
-        reason: None,
-    })
-    .unwrap();
-    h.db.execute(
-        "UPDATE branch_regenerations SET state = 'failed', failure_json = ?2 WHERE id = ?1",
-        cairn_db::turso::params![id, failure],
-    )
-    .await
-    .unwrap();
-    std::fs::create_dir_all(h.repo.join(".cairn")).unwrap();
-    std::fs::write(
-        h.repo.join(".cairn/config.yaml"),
-        "checks:\n  generated:\n    command: verify\n    impact: ['unrelated/**']\n",
-    )
-    .unwrap();
-    let lines = regenerate::failed_lane_lines(&h.orch, JOB, &["generated".into()]).await;
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(
-        lines[0].starts_with("`generated` is red, and "),
-        "{lines:?}"
-    );
 }

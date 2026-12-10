@@ -4,7 +4,6 @@
 //! it onto the node-family resource that answers for it.
 
 use super::common::{lookup_project_by_key, read_resource};
-use super::thread_seed::{render_root_children, ChildSelection};
 use cairn_core::internal::execution::jobs::liveness::WorkObserver;
 use cairn_db::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
@@ -12,18 +11,20 @@ use cairn_db::turso::params;
 pub(super) async fn resolve_thread_id(
     db: &LocalDb,
     project_key: &str,
-    home: &cairn_uri::ThreadHome,
+    name: &str,
 ) -> Result<Option<String>, String> {
     let project_key = project_key.to_string();
-    let home = home.clone();
-    db.read(move |conn| {
-        let (project_key, home) = (project_key.clone(), home.clone());
-        Box::pin(async move {
-            cairn_db::lineage::thread_id_for_home_conn(conn, &project_key, &home).await
+    let name = name.to_string();
+    db.read(move |conn| Box::pin(async move {
+        let mut rows = conn.query(
+            "SELECT t.id FROM threads t JOIN projects p ON p.id = t.project_id WHERE LOWER(p.key) = LOWER(?1) AND t.name = ?2 LIMIT 1",
+            params![project_key, name],
+        ).await?;
+        Ok(match rows.next().await? {
+            Some(row) => Some(row.get::<String>(0)?),
+            None => None,
         })
-    })
-    .await
-    .map_err(|error| format!("Failed to resolve thread: {error}"))
+    })).await.map_err(|error| format!("Failed to resolve thread: {error}"))
 }
 
 /// A thread's queue is a filtered slice, never a second classification.
@@ -31,19 +32,20 @@ pub(crate) async fn read_thread_queue(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     db: &LocalDb,
     project_key: &str,
-    home: &cairn_uri::ThreadHome,
-) -> Result<String, String> {
-    let thread = home.path();
-    let id = resolve_thread_id(db, project_key, home)
-        .await?
-        .ok_or_else(|| format!("Thread '{thread}' not found"))?;
+    thread: &str,
+) -> String {
+    let id = match resolve_thread_id(db, project_key, thread).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return format!("Thread '{thread}' not found"),
+        Err(error) => return error,
+    };
     match super::queue::view(orch).await {
         Ok(mut view) => {
             view.items
                 .retain(|row| row.item.thread_id.as_deref() == Some(id.as_str()));
-            Ok(super::queue::render(&view))
+            super::queue::render(&view)
         }
-        Err(error) => Err(format!("Could not read {thread}'s queue: {error}")),
+        Err(error) => format!("Could not read {thread}'s queue: {error}"),
     }
 }
 
@@ -90,50 +92,37 @@ pub(super) async fn resolve_migrated_thread_uri(
     Ok(Some((mapped, canonical)))
 }
 
-pub(super) async fn read_project_threads(
-    db: &LocalDb,
-    project_key: &str,
-) -> Result<String, String> {
+pub(super) async fn read_project_threads(db: &LocalDb, project_key: &str) -> String {
     let project_key = project_key.to_owned();
     read_resource(db, move |conn| {
         Box::pin(async move {
             let project_key = project_key.as_str();
             let project = match lookup_project_by_key(conn, project_key).await {
                 Ok(v) => v,
-                Err(e) => return Err(e),
+                Err(e) => return Ok(e),
             };
             // Active only. This collection is what an agent reads to find the threads it
             // can address, so a closed thread must not appear in it — while its own
             // canonical URI keeps resolving, transcript and children intact, so it can be
             // read and reopened.
-            // A child thread is listed under its parent, indented (tenet 1510),
-            // so the order is each parent followed by its children.
-            let mut rows = match conn.query("SELECT t.name, t.jurisdiction, t.status, t.attention, t.updated_at, parent.name
-                 FROM threads t LEFT JOIN threads parent ON parent.id = t.parent_thread_id
-                 WHERE t.project_id = ?1 AND t.status = 'active'
-                   AND (parent.id IS NULL OR parent.status = 'active')
-                 ORDER BY COALESCE(parent.name, t.name), parent.name IS NOT NULL, t.name", params![project.project_id.as_str()]).await {
-                Ok(v) => v, Err(e) => return Err(format!("Failed to load project threads: {e}"))
+            let mut rows = match conn.query("SELECT name, jurisdiction, status, attention, updated_at FROM threads WHERE project_id = ?1 AND status = 'active' ORDER BY name", params![project.project_id.as_str()]).await {
+                Ok(v) => v, Err(e) => return Ok(format!("Failed to load project threads: {e}"))
             };
             let mut out = format!("# Threads — {}\n\n", project.project_key);
             let mut count = 0;
-            while let Some(row) = rows.next().await.map_err(|error| format!("Failed to load project threads: {error}"))? {
-                let (Ok(name), Ok(jurisdiction), Ok(status), Ok(attention), Ok(updated_at), Ok(parent)) = (
+            while let Ok(Some(row)) = rows.next().await {
+                let (Ok(name), Ok(jurisdiction), Ok(status), Ok(attention), Ok(updated_at)) = (
                     row.text(0),
                     row.opt_text(1),
                     row.text(2),
                     row.text(3),
                     row.i64(4),
-                    row.opt_text(5),
                 ) else {
                     continue;
                 };
                 count += 1;
                 let last_activity = cairn_core::internal::clock::age(updated_at);
-                let indent = if parent.is_some() { "  " } else { "" };
-                let home = cairn_db::lineage::thread_home(name, parent);
-                let uri = cairn_uri::build_thread_uri(&project.project_key, &home);
-                out.push_str(&format!("{indent}- [{}]({uri})\n{indent}  {}Status: {status}. Attention: {attention}. Last activity: {last_activity}.\n", home.path(), jurisdiction.map(|v| format!("Jurisdiction: {v}. ")).unwrap_or_default()));
+                out.push_str(&format!("- [{name}](cairn://p/{}/{name})\n  {}Status: {status}. Attention: {attention}. Last activity: {last_activity}.\n", project.project_key, jurisdiction.map(|v| format!("Jurisdiction: {v}. ")).unwrap_or_default()));
             }
             if count == 0 {
                 out.push_str("No threads.\n");
@@ -142,27 +131,7 @@ pub(super) async fn read_project_threads(
         })
     })
     .await
-}
-
-/// A top-level thread's child threads: the Child threads section, and how to
-/// create one when there are none.
-pub(super) async fn read_thread_children(
-    db: &LocalDb,
-    project_key: &str,
-    home: &cairn_uri::ThreadHome,
-) -> Result<String, String> {
-    let uri = cairn_uri::build_thread_uri(project_key, home);
-    let id = resolve_thread_id(db, project_key, home)
-        .await?
-        .ok_or_else(|| format!("Thread {uri} not found"))?;
-    let section = super::child_threads::section(db, &id).await;
-    Ok(if section.is_empty() {
-        format!(
-            "# Child threads — {uri}\n\nNo child threads. Create one by appending {{name, jurisdiction, definition?, model?}} here: write({{changes:[{{target:\"{uri}/threads\",mode:\"append\",payload:{{name:\"latency\",jurisdiction:\"...\"}}}}]}}). A child works inside this thread's charter and reports to it; it has no children of its own.\n"
-        )
-    } else {
-        format!("# Child threads — {uri}\n{section}")
-    })
+    .unwrap_or_else(|error| error)
 }
 
 /// What appending to a thread does to its session, said where a caller decides
@@ -185,41 +154,28 @@ fn thread_delivery_semantics(status: &str) -> &'static str {
 ///
 pub(super) async fn read_thread(
     db: &LocalDb,
-    dbs: &[std::sync::Arc<LocalDb>],
     project_key: &str,
-    home: &cairn_uri::ThreadHome,
+    name: &str,
     path: &[String],
-    selection: ChildSelection,
-    observer: &WorkObserver,
-) -> Result<String, String> {
+    _observer: &WorkObserver,
+) -> String {
     let project_key = project_key.to_owned();
-    let home = home.clone();
+    let name = name.to_owned();
     let path = path.to_vec();
-    // The header is read on one connection; the census below takes its own
-    // pooled reads, so it must not run while this one is held.
-    let header = read_resource(db, move |conn| {
+    read_resource(db, move |conn| {
             Box::pin(async move {
             let project_key = project_key.as_str();
-            let name = home.path();
             let name = name.as_str();
             let path = path.as_slice();
             let project = match lookup_project_by_key(conn, project_key).await {
                 Ok(v) => v,
-                Err(e) => return Err(e),
+                Err(e) => return Ok(e),
             };
-            let thread_id = cairn_db::lineage::thread_id_for_home_in_project_conn(
-                conn,
-                project.project_id.as_str(),
-                &home,
-            )
-            .await
-            .map_err(|e| format!("Failed to load thread: {e}"))?
-            .unwrap_or_default();
-            let mut rows = match conn.query("SELECT id, jurisdiction, status, attention, definition FROM threads WHERE id = ?1", params![thread_id.as_str()]).await {
-                Ok(v) => v, Err(e) => return Err(format!("Failed to load thread: {e}"))
+            let mut rows = match conn.query("SELECT id, jurisdiction, status, attention, definition FROM threads WHERE project_id = ?1 AND name = ?2 LIMIT 1", params![project.project_id.as_str(), name]).await {
+                Ok(v) => v, Err(e) => return Ok(format!("Failed to load thread: {e}"))
             };
             let Some(row) = rows.next().await.ok().flatten() else {
-                return Err(format!("Thread '{}' not found in {}", name, project.project_key));
+                return Ok(format!("Thread '{}' not found in {}", name, project.project_key));
             };
             let (Ok(id), Ok(jurisdiction), Ok(status), Ok(attention), Ok(definition)) = (
                 row.text(0),
@@ -228,7 +184,7 @@ pub(super) async fn read_thread(
                 row.text(3),
                 row.opt_text(4),
             ) else {
-                return Err("Failed to decode thread".into());
+                return Ok("Failed to decode thread".into());
             };
             let mut jobs = match conn
                 .query(
@@ -243,7 +199,7 @@ pub(super) async fn read_thread(
                 .await
             {
                 Ok(v) => v,
-                Err(e) => return Err(format!("Failed to load thread session: {e}")),
+                Err(e) => return Ok(format!("Failed to load thread session: {e}")),
             };
             let session = jobs
                 .next()
@@ -255,10 +211,10 @@ pub(super) async fn read_thread(
             // by `cairn_uri::delegate_thread_descendant` before dispatch reached here, so anything
             // still arriving with a path is a shape nothing answers for.
             if !path.is_empty() {
-                return Err(format!(
+                return Ok(format!(
                     "Unknown thread session resource '{}'. Read {} for the thread overview.",
                     path.join("/"),
-                    cairn_uri::build_thread_uri(&project.project_key, &home)
+                    cairn_uri::build_thread_uri(&project.project_key, name)
                 ));
             }
             let canonical = format!("cairn://p/{}/{}", project.project_key, name);
@@ -279,11 +235,13 @@ pub(super) async fn read_thread(
             out.push_str(&format!(
                 "- [intent]({canonical}/db/intent/1) · [journal]({canonical}/db/journal)\n"
             ));
-            let read_through =
-                match cairn_core::threads::headlines::reporting_cursor_conn(conn, &id).await {
-                    Ok(reader) => reader.read_through_line(chrono::Utc::now().timestamp()),
-                    Err(error) => format!("How far its reader has read is unknown: {error}"),
-                };
+            let read_through = match cairn_core::threads::headlines::cursor_conn(conn, &id).await {
+                Ok(cursor) => cairn_core::threads::headlines::read_through_line(
+                    cursor.as_ref(),
+                    chrono::Utc::now().timestamp(),
+                ),
+                Err(error) => format!("How far the operator has read is unknown: {error}"),
+            };
             out.push_str(&format!(
                 "- [headlines]({canonical}/db/headlines) · {read_through}\n"
             ));
@@ -297,44 +255,56 @@ pub(super) async fn read_thread(
                 None => out.push_str("- Live session: not started\n"),
             }
             out.push_str(&format!("\n{}\n", thread_delivery_semantics(&status)));
-            Ok(Ok((out, id, canonical)))
+            let mut children = match conn
+                .query(
+                    "SELECT i.id, i.number, i.title, i.status
+                       FROM issues i WHERE i.parent_thread_id = ?1 ORDER BY i.number",
+                    params![id.as_str()],
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(_) => return Ok(out),
+            };
+            let mut listed = Vec::new();
+            while let Ok(Some(row)) = children.next().await {
+                let (Ok(issue_id), Ok(number), Ok(title), Ok(status)) =
+                    (row.text(0), row.i64(1), row.text(2), row.text(3))
+                else {
+                    continue;
+                };
+                listed.push((issue_id, number, title, status));
+            }
+            drop(children);
+            out.push_str("\n## Children\n\n");
+            for (issue_id, number, title, status) in &listed {
+                let failed_line = if status == "failed" {
+                    match cairn_attention::delivery::issue_failure_conn(conn, issue_id)
+                        .await
+                        .ok()
+                        .flatten()
+                    {
+                        Some(failure) => format!(
+                            " · Failed: {} — `{}`", failure.reason, failure.node_uri
+                        ),
+                        None => " · Failed".to_string(),
+                    }
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "- [{number} — {title}](cairn://p/{}/{number}) · {status}{failed_line}\n",
+                    project.project_key
+                ));
+            }
+            if listed.is_empty() {
+                out.push_str("None.\n");
+            }
+            Ok(out)
         })
     })
     .await
-    .and_then(|header| header);
-    let (mut out, id, canonical) = header?;
-    out.push_str(&super::child_threads::section(db, &id).await);
-    let shares =
-        cairn_core::internal::execution::placement::endorsement::shares_of(dbs, &id).await?;
-    if !shares.is_empty() {
-        out.push_str("\n## endorses\n\n");
-        for share in shares {
-            let issue = cairn_uri::build_issue_uri(&share.project_key, share.issue_number);
-            out.push_str(&format!(
-                "- {issue} · {} · {} · {}",
-                share.title,
-                share.share.display_share(),
-                cairn_core::internal::clock::age(share.since)
-            ));
-            if !share.reason.is_empty() {
-                out.push_str(&format!(" · {}", share.reason));
-            }
-            out.push('\n');
-        }
-        out.push('\n');
-    }
-    out.push_str(
-        &render_root_children(
-            db,
-            &id,
-            &canonical,
-            selection,
-            observer,
-            chrono::Utc::now().timestamp(),
-        )
-        .await,
-    );
-    Ok(out)
+    .unwrap_or_else(|error| error)
 }
 
 #[cfg(test)]
@@ -357,173 +327,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn endorsement_reply_reads_and_queue_agree_as_shares_change() {
-        use cairn_core::internal::db::DbState;
-        use cairn_core::internal::mcp::types::McpCallbackRequest;
-        use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::SearchIndex;
-        use std::sync::Arc;
-
-        async fn endorse(orch: &Orchestrator, id: &str, value: bool, reason: &str) -> String {
-            let issue = cairn_core::issues::crud::get(&orch.db.local, id)
-                .await
-                .unwrap()
-                .unwrap();
-            cairn_core::issues::endorsement::set(
-                orch,
-                &McpCallbackRequest {
-                    run_id: Some("r-support".into()),
-                    ..Default::default()
-                },
-                &issue,
-                Some(value),
-                Some(reason),
-            )
-            .await
-            .unwrap()
-        }
-
-        let temp = tempfile::tempdir().unwrap();
-        let db = Arc::new(fixture().await);
-        db.execute_script(
-            "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
-             VALUES ('i-other', 'p-threads', 13, 'Other issue', 'active', 4, 4),
-                    ('i-third', 'p-threads', 14, 'Third issue', 'active', 4, 4);
-             INSERT INTO threads (id, project_id, name, created_at, updated_at)
-             VALUES ('t-support', 'p-threads', 'supporter', 1, 1);
-             INSERT INTO jobs (id, thread_id, project_id, node_name, agent_config_id, status, created_at, updated_at, uri_segment)
-             VALUES ('j-support', 't-support', 'p-threads', 'thread', 'thread', 'running', 1, 1, 'thread');
-             INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at)
-             VALUES ('r-support', 'p-threads', 'j-support', 'live', 1, 1);
-             INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
-             VALUES ('e-child', 'recipe-default', 'i-child', 'p-threads', 'running', 1, 1);",
-        ).await.unwrap();
-        let search = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
-        let orch = OrchestratorBuilder::new(
-            Arc::new(DbState::new(db.clone(), search)),
-            Arc::new(TestServicesBuilder::new().build()),
-            temp.path().join("config"),
-            Arc::new(crate::ResourcesHost),
-        )
-        .build();
-        let dbs = orch.db.all_dbs().await;
-        endorse(&orch, "i-child", true, "unblocks storage").await;
-        for (id, value, reason, share, active, name) in [
-            ("i-child", true, "unblocks storage", "1", 1, "supporter"),
-            ("i-other", true, "shared foundation", "1/2", 2, "supporter"),
-            ("i-third", true, "third reason", "1/3", 3, "supporter"),
-            ("i-third", false, "", "1/2", 2, "renamed"),
-        ] {
-            if name == "renamed" {
-                db.execute_script("UPDATE threads SET name='renamed' WHERE id='t-support'")
-                    .await
-                    .unwrap();
-            }
-            let reply = endorse(&orch, id, value, reason).await;
-            assert!(reply.contains(share) && reply.contains(name), "{reply}");
-            let thread = read_thread(
-                &db,
-                &dbs,
-                "thr",
-                &cairn_uri::ThreadHome::top(name),
-                &[],
-                ChildSelection::Live,
-                &WorkObserver::nothing(),
-            )
-            .await
-            .unwrap();
-            let endorses = thread
-                .split("## endorses\n\n")
-                .nth(1)
-                .expect(&thread)
-                .split("\n\n")
-                .next()
-                .unwrap();
-            assert_eq!(endorses.lines().count(), active, "{thread}");
-            for (number, title, reason) in [
-                (12, "Child issue", "unblocks storage"),
-                (13, "Other issue", "shared foundation"),
-            ] {
-                let issue = crate::issue::read_issue(&db, &db, &dbs, "thr", number)
-                    .await
-                    .unwrap();
-                if active == 1 && number == 13 {
-                    assert!(!issue.contains("## endorsed by"), "{issue}");
-                    continue;
-                }
-                assert!(
-                    issue.contains(&format!(
-                        "## endorsed by\n\n- cairn://p/thr/{name} · {share}\n"
-                    )),
-                    "{issue}"
-                );
-                let since = db.query_one(
-                    "SELECT since FROM issue_endorsements WHERE issue_id=(SELECT id FROM issues WHERE number=?1)",
-                    (number,), |row| row.i64(0),
-                ).await.unwrap();
-                let since = cairn_core::internal::clock::age(since);
-                assert!(
-                    endorses.contains(&format!(
-                        "- cairn://p/thr/{number} · {title} · {share} · {since} · {reason}"
-                    )),
-                    "{thread}"
-                );
-                if number == 12 {
-                    assert!(
-                        issue.find("## family").unwrap() < issue.find("## endorsed by").unwrap()
-                    );
-                }
-            }
-            assert_eq!(endorses.matches(&format!(" · {share} · ")).count(), active);
-            let third = crate::issue::read_issue(&db, &db, &dbs, "thr", 14)
-                .await
-                .unwrap();
-            assert_eq!(third.contains("## endorsed by"), active == 3, "{third}");
-            let stored = db
-                .query_one(
-                    "SELECT support FROM run_queue WHERE execution_id='e-child'",
-                    (),
-                    |row| row.text(0),
-                )
-                .await
-                .unwrap();
-            assert_eq!(stored, if share == "1" { "1/1" } else { share });
-            let queue = crate::queue::view(&orch).await.unwrap();
-            let row = queue
-                .items
-                .iter()
-                .find(|row| row.item.execution_id == "e-child")
-                .expect("queued execution");
-            assert_eq!(row.endorsed_by, vec![name.to_string()]);
-            assert!(crate::queue::render(&queue).contains(&format!("endorsed by {name}")));
-        }
-        endorse(&orch, "i-child", false, "").await;
-        endorse(&orch, "i-other", false, "").await;
-        let issue = crate::issue::read_issue(&db, &db, &dbs, "thr", 12)
-            .await
-            .unwrap();
-        let thread = read_thread(
-            &db,
-            &dbs,
-            "thr",
-            &cairn_uri::ThreadHome::top("renamed"),
-            &[],
-            ChildSelection::Live,
-            &WorkObserver::nothing(),
-        )
-        .await
-        .unwrap();
-        assert!(!issue.contains("## endorsed by"), "{issue}");
-        assert!(!thread.contains("## endorses"), "{thread}");
-        let queue = crate::queue::view(&orch).await.unwrap();
-        assert!(queue.items.iter().all(|row| row.endorsed_by.is_empty()));
-    }
-
-    #[tokio::test]
     async fn collection_and_overview_render_first_class_thread_fields() {
         let db = fixture().await;
-        let collection = read_project_threads(&db, "thr").await.unwrap();
+        let collection = read_project_threads(&db, "thr").await;
         assert!(collection.contains("Jurisdiction: Own architecture decisions"));
     }
 
@@ -543,163 +349,19 @@ mod tests {
         .await
         .unwrap();
 
-        let collection = read_project_threads(&db, "thr").await.unwrap();
+        let collection = read_project_threads(&db, "thr").await;
         assert!(collection.contains("[design-review](cairn://p/thr/design-review)"));
         assert!(
             !collection.contains("retired-topic"),
             "a closed thread is not offered as somewhere to address: {collection}"
         );
 
-        let overview = read_thread(
-            &db,
-            &[],
-            "thr",
-            &cairn_uri::ThreadHome::top("retired-topic"),
-            &[],
-            ChildSelection::Live,
-            &WorkObserver::nothing(),
-        )
-        .await
-        .unwrap();
+        let overview =
+            read_thread(&db, "thr", "retired-topic", &[], &WorkObserver::nothing()).await;
         assert!(
-            overview.contains("- `cairn://p/thr/44` **backlog** · Still open child\n"),
+            overview.contains("[44 — Still open child](cairn://p/thr/44)"),
             "closing routes attention, it does not disown children: {overview}"
         );
-    }
-
-    /// A thread's wakes name only the children that can still wake it, in the
-    /// thread's own words, and point at an address that really lists the rest.
-    #[tokio::test]
-    async fn thread_wakes_count_resolved_children_at_an_address_that_lists_them() {
-        let db = fixture().await;
-        db.execute_script(
-            "INSERT INTO issues (id, project_id, number, title, description, status, progress, attention, priority, parent_thread_id, created_at, updated_at)
-             VALUES ('i-waiting', 'p-threads', 13, 'Waiting child', '', 'waiting', 'waiting', 'none', 0, 't-design', 4, 4),
-                    ('i-merged', 'p-threads', 14, 'Merged child', '', 'merged', 'merged', 'none', 0, 't-design', 4, 4),
-                    ('i-closed', 'p-threads', 15, 'Closed child', '', 'closed', 'closed', 'none', 0, 't-design', 4, 4),
-                    ('i-done', 'p-threads', 16, 'Done child', '', 'done', 'done', 'none', 0, 't-design', 4, 4);",
-        )
-        .await
-        .unwrap();
-        cairn_core::threads::ensure_thread_session(&db, "t-design")
-            .await
-            .unwrap();
-
-        let wakes = super::super::node::read_node_wakes(&db, "thr", 0, 0, "design-review")
-            .await
-            .unwrap();
-
-        assert!(
-            wakes.contains("This thread parents these children")
-                && !wakes.contains("coordinator execution"),
-            "a thread is not a parent issue and has no coordinator execution: {wakes}"
-        );
-        assert!(wakes.contains("- `cairn://p/thr/12` backlog\n"), "{wakes}");
-        assert!(wakes.contains("- `cairn://p/thr/13` waiting\n"), "{wakes}");
-        for resolved in ["cairn://p/thr/14", "cairn://p/thr/15", "cairn://p/thr/16"] {
-            assert!(!wakes.contains(resolved), "{wakes}");
-        }
-        let marker = "3 resolved children are not listed; they no longer wake you. All of them: `";
-        let start = wakes.find(marker).expect("one count line") + marker.len();
-        let address = &wakes[start..start + wakes[start..].find('`').unwrap()];
-        assert_eq!(address, "cairn://p/thr/design-review?children=resolved");
-
-        let overview = read_root(&db, address).await;
-        for listed in ["cairn://p/thr/14", "cairn://p/thr/15", "cairn://p/thr/16"] {
-            assert!(
-                overview.contains(listed),
-                "the printed address lists every resolved child: {overview}"
-            );
-        }
-    }
-
-    /// Read a thread root at a printed address, honouring its `children` key.
-    async fn read_root(db: &LocalDb, address: &str) -> String {
-        let (path, query) = address.split_once('?').unwrap_or((address, ""));
-        let children = query
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("children="));
-        let name = path.rsplit('/').next().unwrap();
-        read_thread(
-            db,
-            &[],
-            "thr",
-            &cairn_uri::ThreadHome::top(name),
-            &[],
-            ChildSelection::from_query(children).unwrap(),
-            &WorkObserver::nothing(),
-        )
-        .await
-        .unwrap()
-    }
-
-    /// The root is a jumping-off point: live children are listed, the many
-    /// resolved ones are one count line, and the address on that line lists
-    /// exactly the resolved ones.
-    #[tokio::test]
-    async fn the_root_lists_live_children_and_folds_resolved_ones_behind_a_count() {
-        let db = fixture().await;
-        let mut rows = vec![
-            "('i-waiting', 'p-threads', 13, 'Waiting child', '', 'waiting', 'waiting', 'none', 0, 't-design', 4, 4)".to_string(),
-            "('i-failed', 'p-threads', 14, 'Failed child', '', 'failed', 'failed', 'none', 0, 't-design', 4, 4)".to_string(),
-        ];
-        for (offset, status) in ["merged", "closed", "done"]
-            .iter()
-            .cycle()
-            .take(12)
-            .enumerate()
-        {
-            let number = 100 + offset;
-            rows.push(format!(
-                "('i-resolved-{number}', 'p-threads', {number}, 'Resolved {number}', '', '{status}', '{status}', 'none', 0, 't-design', 4, 4)"
-            ));
-        }
-        db.execute_script(format!(
-            "INSERT INTO issues (id, project_id, number, title, description, status, progress, attention, priority, parent_thread_id, created_at, updated_at) VALUES {};",
-            rows.join(",\n")
-        ))
-        .await
-        .unwrap();
-
-        let root = read_root(&db, "cairn://p/thr/design-review").await;
-        let children = &root[root.find("## Children").expect("a children section")..];
-        for live in [
-            "`cairn://p/thr/12` **backlog**",
-            "`cairn://p/thr/13` **waiting**",
-            "`cairn://p/thr/14` **failed**",
-        ] {
-            assert!(children.contains(live), "{root}");
-        }
-        for number in 100..112 {
-            assert!(
-                !children.contains(&format!("`cairn://p/thr/{number}`")),
-                "no resolved child is listed by default: {root}"
-            );
-        }
-        let marker = "_12 resolved children (merged, closed or done) → `";
-        let start = children.find(marker).expect("one count line") + marker.len();
-        let address = &children[start..start + children[start..].find('`').unwrap()];
-        assert_eq!(address, "cairn://p/thr/design-review?children=resolved");
-        assert!(
-            children.find("cairn://p/thr/14").unwrap() < children.find(marker).unwrap(),
-            "live children come before the count: {root}"
-        );
-
-        let resolved = read_root(&db, address).await;
-        for number in 100..112 {
-            assert!(
-                resolved.contains(&format!("`cairn://p/thr/{number}`")),
-                "{resolved}"
-            );
-        }
-        for live in [
-            "cairn://p/thr/12`",
-            "cairn://p/thr/13`",
-            "cairn://p/thr/14`",
-        ] {
-            assert!(!resolved.contains(live), "{resolved}");
-        }
-        assert!(ChildSelection::from_query(Some("everything")).is_err());
     }
 
     #[tokio::test]
@@ -804,12 +466,8 @@ mod tests {
         assert_eq!(job_count(&db).await, 0);
 
         for body in [
-            super::super::node::read_node_wakes(&db, "thr", 0, 0, "design-review")
-                .await
-                .unwrap(),
-            super::super::node::read_job_todos(&db, "thr", 0, 0, "design-review", None)
-                .await
-                .unwrap(),
+            super::super::node::read_node_wakes(&db, "thr", 0, 0, "design-review").await,
+            super::super::node::read_job_todos(&db, "thr", 0, 0, "design-review", None).await,
             super::super::node::read_node_tasks(
                 &db,
                 "thr",
@@ -819,8 +477,7 @@ mod tests {
                 None,
                 &Default::default(),
             )
-            .await
-            .unwrap(),
+            .await,
         ] {
             assert!(body.contains("has no session yet"), "{body}");
             assert!(body.contains("cairn://p/thr/design-review"), "{body}");
@@ -869,8 +526,7 @@ mod tests {
             Some(50),
             0,
         )
-        .await
-        .unwrap();
+        .await;
         assert!(
             collection.contains("cairn://p/thr/design-review/chat?offset=0&limit=3"),
             "the range is derived from the thread's live chat URI, not persisted: {collection}"
@@ -884,8 +540,7 @@ mod tests {
             &job_id,
             1,
         )
-        .await
-        .unwrap();
+        .await;
         assert!(
             member.contains("Settled the initial layout question."),
             "{member}"

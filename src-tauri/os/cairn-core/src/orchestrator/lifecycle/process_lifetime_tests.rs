@@ -12,7 +12,7 @@ async fn fixture(
     job_status: &str,
 ) -> Orchestrator {
     let db = migrated_test_db(name).await;
-    db.execute_batch(&format!(
+    db.execute_script(format!(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO jobs (id, project_id, status, current_session_id, created_at, updated_at)
            VALUES ('job', 'project', '{job_status}', 'session', 1, 1);
@@ -112,7 +112,7 @@ fn owner_rows(owner: &str) -> &'static str {
 async fn seed_yield(orch: &Orchestrator, owner: &str) {
     orch.db
         .local
-        .execute_batch(&format!(
+        .execute_script(format!(
             "PRAGMA foreign_keys = OFF; {YIELDED_TURN} {} PRAGMA foreign_keys = ON;",
             owner_rows(owner)
         ))

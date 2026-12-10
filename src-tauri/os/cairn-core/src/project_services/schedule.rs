@@ -276,10 +276,8 @@ pub(crate) async fn scheduled_services(
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "SELECT DISTINCT s.owner_thread, s.service, t.name, parent.name
-                     FROM service_schedules s
+                    "SELECT DISTINCT s.owner_thread, s.service, t.name FROM service_schedules s
                      LEFT JOIN threads t ON t.id = s.owner_thread
-                     LEFT JOIN threads parent ON parent.id = t.parent_thread_id
                      WHERE s.project_id = ?1
                      ORDER BY s.owner_thread, s.service",
                     params![project_id.as_str()],
@@ -288,13 +286,9 @@ pub(crate) async fn scheduled_services(
             let mut out = Vec::new();
             while let Some(row) = rows.next().await? {
                 let (owner, service, name) = (row.text(0)?, row.text(1)?, row.opt_text(2)?);
-                let parent = row.opt_text(3)?;
                 let owner = match (owner.is_empty(), name) {
                     (true, _) => ServiceOwner::Project,
-                    (false, Some(name)) => ServiceOwner::Thread {
-                        id: owner,
-                        home: cairn_db::lineage::thread_home(name, parent),
-                    },
+                    (false, Some(name)) => ServiceOwner::Thread { id: owner, name },
                     (false, None) => continue,
                 };
                 out.push((owner, service));

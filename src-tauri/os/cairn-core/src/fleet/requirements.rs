@@ -120,42 +120,17 @@ impl Fleet {
         }
     }
 
-    /// Selected configuration requirements plus learned capabilities, for
-    /// eligibility before a request exists. The checkout is only the code
-    /// population root. This is the set preparation stamps on each request.
+    /// A project's placement requirements for a caller asking the eligibility
+    /// question before a request exists: what its checkout at `project_path`
+    /// declares, with the capabilities this runner learned it needs, which is
+    /// the set preparation stamps on its requests. So the machines a check
+    /// lane's scopes, occupancy and wait count are the ones it can be placed on.
     pub(crate) fn project_requirements_at(
         &self,
-        db: &crate::storage::LocalDb,
-        home: &Path,
         project_id: &str,
         project_path: &Path,
     ) -> ProjectPlacementRequirements {
-        let mut requirements =
-            crate::config::project_source_context::ProjectSourceContext::load_in_blocking(
-                db, home, project_id,
-            )
-            .map(|context| declared_project_requirements_at(&context.source(), project_path))
-            .unwrap_or_default();
-        requirements
-            .capabilities
-            .extend(self.learned_requirements.capabilities(project_id));
-        requirements.capabilities.sort();
-        requirements.capabilities.dedup();
-        requirements
-    }
-
-    /// Placement from the same effective preparation sealed with a check.
-    pub(crate) fn project_requirements_with_policy(
-        &self,
-        project_id: &str,
-        policy: &crate::config::project_settings::ExecutionProjectPolicy,
-        project_path: &Path,
-    ) -> ProjectPlacementRequirements {
-        let mut requirements = cairn_common::toolchain_requirements::project_placement_requirements(
-            &policy.setup_commands,
-            &policy.requires,
-            project_path,
-        );
+        let mut requirements = declared_project_requirements_at(project_path);
         requirements
             .capabilities
             .extend(self.learned_requirements.capabilities(project_id));
@@ -985,10 +960,7 @@ pub(super) fn nested_sandbox_preference(
         .collect()
 }
 
-/// The nested-Seatbelt fact as a refusal inventory states it: the state, not
-/// the probe's detail. On a Mac under the credential floor that detail lists
-/// every Cairn home and credential file the floor covers, which belongs on the
-/// machine's own page (cairn://executors/<name>), not in every refusal.
+/// The nested-Seatbelt fact as a refusal inventory states it.
 pub(super) fn nested_sandbox_summary(evidence: &SandboxCapabilityEvidence) -> String {
     let state = if evidence.nested_sandbox_write_context.is_none() {
         "unverified (measured from the executor's own process, which no check lane runs in; refused until the executor updates)"
@@ -998,11 +970,12 @@ pub(super) fn nested_sandbox_summary(evidence: &SandboxCapabilityEvidence) -> St
         "unavailable"
     };
     format!(
-        "CAIRN_SANDBOXED={}, check-lane nested Seatbelt write={state}",
+        "CAIRN_SANDBOXED={}, check-lane nested Seatbelt write={state} ({})",
         if evidence.cairn_sandboxed_marker {
             "set"
         } else {
             "unset"
         },
+        evidence.nested_sandbox_write_detail
     )
 }

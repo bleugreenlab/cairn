@@ -1,4 +1,3 @@
-use super::logical_snapshot::LogicalSnapshot;
 use super::types::{
     build_failure, mode_name, AppliedChange, ChangeFailure, CommitReport, IndexedChange,
     IndexedFailure, IndexedResult, TargetHash,
@@ -8,10 +7,10 @@ use crate::mcp::diff::PatchEnvelopeFileChange;
 use crate::mcp::file_targets::{
     did_you_mean_block, normalize_change_target, resolve_change_target, resolve_logical_file_target,
 };
-use crate::mcp::text_match;
 use crate::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use crate::orchestrator::Orchestrator;
 use crate::storage::RowExt;
+use cairn_config::library::LibraryRoots;
 use cairn_db::turso::params;
 use cairn_vcs::PublicationIdentity;
 use serde::Deserialize;
@@ -150,17 +149,11 @@ pub(super) fn apply_logical_file_batch(
     request: &McpCallbackRequest,
     changes: &[IndexedChange<'_>],
     allow_escape: bool,
-    snapshot: &LogicalSnapshot,
-    effects: &ItemFileEffects,
+    snapshot: &std::collections::HashMap<String, Option<String>>,
 ) -> IndexedResult<FileBatchSuccess> {
     let worktree = std::path::Path::new(&request.cwd);
-    let (prepared, summaries) = prepare_file_changes_with_snapshot(
-        worktree,
-        changes,
-        allow_escape,
-        snapshot.clone(),
-        effects,
-    )?;
+    let (prepared, summaries) =
+        prepare_file_changes_with_snapshot(worktree, changes, allow_escape, snapshot.clone())?;
     apply_prepared_logical(changes, &prepared, &summaries, snapshot)
 }
 
@@ -168,7 +161,7 @@ pub(super) fn apply_prepared_logical(
     changes: &[IndexedChange<'_>],
     prepared: &[PreparedChange],
     summaries: &[String],
-    snapshot: &LogicalSnapshot,
+    snapshot: &std::collections::HashMap<String, Option<String>>,
 ) -> IndexedResult<FileBatchSuccess> {
     let mut affected_paths = Vec::new();
     let mut recorded_changes = Vec::new();
@@ -206,10 +199,8 @@ pub(super) fn apply_prepared_logical(
                         )
                     })?;
                 } else {
-                    let (additions, deletions) = changed_line_counts(
-                        snapshot_text(snapshot, target_uri),
-                        std::str::from_utf8(content).ok(),
-                    );
+                    let before = snapshot.get(target_uri).and_then(|value| value.as_deref());
+                    let (additions, deletions) = changed_line_counts(before, Some(content));
                     affected_paths.push(repo_path.clone());
                     recorded_changes.push(RecordFileChange {
                         path: repo_path.clone(),
@@ -219,7 +210,7 @@ pub(super) fn apply_prepared_logical(
                     });
                     logical_mutations.push(cairn_vcs::LogicalTreeMutation {
                         path: repo_path.clone(),
-                        content: Some(content.clone()),
+                        content: Some(content.as_bytes().to_vec()),
                     });
                 }
             }
@@ -249,8 +240,8 @@ pub(super) fn apply_prepared_logical(
                         })?;
                     }
                 } else {
-                    let (additions, deletions) =
-                        changed_line_counts(snapshot_text(snapshot, target_uri), None);
+                    let before = snapshot.get(target_uri).and_then(|value| value.as_deref());
+                    let (additions, deletions) = changed_line_counts(before, None);
                     affected_paths.push(repo_path.clone());
                     recorded_changes.push(RecordFileChange {
                         path: repo_path.clone(),
@@ -266,68 +257,27 @@ pub(super) fn apply_prepared_logical(
             }
         }
     }
-    let applied = summarize_prepared_changes(changes, prepared, summaries, false);
+    let applied = prepared
+        .iter()
+        .zip(summaries)
+        .map(|(prepared_change, summary)| {
+            let change = &changes[prepared_change.change_pos()];
+            AppliedChange {
+                index: change.index,
+                target: prepared_change.target_uri().to_string(),
+                mode: mode_name(change.item.mode).to_string(),
+                kind: "file".to_string(),
+                summary: summary.clone(),
+                data: None,
+            }
+        })
+        .collect();
     Ok(FileBatchSuccess {
         applied,
         affected_paths,
         recorded_changes,
         logical_mutations,
     })
-}
-
-/// Line statistics are display-only: a binary side counts as no lines, as in
-/// [`reverted_file_changes`].
-fn snapshot_text<'a>(snapshot: &'a LogicalSnapshot, target: &str) -> Option<&'a str> {
-    snapshot
-        .get(target)
-        .and_then(Option::as_deref)
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-}
-
-/// Keep a lowered resource's multi-file effects under its original receipt.
-/// Ordinary file envelopes continue to report each affected file independently.
-pub(super) fn summarize_prepared_changes(
-    changes: &[IndexedChange<'_>],
-    prepared: &[PreparedChange],
-    summaries: &[String],
-    preview: bool,
-) -> Vec<AppliedChange> {
-    let mut applied: Vec<AppliedChange> = Vec::new();
-    let mut grouped = std::collections::BTreeMap::<usize, usize>::new();
-    for (prepared_change, summary) in prepared.iter().zip(summaries) {
-        let change = &changes[prepared_change.change_pos()];
-        let payload = change.item.payload.as_ref();
-        let marked = payload.is_some_and(|payload| payload.get(RESOURCE_EFFECTS_MARKER).is_some());
-        let summary = if preview {
-            format!("Would apply {summary}")
-        } else {
-            summary.clone()
-        };
-        if marked {
-            if let Some(position) = grouped.get(&change.index) {
-                applied[*position].summary.push_str("; ");
-                applied[*position].summary.push_str(&summary);
-                continue;
-            }
-            grouped.insert(change.index, applied.len());
-        }
-        let origin = super::types::resource_origin(change.item);
-        let mode = origin.map(|origin| origin.1);
-        let origin = origin.map(|origin| origin.0);
-        applied.push(AppliedChange {
-            index: change.index,
-            target: origin
-                .unwrap_or_else(|| prepared_change.target_uri())
-                .to_string(),
-            mode: mode
-                .unwrap_or_else(|| mode_name(change.item.mode))
-                .to_string(),
-            kind: if origin.is_some() { "resource" } else { "file" }.to_string(),
-            summary,
-            data: None,
-        });
-    }
-    applied
 }
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
@@ -359,8 +309,9 @@ async fn get_agent_commit_prefix_async(
                 let mut rows = conn
                     .query(
                         "
-                        SELECT j.agent_config_id, j.project_id
+                        SELECT j.agent_config_id, j.project_id, p.repo_path
                         FROM jobs j
+                        JOIN projects p ON j.project_id = p.id
                         WHERE j.id = ?1
                         LIMIT 1
                         ",
@@ -370,19 +321,21 @@ async fn get_agent_commit_prefix_async(
 
                 rows.next()
                     .await?
-                    .map(|row| Ok((row.opt_text(0)?, row.text(1)?)))
+                    .map(|row| Ok((row.opt_text(0)?, row.text(1)?, row.text(2)?)))
                     .transpose()
             })
         })
         .await
         .map_err(|e| e.to_string())?;
 
-    let Some((Some(agent_id), project_id)) = job_data else {
+    let Some((Some(agent_id), _project_id, repo_path)) = job_data else {
         return Ok(String::new());
     };
 
-    let roots = orch.library_roots_async(Some(&project_id)).await?;
-    match config_agents::get_agent(&roots, &agent_id) {
+    match config_agents::get_agent(
+        &LibraryRoots::at(&orch.config_dir, Some(std::path::Path::new(&repo_path))),
+        &agent_id,
+    ) {
         Ok(Some(agent)) => Ok(format!("[{}] ", agent.name)),
         _ => Ok(String::new()),
     }
@@ -638,7 +591,7 @@ pub(super) enum PreparedChange {
         target_uri: String,
         repo_path: String,
         full_path: std::path::PathBuf,
-        content: Vec<u8>,
+        content: String,
         /// Whether this is a new file (didn't exist before this batch).
         is_new: bool,
         /// Whether the resolved path is outside the worktree (a fence-approved
@@ -675,18 +628,6 @@ impl PreparedChange {
 
 pub(super) type PreparedFileChanges = (Vec<PreparedChange>, Vec<String>);
 
-/// File effects a resource planner already prepared, keyed by the original
-/// caller item index. An item with effects is never reinterpreted from its
-/// carrier's payload; the carrier only names its paths for authorization,
-/// hashing and snapshot loading.
-pub(super) type ItemFileEffects =
-    std::collections::BTreeMap<usize, Vec<crate::resource_support::values::ResourceFileMutation>>;
-
-/// Payload key a resource planner sets on each carrier it lowers. Its carrier
-/// envelope holds placeholder bytes, so a marked item is only ever published
-/// through its prepared effects; any presence of the key counts.
-const RESOURCE_EFFECTS_MARKER: &str = "_resource_effects";
-
 pub(super) struct FileBatchSuccess {
     pub(super) applied: Vec<AppliedChange>,
     pub(super) affected_paths: Vec<String>,
@@ -715,47 +656,26 @@ pub(super) struct RecordFileChange {
     pub(super) deletions: i32,
 }
 
-/// Add to a file patch's old_string miss that an earlier item of the same
-/// write edited the text away, when old_string is in the file as it stood at
-/// the write's start. A non-atomic write prepares each item against the text
-/// its predecessors left, so only the caller holding the write's starting
-/// snapshot can tell.
-pub(super) fn note_text_edited_away(
-    batch: &[IndexedChange<'_>],
-    batch_start: &LogicalSnapshot,
-    allow_escape: bool,
-    failure: &mut IndexedFailure,
-) {
-    if !failure.failure.error.starts_with(text_match::NOT_FOUND) {
-        return;
-    }
-    let Some(change) = batch
-        .iter()
-        .find(|change| change.index == failure.failure.index)
-    else {
-        return;
-    };
-    let Some(old) = change
-        .item
-        .payload
-        .as_ref()
-        .and_then(|payload| payload.get("old_string"))
-        .and_then(|old| old.as_str())
-    else {
-        return;
-    };
-    if crate::mcp::wildcard::parse_wildcard(old).is_some() {
-        return;
-    }
-    let old = crate::mcp::wildcard::unescape_literal(old);
-    let Ok(target) = normalize_change_target(&change.item.target, allow_escape) else {
-        return;
-    };
-    if snapshot_text(batch_start, &target).is_some_and(|text| text.contains(old.as_str())) {
-        failure.failure.error.push_str(
-            "\nold_string is in the file as it stood before this write: an earlier change in the same write edited it away.",
+/// Build a helpful message when a literal (non-wildcard) `old_string` is not
+/// found. Detects a malformed/unescaped wildcard marker and suggests collapsing
+/// a shared-prefix/suffix edit with `~~*~~`.
+pub(crate) fn literal_not_found_diagnostic(old: &str, new: &str) -> String {
+    let mut msg = String::from("old_string not found; make sure the text matches exactly.");
+
+    // A tilde run that isn't a valid `~~*~~` marker is almost always a typo.
+    if old.contains("~~") && !old.contains(crate::mcp::wildcard::WILDCARD_TOKEN) {
+        msg.push_str(
+            "\nThat `~~` looks like a wildcard marker — use `~~*~~` to punch a hole between two anchors, or escape a literal with `\\~~*~~`.",
         );
+    } else if let Some((prefix, suffix)) = shared_affixes(old, new) {
+        msg.push_str(&format!(
+            "\nold_string and new_string share a head (`{}`) and tail (`{}`) — you can collapse the differing middle with `~~*~~`, keeping just the shared head and tail as anchors.",
+            truncate_for_hint(prefix),
+            truncate_for_hint(suffix),
+        ));
     }
+
+    msg
 }
 
 const MAX_AMBIGUOUS_MATCH_EXCERPTS: usize = 10;
@@ -979,6 +899,63 @@ fn diagnostic_line_excerpt(
     DiagnosticLineExcerpt { text, focus_marker }
 }
 
+/// Shorten a hint fragment so diagnostics stay readable.
+fn truncate_for_hint(s: &str) -> String {
+    const MAX: usize = 40;
+    let first_line = s.lines().next().unwrap_or("");
+    if first_line.chars().count() > MAX {
+        let truncated: String = first_line.chars().take(MAX).collect();
+        format!("{truncated}…")
+    } else if first_line.len() < s.len() {
+        format!("{first_line}…")
+    } else {
+        first_line.to_string()
+    }
+}
+
+/// If `old` and `new` share a nontrivial common prefix and suffix with a
+/// differing middle, return the shared prefix and suffix (a replace-the-middle
+/// edit that a wildcard could express more robustly).
+fn shared_affixes<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> {
+    if old == new {
+        return None;
+    }
+
+    // Common prefix (char-aligned).
+    let mut prefix_end = 0;
+    for (a, b) in old.char_indices().zip(new.char_indices()) {
+        let ((oi, oc), (_, nc)) = (a, b);
+        if oc != nc {
+            break;
+        }
+        prefix_end = oi + oc.len_utf8();
+    }
+
+    // Common suffix (char-aligned), not overlapping the prefix on either side.
+    let mut suffix_len = 0;
+    let old_rest = &old[prefix_end..];
+    let new_rest = &new[prefix_end..];
+    for (oc, nc) in old_rest.chars().rev().zip(new_rest.chars().rev()) {
+        if oc != nc {
+            break;
+        }
+        suffix_len += oc.len_utf8();
+    }
+
+    let prefix = &old[..prefix_end];
+    let suffix = &old[old.len() - suffix_len..];
+
+    // Require a meaningful shared head and tail, and an actually-differing middle.
+    let nontrivial = prefix.trim().len() >= 4 && suffix.trim().len() >= 4;
+    let differing_middle =
+        prefix_end < old.len() - suffix_len || prefix_end < new.len() - suffix_len;
+    if nontrivial && differing_middle {
+        Some((prefix, suffix))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 pub(super) fn hash_file_target(
     worktree: &std::path::Path,
@@ -1020,17 +997,14 @@ fn read_in_flight_or_disk(
     worktree: &std::path::Path,
     normalized_target: &str,
     full_path: &std::path::Path,
-    in_flight: &LogicalSnapshot,
+    in_flight: &std::collections::HashMap<String, Option<String>>,
     change: &IndexedChange<'_>,
     item: &ChangeItem,
     outside_logical_namespace: bool,
 ) -> IndexedResult<String> {
     if let Some(content) = in_flight.get(normalized_target) {
-        return match content {
-            Some(bytes) => super::logical_snapshot::decode_text(normalized_target, bytes)
-                .map(str::to_owned)
-                .map_err(|error| build_failure(change.index, item, error)),
-            None => Err(build_failure(
+        return content.clone().ok_or_else(|| {
+            build_failure(
                 change.index,
                 item,
                 format!(
@@ -1041,8 +1015,8 @@ fn read_in_flight_or_disk(
                         String::new()
                     }
                 ),
-            )),
-        };
+            )
+        });
     }
 
     if !outside_logical_namespace || !full_path.exists() {
@@ -1080,7 +1054,7 @@ fn envelope_path_to_target(path: &str) -> String {
 fn in_flight_is_new(
     full_path: &std::path::Path,
     normalized_target: &str,
-    in_flight: &LogicalSnapshot,
+    in_flight: &std::collections::HashMap<String, Option<String>>,
     outside_logical_namespace: bool,
 ) -> bool {
     match in_flight.get(normalized_target) {
@@ -1110,7 +1084,7 @@ fn resolve_mutation_target(
 }
 
 struct PreparedSinks<'a> {
-    in_flight: &'a mut LogicalSnapshot,
+    in_flight: &'a mut std::collections::HashMap<String, Option<String>>,
     prepared: &'a mut Vec<PreparedChange>,
     summaries: &'a mut Vec<String>,
 }
@@ -1166,7 +1140,6 @@ fn prepare_unified_patch_change(
         )?;
     match envelope_change {
         PatchEnvelopeFileChange::Add { content, .. } => {
-            let content = content.into_bytes();
             let is_new = in_flight_is_new(
                 &full_path,
                 &normalized_target,
@@ -1197,15 +1170,13 @@ fn prepare_unified_patch_change(
                 ctx.item,
                 outside_worktree,
             )?;
-            let patched = crate::mcp::diff::apply_unified_diff(&content, &diff)
-                .map_err(|e| {
-                    build_failure(
-                        ctx.change.index,
-                        ctx.item,
-                        format!("Failed to apply diff: {e}"),
-                    )
-                })?
-                .into_bytes();
+            let patched = crate::mcp::diff::apply_unified_diff(&content, &diff).map_err(|e| {
+                build_failure(
+                    ctx.change.index,
+                    ctx.item,
+                    format!("Failed to apply diff: {e}"),
+                )
+            })?;
             sinks
                 .in_flight
                 .insert(normalized_target.clone(), Some(patched.clone()));
@@ -1236,111 +1207,11 @@ fn prepare_unified_patch_change(
     Ok(())
 }
 
-/// Lower one item's planner-prepared effects. Each effect's `before` is the
-/// in-flight view the planner saw immediately before this item; any drift
-/// refuses the item rather than overwriting what changed since.
-fn prepare_item_effects(
-    change_pos: usize,
-    change: &IndexedChange<'_>,
-    mutations: &[crate::resource_support::values::ResourceFileMutation],
-    sinks: &mut PreparedSinks<'_>,
-) -> IndexedResult<()> {
-    // Authorization, the fence, snapshot loading and preview hashing all read
-    // the carrier's envelope paths; the effects may write exactly those.
-    let refuse = |error: String| build_failure(change.index, change.item, error);
-    let patch = change
-        .item
-        .payload
-        .as_ref()
-        .and_then(|payload| payload.get("patch"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| refuse("resource file carrier has no envelope".to_string()))?;
-    let mut authorized = std::collections::BTreeSet::new();
-    for section in crate::mcp::diff::parse_patch_envelope(patch).map_err(refuse)? {
-        let path = match section {
-            PatchEnvelopeFileChange::Add { path, .. }
-            | PatchEnvelopeFileChange::Update { path, .. }
-            | PatchEnvelopeFileChange::Delete { path } => path,
-        };
-        authorized.insert(
-            resolve_logical_file_target(&envelope_path_to_target(&path))
-                .map_err(refuse)?
-                .relative_path,
-        );
-    }
-    let mut effected = std::collections::BTreeSet::new();
-    for mutation in mutations {
-        let path = resolve_logical_file_target(&format!("file:{}", mutation.path))
-            .map_err(refuse)?
-            .relative_path;
-        if !effected.insert(path.clone()) {
-            return Err(refuse(format!("resource effects name 'file:{path}' twice")));
-        }
-    }
-    if authorized != effected {
-        return Err(refuse(
-            "resource effects do not match the paths their carrier authorizes".to_string(),
-        ));
-    }
-    for mutation in mutations {
-        let repo_path = resolve_logical_file_target(&format!("file:{}", mutation.path))
-            .map_err(|e| {
-                build_failure(
-                    change.index,
-                    change.item,
-                    format!("Invalid file target: {e}"),
-                )
-            })?
-            .relative_path;
-        let target_uri = format!("file:{repo_path}");
-        let current = sinks.in_flight.get(&target_uri).and_then(Option::as_ref);
-        if current != mutation.before.as_ref() {
-            return Err(build_failure(
-                change.index,
-                change.item,
-                format!("'{target_uri}' changed after this item was planned; plan it again against the current files"),
-            ));
-        }
-        let is_new = current.is_none();
-        sinks
-            .in_flight
-            .insert(target_uri.clone(), mutation.after.clone());
-        let full_path = std::path::PathBuf::from(&repo_path);
-        match &mutation.after {
-            Some(content) => {
-                sinks.prepared.push(PreparedChange::Write {
-                    change_pos,
-                    target_uri: target_uri.clone(),
-                    repo_path,
-                    full_path,
-                    content: content.clone(),
-                    is_new,
-                    outside_worktree: false,
-                });
-                let marker = if is_new { "+" } else { "~" };
-                sinks.summaries.push(format!("{marker}{target_uri}"));
-            }
-            None => {
-                sinks.prepared.push(PreparedChange::Delete {
-                    change_pos,
-                    target_uri: target_uri.clone(),
-                    repo_path,
-                    full_path,
-                    outside_worktree: false,
-                });
-                sinks.summaries.push(format!("-{target_uri}"));
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn prepare_file_changes_with_snapshot(
     worktree: &std::path::Path,
     changes: &[IndexedChange<'_>],
     allow_escape: bool,
-    snapshot: LogicalSnapshot,
-    effects: &ItemFileEffects,
+    snapshot: std::collections::HashMap<String, Option<String>>,
 ) -> IndexedResult<PreparedFileChanges> {
     let mut in_flight = snapshot.clone();
     let mut prepared: Vec<PreparedChange> = Vec::with_capacity(changes.len());
@@ -1348,36 +1219,6 @@ pub(super) fn prepare_file_changes_with_snapshot(
 
     for (change_pos, change) in changes.iter().enumerate() {
         let item = change.item;
-        let marked = item
-            .payload
-            .as_ref()
-            .is_some_and(|payload| payload.get(RESOURCE_EFFECTS_MARKER).is_some());
-        match (marked, effects.get(&change.index)) {
-            (true, Some(mutations)) => {
-                let mut sinks = PreparedSinks {
-                    in_flight: &mut in_flight,
-                    prepared: &mut prepared,
-                    summaries: &mut summaries,
-                };
-                prepare_item_effects(change_pos, change, mutations, &mut sinks)?;
-                continue;
-            }
-            (true, None) => {
-                return Err(build_failure(
-                    change.index,
-                    item,
-                    "resource file carrier reached the file interpreter without its prepared effects; nothing was applied",
-                ));
-            }
-            (false, Some(_)) => {
-                return Err(build_failure(
-                    change.index,
-                    item,
-                    "prepared resource effects belong to an item that is not their resource carrier; nothing was applied",
-                ));
-            }
-            (false, None) => {}
-        }
         let normalized_target = normalize_change_target(&item.target, allow_escape)
             .map_err(|e| build_failure(change.index, item, e))?;
         let repo_path = normalized_target
@@ -1397,17 +1238,13 @@ pub(super) fn prepare_file_changes_with_snapshot(
 
         match item.mode {
             ChangeMode::Create | ChangeMode::Replace => {
-                let content = fp
-                    .content
-                    .clone()
-                    .ok_or_else(|| {
-                        build_failure(
-                            change.index,
-                            item,
-                            format!("mode={} requires content", mode_name(item.mode)),
-                        )
-                    })?
-                    .into_bytes();
+                let content = fp.content.clone().ok_or_else(|| {
+                    build_failure(
+                        change.index,
+                        item,
+                        format!("mode={} requires content", mode_name(item.mode)),
+                    )
+                })?;
                 let (full_path, outside_worktree) =
                     resolve_mutation_target(worktree, &normalized_target, allow_escape).map_err(
                         |e| build_failure(change.index, item, format!("Invalid file target: {e}")),
@@ -1462,8 +1299,7 @@ pub(super) fn prepare_file_changes_with_snapshot(
                     Ok(existing) => format!("{existing}{appended}"),
                     Err(_) if is_new => appended,
                     Err(failure) => return Err(failure),
-                }
-                .into_bytes();
+                };
                 in_flight.insert(normalized_target.clone(), Some(content.clone()));
                 prepared.push(PreparedChange::Write {
                     change_pos,
@@ -1525,11 +1361,7 @@ pub(super) fn prepare_file_changes_with_snapshot(
                             return Err(build_failure(
                                 change.index,
                                 item,
-                                text_match::not_found(
-                                    &literal_old,
-                                    new,
-                                    &[text_match::Searched::whole(&content)],
-                                ),
+                                literal_not_found_diagnostic(&literal_old, new),
                             ));
                         } else if matches > 1 && !replace_all {
                             return Err(build_failure(
@@ -1547,7 +1379,7 @@ pub(super) fn prepare_file_changes_with_snapshot(
                                         snapshot
                                             .get(&normalized_target)
                                             .and_then(|value| value.as_deref())
-                                            == Some(content.as_bytes())
+                                            == Some(content.as_str())
                                     },
                                 ),
                             ));
@@ -1563,8 +1395,7 @@ pub(super) fn prepare_file_changes_with_snapshot(
                         item,
                         "mode=patch requires diff or old_string+new_string",
                     ));
-                }
-                .into_bytes();
+                };
 
                 in_flight.insert(normalized_target.clone(), Some(patched.clone()));
                 prepared.push(PreparedChange::Write {
@@ -1767,7 +1598,7 @@ pub(super) fn prepare_rename_changes(
                     target_uri: dest_target.clone(),
                     repo_path: dest_rel,
                     full_path: dest.clone(),
-                    content: content.clone().into_bytes(),
+                    content: content.clone(),
                     is_new: true,
                     outside_worktree: false,
                 });
@@ -1795,7 +1626,7 @@ pub(super) fn prepare_rename_changes(
                     target_uri: src_target.clone(),
                     repo_path: src_rel,
                     full_path: edit.path.clone(),
-                    content: content.clone().into_bytes(),
+                    content: content.clone(),
                     is_new: false,
                     outside_worktree: false,
                 });
@@ -1924,7 +1755,6 @@ pub(super) async fn finalize_file_commit(
                         error: error.clone(),
                     },
                     commit: Some(CommitReport {
-                        branch: Some(logical_resolution.rev.clone()),
                         status: "failed".to_string(),
                         sha: None,
                         pr_number: None,
@@ -1949,7 +1779,6 @@ pub(super) async fn finalize_file_commit(
                 error: error.clone(),
             },
             commit: Some(CommitReport {
-                branch: Some(logical_resolution.rev.clone()),
                 status: "failed".to_string(),
                 sha: None,
                 pr_number: None,
@@ -2007,7 +1836,7 @@ pub(super) async fn finalize_file_commit(
                 reservation,
                 &prepared.coordinate.project_id,
                 &prepared.coordinate.branch,
-                crate::orchestrator::BatchAdmission::FileWrite,
+                crate::orchestrator::BatchAdmission::None,
             )
             .await
             .map_err(|error| {
@@ -2068,7 +1897,6 @@ pub(super) async fn finalize_file_commit(
                     error: error.clone(),
                 },
                 commit: Some(CommitReport {
-                    branch: Some(logical_resolution.rev.clone()),
                     status: "failed".to_string(),
                     sha: None,
                     pr_number: None,
@@ -2102,7 +1930,6 @@ pub(super) async fn finalize_file_commit(
                 error: error.clone(),
             },
             commit: Some(CommitReport {
-                branch: Some(logical_resolution.rev.clone()),
                 status: "failed".to_string(),
                 sha: None,
                 pr_number: None,
@@ -2160,7 +1987,6 @@ pub(super) async fn finalize_file_commit(
             };
             Ok(CommitOutcome::Done(CompletedCommit {
                 report: Some(CommitReport {
-                    branch: Some(logical_resolution.rev.clone()),
                     status: if commit_msg == "^" {
                         "amended"
                     } else {
@@ -2189,7 +2015,6 @@ pub(super) async fn finalize_file_commit(
                     error: error.clone(),
                 },
                 commit: Some(CommitReport {
-                    branch: Some(logical_resolution.rev.clone()),
                     status: "failed".to_string(),
                     sha: None,
                     pr_number: None,

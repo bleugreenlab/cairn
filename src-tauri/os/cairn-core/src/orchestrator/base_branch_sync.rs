@@ -678,7 +678,6 @@ async fn store_lacks_origin(
             }
         };
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let budget = orch.automatic_compute_budget;
     let (store, branch, local, remote) = (
         store.to_path_buf(),
         branch.to_string(),
@@ -687,7 +686,13 @@ async fn store_lacks_origin(
     );
     let superseded = tokio::task::spawn_blocking(move || {
         crate::jj::origin_copy_is_superseded_with_accepted(
-            &jj, &store, &branch, &local, &remote, &accepted, budget,
+            &jj,
+            &store,
+            &branch,
+            &local,
+            &remote,
+            &accepted,
+            crate::jj::BACKGROUND_RECONCILE_BUDGET,
         )
         .map_err(|error| error.to_string())
     })
@@ -1059,20 +1064,6 @@ where
     fetch().await
 }
 
-/// The lock [`with_fetch_lock`] takes for the repository at `repo_path`, for
-/// blocking work outside this module that changes what a fetch reads.
-///
-/// A fetch's connectivity check walks every worktree's `HEAD`, and `git worktree
-/// add` writes an all-zero placeholder `HEAD` for the new worktree before it
-/// records the real commit. A fetch that runs in that window fails with `bad
-/// object worktrees/<name>/HEAD`, so adding or removing a worktree in the
-/// repository holds this lock too. Take it with `blocking_lock` from a blocking
-/// thread, and only around the worktree command itself.
-pub(crate) fn repository_lock(orch: &Orchestrator, repo_path: &Path) -> Arc<TokioMutex<()>> {
-    orch.base_branch_sync
-        .fetch_lock(&crate::jj::project_store_dir(&orch.config_dir, repo_path))
-}
-
 /// Fetch origin's `branch`, and only that branch, under the repository's fetch
 /// lock, recording what it learned when `record` names the project. For the
 /// default branch, whose authority is origin.
@@ -1391,14 +1382,10 @@ async fn project_default_branch(orch: &Orchestrator, project_id: &str) -> Option
     let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .ok()?;
-    crate::orchestrator::base_advance::load_project_default_branch(
-        &db,
-        &orch.config_dir,
-        project_id,
-    )
-    .await
-    .ok()
-    .flatten()
+    crate::orchestrator::base_advance::load_project_default_branch(&db, project_id)
+        .await
+        .ok()
+        .flatten()
 }
 
 // ---------------------------------------------------------------------------

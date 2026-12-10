@@ -71,12 +71,14 @@ pub fn split_answer_key(key: &str) -> Option<(&str, &str)> {
 
 /// Whether a value is an address a message sink can deliver to.
 pub(crate) fn is_message_target(value: &str) -> bool {
-    parse_uri(value).is_some_and(|resource| {
-        matches!(
-            resource,
-            CairnResource::Project { .. } | CairnResource::Issue { .. }
-        ) || cairn_uri::thread_root(&resource).is_some()
-    })
+    matches!(
+        parse_uri(value),
+        Some(
+            CairnResource::Project { .. }
+                | CairnResource::Issue { .. }
+                | CairnResource::Thread { .. }
+        )
+    ) && !matches!(parse_uri(value), Some(CairnResource::Thread { path, .. }) if !path.is_empty())
 }
 
 fn choice_options(question: &DecisionQuestion) -> Option<&[DecisionOption]> {
@@ -534,10 +536,7 @@ pub fn chartered_options(
             Some(DecisionOption {
                 value: thread.name.clone(),
                 description: Some(charter.to_string()),
-                address: Some(cairn_uri::build_thread_uri(
-                    project_key,
-                    &crate::threads::crud::home_of(thread),
-                )),
+                address: Some(cairn_uri::build_thread_uri(project_key, &thread.name)),
                 revision: Some(revision(charter)),
             })
         })
@@ -1121,8 +1120,6 @@ mod tests {
             updated_at: 1,
             last_child_activity_at: None,
             active_child_count: 0,
-            parent_thread_id: None,
-            parent_name: None,
         };
         use crate::models::ThreadStatus::{Active, Closed};
         let options = chartered_options(

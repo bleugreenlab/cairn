@@ -508,30 +508,6 @@ impl BranchAdvanceCandidate {
     }
 }
 
-/// Independently bounded evidence collections; exhaustion never permits partial proof.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EvidenceDomain {
-    SourceHistory,
-    SquashReceipts,
-    RewriteReceipts,
-    AcceptedClaims,
-    ReceiptScanCommits,
-    ReceiptScanEdges,
-}
-
-impl std::fmt::Display for EvidenceDomain {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::SourceHistory => "source history",
-            Self::SquashReceipts => "squash receipts",
-            Self::RewriteReceipts => "rewrite structural/unknown receipts",
-            Self::AcceptedClaims => "accepted source claims",
-            Self::ReceiptScanCommits => "receipt scan predecessor-bearing commits",
-            Self::ReceiptScanEdges => "receipt scan edges",
-        })
-    }
-}
-
 /// A refusal from detached computation. Conflict diagnostics refer only to the
 /// captured immutable coordinates; the caller must revalidate before retaining
 /// them or opening a conflict session.
@@ -553,7 +529,6 @@ pub enum AdvanceComputeError {
         commits: Vec<String>,
     },
     EvidenceLimit {
-        domain: EvidenceDomain,
         limit: usize,
     },
     /// The rebase landed with a clean tip, and the ancestry heal's guard
@@ -583,9 +558,9 @@ impl std::fmt::Display for AdvanceComputeError {
                 f,
                 "merge `{commit}` requires complete declared-dependent ownership context"
             ),
-            Self::EvidenceLimit { domain, limit } => write!(
+            Self::EvidenceLimit { limit } => write!(
                 f,
-                "{domain} exceeds the {limit}-entry bound; create a new branch from the current base while preserving its own changes"
+                "branch history/proof exceeds the {limit}-entry bound; rebuild the branch from its current base while preserving its own changes"
             ),
             Self::UnaccountedRemoteCommits { commits } => {
                 write!(f, "origin has unaccounted commits: {}", commits.join(", "))
@@ -2004,12 +1979,7 @@ pub fn install_default_landing(store: &Path, moves: &[(&str, &str, &str)]) -> Re
     })
 }
 
-const SOURCE_HISTORY_LIMIT: usize = 4096;
-const RECEIPT_CAPACITY: usize = 32_768;
-const SQUASH_RECEIPT_LIMIT: usize = RECEIPT_CAPACITY;
-const REWRITE_RECEIPT_LIMIT: usize = RECEIPT_CAPACITY;
-const ACCEPTED_SOURCE_CLAIM_LIMIT: usize = 4096;
-const TEMPORAL_PREDECESSOR_LIMIT: usize = 64;
+const SQUASH_RECEIPT_LIMIT: usize = 4096;
 
 /// Construct a fresh squash object without rewriting any existing commit or view.
 /// A real merge would make every exact source-range commit an ancestor; these
@@ -2061,7 +2031,7 @@ pub(super) fn compute_branch_squash(
                 if !cairn_common::conflict_scaffolding::conflict_scaffolding_in_root_listing(&listing).is_empty() {
                     return Err(compute_error("squash guard: source tree contains conflict scaffolding"));
                 }
-                let commits = branch_commits(snapshot.repo.as_ref(), source.id(), base.id(), &deadline, Some(SOURCE_HISTORY_LIMIT)).await?;
+                let commits = branch_commits(snapshot.repo.as_ref(), source.id(), base.id(), &deadline, Some(SQUASH_RECEIPT_LIMIT)).await?;
                 let collapsed = commits.iter().filter(|commit| commit.has_conflict()).count();
                 let mut predecessors = Vec::new();
                 let mut seen = HashSet::new();
@@ -2086,12 +2056,12 @@ pub(super) fn compute_branch_squash(
                             predecessors.push(predecessor.clone());
                         }
                         if predecessors.len() > SQUASH_RECEIPT_LIMIT {
-                            return Err(AdvanceComputeError::EvidenceLimit { domain: EvidenceDomain::SquashReceipts, limit: SQUASH_RECEIPT_LIMIT });
+                            return Err(AdvanceComputeError::EvidenceLimit { limit: SQUASH_RECEIPT_LIMIT });
                         }
                     }
                 }
                 if predecessors.len() > SQUASH_RECEIPT_LIMIT {
-                    return Err(AdvanceComputeError::EvidenceLimit { domain: EvidenceDomain::SquashReceipts, limit: SQUASH_RECEIPT_LIMIT });
+                    return Err(AdvanceComputeError::EvidenceLimit { limit: SQUASH_RECEIPT_LIMIT });
                 }
                 let mut tx = snapshot.repo.start_transaction();
                 let head = tx.repo_mut()
@@ -2210,10 +2180,7 @@ async fn branch_commits(
         deadline.check()?;
         if let Some(limit) = limit {
             if commits.len() >= limit {
-                return Err(AdvanceComputeError::EvidenceLimit {
-                    domain: EvidenceDomain::SourceHistory,
-                    limit,
-                });
+                return Err(AdvanceComputeError::EvidenceLimit { limit });
             }
         }
         commits.push(
@@ -2228,47 +2195,9 @@ async fn branch_commits(
     Ok(commits)
 }
 
-/// Aggregate discovery budget, independent of any single receipt's capacity.
-/// Charge the complete commit before collecting candidates; no partial scan can
-/// become mapping authority.
-#[derive(Default)]
-struct ReceiptScanBudget {
-    commits: usize,
-    edges: usize,
-}
-
-impl ReceiptScanBudget {
-    fn record(
-        &mut self,
-        predecessor_count: usize,
-        deadline: &Deadline,
-    ) -> Result<(), AdvanceComputeError> {
-        deadline.check()?;
-        if predecessor_count == 0 {
-            return Ok(());
-        }
-        self.commits = self.commits.saturating_add(1);
-        if self.commits > 65_536 {
-            return Err(AdvanceComputeError::EvidenceLimit {
-                domain: EvidenceDomain::ReceiptScanCommits,
-                limit: 65_536,
-            });
-        }
-        self.edges = self.edges.saturating_add(predecessor_count);
-        if self.edges > 1_048_576 {
-            return Err(AdvanceComputeError::EvidenceLimit {
-                domain: EvidenceDomain::ReceiptScanEdges,
-                limit: 1_048_576,
-            });
-        }
-        Ok(())
-    }
-}
-
-// Only positively classified same-change versions consume the temporal window.
-// Structural and definitely missing predecessors retain their already-recorded
-// exact edges without truncation. Unknown retention grants no new authority;
-// direct proof consumers need the ID, not the reclaimed object's contents.
+// Structural squash receipts retain all exact source IDs; ordinary temporal
+// versions remain capped. Missing objects consume temporal room, never become
+// permanent structural receipts. Proof consumers still compare IDs directly.
 fn rewrite_predecessors(
     old: &Commit,
     deadline: &Deadline,
@@ -2287,20 +2216,19 @@ fn rewrite_predecessors(
         }
         let loaded = old.store().get_commit(id);
         deadline.check()?;
-        let structural_or_unknown = match loaded {
+        let differs = match loaded {
             Ok(commit) => commit.change_id() != old.change_id(),
-            Err(jj_lib::backend::BackendError::ObjectNotFound { .. }) => true,
+            Err(jj_lib::backend::BackendError::ObjectNotFound { .. }) => false,
             Err(error) => return Err(compute_error(error)),
         };
-        if structural_or_unknown {
+        if differs {
             structural.push(id.clone());
-            if structural.len() > REWRITE_RECEIPT_LIMIT {
+            if structural.len() > SQUASH_RECEIPT_LIMIT {
                 return Err(AdvanceComputeError::EvidenceLimit {
-                    domain: EvidenceDomain::RewriteReceipts,
-                    limit: REWRITE_RECEIPT_LIMIT,
+                    limit: SQUASH_RECEIPT_LIMIT,
                 });
             }
-        } else if temporal.len() < TEMPORAL_PREDECESSOR_LIMIT {
+        } else if temporal.len() < 64 {
             temporal.push(id.clone());
         }
     }
@@ -2516,7 +2444,8 @@ async fn replay_boundaries(
     let indexed = expression.evaluate(repo).map_err(compute_error)?;
     let mut stream = indexed.stream();
     let mut receipt_candidates: HashMap<CommitId, HashSet<CommitId>> = HashMap::new();
-    let mut scan_budget = ReceiptScanBudget::default();
+    let mut receipt_count = 0usize;
+    let mut edge_count = 0usize;
     while let Some(id) = stream.next().await {
         deadline.check()?;
         let id = id.map_err(compute_error)?;
@@ -2525,9 +2454,18 @@ async fn replay_boundaries(
             Err(jj_lib::backend::BackendError::ObjectNotFound { .. }) => continue,
             Err(error) => return Err(compute_error(error)),
         };
-        scan_budget.record(newer.store_commit().predecessors.len(), deadline)?;
+        if !newer.store_commit().predecessors.is_empty() {
+            receipt_count += 1;
+            if receipt_count > 65_536 {
+                return Err(AdvanceComputeError::EvidenceLimit { limit: 65_536 });
+            }
+        }
         for predecessor in &newer.store_commit().predecessors {
             deadline.check()?;
+            edge_count += 1;
+            if edge_count > 1_048_576 {
+                return Err(AdvanceComputeError::EvidenceLimit { limit: 1_048_576 });
+            }
             if predecessor.hex().len() != repo.store().commit_id_length() * 2 {
                 return Err(AdvanceComputeError::UnknownEvidence {
                     commit: predecessor.hex(),
@@ -3273,10 +3211,9 @@ fn accepted_source_claims(
     }
     actual.sort();
     actual.dedup();
-    if actual.len() > ACCEPTED_SOURCE_CLAIM_LIMIT {
+    if actual.len() > SQUASH_RECEIPT_LIMIT {
         return Err(AdvanceComputeError::EvidenceLimit {
-            domain: EvidenceDomain::AcceptedClaims,
-            limit: ACCEPTED_SOURCE_CLAIM_LIMIT,
+            limit: SQUASH_RECEIPT_LIMIT,
         });
     }
     Ok(actual)
@@ -4308,6 +4245,7 @@ fn block_on<T>(future: impl std::future::Future<Output = Result<T, String>>) -> 
     // an entered Tokio handle, where starting another Runtime would panic.
     futures::executor::block_on(future)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4344,442 +4282,22 @@ mod tests {
             .unwrap()
     }
 
-    // Production entry points drive their own executor; async fixture setup must
-    // cross a thread boundary before calling those synchronous APIs.
-    fn quota_sync<T: Send>(work: impl FnOnce() -> T + Send) -> T {
-        std::thread::scope(|scope| scope.spawn(work).join().unwrap())
-    }
-
-    #[test]
-    fn independent_receipt_scan_budget_refuses_aggregate_exhaustion() {
-        let deadline = Deadline::at(Instant::now() + Duration::from_secs(30));
-        let mut scan = ReceiptScanBudget::default();
-        for _ in 0..65_536 {
-            scan.record(0, &deadline).unwrap();
-        }
-        assert_eq!((scan.commits, scan.edges), (0, 0));
-        for _ in 0..65_536 {
-            scan.record(1, &deadline).unwrap();
-        }
-        assert!(matches!(
-            scan.record(1, &deadline),
-            Err(AdvanceComputeError::EvidenceLimit {
-                domain: EvidenceDomain::ReceiptScanCommits,
-                limit: 65_536
-            })
-        ));
-        let mut scan = ReceiptScanBudget::default();
-        for _ in 0..32 {
-            scan.record(SQUASH_RECEIPT_LIMIT, &deadline).unwrap();
-        }
-        assert_eq!(scan.edges, 1_048_576);
-        assert!(matches!(
-            scan.record(1, &deadline),
-            Err(AdvanceComputeError::EvidenceLimit {
-                domain: EvidenceDomain::ReceiptScanEdges,
-                limit: 1_048_576
-            })
-        ));
-        assert!(matches!(
-            ReceiptScanBudget::default().record(1, &Deadline::at(Instant::now())),
-            Err(AdvanceComputeError::TimedOut)
-        ));
-    }
-
-    #[test]
-    #[serial_test::serial(jj)]
-    #[ignore = "manual backend quota acceptance; keeps large object workload out of review budget"]
-    fn independent_receipt_boundaries_preserve_unknowns_without_installation() {
-        let fixture = ReplayFixture::new(false).expect("bundled jj required for quota acceptance");
-        let mut snapshot = fixture.snapshot();
-        let original_head = snapshot.coordinate.head.clone();
-        let bookmarks = snapshot
-            .repo
-            .view()
-            .local_bookmarks()
-            .map(|(name, target)| (name.as_str().to_owned(), target.clone()))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        futures::executor::block_on(async {
-            let base = snapshot
-                .repo
-                .store()
-                .get_commit(&CommitId::try_from_hex(&snapshot.coordinate.base).unwrap())
-                .unwrap();
-            let deadline = Deadline::at(Instant::now() + Duration::from_secs(120));
-            let unknown = (1..=RECEIPT_CAPACITY + 1)
-                .map(|n| CommitId::try_from_hex(format!("{n:040x}")).unwrap())
-                .collect::<Vec<_>>();
-            assert!(matches!(
-                snapshot.repo.store().get_commit(&unknown[0]),
-                Err(jj_lib::backend::BackendError::ObjectNotFound { .. })
-            ));
-            let mut tx = snapshot.repo.start_transaction();
-            let structural = tx
-                .repo_mut()
-                .new_commit(vec![base.id().clone()], base.tree())
-                .detach()
-                .write_hidden()
-                .await
-                .unwrap();
-            let mut receipts = unknown[..REWRITE_RECEIPT_LIMIT - 1].to_vec();
-            receipts.extend([structural.id().clone(), structural.id().clone()]);
-            let maximum = tx
-                .repo_mut()
-                .new_commit(vec![base.id().clone()], base.tree())
-                .set_predecessors(receipts)
-                .detach()
-                .write_hidden()
-                .await
-                .unwrap();
-            let mut temporal = maximum.clone();
-            let mut versions = vec![maximum.id().clone()];
-            for number in 0..TEMPORAL_PREDECESSOR_LIMIT + 5 {
-                temporal = tx
-                    .repo_mut()
-                    .rewrite_commit(&temporal)
-                    .set_predecessors(Vec::new())
-                    .set_description(format!("temporal {number}"))
-                    .detach()
-                    .write_hidden()
-                    .await
-                    .unwrap();
-                versions.push(temporal.id().clone());
-            }
-            versions.reverse();
-            let mut combined = maximum.store_commit().predecessors.clone();
-            combined.extend(versions);
-            let temporal = tx
-                .repo_mut()
-                .rewrite_commit(&temporal)
-                .set_predecessors(combined)
-                .detach()
-                .write_hidden()
-                .await
-                .unwrap();
-            let mixed = rewrite_predecessors(&temporal, &deadline).unwrap();
-            assert_eq!(
-                mixed.len(),
-                REWRITE_RECEIPT_LIMIT + TEMPORAL_PREDECESSOR_LIMIT
-            );
-            assert!(mixed.contains(structural.id()));
-            assert!(mixed.contains(&unknown[REWRITE_RECEIPT_LIMIT - 2]));
-            assert!(
-                !mixed.contains(maximum.id()),
-                "only positively classified temporal evidence expires"
-            );
-            let retained = rewrite_predecessors(&maximum, &deadline).unwrap();
-            assert_eq!(retained.len(), REWRITE_RECEIPT_LIMIT + 1);
-            assert!(retained.contains(structural.id()));
-            assert!(retained.contains(&unknown[REWRITE_RECEIPT_LIMIT - 2]));
-            assert_eq!(retained.last(), Some(maximum.id()));
-            let overflow = tx
-                .repo_mut()
-                .rewrite_commit(&maximum)
-                .set_predecessors(unknown[..REWRITE_RECEIPT_LIMIT + 1].to_vec())
-                .detach()
-                .write_hidden()
-                .await
-                .unwrap();
-            assert!(matches!(
-                rewrite_predecessors(&overflow, &deadline),
-                Err(AdvanceComputeError::EvidenceLimit {
-                    domain: EvidenceDomain::RewriteReceipts,
-                    limit: REWRITE_RECEIPT_LIMIT
-                })
-            ));
-            assert!(matches!(
-                rewrite_predecessors(&maximum, &Deadline::at(Instant::now())),
-                Err(AdvanceComputeError::TimedOut)
-            ));
-            let malformed = tx
-                .repo_mut()
-                .rewrite_commit(&maximum)
-                .set_predecessors(vec![CommitId::try_from_hex("abcd").unwrap()])
-                .detach()
-                .write_hidden()
-                .await
-                .unwrap();
-            assert!(matches!(
-                rewrite_predecessors(&malformed, &deadline),
-                Err(AdvanceComputeError::UnknownEvidence { .. })
-            ));
-            for (count, succeeds) in [
-                (SQUASH_RECEIPT_LIMIT - 1, true),
-                (SQUASH_RECEIPT_LIMIT, false),
-            ] {
-                let mut inherited = unknown[..count].to_vec();
-                inherited.extend([base.id().clone(), base.id().clone(), unknown[0].clone()]);
-                let source = tx
-                    .repo_mut()
-                    .new_commit(vec![base.id().clone()], base.tree())
-                    .set_predecessors(inherited)
-                    .set_description(format!("boundary {count}"))
-                    .detach()
-                    .write_hidden()
-                    .await
-                    .unwrap();
-                tx.repo_mut().add_head(&source).await.unwrap();
-                snapshot.repo = tx.commit("seed bounded receipts").await.unwrap();
-                snapshot.coordinate.head = source.id().hex();
-                let mut captured = quota_sync(|| fixture.snapshot());
-                captured.repo = snapshot.repo.clone();
-                captured.coordinate = snapshot.coordinate.clone();
-                let result = quota_sync(|| {
-                    compute_branch_squash(
-                        &fixture.jj,
-                        captured,
-                        "bounded",
-                        Duration::from_secs(120),
-                    )
-                });
-                if succeeds {
-                    let (candidate, _) = result.unwrap();
-                    let actual = &candidate.head.store_commit().predecessors;
-                    assert_eq!(actual.len(), SQUASH_RECEIPT_LIMIT);
-                    assert!(actual.contains(source.id()));
-                    assert!(!actual.contains(base.id()));
-                    assert_eq!(candidate.head.parent_ids(), &[base.id().clone()]);
-                    assert_eq!(candidate.head.tree_ids(), source.tree_ids());
-                    assert!(candidate.dropped_commit_ids().is_empty());
-                } else {
-                    assert!(matches!(
-                        result,
-                        Err(AdvanceComputeError::EvidenceLimit {
-                            domain: EvidenceDomain::SquashReceipts,
-                            limit: SQUASH_RECEIPT_LIMIT
-                        })
-                    ));
-                }
-                tx = snapshot.repo.start_transaction();
-            }
-            let source = tx
-                .repo_mut()
-                .new_commit(vec![base.id().clone()], base.tree())
-                .set_predecessors(vec![CommitId::try_from_hex("abcd").unwrap()])
-                .detach()
-                .write_hidden()
-                .await
-                .unwrap();
-            tx.repo_mut().add_head(&source).await.unwrap();
-            let mut captured = quota_sync(|| fixture.snapshot());
-            captured.repo = tx.commit("seed malformed receipt").await.unwrap();
-            captured.coordinate.head = source.id().hex();
-            captured.coordinate.base = base.id().hex();
-            assert!(matches!(
-                quota_sync(|| compute_branch_squash(
-                    &fixture.jj,
-                    captured,
-                    "malformed",
-                    Duration::from_secs(120)
-                )),
-                Err(AdvanceComputeError::UnknownEvidence { .. })
-            ));
-        });
-        let after = fixture.snapshot();
-        assert_eq!(
-            after
-                .repo
-                .view()
-                .local_bookmarks()
-                .map(|(name, target)| (name.as_str().to_owned(), target.clone()))
-                .collect::<std::collections::BTreeMap<_, _>>(),
-            bookmarks
-        );
-        assert_eq!(after.coordinate.head, original_head);
-    }
-
-    #[test]
-    #[serial_test::serial(jj)]
-    #[ignore = "manual backend quota acceptance; keeps large object workload out of review budget"]
-    fn independent_source_history_limit_is_not_the_receipt_capacity() {
-        let fixture = ReplayFixture::new(false).expect("bundled jj required for quota acceptance");
-        let snapshot = fixture.snapshot();
-        futures::executor::block_on(async {
-            let base = snapshot
-                .repo
-                .store()
-                .get_commit(&CommitId::try_from_hex(&snapshot.coordinate.base).unwrap())
-                .unwrap();
-            let mut tx = snapshot.repo.start_transaction();
-            let mut tip = base.clone();
-            let deadline = Deadline::at(Instant::now() + Duration::from_secs(120));
-            for number in 1..=SOURCE_HISTORY_LIMIT + 1 {
-                tip = tx
-                    .repo_mut()
-                    .new_commit(vec![tip.id().clone()], base.tree())
-                    .set_description(format!("source {number}"))
-                    .detach()
-                    .write_hidden()
-                    .await
-                    .unwrap();
-                if number == SOURCE_HISTORY_LIMIT {
-                    tx.repo_mut().add_head(&tip).await.unwrap();
-                    assert_eq!(
-                        branch_commits(
-                            tx.repo(),
-                            tip.id(),
-                            base.id(),
-                            &deadline,
-                            Some(SOURCE_HISTORY_LIMIT)
-                        )
-                        .await
-                        .unwrap()
-                        .len(),
-                        SOURCE_HISTORY_LIMIT
-                    );
-                }
-            }
-            tx.repo_mut().add_head(&tip).await.unwrap();
-            assert!(matches!(
-                branch_commits(
-                    tx.repo(),
-                    tip.id(),
-                    base.id(),
-                    &deadline,
-                    Some(SOURCE_HISTORY_LIMIT)
-                )
-                .await,
-                Err(AdvanceComputeError::EvidenceLimit {
-                    domain: EvidenceDomain::SourceHistory,
-                    limit: SOURCE_HISTORY_LIMIT
-                })
-            ));
-            assert!(matches!(
-                branch_commits(
-                    tx.repo(),
-                    tip.id(),
-                    base.id(),
-                    &Deadline::at(Instant::now()),
-                    Some(SOURCE_HISTORY_LIMIT)
-                )
-                .await,
-                Err(AdvanceComputeError::TimedOut)
-            ));
-        });
-        assert_eq!(fixture.snapshot().coordinate, snapshot.coordinate);
-    }
-
-    #[test]
-    #[serial_test::serial(jj)]
-    #[ignore = "manual aggregate evidence acceptance; million-edge scan"]
-    fn independent_aggregate_receipt_scan_never_returns_partial_mapping() {
-        let fixture = ReplayFixture::new(false).expect("bundled jj required for quota acceptance");
-        let mut snapshot = fixture.snapshot();
-        let bookmarks = snapshot
-            .repo
-            .view()
-            .local_bookmarks()
-            .map(|(name, target)| (name.as_str().to_owned(), target.clone()))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        futures::executor::block_on(async {
-            let old = snapshot
-                .repo
-                .store()
-                .get_commit(&CommitId::try_from_hex(&snapshot.coordinate.head).unwrap())
-                .unwrap();
-            let base = snapshot
-                .repo
-                .store()
-                .get_commit(&CommitId::try_from_hex(&snapshot.coordinate.base).unwrap())
-                .unwrap();
-            let mut tx = snapshot.repo.start_transaction();
-            let unknown = (1..SQUASH_RECEIPT_LIMIT)
-                .map(|n| CommitId::try_from_hex(format!("{n:040x}")).unwrap())
-                .collect::<Vec<_>>();
-            let deadline = Deadline::at(Instant::now() + Duration::from_secs(120));
-            let decoy = tx
-                .repo_mut()
-                .rewrite_commit(&old)
-                .set_parents(vec![base.id().clone()])
-                .set_predecessors(unknown.clone())
-                .detach()
-                .write_hidden()
-                .await
-                .unwrap();
-            tx.repo_mut().add_head(&decoy).await.unwrap();
-            assert!(
-                exact_base_successor(
-                    tx.repo(),
-                    &old,
-                    &decoy,
-                    &HashSet::from([decoy.id().clone()]),
-                    true,
-                    &deadline
-                )
-                .unwrap()
-                .is_none(),
-                "same identity plus retained unknown IDs does not invent an exact edge"
-            );
-            let mut tip = base.clone();
-            let mut receipts = unknown;
-            receipts.push(old.id().clone());
-            for number in 0..33 {
-                tip = tx
-                    .repo_mut()
-                    .new_commit(vec![tip.id().clone()], base.tree())
-                    .set_predecessors(receipts.clone())
-                    .set_description(format!("aggregate receipt {number}"))
-                    .detach()
-                    .write_hidden()
-                    .await
-                    .unwrap();
-            }
-            tx.repo_mut().add_head(&tip).await.unwrap();
-            snapshot.repo = tx.commit("seed aggregate evidence").await.unwrap();
-            snapshot.coordinate.base = tip.id().hex();
-            let commits =
-                branch_commits(snapshot.repo.as_ref(), old.id(), tip.id(), &deadline, None)
-                    .await
-                    .unwrap();
-            assert!(matches!(
-                replay_boundaries(&snapshot, &commits, &old, &tip, &deadline).await,
-                Err(AdvanceComputeError::EvidenceLimit {
-                    domain: EvidenceDomain::ReceiptScanEdges,
-                    limit: 1_048_576
-                })
-            ));
-            assert!(matches!(
-                quota_sync(|| compute_branch_advance(
-                    &fixture.jj,
-                    snapshot,
-                    None,
-                    Duration::from_secs(120)
-                )),
-                Err(AdvanceComputeError::EvidenceLimit {
-                    domain: EvidenceDomain::ReceiptScanEdges,
-                    limit: 1_048_576
-                })
-            ));
-        });
-        let after = fixture.snapshot();
-        assert_eq!(
-            after
-                .repo
-                .view()
-                .local_bookmarks()
-                .map(|(name, target)| (name.as_str().to_owned(), target.clone()))
-                .collect::<std::collections::BTreeMap<_, _>>(),
-            bookmarks
-        );
-    }
-
     #[test]
     fn accepted_source_claims_are_exact_sorted_complete_or_typed_refusal() {
         let deadline = Deadline::at(Instant::now() + Duration::from_secs(30));
-        let proven = (1..=ACCEPTED_SOURCE_CLAIM_LIMIT)
+        let proven = (1..=SQUASH_RECEIPT_LIMIT)
             .map(|number| CommitId::try_from_hex(format!("{number:040x}")).unwrap())
             .collect::<HashSet<_>>();
         let first = format!("{:040x}", 1);
         let claims = accepted_source_claims(vec![first.clone()], &proven, &deadline).unwrap();
-        assert_eq!(claims.len(), ACCEPTED_SOURCE_CLAIM_LIMIT);
+        assert_eq!(claims.len(), SQUASH_RECEIPT_LIMIT);
         assert_eq!(claims.first(), Some(&first));
         assert!(claims.windows(2).all(|pair| pair[0] < pair[1]));
-        let overflow = format!("{:040x}", ACCEPTED_SOURCE_CLAIM_LIMIT + 1);
+        let overflow = format!("{:040x}", SQUASH_RECEIPT_LIMIT + 1);
         assert!(matches!(
             accepted_source_claims(vec![overflow], &proven, &deadline),
             Err(AdvanceComputeError::EvidenceLimit {
-                domain: EvidenceDomain::AcceptedClaims,
-                limit: ACCEPTED_SOURCE_CLAIM_LIMIT
+                limit: SQUASH_RECEIPT_LIMIT
             })
         ));
         assert!(matches!(
@@ -5940,393 +5458,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Normal maintenance does not reclaim replay generations today: the
-    /// operation-log truncation links the old head's index to the rewritten head,
-    /// so every hidden generation stays an index head with a keep ref, and the
-    /// exported branch's reflog reaches each old tip as well. This test shows
-    /// that, then forces a real reclaim the scheduled pass does not perform
-    /// (unreachable reflog entries expired and the index rebuilt from the
-    /// truncated operation log) before the production collection and reclaim.
-    /// Reclaimed temporal IDs are then definitely missing at the next production
-    /// carry: they stay exact unknown receipts outside the newest-64 window and
-    /// accumulate one per reclaimed generation, with no lifetime bound. A tip
-    /// carrying exactly the rewrite receipt limit still carries; the reclaim that
-    /// pushes it past the limit makes the next carry refuse with nothing
-    /// installed.
-    #[test]
-    #[ignore = "lifecycle evidence: production carries with truncation, collection and reclaim between rewrites"]
-    #[serial_test::serial(jj)]
-    fn reclaimed_temporal_receipts_stay_unknown_and_accumulate_to_refusal() {
-        let fixture =
-            ReplayFixture::new(false).expect("bundled jj required for reclaim lifecycle evidence");
-        let started = Instant::now();
-        let git_dir = store_git_dir(&fixture.store).unwrap();
-        let budget = Duration::from_secs(120);
-        let original = CommitId::try_from_hex(&fixture.snapshot().coordinate.head).unwrap();
-        // A live local ref: the reclaim never drops the ancestry a ref reaches.
-        git(
-            fixture.project.path(),
-            &["update-ref", "refs/dormant/original", &original.hex()],
-        );
-        let repo_at_head =
-            || futures::executor::block_on(crate::load_repo_at_head(&fixture.store)).unwrap();
-        let predecessors_of = |id: &CommitId| {
-            repo_at_head()
-                .store()
-                .get_commit(id)
-                .unwrap()
-                .store_commit()
-                .predecessors
-                .clone()
-        };
-        let missing_of = |ids: &[CommitId]| -> Vec<CommitId> {
-            let repo = repo_at_head();
-            ids.iter()
-                .filter(|id| match repo.store().get_commit(id) {
-                    Ok(_) => false,
-                    Err(jj_lib::backend::BackendError::ObjectNotFound { .. }) => true,
-                    Err(error) => panic!("{error}"),
-                })
-                .cloned()
-                .collect()
-        };
-        let advance_base = |n: usize| {
-            futures::executor::block_on(async {
-                let repo = crate::load_repo_at_head(&fixture.store).await.unwrap();
-                let base = repo
-                    .store()
-                    .get_commit(&normal_target(&repo, "main").unwrap())
-                    .unwrap();
-                let mut tx = repo.start_transaction();
-                let base = fixture_commit(
-                    tx.repo_mut(),
-                    &base,
-                    "base.txt",
-                    &format!("base carry {n}\n"),
-                )
-                .await;
-                tx.repo_mut().add_head(&base).await.unwrap();
-                tx.repo_mut().set_local_bookmark_target(
-                    RefName::new("main"),
-                    RefTarget::normal(base.id().clone()),
-                );
-                tx.commit("advance base for reclaim lifecycle")
-                    .await
-                    .unwrap();
-            });
-        };
-        let carry = |n: usize| -> CommitId {
-            advance_base(n);
-            let candidate =
-                compute_branch_advance(&fixture.jj, fixture.snapshot(), None, budget).unwrap();
-            install_branch_advance_exported(&fixture.jj, candidate)
-                .unwrap()
-                .export
-                .unwrap();
-            CommitId::try_from_hex(&fixture.snapshot().coordinate.head).unwrap()
-        };
-        // The scheduled pass with every cutoff collapsed to now: truncate the
-        // operation log, collect, reclaim. `force` adds what the pass never does.
-        let maintain = |force: bool| {
-            std::thread::sleep(Duration::from_millis(30));
-            let cutoff = SystemTime::now();
-            std::thread::sleep(Duration::from_millis(30));
-            fixture.run(&[
-                "bookmark",
-                "set",
-                "maintenance-marker",
-                "-r",
-                "main",
-                "--allow-backwards",
-            ]);
-            let deadline = Instant::now() + Duration::from_secs(600);
-            if let Some(mut prepared) =
-                prepare_operation_log_truncation(&fixture.store, cutoff, deadline).unwrap()
-            {
-                prepared.finish(deadline, &()).unwrap();
-            }
-            if force {
-                git(
-                    fixture.project.path(),
-                    &["reflog", "expire", "--expire-unreachable=now", "--all"],
-                );
-                fixture.run(&["debug", "reindex"]);
-            }
-            let future = SystemTime::now() + Duration::from_secs(60);
-            collect_store_garbage(&fixture.store, future, future, future).unwrap();
-            reclaim_unreachable_objects(&git_dir, future, Duration::ZERO).unwrap();
-        };
-
-        let mut generations = vec![original.clone()];
-        for n in 0..3 {
-            generations.push(carry(n));
-            maintain(false);
-        }
-        assert!(
-            missing_of(&generations).is_empty(),
-            "normal maintenance keeps every replay generation reachable; if this fails, \
-             reclaimed temporal IDs are now routine and accumulate on every carry"
-        );
-
-        maintain(true);
-        let retired = missing_of(&generations);
-        assert_eq!(
-            retired,
-            generations[1..generations.len() - 1].to_vec(),
-            "a forced reclaim drops hidden generations, never the ref-protected original \
-             or the live tip"
-        );
-        let live = generations.last().unwrap().clone();
-        let mut unknown: Vec<CommitId> = retired.iter().rev().cloned().collect();
-        let tip = carry(3);
-        assert_eq!(
-            predecessors_of(&tip),
-            [unknown.clone(), vec![live, original.clone()]].concat(),
-            "reclaimed temporal IDs are kept exactly, ahead of the loadable temporal window"
-        );
-        generations.push(tip);
-
-        for n in 4..4 + TEMPORAL_PREDECESSOR_LIMIT {
-            maintain(true);
-            let previous = generations[generations.len() - 2].clone();
-            assert_eq!(
-                missing_of(std::slice::from_ref(&previous)),
-                vec![previous.clone()]
-            );
-            unknown.push(previous);
-            let live = generations.last().unwrap().clone();
-            let tip = carry(n);
-            assert_eq!(
-                predecessors_of(&tip),
-                [unknown.clone(), vec![live, original.clone()]].concat()
-            );
-            generations.push(tip);
-        }
-        assert!(
-            unknown.len() > TEMPORAL_PREDECESSOR_LIMIT,
-            "unknown receipts accumulate past the temporal window: {}",
-            unknown.len()
-        );
-        let cycles_elapsed = started.elapsed();
-
-        // Stand in for a long reclaim history: fill the live tip's unknown
-        // receipts to exactly the limit with well-formed, definitely missing IDs.
-        let live = generations.last().unwrap().clone();
-        let filler: Vec<CommitId> = (1..=REWRITE_RECEIPT_LIMIT - unknown.len())
-            .map(|n| CommitId::try_from_hex(format!("{n:040x}")).unwrap())
-            .collect();
-        let seeded = futures::executor::block_on(async {
-            let repo = crate::load_repo_at_head(&fixture.store).await.unwrap();
-            let tip = repo.store().get_commit(&live).unwrap();
-            let predecessors = [filler.clone(), tip.store_commit().predecessors.clone()].concat();
-            let mut tx = repo.start_transaction();
-            let seeded = tx
-                .repo_mut()
-                .rewrite_commit(&tip)
-                .set_predecessors(predecessors)
-                .detach()
-                .write_hidden()
-                .await
-                .unwrap();
-            tx.repo_mut().add_head(&seeded).await.unwrap();
-            tx.repo_mut().set_local_bookmark_target(
-                RefName::new("feature"),
-                RefTarget::normal(seeded.id().clone()),
-            );
-            tx.commit("seed unknown receipts to the rewrite limit")
-                .await
-                .unwrap();
-            seeded.id().clone()
-        });
-        let at_limit = carry(4 + TEMPORAL_PREDECESSOR_LIMIT);
-        let receipts = predecessors_of(&at_limit);
-        assert_eq!(
-            receipts[..REWRITE_RECEIPT_LIMIT],
-            [filler, unknown.clone()].concat()[..],
-            "exactly the limit of unknown receipts still carries"
-        );
-        assert_eq!(
-            receipts[REWRITE_RECEIPT_LIMIT..],
-            [
-                seeded.clone(),
-                generations[generations.len() - 2].clone(),
-                original.clone()
-            ][..]
-        );
-
-        // The reclaim retires the seeded and previous generations; the next
-        // carry would need more than the limit and must install nothing.
-        maintain(true);
-        assert_eq!(missing_of(std::slice::from_ref(&seeded)), vec![seeded]);
-        advance_base(5 + TEMPORAL_PREDECESSOR_LIMIT);
-        let operation = operation_id(&fixture.jj, &fixture.store).unwrap();
-        let bookmark = bookmark_commit(&fixture.jj, &fixture.store, "feature").unwrap();
-        let exported = git_stdout(fixture.project.path(), &["rev-parse", "feature"]);
-        assert_eq!(bookmark, at_limit.hex());
-        let refused = compute_branch_advance(&fixture.jj, fixture.snapshot(), None, budget).err();
-        assert!(
-            matches!(
-                refused,
-                Some(AdvanceComputeError::EvidenceLimit {
-                    domain: EvidenceDomain::RewriteReceipts,
-                    limit: REWRITE_RECEIPT_LIMIT,
-                })
-            ),
-            "{refused:?}"
-        );
-        assert_eq!(
-            operation_id(&fixture.jj, &fixture.store).unwrap(),
-            operation
-        );
-        assert_eq!(
-            bookmark_commit(&fixture.jj, &fixture.store, "feature").unwrap(),
-            bookmark
-        );
-        assert_eq!(
-            git_stdout(fixture.project.path(), &["rev-parse", "feature"]),
-            exported
-        );
-        eprintln!(
-            "reclaim-lifecycle carries={} unknown_after_cycles={} cycles={cycles_elapsed:?} total={:?}",
-            generations.len() + 1,
-            unknown.len(),
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    #[serial_test::serial(jj)]
-    fn routine_receipts_outlive_temporal_window_and_source_history_limit() {
-        let Some(fixture) = ReplayFixture::new(false) else {
-            return;
-        };
-        let snapshot = fixture.snapshot();
-        let store = snapshot.repo.store().clone();
-        let base = store
-            .get_commit(&CommitId::try_from_hex(&snapshot.coordinate.base).unwrap())
-            .unwrap();
-        let original = store
-            .get_commit(&CommitId::try_from_hex(&snapshot.coordinate.head).unwrap())
-            .unwrap();
-        let deadline = Deadline::at(Instant::now() + Duration::from_secs(60));
-        futures::executor::block_on(async {
-            let mut tx = snapshot.repo.start_transaction();
-            let structural = tx
-                .repo_mut()
-                .new_commit(vec![base.id().clone()], base.tree())
-                .set_description("different change receipt")
-                .detach()
-                .write_hidden()
-                .await
-                .unwrap();
-            let missing = (1..=3)
-                .map(|n| CommitId::try_from_hex(format!("{n:040x}")).unwrap())
-                .collect::<Vec<_>>();
-            for id in &missing {
-                assert!(matches!(
-                    store.get_commit(id),
-                    Err(jj_lib::backend::BackendError::ObjectNotFound { .. })
-                ));
-            }
-            let mut versions = vec![original.clone()];
-            for number in 0..TEMPORAL_PREDECESSOR_LIMIT + 2 {
-                let next = tx
-                    .repo_mut()
-                    .rewrite_commit(versions.last().unwrap())
-                    .set_predecessors(Vec::new())
-                    .set_description(format!("same change {number}"))
-                    .detach()
-                    .write_hidden()
-                    .await
-                    .unwrap();
-                versions.push(next);
-            }
-            let newest_first = versions
-                .iter()
-                .rev()
-                .map(|commit| commit.id().clone())
-                .collect::<Vec<_>>();
-            // Unknown IDs both before and after the first loadable same-change
-            // version, plus duplicates, against an overfull temporal window.
-            let mut recorded = vec![
-                missing[0].clone(),
-                structural.id().clone(),
-                newest_first[0].clone(),
-                missing[1].clone(),
-            ];
-            recorded.extend(newest_first[1..].iter().cloned());
-            recorded.extend([
-                missing[2].clone(),
-                structural.id().clone(),
-                missing[0].clone(),
-            ]);
-            let tip = tx
-                .repo_mut()
-                .rewrite_commit(versions.last().unwrap())
-                .set_predecessors(recorded)
-                .set_description("mixed receipt tip")
-                .detach()
-                .write_hidden()
-                .await
-                .unwrap();
-            let mut expected = vec![
-                missing[0].clone(),
-                structural.id().clone(),
-                missing[1].clone(),
-                missing[2].clone(),
-                tip.id().clone(),
-            ];
-            expected.extend(
-                newest_first[..TEMPORAL_PREDECESSOR_LIMIT - 1]
-                    .iter()
-                    .cloned(),
-            );
-            assert_eq!(rewrite_predecessors(&tip, &deadline).unwrap(), expected);
-            assert!(!expected.contains(original.id()));
-        });
-
-        let fabricated = (1..=SOURCE_HISTORY_LIMIT + 1)
-            .map(|n| CommitId::try_from_hex(format!("{:040x}", 0x1000_0000 + n)).unwrap())
-            .collect::<Vec<_>>();
-        let source = futures::executor::block_on(async {
-            let repo = crate::load_repo_at_head(&fixture.store).await.unwrap();
-            let mut tx = repo.start_transaction();
-            let source = tx
-                .repo_mut()
-                .new_commit(vec![base.id().clone()], base.tree())
-                .set_predecessors(fabricated.clone())
-                .set_description("one source carrying inherited receipts")
-                .write()
-                .await
-                .unwrap();
-            tx.repo_mut().set_local_bookmark_target(
-                RefName::new("feature"),
-                RefTarget::normal(source.id().clone()),
-            );
-            tx.commit("seed inherited receipts beyond source history limit")
-                .await
-                .unwrap();
-            source
-        });
-        let before = operation_id(&fixture.jj, &fixture.store).unwrap();
-        let (candidate, _) = compute_branch_squash(
-            &fixture.jj,
-            fixture.snapshot(),
-            "receipts beyond source history limit",
-            Duration::from_secs(30),
-        )
-        .unwrap();
-        let actual = &candidate.head.store_commit().predecessors;
-        assert_eq!(actual.len(), SOURCE_HISTORY_LIMIT + 2);
-        let mut expected = fabricated.into_iter().collect::<HashSet<_>>();
-        expected.insert(source.id().clone());
-        assert_eq!(actual.iter().cloned().collect::<HashSet<_>>(), expected);
-        assert_eq!(candidate.head.parent_ids(), &[base.id().clone()]);
-        assert_eq!(candidate.head.tree_ids(), source.tree_ids());
-        assert!(candidate.dropped_commit_ids().is_empty());
-        assert_eq!(operation_id(&fixture.jj, &fixture.store).unwrap(), before);
-    }
-
     #[test]
     #[serial_test::serial(jj)]
     fn transitive_dependents_do_not_pin_the_parents_merged_lineage() {
@@ -6448,272 +5579,6 @@ mod tests {
             grandchild
         );
         assert!(conflicted_commits(&fixture.jj, &fixture.store, "main..feature").is_empty());
-    }
-
-    #[test]
-    #[ignore = "explicit maximum-receipt publication and resource workload"]
-    #[serial_test::serial(jj)]
-    fn remote_proof_checks_large_direct_receipt_and_missing_transitive_path() {
-        let fixture =
-            ReplayFixture::new(false).expect("bundled jj required for remote capacity proof");
-        let started = Instant::now();
-        let (local, remote) = futures::executor::block_on(async {
-            let repo = crate::load_repo_at_head(&fixture.store).await.unwrap();
-            let remote = repo
-                .store()
-                .get_commit(&normal_target(&repo, "feature").unwrap())
-                .unwrap();
-            let mut predecessors = (1..32_768)
-                .map(|n| CommitId::try_from_hex(format!("{n:040x}")).unwrap())
-                .collect::<Vec<_>>();
-            predecessors.push(remote.id().clone());
-            let mut tx = repo.start_transaction();
-            let local = tx
-                .repo_mut()
-                .new_commit(vec![remote.parent_ids()[0].clone()], remote.tree())
-                .set_predecessors(predecessors.clone())
-                .set_description("maximum direct proof")
-                .write()
-                .await
-                .unwrap();
-            let local_id = local.id().hex();
-            tx.repo_mut().set_local_bookmark_target(
-                RefName::new("feature"),
-                RefTarget::normal(local.id().clone()),
-            );
-            tx.repo_mut().set_remote_bookmark(
-                RefName::new("feature")
-                    .to_remote_symbol(jj_lib::ref_name::RemoteName::new("origin")),
-                jj_lib::op_store::RemoteRef {
-                    target: RefTarget::normal(remote.id().clone()),
-                    state: jj_lib::op_store::RemoteRefState::Tracked,
-                },
-            );
-            tx.commit("maximum remote receipt fixture").await.unwrap();
-            (local_id, remote.id().hex())
-        });
-        super::super::export_git_verified(
-            &fixture.jj,
-            &fixture.store,
-            true,
-            "capacity export",
-            &[("feature", &local)],
-        )
-        .unwrap();
-        // Import must observe the same remote coordinate as the tracked jj ref.
-        git(
-            fixture.project.path(),
-            &[
-                "remote",
-                "add",
-                "origin",
-                fixture.project.path().to_str().unwrap(),
-            ],
-        );
-        git(
-            fixture.project.path(),
-            &["update-ref", "refs/remotes/origin/feature", &remote],
-        );
-        fixture.run(&["git", "import"]);
-        let reopened =
-            futures::executor::block_on(crate::load_repo_at_head(&fixture.store)).unwrap();
-        let stored = reopened
-            .store()
-            .get_commit(&CommitId::try_from_hex(&local).unwrap())
-            .unwrap();
-        let tracked = reopened.view().get_remote_bookmark(
-            RefName::new("feature").to_remote_symbol(jj_lib::ref_name::RemoteName::new("origin")),
-        );
-        assert!(tracked.is_tracked(), "named import must preserve tracking");
-        assert_eq!(tracked.target.as_normal().unwrap().hex(), remote);
-        assert_eq!(stored.store_commit().predecessors.len(), 32_768);
-        assert_eq!(stored.store_commit().predecessors[32_767].hex(), remote);
-        let old_remote = reopened
-            .store()
-            .get_commit(&CommitId::try_from_hex(&remote).unwrap())
-            .unwrap();
-        let rewrite_started = Instant::now();
-        let retained = rewrite_predecessors(
-            &stored,
-            &Deadline::at(Instant::now() + Duration::from_secs(30)),
-        )
-        .unwrap();
-        let rewrite_elapsed = rewrite_started.elapsed();
-        assert_eq!(retained.len(), 32_769);
-        let discovery_started = Instant::now();
-        assert_eq!(
-            exact_base_successor(
-                reopened.as_ref(),
-                &old_remote,
-                &stored,
-                &HashSet::from([stored.id().clone()]),
-                true,
-                &Deadline::at(Instant::now() + Duration::from_secs(30))
-            )
-            .unwrap(),
-            Some(stored.id().clone())
-        );
-        let discovery_elapsed = discovery_started.elapsed();
-        use jj_lib::stacked_table::{TableSegment, TableStore};
-        let table = TableStore::load(fixture.store.join(".jj/repo/store/extra"), 20)
-            .get_head()
-            .unwrap();
-        let encoded = table.get_value(stored.id().as_bytes()).unwrap().len();
-        eprintln!("maximum receipt rewrite={rewrite_elapsed:?} exact_successor={discovery_elapsed:?} encoded_extras_bytes={encoded}");
-        let proof_started = Instant::now();
-        assert!(origin_copy_is_superseded_with_accepted(
-            &fixture.jj,
-            &fixture.store,
-            "feature",
-            &local,
-            &remote,
-            &[],
-            Duration::from_secs(30)
-        )
-        .unwrap());
-        eprintln!(
-            "maximum receipt export/import/reopen={:?}; direct remote proof={:?}",
-            started.elapsed(),
-            proof_started.elapsed()
-        );
-        let unavailable = futures::executor::block_on(async {
-            let repo = crate::load_repo_at_head(&fixture.store).await.unwrap();
-            let mut tx = repo.start_transaction();
-            let unknown =
-                CommitId::try_from_hex("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap();
-            assert!(repo.store().get_commit(&unknown).is_err());
-            let local = tx
-                .repo_mut()
-                .new_commit(stored.parent_ids().to_vec(), stored.tree())
-                .set_predecessors(vec![unknown])
-                .set_description("unavailable intermediate is not proof")
-                .write()
-                .await
-                .unwrap();
-            tx.repo_mut().set_local_bookmark_target(
-                RefName::new("feature"),
-                RefTarget::normal(local.id().clone()),
-            );
-            let id = local.id().hex();
-            tx.commit("unavailable intermediate").await.unwrap();
-            id
-        });
-        assert!(
-            matches!(origin_copy_is_superseded_with_accepted(&fixture.jj, &fixture.store, "feature", &unavailable, &remote, &[], Duration::from_secs(30)),
-            Err(AdvanceComputeError::UnaccountedRemoteCommits { commits }) if commits.contains(&remote))
-        );
-    }
-
-    #[test]
-    #[ignore = "explicit capacity/resource evidence workload"]
-    #[serial_test::serial(jj)]
-    fn deterministic_300_by_64_squash_capacity() {
-        let fixture = ReplayFixture::new(false).expect("bundled jj required");
-        let started = Instant::now();
-        let expected = futures::executor::block_on(async {
-            let repo = crate::load_repo_at_head(&fixture.store).await.unwrap();
-            let base = repo
-                .store()
-                .get_commit(&normal_target(&repo, "main").unwrap())
-                .unwrap();
-            let mut tx = repo.start_transaction();
-            let mut head = base;
-            let mut expected = HashSet::new();
-            for source in 0..300 {
-                let predecessors = (0..64)
-                    .map(|version| {
-                        CommitId::try_from_hex(format!("{:040x}", 1 + source * 64 + version))
-                            .unwrap()
-                    })
-                    .collect::<Vec<_>>();
-                expected.extend(predecessors.iter().cloned());
-                head = tx
-                    .repo_mut()
-                    .new_commit(vec![head.id().clone()], head.tree())
-                    .set_description(format!("source {source}"))
-                    .set_predecessors(predecessors)
-                    .write()
-                    .await
-                    .unwrap();
-                expected.insert(head.id().clone());
-            }
-            tx.repo_mut().set_local_bookmark_target(
-                RefName::new("feature"),
-                RefTarget::normal(head.id().clone()),
-            );
-            tx.commit("deterministic 300 source capacity fixture")
-                .await
-                .unwrap();
-            expected
-        });
-        let construction = started.elapsed();
-        let squash_started = Instant::now();
-        let (candidate, _) = compute_branch_squash(
-            &fixture.jj,
-            fixture.snapshot(),
-            "300 by 64 capacity",
-            Duration::from_secs(30),
-        )
-        .unwrap();
-        let squash_elapsed = squash_started.elapsed();
-        assert_eq!(
-            candidate
-                .head
-                .store_commit()
-                .predecessors
-                .iter()
-                .cloned()
-                .collect::<HashSet<_>>(),
-            expected
-        );
-        assert_eq!(expected.len(), 19_500);
-        let rewrite_started = Instant::now();
-        let retained = rewrite_predecessors(
-            &candidate.head,
-            &Deadline::at(Instant::now() + Duration::from_secs(30)),
-        )
-        .unwrap();
-        let rewrite_elapsed = rewrite_started.elapsed();
-        let retained = retained.into_iter().collect::<HashSet<_>>();
-        assert!(expected.is_subset(&retained));
-        let old = fixture.snapshot().coordinate.head;
-        let squash_id = candidate.head.id().clone();
-        install_branch_advance_local(&fixture.jj, candidate).unwrap();
-        let repo = futures::executor::block_on(crate::load_repo_at_head(&fixture.store)).unwrap();
-        let base = repo.store().get_commit(&squash_id).unwrap();
-        let old = repo
-            .store()
-            .get_commit(&CommitId::try_from_hex(&old).unwrap())
-            .unwrap();
-        let discovery_started = Instant::now();
-        assert_eq!(
-            exact_base_successor(
-                repo.as_ref(),
-                &old,
-                &base,
-                &HashSet::from([squash_id.clone()]),
-                true,
-                &Deadline::at(Instant::now() + Duration::from_secs(30))
-            )
-            .unwrap(),
-            Some(squash_id.clone())
-        );
-        let discovery_elapsed = discovery_started.elapsed();
-        use jj_lib::stacked_table::{TableSegment, TableStore};
-        let table = TableStore::load(fixture.store.join(".jj/repo/store/extra"), 20)
-            .get_head()
-            .unwrap();
-        let encoded = table.get_value(squash_id.as_bytes()).unwrap().len();
-        eprintln!("300x64 construction={construction:?} squash={squash_elapsed:?} rewrite={rewrite_elapsed:?} exact_successor={discovery_elapsed:?} receipt_count={} encoded_extras_bytes={encoded}", expected.len());
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            eprintln!(
-                "resource {}",
-                status
-                    .lines()
-                    .find(|line| line.starts_with("VmHWM:"))
-                    .unwrap_or("VmHWM unavailable")
-            );
-        }
     }
 
     struct ReplayFixture {
@@ -7727,370 +6592,6 @@ mod tests {
             Err(AdvanceInstallError::Expired)
         ));
         assert_eq!(operation_id(&jj, &store).unwrap(), before);
-    }
-
-    #[test]
-    #[ignore = "resource evidence: 165 sources across 30 production carries"]
-    #[serial_test::serial(jj)]
-    fn real_replay_165_by_30_preserves_exact_dormant_child_proof() {
-        let fixture = ReplayFixture::new(false).expect("bundled jj required for replay evidence");
-        let started = Instant::now();
-        let budget = Duration::from_secs(60);
-        let inherited = futures::executor::block_on(async {
-            let repo = crate::load_repo_at_head(&fixture.store).await.unwrap();
-            let base = repo
-                .store()
-                .get_commit(&normal_target(&repo, "main").unwrap())
-                .unwrap();
-            let mut tx = repo.start_transaction();
-            let source = fixture_commit(tx.repo_mut(), &base, "inherited.txt", "inherited\n").await;
-            tx.repo_mut().add_head(&source).await.unwrap();
-            tx.repo_mut().set_local_bookmark_target(
-                RefName::new("feature"),
-                RefTarget::normal(source.id().clone()),
-            );
-            tx.commit("seed inherited squash proof").await.unwrap();
-            source.id().clone()
-        });
-        let (seed, _) =
-            compute_branch_squash(&fixture.jj, fixture.snapshot(), "inherited squash", budget)
-                .unwrap();
-        install_branch_advance_local(&fixture.jj, seed).unwrap();
-        let (original, child) = futures::executor::block_on(async {
-            let repo = crate::load_repo_at_head(&fixture.store).await.unwrap();
-            let mut source = repo
-                .store()
-                .get_commit(&normal_target(&repo, "feature").unwrap())
-                .unwrap();
-            let fork = source.clone();
-            let mut original = vec![source.id().clone()];
-            let mut tx = repo.start_transaction();
-            for n in 0..162 {
-                source = fixture_commit(
-                    tx.repo_mut(),
-                    &source,
-                    "source.txt",
-                    &format!("source {n}\n"),
-                )
-                .await;
-                original.push(source.id().clone());
-            }
-            let arm = fixture_commit(tx.repo_mut(), &fork, "arm.txt", "merged arm\n").await;
-            original.push(arm.id().clone());
-            let combined = fixture_commit(tx.repo_mut(), &source, "arm.txt", "merged arm\n").await;
-            source = tx
-                .repo_mut()
-                .new_commit(vec![source.id().clone(), arm.id().clone()], combined.tree())
-                .set_description("merge source arm")
-                .detach()
-                .write_hidden()
-                .await
-                .unwrap();
-            original.push(source.id().clone());
-            let child =
-                fixture_commit(tx.repo_mut(), &source, "child.txt", "dormant own suffix\n").await;
-            for (name, commit) in [
-                ("feature", &source),
-                ("child", &child),
-                ("dormant-copy", &child),
-            ] {
-                tx.repo_mut().add_head(commit).await.unwrap();
-                tx.repo_mut().set_local_bookmark_target(
-                    RefName::new(name),
-                    RefTarget::normal(commit.id().clone()),
-                );
-            }
-            tx.repo_mut().set_remote_bookmark(
-                RefName::new("child").to_remote_symbol(jj_lib::ref_name::RemoteName::new("origin")),
-                jj_lib::op_store::RemoteRef {
-                    target: RefTarget::normal(child.id().clone()),
-                    state: jj_lib::op_store::RemoteRefState::Tracked,
-                },
-            );
-            tx.commit("seed 165 sources and dormant children")
-                .await
-                .unwrap();
-            (original, child)
-        });
-        assert_eq!(original.len(), 165);
-        let mut generations = original.iter().cloned().collect::<HashSet<_>>();
-        let carry_started = Instant::now();
-        for n in 0..30 {
-            futures::executor::block_on(async {
-                let repo = crate::load_repo_at_head(&fixture.store).await.unwrap();
-                let base = repo
-                    .store()
-                    .get_commit(&normal_target(&repo, "main").unwrap())
-                    .unwrap();
-                let mut tx = repo.start_transaction();
-                let base = fixture_commit(
-                    tx.repo_mut(),
-                    &base,
-                    "base.txt",
-                    &format!("base carry {n}\n"),
-                )
-                .await;
-                tx.repo_mut().add_head(&base).await.unwrap();
-                tx.repo_mut().set_local_bookmark_target(
-                    RefName::new("main"),
-                    RefTarget::normal(base.id().clone()),
-                );
-                tx.commit("advance base for production carry")
-                    .await
-                    .unwrap();
-            });
-            let snapshot = fixture
-                .snapshot()
-                .with_dependent_bookmarks(vec!["child".into(), "dormant-copy".into()]);
-            let candidate = compute_branch_advance(&fixture.jj, snapshot, None, budget).unwrap();
-            assert!(candidate.dropped_commit_ids().is_empty());
-            install_branch_advance_local(&fixture.jj, candidate).unwrap();
-            // Detached objects are not in the captured immutable index. Record
-            // each generation only after the production installer indexes it.
-            let installed = fixture.snapshot();
-            let deadline = Deadline::at(Instant::now() + budget);
-            let commits = futures::executor::block_on(branch_commits(
-                installed.repo.as_ref(),
-                &CommitId::try_from_hex(&installed.coordinate.head).unwrap(),
-                &CommitId::try_from_hex(&installed.coordinate.base).unwrap(),
-                &deadline,
-                None,
-            ))
-            .unwrap();
-            assert_eq!(commits.len(), 165);
-            generations.extend(commits.iter().map(|commit| commit.id().clone()));
-        }
-        let carry_elapsed = carry_started.elapsed();
-        let snapshot = fixture
-            .snapshot()
-            .with_dependent_bookmarks(vec!["child".into(), "dormant-copy".into()]);
-        let base = CommitId::try_from_hex(&snapshot.coordinate.base).unwrap();
-        let source = snapshot
-            .repo
-            .store()
-            .get_commit(&CommitId::try_from_hex(&snapshot.coordinate.head).unwrap())
-            .unwrap();
-        let deadline = Deadline::at(Instant::now() + budget);
-        let commits = futures::executor::block_on(branch_commits(
-            snapshot.repo.as_ref(),
-            source.id(),
-            &base,
-            &deadline,
-            None,
-        ))
-        .unwrap();
-        let mut expected = HashSet::new();
-        for commit in &commits {
-            expected.insert(commit.id().clone());
-            for predecessor in &commit.store_commit().predecessors {
-                if !snapshot.repo.index().has_id(predecessor).unwrap()
-                    || !snapshot
-                        .repo
-                        .index()
-                        .checked_is_ancestor(predecessor, &base)
-                        .unwrap()
-                {
-                    expected.insert(predecessor.clone());
-                }
-            }
-        }
-        assert!(
-            expected.len() > 4096,
-            "must reproduce the former receipt ceiling"
-        );
-        assert!(
-            generations.is_subset(&expected),
-            "every retained generation must survive"
-        );
-        assert!(
-            expected.contains(&inherited),
-            "nested squash proof survives carries"
-        );
-        let before = operation_id(&fixture.jj, &fixture.store).unwrap();
-        let squash_started = Instant::now();
-        let (squash, _) =
-            compute_branch_squash(&fixture.jj, snapshot, "land real replay workload", budget)
-                .unwrap();
-        let squash_elapsed = squash_started.elapsed();
-        assert_eq!(squash.head.parent_ids(), &[base]);
-        assert_eq!(squash.head.tree_ids(), source.tree_ids());
-        assert!(squash.dropped_commit_ids().is_empty());
-        assert_eq!(
-            squash
-                .head
-                .store_commit()
-                .predecessors
-                .iter()
-                .cloned()
-                .collect::<HashSet<_>>(),
-            expected
-        );
-        assert_eq!(operation_id(&fixture.jj, &fixture.store).unwrap(), before);
-        assert_eq!(
-            bookmark_commit(&fixture.jj, &fixture.store, "child").unwrap(),
-            child.id().hex()
-        );
-        let squash_id = squash.head.id().clone();
-        use jj_lib::stacked_table::{TableSegment, TableStore};
-        let extras = TableStore::load(fixture.store.join(".jj/repo/store/extra"), 20);
-        let extras_head = extras.get_head().unwrap();
-        let extras_bytes = extras_head.get_value(squash_id.as_bytes()).unwrap().len();
-        assert!(extras_bytes > expected.len() * 20);
-        eprintln!("real-replay protobuf_extras_bytes={extras_bytes}");
-        let encoded = std::process::Command::new("git")
-            .arg("-C")
-            .arg(fixture.project.path())
-            .args(["cat-file", "-s", &squash_id.hex()])
-            .output()
-            .unwrap();
-        assert!(encoded.status.success());
-        eprintln!("real-replay receipts={} carries={carry_elapsed:?} squash={squash_elapsed:?} git_commit_bytes={}",
-            expected.len(), String::from_utf8_lossy(&encoded.stdout).trim());
-        install_branch_advance_local(&fixture.jj, squash).unwrap();
-        for pass in 0..2 {
-            if pass == 1 {
-                futures::executor::block_on(async {
-                    let repo = crate::load_repo_at_head(&fixture.store).await.unwrap();
-                    let base = repo
-                        .store()
-                        .get_commit(&normal_target(&repo, "main").unwrap())
-                        .unwrap();
-                    let mut tx = repo.start_transaction();
-                    let base =
-                        fixture_commit(tx.repo_mut(), &base, "base.txt", "after squash\n").await;
-                    tx.repo_mut().add_head(&base).await.unwrap();
-                    tx.repo_mut().set_local_bookmark_target(
-                        RefName::new("main"),
-                        RefTarget::normal(base.id().clone()),
-                    );
-                    tx.commit("advance base for squash rewrite").await.unwrap();
-                });
-                let rewrite_started = Instant::now();
-                let candidate = compute_branch_advance(
-                    &fixture.jj,
-                    fixture
-                        .snapshot()
-                        .with_dependent_bookmarks(vec!["child".into(), "dormant-copy".into()]),
-                    None,
-                    budget,
-                )
-                .unwrap();
-                let retained = candidate
-                    .head
-                    .store_commit()
-                    .predecessors
-                    .iter()
-                    .cloned()
-                    .collect::<HashSet<_>>();
-                assert!(expected.is_subset(&retained));
-                install_branch_advance_local(&fixture.jj, candidate).unwrap();
-                eprintln!("real-replay squash rewrite={:?}", rewrite_started.elapsed());
-            }
-            let discovery_started = Instant::now();
-            let snapshot = capture_branch_advance(&fixture.store, "child", "feature")
-                .unwrap()
-                .with_dependent_bookmarks(vec!["dormant-copy".into()]);
-            let base = snapshot
-                .repo
-                .store()
-                .get_commit(&normal_target(&snapshot.repo, "feature").unwrap())
-                .unwrap();
-            let deadline = Deadline::at(Instant::now() + budget);
-            let commits = futures::executor::block_on(branch_commits(
-                snapshot.repo.as_ref(),
-                child.id(),
-                base.id(),
-                &deadline,
-                None,
-            ))
-            .unwrap();
-            let (_, mapping) = futures::executor::block_on(replay_boundaries(
-                &snapshot, &commits, &child, &base, &deadline,
-            ))
-            .unwrap();
-            for id in &original {
-                assert_eq!(
-                    mapping.get(id),
-                    Some(base.id()),
-                    "exact prefix mapping for {}",
-                    id.hex()
-                );
-            }
-            let candidate = compute_branch_advance(&fixture.jj, snapshot, None, budget).unwrap();
-            assert_eq!(candidate.head.change_id(), child.change_id());
-            assert_eq!(candidate.head.parent_ids(), &[base.id().clone()]);
-            assert_eq!(
-                candidate
-                    .dropped_commit_ids()
-                    .iter()
-                    .cloned()
-                    .collect::<HashSet<_>>(),
-                original.iter().map(CommitId::hex).collect::<HashSet<_>>()
-            );
-            let path = RepoPathBuf::from_internal_string("child.txt").unwrap();
-            let mut tree = MergedTreeBuilder::new(base.tree());
-            tree.set_or_remove(
-                path.clone(),
-                futures::executor::block_on(child.tree().path_value(&path)).unwrap(),
-            );
-            assert_eq!(
-                candidate.head.tree_ids(),
-                futures::executor::block_on(tree.write_tree())
-                    .unwrap()
-                    .tree_ids()
-            );
-            assert_eq!(
-                bookmark_commit(&fixture.jj, &fixture.store, "child").unwrap(),
-                child.id().hex()
-            );
-            assert_eq!(
-                bookmark_commit(&fixture.jj, &fixture.store, "dormant-copy").unwrap(),
-                child.id().hex()
-            );
-            // Keep the child dormant for recognition after the squash rewrite.
-            if pass == 1 {
-                let accepted = install_branch_advance_local(&fixture.jj, candidate).unwrap();
-                assert_eq!(
-                    accepted
-                        .dropped_commit_ids
-                        .iter()
-                        .cloned()
-                        .collect::<HashSet<_>>(),
-                    original.iter().map(CommitId::hex).collect::<HashSet<_>>()
-                );
-                let accepted_proof = AcceptedAdvanceDrops {
-                    head_after: accepted.head.clone(),
-                    dropped_commit_ids: accepted.dropped_commit_ids.clone(),
-                };
-                assert!(origin_copy_is_superseded_with_accepted(
-                    &fixture.jj,
-                    &fixture.store,
-                    "child",
-                    &accepted.head,
-                    &child.id().hex(),
-                    &[accepted_proof],
-                    budget,
-                )
-                .unwrap());
-                assert_eq!(
-                    bookmark_commit(&fixture.jj, &fixture.store, "dormant-copy").unwrap(),
-                    child.id().hex()
-                );
-            }
-            eprintln!(
-                "real-replay discovery pass={pass} elapsed={:?}",
-                discovery_started.elapsed()
-            );
-        }
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            for line in status
-                .lines()
-                .filter(|line| line.starts_with("VmHWM:") || line.starts_with("VmRSS:"))
-            {
-                eprintln!("real-replay process memory {line}");
-            }
-        }
-        eprintln!("real-replay total={:?}", started.elapsed());
     }
 
     #[test]

@@ -142,7 +142,7 @@ pub enum ApprovalScope {
 
 /// The pending-approval statement, scope clause appended. Exposed to the tests
 /// that pin its plan.
-const PENDING_SQL: &str = concat!(
+const PENDING_SQL: &str =
     "SELECT j.id, j.issue_id, COALESCE(j.node_name, j.uri_segment), j.uri_segment,
         e.seq, i.number, p.key, a.id, a.output_name, a.version, a.created_at
    FROM jobs j
@@ -153,17 +153,14 @@ const PENDING_SQL: &str = concat!(
   WHERE a.confirmed = 0
     AND j.parent_job_id IS NULL
     AND j.status NOT IN ('complete', 'failed', 'cancelled')
-    AND i.status NOT IN (",
-    cairn_db::resolved_issue_statuses_sql!(),
-    ")
+    AND i.status NOT IN ('merged', 'closed')
     AND NOT EXISTS (SELECT 1 FROM merge_requests mr WHERE mr.job_id = j.id)
     AND NOT EXISTS (SELECT 1 FROM artifacts n
                      WHERE n.output_name = a.output_name AND n.job_id = a.job_id
                        AND n.version > a.version)
     AND NOT EXISTS (SELECT 1 FROM artifacts u
                      WHERE a.output_name IS NULL AND u.output_name IS NULL
-                       AND u.job_id = a.job_id AND u.version > a.version)"
-);
+                       AND u.job_id = a.job_id AND u.version > a.version)";
 
 const CONDITIONS_SQL: &str = "SELECT id, ask_id, until_json, created_at, fired_at, fired_kind,
         created_by

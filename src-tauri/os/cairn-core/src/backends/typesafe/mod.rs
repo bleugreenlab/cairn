@@ -280,7 +280,6 @@ pub(crate) fn decision_endpoint(api_key: &str) -> DecisionsEndpoint {
         ],
         context_limits: Some(CONTEXT_LIMITS.to_string()),
         extras: Default::default(),
-        withdrawal: None,
     }
 }
 

@@ -895,7 +895,7 @@ async fn produce_resource_segment(
     // so no key it does read is ever dropped.
     let mut resolved_target = resolved_target;
     let mut ignored: Vec<String> = Vec::new();
-    let mut rendered = loop {
+    let rendered = loop {
         let rendered = orch
             .resources()
             .produce_resource(orch, request, &resolved_target)
@@ -919,10 +919,9 @@ async fn produce_resource_segment(
                 .join(", ")
         })
         .filter(|keys| !keys.is_empty());
-    // The producer's own adjustments first, then each key it did not read.
-    let adjustment_lines: Vec<String> = std::mem::take(&mut rendered.adjustments)
-        .into_iter()
-        .chain(ignored.iter().map(|key| {
+    let ignored_lines: Vec<String> = ignored
+        .iter()
+        .map(|key| {
             cairn_common::adjustment::Adjustment::new(
                 format!("?{key}"),
                 format!("`{key}`"),
@@ -933,12 +932,11 @@ async fn produce_resource_segment(
                 "this resource does not read that key",
             )
             .to_string()
-        }))
+        })
         .collect();
     if rendered.failed {
         let mut segment = error_segment(target, rendered.content);
-        segment.meta.adjustments = adjustment_lines;
-        segment.affordance = rendered.affordance;
+        segment.meta.adjustments = ignored_lines;
         return segment;
     }
     let affordance = rendered.affordance;
@@ -1029,7 +1027,7 @@ async fn produce_resource_segment(
             }
         }
     };
-    segment.meta.adjustments = adjustment_lines;
+    segment.meta.adjustments = ignored_lines;
     if segment.meta.kind == SegmentKind::Grep {
         segment.meta.adjustments.extend(window_note);
     }

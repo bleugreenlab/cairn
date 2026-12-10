@@ -242,7 +242,6 @@ mod tests {
             verdict_environment_hash: None,
             stop: None,
             unrecorded_cache_checkpoint: None,
-            profile_refusal: None,
             build_job_processes: None,
             operator_environment: None,
         }

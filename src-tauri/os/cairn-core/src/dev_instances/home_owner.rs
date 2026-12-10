@@ -399,6 +399,7 @@ mod tests {
             checkout: None,
             source_terminal_session_id: None,
             seed: seed.into(),
+            force_copy: false,
             env: Default::default(),
         }
     }

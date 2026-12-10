@@ -6,7 +6,7 @@
 //! (compiled to WebAssembly) the frontend. It is pure path matching: no store
 //! is consulted, so an address means the same thing on every side.
 
-use crate::{is_reserved_node_segment, CairnResource, ThreadHome, DEFAULT_BROWSER_SLUG};
+use crate::{is_reserved_node_segment, CairnResource, DEFAULT_BROWSER_SLUG};
 
 /// The path segment under every `/db/` that never names a table. Under a thread
 /// it is the generated schema projection (`.../db/schema`); under `cairn://db`
@@ -27,8 +27,8 @@ pub fn reserved_table_segment_refusal(db_root: &str) -> String {
 /// what replaced it: a thread runs code without a turn only through a service
 /// (tenet 1313). Read, write, and `run` all reach this through
 /// [`delegate_thread_descendant`], so each says the same thing.
-fn retired_surface_refusal(project: &str, home: &ThreadHome, surface: &str) -> String {
-    let services = format!("{}/services", crate::build_thread_uri(project, home));
+fn retired_surface_refusal(project: &str, thread: &str, surface: &str) -> String {
+    let services = format!("{}/services", crate::build_thread_uri(project, thread));
     let shape = "write({changes:[{target:\"cairn:~/services/<name>\",mode:\"create\",\
          payload:{files:{\"main.ts\":\"import { serve } from '@cairn/sdk/service'; \
          serve({methods:{refresh: async (params, ctx) => { /* ctx.cairn.run([...]), \
@@ -52,113 +52,22 @@ fn retired_surface_refusal(project: &str, home: &ThreadHome, surface: &str) -> S
     )
 }
 
-/// Why an address beneath a child thread names nothing: a child thread has no
-/// children of its own (tenet 1510), and a segment that is not one of a
-/// thread's sub-addresses is not an artifact either, because a thread keeps
-/// none.
-fn one_level_refusal(project: &str, home: &ThreadHome, segment: &str) -> String {
-    format!(
-        "'{segment}' is not a sub-address of child thread {}: child threads are one level deep, so a child thread has no child threads of its own, and a thread keeps no artifacts. Its sub-addresses are the ones every thread has (chat, db, tasks, wakes, ...).",
-        crate::build_thread_uri(project, home)
-    )
-}
-
-/// The home a thread URI's path names and what remains of the path beneath it.
-///
-/// The outer parser stops every thread address at the top-level segment, so a
-/// child thread arrives as `Thread { home: top, path: [child, ..] }`. This is
-/// the one place that reads that first segment: a reserved thread sub-address
-/// keeps its meaning under the top-level thread, and any other segment is a
-/// child thread's name, refused when it could not be one.
-fn split_child(
-    project: &str,
-    home: ThreadHome,
-    path: Vec<String>,
-) -> Result<(ThreadHome, Vec<String>), String> {
-    let Some(parent) = home.top_level() else {
-        return Ok((home, path));
-    };
-    match path.first() {
-        Some(first) if !crate::thread_name::RESERVED_THREAD_SEGMENTS.contains(&first.as_str()) => {
-            let child = ThreadHome::parse_child(parent, first).map_err(|error| {
-                format!(
-                    "'{first}' under {} is neither a thread sub-address nor a child thread: {error}",
-                    crate::build_thread_uri(project, &home)
-                )
-            })?;
-            Ok((child, path[1..].to_vec()))
-        }
-        _ => Ok((home, path)),
-    }
-}
-
-/// The thread home a resource addresses AS ITS ROOT, with a child segment
-/// read: `cairn://p/P/parent` and `cairn://p/P/parent/child`, or `None` for
-/// anything beneath a home (or anything else).
-pub fn thread_root(resource: &CairnResource) -> Option<(String, ThreadHome)> {
-    let CairnResource::Thread {
-        project,
-        home,
-        path,
-    } = resource
-    else {
-        return None;
-    };
-    let (home, rest) = split_child(project, home.clone(), path.clone()).ok()?;
-    rest.is_empty().then(|| (project.clone(), home))
-}
-
-/// The home a thread URI names and the path beneath it, with a child segment
-/// read: what a caller matching the raw parse result `Thread { home, path }`
-/// needs, since a child arrives there as its parent's home with the child's
-/// name first in `path`. `None` for anything else, or for a segment that can
-/// be neither a sub-address nor a child.
-pub fn thread_home_path(resource: &CairnResource) -> Option<(String, ThreadHome, Vec<String>)> {
-    let CairnResource::Thread {
-        project,
-        home,
-        path,
-    } = resource
-    else {
-        return None;
-    };
-    let (home, rest) = split_child(project, home.clone(), path.clone()).ok()?;
-    Some((project.clone(), home, rest))
-}
-
-/// The thread `resource` belongs to: the thread itself, or anything its
-/// session or its tasks own, wherever the grammar delegated it. `None` for
-/// anything that is not under a thread's home.
-pub fn owning_thread_home(resource: &CairnResource) -> Option<ThreadHome> {
-    let reparsed;
-    let thread = match resource {
-        CairnResource::Thread { .. } => resource,
-        _ => {
-            reparsed = crate::parse_uri(&resource.to_uri())?;
-            &reparsed
-        }
-    };
-    thread_home_path(thread).map(|(_, home, _)| home)
-}
-
 /// The refusal for `resource` when it addresses a retired thread surface
 /// (`procedures` or `automations`, at session or task level).
 pub fn retired_surface(resource: &CairnResource) -> Option<String> {
     let CairnResource::Thread {
         project,
-        home,
+        name,
         path,
     } = resource
     else {
         return None;
     };
-    let (home, path) = split_child(project, home.clone(), path.clone()).ok()?;
-    let home = &home;
     let segments: Vec<&str> = path.iter().map(String::as_str).collect();
     match segments.as_slice() {
         [surface @ ("procedures" | "automations"), ..]
         | ["task", _, surface @ ("procedures" | "automations"), ..] => {
-            Some(retired_surface_refusal(project, home, surface))
+            Some(retired_surface_refusal(project, name, surface))
         }
         _ => None,
     }
@@ -171,14 +80,13 @@ pub fn retired_surface(resource: &CairnResource) -> Option<String> {
 /// are not merely unimplemented there — they name something that does not
 /// exist. Saying so is a better answer than the silent coercion into an
 /// artifact of that name this replaced.
-fn branchless_refusal(project: &str, home: &ThreadHome, segment: &str) -> String {
-    let name = home.path();
+fn branchless_refusal(project: &str, name: &str, segment: &str) -> String {
     format!(
         "A thread session has no branch, so '{segment}' does not apply to thread '{name}'. \
          Branch-shaped resources (diff, changed, rebase) belong to an execution node working \
          on an issue. To judge a revision from a thread, file a check request naming it: \
          append {{suite, revision}} to {}/checks.",
-        crate::build_thread_uri(project, home)
+        crate::build_thread_uri(project, name)
     )
 }
 
@@ -222,13 +130,12 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
     }
     let CairnResource::Thread {
         project,
-        home,
+        name,
         path,
     } = resource
     else {
         return Ok(resource);
     };
-    let (home, path) = split_child(&project, home, path)?;
 
     // Every node-family variant carries `project, number, exec_seq, node_id` in
     // the same shape, so the mapping reads as one line per addressable segment
@@ -239,7 +146,7 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
                 project: project.clone(),
                 number: 0,
                 exec_seq: 0,
-                node_id: home.session_coordinate(),
+                node_id: name.clone(),
                 $($field: $value,)*
             }
         };
@@ -264,50 +171,40 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         [] => {
             return Ok(CairnResource::Thread {
                 project,
-                home,
+                name,
                 path,
             })
         }
-        ["queue"] => CairnResource::ThreadQueue { project, home },
-        // A top-level thread's child threads: listed here, created by an
-        // append. A child has none (tenet 1510: one level deep).
-        ["threads"] if home.is_child() => {
-            return Err(format!(
-                "{} is a child thread, and child threads are one level deep: it cannot have child threads of its own. Create the thread under its parent, {}/threads, or as a top-level thread at cairn://p/{project}/threads.",
-                crate::build_thread_uri(&project, &home),
-                crate::build_thread_uri(
-                    &project,
-                    &home.parent_home().expect("a child home has a parent")
-                ),
-            ));
-        }
-        ["threads"] => CairnResource::ThreadChildren { project, home },
+        ["queue"] => CairnResource::ThreadQueue {
+            project,
+            thread: name,
+        },
 
         ["db"] | ["task", _, "db"] => {
-            return Ok(CairnResource::ThreadDb { project, home });
+            return Ok(CairnResource::ThreadDb { project, name });
         }
         // The schema projection keeps its arm ahead of the row grammar: `schema`
         // is reserved under `/db/`, so it never reaches the table arms below.
         ["db", "schema"] | ["task", _, "db", "schema"] => {
-            return Ok(CairnResource::ThreadDbSchema { project, home });
+            return Ok(CairnResource::ThreadDbSchema { project, name });
         }
         ["db", "schema", _] | ["task", _, "db", "schema", _] => {
             return Err(reserved_table_segment_refusal(&format!(
                 "{}/db",
-                crate::build_thread_uri(&project, &home)
+                crate::build_thread_uri(&project, &name)
             )));
         }
         ["db", table] | ["task", _, "db", table] => {
             return Ok(CairnResource::ThreadDbTable {
                 project,
-                home,
+                name,
                 table: decode_db_segment("table", table)?,
             });
         }
         ["db", table, pk] | ["task", _, "db", table, pk] => {
             return Ok(CairnResource::ThreadDbRow {
                 project,
-                home,
+                name,
                 table: decode_db_segment("table", table)?,
                 pk: decode_db_segment("primary key", pk)?,
             });
@@ -315,39 +212,35 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         // A thread's services are the thread's, from its session and its tasks
         // alike, as its database is.
         ["services"] | ["task", _, "services"] => {
-            return Ok(CairnResource::ThreadServices { project, home });
-        }
-        // The metrics a thread owns, seen from its session and its tasks alike.
-        ["metrics"] | ["task", _, "metrics"] => {
-            return Ok(CairnResource::ThreadMetrics { project, home });
+            return Ok(CairnResource::ThreadServices { project, name });
         }
         ["services", service] | ["task", _, "services", service] => {
             return Ok(CairnResource::ThreadService {
                 project,
-                home,
+                name,
                 service: (*service).to_string(),
             });
         }
         ["services", service, "status"] | ["task", _, "services", service, "status"] => {
             return Ok(CairnResource::ThreadServiceStatus {
                 project,
-                home,
+                name,
                 service: (*service).to_string(),
             });
         }
         ["services", service, "log"] | ["task", _, "services", service, "log"] => {
             return Ok(CairnResource::ThreadServiceLog {
                 project,
-                home,
+                name,
                 service: (*service).to_string(),
             });
         }
 
         // Branch-shaped, and a thread has no branch. Refused with the reason at
         // both levels rather than silently becoming an artifact of that name.
-        [segment @ ("diff" | "changed" | "rebase" | "preview")]
-        | ["task", _, segment @ ("diff" | "changed" | "rebase" | "preview")] => {
-            return Err(branchless_refusal(&project, &home, segment))
+        [segment @ ("diff" | "changed" | "rebase")]
+        | ["task", _, segment @ ("diff" | "changed" | "rebase")] => {
+            return Err(branchless_refusal(&project, &name, segment))
         }
 
         // ---- Session level ----
@@ -362,13 +255,6 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             event_seq: parse_seq("chat event", event)?,
         ),
         ["artifact"] => at_thread!(NodeArtifact, name: None),
-        // Two artifact-shaped names keep their meaning at session level now
-        // that a bare segment is a child thread: `tenets` is the facet where a
-        // thread's proposals are answered (`Surface::ThreadTenets`), and `arc`
-        // is retired with a refusal that says what replaced it.
-        [name @ ("tenets" | "arc")] => {
-            at_thread!(NodeArtifact, name: Some((*name).to_string()))
-        }
         ["symbols"] => at_thread!(NodeSymbols, symbol: None),
         ["symbols", symbol] => at_thread!(NodeSymbols, symbol: Some((*symbol).to_string())),
         ["todos"] => at_thread!(JobTodos, task_name: None),
@@ -410,11 +296,14 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             slug: (*slug).to_string(),
             request_id: (*request_id).to_string(),
         ),
-        // Under a top-level thread a bare non-reserved segment is a child
-        // thread, read by `split_child` above. Under a child it names nothing:
-        // there are no grandchildren, and a thread session keeps no artifacts.
-        [segment, ..] if !is_reserved_node_segment(segment) && *segment != "queue" => {
-            return Err(one_level_refusal(&project, &home, segment));
+        // A trailing non-reserved segment names an artifact type, exactly as it
+        // does under a node, where a thread session's own write is refused (a
+        // thread keeps no artifacts) and its tasks' return. The guard is
+        // `is_reserved_node_segment` at both levels now: the ad-hoc four-name
+        // exclusion list this replaced is why `browser`, `checks`, and `diff`
+        // from a thread session became artifacts of that name (CAIRN-3760).
+        [artifact] if !is_reserved_node_segment(artifact) => {
+            at_thread!(NodeArtifact, name: Some((*artifact).to_string()))
         }
 
         // ---- Task level ----
@@ -509,17 +398,6 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             slug: (*slug).to_string(),
             request_id: (*request_id).to_string(),
         ),
-        // What a node's task has no form of, a thread's task has none of either,
-        // for the same reasons and with the same advice.
-        ["task", task, segment, rest @ ..] if crate::TASK_ABSENT_SEGMENTS.contains(segment) => {
-            let owner = crate::build_thread_uri(&project, &home);
-            let task_uri = format!("{owner}/task/{task}");
-            let rest: String = rest.iter().map(|part| format!("/{part}")).collect();
-            return Err(
-                crate::task_absent_refusal(&owner, &task_uri, segment, &rest)
-                    .expect("every TASK_ABSENT_SEGMENTS entry has a refusal"),
-            );
-        }
         ["task", task, artifact] if !is_reserved_node_segment(artifact) => at_thread!(
             TaskArtifact,
             task_name: (*task).to_string(),
@@ -529,7 +407,7 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         _ => {
             return Ok(CairnResource::Thread {
                 project,
-                home,
+                name,
                 path,
             })
         }

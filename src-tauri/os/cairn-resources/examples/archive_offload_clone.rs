@@ -74,7 +74,7 @@ impl log::Log for Stderr {
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
-    cairn_checkenv::install_checkout_identity(env!("CARGO_MANIFEST_DIR"));
+    cairn_build_id::install();
     let level = match std::env::var("CLONE_LOG").as_deref() {
         Ok("debug") => log::LevelFilter::Debug,
         Ok("warn") => log::LevelFilter::Warn,
@@ -294,7 +294,7 @@ async fn snapshot(path: &str, archive: &str, limit: &str) -> Res<Json> {
         let jobs = jobs_of(&db, execution).await?;
         let mut chats = BTreeMap::new();
         for job in &jobs {
-            let raw = render_job_chat_raw_json(&db, job).await?;
+            let raw = render_job_chat_raw_json(&db, job).await;
             stubs += raw.matches(STUB_PREFIX).count();
             chats.insert(job.clone(), sha(raw.as_bytes()));
         }
@@ -421,7 +421,7 @@ async fn probe(path: &str, archive: &str, execution: &str) -> Res<Json> {
     let jobs = jobs_of(&db, execution).await?;
     let mut chats = Vec::new();
     for job in &jobs {
-        let raw = render_job_chat_raw_json(&db, job).await?;
+        let raw = render_job_chat_raw_json(&db, job).await;
         chats.push(json!({
             "job": job,
             "bytes": raw.len(),

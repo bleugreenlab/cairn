@@ -2,10 +2,10 @@
 //! enforces the rules that delete.
 //!
 //! The live database is bounded by rules, not by the project's age (tenet
-//! 1303). [`TABLE_RETENTION`] names a rule for every table the migrations
-//! create. `check:migrations` refuses a commit whose new migration leaves a
-//! table without one, and `every_table_has_a_retention_rule` proves the same
-//! against a migrated database. A rule says what bounds the table:
+//! 1303). [`TABLE_RETENTION`] names a rule for every table either lineage
+//! creates, the way `TABLE_SCOPES` names a scope, and
+//! `every_table_has_a_retention_rule` fails the build when a migration adds a
+//! table without one. A rule says what bounds the table:
 //!
 //! - [`Retention::Keep`]: kept for good, because it is small, authored, or the
 //!   long-term record.
@@ -44,19 +44,11 @@
 //! column. That matters because the obvious index costs too much to build: the
 //! columns sit after a large payload, and building `effect_outbox(state,
 //! updated_at)` took 39 s on the 10-30 production clone.
-//!
-//! A parent whose delete would make the engine walk a child table is deleted
-//! with foreign-key enforcement off, after the rule has cleared its children
-//! itself in bounded pages ([`UncheckedParent`]). No delete the evictor issues
-//! cascades into more rows than its page selected.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use futures_util::future::BoxFuture;
-
 use super::check_passes;
-use super::check_transports;
 use super::history_pack;
 use super::local_db::Site;
 use crate::storage::{
@@ -194,11 +186,9 @@ const AUTHORED: &str = "authored content, deleted only by its author or with its
 const ROLLUP: &str = "rollup: the long-term record history rolls up into";
 const SECURITY: &str = "security record, kept for audit";
 
-/// Every table the migrations create, with its rule. Proven exhaustive and
+/// Every table either lineage creates, with its rule. Proven exhaustive and
 /// free of stale entries by `every_table_has_a_retention_rule`.
 pub const TABLE_RETENTION: &[TableRetention] = &[
-    owned("job_history_revisions", "jobs"),
-    owned("message_replacements", "jobs"),
     owned("branch_conflict_clock", "projects"),
     owned("branch_conflict_episodes", "projects"),
     owned("pr_conflict_probes", "projects"),
@@ -207,16 +197,9 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("main_incident_budget", "projects"),
     owned("main_incidents", "projects"),
     owned("main_incident_evidence", "projects"),
-    // One row per previewed branch, and the preview instrument's events.
-    owned("previews", "projects"),
-    owned("preview_events", "projects"),
-    // One capture pass per branch: recording a pass deletes the branch's older ones.
-    owned("preview_captures", "projects"),
     // Skeleton: small rows that make URIs resolve.
     keep("projects", SKELETON),
     keep("issues", SKELETON),
-    keep("issue_endorsements", "authored thread endorsement stamps"),
-    keep("issue_endorsement_events", "immutable endorsement reciprocity evidence"),
     keep("jobs", SKELETON),
     keep("runs", SKELETON),
     // Inline and refused batches have no other durable lifecycle record.
@@ -253,10 +236,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     tiered("turn_embeddings").budget(1_024),
     // Evicted with its execution but not packed: a rebuildable cache, as every
     // history pack's manifest states.
-    // The header is a few KB per session; the bars live in its chunks, which go
-    // with it by cascade.
-    tiered("session_skyline_cache").budget(64),
-    owned("session_skyline_cache_chunks", "session_skyline_cache").budget(704),
+    tiered("session_skyline_cache").budget(768),
     keep("session_skyline_watermarks", "persistent session mutation identity, including deletion tombstones"),
     keep("skyline_vibe_mutations", "last vibe mutation per session/event, including deletion tombstones"),
     keep(
@@ -286,16 +266,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // A few rows per install that takes a declared regenerable path, each a
     // few kilobytes at most (a failure keeps a 4,000-character output tail).
     evict("branch_regenerations", Eviction::SettledRegenerations).budget(16),
-    // Project metrics (cairn/8648): definitions are small and authored, kept
-    // with their project, retired ones included; their readings are kept at
-    // full resolution for a year of observed time, about 105,000 rows a year
-    // for one metric read every five minutes.
-    owned("metrics", "projects").budget(16),
-    evict("metric_readings", Eviction::OldMetricReadings).budget(256),
-    // An issue's success criteria (cairn/8651): a handful per issue, each
-    // carrying its baseline and verdict as numbers, kept for the life of the
-    // issue with no eviction, so calibration can be read over all of them.
-    owned("issue_criteria", "issues").budget(16),
     // Durable measurement history keeps the since-recording health count true.
     owned("replay_comparisons", "projects"),
     // Pruned by their own owners.
@@ -386,16 +356,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
         "cleared when the executor prepares",
     ),
     owned_by(
-        "workspace_config_cadence_passes",
-        "cairn-core execution::checks_main::config_publication",
-        "retained config transition evidence for incident replay; removed with project",
-    ),
-    owned_by(
-        "workspace_config_cadence",
-        "cairn-core execution::checks_main::config_publication",
-        "one cursor per project, removed with its project",
-    ),
-    owned_by(
         "main_cadence_interruptions",
         "cairn-core execution::checks_main",
         "cleared when the cadence resumes",
@@ -473,13 +433,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // transport and the table reached 10.7 GB in 42 hours.
     evict("check_requests", Eviction::SettledCheckRequests).budget(64),
     evict("write_check_waves", Eviction::SettledCheckRequests).budget(32),
-    // A write-check lane's launch transport, once per distinct content, held
-    // only while an open request or undelivered wave may launch from it
-    // (cairn/8783). Owners release their edges as they settle or deliver,
-    // collecting what they held last; the rule is the backstop.
-    evict("check_transport_owners", Eviction::UnownedCheckTransports).budget(4),
-    evict("check_transport_pins", Eviction::UnownedCheckTransports).budget(1),
-    evict("check_transport_payloads", Eviction::UnownedCheckTransports).budget(64),
     // A row that is not a plain pass goes with its observation by cascade; the
     // plain passes rows recorded before cairn/7717 are folded into
     // `check_observation_passes` and deleted by the evictor.
@@ -491,7 +444,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("check_deferred_tests", "check_result_observations"),
     owned("check_audit_findings", "check_result_observations"),
     owned("check_result_commit_aliases", "check_result_observations"),
-    owned("check_result_workspace_aliases", "check_result_observations"),
     owned("check_observation_relabels", "check_result_observations"),
     undecided(
         "runtime_admission_requests",
@@ -499,11 +451,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
         "delete settled requests 30 days after they settle; prepared launches and calls cascade",
     ),
     owned("prepared_ordinary_launches", "runtime_admission_requests").budget(384),
-    keep(
-        "host_network_episodes",
-        "one short row per confirmed outage of this machine's network route",
-    ),
-    owned("host_offline_relaunches", "runs"),
     owned("prepared_runtime_calls", "runtime_admission_requests"),
     // A week of settled entries plus the live ones. Unmeasured since the
     // journal stopped repeating snapshots (cairn/7252): at 65-185k state rows
@@ -516,12 +463,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // One row of about 100 B per live issue execution on this runner, plus
     // the finished ones a queue pass has not reached yet.
     evict("run_queue", Eviction::FinishedRunQueueEntries).budget(16),
-    keep("queue_overrides", "authored queue audit; replay IDs survive payload archival").budget(16),
-    evict("queue_placements", Eviction::QueueEvidence).budget(64),
-    evict("queue_comparisons", Eviction::QueueEvidence).budget(128),
-    keep("queue_summary_cursors", "two fixed fair passive-summary scan cursors").budget(1),
-    evict("queue_placement_jobs", Eviction::QueueEvidence).budget(16),
-    owned_by("queue_position_locks", "queue authority", "retired with confirmed membership removal, including team executions").budget(4),
     // One row per resolved issue or resolution-cancelled turn whose clean-up
     // is still owed; the settlement retry deletes the ones it finishes.
     evict("resolution_cleanups", Eviction::GoneResolutionCleanups).budget(16),
@@ -533,10 +474,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
         "delete with its job; no foreign key carries it today",
     ),
     // Deleted with their parent.
-    owned("operator_deliveries", "jobs"),
-    owned("artifact_reads", "jobs"),
-    owned("task_stops", "jobs"),
-    owned("parent_wakes", "jobs"),
     owned("attention_pushes", "jobs"),
     owned("attention_read_cursors", "jobs"),
     owned("checkpoint_command_cache", "jobs"),
@@ -594,9 +531,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("message_recipients", "messages"),
     owned("thread_read_positions", "threads"),
     owned("headline_read_cursors", "threads"),
-    owned("parent_headline_cursors", "threads"),
     owned("thread_services", "threads"),
-    owned("thread_db_grants", "threads").budget(16),
     owned("service_schedules", "projects"),
     owned("wake_conditions", "threads"),
     owned("wake_measures", "threads"),
@@ -725,29 +660,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("request_report_receipts", "request_attempts"),
     // At most one row per parent attempt whose act chains into another kind.
     owned("request_chains", "request_attempts"),
-    // At most one row per parent attempt a runner restart carried.
-    owned("request_attempt_carries", "request_attempts"),
-    // One row per (workspace, scope, name) the operator has supplied: the
-    // slot's identity and the grant that binds it, never its value. Bounded by
-    // the slots an operator fills by hand, and kept so a slot reference stays
-    // stable.
-    keep("secret_slots", IDENTITY),
-    // A handful of rows per year: one per escrow or restore act the operator
-    // performs by hand on the desktop. The record of who could reach every
-    // stored secret, so kept.
-    keep("secret_store_escrow_events", IDENTITY),
-    // One row per security key the operator enrolls by hand. Revoked keys are
-    // tombstones kept so old acceptances that name them stay explicable.
-    keep("security_keys", IDENTITY),
-    // At most one enrollment and one revocation per key.
-    keep("security_key_events", IDENTITY),
-    // One row per physical key tap the runner issued a challenge for: human
-    // paced, at most one open per installation and operator credential.
-    keep("security_key_ceremonies", IDENTITY),
-    // One row per key-verified acceptance; explains old acceptances.
-    keep("security_key_proofs", IDENTITY),
-    // One row per key-authorized secret-store act; explains its journal entry.
-    keep("security_key_effect_claims", IDENTITY),
     keep("served_api_clients", IDENTITY),
     keep("subscription_periods", IDENTITY),
     keep("github_app", IDENTITY),
@@ -794,10 +706,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("analytics_rollup_backfill_state", MARKER),
     keep("app_boot_state", MARKER),
     keep("archival_backfill_state", MARKER),
-    keep(
-        "search_backfills",
-        "one cursor row per search backfill a migration seeds; a handful of rows",
-    ),
     keep("archival_progress", "one row per maintenance pass"),
     keep(
         "history_tier",
@@ -899,7 +807,7 @@ pub struct RetentionAudit {
     pub duplicated: Vec<&'static str>,
 }
 
-/// Audit the registry against `tables`. Over the tables the migrations create,
+/// Audit the registry against `tables`. Over the tables both lineages create,
 /// a clean audit is the registry's invariant (`every_table_has_a_retention_rule`).
 pub fn audit(tables: &BTreeSet<String>) -> RetentionAudit {
     let mut seen = BTreeSet::new();
@@ -975,10 +883,6 @@ const WATCHDOG_ROUTINE_AGE_S: i64 = 7 * DAY_S;
 /// The notification center shows a resolved entry for seven days after its
 /// cause resolved; past that no read returns it.
 const RESOLVED_NOTIFICATION_AGE_S: i64 = 7 * DAY_S;
-/// A metric reading is kept at full resolution for a year of observed time
-/// (`metric_readings.at_ms`); a criterion window older than that has no
-/// evidence left to judge.
-pub const METRIC_READING_AGE_S: i64 = 365 * DAY_S;
 /// An ad-hoc compile identity not run for this long is forgotten: its next
 /// run stands on its class prior again and measures itself once.
 const AD_HOC_PROFILE_AGE_S: i64 = 30 * DAY_S;
@@ -1062,10 +966,8 @@ pub(crate) const STREAM_CHUNKS: &str =
     "SELECT rowid FROM message_stream_chunks WHERE stream_id = ?1 LIMIT ?2";
 pub(crate) const CODEMAP_WALK: &str = "SELECT rowid, project_id, computed_at, invalidated_at \
      FROM codemap_cache WHERE rowid > ?1 ORDER BY rowid LIMIT ?2";
-/// Named, because the planner otherwise takes the primary key's index and
-/// opens every one of the project's rows for `computed_at`.
-pub(crate) const CODEMAP_NEWEST: &str = "SELECT max(computed_at) FROM codemap_cache \
-     INDEXED BY idx_codemap_cache_project_computed_at WHERE project_id = ?1";
+pub(crate) const CODEMAP_NEWEST: &str =
+    "SELECT max(computed_at) FROM codemap_cache WHERE project_id = ?1";
 pub(crate) const ARC_CHAINS: &str = "SELECT job_id, max(version) FROM artifacts \
      WHERE output_name = 'arc' AND job_id > ?1 GROUP BY job_id ORDER BY job_id LIMIT ?2";
 pub(crate) const ARC_SUPERSEDED: &str = "SELECT rowid, id, artifact_type, version FROM artifacts \
@@ -1106,11 +1008,6 @@ pub(crate) const RESOLVED_NOTIFICATION_WALK: &str = "SELECT rowid FROM operator_
      WHERE resolved_at IS NOT NULL AND cause_open = 0 AND owed_until IS NULL \
      AND resolved_at < ?1 ORDER BY resolved_at LIMIT ?2";
 
-/// Metric readings observed before the cutoff, oldest first, on the observed
-/// time index. A `running` attempt is never deleted: recovery finalizes it.
-pub(crate) const METRIC_READING_WALK: &str = "SELECT id FROM metric_readings \
-     WHERE at_ms < ?1 AND status <> 'running' ORDER BY at_ms, id LIMIT ?2";
-
 /// Ad-hoc identities' profiles last updated before the cutoff, as a seek on
 /// the primary key's `(identity_version, command_identity)` prefix.
 pub(crate) const AD_HOC_RESOURCE_WALK: &str = "SELECT rowid FROM command_resource_profiles \
@@ -1130,7 +1027,7 @@ pub(crate) const RUN_QUEUE_WALK: &str = concat!(
     "SELECT q.rowid, CASE WHEN EXISTS (SELECT 1 FROM executions e \
      WHERE e.id = q.execution_id AND NOT (",
     crate::live_execution_sql!(),
-    ") AND COALESCE((SELECT COALESCE(i.merged_at, i.closed_at, i.done_at) FROM issues i \
+    ") AND COALESCE((SELECT COALESCE(i.merged_at, i.closed_at) FROM issues i \
      WHERE i.id = e.issue_id), e.completed_at, q.added_at) < ?2) THEN 1 ELSE 0 END \
      FROM run_queue q WHERE q.rowid > ?1 ORDER BY q.rowid LIMIT ?3"
 );
@@ -1273,9 +1170,6 @@ pub enum Eviction {
     /// center's seven days ago. An open entry, and a failure a recovery still
     /// owes a successor, are never deleted, whatever their age.
     ResolvedNotifications,
-    /// `metric_readings` observed more than [`METRIC_READING_AGE_S`] ago,
-    /// successful and failed alike; a running attempt is never deleted.
-    OldMetricReadings,
     /// `run_queue` rows whose execution, in this database, stopped being live
     /// (superseded, withdrawn, or its issue merged or closed) more than an hour
     /// ago. The queue drops these itself; this rule is the bound when no pass
@@ -1302,14 +1196,6 @@ pub enum Eviction {
     /// of the job is still pending. An open request and a pending wave are
     /// never deleted.
     SettledCheckRequests,
-    /// `check_transport_owners` edges whose owner can no longer launch (the
-    /// request is gone or settled, the wave gone or delivered), then
-    /// `check_transport_payloads` and their `check_transport_pins` that no
-    /// edge holds. Owners release their own edges transactionally; this is the
-    /// backstop for an owner a cascade deleted and for a payload two
-    /// concurrent releases each left to the other. Age plays no part: an edge
-    /// of a live owner, and a payload it holds, are never deleted.
-    UnownedCheckTransports,
     /// Cache results older than 30 days, except rows at the newest input per
     /// job/check while the canonical live-job predicate still holds. A lane
     /// can combine a verdict and a newer no-verdict attempt across environments.
@@ -1323,14 +1209,12 @@ pub enum Eviction {
     /// oldest first; a scope with no proven copy stays. See
     /// [`crate::storage::history_pack::evict`].
     PackedHistory,
-    /// Archive terminal replay and prune seven-day terminal job payloads.
-    QueueEvidence,
 }
 
 impl Eviction {
     /// The initial order before budget-driven rotation. Watchdog evidence gets
     /// the first runtime turn rather than waiting behind payload-heavy journals.
-    pub const ALL: [Eviction; 22] = [
+    pub const ALL: [Eviction; 19] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1342,14 +1226,11 @@ impl Eviction {
         Eviction::SettledQueueEntries,
         Eviction::AdHocCommandProfiles,
         Eviction::ResolvedNotifications,
-        Eviction::OldMetricReadings,
         Eviction::FinishedRunQueueEntries,
         Eviction::GoneResolutionCleanups,
         Eviction::EndedPinMoves,
         Eviction::PlainPassTestResults,
         Eviction::SettledCheckRequests,
-        Eviction::UnownedCheckTransports,
-        Eviction::QueueEvidence,
         Eviction::OldCheckCache,
         Eviction::OldCheckObservations,
         Eviction::PackedHistory,
@@ -1368,17 +1249,14 @@ impl Eviction {
             Eviction::SettledQueueEntries => "settled_queue_entries",
             Eviction::AdHocCommandProfiles => "ad_hoc_command_profiles",
             Eviction::ResolvedNotifications => "resolved_notifications",
-            Eviction::OldMetricReadings => "old_metric_readings",
             Eviction::FinishedRunQueueEntries => "finished_run_queue_entries",
             Eviction::GoneResolutionCleanups => "gone_resolution_cleanups",
             Eviction::EndedPinMoves => "ended_pin_moves",
             Eviction::PlainPassTestResults => "plain_pass_test_results",
             Eviction::SettledCheckRequests => "settled_check_requests",
-            Eviction::UnownedCheckTransports => "unowned_check_transports",
             Eviction::OldCheckCache => "old_check_cache",
             Eviction::OldCheckObservations => "old_check_observations",
             Eviction::PackedHistory => "packed_history",
-            Eviction::QueueEvidence => "queue_evidence",
         }
     }
 
@@ -1400,34 +1278,14 @@ impl Eviction {
                 &["command_resource_profiles", "command_duration_profiles"]
             }
             Eviction::ResolvedNotifications => &["operator_notifications"],
-            Eviction::OldMetricReadings => &["metric_readings"],
             Eviction::FinishedRunQueueEntries => &["run_queue"],
             Eviction::GoneResolutionCleanups => &["resolution_cleanups"],
             Eviction::EndedPinMoves => &["inference_pin_moves"],
             Eviction::PlainPassTestResults => &["check_test_results"],
             Eviction::SettledCheckRequests => &["check_requests", "write_check_waves"],
-            Eviction::UnownedCheckTransports => &[
-                "check_transport_owners",
-                "check_transport_pins",
-                "check_transport_payloads",
-            ],
             Eviction::OldCheckCache => &["check_result_cache"],
-            Eviction::OldCheckObservations => &[
-                "check_result_observations",
-                "check_test_results",
-                "check_deferred_tests",
-                "check_audit_findings",
-                "check_observation_passes",
-                "check_observation_relabels",
-                "check_result_commit_aliases",
-                "check_result_workspace_aliases",
-            ],
+            Eviction::OldCheckObservations => &["check_result_observations"],
             Eviction::PackedHistory => &["events", "event_vibes", "event_read_tokens"],
-            Eviction::QueueEvidence => &[
-                "queue_placements",
-                "queue_comparisons",
-                "queue_placement_jobs",
-            ],
         }
     }
 
@@ -1435,70 +1293,16 @@ impl Eviction {
     pub fn measures_bytes(self) -> bool {
         matches!(
             self,
-            Eviction::SettledQueueEntries
-                | Eviction::SettledCheckRequests
-                | Eviction::UnownedCheckTransports
+            Eviction::SettledQueueEntries | Eviction::SettledCheckRequests
         )
     }
 
     async fn page(self, db: &LocalDb, now: i64, cursor: &mut Cursor) -> DbResult<Page> {
-        if self == Eviction::QueueEvidence {
-            let started = Instant::now();
-            if !cursor.gated_evidence.finished() {
-                let rows =
-                    super::queue_evidence::retire_gated_page(db, now, &mut cursor.gated_evidence)
-                        .await?;
-                return Ok(Page {
-                    rows,
-                    bytes: 0,
-                    select: Duration::ZERO,
-                    write: started.elapsed(),
-                    // A page that retained every row still advanced its keyset.
-                    done: false,
-                });
-            }
-            let rows = super::queue_evidence::maintain_page(
-                db,
-                now,
-                now.saturating_sub(cursor.history_window_secs),
-            )
-            .await?;
-            return Ok(Page {
-                rows,
-                bytes: 0,
-                select: Duration::ZERO,
-                write: started.elapsed(),
-                done: rows == 0,
-            });
-        }
         if matches!(
             self,
             Eviction::OldCheckCache | Eviction::OldCheckObservations
         ) {
             return check_retention_page(db, self, now, &mut cursor.check_retention).await;
-        }
-        if self == Eviction::UnownedCheckTransports {
-            let started = Instant::now();
-            let page = if cursor.transport_payloads {
-                check_transports::sweep_unowned_payloads(db, cursor.rowid).await?
-            } else {
-                check_transports::sweep_stale_edges(db, cursor.rowid).await?
-            };
-            cursor.rowid = page.last;
-            let done = page.finished && cursor.transport_payloads;
-            if page.finished && !cursor.transport_payloads {
-                // Edges first, so a payload the edge walk just freed is
-                // already gone and one it left is seen by the payload walk.
-                cursor.transport_payloads = true;
-                cursor.rowid = 0;
-            }
-            return Ok(Page {
-                rows: page.rows,
-                bytes: page.bytes,
-                select: Duration::ZERO,
-                write: started.elapsed(),
-                done,
-            });
         }
         if self == Eviction::PackedHistory {
             let cutoff = now.saturating_sub(cursor.history_window_secs);
@@ -1524,7 +1328,6 @@ impl Eviction {
             Eviction::SettledQueueEntries => select_settled_queue_entries(db, now, cursor).await?,
             Eviction::AdHocCommandProfiles => select_ad_hoc_profiles(db, now).await?,
             Eviction::ResolvedNotifications => select_resolved_notifications(db, now).await?,
-            Eviction::OldMetricReadings => select_old_metric_readings(db, now).await?,
             Eviction::FinishedRunQueueEntries => {
                 let cutoff = now - FINISHED_RUN_QUEUE_AGE_S;
                 select_flagged(db, "run_queue", RUN_QUEUE_WALK, cutoff, cursor).await?
@@ -1552,8 +1355,6 @@ impl Eviction {
                 unreachable!("paged by check_retention_page")
             }
             Eviction::PackedHistory => unreachable!("paged by history_pack::evict"),
-            Eviction::QueueEvidence => unreachable!("paged by queue_evidence"),
-            Eviction::UnownedCheckTransports => unreachable!("paged by check_transports"),
         };
         let select = started.elapsed();
         let rows = selection.rows();
@@ -1578,9 +1379,6 @@ impl Eviction {
                         .await?;
                     }
                     for (table, rowids) in deletes {
-                        if table == "run_queue" {
-                            retire_queue_rows(conn, &rowids, now).await?;
-                        }
                         delete_rowids(conn, table, &rowids).await?;
                     }
                     Ok(())
@@ -1589,31 +1387,16 @@ impl Eviction {
             .await?;
         } else if rows > 0 {
             let deletes = selection.deletes.clone();
-            if deletes
-                .iter()
-                .any(|(table, _)| unchecked_parent(table).is_some())
-            {
-                write_unchecked(db, move |conn| {
-                    Box::pin(async move {
-                        for (table, rowids) in &deletes {
-                            delete_page_rows(conn, table, rowids, now).await?;
-                        }
-                        Ok(())
-                    })
+            db.write(move |conn| {
+                let deletes = deletes.clone();
+                Box::pin(async move {
+                    for (table, rowids) in deletes {
+                        delete_rowids(conn, table, &rowids).await?;
+                    }
+                    Ok(())
                 })
-                .await?;
-            } else {
-                db.write(move |conn| {
-                    let deletes = deletes.clone();
-                    Box::pin(async move {
-                        for (table, rowids) in &deletes {
-                            delete_page_rows(conn, table, rowids, now).await?;
-                        }
-                        Ok(())
-                    })
-                })
-                .await?;
-            }
+            })
+            .await?;
         }
         Ok(Page {
             rows,
@@ -1789,18 +1572,10 @@ async fn check_retention_page(
     let tails = walk.tails;
     let changed = if rows.is_empty() {
         0
-    } else if !cache && !tails {
-        let (changed, resume) = evict_observations(db, rows, cutoff, write_scope).await?;
-        if let Some((rowid, ran_at)) = resume {
-            // The page's budget ran out inside this observation: the next
-            // page's tie seek (`ran_at = ?2 AND rowid > ?3`) starts at it.
-            walk.ran_at = ran_at;
-            walk.rowid = rowid - 1;
-        }
-        changed
     } else {
         db.write(move |conn| {
             let rows = rows.clone();
+            let scope = write_scope.clone();
             Box::pin(async move {
                 let mut changed = 0;
                 for (rowid, _) in rows {
@@ -1811,10 +1586,24 @@ async fn check_retention_page(
                         if !pinned {
                             changed += conn.execute("DELETE FROM check_result_cache WHERE rowid = ?1 AND ran_at < ?2", (rowid, cutoff)).await?;
                         }
-                    } else {
+                    } else if tails {
                         changed += conn.execute(
                             "UPDATE check_result_observations SET output_tail = '' WHERE rowid = ?1
                              AND ran_at < ?2 AND verdict = 'passed' AND output_tail <> ''", (rowid, cutoff)).await?;
+                    } else {
+                        let mut found = conn.query(
+                            "SELECT id FROM check_result_observations o WHERE rowid = ?1 AND ran_at < ?2 AND cadence = ?3
+                             AND NOT EXISTS (SELECT 1 FROM main_incident_sources s
+                                 WHERE s.observation_id = o.id AND s.observation_id IS NOT NULL AND s.processed_at IS NULL)
+                             AND NOT EXISTS (SELECT 1 FROM main_incident_evidence e JOIN issues i ON i.id = e.issue_id
+                                 WHERE e.observation_id = o.id AND e.observation_id IS NOT NULL
+                                   AND e.project_id = o.project_id AND i.status NOT IN ('merged', 'closed'))",
+                            (rowid, cutoff, scope.clone())).await?;
+                        let id = match found.next().await? { Some(row) => Some(row.text(0)?), None => None };
+                        drop(found);
+                        if let Some(id) = id {
+                            changed += evict_observation(conn, rowid, &id).await?;
+                        }
                     }
                 }
                 Ok(changed as usize)
@@ -1830,337 +1619,30 @@ async fn check_retention_page(
     })
 }
 
-/// A parent the evictor deletes with foreign-key enforcement off, having
-/// cleared every child itself.
-///
-/// The pinned engine (bleugreen/turso 1c3ccc2) counts a parent's children
-/// before it deletes the parent. For a child whose foreign-key column leads
-/// only a composite index, such as the primary key `(observation_id,
-/// test_id)`, that count walks the whole child table once for every parent
-/// row deleted, however few children the row has; the cascades themselves
-/// still seek. On 12-09 one observation that owned seven test rows held the
-/// write path for three minutes walking the 26 million rows of
-/// `check_test_results` (cairn/8859). With enforcement off the engine neither
-/// counts nor cascades, so the page clears the children in bounded seeks and,
-/// before it commits, proves through each child's index that no row still
-/// references a parent it deleted.
-#[derive(Debug)]
-pub(crate) struct UncheckedParent {
-    pub table: &'static str,
-    /// The parent column every child's foreign key references.
-    pub key: &'static str,
-    /// Every foreign key that references the parent. Nothing else would clear
-    /// a child left out, so `an_unchecked_parent_names_every_child_in_the_schema`
-    /// holds this list to the schema.
-    pub children: &'static [Child],
-}
-
-/// One foreign key into an [`UncheckedParent`].
-#[derive(Debug)]
-pub(crate) struct Child {
-    pub table: &'static str,
-    pub column: &'static str,
-    /// `None`: the child's rows go with the parent. `Some`: the child outlives
-    /// it, and this `SET` clause detaches it.
-    pub detach: Option<&'static str>,
-}
-
-const fn deleted_with(table: &'static str, column: &'static str) -> Child {
-    Child {
-        table,
-        column,
-        detach: None,
-    }
-}
-
-/// An evicted observation's own detail rows go with it. A cache verdict keeps
-/// its result and is marked evicted, and a check request keeps its row with no
-/// observation. Because no request is deleted, no job's `open_check_requests`
-/// (`stored_status::jobs`) moves, so the eviction owes that fact no write.
-pub(crate) const OBSERVATIONS: UncheckedParent = UncheckedParent {
-    table: "check_result_observations",
-    key: "id",
-    children: &[
-        Child {
-            table: "check_result_cache",
-            column: "source_observation_id",
-            detach: Some("source_observation_id = NULL, source_observation_evicted = 1"),
-        },
-        Child {
-            table: "check_requests",
-            column: "observation_id",
-            detach: Some("observation_id = NULL"),
-        },
-        deleted_with("check_test_results", "observation_id"),
-        deleted_with("check_deferred_tests", "observation_id"),
-        deleted_with("check_audit_findings", "observation_id"),
-        deleted_with("check_observation_passes", "observation_id"),
-        deleted_with("check_observation_relabels", "observation_id"),
-        deleted_with("check_result_commit_aliases", "source_observation_id"),
-        deleted_with("check_result_workspace_aliases", "source_observation_id"),
-    ],
-};
-
-/// A terminal stream's chunks are selected into its page ahead of it
-/// (`select_terminal_streams`), so the page only proves them gone.
-pub(crate) const STREAMS: UncheckedParent = UncheckedParent {
-    table: "message_streams",
-    key: "id",
-    children: &[deleted_with("message_stream_chunks", "stream_id")],
-};
-
-pub(crate) const UNCHECKED_PARENTS: &[&UncheckedParent] = &[&OBSERVATIONS, &STREAMS];
-
-fn unchecked_parent(table: &str) -> Option<&'static UncheckedParent> {
-    UNCHECKED_PARENTS
-        .iter()
-        .copied()
-        .find(|parent| parent.table == table)
-}
-
-/// The most rows one observation page writes: child rows deleted or detached
-/// plus observations deleted. Each statement in the page touches at most what
-/// is left of it, so none writes more than this however many children an
-/// observation owns; an observation with more is finished by later pages and
-/// passes.
-pub const OBSERVATION_PAGE_ROWS: usize = PAGE_ROWS;
-
-/// Up to `?2` rowids of a child's rows that reference the parent key `?1`, a
-/// seek on the index that leads with the child's column.
-pub(crate) fn child_rows_sql(child: &Child) -> String {
-    format!(
-        "SELECT rowid FROM {} WHERE {} = ?1 LIMIT ?2",
-        child.table, child.column
+/// Delete one selected observation, detaching the records that outlive it
+/// first. Its cascades take only its own detail rows: a cache verdict keeps
+/// its result and is marked evicted, and a check request keeps its row with
+/// no observation. Because no request is deleted, no job's
+/// `open_check_requests` (`stored_status::jobs`) moves, so the eviction owes
+/// that fact no write.
+async fn evict_observation(conn: &TrackedConnection, rowid: i64, id: &str) -> DbResult<u64> {
+    conn.execute(
+        "UPDATE check_result_cache SET source_observation_id = NULL, \
+         source_observation_evicted = 1 WHERE source_observation_id = ?1",
+        (id.to_string(),),
     )
-}
-
-/// The observation `rowid` if it is still past its cadence window and no
-/// unprocessed main-incident source or open incident cites it: the same
-/// condition as the `main_incident_source_retention_guard` trigger, checked
-/// before any of its children go.
-async fn evictable_observation(
-    conn: &TrackedConnection,
-    rowid: i64,
-    cutoff: i64,
-    cadence: &str,
-) -> DbResult<Option<String>> {
-    let mut found = conn
-        .query(
-            concat!(
-                "SELECT id FROM check_result_observations o WHERE rowid = ?1 AND ran_at < ?2 AND cadence = ?3
-                 AND NOT EXISTS (SELECT 1 FROM main_incident_sources s
-                     WHERE s.observation_id = o.id AND s.observation_id IS NOT NULL AND s.processed_at IS NULL)
-                 AND NOT EXISTS (SELECT 1 FROM main_incident_evidence e JOIN issues i ON i.id = e.issue_id
-                     WHERE e.observation_id = o.id AND e.observation_id IS NOT NULL
-                       AND e.project_id = o.project_id AND i.status NOT IN (",
-                crate::resolved_issue_statuses_sql!(),
-                "))"
-            ),
-            (rowid, cutoff, cadence.to_string()),
-        )
-        .await?;
-    let id = match found.next().await? {
-        Some(row) => Some(row.text(0)?),
-        None => None,
-    };
-    drop(found);
-    Ok(id)
-}
-
-/// One observation page's write. Each candidate still evictable has its
-/// children cleared ([`clear_children`]) and is then deleted, all within
-/// [`OBSERVATION_PAGE_ROWS`]. Returns the rows written and, when the budget ran
-/// out before a candidate was gone, its `(rowid, ran_at)`, where the next page
-/// resumes. Every page checks its candidate again in its own transaction, so an
-/// observation that became incident evidence meanwhile keeps what it has left.
-async fn evict_observations(
-    db: &LocalDb,
-    candidates: Vec<(i64, i64)>,
-    cutoff: i64,
-    cadence: String,
-) -> DbResult<(usize, Option<(i64, i64)>)> {
-    write_unchecked(db, move |conn| {
-        Box::pin(async move {
-            let mut budget = OBSERVATION_PAGE_ROWS;
-            let mut written = 0;
-            for (rowid, ran_at) in candidates {
-                let Some(id) = evictable_observation(conn, rowid, cutoff, &cadence).await? else {
-                    continue;
-                };
-                let (rows, cleared) = clear_children(conn, &OBSERVATIONS, &id, budget).await?;
-                written += rows;
-                budget -= rows;
-                if !cleared || budget == 0 {
-                    return Ok((written, Some((rowid, ran_at))));
-                }
-                // The retention guard trigger still fires with enforcement
-                // off. It cannot skip this row, whose condition was checked
-                // in this transaction, but if it did the children would be
-                // gone and the observation kept, so the page rolls back.
-                if delete_rowids(conn, OBSERVATIONS.table, &[rowid]).await? != 1 {
-                    return Err(crate::storage::DbError::internal(format!(
-                        "observation {id} was not deleted after its children were cleared"
-                    )));
-                }
-                prove_unreferenced(conn, &OBSERVATIONS, &[id]).await?;
-                written += 1;
-                budget -= 1;
-            }
-            Ok((written, None))
-        })
-    })
-    .await
-}
-
-/// Delete or detach up to `budget` of the rows across `parent`'s children that
-/// reference `key`, child by child, each statement a seek on the child's index
-/// and then a literal rowid list. Returns the rows written and whether none
-/// remain; a child that filled the budget may have more.
-async fn clear_children(
-    conn: &TrackedConnection,
-    parent: &UncheckedParent,
-    key: &str,
-    budget: usize,
-) -> DbResult<(usize, bool)> {
-    let mut written = 0;
-    for child in parent.children {
-        let room = budget - written;
-        if room == 0 {
-            return Ok((written, false));
-        }
-        let mut found = conn
-            .query(&child_rows_sql(child), (key.to_string(), room as i64))
-            .await?;
-        let mut rowids = Vec::new();
-        while let Some(row) = found.next().await? {
-            rowids.push(row.i64(0)?);
-        }
-        drop(found);
-        if rowids.is_empty() {
-            continue;
-        }
-        match child.detach {
-            None => {
-                delete_rowids(conn, child.table, &rowids).await?;
-            }
-            Some(set) => {
-                let values: Vec<Value> = rowids.iter().copied().map(Value::Integer).collect();
-                conn.execute(
-                    &format!(
-                        "UPDATE {} SET {set} WHERE rowid IN ({})",
-                        child.table,
-                        placeholders(rowids.len())
-                    ),
-                    values,
-                )
-                .await?;
-            }
-        }
-        written += rowids.len();
-        if rowids.len() == room {
-            return Ok((written, false));
-        }
-    }
-    Ok((written, true))
-}
-
-/// Fail the page if a child of `parent` still references one of `keys`: with
-/// enforcement off, this is the check the engine did not make.
-async fn prove_unreferenced(
-    conn: &TrackedConnection,
-    parent: &UncheckedParent,
-    keys: &[String],
-) -> DbResult<()> {
-    for child in parent.children {
-        for key in keys {
-            let mut rows = conn
-                .query(&child_rows_sql(child), (key.clone(), 1i64))
-                .await?;
-            let referenced = rows.next().await?.is_some();
-            drop(rows);
-            if referenced {
-                return Err(crate::storage::DbError::internal(format!(
-                    "{}.{} still references {} {key}, which this page deletes",
-                    child.table, child.column, parent.table
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Run `body` in one transaction on a dedicated connection with foreign-key
-/// enforcement off, for a page that keeps the invariant itself
-/// ([`UncheckedParent`], [`delete_versions`]). The connection never enters
-/// the pool, enforcement is restored on it, and it is dropped here, so the
-/// setting cannot reach any other write (cairn/8830).
-async fn write_unchecked<T>(
-    db: &LocalDb,
-    body: impl for<'c> FnOnce(&'c TrackedConnection) -> BoxFuture<'c, DbResult<T>>,
-) -> DbResult<T> {
-    let conn = db.connect().await?;
-    // Before BEGIN: the pragma is a no-op inside an open transaction.
-    conn.execute("PRAGMA foreign_keys = OFF", ()).await?;
-    let outcome: DbResult<T> = async {
-        conn.execute(db.concurrent_begin(), ()).await?;
-        let value = body(&conn).await?;
-        conn.execute("COMMIT", ()).await?;
-        Ok(value)
-    }
-    .await;
-    if outcome.is_err() {
-        let _ = conn.execute("ROLLBACK", ()).await;
-    }
-    let restored = conn.execute("PRAGMA foreign_keys = ON", ()).await;
-    let value = outcome?;
-    restored?;
-    Ok(value)
-}
-
-/// Delete one table's share of a page. A table that is an [`UncheckedParent`]
-/// is written on [`write_unchecked`] and proved unreferenced once its rows
-/// are gone.
-async fn delete_page_rows(
-    conn: &TrackedConnection,
-    table: &str,
-    rowids: &[i64],
-    now: i64,
-) -> DbResult<()> {
-    if table == "run_queue" {
-        retire_queue_rows(conn, rowids, now).await?;
-    }
-    // A request or wave this rule deletes has already released its launch
-    // transport as it settled or was delivered; releasing again here keeps
-    // that true of a row that reached this page some other way.
-    check_transports::release_owner_rows(conn, table, rowids).await?;
-    let Some(parent) = unchecked_parent(table) else {
-        delete_rowids(conn, table, rowids).await?;
-        return Ok(());
-    };
-    let values: Vec<Value> = rowids.iter().copied().map(Value::Integer).collect();
-    let mut rows = conn
-        .query(
-            &format!(
-                "SELECT {} FROM {table} WHERE rowid IN ({})",
-                parent.key,
-                placeholders(rowids.len())
-            ),
-            values,
-        )
-        .await?;
-    let mut keys = Vec::new();
-    while let Some(row) = rows.next().await? {
-        keys.push(row.text(0)?);
-    }
-    drop(rows);
-    delete_rowids(conn, table, rowids).await?;
-    prove_unreferenced(conn, parent, &keys).await
+    .await?;
+    conn.execute(
+        "UPDATE check_requests SET observation_id = NULL WHERE observation_id = ?1",
+        (id.to_string(),),
+    )
+    .await?;
+    delete_rowids(conn, "check_result_observations", &[rowid]).await
 }
 
 /// Where a rule's walk stands within one pass.
 #[derive(Debug, Default)]
 struct Cursor {
-    gated_evidence: super::queue_evidence::GatedEvidenceWalk,
     check_retention: CheckRetentionWalk,
     rowid: i64,
     /// Arc chains: the job being trimmed, its newest version, and the last
@@ -2176,9 +1658,6 @@ struct Cursor {
     /// Settled check requests: the request walk is finished and the wave walk
     /// is under way.
     check_waves: bool,
-    /// Unowned check transports: the edge walk is finished and the payload
-    /// walk is under way.
-    transport_payloads: bool,
     /// Packed history: the window the pass was given, and the walk.
     history_window_secs: i64,
     packed: history_pack::evict::PackedWalk,
@@ -2238,24 +1717,6 @@ struct Page {
     done: bool,
 }
 
-async fn retire_queue_rows(conn: &TrackedConnection, rowids: &[i64], now: i64) -> DbResult<()> {
-    for rowid in rowids {
-        let mut rows = conn
-            .query(
-                "SELECT execution_id, membership_id FROM run_queue WHERE rowid = ?1",
-                (*rowid,),
-            )
-            .await?;
-        if let Some(row) = rows.next().await? {
-            let (execution, membership) = (row.text(0)?, row.text(1)?);
-            drop(rows);
-            super::queue_evidence::retire_membership_conn(conn, &execution, &membership, now)
-                .await?;
-        }
-    }
-    Ok(())
-}
-
 fn placeholders(count: usize) -> String {
     (1..=count)
         .map(|index| format!("?{index}"))
@@ -2284,51 +1745,60 @@ pub(crate) const ARC_DANGLING: &str = "SELECT count(*) FROM artifacts WHERE pare
 /// Turso checks a self-referencing key by scanning the table for every deleted
 /// row, ignoring `idx_artifacts_parent_version` (an ordinary child key's index
 /// is used). On the 10-30 clone that made 8-row writes take 1.7 s at p50 and
-/// 8.7 s at worst. So the write runs on [`write_unchecked`], as
-/// `MigrationRunner::run_fk_off` does, and states the invariant itself: it
-/// clears the pointers that reference the deleted versions, deletes them, and
-/// before committing proves through the index that no row still points at one.
-/// Nothing else references `artifacts`, and a new version only ever points at
-/// the newest, which this rule never deletes.
+/// 8.7 s at worst. So the write runs on a dedicated connection with
+/// enforcement off, as `MigrationRunner::run_fk_off` does, and states the
+/// invariant itself: it clears the pointers that reference the deleted
+/// versions, deletes them, and before committing proves through the index that
+/// no row still points at one. Nothing else references `artifacts`, and a new
+/// version only ever points at the newest, which this rule never deletes.
 async fn delete_versions(
     db: &LocalDb,
     ids: &[String],
     deletes: &[(&'static str, Vec<i64>)],
 ) -> DbResult<()> {
-    let ids = ids.to_vec();
-    let deletes = deletes.to_vec();
-    write_unchecked(db, move |conn| {
-        Box::pin(async move {
-            let id_list = || -> (String, Vec<Value>) {
-                (
-                    format!("({})", placeholders(ids.len())),
-                    ids.iter().cloned().map(Value::Text).collect(),
-                )
-            };
-            let (list, values) = id_list();
-            conn.execute(&format!("{ARC_UNLINK} {list}"), values)
-                .await?;
-            for (table, rowids) in &deletes {
-                delete_rowids(conn, table, rowids).await?;
-            }
-            let (list, values) = id_list();
-            let mut rows = conn
-                .query(&format!("{ARC_DANGLING} {list}"), values)
-                .await?;
-            let dangling = match rows.next().await? {
-                Some(row) => row.i64(0)?,
-                None => 0,
-            };
-            drop(rows);
-            if dangling != 0 {
-                return Err(crate::storage::DbError::internal(format!(
-                    "{dangling} artifacts still reference a version this page deletes"
-                )));
-            }
-            Ok(())
-        })
-    })
-    .await
+    let conn = db.connect().await?;
+    // Before BEGIN: the pragma is a no-op inside an open transaction. The
+    // connection is outside the pool and dropped here, so it cannot leak.
+    conn.execute("PRAGMA foreign_keys = OFF", ()).await?;
+    let id_list = || -> (String, Vec<Value>) {
+        (
+            format!("({})", placeholders(ids.len())),
+            ids.iter().cloned().map(Value::Text).collect(),
+        )
+    };
+    let outcome: DbResult<()> = async {
+        conn.execute(db.concurrent_begin(), ()).await?;
+        let (list, values) = id_list();
+        conn.execute(&format!("{ARC_UNLINK} {list}"), values)
+            .await?;
+        for (table, rowids) in deletes {
+            delete_rowids(&conn, table, rowids).await?;
+        }
+        let (list, values) = id_list();
+        let mut rows = conn
+            .query(&format!("{ARC_DANGLING} {list}"), values)
+            .await?;
+        let dangling = match rows.next().await? {
+            Some(row) => row.i64(0)?,
+            None => 0,
+        };
+        drop(rows);
+        if dangling != 0 {
+            return Err(crate::storage::DbError::internal(format!(
+                "{dangling} artifacts still reference a version this page deletes"
+            )));
+        }
+        conn.execute("COMMIT", ()).await?;
+        Ok(())
+    }
+    .await;
+    if outcome.is_err() {
+        let _ = conn.execute("ROLLBACK", ()).await;
+    }
+    let restored = conn.execute("PRAGMA foreign_keys = ON", ()).await;
+    outcome?;
+    restored?;
+    Ok(())
 }
 
 /// One walked journal row: its rowid, whether the rule deletes it, and when it
@@ -2535,21 +2005,6 @@ async fn select_resolved_notifications(db: &LocalDb, now: i64) -> DbResult<Selec
     Ok(Selection {
         done: rowids.len() < PAGE_ROWS,
         deletes: vec![("operator_notifications", rowids)],
-        ..Selection::default()
-    })
-}
-
-/// `now` is seconds; `metric_readings.at_ms` is milliseconds.
-async fn select_old_metric_readings(db: &LocalDb, now: i64) -> DbResult<Selection> {
-    let cutoff_ms = (now - METRIC_READING_AGE_S).saturating_mul(1_000);
-    let rowids = db
-        .query_all(METRIC_READING_WALK, (cutoff_ms, PAGE_ROWS as i64), |row| {
-            row.i64(0)
-        })
-        .await?;
-    Ok(Selection {
-        done: rowids.len() < PAGE_ROWS,
-        deletes: vec![("metric_readings", rowids)],
         ..Selection::default()
     })
 }
@@ -3485,8 +2940,6 @@ struct FoldCost {
 /// zero. `MAX_WINDOW_GROWTH` and `MAX_PAGES_PER_FOLD` are what bound that.
 #[derive(Debug, Default)]
 pub struct EvictorState {
-    /// Retirement keyset survives budget stops; reset after archival catches up.
-    gated_evidence: super::queue_evidence::GatedEvidenceWalk,
     /// Fold work per deleted page above the floor, per rule.
     costs: HashMap<Eviction, FoldCost>,
     /// The work of the last [`FLOOR_SAMPLES`] measured folds, in milliseconds.
@@ -3897,11 +3350,6 @@ pub async fn run_rules(
             notes: Vec::new(),
         };
         let mut cursor = Cursor {
-            gated_evidence: if eviction == Eviction::QueueEvidence {
-                state.gated_evidence.clone()
-            } else {
-                super::queue_evidence::GatedEvidenceWalk::default()
-            },
             history_window_secs: state.history_window_secs(),
             ..Cursor::default()
         };
@@ -3933,13 +3381,6 @@ pub async fn run_rules(
             }
             match eviction.page(db, now, &mut cursor).await {
                 Ok(page) => {
-                    if eviction == Eviction::QueueEvidence {
-                        state.gated_evidence = if page.done {
-                            super::queue_evidence::GatedEvidenceWalk::default()
-                        } else {
-                            cursor.gated_evidence.clone()
-                        };
-                    }
                     rule.select_ms.push(page.select.as_millis() as u64);
                     if page.rows > 0 {
                         state.deleted_page(eviction);

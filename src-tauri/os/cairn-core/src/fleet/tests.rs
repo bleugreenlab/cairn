@@ -1,7 +1,5 @@
 use super::*;
 use crate::storage::RowExt;
-
-mod workspace_source;
 use cairn_common::executor_protocol::{
     AllocatorState, LivenessRefreshBlocked, LivenessRefreshPhase, RemoteConnectionPhase,
     LIVENESS_REFRESH_BOUND_MS,
@@ -465,7 +463,7 @@ async fn cancelling_unclaimed_work_parked_on_an_update_prevents_later_placement(
         .set_update_hold_for_test(COLOCATED_EXECUTOR_ID, true);
     let request = provenance_request();
     let identity = (request.request_id.clone(), request.attempt_id.clone());
-    let submitting = scratch_submission_with_stop(&orch, None, false, None).await;
+    let submitting = scratch_submission_with_stop(&orch, None, false).await;
     let entry_id = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(entry) = orch
@@ -555,7 +553,7 @@ async fn a_request_arriving_under_a_standing_brake_is_journaled_against_it() {
 
     // Pinned to the braked machine, as the specimen was.
     let request = provenance_request();
-    let submitting = scratch_submission_with_stop(&orch, None, true, None).await;
+    let submitting = scratch_submission_with_stop(&orch, None, true).await;
     let row = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             while let Ok(batch) = journal.try_recv() {
@@ -581,25 +579,15 @@ async fn a_request_arriving_under_a_standing_brake_is_journaled_against_it() {
     let _ = tokio::time::timeout(Duration::from_secs(5), submitting).await;
 }
 
-/// A home batch's grant is what a base advance's held terminal checkout
-/// waits on, because only a granted batch moves the home: one stopped before
-/// its grant is never reported, and one granted is, exactly once.
 #[tokio::test]
 async fn a_batch_stop_before_grant_withdraws_but_after_grant_waits_for_the_machine() {
     for grant_first in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let orch = Arc::new(test_orchestrator(temp.path()).await);
-        let granted_homes = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
-        let record = granted_homes.clone();
-        orch.fleet.subscribe_home_granted(move |job, request| {
-            record.lock().unwrap().push((job.into(), request.into()));
-        });
         let (sender, mut machine) = mpsc::unbounded_channel();
         let generation = orch.fleet.attach_announced_executor(sender);
         let stop = Arc::new(PlacementStop::default());
-        let submitting =
-            scratch_submission_with_stop(&orch, Some(stop.clone()), true, Some("home-grant-job"))
-                .await;
+        let submitting = scratch_submission_with_stop(&orch, Some(stop.clone()), true).await;
         let offered = loop {
             match tokio::time::timeout(Duration::from_secs(5), machine.recv()).await {
                 Ok(Some(ExecutorMessage::Offer { entry_id, .. })) => break entry_id,
@@ -663,12 +651,6 @@ async fn a_batch_stop_before_grant_withdraws_but_after_grant_waits_for_the_machi
         assert_eq!(executed.account.placement.is_some(), grant_first);
         assert!(executed.grant_without_result.is_none());
         assert_eq!(orch.fleet.queue.len(), 0);
-        let expected: Vec<(String, String)> = if grant_first {
-            vec![("home-grant-job".into(), request.request_id.clone())]
-        } else {
-            Vec::new()
-        };
-        assert_eq!(*granted_homes.lock().unwrap(), expected);
         if !grant_first {
             while let Ok(frame) = machine.try_recv() {
                 assert!(
@@ -914,7 +896,6 @@ async fn a_retired_joiner_ends_its_subscription_and_owes_the_execution_it_retire
                 waiter,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
             },
         )]),
     );
@@ -1901,7 +1882,7 @@ async fn a_result_read_off_the_replaced_link_settles_the_rebound_claim() {
 #[tokio::test]
 async fn a_result_records_the_protocol_its_work_was_placed_at_across_a_redial() {
     use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
-    let older = PeerProtocol::accept(PeerFeature::OperatorLoginShell.since() - 1).unwrap();
+    let older = PeerProtocol::accept(PeerFeature::ItemSandboxMode.since() - 1).unwrap();
     let pool = Fleet::default();
     let (_, connection) = fleet_entry("fedora", "linux", 0, &[]);
     let first = pool
@@ -2225,7 +2206,6 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
         "checks:\n  rust-tests:\n    command: bun run test:rust {changedFiles}\n",
     )
     .unwrap();
-    crate::config::trust_for_test(project.path(), "project");
     let declared = crate::mcp::handlers::run::DeclaredChecks::read(project.path());
     let check = "bun run test:rust src-tauri/os/cairn-core/tests/main/node_scratch_acceptance.rs";
     let shell = |command: &str, args: Vec<String>| {
@@ -2309,51 +2289,15 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
     assert!(batch.items.iter().all(|item| item.sandbox_mode.is_none()));
 }
 
-/// Testing's acceptance case for the per-item sandbox mode (cairn/8149): a
+/// Testing's acceptance case for the per-item sandbox gate (cairn/8149): a
 /// fenced batch carrying a declared check, serialized as dispatch serializes
-/// it, must never run on an executor that would drop the item mode and run the
-/// check fenced, letting its fence-sensitive tests skip to green. Since the
-/// minimum rose to v186 every accepted executor honours the mode, so the batch
-/// asks for no peer feature and places on the oldest one; a batch whose
-/// feature an executor does predate still waits for it, saying why.
-/// A machine whose kernel cannot fence is never offered fenced work: a batch
-/// that names it, or cannot leave it, is refused at once with the reason, and
-/// the same work unfenced still places there.
+/// it, waits rather than placing on an executor older than the item mode,
+/// which would run the check fenced and let its fence-sensitive tests skip
+/// to green. A current executor takes it, and the cadence lane, fenced at the
+/// batch's own level, still places on the older one.
 #[test]
-fn fenced_work_is_never_offered_to_a_machine_that_cannot_fence() {
-    let (id, mut entry) = fleet_entry("bgcar", "linux", 0, &[]);
-    Arc::make_mut(&mut entry.advertisement)
-        .capabilities
-        .fence_unavailable = Some("its kernel has no Landlock (ABI none)".into());
-    let connections = HashMap::from([(id.clone(), entry)]);
-
-    let mut fenced = targeted_request("linux");
-    fenced.fenced_spawn = true;
-    let refusal = place(&connections, &fenced).expect_err("refused at once, never offered");
-    assert!(
-        refusal.contains("can't run fenced batches: its kernel has no Landlock (ABI none)"),
-        "{refusal}"
-    );
-
-    let mut pinned = fenced.clone();
-    pinned.executor = None;
-    pinned.pinned_executor_id = Some(id.clone());
-    let refusal = place(&connections, &pinned).expect_err("a home that cannot fence refuses");
-    assert!(
-        refusal.contains("(bgcar) cannot take this batch")
-            && refusal.contains("can't run fenced batches: its kernel has no Landlock"),
-        "{refusal}"
-    );
-
-    let unfenced = targeted_request("linux");
-    assert!(place(&connections, &unfenced).unwrap().selected.is_some());
-}
-
-#[test]
-fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor() {
-    use cairn_common::executor_protocol::{
-        PeerFeature, PeerProtocol, MIN_SUPPORTED_EXECUTOR_PROTOCOL,
-    };
+fn a_fenced_batch_with_a_declared_check_waits_for_an_executor_that_honours_its_item_mode() {
+    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
     let project = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(project.path().join(".cairn")).unwrap();
     std::fs::write(
@@ -2361,7 +2305,6 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
         "checks:\n  rust-tests:\n    command: bun run test:rust {changedFiles}\n",
     )
     .unwrap();
-    crate::config::trust_for_test(project.path(), "project");
     let declared = crate::mcp::handlers::run::DeclaredChecks::read(project.path());
     let serialize = |mode| {
         serialize_process_batch(
@@ -2390,27 +2333,17 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
         )
         .expect("the batch serializes")
     };
-    let oldest = PeerProtocol::accept(MIN_SUPPORTED_EXECUTOR_PROTOCOL).unwrap();
+    let gate = PeerFeature::ItemSandboxMode;
+    let older = PeerProtocol::accept(gate.since() - 1).unwrap();
     let (id, mut entry) = fleet_entry("bgsrv-ub", "linux", 0, &[]);
-    entry.peer_protocol = oldest;
+    entry.peer_protocol = older;
     let mut connections = HashMap::from([(id.clone(), entry)]);
 
-    let batch = serialize(ProcessSandboxMode::Confined);
-    assert!(batch.items.iter().any(|item| item.sandbox_mode.is_some()));
-    // Its one item runs as the check cadences run it, so it needs no fence of
-    // the machine whatever the batch's mode says.
-    assert!(!batch.spawns_fenced());
     let mut fenced = targeted_request("linux");
-    fenced.required_peer_features = batch.required_peer_features();
-    assert!(fenced.required_peer_features.is_empty());
-    assert!(place(&connections, &fenced).unwrap().selected.is_some());
-
-    let gate = PeerFeature::OperatorLoginShell;
-    let mut agent = targeted_request("linux");
-    agent.required_peer_features = vec![gate];
-    connections.get_mut(&id).unwrap().peer_protocol =
-        PeerProtocol::accept(gate.since() - 1).unwrap();
-    let draft = place(&connections, &agent).expect("the batch waits rather than being refused");
+    fenced.required_peer_features =
+        serialize(ProcessSandboxMode::Confined).required_peer_features();
+    assert_eq!(fenced.required_peer_features, [gate]);
+    let draft = place(&connections, &fenced).expect("the batch waits rather than being refused");
     assert!(
         draft.selected.is_none(),
         "placed on an executor that predates the gate"
@@ -2430,10 +2363,32 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
         gate.since() - 1,
         gate.since()
     )));
-    assert!(place(&connections, &fenced).unwrap().selected.is_some());
+
+    let mut cadence = targeted_request("linux");
+    cadence.required_peer_features =
+        serialize(Fleet::CHECK_CADENCE_SANDBOX_MODE).required_peer_features();
+    assert!(cadence.required_peer_features.is_empty());
+    assert!(place(&connections, &cadence).unwrap().selected.is_some());
+
+    let preparation = PeerFeature::BoundedBatchPreparation;
+    let mut agent = targeted_request("linux");
+    agent.required_peer_features = vec![preparation];
+    connections.get_mut(&id).unwrap().peer_protocol =
+        PeerProtocol::accept(preparation.since() - 1).unwrap();
+    let draft = place(&connections, &agent).unwrap();
+    assert!(draft.selected.is_none());
+    assert_eq!(
+        draft.rejected[0].reason,
+        PlacementRejectionReason::PeerProtocol {
+            speaks: preparation.since() - 1,
+            needs: preparation.since(),
+            feature: preparation.describe().into(),
+        }
+    );
+    assert!(place(&connections, &cadence).unwrap().selected.is_some());
 
     connections.get_mut(&id).unwrap().peer_protocol = PeerProtocol::CURRENT;
-    assert!(place(&connections, &agent).unwrap().selected.is_some());
+    assert!(place(&connections, &fenced).unwrap().selected.is_some());
 }
 
 /// An operator act's request requires what its batch carries, so placement
@@ -2453,7 +2408,6 @@ fn an_operator_act_waits_rather_than_run_on_an_executor_without_the_login_shell(
             command: "gh auth status".into(),
             timeout_ms: 60_000,
             node: "cairn://p/p/1/1/builder".into(),
-            sandbox: None,
             declaration: None,
         },
     );
@@ -2483,6 +2437,103 @@ fn an_operator_act_waits_rather_than_run_on_an_executor_without_the_login_shell(
     );
     connections.get_mut(&id).unwrap().peer_protocol = PeerProtocol::CURRENT;
     assert!(place(&connections, &request).unwrap().selected.is_some());
+}
+
+/// An executor older than whole memory charging budgets `memoryBytes`
+/// alone and refuses a request above the cap of its own budget, so it is
+/// offered only a reservation both ledgers charge the same. The runner
+/// never budgets it by the old figure.
+#[test]
+fn an_older_executor_takes_only_work_both_memory_ledgers_charge_alike() {
+    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+    const GIB: u64 = 1 << 30;
+    let gate = PeerFeature::WholeMemoryCharge;
+    let (_, mut entry) = fleet_entry("bbs", "linux", 0, &[]);
+    entry.peer_protocol = PeerProtocol::accept(gate.since() - 1).unwrap();
+    Arc::make_mut(&mut entry.advertisement)
+        .capabilities
+        .memory_budget_bytes = Some(16 * GIB);
+    let gated = |request: &CellRequest, entry: &ExecutorConnectionState| {
+        matches!(
+            candidate_rejection(entry, PlacementScope::of(request), NOW),
+            Some(PlacementRejectionReason::PeerProtocol { needs, .. }) if needs == gate.since()
+        )
+    };
+    let mut request = targeted_request("linux");
+    request.resource_reservation.memory_bytes = 4 * GIB;
+    assert!(!gated(&request, &entry), "charged alike on both versions");
+
+    request.resource_reservation.measured_peak_bytes = Some(10 * GIB);
+    assert!(gated(&request, &entry), "a measured peak above the request");
+
+    request.resource_reservation.measured_peak_bytes = None;
+    request.resource_reservation.memory_bytes = 13 * GIB;
+    assert!(gated(&request, &entry), "a request above the old cap");
+
+    entry.peer_protocol = PeerProtocol::CURRENT;
+    assert!(!gated(&request, &entry));
+}
+
+/// The memory gate reads the reservation a machine would be offered, which
+/// the learned profile resolves after the request's own figures pass. A
+/// request with no memory of its own resolves to a measured 10 GiB rustc on
+/// the one machine large enough; an older executor there is not offered it,
+/// and the work waits for that machine's update rather than being refused.
+#[tokio::test]
+async fn an_older_executor_is_gated_on_the_reservation_resolved_for_it() {
+    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+    let (pool, db, request) =
+        process_fit_fleet("peer-protocol-resolved.db", 125 * GIB, false).await;
+    let older = PeerProtocol::accept(PeerFeature::WholeMemoryCharge.since() - 1).unwrap();
+    pool.lock_connections()
+        .get_mut("other")
+        .unwrap()
+        .peer_protocol = older;
+    {
+        let connections = pool.lock_connections();
+        assert!(
+            candidate_rejection(&connections["other"], PlacementScope::of(&request), NOW).is_none(),
+            "the request's own figures pass the gate"
+        );
+    }
+    announce_posted_rooms(&pool);
+    let plan = Arc::new(ReservationPlan::new(db, &request, None));
+    let placing = cairn_common::task::spawn({
+        let pool = pool.clone();
+        async move { place_through_dispatcher(&pool, &request, Some(plan)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    if placing.is_finished() {
+        panic!(
+            "offered to, or refused for, an executor that waits on its update: {:?}",
+            placing.await.map(|placed| placed
+                .map(|placement| placement.selected.executor_id)
+                .map_err(|error| format!("{error:?}")))
+        );
+    }
+
+    pool.lock_connections()
+        .get_mut("other")
+        .unwrap()
+        .peer_protocol = PeerProtocol::CURRENT;
+    pool.machine_facts_posted("other");
+    let placement = tokio::time::timeout(Duration::from_secs(5), placing)
+        .await
+        .expect("placed once the machine speaks the runner's version")
+        .expect("the placing task ends")
+        .expect("the updated machine takes it");
+    assert_eq!(placement.selected.executor_id, "other");
+    let offered = &placement
+        .reservation
+        .as_ref()
+        .expect("resolved against the learned profile")
+        .reservation;
+    assert!(
+        offered.memory_charge_bytes() != offered.memory_bytes
+            || offered.memory_bytes
+                > cairn_common::executor_protocol::memory_reservation_cap(125 * GIB / 100 * 85),
+        "the resolved reservation is one the older ledger charges differently: {offered:?}"
+    );
 }
 
 /// The SDK travels with a batch that can run JavaScript and with no other,
@@ -2591,7 +2642,6 @@ fn every_item_of_a_cell_batch_is_pointed_at_the_compile_cache() {
     let injected = vec![("SCCACHE_SERVER_PORT".to_string(), "4227".to_string())];
     let batch = with_cell_client_env(
         ProcessBatch {
-            preview: None,
             files: Vec::new(),
             runtime_packages: Vec::new(),
             sequential: false,
@@ -2639,7 +2689,6 @@ async fn disconnected_lifetime_lease_is_unavailable_not_not_found() {
                 },
                 base_commit: "new-head".into(),
                 require_clean: false,
-                hold_for_terminal_command: false,
             },
         )
         .await;
@@ -2772,168 +2821,6 @@ fn a_waiting_report_never_asserts_liveness_for_another_link() {
     );
 }
 
-/// A machine keeps a headroom hold only while the runner's waiting report
-/// names its request, and the reserve offer that installs a hold is refused,
-/// which leaves the request queued and bound to no link. So the report names
-/// a queued request its link was asked to hold room for, on that link and
-/// generation alone, and stops naming it as the hold ends: claimed on
-/// another machine, withdrawn, abandoned by its waiter, moved to another
-/// machine, or its link ended.
-#[test]
-fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
-    use super::dispatcher::{Candidate, Waiting};
-    use cairn_common::executor_protocol::{
-        Allowance, AnnouncedRoom, CellCommandClass, CompileSlots, DiskRoom, MemoryRoom, Need,
-        ResourceReservation, ResourceReservationSource,
-    };
-    const GIB: u64 = 1 << 30;
-    let now = unix_time_ms();
-    let need = Need::of(
-        &ResourceReservation {
-            memory_bytes: 8 * GIB,
-            disk_growth_bytes: GIB,
-            concurrency_units: 8,
-            source: ResourceReservationSource::Learned,
-            ..ResourceReservation::default()
-        },
-        CellCommandClass::Other,
-        cairn_common::wire_vocabulary::CellAdmissionKind::Command,
-        false,
-        cairn_common::pipe_health::PipeFloorWork::Process,
-        true,
-        None,
-        CompileSlots::of(8),
-    );
-    // Every core given out: nothing fits, and a drained room holds the work.
-    let busy = AnnouncedRoom {
-        slots: CompileSlots::of(32),
-        compiling: 0,
-        test_cores: 0,
-        standing: Default::default(),
-        cores: Allowance {
-            limit: 32,
-            committed: 32,
-        },
-        memory: Some(MemoryRoom {
-            available_bytes: 64 * GIB,
-            owed_bytes: 0,
-            total_bytes: 64 * GIB,
-        }),
-        memory_budget: None,
-        disk: Some(DiskRoom {
-            free_bytes: 1_000 * GIB,
-            watermark_bytes: 10 * GIB,
-            reserved_bytes: 0,
-            inodes: None,
-        }),
-        disk_budget: None,
-        reclaimable_memory_bytes: 0,
-        alone: None,
-        provisioning: Vec::new(),
-        holds: Vec::new(),
-        closures: Vec::new(),
-    };
-    let candidates = |machines: &[&str]| {
-        machines
-            .iter()
-            .map(|machine| {
-                (
-                    machine.to_string(),
-                    Candidate {
-                        need: need.clone(),
-                        warm: false,
-                        preference: Default::default(),
-                        key: Default::default(),
-                        away: false,
-                    },
-                )
-            })
-            .collect::<HashMap<_, _>>()
-    };
-    // Standing work queued for a waiter, reserve-offered to `exec` (the
-    // first name of the machines equally able), which refused the offer.
-    let reserved = |machines: &[&str]| {
-        let pool = Fleet::default();
-        let key = ("held".to_string(), "attempt".to_string());
-        let (entry_id, waiter) = enqueue_entry(&pool, &key, None);
-        let waiting = Waiting {
-            entry_id: entry_id.clone(),
-            seat: crate::fleet::seat::Seat::cadence(now),
-            priority: cairn_common::wire_vocabulary::CellPriority::ReviewCheck,
-            queued_at_unix_ms: now,
-            sequence: 0,
-            horizon_unix_ms: now + 3_600_000,
-            reserve_from_unix_ms: now,
-            candidates: candidates(machines),
-            may_spill: true,
-        };
-        pool.with_dispatcher_for_test(|core| {
-            let mut admit = |_: &str, _: &str| true;
-            for machine in machines {
-                core.attach_link(machine, 1, now, &mut admit);
-                core.set_room(machine, 1, 1, busy.clone(), now, &mut admit);
-            }
-            let joined = core.enqueue(waiting, now, &mut admit);
-            assert_eq!(joined.assigned.len(), 1);
-            assert!(joined.assigned[0].reserve);
-            assert_eq!(joined.assigned[0].executor_id, "exec");
-            core.decline(&entry_id, "exec", 1, now, &mut admit);
-            assert_eq!(core.reserved_on(&entry_id), Some("exec"));
-        });
-        (pool, entry_id, waiter)
-    };
-    let named = |pool: &Fleet, executor_id: &str, generation: u64| {
-        pool.waiting_request_ids(executor_id, generation)
-    };
-    let held = vec!["held".to_string()];
-
-    let (pool, entry_id, _waiter) = reserved(&["exec", "other"]);
-    assert_eq!(named(&pool, "exec", 1), held);
-    assert!(named(&pool, "other", 1).is_empty(), "another link");
-    assert!(named(&pool, "exec", 2).is_empty(), "another generation");
-    pool.with_dispatcher_for_test(|core| core.claimed(&entry_id, "other", now, &mut |_, _| true));
-    assert!(named(&pool, "exec", 1).is_empty(), "claimed elsewhere");
-
-    let (pool, entry_id, _waiter) = reserved(&["exec"]);
-    pool.with_dispatcher_for_test(|core| core.withdraw(&entry_id, now, &mut |_, _| true));
-    assert!(named(&pool, "exec", 1).is_empty(), "withdrawn");
-
-    let (pool, _, waiter) = reserved(&["exec"]);
-    drop(waiter);
-    assert!(named(&pool, "exec", 1).is_empty(), "its waiter went away");
-
-    let (pool, entry_id, _waiter) = reserved(&["exec", "other"]);
-    pool.with_dispatcher_for_test(|core| {
-        let moved = core.set_candidates(&entry_id, candidates(&["other"]), now, &mut |_, _| true);
-        assert!(moved.assigned[0].reserve);
-    });
-    assert!(
-        named(&pool, "exec", 1).is_empty(),
-        "moved to another machine"
-    );
-    assert_eq!(
-        named(&pool, "other", 1),
-        held,
-        "asked of the machine it moved to"
-    );
-
-    // Re-offered to its own machine after the dispatcher was read and before
-    // the queue is: the reservation read first still names it, offered now.
-    let (pool, entry_id, _waiter) = reserved(&["exec"]);
-    let read_first = pool.reserved_on_link("exec", 1);
-    assert!(pool.queue.offer(&entry_id, "exec", "exec", 1, now));
-    assert_eq!(
-        pool.queue.waiting_request_ids("exec", 1, &read_first),
-        held,
-        "re-offered between the two reads"
-    );
-    assert_eq!(named(&pool, "exec", 1), held, "offered");
-
-    let (pool, _, _waiter) = reserved(&["exec"]);
-    pool.with_dispatcher_for_test(|core| core.detach("exec", 1, now, &mut |_, _| true));
-    assert!(named(&pool, "exec", 1).is_empty(), "its link ended");
-}
-
 #[tokio::test(start_paused = true)]
 async fn residency_responses_are_bounded_by_their_link() {
     let pool = Fleet::default();
@@ -2976,7 +2863,7 @@ fn acquisition_identity_is_held_by_the_queue_and_released_on_drop() {
         admission_kind: CellAdmissionKind::Residency,
         interactive: true,
         execution_residency: None,
-        seat: crate::fleet::seat::Seat::Ordinary,
+        standing: false,
     };
     let (entry_id, _rx) = pool.queue.enqueue(new_entry(), unix_time_ms()).unwrap();
     assert!(pool.queue.enqueue(new_entry(), unix_time_ms()).is_err());
@@ -3014,7 +2901,7 @@ async fn acquiring_one_environment_never_gates_another() {
                 admission_kind: CellAdmissionKind::Residency,
                 interactive: true,
                 execution_residency: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                standing: false,
             },
             unix_time_ms(),
         )
@@ -3025,12 +2912,8 @@ async fn acquiring_one_environment_never_gates_another() {
     });
     let answered = tokio::time::timeout(
         Duration::from_secs(5),
-        orch.fleet.operate_residency(
-            &orch,
-            ResidencyOperation::Acquire {
-                request: Box::new(unrelated),
-            },
-        ),
+        orch.fleet
+            .operate_residency(&orch, ResidencyOperation::Acquire { request: unrelated }),
     )
     .await
     .expect("an unrelated environment's acquisition must not wait behind a wedged one");
@@ -3112,9 +2995,7 @@ fn capabilities_with_cores(logical_cores: usize) -> ExecutorCapabilities {
         machine_services: Vec::new(),
         credential_floor_service_residents: false,
         resident_output_end: false,
-        terminal_command_hold: false,
         service_bounds: None,
-        fence_unavailable: None,
     }
 }
 
@@ -3247,9 +3128,7 @@ fn containment_capabilities(
         machine_services: Vec::new(),
         credential_floor_service_residents: false,
         resident_output_end: false,
-        terminal_command_hold: false,
         service_bounds: None,
-        fence_unavailable: None,
     }
 }
 
@@ -3347,7 +3226,6 @@ async fn a_parallel_batch_is_charged_for_every_item_it_runs_at_once() {
     let mut request = provenance_request();
     request.command_class = CellCommandClass::Other;
     let batch = |sequential: bool, items: usize| ProcessBatch {
-        preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
         sequential,
@@ -3455,18 +3333,13 @@ async fn a_parallel_batch_is_charged_for_every_item_it_runs_at_once() {
 /// learned under `class:cargoTest` here must not make `cargo test -p
 /// cairn-codec` too large for a 20 GiB executor bound (the test placement's
 /// `executor_bound_rejection` applies); the same figures learned under a
-/// configured suite still do. The class's rustc is still what the unmeasured
-/// command is charged (cairn/8490), held to the bound's single-request share.
+/// configured suite still do.
 #[tokio::test]
 async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
     const GIB: u64 = 1 << 30;
     let db = Arc::new(crate::storage::migrated_test_db("class-suite-build-jobs.db").await);
     let mut capabilities = capabilities_with_cores(16);
     capabilities.memory_budget_bytes = Some(120 * GIB);
-    capabilities.service_bounds = Some(cairn_common::wire_vocabulary::ServiceBounds {
-        memory_max_bytes: Some(20 * GIB),
-        ..Default::default()
-    });
     let context = ReservationPlan::context_for("device", "executor", &capabilities);
     let request = provenance_request();
     let census = CellExecutionMeta {
@@ -3499,7 +3372,6 @@ async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
         let (db, request, capabilities) = (db.clone(), request.clone(), capabilities.clone());
         async move {
             let batch = ProcessBatch {
-                preview: None,
                 files: Vec::new(),
                 runtime_packages: Vec::new(),
                 sequential: true,
@@ -3549,16 +3421,6 @@ async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
         "another command's 30 GiB job never refuses this one at the bound: {:?}",
         small.reservation
     );
-    assert_eq!(
-        small
-            .rationale
-            .class_prior
-            .as_ref()
-            .map(|charge| charge.charged_bytes),
-        Some(bound / 4 * 3),
-        "charged the class's rustc up to the bound's share: {:?}",
-        small.rationale
-    );
     // Measured once on another machine, the command is charged its own
     // largest process here, never the 2 GiB prior again.
     let identity = resource_profiles::ad_hoc_identity(
@@ -3570,7 +3432,6 @@ async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
     resource_profiles::observe_completed(
         db.clone(),
         Some(&identity),
-        CellCommandClass::CargoTest,
         &resource_profiles::ProfileContext {
             executor_class: "elsewhere-device:elsewhere".into(),
             ..context.clone()
@@ -3597,380 +3458,11 @@ async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
         "a command measured on another machine is charged its own process: {:?}",
         measured.reservation
     );
-    assert!(
-        measured.rationale.class_prior.is_none()
-            && measured.reservation.memory_charge_bytes() < 10 * GIB,
-        "its own measurement, not the class's 30 GiB rustc (cairn/7870): {:?}",
-        measured.reservation
-    );
     let suite = resolve(configured).await;
     assert!(
         suite.reservation.memory_charge_bytes() > bound,
         "a configured suite's measured 30 GiB process is still refused at a 20 GiB bound: {:?}",
         suite.reservation
-    );
-}
-
-/// bbs, 12-06 (cairn/8490): an agent's first `cargo test` was placed on its
-/// class's rustc, estimated at 39 GiB, and charged the 2 GiB cold-start floor,
-/// so the full rust-tests lane was admitted beside it and the cgroup killed
-/// both. The estimate is the charge: work with no profile of its own is
-/// charged its class prior's single process, and the decision record names
-/// that basis. A compile lane admitted moments earlier owes its whole charge
-/// while the live reading still shows the room free, and the charge waits
-/// behind it.
-#[tokio::test]
-async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
-    use cairn_common::executor_protocol::{
-        fits, AnnouncedRoom, ClassPriorCharge, CompileSlots, MemoryRoom, Need, RoomShort,
-    };
-    use cairn_common::pipe_health::PipeFloorWork;
-    const GIB: u64 = 1 << 30;
-    let db = Arc::new(crate::storage::migrated_test_db("class-prior-charge.db").await);
-    let mut capabilities = capabilities_with_cores(32);
-    capabilities.memory_budget_bytes = Some(60 * GIB);
-    let context = ReservationPlan::context_for("bbs-device", "bbs", &capabilities);
-    let request = provenance_request();
-    resource_profiles::observe_suite(
-        db.clone(),
-        Some(&format!("{}/class:cargoTest", request.project_id)),
-        CellCommandClass::CargoTest,
-        &resource_profiles::ProfileContext {
-            executor_class: "fedora-device:fedora".into(),
-            ..context.clone()
-        },
-        &CellExecutionMeta {
-            stop: None,
-            peak_process: Some(cairn_common::executor_protocol::PeakProcess {
-                bytes: 24 * GIB,
-                name: Some("rustc".into()),
-            }),
-            ..resource_profiles::oom_killed_for_test(GIB, None, 0, 1)
-        },
-        resource_profiles::CompletionKind::Succeeded,
-        resource_profiles::MachineAdmission::default(),
-        resource_profiles::CompletedSource::default(),
-    )
-    .await;
-    let resolve = |capabilities: ExecutorCapabilities| {
-        let (db, request) = (db.clone(), request.clone());
-        async move {
-            let batch = ProcessBatch {
-                preview: None,
-                files: Vec::new(),
-                runtime_packages: Vec::new(),
-                sequential: true,
-                stop_on_error: false,
-                sandbox_mode: ProcessSandboxMode::Unconfined,
-                timeout_bases: Vec::new(),
-                items: vec![ProcessBatchItem {
-                    args: vec!["cargo test -p cairn-common --lib".into()],
-                    ..cache_batch_item(Vec::new())
-                }],
-                runner_context_id: None,
-                execution_residency: None,
-                containment: None,
-                node_scratch: None,
-            };
-            ReservationPlan::new(db, &request, Some(&batch))
-                .resolve_for(
-                    &request,
-                    "bbs-device",
-                    "bbs",
-                    &capabilities,
-                    0,
-                    resource_profiles::DurationContext {
-                        class: CellCommandClass::CargoTest,
-                        warmth: ExecutionWarmth::Cold,
-                        now_unix_ms: NOW,
-                    },
-                )
-                .await
-        }
-    };
-    let estimate = 24 * GIB / 4 * 5;
-    let resolved = resolve(capabilities.clone()).await;
-    assert_eq!(
-        resolved
-            .process_evidence
-            .demand
-            .as_ref()
-            .map(|demand| demand.demand_bytes()),
-        Some(estimate),
-        "placement judges it on the class's rustc"
-    );
-    assert!(resolved.reservation.memory_charge_bytes() >= estimate);
-    assert_eq!(
-        resolved.rationale.class_prior,
-        Some(ClassPriorCharge {
-            process_bytes: estimate,
-            charged_bytes: estimate,
-            suite: Some("class:cargoTest".into()),
-            measured_on: Some("fedora".into()),
-        })
-    );
-
-    let need = Need::of(
-        &resolved.reservation,
-        CellCommandClass::CargoTest,
-        cairn_common::wire_vocabulary::CellAdmissionKind::Command,
-        true,
-        PipeFloorWork::ShortCommand,
-        false,
-        None,
-        CompileSlots::of(32),
-    );
-    // bbs as the live reading saw it, 46 GiB under its bound and nothing
-    // resident yet.
-    let room = |owed_bytes: u64, compiling: u32| AnnouncedRoom {
-        standing: Default::default(),
-        slots: CompileSlots::of(32),
-        compiling,
-        test_cores: 0,
-        cores: cairn_common::executor_protocol::Allowance {
-            limit: 32,
-            committed: u64::from(compiling) * 8,
-        },
-        memory: Some(MemoryRoom {
-            available_bytes: 46 * GIB,
-            owed_bytes,
-            total_bytes: 46 * GIB,
-        }),
-        memory_budget: None,
-        disk: None,
-        disk_budget: None,
-        reclaimable_memory_bytes: 0,
-        alone: None,
-        provisioning: Vec::new(),
-        holds: Vec::new(),
-        closures: Vec::new(),
-    };
-    assert_eq!(fits(&room(0, 0), &need), Ok(()), "an idle machine takes it");
-    // The rust-tests lane admitted moments earlier owes its 30.5 GiB charge;
-    // the live reading has not seen any of it.
-    assert!(matches!(
-        fits(&room(30 * GIB + GIB / 2, 1), &need),
-        Err(RoomShort::Memory(_))
-    ));
-
-    // On a smaller machine the prior defers rather than refuses: it is
-    // charged that machine's single-request share.
-    let mut small = capabilities.clone();
-    small.memory_budget_bytes = Some(16 * GIB);
-    let held = resolve(small).await;
-    assert_eq!(held.reservation.memory_charge_bytes(), 12 * GIB);
-    assert_eq!(
-        held.rationale
-            .class_prior
-            .as_ref()
-            .map(|charge| (charge.process_bytes, charge.charged_bytes)),
-        Some((estimate, 12 * GIB))
-    );
-}
-
-/// cairn/8582: an agent's `cargo test -p cairn-common` that its submitter
-/// proved narrow is charged narrow compiles' prior, and its decision record
-/// names that suite; the same item unproved keeps cairn-core's.
-#[tokio::test]
-async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
-    use crate::execution::selection::MemoryClass;
-    const GIB: u64 = 1 << 30;
-    let db = Arc::new(crate::storage::migrated_test_db("narrow-ad-hoc-charge.db").await);
-    let mut capabilities = capabilities_with_cores(32);
-    capabilities.memory_budget_bytes = Some(60 * GIB);
-    let context = ReservationPlan::context_for("bbs-device", "bbs", &capabilities);
-    let request = provenance_request();
-    for (suite, peak) in [
-        ("class:cargoTest", 24 * GIB),
-        ("rust-tests:narrow", 4 * GIB),
-    ] {
-        resource_profiles::observe_suite(
-            db.clone(),
-            Some(&format!("{}/{suite}", request.project_id)),
-            CellCommandClass::CargoTest,
-            &context,
-            &CellExecutionMeta {
-                stop: None,
-                peak_process: Some(cairn_common::executor_protocol::PeakProcess {
-                    bytes: peak,
-                    name: Some("rustc".into()),
-                }),
-                ..resource_profiles::oom_killed_for_test(GIB, None, 0, 1)
-            },
-            resource_profiles::CompletionKind::Succeeded,
-            resource_profiles::MachineAdmission::default(),
-            resource_profiles::CompletedSource::default(),
-        )
-        .await;
-    }
-    let batch = ProcessBatch {
-        preview: None,
-        files: Vec::new(),
-        runtime_packages: Vec::new(),
-        sequential: true,
-        stop_on_error: false,
-        sandbox_mode: ProcessSandboxMode::Unconfined,
-        timeout_bases: Vec::new(),
-        items: vec![ProcessBatchItem {
-            args: vec!["cargo test -p cairn-common --lib".into()],
-            ..cache_batch_item(Vec::new())
-        }],
-        runner_context_id: None,
-        execution_residency: None,
-        containment: None,
-        node_scratch: None,
-    };
-    let charged_suite = |classes: &'static [MemoryClass]| {
-        let (db, request, batch, capabilities) = (
-            db.clone(),
-            request.clone(),
-            batch.clone(),
-            capabilities.clone(),
-        );
-        async move {
-            let plan = ReservationPlan::with_memory_classes(db, &request, Some(&batch), classes);
-            let resolved = plan
-                .resolve_for(
-                    &request,
-                    "bbs-device",
-                    "bbs",
-                    &capabilities,
-                    0,
-                    resource_profiles::DurationContext {
-                        class: CellCommandClass::CargoTest,
-                        warmth: ExecutionWarmth::Cold,
-                        now_unix_ms: NOW,
-                    },
-                )
-                .await;
-            let charge = resolved
-                .rationale
-                .class_prior
-                .clone()
-                .expect("a class prior");
-            (charge.suite, charge.process_bytes, resolved.memory_basis())
-        }
-    };
-    let (suite, bytes, basis) = charged_suite(&[MemoryClass::Narrow]).await;
-    assert_eq!(suite.as_deref(), Some("rust-tests:narrow"));
-    assert_eq!(bytes, 4 * GIB / 4 * 5);
-    assert!(basis.contains("the narrow class prior"), "{basis}");
-    let (suite, bytes, basis) = charged_suite(&[]).await;
-    assert_eq!(suite.as_deref(), Some("class:cargoTest"));
-    assert_eq!(bytes, 24 * GIB / 4 * 5);
-    assert!(basis.contains("the heavy class prior"), "{basis}");
-}
-
-/// A caller's statement does not hide a measurement on any executor, grouped
-/// or not. `rust-tests` stated at 4 GiB, whose `rustc` was measured at 30 GiB
-/// here, would run under an ungrouped executor's 20 GiB service bound on its
-/// statement alone; resolved for placement it keeps the stated memory and is
-/// refused at the bound by its measured charge, where the kernel would kill it.
-#[tokio::test]
-async fn a_declared_reservation_is_refused_at_an_ungrouped_bound_by_its_measured_process() {
-    const GIB: u64 = 1 << 30;
-    let db = Arc::new(crate::storage::migrated_test_db("declared-bound.db").await);
-    let mut capabilities = capabilities_with_cores(16);
-    capabilities.memory_budget_bytes = Some(120 * GIB);
-    let context = ReservationPlan::context_for("device", "executor", &capabilities);
-    let mut request = provenance_request();
-    request.resource_reservation = ResourceReservation {
-        memory_bytes: 4 * GIB,
-        source: ResourceReservationSource::Declared,
-        ..ResourceReservation::default()
-    };
-    resource_profiles::observe_suite(
-        db.clone(),
-        Some(&format!("{}/rust-tests", request.project_id)),
-        CellCommandClass::CargoTest,
-        &context,
-        &CellExecutionMeta {
-            stop: None,
-            peak_process: Some(cairn_common::executor_protocol::PeakProcess {
-                bytes: 30 * GIB,
-                name: Some("rustc".into()),
-            }),
-            ..resource_profiles::oom_killed_for_test(GIB, None, 0, 1)
-        },
-        resource_profiles::CompletionKind::Succeeded,
-        resource_profiles::MachineAdmission::default(),
-        resource_profiles::CompletedSource::default(),
-    )
-    .await;
-    let batch = ProcessBatch {
-        preview: None,
-        files: Vec::new(),
-        runtime_packages: Vec::new(),
-        sequential: true,
-        stop_on_error: false,
-        sandbox_mode: ProcessSandboxMode::Unconfined,
-        timeout_bases: Vec::new(),
-        items: vec![ProcessBatchItem {
-            args: vec!["cargo test --workspace".into()],
-            command_resource_identity: Some(CommandResourceIdentity {
-                version: 1,
-                key: "rust-tests:cold".into(),
-                suite: Some("rust-tests".into()),
-            }),
-            ..cache_batch_item(Vec::new())
-        }],
-        runner_context_id: None,
-        execution_residency: None,
-        containment: None,
-        node_scratch: None,
-    };
-    let resolved = ReservationPlan::new(db, &request, Some(&batch))
-        .resolve_for(
-            &request,
-            "device",
-            "executor",
-            &capabilities,
-            0,
-            resource_profiles::DurationContext {
-                class: CellCommandClass::CargoTest,
-                warmth: ExecutionWarmth::Cold,
-                now_unix_ms: NOW,
-            },
-        )
-        .await;
-    assert_eq!(resolved.reservation.memory_bytes, 4 * GIB);
-    assert_eq!(
-        resolved.reservation.source,
-        ResourceReservationSource::Declared
-    );
-
-    // `fleet_entry` configures no shared host group: an ordinary executor.
-    let (_, mut bounded) = fleet_entry("bounded", "linux", 0, &[]);
-    assert!(bounded.health.host.shared_memory.is_none());
-    Arc::make_mut(&mut bounded.advertisement)
-        .capabilities
-        .service_bounds = Some(cairn_common::wire_vocabulary::ServiceBounds {
-        memory_max_bytes: Some(20 * GIB),
-        ..Default::default()
-    });
-    assert_eq!(
-        super::selection::executor_bound_rejection(&bounded, &request.resource_reservation),
-        None,
-        "the 4 GiB statement alone runs under the bound"
-    );
-    let Some(PlacementRejectionReason::ExceedsExecutorMemoryBound {
-        charge_bytes,
-        bound_bytes,
-    }) = super::selection::executor_bound_rejection(&bounded, &resolved.reservation)
-    else {
-        panic!(
-            "the measured 30 GiB process is refused at the 20 GiB bound: {:?}",
-            resolved.reservation
-        );
-    };
-    assert_eq!(bound_bytes, 20 * GIB);
-    assert!(charge_bytes >= 30 * GIB, "{charge_bytes}");
-
-    // Without a bound the same charge has nothing to exceed.
-    let (_, unbounded) = fleet_entry("unbounded", "linux", 0, &[]);
-    assert_eq!(
-        super::selection::executor_bound_rejection(&unbounded, &resolved.reservation),
-        None
     );
 }
 
@@ -4144,7 +3636,7 @@ fn enqueue_entry(
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                standing: false,
             },
             unix_time_ms(),
         )
@@ -4166,7 +3658,6 @@ fn dispatched_check(pool: &Fleet, leader: &RequestIdentity) -> (RequestIdentity,
             waiter,
             priority: CellPriority::ReviewCheck,
             requesting_job_id: None,
-            seat: crate::fleet::seat::Seat::Ordinary,
         }
     };
     pool.in_flight.lock().unwrap().open(
@@ -4197,7 +3688,7 @@ fn enqueue_owned_entry(pool: &Fleet, key: &RequestIdentity) -> String {
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                standing: false,
             },
             unix_time_ms(),
         )
@@ -4450,7 +3941,6 @@ fn status_kind(status: &CheckCandidateStatus) -> &'static str {
         CheckCandidateStatus::NoRoomFits { .. } => "no room fits",
         CheckCandidateStatus::RefusedTwice { .. } => "refused twice",
         CheckCandidateStatus::HoldingRoom { .. } => "holding room",
-        CheckCandidateStatus::HoldLost { .. } => "hold lost",
         CheckCandidateStatus::RoomNotAnnounced { .. } => "not announced",
         CheckCandidateStatus::LinkStale { .. } => "link stale",
         CheckCandidateStatus::Away { .. } => "away",
@@ -4551,7 +4041,7 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    standing: false,
                 },
                 now,
             )
@@ -4698,7 +4188,7 @@ async fn a_wait_on_a_machines_update_records_an_unknown_safe_bound_while_work_re
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                standing: false,
             },
             now,
         )
@@ -4735,212 +4225,6 @@ async fn a_wait_on_a_machines_update_records_an_unknown_safe_bound_while_work_re
         .collect();
     assert!(!bounds.is_empty(), "the refusal names the updating machine");
     assert!(bounds.iter().all(Option::is_none), "{bounds:?}");
-}
-
-/// The machine a request pinned to `local` was placed on, or the outcome it
-/// was owed, waiting as a run batch's attempt waits: in the dispatcher until
-/// an assignment or its horizon.
-async fn place_interactive(
-    pool: &Fleet,
-    request: &CellRequest,
-    policy: &ActivePlacementPolicy,
-) -> Result<String, Box<CellOutcome>> {
-    let (entry, _waiter) = pool
-        .queue
-        .enqueue(
-            queue::NewEntry {
-                request: request.clone(),
-                admission_kind: CellAdmissionKind::Command,
-                interactive: true,
-                execution_residency: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
-            },
-            unix_time_ms(),
-        )
-        .unwrap();
-    let _joined = super::assignments::JoinedDispatcher {
-        pool: pool.clone(),
-        entry_id: entry.clone(),
-    };
-    pool.await_assignment(&entry, request, None, policy, &mut None)
-        .await
-        .map(|placement| placement.selected.executor_id)
-        .map_err(Box::new)
-}
-
-/// cairn/8323, as `local` stood at 21:35Z on 2026-12-05: another agent's
-/// cargo test holds its one compile slot (8 units) and six idle residents
-/// hold the other six. An agent's shell pinned to its worktree there runs at
-/// once, but a batch that also runs `cargo check` is a compile and waits for
-/// the slot like any compile (cairn/8171). That wait is never silent: at the
-/// horizon the decision records the pinned machine's room wait in the
-/// account's own words, the machine's placement view finds it, and the
-/// refusal names the slot without the fleet inventory or the credential
-/// floor's catalogue of homes.
-#[tokio::test]
-async fn a_pinned_interactive_compile_behind_a_full_compile_slot_is_refused_naming_the_slot() {
-    use cairn_common::executor_protocol::{
-        Allowance, AnnouncedRoom, CellCommandClass, CompileSlots, DiskRoom, MemoryRoom,
-        StandingRoom,
-    };
-    const GIB: u64 = 1 << 30;
-    const CATALOGUE: &str =
-        "the operator credential operator_auth_secret in /Users/op/.cairn-dev-agent-cairn-1-builder-0";
-    let pool = Fleet::default();
-    let now = unix_time_ms();
-    let (local_id, mut local) = fleet_entry_at(COLOCATED_EXECUTOR_ID, "macos", 0, &[], now);
-    let capabilities = &mut Arc::make_mut(&mut local.advertisement).capabilities;
-    capabilities.concurrency_capacity = Some(14);
-    capabilities.sandbox = Some(SandboxCapabilityEvidence {
-        cairn_sandboxed_marker: false,
-        nested_sandbox_write_available: false,
-        nested_sandbox_write_detail: format!("outer profile inherited ({CATALOGUE})"),
-        nested_sandbox_write_context: None,
-        violation_recovery: None,
-    });
-    let (fedora_id, fedora) = fleet_entry_at("fedora", "linux", 0, &[], now);
-    pool.lock_connections()
-        .extend([(local_id.clone(), local), (fedora_id, fedora)]);
-    pool.record_room(
-        &local_id,
-        1,
-        1,
-        AnnouncedRoom {
-            standing: StandingRoom {
-                cores: 6,
-                memory_bytes: 0,
-                disk_bytes: 0,
-            },
-            slots: CompileSlots::net(14, 6),
-            compiling: 1,
-            test_cores: 0,
-            cores: Allowance {
-                limit: 14,
-                committed: 14,
-            },
-            memory: Some(MemoryRoom {
-                available_bytes: 66 * GIB,
-                owed_bytes: 0,
-                total_bytes: 128 * GIB,
-            }),
-            memory_budget: None,
-            disk: Some(DiskRoom {
-                free_bytes: 2_800 * GIB,
-                watermark_bytes: GIB,
-                reserved_bytes: 0,
-                inodes: None,
-            }),
-            disk_budget: None,
-            reclaimable_memory_bytes: 0,
-            alone: None,
-            provisioning: Vec::new(),
-            holds: Vec::new(),
-            closures: Vec::new(),
-        },
-    );
-    let pinned = |request_id: &str, command: &str, horizon_ms: u64| {
-        let mut request = spillable_request();
-        request.request_id = request_id.into();
-        request.command = command.into();
-        request.command_class = CellCommandClass::classify(command);
-        request.priority = CellPriority::AgentInteractive;
-        request.placement_mobility = PlacementMobility::PinnedOrColocated;
-        request.pinned_executor_id = Some(COLOCATED_EXECUTOR_ID.into());
-        request.executor = Some(ExecutorSelector {
-            name: Some("local".into()),
-            ..ExecutorSelector::default()
-        });
-        request.resource_reservation.concurrency_units = 1;
-        request.wait_horizon_unix_ms = unix_time_ms() + horizon_ms;
-        request
-    };
-    let policy = ActivePlacementPolicy::default_profile();
-
-    let shell = pinned(
-        "shell",
-        "cd src-tauri && rustfmt --edition 2021 a.rs",
-        5_000,
-    );
-    assert_eq!(
-        place_interactive(&pool, &shell, &policy)
-            .await
-            .unwrap_or_else(|outcome| panic!("a shell runs beside a full machine: {outcome:?}")),
-        COLOCATED_EXECUTOR_ID
-    );
-
-    let compile = pinned(
-        "compile",
-        "cd src-tauri && rustfmt --edition 2021 a.rs && cargo check -p cairn-core --tests",
-        400,
-    );
-    assert_eq!(compile.command_class, CellCommandClass::CargoCheck);
-    let Err(CellOutcome::Unavailable { diagnostic, .. }) =
-        place_interactive(&pool, &compile, &policy)
-            .await
-            .map_err(|outcome| *outcome)
-    else {
-        panic!("the compile slot stays taken past the horizon");
-    };
-    assert!(
-        diagnostic.contains(
-            "local: waiting for its room: no announced room fits: needs 1 compile slot, 0 of 1 free"
-        ),
-        "{diagnostic}"
-    );
-    assert!(
-        diagnostic.contains("cairn://executors/local"),
-        "{diagnostic}"
-    );
-    for absent in ["operator_auth_secret", "Known executors", "fedora"] {
-        assert!(!diagnostic.contains(absent), "{absent} in {diagnostic}");
-    }
-    let decision = pool
-        .placements_naming(COLOCATED_EXECUTOR_ID)
-        .into_iter()
-        .find(|decision| decision.request_id == "compile")
-        .expect("the pinned machine's placement view names the refused request");
-    let row = decision
-        .rejected
-        .iter()
-        .find(|row| row.executor_id == COLOCATED_EXECUTOR_ID)
-        .expect("the decision has a row for the pinned machine");
-    assert!(
-        matches!(
-            &row.reason,
-            PlacementRejectionReason::WaitingForRoom { account }
-                if account.contains("1 compile slot, 0 of 1 free")
-        ),
-        "{:?}",
-        row.reason
-    );
-}
-
-/// A refusal's inventory states a Mac's nested-Seatbelt state only for work
-/// that needs a nested Seatbelt write, and never the probe's detail, which
-/// under the credential floor lists every Cairn home and credential file the
-/// floor covers: that is the machine's own page.
-#[test]
-fn a_refusal_inventory_names_the_nesting_state_only_for_work_that_needs_it() {
-    let (_, mut floored) = capable_and_floored_evidence();
-    floored.nested_sandbox_write_detail =
-        "outer profile inherited (the operator credential operator_auth_secret in /Users/op/.cairn)"
-            .into();
-    let mut connections = HashMap::from([fleet_entry("mac", "macos", 0, &[])]);
-    set_sandbox(&mut connections, "mac", Some(floored));
-    let mut request = targeted_request("macos");
-    let plain = super::selection::known_executor_inventory(&connections, &request);
-    assert!(!plain.contains("Seatbelt"), "{plain}");
-    request
-        .executor
-        .as_mut()
-        .unwrap()
-        .requires_macos_nested_sandbox_write = true;
-    let nesting = super::selection::known_executor_inventory(&connections, &request);
-    assert!(
-        nesting.contains("check-lane nested Seatbelt write=unavailable"),
-        "{nesting}"
-    );
-    assert!(!nesting.contains("operator_auth_secret"), "{nesting}");
 }
 
 /// An enrolled machine away within its link grace is a bounded wait for
@@ -4982,7 +4266,7 @@ async fn detached_targeted_requests_wait_only_within_the_return_bound() {
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                standing: false,
             },
             now,
         )
@@ -5181,7 +4465,6 @@ fn provenance_request() -> CellRequest {
         verdict_platforms: Vec::new(),
         avoided_executor_ids: Vec::new(),
         project_requirements: Default::default(),
-        sealed_workspace_check: None,
         command_resource_identity: Some(CommandResourceIdentity {
             version: cairn_common::executor_protocol::COMMAND_RESOURCE_IDENTITY_VERSION,
             key: "check:rust".into(),
@@ -5193,7 +4476,6 @@ fn provenance_request() -> CellRequest {
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
-        fenced_spawn: false,
     }
 }
 
@@ -5350,7 +4632,6 @@ fn colocated_link_with_executing_leader(followers: usize) -> ColocatedLeaderLink
                 waiter: tx,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
             },
         );
         follower_waiters.push((identity, rx));
@@ -6243,7 +5524,6 @@ async fn malformed_live_setup_config_prevents_executor_submission() {
         verdict_platforms: Vec::new(),
         avoided_executor_ids: Vec::new(),
         project_requirements: Default::default(),
-        sealed_workspace_check: None,
         command_resource_identity: None,
         resource_reservation: Default::default(),
         learned_estimate: None,
@@ -6251,7 +5531,6 @@ async fn malformed_live_setup_config_prevents_executor_submission() {
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
-        fenced_spawn: false,
     };
 
     let outcome = pool.submit_execution(&orch, request, None).await;
@@ -6325,7 +5604,6 @@ async fn a_request_waits_out_an_attaching_supervisor_within_its_horizon() {
         verdict_platforms: Vec::new(),
         avoided_executor_ids: Vec::new(),
         project_requirements: Default::default(),
-        sealed_workspace_check: None,
         command_resource_identity: None,
         resource_reservation: Default::default(),
         learned_estimate: None,
@@ -6333,7 +5611,6 @@ async fn a_request_waits_out_an_attaching_supervisor_within_its_horizon() {
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
-        fenced_spawn: false,
     };
     let config = ExecutorConfig {
         project_id: "p".into(),
@@ -6444,7 +5721,6 @@ async fn dropped_coalesced_leader_publishes_terminal_outcome() {
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -6498,7 +5774,6 @@ async fn a_leader_that_panics_holding_the_registry_still_releases_its_subscriber
                 waiter: tx,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
             },
         )]),
     );
@@ -6547,7 +5822,6 @@ async fn old_leader_completion_cannot_complete_a_recycled_result_key() {
                     waiter: tx_a,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -6582,7 +5856,6 @@ async fn old_leader_completion_cannot_complete_a_recycled_result_key() {
                     waiter: tx_b,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -6632,7 +5905,6 @@ async fn a_subscriber_waits_out_its_leaders_preparation() {
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -6729,7 +6001,6 @@ async fn live_command_process_disables_subscriber_acquisition_deadline() {
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -6981,7 +6252,6 @@ async fn absent_executor_fails_fast_with_typed_unavailable() {
         verdict_platforms: Vec::new(),
         avoided_executor_ids: Vec::new(),
         project_requirements: Default::default(),
-        sealed_workspace_check: None,
         command_resource_identity: None,
         resource_reservation: Default::default(),
         learned_estimate: None,
@@ -6989,7 +6259,6 @@ async fn absent_executor_fails_fast_with_typed_unavailable() {
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
-        fenced_spawn: false,
     };
     let outcome = place_through_dispatcher(&pool, &request, None)
         .await
@@ -7274,11 +6543,6 @@ impl Fleet {
         let (sender, receiver) = mpsc::unbounded_channel();
         connection.sender = sender;
         connection.snapshots_received = 1;
-        // A current executor holds a base advance's refresh for a terminal's
-        // command; `advertise_terminal_command_hold_for_test` turns it off.
-        Arc::make_mut(&mut connection.advertisement)
-            .capabilities
-            .terminal_command_hold = true;
         let mut cell = materialization_read_cell("terminal-refresh-home", job_id);
         cell.project_id = project_id.into();
         cell.executor_id = id.clone();
@@ -7303,29 +6567,6 @@ impl Fleet {
             .unwrap()
             .insert((id, route.holder.storage_key()), route);
         (receiver, generation, cell)
-    }
-
-    /// Make executor `id` advertise, or not, that it holds a refresh for a
-    /// terminal's command, as an executor built before that does not.
-    pub(crate) fn advertise_terminal_command_hold_for_test(&self, id: &str, holds: bool) {
-        if let Some(connection) = self.lock_connections().get_mut(id) {
-            Arc::make_mut(&mut connection.advertisement)
-                .capabilities
-                .terminal_command_hold = holds;
-        }
-    }
-
-    /// A job's home as a machine reports it once acquired, under
-    /// `incarnation_id`, for tests that script a machine's residency answers.
-    pub(crate) fn job_home_cell_for_test(
-        executor_id: &str,
-        job_id: &str,
-        incarnation_id: &str,
-    ) -> cairn_common::executor_protocol::PersistentCellState {
-        let mut cell = materialization_read_cell("job-home", job_id);
-        cell.executor_id = executor_id.into();
-        cell.residency.as_mut().unwrap().incarnation_id = incarnation_id.into();
-        cell
     }
 
     /// Attach one test executor whose snapshot reports exactly `cells`, so a
@@ -7353,22 +6594,6 @@ impl Fleet {
         connection.snapshots_received = 0;
         self.lock_connections().insert(id, connection);
         receiver
-    }
-
-    /// Advertise a containment measurement on `id`'s current connection, as
-    /// an executor does once it has measured in this boot.
-    pub(crate) fn advertise_containment_for_test(&self, id: &str) {
-        let mut connections = self.lock_connections();
-        let connection = connections.get_mut(id).expect("the executor is attached");
-        Arc::make_mut(&mut connection.advertisement)
-            .capabilities
-            .containment = Some(cairn_common::executor_protocol::ContainmentObservations {
-            executor_build_id: "build-10".into(),
-            boot_generation: "boot-2".into(),
-            platform: None,
-            current_fingerprints: Vec::new(),
-            observations: Vec::new(),
-        });
     }
 
     pub(crate) fn attach_reported_machine_for_test(
@@ -7455,7 +6680,6 @@ pub(super) fn fleet_entry_at(
     (
         id.into(),
         ExecutorConnectionState {
-            host_memory_history: Arc::default(),
             drained: false,
             drain_blockers: Vec::new(),
             drain_state: Default::default(),
@@ -7484,9 +6708,7 @@ pub(super) fn fleet_entry_at(
                     machine_services: Vec::new(),
                     credential_floor_service_residents: false,
                     resident_output_end: false,
-                    terminal_command_hold: false,
                     service_bounds: None,
-                    fence_unavailable: None,
                 },
                 current_load: load,
                 observed_at_unix_ms,
@@ -7758,7 +6980,7 @@ async fn immobile_work_waits_out_its_homes_pipe_floor_and_places_on_recovery() {
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                standing: false,
             },
             now,
         )
@@ -7994,7 +7216,7 @@ async fn a_terminal_running_across_a_runner_restart_teaches_its_kills_and_refuse
         process_key: key.into(),
         kind: cairn_common::executor_protocol::ResidentProcessKind::Terminal { slug: key.into() },
         reservation: None,
-        process: Box::new(spec(launch)),
+        process: spec(launch),
     };
     let fleet = orch.fleet.clone();
     let answered = cell.clone();
@@ -8284,7 +7506,6 @@ async fn a_terminal_command_a_batch_measured_is_judged_on_that_measurement() {
     // The same gate as an agent's batch item: the plan mints its identity,
     // and the run's 2.7 GiB is learned under it.
     let batch = ProcessBatch {
-        preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
         sequential: true,
@@ -8309,7 +7530,6 @@ async fn a_terminal_command_a_batch_measured_is_judged_on_that_measurement() {
     resource_profiles::observe_completed(
         db.clone(),
         Some(&identity),
-        CellCommandClass::CargoTest,
         &context,
         &peak(2_760 * 1024 * 1024),
         resource_profiles::CompletionKind::Succeeded,
@@ -8404,82 +7624,6 @@ async fn a_process_larger_than_a_machine_is_placed_elsewhere_or_refused() {
         diagnostic.contains("no attached machine can hold one process of this work"),
         "{diagnostic}"
     );
-}
-
-/// cairn/8518: rust-tests learns a heavy and a narrow profile. On machines too
-/// small for the heavy suite's 10 GiB rustc, a narrow lane whose suite has
-/// measured nothing stands on the project's class prior, so it is deferred,
-/// not refused; once its suite has measured a small rustc it is placed there,
-/// where the heavy lane is still refused.
-#[tokio::test]
-async fn a_narrow_lane_is_placed_where_the_heavy_suite_cannot_be() {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    let select = |pool: Fleet, db, request: CellRequest| async move {
-        announce_posted_rooms(&pool);
-        let plan = Arc::new(ReservationPlan::new(db, &request, None));
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            place_through_dispatcher(&pool, &request, Some(plan)),
-        )
-        .await
-    };
-    let narrowed = |mut request: CellRequest| {
-        request.command_resource_identity = request
-            .command_resource_identity
-            .as_ref()
-            .map(narrow_identity);
-        request
-    };
-
-    let (pool, db, request) = process_fit_fleet("narrow-heavy.db", 14 * GIB, false).await;
-    select(pool, db, request)
-        .await
-        .expect("refused at once")
-        .expect_err("the heavy suite fits no machine");
-
-    let (pool, db, request) = process_fit_fleet("narrow-cold.db", 14 * GIB, false).await;
-    if let Ok(Err(refusal)) = select(pool, db, narrowed(request)).await {
-        panic!("a cold narrow lane is deferred on the class prior, not refused: {refusal:?}");
-    }
-
-    let (pool, db, request) = process_fit_fleet("narrow-measured.db", 14 * GIB, false).await;
-    let request = narrowed(request);
-    let context = {
-        let connections = pool.lock_connections();
-        let entry = connections.get("bgsrv-ub").unwrap();
-        ReservationPlan::context_for(
-            &entry.identity.device_id,
-            &entry.identity.executor_id,
-            &entry.advertisement.capabilities,
-        )
-    };
-    resource_profiles::observe_suite(
-        db.clone(),
-        resource_profiles::suite_key(
-            &request.project_id,
-            request.command_resource_identity.as_ref(),
-            request.command_class,
-        )
-        .as_deref(),
-        CellCommandClass::CargoTest,
-        &context,
-        &CellExecutionMeta {
-            stop: None,
-            peak_process: Some(cairn_common::executor_protocol::PeakProcess {
-                bytes: 3 * GIB,
-                name: Some("rustc".into()),
-            }),
-            ..resource_profiles::oom_killed_for_test(GIB, None, 0, 1)
-        },
-        resource_profiles::CompletionKind::Succeeded,
-        resource_profiles::MachineAdmission::default(),
-        resource_profiles::CompletedSource::default(),
-    )
-    .await;
-    select(pool, db, request)
-        .await
-        .expect("assigned at once")
-        .expect("a small machine holds the narrow lane");
 }
 
 /// The room a machine of `total_bytes` announces with `free_cores` of its
@@ -8583,7 +7727,7 @@ async fn joined(
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                standing: false,
             },
             unix_time_ms(),
         )
@@ -9040,7 +8184,7 @@ async fn place_through_dispatcher(
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                standing: false,
             },
             unix_time_ms(),
         )
@@ -9115,31 +8259,21 @@ fn unpinned_job_residency_uses_transferable_placement_identity() {
     ));
 }
 
-/// A dev instance and a branch preview both serve the operator's localhost, so
-/// neither may spill: a preview placed on another machine had its cell read
-/// from a path that does not exist here.
 #[test]
-fn localhost_residencies_remain_colocated_and_nontransferable() {
-    for acquisition in [
-        dev_instance_request("dev"),
-        fleet_residency_request(ResidencyHolder::BranchPreview {
-            preview_id: "preview".into(),
-        }),
-    ] {
-        let placement = residency_placement_request(&acquisition);
-        assert!(matches!(
-            placement.repository,
-            RepositoryLocator::ColocatedPath { .. }
-        ));
-        assert_eq!(
-            placement.pinned_executor_id.as_deref(),
-            Some(COLOCATED_EXECUTOR_ID)
-        );
-        assert_eq!(
-            placement.placement_mobility,
-            PlacementMobility::PinnedOrColocated
-        );
-    }
+fn dev_instance_residency_remains_colocated_and_nontransferable() {
+    let placement = residency_placement_request(&dev_instance_request("dev"));
+    assert!(matches!(
+        placement.repository,
+        RepositoryLocator::ColocatedPath { .. }
+    ));
+    assert_eq!(
+        placement.pinned_executor_id.as_deref(),
+        Some(COLOCATED_EXECUTOR_ID)
+    );
+    assert_eq!(
+        placement.placement_mobility,
+        PlacementMobility::PinnedOrColocated
+    );
 }
 
 #[test]
@@ -9392,45 +8526,6 @@ fn naming_one_machine_runs_there_whether_or_not_it_can_be_measured() {
     let draft = place(&connections, &request).unwrap();
     let selection = chosen(&draft);
     assert_eq!(selection.executor_id, "bglab-ub");
-}
-
-/// A placement rejection is logged as its request, attempt and the rejection's
-/// JSON, and a periodic report of an unchanged verdict carries its repeats.
-#[test]
-fn a_placement_rejection_line_names_its_attempt_and_summarizes_repeats() {
-    let rejection = PlacementRejection {
-        unreadable_memory: Vec::new(),
-        drain_blockers: Vec::new(),
-        prediction: None,
-        executor_name: "mac".into(),
-        executor_id: "mac-id".into(),
-        reason: PlacementRejectionReason::Drained,
-    };
-    let mut log = PlacementRejectionLog::default();
-    let start = std::time::Instant::now();
-    let key = || ("req".to_string(), "mac-id".to_string());
-    let line = || placement_rejection_line("req", "att", &rejection);
-    let json = serde_json::to_string(&rejection).unwrap();
-    assert_eq!(
-        log.note(start, key(), "drained").unwrap().line(&line()),
-        format!("placement rejection request_id=req attempt_id=att rejection={json}")
-    );
-    assert!(log
-        .note(start + Duration::from_secs(1), key(), "drained")
-        .is_none());
-    assert_eq!(
-        log.note(
-            start + PLACEMENT_REJECTION_REPORT_INTERVAL,
-            key(),
-            "drained"
-        )
-        .unwrap()
-        .line(&line()),
-        format!(
-            "placement rejection request_id=req attempt_id=att rejection={json} \
-             (1 identical attempts suppressed)"
-        )
-    );
 }
 
 /// A machine's last decline replaces what the runner reads of it now, a
@@ -11072,59 +10167,6 @@ fn cached_completion_history_is_explicit_bounded_and_newest_first() {
     assert!(recent[0].cached);
 }
 
-/// A run-request card is unavailable while its machine's link is stale. When
-/// beats resume on the same connection with the containment unchanged, that
-/// recovery is the only event saying the card can be accepted again, so it
-/// republishes the card's facts with no read or press.
-#[test]
-fn a_beat_that_brings_a_stale_link_back_republishes_run_request_facts() {
-    use crate::operator_requests::republish::{signalled, FactsInput};
-    let pool = Fleet::default();
-    let (executor_id, connection) = fleet_entry("came-back", "macos", 0, &[]);
-    let advertisement = connection.advertisement.as_ref().clone();
-    pool.lock_connections()
-        .insert(executor_id.clone(), connection);
-    let beat = |at: u64| {
-        let mut advertisement = advertisement.clone();
-        advertisement.observed_at_unix_ms = at;
-        advertisement.liveness_observed_at_unix_ms = Some(at);
-        ExecutorMessage::Heartbeat {
-            advertisement,
-            health: ExecutorSubstrateReport::default(),
-            last_update: None,
-            machine: None,
-        }
-    };
-    let signals = || {
-        signalled()
-            .into_iter()
-            .filter(|input| *input == FactsInput::Executor(executor_id.clone()))
-            .count()
-    };
-
-    let now = unix_time_ms();
-    assert!(pool.handle_executor_message(&executor_id, 1, beat(now - 120_000)));
-    assert_eq!(
-        pool.executor_health(unix_time_ms()).remove(0).status,
-        ExecutorHealthStatus::Stale
-    );
-    assert_eq!(
-        signals(),
-        0,
-        "a beat that leaves the link stale changes nothing a card shows"
-    );
-
-    assert!(pool.handle_executor_message(&executor_id, 1, beat(unix_time_ms())));
-    assert_eq!(
-        pool.executor_health(unix_time_ms()).remove(0).status,
-        ExecutorHealthStatus::Online
-    );
-    assert_eq!(signals(), 1, "the recovery republishes the card");
-
-    assert!(pool.handle_executor_message(&executor_id, 1, beat(unix_time_ms())));
-    assert_eq!(signals(), 1, "an ordinary beat on a live link does not");
-}
-
 /// A machine whose readings are fresh but whose link has gone silent is a
 /// connection problem, and the snapshot keeps the last measurements it was
 /// given rather than discarding them.
@@ -11359,7 +10401,7 @@ fn a_build_skewed_remote_is_held_then_directed_over_its_link_once_empty() {
             since_unix_ms: NOW,
             holds,
             ..
-        } if holds[0].label == "request r (granted, no command running)"
+        } if holds[0].label == "request r (preparing its cell)"
     ));
     assert_eq!(
         inspected[0]
@@ -12032,7 +11074,7 @@ fn forecast_scope<'a>(
         pipe_floor: PipeFloorWork::Process,
         publication: None,
         required_peer_features: &[],
-        fenced_spawn: false,
+        reservation: None,
     }
 }
 
@@ -12562,8 +11604,6 @@ fn fleet_residency(
 ) -> CellResidency {
     let request = fleet_residency_request(holder.clone());
     CellResidency {
-        shared_memory_acquisitions: Vec::new(),
-        retirement: None,
         holder,
         repository: request.repository,
         owner_ref,
@@ -12921,12 +11961,7 @@ async fn executor_restart_reconfigures_a_reacquired_live_residency() {
     request.wait_horizon_unix_ms = unix_time_ms().saturating_add(5_000);
     let result = orch
         .fleet
-        .operate_residency(
-            &orch,
-            ResidencyOperation::Acquire {
-                request: Box::new(request),
-            },
-        )
+        .operate_residency(&orch, ResidencyOperation::Acquire { request })
         .await;
     answer.await.unwrap();
     assert!(matches!(result, ResidencyResult::State { .. }));
@@ -13017,12 +12052,7 @@ async fn a_job_whose_machine_is_gone_acquires_again_on_a_live_one() {
     request.wait_horizon_unix_ms = unix_time_ms().saturating_add(5_000);
     let result = orch
         .fleet
-        .operate_residency(
-            &orch,
-            ResidencyOperation::Acquire {
-                request: Box::new(request),
-            },
-        )
+        .operate_residency(&orch, ResidencyOperation::Acquire { request })
         .await;
     answer.await.unwrap();
 
@@ -13320,14 +12350,13 @@ async fn offered_and_held(
 /// Submit a scratch-only batch pinned to the colocated executor, as a
 /// leader would, without waiting for its outcome.
 async fn scratch_submission(orch: &Arc<Orchestrator>) -> tokio::task::JoinHandle<ExecutedRequest> {
-    scratch_submission_with_stop(orch, None, true, None).await
+    scratch_submission_with_stop(orch, None, true).await
 }
 
 async fn scratch_submission_with_stop(
     orch: &Arc<Orchestrator>,
     stop: Option<Arc<PlacementStop>>,
     resident_home: bool,
-    home_job: Option<&str>,
 ) -> tokio::task::JoinHandle<ExecutedRequest> {
     let mut request = provenance_request();
     request.repository = RepositoryLocator::ScratchOnly {
@@ -13350,72 +12379,6 @@ async fn scratch_submission_with_stop(
         ));
     }
     let batch = ProcessBatch {
-        preview: None,
-        files: Vec::new(),
-        runtime_packages: Vec::new(),
-        sequential: true,
-        stop_on_error: true,
-        sandbox_mode: ProcessSandboxMode::Unconfined,
-        timeout_bases: Vec::new(),
-        items: vec![cache_batch_item(Vec::new())],
-        runner_context_id: None,
-        execution_residency: home_job.map(|job_id| ResidencyFence {
-            holder: ResidencyHolder::Job {
-                job_id: job_id.into(),
-            },
-            incarnation_id: "home-grant".into(),
-            cell_epoch: 1,
-        }),
-        containment: None,
-        node_scratch: None,
-    };
-    let prepared = orch
-        .fleet
-        .prepare_execution(orch, &mut request)
-        .await
-        .expect("a scratch request prepares");
-    let orch = orch.clone();
-    cairn_common::task::spawn(async move {
-        orch.fleet
-            .execute_prepared_accounted(
-                &orch,
-                request,
-                Some(batch),
-                prepared,
-                stop.as_deref(),
-                None,
-            )
-            .await
-    })
-}
-
-/// A `fenced_command` cell, as the fleet's operator-act path names one,
-/// with `record` as its grant-record policy (`None`: none registered), on a
-/// fake colocated machine; returns once the machine has claimed its offer.
-async fn claimed_operator_cell(
-    orch: &Arc<Orchestrator>,
-    record: Option<crate::operator_requests::fenced_command::GrantRecord>,
-) -> (
-    tokio::task::JoinHandle<ExecutedRequest>,
-    mpsc::UnboundedReceiver<ExecutorMessage>,
-) {
-    let (sender, mut machine) = mpsc::unbounded_channel();
-    let generation = orch.fleet.attach_announced_executor(sender);
-    let mut request = provenance_request();
-    request.request_id = "fenced_command:attempt".into();
-    request.repository = RepositoryLocator::ScratchOnly {
-        owner_id: request.project_id.clone(),
-    };
-    request.pinned_executor_id = Some(COLOCATED_EXECUTOR_ID.into());
-    request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
-    if let Some(record) = record {
-        orch.fleet.note_operator_grant_record(
-            &(request.request_id.clone(), request.attempt_id.clone()),
-            record,
-        );
-    }
-    let batch = ProcessBatch {
-        preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
         sequential: true,
@@ -13433,149 +12396,12 @@ async fn claimed_operator_cell(
         .prepare_execution(orch, &mut request)
         .await
         .expect("a scratch request prepares");
-    let submitting = {
-        let orch = orch.clone();
-        cairn_common::task::spawn(async move {
-            orch.fleet
-                .execute_prepared_accounted(&orch, request, Some(batch), prepared, None, None)
-                .await
-        })
-    };
-    let offered = loop {
-        match tokio::time::timeout(Duration::from_secs(5), machine.recv()).await {
-            Ok(Some(ExecutorMessage::Offer { entry_id, .. })) => break entry_id,
-            Ok(Some(_)) => {}
-            other => panic!("expected offer, got {other:?}"),
-        }
-    };
-    orch.fleet.handle_executor_message(
-        COLOCATED_EXECUTOR_ID,
-        generation,
-        ExecutorMessage::Claim { entry_id: offered },
-    );
-    (submitting, machine)
-}
-
-/// An acting request attempt under claim `claim`, with nothing else a real
-/// acceptance carries: all a grant record reads and writes.
-async fn acting_attempt(orch: &Orchestrator, attempt: &str, claim: &str) {
-    for statement in [
-        "INSERT INTO request_cohorts(id,workspace_id,coalescing_key,kind,state,created_at,updated_at) VALUES('cohort','workspace','key','lift_drain','acting',1,1)".to_string(),
-        "INSERT INTO authorization_events(id,scope_key,place_kind,action,scope_json,mutation,summary,outcome,reason,principal_json,audience_json,workspace_id,decided_at) VALUES('event','s','p','a','{}','update','s','direct','r','{}','{}','workspace',1)".to_string(),
-        format!("INSERT INTO request_attempts(id,cohort_id,authorization_event_id,acceptance_json,state,claim_id,updated_at) VALUES('{attempt}','cohort','event','{{}}','acting','{claim}',1)"),
-    ] {
-        orch.db.local.execute(statement.as_str(), ()).await.unwrap();
-    }
-}
-
-async fn granted_at(orch: &Orchestrator, attempt: &str) -> Option<i64> {
-    orch.db
-        .local
-        .query_opt(
-            "SELECT granted_at FROM request_attempts WHERE id=?1",
-            (attempt.to_string(),),
-            |row| row.opt_i64(0),
-        )
-        .await
-        .unwrap()
-        .flatten()
-}
-
-fn record_before_send(
-    attempt: &str,
-    claim: &str,
-) -> crate::operator_requests::fenced_command::GrantRecord {
-    crate::operator_requests::fenced_command::GrantRecord::RecordBeforeSend(
-        crate::operator_requests::fenced_command::GrantMarker {
-            attempt_id: attempt.into(),
-            claim_id: claim.into(),
-        },
-    )
-}
-
-/// The machine's messages until it is told its claim is withdrawn, failing
-/// on a grant: none may cross before the grant record stands.
-async fn until_withdrawn(machine: &mut mpsc::UnboundedReceiver<ExecutorMessage>) {
-    loop {
-        match tokio::time::timeout(Duration::from_secs(15), machine.recv()).await {
-            Ok(Some(ExecutorMessage::Lost { .. })) => return,
-            Ok(Some(ExecutorMessage::Granted { .. })) => panic!("granted with no grant record"),
-            Ok(Some(_)) => {}
-            other => panic!("expected the claim withdrawn, got {other:?}"),
-        }
-    }
-}
-
-fn no_grant_sent(machine: &mut mpsc::UnboundedReceiver<ExecutorMessage>) {
-    while let Ok(frame) = machine.try_recv() {
-        assert!(
-            !matches!(frame, ExecutorMessage::Granted { .. }),
-            "granted with no grant record"
-        );
-    }
-}
-
-/// A grant record that cannot be written sends no grant: the machine's
-/// claim is withdrawn and the attempt reads as never sent.
-#[tokio::test]
-async fn a_grant_record_that_cannot_be_written_sends_no_grant() {
-    let temp = tempfile::tempdir().unwrap();
-    let orch = Arc::new(test_orchestrator(temp.path()).await);
-    acting_attempt(&orch, "att", "claim").await;
-    // Under another claim, the compare-and-swap writes nothing.
-    let (submitting, mut machine) =
-        claimed_operator_cell(&orch, Some(record_before_send("att", "another-claim"))).await;
-    until_withdrawn(&mut machine).await;
-    let executed = settled(submitting).await;
-    assert!(
-        matches!(&executed.outcome, CellOutcome::Unavailable { diagnostic, .. } if diagnostic.contains("could not be recorded")),
-        "{:?}",
-        executed.outcome
-    );
-    no_grant_sent(&mut machine);
-    assert_eq!(granted_at(&orch, "att").await, None);
-}
-
-/// A grant record write that outlives its budget releases the machine
-/// first, while the write is still parked, then waits for it and takes the
-/// record back: no grant is sent, and the attempt reads as never sent.
-#[tokio::test]
-async fn a_grant_record_write_past_its_budget_releases_the_machine_then_takes_the_record_back() {
-    let temp = tempfile::tempdir().unwrap();
-    let orch = Arc::new(test_orchestrator(temp.path()).await);
-    acting_attempt(&orch, "att", "claim").await;
-    let gate = orch.fleet.hold_grant_marks_for_test();
-    let (submitting, mut machine) =
-        claimed_operator_cell(&orch, Some(record_before_send("att", "claim"))).await;
-    until_withdrawn(&mut machine).await;
-    // The claim is withdrawn while the write has not even begun.
-    assert_eq!(granted_at(&orch, "att").await, None);
-    gate.add_permits(1);
-    let executed = settled(submitting).await;
-    assert!(
-        matches!(&executed.outcome, CellOutcome::Unavailable { diagnostic, .. } if diagnostic.contains("exceeded")),
-        "{:?}",
-        executed.outcome
-    );
-    no_grant_sent(&mut machine);
-    assert_eq!(granted_at(&orch, "att").await, None);
-}
-
-/// A `fenced_command` cell that reaches its grant with no grant-record
-/// policy is refused, never sent unrecorded.
-#[tokio::test]
-async fn a_fenced_command_cell_with_no_grant_record_policy_is_refused() {
-    let temp = tempfile::tempdir().unwrap();
-    let orch = Arc::new(test_orchestrator(temp.path()).await);
-    let (submitting, mut machine) = claimed_operator_cell(&orch, None).await;
-    until_withdrawn(&mut machine).await;
-    let executed = settled(submitting).await;
-    assert!(
-        matches!(&executed.outcome, CellOutcome::Unavailable { diagnostic, .. } if diagnostic.contains("no grant-record policy")),
-        "{:?}",
-        executed.outcome
-    );
-    no_grant_sent(&mut machine);
+    let orch = orch.clone();
+    cairn_common::task::spawn(async move {
+        orch.fleet
+            .execute_prepared_accounted(&orch, request, Some(batch), prepared, stop.as_deref())
+            .await
+    })
 }
 
 async fn settled(submitting: tokio::task::JoinHandle<ExecutedRequest>) -> ExecutedRequest {
@@ -13829,7 +12655,7 @@ async fn a_request_after_the_stop_is_refused_without_being_queued() {
         .expect("a scratch request prepares");
     let executed = orch
         .fleet
-        .execute_prepared_accounted(&orch, request, None, prepared, None, None)
+        .execute_prepared_accounted(&orch, request, None, prepared, None)
         .await;
 
     assert!(matches!(
@@ -13984,45 +12810,6 @@ fn snapshot_work_carries_each_running_attempts_stall_window() {
         4,
         "r1's three attempts and r2's attempt must not share a suppression identity"
     );
-}
-
-/// A result the machine holds on disk for its acknowledgement survives the
-/// restart, so it is not drain work. A granted attempt with no command is
-/// named by the phase its machine reports, never assumed to be preparing.
-#[test]
-fn snapshot_work_skips_retained_results_and_names_a_granted_attempts_phase() {
-    use cairn_common::executor_protocol::{GrantedAttempt, PreparationPhase, PreparingCellRequest};
-
-    let (_, mut entry) = fleet_entry("remote-a", "linux", 0, &[]);
-    let granted = |request_id: &str| GrantedAttempt {
-        request_id: request_id.into(),
-        attempt_id: "a".into(),
-    };
-    let snapshot = Arc::make_mut(&mut entry.snapshot);
-    snapshot.granted_attempts = vec![granted("idle"), granted("preparing"), granted("retained")];
-    snapshot.unacknowledged_results = vec![granted("retained")];
-    snapshot.preparing_requests = vec![PreparingCellRequest {
-        request_id: "preparing".into(),
-        attempt_id: "a".into(),
-        command: String::new(),
-        cell_id: None,
-        phase: PreparationPhase::Repository,
-        detail: None,
-        preparing_since_unix_ms: 10,
-        phase_since_unix_ms: 20,
-    }];
-
-    let (work, _, _) = snapshot_work(&entry);
-    let labels: Vec<_> = work.iter().map(|item| item.label.as_str()).collect();
-    assert_eq!(labels.len(), 2, "{labels:?}");
-    assert_eq!(labels[0], "request idle (granted, no command running)");
-    assert!(
-        labels[1].starts_with(
-            "request preparing (preparing its cell: fetching repository objects since "
-        ),
-        "{labels:?}"
-    );
-    assert_eq!(work[1].started_at_unix_ms, Some(10));
 }
 
 /// A terminal, a REPL and a dev instance are residents the restart ends,
@@ -15080,7 +13867,6 @@ pub(super) fn targeted_request(os: &str) -> CellRequest {
         verdict_platforms: Vec::new(),
         avoided_executor_ids: Vec::new(),
         project_requirements: Default::default(),
-        sealed_workspace_check: None,
         command_resource_identity: None,
         resource_reservation: Default::default(),
         learned_estimate: None,
@@ -15088,7 +13874,6 @@ pub(super) fn targeted_request(os: &str) -> CellRequest {
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
-        fenced_spawn: false,
     }
 }
 
@@ -15353,7 +14138,6 @@ fn cancelling_one_subscriber_job_keeps_other_jobs_execution() {
                     waiter: first_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job-a".into()),
-                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             ),
             (
@@ -15362,7 +14146,6 @@ fn cancelling_one_subscriber_job_keeps_other_jobs_execution() {
                     waiter: second_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job-b".into()),
-                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             ),
         ]),
@@ -15402,7 +14185,6 @@ fn admit_request(registry: &mut InFlightRegistry, request: &CellRequest) -> (Coa
             waiter,
             priority: request.priority,
             requesting_job_id: request.requesting_job_id.clone(),
-            seat: crate::fleet::seat::Seat::Ordinary,
         },
     )
 }
@@ -15609,7 +14391,6 @@ fn register_coalesced(
                 waiter,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: Some(job.into()),
-                seat: crate::fleet::seat::Seat::Ordinary,
             },
         );
     }
@@ -15651,7 +14432,6 @@ async fn a_compaction_spares_the_jobs_review_priority_work() {
                     waiter,
                     priority,
                     requesting_job_id: Some("job".into()),
-                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             );
         }
@@ -15714,7 +14494,7 @@ fn a_compaction_cancels_the_jobs_claimed_batch_and_not_its_review_check() {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    standing: false,
                 },
                 unix_time_ms(),
             )
@@ -15923,7 +14703,6 @@ async fn a_follower_joining_a_cancelled_execution_learns_why() {
                     waiter: follower_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("other-job".into()),
-                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             );
         registry
@@ -16036,7 +14815,6 @@ fn abandoning_last_subscriber_keeps_the_leader_coalescible_until_terminal_outcom
                     waiter: first_tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job".into()),
-                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -16067,7 +14845,6 @@ fn abandoning_last_subscriber_keeps_the_leader_coalescible_until_terminal_outcom
             waiter: resubmit_tx,
             priority: CellPriority::ReviewCheck,
             requesting_job_id: Some("job".into()),
-            seat: crate::fleet::seat::Seat::Ordinary,
         },
     );
     assert!(
@@ -16094,7 +14871,6 @@ fn register_held_subscriber(
                 waiter,
                 priority: CellPriority::ReviewCheck,
                 requesting_job_id: Some("job".into()),
-                seat: crate::fleet::seat::Seat::Ordinary,
             },
         )]),
     );
@@ -16250,7 +15026,6 @@ fn ownerless_preparing_leader_rewrites_stale_capacity_as_connected_stalled() {
                     waiter: tx,
                     priority: CellPriority::ReviewCheck,
                     requesting_job_id: Some("job".into()),
-                    seat: crate::fleet::seat::Seat::Ordinary,
                 },
             )]),
         );
@@ -17183,7 +15958,7 @@ async fn residency_queue_grant(
             operation: ResidencyOperation::Acquire { request },
         } => {
             assert_eq!(granted_entry_id.as_deref(), entry);
-            (correlation_id, *request)
+            (correlation_id, request)
         }
         other => panic!("expected acquisition with exact grant/config, got {other:?}"),
     }
@@ -17202,7 +15977,7 @@ async fn residency_grant_on_remote(
         orch.fleet.operate_residency(
             orch,
             ResidencyOperation::Acquire {
-                request: Box::new(request.clone())
+                request: request.clone()
             }
         ),
         async {
@@ -17408,217 +16183,6 @@ async fn next_work_frame(
     }
 }
 
-/// A branch review check that coalesces onto a main-cadence run still before
-/// its freshness ceiling lifts that run out of yielding: the review waits in
-/// its own ordinary seat, and the run keeps its ceiling as the instant it
-/// stands and is entitled to hold room (tenet 1502).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_review_joining_a_fresh_main_cadence_run_lifts_it_out_of_yielding() {
-    use crate::fleet::seat::{CheckSeat, Seat};
-    let temp = tempfile::tempdir().unwrap();
-    let orch = test_orchestrator(temp.path()).await;
-    let (sender, mut executor) = mpsc::unbounded_channel();
-    orch.fleet.attach_announced_executor(sender);
-    let check = |request_id: &str| {
-        let mut request = provenance_request();
-        request.request_id = request_id.into();
-        request.repository = RepositoryLocator::ScratchOnly {
-            owner_id: request.project_id.clone(),
-        };
-        request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
-        let item = PureVerdictBatchItem {
-            result_identity: result_identity(),
-            process: cache_batch_item(Vec::new()),
-        };
-        (request, item)
-    };
-    let ceiling = unix_time_ms() + 3_600_000;
-    let cadence_orch = orch.clone();
-    let (request, item) = check("cadence");
-    let _cadence = cairn_common::task::spawn(async move {
-        cadence_orch
-            .fleet
-            .submit_pure_verdict_check(
-                &cadence_orch,
-                request,
-                item,
-                None,
-                None,
-                CheckSeat::Cadence {
-                    purpose: purpose::PurposeKey::main_cadence("p", "smoke", "linux"),
-                    standing_from_unix_ms: ceiling,
-                },
-            )
-            .await
-    });
-    let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await else {
-        panic!("the cadence run is offered");
-    };
-    let seats = |orch: &crate::orchestrator::Orchestrator| {
-        (
-            orch.fleet.queue.with_entry(&entry_id, |entry| entry.seat()),
-            orch.fleet
-                .with_dispatcher_for_test(|core| core.seat_of(&entry_id)),
-        )
-    };
-    let (queued, placed) = seats(&orch);
-    assert_eq!(queued, Some(Seat::cadence(ceiling)));
-    assert_eq!(placed, Some((Seat::cadence(ceiling), ceiling)));
-    assert!(
-        Seat::cadence(ceiling).yields(unix_time_ms()),
-        "alone, it yields"
-    );
-
-    let review_orch = orch.clone();
-    let (request, item) = check("review");
-    let _review = cairn_common::task::spawn(async move {
-        review_orch
-            .fleet
-            .submit_pure_verdict_check(&review_orch, request, item, None, None, CheckSeat::Ordinary)
-            .await
-    });
-    let shared = Seat::Cadence {
-        standing_from_unix_ms: ceiling,
-        answers_ordinary: true,
-    };
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while seats(&orch).1.map(|(seat, _)| seat) != Some(shared) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the review's join reseats the run it joined");
-    let (queued, placed) = seats(&orch);
-    assert_eq!(queued, Some(shared), "the queue's lines agree");
-    let (_, reserve_from) = placed.unwrap();
-    assert!(reserve_from <= ceiling, "its ceiling still entitles it");
-    let now = unix_time_ms();
-    assert_eq!(shared.tier(now), Seat::Ordinary.tier(now));
-    assert!(!shared.yields(now) && shared.stands(ceiling));
-}
-
-/// Two joins racing each other apply their seats in the order placement read
-/// them. A deferred request's reseat that started first but waited on the
-/// placement lock while a review joined reads the review too: it cannot
-/// install the older, yielding combination over the review's lift.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() {
-    use crate::fleet::seat::{CheckSeat, Seat};
-    let temp = tempfile::tempdir().unwrap();
-    let orch = test_orchestrator(temp.path()).await;
-    let (sender, mut executor) = mpsc::unbounded_channel();
-    orch.fleet.attach_announced_executor(sender);
-    let mut request = provenance_request();
-    request.request_id = "cadence".into();
-    request.repository = RepositoryLocator::ScratchOnly {
-        owner_id: request.project_id.clone(),
-    };
-    request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
-    let leader = (request.request_id.clone(), request.attempt_id.clone());
-    let item = PureVerdictBatchItem {
-        result_identity: result_identity(),
-        process: cache_batch_item(Vec::new()),
-    };
-    let ceiling = unix_time_ms() + 3_600_000;
-    let cadence_orch = orch.clone();
-    let _cadence = cairn_common::task::spawn(async move {
-        cadence_orch
-            .fleet
-            .submit_pure_verdict_check(
-                &cadence_orch,
-                request,
-                item,
-                None,
-                None,
-                CheckSeat::Cadence {
-                    purpose: purpose::PurposeKey::main_cadence("p", "smoke", "linux"),
-                    standing_from_unix_ms: ceiling,
-                },
-            )
-            .await
-    });
-    let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await else {
-        panic!("the cadence run is offered");
-    };
-    let joined_leader = leader.clone();
-    let join = move |fleet: &Fleet, name: &str, seat: Seat| {
-        let mut registry = fleet.in_flight.lock().unwrap();
-        let key = registry
-            .by_key
-            .keys()
-            .find(|key| key.leader == joined_leader)
-            .cloned()
-            .expect("the cadence run leads an execution");
-        let (waiter, _) = oneshot::channel();
-        registry.by_key.get_mut(&key).unwrap().subscribers.insert(
-            (name.to_string(), format!("{name}-attempt")),
-            CoalescedSubscriber {
-                waiter,
-                priority: CellPriority::ReviewCheck,
-                requesting_job_id: None,
-                seat,
-            },
-        );
-    };
-
-    // Placement is busy; a deferred request joins and its reseat waits. The
-    // whole sequence runs on plain OS threads: while placement is held the
-    // fleet's own placement tasks can block every runtime worker on it, so
-    // nothing that must release it may wait for a worker. The reseat's hook
-    // fires before it takes either lock, so it never waits behind a task
-    // that queued on `connections` first.
-    let fleet = orch.fleet.clone();
-    let reseat_leader = leader.clone();
-    tokio::task::spawn_blocking(move || {
-        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
-        std::thread::scope(|scope| {
-            let holder_fleet = &fleet;
-            scope.spawn(move || {
-                holder_fleet.with_placement_held_for_test(|| {
-                    held_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                })
-            });
-            held_rx.recv().unwrap();
-            join(&fleet, "manual", Seat::Deferred);
-            fleet.on_reseat_waiting_for_test(arrived_tx);
-            scope.spawn(|| fleet.reseat_leader(&reseat_leader));
-            arrived_rx.recv().unwrap();
-            // A review joins while that reseat still waits for the lock.
-            join(&fleet, "review", Seat::Ordinary);
-            release_tx.send(()).unwrap();
-        });
-    })
-    .await
-    .unwrap();
-
-    let shared = Seat::Cadence {
-        standing_from_unix_ms: ceiling,
-        answers_ordinary: true,
-    };
-    assert_eq!(
-        orch.fleet
-            .with_dispatcher_for_test(|core| core.seat_of(&entry_id))
-            .map(|(seat, _)| seat),
-        Some(shared),
-        "the waiting reseat read the review that joined meanwhile"
-    );
-    assert_eq!(
-        orch.fleet.queue.with_entry(&entry_id, |entry| entry.seat()),
-        Some(shared)
-    );
-    // A stale read published late is ignored.
-    orch.fleet
-        .queue
-        .set_seat(&leader, Seat::cadence(ceiling), 0);
-    assert_eq!(
-        orch.fleet.queue.with_entry(&entry_id, |entry| entry.seat()),
-        Some(shared)
-    );
-}
-
 /// A shared execution belongs to everyone who joined it, not to the caller
 /// that happened to open it.
 ///
@@ -17631,6 +16195,7 @@ async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() 
 /// machine was still doing the work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
+    use cairn_common::executor_protocol::ProcessBatchItemOutcome;
     let temp = tempfile::tempdir().unwrap();
     let orch = test_orchestrator(temp.path()).await;
     let (sender, mut executor) = mpsc::unbounded_channel();
@@ -17661,7 +16226,7 @@ async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
             tokio::select! {
                 _ = wave_orch
                     .fleet
-                    .submit_pure_verdict_check(&wave_orch, request, item, None, None, crate::fleet::seat::CheckSeat::Ordinary) => {
+                    .submit_pure_verdict_check(&wave_orch, request, item, None, None, None) => {
                     panic!("the wave is cancelled before its check settles")
                 }
                 _ = wave_cancelled => {}
@@ -17678,14 +16243,7 @@ async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
     let follower = cairn_common::task::spawn(async move {
         follower_orch
             .fleet
-            .submit_pure_verdict_check(
-                &follower_orch,
-                request,
-                item,
-                None,
-                None,
-                crate::fleet::seat::CheckSeat::Ordinary,
-            )
+            .submit_pure_verdict_check(&follower_orch, request, item, None, None, None)
             .await
     });
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -17722,40 +16280,7 @@ async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
     let Some(ExecutorMessage::Granted { request, .. }) = granted else {
         panic!("the shared check is still granted after the wave is gone; got {granted:?}");
     };
-    orch.fleet.handle_executor_message(
-        COLOCATED_EXECUTOR_ID,
-        generation,
-        ExecutorMessage::Result {
-            request_id: request.request_id.clone(),
-            attempt_id: request.attempt_id.clone(),
-            outcome: passed_check_batch(&request, generation),
-        },
-    );
-
-    let delivered = tokio::time::timeout(Duration::from_secs(10), follower)
-        .await
-        .expect("the follower is answered")
-        .unwrap();
-    assert!(
-        matches!(
-            &delivered,
-            Ok(CoalescedCellOutcome {
-                outcome: CellOutcome::Completed {
-                    exit_code: Some(0),
-                    ..
-                },
-                ..
-            })
-        ),
-        "the follower receives the machine's answer, not a vanished leader: {:?}",
-        delivered.as_ref().map(|delivered| &delivered.outcome)
-    );
-}
-
-/// The machine's report of a one-suite check batch whose suite passed.
-fn passed_check_batch(request: &CellRequest, generation: u64) -> CellOutcome {
-    use cairn_common::executor_protocol::ProcessBatchItemOutcome;
-    let mut outcome = completed_for(request, COLOCATED_EXECUTOR_ID, generation);
+    let mut outcome = completed_for(&request, COLOCATED_EXECUTOR_ID, generation);
     if let CellOutcome::Completed { output, .. } = &mut outcome {
         *output = serde_json::to_string(&[ProcessBatchItemOutcome {
             header: "item".into(),
@@ -17783,207 +16308,39 @@ fn passed_check_batch(request: &CellRequest, generation: u64) -> CellOutcome {
             stop: None,
             build_jobs: None,
             unrecorded_cache_checkpoint: None,
-            profile_refusal: None,
             build_job_processes: None,
             operator_environment: None,
         }])
         .unwrap();
     }
-    outcome
-}
-
-/// Claim `entry_id` on the colocated machine and wait for its grant.
-async fn claim_until_granted(
-    fleet: &Fleet,
-    generation: u64,
-    entry_id: &str,
-    executor: &mut mpsc::UnboundedReceiver<ExecutorMessage>,
-) -> CellRequest {
-    fleet.handle_executor_message(
+    orch.fleet.handle_executor_message(
         COLOCATED_EXECUTOR_ID,
         generation,
-        ExecutorMessage::Claim {
-            entry_id: entry_id.to_string(),
+        ExecutorMessage::Result {
+            request_id: request.request_id.clone(),
+            attempt_id: request.attempt_id.clone(),
+            outcome,
         },
     );
-    loop {
-        match tokio::time::timeout(Duration::from_secs(10), next_work_frame(executor)).await {
-            Ok(Some(ExecutorMessage::Granted { request, .. })) => return request,
-            Ok(Some(_)) => {}
-            other => panic!("the lane is granted; got {other:?}"),
-        }
-    }
-}
 
-/// One requested check verdict, submitted the way a check request's driver
-/// submits it, under the request id a check request row records.
-fn spawn_requested_check(
-    orch: &crate::orchestrator::Orchestrator,
-    request_id: &str,
-) -> tokio::task::JoinHandle<CoalescedDelivery> {
-    let mut request = provenance_request();
-    request.request_id = request_id.into();
-    request.repository = RepositoryLocator::ScratchOnly {
-        owner_id: request.project_id.clone(),
-    };
-    request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
-    let item = PureVerdictBatchItem {
-        result_identity: result_identity(),
-        process: cache_batch_item(Vec::new()),
-    };
-    let orch = orch.clone();
-    cairn_common::task::spawn(async move {
-        orch.fleet
-            .submit_pure_verdict_check(
-                &orch,
-                request,
-                item,
-                None,
-                None,
-                crate::fleet::seat::CheckSeat::Ordinary,
-            )
-            .await
-    })
-}
-
-/// Cancelling one check request withdraws only its own consumer. A newer
-/// request that joined the same lane keeps it, queued or placed, and gets the
-/// machine's verdict rather than "the operator cancelled this request"
-/// (cairn/8663: a builder cancelled two stale requests and lost the two fresh
-/// ones that had joined them).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelling_a_check_request_leaves_the_requests_that_joined_its_lane_their_answer() {
-    for placed in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
-        let orch = test_orchestrator(temp.path()).await;
-        let (sender, mut executor) = mpsc::unbounded_channel();
-        let generation = orch.fleet.attach_announced_executor(sender);
-        let stale = spawn_requested_check(&orch, "stale");
-        let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await
-        else {
-            panic!("the stale request's lane is offered");
-        };
-        let fresh = spawn_requested_check(&orch, "fresh");
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !orch
-                .fleet
-                .in_flight
-                .lock()
-                .unwrap()
-                .by_key
-                .values()
-                .any(|execution| execution.subscribers.len() == 2)
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
+    let delivered = tokio::time::timeout(Duration::from_secs(10), follower)
         .await
-        .expect("the fresh request joins the stale one's lane");
-
-        let granted = if placed {
-            Some(claim_until_granted(&orch.fleet, generation, &entry_id, &mut executor).await)
-        } else {
-            None
-        };
-
-        assert_eq!(
-            orch.fleet.cancel_request("stale"),
-            CancelOutcome::Released { remaining: 1 },
-            "placed: {placed}"
-        );
-        let cancelled = tokio::time::timeout(Duration::from_secs(5), stale)
-            .await
-            .expect("the cancelled request is answered at once")
-            .unwrap();
-        assert!(
-            matches!(
-                cancelled,
-                Err(CoalescedWaitError::Cancelled(
-                    CancelCause::OperatorRetracted
-                ))
-            ),
-            "placed: {placed}"
-        );
-        while let Ok(frame) = executor.try_recv() {
-            assert!(
-                !matches!(
-                    frame,
-                    ExecutorMessage::Cancel { .. } | ExecutorMessage::Lost { .. }
-                ),
-                "the lane another request still waits on was stopped (placed: {placed}): {frame:?}"
-            );
-        }
-        assert!(!fresh.is_finished(), "placed: {placed}");
-        assert_eq!(
-            orch.fleet.queue.len(),
-            1,
-            "the shared lane keeps its place (placed: {placed})"
-        );
-
-        let request = match granted {
-            Some(request) => request,
-            None => claim_until_granted(&orch.fleet, generation, &entry_id, &mut executor).await,
-        };
-        orch.fleet.handle_executor_message(
-            COLOCATED_EXECUTOR_ID,
-            generation,
-            ExecutorMessage::Result {
-                request_id: request.request_id.clone(),
-                attempt_id: request.attempt_id.clone(),
-                outcome: passed_check_batch(&request, generation),
-            },
-        );
-        let delivered = tokio::time::timeout(Duration::from_secs(10), fresh)
-            .await
-            .expect("the fresh request is answered")
-            .unwrap();
-        assert!(
-            matches!(
-                &delivered,
-                Ok(CoalescedCellOutcome {
-                    outcome: CellOutcome::Completed {
-                        exit_code: Some(0),
-                        ..
-                    },
-                    ..
-                })
-            ),
-            "the fresh request gets the machine's verdict (placed: {placed}): {:?}",
-            delivered.as_ref().map(|delivered| &delivered.outcome)
-        );
-    }
-}
-
-/// A check request that is the only consumer of its queued lane still retires
-/// the lane when it is cancelled.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelling_the_only_request_on_a_queued_check_lane_withdraws_the_lane() {
-    let temp = tempfile::tempdir().unwrap();
-    let orch = test_orchestrator(temp.path()).await;
-    let (sender, mut executor) = mpsc::unbounded_channel();
-    orch.fleet.attach_announced_executor(sender);
-    let only = spawn_requested_check(&orch, "only");
-    let Some(ExecutorMessage::Offer { .. }) = next_work_frame(&mut executor).await else {
-        panic!("the request's lane is offered");
-    };
-    assert_eq!(orch.fleet.cancel_request("only"), CancelOutcome::Stopping);
-    let cancelled = tokio::time::timeout(Duration::from_secs(5), only)
-        .await
-        .expect("the cancelled request is answered at once")
+        .expect("the follower is answered")
         .unwrap();
-    assert!(matches!(
-        cancelled,
-        Err(CoalescedWaitError::Cancelled(
-            CancelCause::OperatorRetracted
-        ))
-    ));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while orch.fleet.queue.len() != 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("a lane nobody waits on is withdrawn before any machine claims it");
+    assert!(
+        matches!(
+            &delivered,
+            Ok(CoalescedCellOutcome {
+                outcome: CellOutcome::Completed {
+                    exit_code: Some(0),
+                    ..
+                },
+                ..
+            })
+        ),
+        "the follower receives the machine's answer, not a vanished leader: {:?}",
+        delivered.as_ref().map(|delivered| &delivered.outcome)
+    );
 }
 
 /// A command's exit is progress, not authority to publish a reusable verdict.
@@ -18017,7 +16374,7 @@ async fn a_success_callback_waits_for_the_enclosing_storage_outcome() {
                     },
                     None,
                     Some(board),
-                    crate::fleet::seat::CheckSeat::Ordinary,
+                    None,
                 )
                 .await
         }
@@ -18206,7 +16563,6 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
                 stop,
                 build_jobs: None,
                 unrecorded_cache_checkpoint: None,
-                profile_refusal: None,
                 build_job_processes: None,
                 operator_environment: None,
             }
@@ -18246,7 +16602,6 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
     request.command_resource_identity = None;
     let project_id = request.project_id.clone();
     let batch = ProcessBatch {
-        preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
         sequential: true,
@@ -18361,173 +16716,6 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
     let kills = demand.kills_here.expect("the machine's kills are retained");
     assert_eq!(kills.alone, 0);
     assert_eq!(kills.crowded.unwrap().count, 2);
-}
-
-/// cairn/8518: a configured check's item teaches the memory class its runner
-/// declared compiling, through the real completion path. A lane placed narrow
-/// that widened to the workspace raises the heavy suite and leaves the narrow
-/// one untouched; a lane placed heavy whose runner kept its build narrow
-/// teaches the narrow suite.
-#[tokio::test]
-async fn a_check_item_teaches_the_memory_class_its_runner_declared() {
-    use cairn_common::executor_protocol::ProcessBatchItemOutcome;
-    const GIB: u64 = 1 << 30;
-    let temp = tempfile::tempdir().unwrap();
-    let orch = test_orchestrator(temp.path()).await;
-    let (sender, mut executor) = mpsc::unbounded_channel();
-    let generation = orch.fleet.attach_announced_executor(sender);
-    let heavy = CommandResourceIdentity {
-        version: 1,
-        key: "rust-tests-key".into(),
-        suite: Some("rust-tests".into()),
-    };
-    let items = [narrow_identity(&heavy), heavy.clone()]
-        .into_iter()
-        .enumerate()
-        .map(|(index, identity)| ProcessBatchItem {
-            header: format!("rust-tests-{index}"),
-            stream_id: format!("stream:{index}"),
-            args: vec!["bun run test:rust src-tauri/os/cairn-common/src/paths.rs".into()],
-            command_resource_identity: Some(identity),
-            ..cache_batch_item(Vec::new())
-        })
-        .collect::<Vec<_>>();
-    let fleet = orch.fleet.clone();
-    let machine = cairn_common::task::spawn(async move {
-        let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await
-        else {
-            panic!("the batch is offered");
-        };
-        fleet.handle_executor_message(
-            COLOCATED_EXECUTOR_ID,
-            generation,
-            ExecutorMessage::Claim { entry_id },
-        );
-        let Some(ExecutorMessage::Granted { request, .. }) = next_work_frame(&mut executor).await
-        else {
-            panic!("granted");
-        };
-        let item = |header: &str, class: &str, peak: u64| {
-            ProcessBatchItemOutcome {
-            header: header.into(),
-            body: format!(
-                "{}{{\"schemaVersion\":1,\"parser\":\"nextest\",\"selection\":\"filtered\",\"memoryClass\":\"{class}\"}}",
-                crate::execution::check_parsers::RESULT_ARTIFACT_JSON_MARKER
-            ),
-            succeeded: true,
-            suspended: false,
-            images: Vec::new(),
-            exit_code: Some(0),
-            timed_out: false,
-            started_at_unix_ms: 1,
-            finished_at_unix_ms: 2,
-            duration_ms: 1,
-            peak_rss_bytes: Some(peak),
-            peak_process: Some(cairn_common::executor_protocol::PeakProcess {
-                bytes: peak,
-                name: Some("rustc".into()),
-            }),
-            cpu: None,
-            granted_units: None,
-            disk_delta_bytes: None,
-            sandbox_denials: Vec::new(),
-            tracked_modifications: None,
-            environment_fingerprint: String::new(),
-            verdict_platform: None,
-            verdict_arch: None,
-            toolchain_fingerprint: None,
-            verdict_environment_hash: None,
-            stop: None,
-            build_jobs: None,
-            unrecorded_cache_checkpoint: None,
-            profile_refusal: None,
-            build_job_processes: None,
-            operator_environment: None,
-        }
-        };
-        let outcomes = vec![
-            // Placed narrow, widened to the workspace.
-            item("rust-tests-0", "heavy", 17 * GIB),
-            // Placed heavy, compiled only a leaf crate.
-            item("rust-tests-1", "narrow", 3 * GIB),
-        ];
-        let mut outcome = completed_for(&request, COLOCATED_EXECUTOR_ID, generation);
-        if let CellOutcome::Completed { output, .. } = &mut outcome {
-            *output = serde_json::to_string(&outcomes).unwrap();
-        }
-        fleet.handle_executor_message(
-            COLOCATED_EXECUTOR_ID,
-            generation,
-            ExecutorMessage::Result {
-                request_id: request.request_id.clone(),
-                attempt_id: request.attempt_id.clone(),
-                outcome,
-            },
-        );
-    });
-    let mut request = provenance_request();
-    request.repository = RepositoryLocator::ScratchOnly {
-        owner_id: request.project_id.clone(),
-    };
-    request.command_resource_identity = None;
-    let batch = ProcessBatch {
-        preview: None,
-        files: Vec::new(),
-        runtime_packages: Vec::new(),
-        sequential: true,
-        stop_on_error: false,
-        sandbox_mode: ProcessSandboxMode::Unconfined,
-        timeout_bases: Vec::new(),
-        items,
-        runner_context_id: None,
-        execution_residency: None,
-        containment: None,
-        node_scratch: None,
-    };
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(10),
-        orch.fleet.submit_execution(&orch, request, Some(batch)),
-    )
-    .await
-    .expect("the batch settles");
-    machine.await.unwrap();
-    assert!(
-        matches!(outcome, CellOutcome::Completed { .. }),
-        "{outcome:?}"
-    );
-    let rows = orch
-        .db
-        .local
-        .read(|conn| {
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT suite_key, upper_process_peak_bytes FROM suite_memory_evidence ORDER BY suite_key",
-                        (),
-                    )
-                    .await?;
-                let mut found = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    found.push((row.get::<String>(0)?, row.get::<i64>(1)? as u64));
-                }
-                Ok(found)
-            })
-        })
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert!(rows[0].0.ends_with("/rust-tests"), "{rows:?}");
-    assert_eq!(
-        rows[0].1,
-        17 * GIB,
-        "the widened lane raised the heavy suite"
-    );
-    assert!(rows[1].0.ends_with("/rust-tests:narrow"), "{rows:?}");
-    assert_eq!(
-        rows[1].1,
-        3 * GIB,
-        "the narrow suite holds only the narrow lane"
-    );
 }
 
 fn held_by(pid: u32) -> cairn_common::executor_protocol::ColocatedGenerationHold {
@@ -18738,7 +16926,7 @@ async fn work_refused_a_model_s_room_waits_reports_the_refusal_and_places_when_i
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                standing: false,
             },
             unix_time_ms(),
         )
@@ -18821,7 +17009,7 @@ async fn unmeasured_work_waits_out_a_loading_model_and_places_once_it_is_healthy
                 admission_kind: CellAdmissionKind::Command,
                 interactive: false,
                 execution_residency: None,
-                seat: crate::fleet::seat::Seat::Ordinary,
+                standing: false,
             },
             unix_time_ms(),
         )
@@ -18856,197 +17044,6 @@ async fn unmeasured_work_waits_out_a_loading_model_and_places_once_it_is_healthy
         .expect("the model turning healthy wakes the wait")
         .expect("the machine takes the work beside it");
     assert_eq!(placement.selected.executor_id, "remote");
-}
-
-#[tokio::test]
-async fn an_unanswered_offer_horizon_names_the_machine_in_outcome_and_rejection() {
-    for admission_kind in [CellAdmissionKind::Command, CellAdmissionKind::Residency] {
-        let pool = Fleet::default();
-        let (generation, _receiver) = residency_queue_attach(&pool, "remote");
-        let mut request = spillable_request();
-        request.repository = RepositoryLocator::ScratchOnly {
-            owner_id: request.project_id.clone(),
-        };
-        request.executor = Some(ExecutorSelector {
-            name: Some("remote".into()),
-            ..Default::default()
-        });
-        if admission_kind == CellAdmissionKind::Residency {
-            request.attempt_id = RESIDENCY_ACQUIRE_ATTEMPT_ID.into();
-        }
-        let now = unix_time_ms();
-        request.wait_horizon_unix_ms = now;
-        let (entry_id, _waiter) = pool
-            .queue
-            .enqueue(
-                queue::NewEntry {
-                    request: request.clone(),
-                    admission_kind,
-                    interactive: false,
-                    execution_residency: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
-                },
-                now,
-            )
-            .unwrap();
-        let name = pool.executor_public_name("remote").unwrap();
-        assert!(pool
-            .queue
-            .offer(&entry_id, "remote", &name, generation, now));
-        assert!(matches!(
-            pool.await_offer_answer(&entry_id, now).await,
-            OfferAnswer::Expired
-        ));
-        let outcome = pool.refuse_at_horizon(
-            &request,
-            &ActivePlacementPolicy::default_profile(),
-            Some(&entry_id),
-            vec![pool.unanswered_offer_rejection("remote")],
-        );
-        let CellOutcome::Unavailable { diagnostic, .. } = outcome else {
-            panic!("an unanswered offer must expire: {outcome:?}");
-        };
-        assert!(diagnostic.contains(&name), "{diagnostic}");
-        assert!(
-            diagnostic.contains("offer remained unanswered"),
-            "{diagnostic}"
-        );
-        assert!(
-            !diagnostic.contains("never in line for its room"),
-            "{diagnostic}"
-        );
-        let decisions = pool.recent_placements.lock().unwrap();
-        let decision = decisions.back().unwrap();
-        assert!(matches!(
-            &decision.outcome,
-            PlacementOutcome::Refused { diagnostic: recorded } if recorded == &diagnostic
-        ));
-        let rejection = decision
-            .rejected
-            .iter()
-            .find(|row| row.executor_id == "remote")
-            .unwrap();
-        assert_eq!(rejection.executor_name, name);
-        assert!(matches!(
-            &rejection.reason,
-            PlacementRejectionReason::WaitingForRoom { account }
-                if account.contains("offer remained unanswered")
-                    && !account.contains("never in line for its room")
-        ));
-    }
-}
-
-/// Expiry keeps the admission account both before withdrawal and when the
-/// timeout loses the race to the dispatcher's queued delivery.
-#[tokio::test]
-async fn a_starting_models_unmeasured_wait_keeps_its_account_at_expiry() {
-    for path in [
-        "queued delivery",
-        "timeout after withdrawal",
-        "timeout before withdrawal",
-    ] {
-        let pool = Fleet::default();
-        let (sender, _colocated) = mpsc::unbounded_channel();
-        pool.attach_executor(sender);
-        let (generation, _remote) = residency_queue_attach(&pool, "remote");
-        pool.announce_room_for_test("remote", generation);
-        let remote_name = pool.executor_public_name("remote").unwrap();
-        let mut request = spillable_request();
-        request.repository = RepositoryLocator::ScratchOnly {
-            owner_id: request.project_id.clone(),
-        };
-        request.resource_reservation = demand(0, ResourceReservationSource::Unmeasured);
-        // Drive the boundary explicitly without waiting on either real clock.
-        request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
-        let horizon = request.wait_horizon_unix_ms;
-        let mut policy = ActivePlacementPolicy::default_profile();
-        policy
-            .profile
-            .routes
-            .insert(request.placement_work_class, PlacementStance::RemoteOnly);
-        measured_at(
-            pool.lock_connections().get_mut("remote").unwrap(),
-            0.1,
-            110 << 30,
-            500 << 30,
-            unix_time_ms(),
-        );
-        pool.set_model_residents(HashMap::from([(
-            remote_name.clone(),
-            vec![model_resident("starting", 100)],
-        )]));
-        let (entry, _waiter) = pool
-            .queue
-            .enqueue(
-                queue::NewEntry {
-                    request: request.clone(),
-                    admission_kind: CellAdmissionKind::Command,
-                    interactive: false,
-                    execution_residency: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
-                },
-                unix_time_ms(),
-            )
-            .unwrap();
-        let mut receiver = pool
-            .join_dispatcher(&entry, &request, None, &policy)
-            .await
-            .expect("unmeasured work waits for the starting model");
-        pool.expire_placing(horizon - 1);
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        let outcome = if path == "timeout before withdrawal" {
-            let assignments::Delivery::Expired(rejected) =
-                pool.assignment_timeout_delivery(&entry, &mut receiver)
-            else {
-                panic!("the model still holds the room");
-            };
-            pool.leave_dispatcher(&entry);
-            pool.refuse_at_horizon(&request, &policy, Some(&entry), rejected)
-        } else {
-            pool.expire_placing(horizon);
-            if path == "timeout after withdrawal" {
-                let assignments::Delivery::Expired(rejected) =
-                    pool.assignment_timeout_delivery(&entry, &mut receiver)
-                else {
-                    panic!("the deadline delivered expiry");
-                };
-                pool.refuse_at_horizon(&request, &policy, Some(&entry), rejected)
-            } else {
-                pool.await_assignment(&entry, &request, None, &policy, &mut Some(receiver))
-                    .await
-                    .expect_err("the queued expiry must not be discarded or rejoined")
-            }
-        };
-        let CellOutcome::Unavailable { diagnostic, .. } = outcome else {
-            panic!("{path}: {outcome:?}");
-        };
-        let text = serde_json::to_string(&diagnostic).unwrap();
-        assert!(
-            text.contains("deepseek-ai/DeepSeek-V4-Flash"),
-            "{path}: {text}"
-        );
-        assert!(
-            !text.contains("never in line for its room"),
-            "{path}: {text}"
-        );
-        let decisions = pool.recent_placements.lock().unwrap();
-        let decision = decisions.back().expect("the expiry records its refusal");
-        assert!(
-            decision
-                .rejected
-                .iter()
-                .any(|rejection| rejection.executor_id == "remote"
-                    && rejection.executor_name == remote_name
-                    && matches!(&rejection.reason,
-                    PlacementRejectionReason::ModelResident {
-                        model, phase, demand_unmeasured: true, ..
-                    } if model == "deepseek-ai/DeepSeek-V4-Flash" && phase == "starting")),
-            "{path}: {decision:?}"
-        );
-    }
 }
 
 /// A machine declines, announces a new room, and is offered the request
@@ -19383,7 +17380,7 @@ async fn a_platform_selector_never_acquires_a_home_on_another_platform() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(request.clone())
+                    request: request.clone()
                 }
             ),
             residency_queue_accepts(&orch.fleet, "z-macos", mac_generation, &mut mac)
@@ -19415,7 +17412,7 @@ async fn a_selector_no_machine_satisfies_is_refused_by_name_and_acquires_nothing
             .operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(request.clone()),
+                    request: request.clone(),
                 },
             )
             .await;
@@ -19463,7 +17460,7 @@ async fn a_refused_first_grant_continues_to_the_next_machine_in_the_same_call() 
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(request.clone())
+                    request: request.clone()
                 }
             ),
             async {
@@ -19515,7 +17512,7 @@ async fn every_machine_refusing_names_every_refusal_promptly() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(request.clone())
+                    request: request.clone()
                 }
             ),
             async {
@@ -19576,7 +17573,7 @@ async fn a_refusal_that_does_not_withdraw_ends_the_acquisition() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(request.clone())
+                    request: request.clone()
                 }
             ),
             residency_queue_refuses(
@@ -19621,7 +17618,7 @@ async fn a_named_selector_is_refused_without_withdrawing_the_machine() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(request.clone())
+                    request: request.clone()
                 }
             ),
             residency_queue_refuses(
@@ -19670,7 +17667,7 @@ async fn a_selector_with_one_matching_machine_asks_it_again_after_a_refusal() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(request.clone())
+                    request: request.clone()
                 }
             ),
             residency_queue_refuses(
@@ -19699,7 +17696,7 @@ async fn a_selector_with_one_matching_machine_asks_it_again_after_a_refusal() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(request.clone())
+                    request: request.clone()
                 }
             ),
             residency_queue_accepts(&orch.fleet, "z-mac", generation, &mut mac)
@@ -19730,7 +17727,7 @@ async fn a_selector_that_runs_out_of_machines_names_both_and_keeps_the_last_aska
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(request.clone())
+                    request: request.clone()
                 }
             ),
             async {
@@ -19775,7 +17772,7 @@ async fn a_selector_that_runs_out_of_machines_names_both_and_keeps_the_last_aska
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(request.clone())
+                    request: request.clone()
                 }
             ),
             residency_queue_accepts(&orch.fleet, "b-mac", second_generation, &mut second)
@@ -19824,7 +17821,6 @@ async fn scratch_holder_acquisition_prefers_room_without_overriding_a_declared_s
                     ..Default::default()
                 }),
                 required_peer_features: Vec::new(),
-                fenced_spawn: false,
             };
             let expected = if full || declared {
                 "a-other"
@@ -19892,7 +17888,6 @@ async fn a_scratch_affinity_guess_never_pins_a_home() {
                 uncovered_ms: 60_000,
             }),
             required_peer_features: Vec::new(),
-            fenced_spawn: false,
         };
         let (placed, ()) = tokio::join!(
             orch.fleet
@@ -19939,7 +17934,7 @@ async fn a_guess_does_not_send_a_job_back_to_the_machine_that_refused_its_home()
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(request.clone())
+                    request: request.clone()
                 }
             ),
             residency_queue_refuses(
@@ -20022,7 +18017,7 @@ async fn residency_reattachment_to_a_released_environment_is_placed_through_the_
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(request.clone())
+                    request: request.clone()
                 }
             ),
             async {
@@ -20049,7 +18044,7 @@ async fn residency_reattachment_to_a_released_environment_is_placed_through_the_
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(again.clone())
+                    request: again.clone()
                 }
             ),
             async {
@@ -20123,7 +18118,7 @@ async fn residency_queue_claim_then_route_persistence_failure_has_no_object_auth
             orch.object_plane.revoke_request(&coordinate.request_id, &coordinate.attempt_id, "remote", generation);
             let (_machine_home, machine) = claiming_machine();
             let (result, (entry, summary)) = tokio::join!(
-                orch.fleet.operate_residency(&orch, ResidencyOperation::Acquire { request: Box::new(request) }),
+                orch.fleet.operate_residency(&orch, ResidencyOperation::Acquire { request }),
                 async {
                     let (entry, summary) = match residency_queue_frame(&mut remote).await {
                         ExecutorMessage::Offer { entry_id, summary } => (entry_id, summary),
@@ -21275,13 +19270,8 @@ fn a_batch_does_not_bind_a_drained_home_or_restore_its_released_route() {
     }
 }
 
-/// A peer feature a batch can require of its executor, which these tests hold
-/// a job's home to.
-const BATCH_GATE: cairn_common::executor_protocol::PeerFeature =
-    cairn_common::executor_protocol::PeerFeature::OperatorLoginShell;
-
 /// cairn/5423's specimen with fedora attached and undrained, but speaking the
-/// protocol just below what the batch relies on ([`BATCH_GATE`]).
+/// protocol just below what an agent batch relies on.
 fn pool_with_an_outdated_home(
     live: Option<cairn_common::executor_protocol::ResidentProcessKind>,
 ) -> (
@@ -21295,24 +19285,25 @@ fn pool_with_an_outdated_home(
         let mut connections = pool.lock_connections();
         let fedora = connections.get_mut("fedora").unwrap();
         fedora.drained = false;
-        fedora.peer_protocol = PeerProtocol::accept(BATCH_GATE.since() - 1).unwrap();
+        fedora.peer_protocol =
+            PeerProtocol::accept(Fleet::AGENT_BATCH_PEER_FEATURES[0].since() - 1).unwrap();
     }
     (pool, request, inbox)
 }
 
-fn batch_terms() -> HomePrices {
+fn agent_batch_terms() -> HomePrices {
     HomePrices {
-        required_peer_features: vec![BATCH_GATE],
+        required_peer_features: Fleet::AGENT_BATCH_PEER_FEATURES.to_vec(),
         ..Default::default()
     }
 }
 
 /// An executor update is a wait, not a reason to discard an environment: a
-/// home on an executor too old for a batch is reattached as it is, for any
-/// acquisition, and only what the batch decides from the refusal moves the
-/// batch. A fresh home held to the batch's gate passes fedora over for bbs.
+/// home on an executor too old for agent batches is reattached as it is, for
+/// any acquisition, and only what the batch decides from the refusal moves
+/// the batch. A fresh home for an agent batch passes fedora over for bbs.
 #[test]
-fn a_home_too_old_for_a_batch_is_kept_and_a_fresh_one_goes_to_a_capable_machine() {
+fn a_home_too_old_for_agent_batches_is_kept_and_a_fresh_one_goes_to_a_capable_machine() {
     let (pool, mut request, mut inbox) = pool_with_an_outdated_home(None);
     assert_eq!(
         pool.resolve_residency_acquire_route(&mut request)
@@ -21324,11 +19315,11 @@ fn a_home_too_old_for_a_batch_is_kept_and_a_fresh_one_goes_to_a_capable_machine(
     assert!(pool.take_environment_eviction(&request.holder).is_none());
     assert_eq!(pool.residency_routes.lock().unwrap().len(), 1);
 
-    let placement = batch_terms().placement(&request);
+    let placement = agent_batch_terms().placement(&request);
     let refusal = pool
         .home_protocol_refusal("fedora", &placement)
         .expect("the batch learns its home cannot run it yet");
-    let feature = BATCH_GATE;
+    let feature = Fleet::AGENT_BATCH_PEER_FEATURES[0];
     assert!(
         refusal.starts_with(&format!(
             "speaks v{}; this needs v{}",
@@ -21784,12 +19775,7 @@ async fn an_acquisition_judges_its_home_by_the_current_canonical_setup() {
     request.wait_horizon_unix_ms = unix_time_ms().saturating_add(5_000);
     let result = orch
         .fleet
-        .operate_residency(
-            &orch,
-            ResidencyOperation::Acquire {
-                request: Box::new(request),
-            },
-        )
+        .operate_residency(&orch, ResidencyOperation::Acquire { request })
         .await;
     answer.await.unwrap();
     assert!(
@@ -21810,12 +19796,12 @@ async fn residency_queue_duplicate_horizon_names_live_entry_and_state() {
             let (generation, mut remote) = residency_queue_attach(&orch.fleet, "remote");
             let request = residency_queue_request("horizon");
             let (winner, ()) = tokio::join!(
-                orch.fleet.operate_residency(&orch, ResidencyOperation::Acquire { request: Box::new(request.clone()) }),
+                orch.fleet.operate_residency(&orch, ResidencyOperation::Acquire { request: request.clone() }),
                 async {
                     let entry = residency_queue_offer(&mut remote).await;
                     let mut duplicate = request.clone();
                     duplicate.wait_horizon_unix_ms = unix_time_ms() + 30;
-                    let result = orch.fleet.operate_residency(&orch, ResidencyOperation::Acquire { request: Box::new(duplicate) }).await;
+                    let result = orch.fleet.operate_residency(&orch, ResidencyOperation::Acquire { request: duplicate }).await;
                     assert!(matches!(result, ResidencyResult::Failed { ref diagnostic, .. } if diagnostic.contains(&entry) && diagnostic.contains("Offered") && diagnostic.contains("wait horizon")), "{result:?}");
                     assert_eq!(orch.fleet.queue.len(), 1, "duplicate expiry must not remove winner");
                     orch.fleet.handle_executor_message("remote", generation, ExecutorMessage::Claim { entry_id: entry.clone() });
@@ -21912,7 +19898,6 @@ async fn a_claim_the_runner_never_grants_leaves_no_object_authority_behind() {
     // the smallest pre-grant failure there is: binding that context is the
     // last fallible step between the claim and the grant.
     let batch = ProcessBatch {
-        preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
         sequential: true,
@@ -22015,7 +20000,7 @@ async fn a_standing_withdrawal_never_bars_a_machine_the_caller_names() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(untargeted.clone())
+                    request: untargeted.clone()
                 }
             ),
             residency_queue_refuses(
@@ -22046,7 +20031,7 @@ async fn a_standing_withdrawal_never_bars_a_machine_the_caller_names() {
             orch.fleet.operate_residency(
                 &orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(named.clone())
+                    request: named.clone()
                 }
             ),
             residency_queue_accepts(&orch.fleet, "only", generation, &mut only)
@@ -22071,7 +20056,6 @@ async fn a_thread_home_lands_off_platform_when_nothing_else_can_take_it() {
             home_affinity: Some(orch.fleet.thread_home_affinity(&request.holder)),
             scratch_sync: None,
             required_peer_features: Vec::new(),
-            fenced_spawn: false,
         };
         let (placed, ()) = tokio::join!(
             orch.fleet
@@ -22138,7 +20122,6 @@ async fn a_thread_home_prefers_the_runners_platform_over_a_fresh_machine() {
             home_affinity: Some(orch.fleet.thread_home_affinity(&request.holder)),
             scratch_sync: None,
             required_peer_features: Vec::new(),
-            fenced_spawn: false,
         };
         let (placed, ()) = tokio::join!(
             orch.fleet
@@ -22275,7 +20258,7 @@ async fn oversized_launch_callers_refuse_without_disturbing_existing_state() {
                         slug: "oversized".into(),
                     },
                     reservation: None,
-                    process: Box::new(process),
+                    process,
                 },
             ),
         )
@@ -22353,7 +20336,6 @@ async fn oversized_launch_callers_refuse_without_disturbing_existing_state() {
             connection_generation: generation,
         };
         let batch = ProcessBatch {
-            preview: None,
             files: Vec::new(),
             runtime_packages: Vec::new(),
             sequential: true,
@@ -22634,7 +20616,9 @@ async fn health_only_reconciles_new_runner_holds_without_advancing_progress() {
 fn health_only_records_process_telemetry_and_legacy_snapshots_still_refresh_health() {
     let fleet = Fleet::default();
     fleet.declare_enrolled_remote("health-remote", "health-remote", "linux", "x86_64");
-    let (id, remote) = fleet_entry("health-remote", "linux", 0, &[]);
+    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+    let (id, mut remote) = fleet_entry("health-remote", "linux", 0, &[]);
+    remote.peer_protocol = PeerProtocol::accept(PeerFeature::HealthOnlyUpdate.since() - 1).unwrap();
     fleet.lock_connections().insert(id, remote);
     for bytes in [100, 200] {
         let mut health = ExecutorSubstrateReport::default();
@@ -22656,6 +20640,7 @@ fn health_only_records_process_telemetry_and_legacy_snapshots_still_refresh_heal
             Some(200)
         );
         assert_eq!(entry.snapshots_received, 2);
+        entry.peer_protocol = PeerProtocol::CURRENT;
     }
     let mut health = ExecutorSubstrateReport::default();
     health.machine.process.resident_bytes = Measurement::measured(300, 300);
@@ -22674,636 +20659,4 @@ fn health_only_records_process_telemetry_and_legacy_snapshots_still_refresh_heal
         fleet.lock_connections()["health-remote"].snapshots_received,
         3
     );
-}
-
-#[test]
-fn grouped_history_changes_capacity_without_mutating_raw_memory() {
-    const GIB: u64 = 1 << 30;
-    const HOUR: u64 = 3_600_000;
-    let (_, mut publisher) = fleet_entry("publisher", "linux", 0, &[]);
-    let history = publisher.host_memory_history.clone();
-    history
-        .lock()
-        .unwrap()
-        .configure(std::collections::BTreeMap::from([(
-            "host".into(),
-            vec!["general".into(), "publisher".into()],
-        )]));
-    let health = Arc::make_mut(&mut publisher.health);
-    health.machine.memory = Measurement::measured(
-        NOW,
-        MachineMemory {
-            total_bytes: 128 * GIB,
-            available_bytes: 100 * GIB,
-        },
-    );
-    health.memory_record.standing_bytes = Some(110 * GIB);
-    assert_eq!(
-        super::selection::entry_process_capacity(&publisher),
-        Some(18 * GIB)
-    );
-    let start = super::host_memory::elapsed_ms() - HOUR;
-    let slot = |boot_ms: u64, used: u64, general: u64, published: u64| {
-        for (id, own) in [("general", general), ("publisher", published)] {
-            history.lock().unwrap().observe(
-                id,
-                super::host_memory::Observation {
-                    account_uid: if id == "general" { 1000 } else { 1002 },
-                    domain: "host/boot/linux-host-memavailable".into(),
-                    incarnation: id.into(),
-                    sequence: boot_ms / 5_000 + 1,
-                    start_ms: boot_ms,
-                    end_ms: boot_ms + 10,
-                    total_bytes: 128 * GIB,
-                    used_bytes: used,
-                    attributed_bytes: own,
-                    complete: true,
-                },
-                start + boot_ms,
-            );
-        }
-    };
-    for boot_ms in (0..=HOUR).step_by(5_000) {
-        slot(boot_ms, 110 * GIB, 100 * GIB, 0);
-    }
-    assert_eq!(
-        super::selection::entry_process_capacity(&publisher),
-        Some(118 * GIB)
-    );
-    // Both siblings busy: 30 and 20 GiB of their own on 100 GiB used leaves
-    // 50 GiB that is neither's. It outlives their work as the hour's peak,
-    // and placement sees 128 - 50 before any bound.
-    slot(HOUR + 5_000, 100 * GIB, 30 * GIB, 20 * GIB);
-    slot(HOUR + 10_000, 10 * GIB, 0, 0);
-    assert_eq!(
-        super::selection::entry_process_capacity(&publisher),
-        Some(78 * GIB)
-    );
-    assert_eq!(
-        publisher.health.memory_record.standing_bytes,
-        Some(110 * GIB)
-    );
-    Arc::make_mut(&mut publisher.advertisement)
-        .capabilities
-        .service_bounds = Some(cairn_common::wire_vocabulary::ServiceBounds {
-        memory_max_bytes: Some(64 * GIB),
-        ..Default::default()
-    });
-    assert_eq!(
-        super::selection::entry_process_capacity(&publisher),
-        Some(64 * GIB)
-    );
-    history
-        .lock()
-        .unwrap()
-        .invalidate_member("general", "disconnected");
-    assert_eq!(
-        super::selection::entry_process_capacity(&publisher),
-        Some(18 * GIB)
-    );
-}
-
-#[test]
-fn shared_group_recovers_busy_work_then_waits_for_real_commitment_room() {
-    use cairn_common::executor_protocol::{
-        HostMemoryDomain, SharedMemoryCommitment, SharedMemoryCommitments, SharedMemoryObservation,
-    };
-    const GIB: u64 = 1 << 30;
-    const HOUR: u64 = 3_600_000;
-    let now = unix_time_ms();
-    let history = Arc::new(Mutex::new(super::host_memory::History::default()));
-    history
-        .lock()
-        .unwrap()
-        .configure(std::collections::BTreeMap::from([(
-            "host".into(),
-            vec!["general".into(), "publisher".into()],
-        )]));
-    let base = super::host_memory::elapsed_ms() - HOUR;
-    for at in (0..=HOUR).step_by(5_000) {
-        for (id, own) in [("general", 100 * GIB), ("publisher", 0)] {
-            history.lock().unwrap().observe(
-                id,
-                super::host_memory::Observation {
-                    account_uid: if id == "general" { 1000 } else { 1002 },
-                    domain: "host/boot/source".into(),
-                    incarnation: id.into(),
-                    sequence: at / 5_000 + 1,
-                    start_ms: at,
-                    end_ms: at + 10,
-                    total_bytes: 128 * GIB,
-                    used_bytes: 110 * GIB,
-                    attributed_bytes: own,
-                    complete: true,
-                },
-                base + at,
-            );
-        }
-    }
-    let mut connections = HashMap::new();
-    for id in ["general", "publisher"] {
-        let (_, mut entry) = fleet_entry(id, "linux", 0, &[]);
-        entry.host_memory_history = history.clone();
-        entry.snapshots_received = 2;
-        entry.last_progress_unix_ms = now;
-        entry
-            .live_usage
-            .adopt(&Measurement::measured(now, Vec::new()));
-        let health = Arc::make_mut(&mut entry.health);
-        health.machine.process.resident_bytes = Measurement::measured(now, 1 << 20);
-        health.host.shared_memory = Some(SharedMemoryObservation {
-            account_uid: Some(if id == "general" { 1000 } else { 1002 }),
-            sequence: 721,
-            start_boot_ms: HOUR,
-            end_boot_ms: HOUR + 10,
-            domain: HostMemoryDomain {
-                version: 1,
-                host_id_hash: "0".repeat(64),
-                boot_id: "boot".into(),
-                kind: "linux-host-memavailable".into(),
-                incarnation: id.into(),
-            },
-            total_bytes: 128 * GIB,
-            used_bytes: 110 * GIB,
-            attributed_bytes: if id == "general" { 100 * GIB } else { 0 },
-            daemon_bytes: 0,
-            complete: true,
-            basis: "linux-private-anonymous-resident-v1".into(),
-            gap: None,
-            preceding: Vec::new(),
-        });
-        health.shared_memory_commitments = Some(SharedMemoryCommitments {
-            settled_acquisitions: Vec::new(),
-            settlement_tracking_enabled: true,
-            adopted_keys: Vec::new(),
-            settled_keys: Vec::new(),
-            settlement_journal_id: None,
-            settlement_sequence: 0,
-            version: 1,
-            incarnation: id.into(),
-            sequence: 1,
-            observed_at_unix_ms: now,
-            complete: true,
-            gap: None,
-            rows: if id == "general" {
-                vec![SharedMemoryCommitment {
-                    acquisitions: Vec::new(),
-                    key: "physical-general-work".into(),
-                    entry_id: None,
-                    request_id: Some("work".into()),
-                    attempt_id: Some("attempt".into()),
-                    reservation_bytes: 100 * GIB,
-                    actual_bytes: Some(100 * GIB),
-                    actual_measured_at_unix_ms: Some(now),
-                    kind: "running".into(),
-                    subject: Some(cairn_common::executor_protocol::LiveUsageSubject::Command {
-                        request_id: "work".into(),
-                        attempt_id: "attempt".into(),
-                    }),
-                }]
-            } else {
-                Vec::new()
-            },
-        });
-        connections.insert(id.to_string(), entry);
-    }
-    let fleet = Fleet {
-        host_memory_history: history,
-        ..Default::default()
-    };
-    let mut dispatcher = super::dispatcher::Dispatcher::default();
-    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
-    let publication = 23 * GIB + GIB / 5;
-    assert!(!dispatcher
-        .shared_memory
-        .can_charge("publish", "publisher", 1, publication, now));
-    let general = connections.get_mut("general").unwrap();
-    let inventory = Arc::make_mut(&mut general.health)
-        .shared_memory_commitments
-        .as_mut()
-        .unwrap();
-    inventory.sequence += 1;
-    inventory.rows[0] = SharedMemoryCommitment {
-        acquisitions: Vec::new(),
-        key: "next-physical-attempt".into(),
-        entry_id: None,
-        request_id: Some("next".into()),
-        attempt_id: Some("next-attempt".into()),
-        reservation_bytes: 60 * GIB,
-        actual_bytes: None,
-        actual_measured_at_unix_ms: None,
-        kind: "preparing".into(),
-        subject: Some(cairn_common::executor_protocol::LiveUsageSubject::Command {
-            request_id: "next".into(),
-            attempt_id: "next-attempt".into(),
-        }),
-    };
-    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
-    assert!(dispatcher
-        .shared_memory
-        .can_charge("publish", "publisher", 1, publication, now));
-    let inventory = Arc::make_mut(&mut connections.get_mut("general").unwrap().health)
-        .shared_memory_commitments
-        .as_mut()
-        .unwrap();
-    inventory.sequence += 1;
-    inventory.rows[0].kind = "running".into();
-    inventory.rows[0].actual_bytes = Some(100 * GIB);
-    inventory.rows[0].actual_measured_at_unix_ms = Some(now);
-    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
-    assert!(!dispatcher
-        .shared_memory
-        .can_charge("publish", "publisher", 1, publication, now));
-    let inventory = Arc::make_mut(&mut connections.get_mut("general").unwrap().health)
-        .shared_memory_commitments
-        .as_mut()
-        .unwrap();
-    inventory.sequence += 1;
-    inventory.rows.clear();
-    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
-    assert!(dispatcher
-        .shared_memory
-        .can_charge("publish", "publisher", 1, publication, now));
-}
-
-/// `id` as a member of a 128 GiB shared host the runner's ledger trusts now:
-/// fresh, its census complete, its commitment inventory complete and empty,
-/// posting `raw` as its account-local standing.
-fn ledger_member(
-    id: &str,
-    history: &Arc<Mutex<super::host_memory::History>>,
-    now: u64,
-    raw: u64,
-) -> ExecutorConnectionState {
-    use cairn_common::executor_protocol::{
-        HostMemoryDomain, SharedMemoryCommitments, SharedMemoryObservation,
-    };
-    let (_, mut entry) = fleet_entry(id, "linux", 0, &[]);
-    entry.host_memory_history = history.clone();
-    entry.snapshots_received = 2;
-    entry.last_progress_unix_ms = now;
-    entry
-        .live_usage
-        .adopt(&Measurement::measured(now, Vec::new()));
-    let health = Arc::make_mut(&mut entry.health);
-    health.memory_record.standing_bytes = Some(raw);
-    health.machine.process.resident_bytes = Measurement::measured(now, 0);
-    health.host.shared_memory = Some(SharedMemoryObservation {
-        account_uid: Some(if id == "general" { 1000 } else { 1002 }),
-        sequence: 1,
-        start_boot_ms: 0,
-        end_boot_ms: 10,
-        domain: HostMemoryDomain {
-            version: 1,
-            host_id_hash: "0".repeat(64),
-            boot_id: "boot".into(),
-            kind: "linux-host-memavailable".into(),
-            incarnation: id.into(),
-        },
-        total_bytes: 128 << 30,
-        used_bytes: 0,
-        attributed_bytes: 0,
-        daemon_bytes: 0,
-        complete: true,
-        basis: "linux-private-anonymous-resident-v1".into(),
-        gap: None,
-        preceding: Vec::new(),
-    });
-    health.shared_memory_commitments = Some(SharedMemoryCommitments {
-        settled_acquisitions: Vec::new(),
-        settlement_tracking_enabled: true,
-        adopted_keys: Vec::new(),
-        settled_keys: Vec::new(),
-        settlement_journal_id: None,
-        settlement_sequence: 0,
-        version: 1,
-        incarnation: id.into(),
-        sequence: 1,
-        observed_at_unix_ms: now,
-        complete: true,
-        gap: None,
-        rows: Vec::new(),
-    });
-    entry
-}
-
-/// cairn/8291's live numbers through warm-up. `general` ran 100 GiB of its own
-/// work earlier in the publisher's raw window and has finished it, so the
-/// publisher still posts 110 GiB raw standing. Until the reconciled hour is
-/// warm the shared ceiling sets that aside (128 - 110 = 18 GiB): a small job
-/// fits, the 23.2 GiB publication leg waits. The warm hour proves only 10 GiB
-/// is ambient, and the same leg then fits.
-#[test]
-fn a_poisoned_raw_standing_holds_the_publication_until_the_shared_hour_warms() {
-    const GIB: u64 = 1 << 30;
-    const HOUR: u64 = 3_600_000;
-    let now = unix_time_ms();
-    let history = Arc::new(Mutex::new(super::host_memory::History::default()));
-    history
-        .lock()
-        .unwrap()
-        .configure(std::collections::BTreeMap::from([(
-            "host".into(),
-            vec!["general".into(), "publisher".into()],
-        )]));
-    let base = super::host_memory::elapsed_ms() - HOUR;
-    let slot = |boot_ms: u64| {
-        // General's 100 GiB ends ten minutes into the hour; 10 GiB is ambient.
-        let busy = boot_ms < 600_000;
-        for id in ["general", "publisher"] {
-            history.lock().unwrap().observe(
-                id,
-                super::host_memory::Observation {
-                    account_uid: if id == "general" { 1000 } else { 1002 },
-                    domain: "host/boot/source".into(),
-                    incarnation: id.into(),
-                    sequence: boot_ms / 5_000 + 1,
-                    start_ms: boot_ms,
-                    end_ms: boot_ms + 10,
-                    total_bytes: 128 * GIB,
-                    used_bytes: if busy { 110 * GIB } else { 10 * GIB },
-                    attributed_bytes: if busy && id == "general" {
-                        100 * GIB
-                    } else {
-                        0
-                    },
-                    complete: true,
-                },
-                base + boot_ms,
-            );
-        }
-    };
-    for boot_ms in (0..HOUR).step_by(5_000) {
-        slot(boot_ms);
-    }
-    let connections: HashMap<String, ExecutorConnectionState> =
-        [("general", 10 * GIB), ("publisher", 110 * GIB)]
-            .into_iter()
-            .map(|(id, raw)| (id.to_string(), ledger_member(id, &history, now, raw)))
-            .collect();
-    let generation = connections["general"].generation;
-    let fleet = Fleet {
-        host_memory_history: history.clone(),
-        ..Default::default()
-    };
-    let mut dispatcher = super::dispatcher::Dispatcher::default();
-    let publication = 23 * GIB + GIB / 5;
-
-    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
-    assert!(dispatcher
-        .shared_memory
-        .can_charge("small", "general", generation, 4 * GIB, now));
-    assert!(dispatcher
-        .shared_memory
-        .can_charge("leg", "publisher", generation, 18 * GIB, now));
-    assert!(
-        !dispatcher
-            .shared_memory
-            .can_charge("leg", "publisher", generation, publication, now),
-        "one slot short of a warm hour, the poisoned raw standing still bounds it"
-    );
-
-    slot(HOUR);
-    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
-    assert!(dispatcher
-        .shared_memory
-        .can_charge("leg", "publisher", generation, publication, now));
-    assert!(dispatcher
-        .shared_memory
-        .can_charge("leg", "publisher", generation, 118 * GIB, now));
-    assert!(!dispatcher
-        .shared_memory
-        .can_charge("leg", "publisher", generation, 119 * GIB, now));
-}
-
-/// A shared host whose hour is not yet warm, with every member fresh and its
-/// accounting complete, still admits fitting work: the ceiling sets aside the
-/// largest member's raw standing rather than closing the group. Charges made
-/// then survive a census gap, the siblings still cannot spend the same bytes,
-/// and missing raw standing, incomplete inventory or staleness still hold.
-#[test]
-fn a_warming_shared_group_admits_fitting_work_on_raw_standing_and_keeps_its_charges() {
-    const GIB: u64 = 1 << 30;
-    let now = unix_time_ms();
-    let history = Arc::new(Mutex::new(super::host_memory::History::default()));
-    history
-        .lock()
-        .unwrap()
-        .configure(std::collections::BTreeMap::from([(
-            "host".into(),
-            vec!["general".into(), "publisher".into()],
-        )]));
-    // 20 GiB used, 8 GiB general's and 2 GiB the publisher's: 10 GiB residual.
-    let slot = |boot_ms: u64, at: u64| {
-        for (id, own) in [("general", 8 * GIB), ("publisher", 2 * GIB)] {
-            history.lock().unwrap().observe(
-                id,
-                super::host_memory::Observation {
-                    account_uid: if id == "general" { 1000 } else { 1002 },
-                    domain: "host/boot/source".into(),
-                    incarnation: id.into(),
-                    sequence: boot_ms / 5_000 + 1,
-                    start_ms: boot_ms,
-                    end_ms: boot_ms + 10,
-                    total_bytes: 128 * GIB,
-                    used_bytes: 20 * GIB,
-                    attributed_bytes: own,
-                    complete: true,
-                },
-                at,
-            );
-        }
-    };
-    let base = super::host_memory::elapsed_ms() - 10_000;
-    for boot_ms in [0, 5_000, 10_000] {
-        slot(boot_ms, base + boot_ms);
-    }
-    let mut connections: HashMap<String, ExecutorConnectionState> =
-        [("general", 14 * GIB), ("publisher", 18 * GIB)]
-            .into_iter()
-            .map(|(id, raw)| (id.to_string(), ledger_member(id, &history, now, raw)))
-            .collect();
-    let generation = connections["general"].generation;
-    let fleet = Fleet {
-        host_memory_history: history.clone(),
-        ..Default::default()
-    };
-    let mut dispatcher = super::dispatcher::Dispatcher::default();
-    let ledger = |d: &super::dispatcher::Dispatcher, entry: &str, member: &str, bytes: u64| {
-        d.shared_memory
-            .can_charge(entry, member, generation, bytes, now)
-    };
-
-    // Startup warm-up: fifteen seconds of history. The ceiling is 128 less
-    // the publisher's 18 GiB raw standing, its sibling's work counted in it.
-    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
-    let projection = history
-        .lock()
-        .unwrap()
-        .projection("general", super::host_memory::elapsed_ms())
-        .unwrap();
-    assert_eq!(projection.standing_bytes, None, "the hour is warming");
-    assert!(
-        dispatcher
-            .shared_memory
-            .charge("small", "general", generation, 4 * GIB, false, now)
-            .unwrap()
-            .is_some(),
-        "the general member takes small fitting work while warming"
-    );
-    assert!(ledger(&dispatcher, "leg", "publisher", 106 * GIB));
-    assert!(
-        !ledger(&dispatcher, "leg", "publisher", 107 * GIB),
-        "the sibling cannot spend the general member's charge"
-    );
-
-    // One five-second slot goes missing; the next aligned slot restarts
-    // coverage. The group stays open and the earlier charge stays owed.
-    slot(20_000, super::host_memory::elapsed_ms());
-    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
-    let projection = history
-        .lock()
-        .unwrap()
-        .projection("general", super::host_memory::elapsed_ms())
-        .unwrap();
-    assert_eq!(projection.coverage_ms, 0, "the gap restarted coverage");
-    assert!(ledger(&dispatcher, "more", "general", 2 * GIB));
-    assert!(ledger(&dispatcher, "leg", "publisher", 106 * GIB));
-    assert!(!ledger(&dispatcher, "leg", "publisher", 107 * GIB));
-
-    // The reconciled residual since warm-up began bounds small raw figures.
-    for id in ["general", "publisher"] {
-        Arc::make_mut(&mut connections.get_mut(id).unwrap().health)
-            .memory_record
-            .standing_bytes = Some(GIB);
-    }
-    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
-    assert!(ledger(&dispatcher, "leg", "publisher", 114 * GIB));
-    assert!(!ledger(&dispatcher, "leg", "publisher", 115 * GIB));
-
-    // A member with no raw standing gives the warming group no ceiling.
-    Arc::make_mut(&mut connections.get_mut("publisher").unwrap().health)
-        .memory_record
-        .standing_bytes = None;
-    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
-    assert!(!ledger(&dispatcher, "more", "general", 2 * GIB));
-    assert!(!dispatcher
-        .shared_memory
-        .can_offer("chat", "general", generation, GIB, GIB, true, now));
-    Arc::make_mut(&mut connections.get_mut("publisher").unwrap().health)
-        .memory_record
-        .standing_bytes = Some(GIB);
-
-    // Incomplete obligation accounting holds whether or not history is warm.
-    let inventory = Arc::make_mut(&mut connections.get_mut("publisher").unwrap().health)
-        .shared_memory_commitments
-        .as_mut()
-        .unwrap();
-    inventory.sequence += 1;
-    inventory.complete = false;
-    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
-    assert!(!ledger(&dispatcher, "more", "general", 2 * GIB));
-    let inventory = Arc::make_mut(&mut connections.get_mut("publisher").unwrap().health)
-        .shared_memory_commitments
-        .as_mut()
-        .unwrap();
-    inventory.sequence += 1;
-    inventory.complete = true;
-    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
-    assert!(ledger(&dispatcher, "more", "general", 2 * GIB));
-
-    // Stale members hold too, and the charge outlives the hold.
-    let later = now + 60_000;
-    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, later);
-    assert!(!dispatcher
-        .shared_memory
-        .can_charge("more", "general", generation, 2 * GIB, later));
-    assert_eq!(dispatcher.shared_memory.obligations().count(), 1);
-}
-
-#[test]
-fn shared_settlement_prefix_is_acknowledged_without_opening_warming_admission() {
-    let fleet = Fleet::default();
-    fleet.hydrate_host_memory_groups(std::collections::BTreeMap::from([(
-        "host".into(),
-        cairn_config::fleet::HostMemoryGroup {
-            member_executor_ids: vec!["general".into(), "publisher".into()],
-            this_runner_is_admission_authority: true,
-        },
-    )]));
-    let now = unix_time_ms();
-    let (_, mut general) = fleet_entry("general", "linux", 0, &[]);
-    let health = Arc::make_mut(&mut general.health);
-    health.host.shared_memory = Some(
-        serde_json::from_value(serde_json::json!({
-            "sequence": 1, "startBootMs": 0, "endBootMs": 1,
-            "domain": { "version": 1, "hostIdHash": "0".repeat(64), "bootId": "boot",
-                "kind": "linux-host-memavailable", "incarnation": "daemon" },
-            "accountUid": 1000, "totalBytes": 128_u64 << 30, "usedBytes": 10_u64 << 30,
-            "attributedBytes": 0, "daemonBytes": 0, "complete": false,
-            "basis": "linux-private-anonymous-resident-v1", "gap": "collector budget"
-        }))
-        .unwrap(),
-    );
-    health.shared_memory_commitments = Some(
-        serde_json::from_value(serde_json::json!({
-            "version": 1, "incarnation": "daemon", "sequence": 1,
-            "observedAtUnixMs": now, "complete": false, "rows": [],
-            "gap": "cannot append next receipt", "settlementTrackingEnabled": true,
-            "settledKeys": ["verified-ended-generation"], "adoptedKeys": [],
-            "settlementJournalId": "journal", "settlementSequence": 1
-        }))
-        .unwrap(),
-    );
-    fleet.lock_connections().insert("general".into(), general);
-    assert!(fleet.apply_machine_sample("general", 1, MachineSample::default()));
-    let ack = fleet
-        .shared_memory_settlement_ack("general", 1)
-        .expect("valid durable prefix must progress independently");
-    assert_eq!(ack.journal_id, "journal");
-    assert_eq!(ack.through_sequence, 1);
-    assert_eq!(
-        fleet
-            .host_memory_history
-            .lock()
-            .unwrap()
-            .projection("general", super::host_memory::elapsed_ms())
-            .unwrap()
-            .standing_bytes,
-        None
-    );
-    assert!(fleet.shared_memory_tracking("general"));
-}
-
-#[tokio::test]
-async fn only_grouped_machine_samples_wake_placement() {
-    let fleet = Fleet::default();
-    fleet.hydrate_host_memory_groups(std::collections::BTreeMap::from([(
-        "host".into(),
-        cairn_config::fleet::HostMemoryGroup {
-            member_executor_ids: vec!["general".into(), "publisher".into()],
-            this_runner_is_admission_authority: true,
-        },
-    )]));
-    for id in ["solo", "general", "publisher"] {
-        let (_, entry) = fleet_entry(id, "linux", 0, &[]);
-        fleet.lock_connections().insert(id.into(), entry);
-    }
-    fleet.hold_pending_for_test(provenance_request());
-    for id in ["solo", "general", "publisher"] {
-        fleet.mark_admit_refused_for_test(id);
-    }
-
-    // Instantaneous room reaches placement through the room announcement.
-    assert!(fleet.apply_machine_sample("solo", 1, MachineSample::default()));
-    assert!(fleet.admit_refused_for_test("solo"));
-    assert!(!fleet.placement_facts_recorded_for_test("solo"));
-
-    // A grouped sample moves shared history, so both members are refigured.
-    assert!(fleet.apply_machine_sample("general", 1, MachineSample::default()));
-    for id in ["general", "publisher"] {
-        assert!(!fleet.admit_refused_for_test(id), "{id}");
-        assert!(fleet.placement_facts_recorded_for_test(id), "{id}");
-    }
-    assert!(fleet.admit_refused_for_test("solo"));
 }

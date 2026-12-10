@@ -366,7 +366,7 @@ pub async fn settle_direct_conn(
     content: &str,
     urgency: DeliveryUrgency,
     message_id: &str,
-    trigger: Option<crate::push::DirectTrigger<'_>>,
+    operator_message_id: Option<&str>,
     cause: cairn_domain::WakeCause,
 ) -> Result<(String, crate::push::Wake), DbError> {
     use crate::push::Boundary;
@@ -389,7 +389,7 @@ pub async fn settle_direct_conn(
         OnExisting::Ignore,
     )
     .await?;
-    let key = crate::push::direct_push_key(message_id, trigger);
+    let key = crate::push::direct_push_key(message_id, operator_message_id);
     let mut rows = conn
         .query(
             "SELECT id FROM attention_pushes WHERE recipient = ?1 AND key = ?2 LIMIT 1",
@@ -423,33 +423,6 @@ pub async fn settle_direct_conn(
     Ok((push_id, wake))
 }
 
-/// [`insert_system_direct_push_with_key_conn`] sent under a named system
-/// reporter (`main cadence`) rather than `system`, so the recipient's
-/// transcript says who reported it.
-#[allow(clippy::too_many_arguments)]
-pub async fn insert_reporter_direct_push_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    recipient_job_id: &str,
-    recipient_run_id: &str,
-    sender_name: &str,
-    content: &str,
-    urgency: DeliveryUrgency,
-    push_key: Option<&str>,
-) -> Result<(String, crate::push::Wake), DbError> {
-    let message_id = uuid::Uuid::new_v4().to_string();
-    insert_sent_direct_push_conn(
-        conn,
-        recipient_job_id,
-        recipient_run_id,
-        sender_name,
-        content,
-        urgency,
-        push_key,
-        &message_id,
-    )
-    .await
-}
-
 /// [`insert_system_direct_push_with_key_conn`] with a caller-chosen message id,
 /// for a caller whose message row is its own durable delivery record: the push
 /// can be dismissed (deleted) while pending, the message row is not.
@@ -457,30 +430,6 @@ pub async fn insert_system_direct_push_with_message_id_conn(
     conn: &cairn_db::storage::TrackedConnection,
     recipient_job_id: &str,
     recipient_run_id: &str,
-    content: &str,
-    urgency: DeliveryUrgency,
-    push_key: Option<&str>,
-    message_id: &str,
-) -> Result<(String, crate::push::Wake), DbError> {
-    insert_sent_direct_push_conn(
-        conn,
-        recipient_job_id,
-        recipient_run_id,
-        "system",
-        content,
-        urgency,
-        push_key,
-        message_id,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn insert_sent_direct_push_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    recipient_job_id: &str,
-    recipient_run_id: &str,
-    sender_name: &str,
     content: &str,
     urgency: DeliveryUrgency,
     push_key: Option<&str>,
@@ -495,7 +444,7 @@ async fn insert_sent_direct_push_conn(
         conn,
         &NewDirect::system_to_one(
             &message_id,
-            sender_name,
+            "system",
             content,
             urgency,
             recipient_job_id,
@@ -580,6 +529,6 @@ mod tests {
             plan.contains("sqlite_autoindex_message_recipients_1 (message_id=?)"),
             "{plan}"
         );
-        assert!(!cairn_db::storage::plan_has_sort(&plan), "{plan}");
+        assert!(!plan.contains("SORTER"), "{plan}");
     }
 }

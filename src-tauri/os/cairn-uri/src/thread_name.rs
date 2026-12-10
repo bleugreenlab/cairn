@@ -22,9 +22,7 @@ pub const RESERVED_PROJECT_SEGMENTS: &[&str] = &[
     "issues",
     "map",
     "messages",
-    "metrics",
     "pages",
-    "previews",
     "publish",
     "queue",
     "recipes",
@@ -47,66 +45,6 @@ pub const RESERVED_PROJECT_SEGMENTS: &[&str] = &[
     "wakes",
     "workflows",
 ];
-
-/// Every segment that can follow a thread's home and mean something other
-/// than a child thread: the union of the thread sub-paths
-/// [`crate::delegate_thread_descendant`] and the parser interpret, and the
-/// node sub-resource keywords ([`crate::RESERVED_NODE_SEGMENTS`]). A child
-/// thread may not take one of these names, because `cairn://p/P/parent/chat`
-/// must stay the parent's chat. `reserved_thread_segments_cover_every_sub_path`
-/// fails when a thread sub-path is added without its name here.
-pub const RESERVED_THREAD_SEGMENTS: &[&str] = &[
-    "annotations",
-    "arc",
-    "artifact",
-    "attachments",
-    "automations",
-    "batches",
-    "browser",
-    "calls",
-    "changed",
-    "chat",
-    "checks",
-    "db",
-    "diff",
-    "eras",
-    "feed",
-    "images",
-    "messages",
-    "metrics",
-    "pages",
-    "permissions",
-    "preview",
-    "procedures",
-    "progress",
-    "question",
-    "questions",
-    "queue",
-    "rebase",
-    "repl",
-    "search",
-    "services",
-    "symbols",
-    "task",
-    "tasks",
-    "tenets",
-    "terminal",
-    "threads",
-    "todos",
-    "wakes",
-];
-
-/// Whether `name` may be a child thread's name: a valid thread name that is
-/// not a thread sub-address. The refusal lists every reserved word.
-pub fn validate_child_thread_name(name: &str) -> Result<(), String> {
-    if RESERVED_THREAD_SEGMENTS.contains(&name) {
-        return Err(format!(
-            "child thread name '{name}' is reserved: it is a thread sub-address. A child thread may not be named any of: {}",
-            RESERVED_THREAD_SEGMENTS.join(", ")
-        ));
-    }
-    validate_thread_name(name)
-}
 
 pub fn validate_thread_name(name: &str) -> Result<(), String> {
     if name.is_empty() {

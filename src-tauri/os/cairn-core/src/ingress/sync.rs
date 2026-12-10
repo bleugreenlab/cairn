@@ -19,7 +19,6 @@ use std::sync::Arc;
 
 use super::channel::{self, RelayChannel};
 use super::consume::NoBody;
-use super::seal::{self, OpenError, RelayAad, SealingKeyset};
 use super::ws::Doorbell;
 use crate::{github::crypto, orchestrator::Orchestrator};
 
@@ -49,18 +48,16 @@ struct RelayResponse {
 }
 
 fn is_dead_epoch_event(event: &RelayEvent, rotated_at: Option<&str>) -> bool {
-    rotated_at.is_some_and(|at| received_before(event, at))
-}
-
-/// Whether the event was received before the RFC 3339 time `at`.
-fn received_before(event: &RelayEvent, at: &str) -> bool {
+    let Some(rotated_at) = rotated_at else {
+        return false;
+    };
     let Ok(received_at) = chrono::DateTime::parse_from_rfc3339(&event.received_at) else {
         return false;
     };
-    let Ok(at) = chrono::DateTime::parse_from_rfc3339(at) else {
+    let Ok(rotated_at) = chrono::DateTime::parse_from_rfc3339(rotated_at) else {
         return false;
     };
-    received_at < at
+    received_at < rotated_at
 }
 
 fn failure_backoff(consecutive_failures: u32) -> Duration {
@@ -89,14 +86,10 @@ fn encode_cursor(received_at: &str, id: i64) -> String {
 
 /// Match the api's strict timestamp bound, with an id tie-breaker only for a
 /// composite cursor. Compare instants, not RFC 3339 spellings.
-fn is_after_request_cursor(event: &RelayEvent, cursor: Option<&str>) -> Result<bool, String> {
-    match cursor {
-        Some(cursor) => is_after_cursor(event, cursor),
-        None => Ok(true),
-    }
-}
-
-fn is_after_cursor(event: &RelayEvent, cursor: &str) -> Result<bool, String> {
+fn is_after_cursor(event: &RelayEvent, cursor: Option<&str>) -> Result<bool, String> {
+    let Some(cursor) = cursor else {
+        return Ok(true);
+    };
     let (since, after_id) = decode_cursor(cursor);
     let since = chrono::DateTime::parse_from_rfc3339(since)
         .map_err(|error| format!("invalid relay cursor timestamp: {error}"))?;
@@ -126,8 +119,8 @@ pub struct RelayEvent {
     pub verification: Option<String>,
     #[serde(default)]
     pub sender: Option<Value>,
-    /// The body format: `sealed-v1`, `sealed-v2` or `sealed-v3`. An api that
-    /// predates the column sends none, which means `sealed-v1`.
+    /// The body format: `sealed-v1` or `sealed-v2`. An api that predates the
+    /// column sends none, which means `sealed-v1`.
     #[serde(default)]
     pub encryption: Option<String>,
 }
@@ -137,59 +130,28 @@ enum RelayPayloadError {
     KeyMismatch,
     Malformed(String),
     UnknownEncryption(String),
-    Downgraded(String),
 }
 
 fn decrypt_event_payload(
-    event: &RelayEvent,
-    ctx: &PageContext<'_>,
+    payload: &Value,
+    encryption: Option<&str>,
+    private_key: &str,
 ) -> Result<Value, RelayPayloadError> {
-    let encrypted = event.payload.as_str().ok_or_else(|| {
+    let encrypted = payload.as_str().ok_or_else(|| {
         RelayPayloadError::Malformed("encrypted relay payload was not a string".into())
     })?;
-    let encryption = event.encryption.as_deref().unwrap_or("sealed-v1");
-    let opened = match encryption {
-        "sealed-v1" | "sealed-v2" => {
-            // After the sealing key's boundary the api writes only sealed-v3,
-            // so a classical body there is refused before it is opened.
-            if let Some(boundary) = ctx.downgrade_after {
-                let downgraded = match boundary {
-                    Some(boundary) => {
-                        is_after_cursor(event, boundary).map_err(RelayPayloadError::Malformed)?
-                    }
-                    None => true,
-                };
-                if downgraded {
-                    return Err(RelayPayloadError::Downgraded(encryption.to_string()));
-                }
-            }
-            let private_key = ctx.private_key.ok_or_else(|| {
-                RelayPayloadError::Malformed(
-                    "this install retired its X25519 key, so a classical body no longer opens"
-                        .into(),
-                )
-            })?;
-            if encryption == "sealed-v1" {
-                seal::open_sealed_v1(encrypted, private_key)
-            } else {
-                seal::open_sealed_v2(encrypted, private_key)
-            }
-        }
-        "sealed-v3" => seal::open_sealed_v3(
-            encrypted,
-            ctx.sealing_keys,
-            RelayAad {
-                channel_id: ctx.channel_id,
-                endpoint_id: event.endpoint_id.as_deref(),
-                delivery_id: event.delivery_id.as_deref(),
-                event_type: &event.event_type,
-            },
-        ),
+    let opened = match encryption.unwrap_or("sealed-v1") {
+        "sealed-v1" => crypto::decrypt_payload(encrypted, private_key),
+        "sealed-v2" => crypto::open_sealed_v2(encrypted, private_key),
         other => return Err(RelayPayloadError::UnknownEncryption(other.to_string())),
     };
-    let plaintext = opened.map_err(|error| match error {
-        OpenError::KeyMismatch => RelayPayloadError::KeyMismatch,
-        OpenError::Malformed(error) => RelayPayloadError::Malformed(error),
+    // Both openers fail a body sealed to another key as `Decryption failed`.
+    let plaintext = opened.map_err(|error| {
+        if error == "Decryption failed" {
+            RelayPayloadError::KeyMismatch
+        } else {
+            RelayPayloadError::Malformed(error)
+        }
     })?;
     serde_json::from_str(&plaintext).map_err(|error| {
         RelayPayloadError::Malformed(format!("invalid relay event payload: {error}"))
@@ -197,13 +159,6 @@ fn decrypt_event_payload(
 }
 
 fn record_key_mismatch(channel: &mut RelayChannel, event: &RelayEvent, now: &str) {
-    record_pause(channel, event, now, "relay_key_mismatch");
-}
-
-/// Pause the channel at `event`: the cursor stays before it, and a second
-/// consecutive failure promotes `suspect` to the paused state the operator's
-/// Repair clears.
-fn record_pause(channel: &mut RelayChannel, event: &RelayEvent, now: &str, reason: &str) {
     let failures = channel.consecutive_failures.unwrap_or(0).saturating_add(1);
     channel.health_state = Some(
         if failures >= 2 {
@@ -213,7 +168,7 @@ fn record_pause(channel: &mut RelayChannel, event: &RelayEvent, now: &str, reaso
         }
         .into(),
     );
-    channel.health_reason = Some(reason.into());
+    channel.health_reason = Some("relay_key_mismatch".into());
     channel
         .first_failure_at
         .get_or_insert_with(|| now.to_owned());
@@ -323,36 +278,10 @@ pub(crate) enum EventOutcome {
     },
 }
 
-/// Whether a sync from `cursor` has passed `boundary`: every event at or
-/// before it has been handled.
-fn reached(cursor: Option<&str>, boundary: &str) -> bool {
-    let Some(cursor) = cursor else {
-        return false;
-    };
-    let (at, id) = decode_cursor(boundary);
-    let marker = RelayEvent {
-        id: id.unwrap_or(i64::MAX),
-        received_at: at.to_string(),
-        ..Default::default()
-    };
-    is_after_cursor(&marker, cursor).is_ok_and(|after| !after)
-}
-
 /// What every event on one sync shares.
 struct PageContext<'a> {
     request_cursor: Option<&'a str>,
-    /// The install's own channel id, bound into every `sealed-v3` body.
-    channel_id: &'a str,
-    /// The X25519 key, until the install retires it.
-    private_key: Option<&'a str>,
-    sealing_keys: &'a SealingKeyset,
-    /// Set once the channel is hybrid: a classical row after this cursor is a
-    /// downgrade, and after `None` (the channel had no rows when it went
-    /// hybrid) every classical row is.
-    downgrade_after: Option<Option<&'a str>>,
-    /// Downgraded rows at or before this cursor were passed by the
-    /// operator's Repair: recorded and skipped rather than pausing.
-    downgrades_passed_through: Option<&'a str>,
+    private_key: &'a str,
     key_rotated_at: Option<&'a str>,
     /// The GitHub App's slug, when an App is connected.
     app_slug: Option<&'a str>,
@@ -367,7 +296,7 @@ async fn handle_event(
 ) -> Result<EventOutcome, String> {
     // `Ok(None)` is a plaintext event: a skip marker in place of a payload.
     let opened: Result<Option<Value>, NoBody> = if event.encrypted {
-        match decrypt_event_payload(event, ctx) {
+        match decrypt_event_payload(&event.payload, event.encryption.as_deref(), ctx.private_key) {
             Ok(payload) => Ok(Some(payload)),
             Err(RelayPayloadError::KeyMismatch) => {
                 if is_dead_epoch_event(event, ctx.key_rotated_at) {
@@ -395,43 +324,12 @@ async fn handle_event(
             Err(RelayPayloadError::UnknownEncryption(encryption)) => {
                 Err(NoBody::unknown_encryption(&encryption))
             }
-            // A classical row after the boundary means a rollback past the
-            // release that writes sealed-v3, or a compromised api. Either way
-            // the channel stops and says so, losing nothing; it is never
-            // opened. Rows the operator's Repair passed are recorded and
-            // skipped instead.
-            Err(RelayPayloadError::Downgraded(encryption)) => {
-                if ctx.downgrades_passed_through.is_some_and(|through| {
-                    is_after_cursor(event, through).is_ok_and(|after| !after)
-                }) {
-                    Err(NoBody::downgraded_encryption(&encryption))
-                } else {
-                    let now = chrono::Utc::now().to_rfc3339();
-                    channel::update_relay_channel(&orch.db.local, |channel| {
-                        record_pause(channel, event, &now, super::consume::DOWNGRADED_ENCRYPTION);
-                    })
-                    .await?;
-                    return Err(format!(
-                        "relay event {} is `{encryption}` after the sealing boundary; cursor remains paused",
-                        event.id
-                    ));
-                }
-            }
         }
     } else {
         Ok(None)
     };
 
     let Some(endpoint_id) = &event.endpoint_id else {
-        if let Err(why) = &opened {
-            if why.reason == super::consume::DOWNGRADED_ENCRYPTION {
-                log::warn!("Skipping relay event {}: {}", event.id, why.detail);
-                return Ok(EventOutcome::Skipped {
-                    reason: why.reason,
-                    detail: why.detail.clone(),
-                });
-            }
-        }
         let opened = opened.map_err(|why| why.detail);
         return Ok(
             crate::github::relay::handle_github_event(orch, event, opened, ctx.app_slug).await,
@@ -481,7 +379,7 @@ async fn apply_page(
 ) -> Result<Option<String>, String> {
     let mut cursor = None;
     for event in events {
-        if !is_after_request_cursor(&event, ctx.request_cursor)? {
+        if !is_after_cursor(&event, ctx.request_cursor)? {
             continue;
         }
         let event_cursor = event_cursor(&event);
@@ -523,35 +421,15 @@ const SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) async fn sync_once(orch: &Orchestrator, relay_url: &str) -> Result<(), SyncError> {
     let _relay_operation = orch.relay.operation_lock().lock().await;
-    let mut channel = channel::get_relay_channel(&orch.db.local).await?;
-    if channel.credentials().is_none()
-        || (channel.private_key_encrypted.is_none() && channel.sealing_seed_encrypted.is_none())
-    {
-        return Ok(());
-    }
-    // Register the hybrid sealing key on the first sync, and hourly until the
-    // api confirms one. Failing to is not a failed sync: the classical path
-    // keeps working meanwhile.
-    if !channel.is_hybrid() && orch.relay.claim_sealing_registration() {
-        match channel::register_sealing_key_locked(&orch.db.local, relay_url).await {
-            Ok(true) => log::info!("Registered this install's hybrid relay sealing key"),
-            Ok(false) => {}
-            Err(error) => log::warn!("Could not register the relay sealing key: {error}"),
-        }
-        channel = channel::get_relay_channel(&orch.db.local).await?;
-    }
-    let Some((channel_id, secret)) = channel.credentials() else {
+    let channel = channel::get_relay_channel(&orch.db.local).await?;
+    let (Some((channel_id, secret)), Some(encrypted_private_key)) = (
+        channel.credentials(),
+        channel.private_key_encrypted.as_deref(),
+    ) else {
         return Ok(());
     };
-    let private_key = channel
-        .private_key_encrypted
-        .as_deref()
-        .map(|encrypted| crypto::decrypt_private_key(encrypted, &crypto::get_machine_id()))
-        .transpose()?;
-    let sealing_keys = channel.sealing_keyset();
-    let downgrade_after = channel
-        .is_hybrid()
-        .then_some(channel.sealing_boundary.as_deref());
+    let private_key =
+        crypto::decrypt_private_key(encrypted_private_key, &crypto::get_machine_id())?;
     let app_slug = crate::github::credentials::get_github_credentials(&orch.db.local)
         .await?
         .app_slug;
@@ -634,11 +512,7 @@ pub(crate) async fn sync_once(orch: &Orchestrator, relay_url: &str) -> Result<()
 
         let ctx = PageContext {
             request_cursor: cursor.as_deref(),
-            channel_id,
-            private_key: private_key.as_ref().map(|key| key.as_str()),
-            sealing_keys: &sealing_keys,
-            downgrade_after,
-            downgrades_passed_through: channel.downgrades_passed_through.as_deref(),
+            private_key: &private_key,
             key_rotated_at: channel.key_rotated_at.as_deref(),
             app_slug: app_slug.as_deref(),
         };
@@ -649,21 +523,6 @@ pub(crate) async fn sync_once(orch: &Orchestrator, relay_url: &str) -> Result<()
         if !response.has_more {
             // Nothing after the cursor existed when this page was asked for.
             channel::mark_drained(&orch.db.local, &requested_at).await?;
-            let drained_past_boundary = channel
-                .sealing_boundary
-                .as_deref()
-                .is_none_or(|boundary| reached(cursor.as_deref(), boundary));
-            if channel.is_hybrid()
-                && channel.classical_retired_at.is_none()
-                && drained_past_boundary
-            {
-                match channel::retire_classical_locked(&orch.db.local, relay_url).await {
-                    Ok(()) => {
-                        log::info!("Retired the relay channel's classical rows and X25519 key")
-                    }
-                    Err(error) => log::warn!("Could not retire the classical relay path: {error}"),
-                }
-            }
             return Ok(());
         }
     }
@@ -785,39 +644,15 @@ mod tests {
 
     #[test]
     fn malformed_encrypted_payload_is_not_key_mismatch_evidence() {
-        let keys = SealingKeyset::default();
-        let ctx = PageContext {
-            request_cursor: None,
-            channel_id: "ch-1",
-            private_key: Some("unused"),
-            sealing_keys: &keys,
-            downgrade_after: None,
-            downgrades_passed_through: None,
-            key_rotated_at: None,
-            app_slug: None,
-        };
-        let mut event = encrypted_event(1);
-        event.payload = json!({"ciphertext": "not-a-string"});
         assert!(matches!(
-            decrypt_event_payload(&event, &ctx),
+            decrypt_event_payload(&json!({"ciphertext": "not-a-string"}), None, "unused"),
             Err(RelayPayloadError::Malformed(message))
                 if message == "encrypted relay payload was not a string"
         ));
-        event.payload = json!("not base64");
         assert!(matches!(
-            decrypt_event_payload(&event, &ctx),
+            decrypt_event_payload(&json!("not base64"), None, "unused"),
             Err(RelayPayloadError::Malformed(message)) if message.starts_with("Invalid base64:")
         ));
-    }
-
-    #[test]
-    fn a_cursor_reaches_a_boundary_at_or_past_it() {
-        let boundary = "2026-10-18T20:00:02.000Z|2";
-        assert!(!reached(None, boundary));
-        assert!(!reached(Some("2026-10-18T20:00:01.000Z|9"), boundary));
-        assert!(!reached(Some("2026-10-18T20:00:02.000Z|1"), boundary));
-        assert!(reached(Some("2026-10-18T20:00:02.000Z|2"), boundary));
-        assert!(reached(Some("2026-10-18T20:00:03.000Z|1"), boundary));
     }
 
     #[test]
@@ -896,8 +731,6 @@ mod tests {
     struct SealedFeed {
         public_key: String,
         private_key: String,
-        sealing_public_key: String,
-        sealing_keys: SealingKeyset,
     }
 
     impl SealedFeed {
@@ -922,51 +755,19 @@ mod tests {
             )
             .await
             .unwrap();
-            let (public_key, private_key) = seal::generate_keypair();
-            let sealing_seed = seal::generate_sealing_seed();
+            let (public_key, private_key) = crypto::generate_keypair();
             Self {
                 public_key,
-                private_key: private_key.to_string(),
-                sealing_public_key: seal::sealing_public_key(&sealing_seed).unwrap(),
-                sealing_keys: SealingKeyset::from_seeds([sealing_seed.as_str()]),
+                private_key,
             }
         }
 
         fn ctx(&self) -> PageContext<'_> {
             PageContext {
                 request_cursor: None,
-                channel_id: "ch-1",
-                private_key: Some(&self.private_key),
-                sealing_keys: &self.sealing_keys,
-                downgrade_after: None,
-                downgrades_passed_through: None,
+                private_key: &self.private_key,
                 key_rotated_at: None,
                 app_slug: Some("cairn-app"),
-            }
-        }
-
-        /// A bug event sealed as `sealed-v3` to `sealing_public_key`, bound to
-        /// this feed's channel and the event's own columns.
-        fn sealed_v3_bug_event(
-            &self,
-            id: i64,
-            report: i64,
-            sealing_public_key: &str,
-        ) -> RelayEvent {
-            let event = self.bug_event(id, "src_bugs", report);
-            RelayEvent {
-                payload: json!(seal::seal_v3_random_for_test(
-                    &json!({"id": report, "title": "Sealed v3"}).to_string(),
-                    sealing_public_key,
-                    RelayAad {
-                        channel_id: "ch-1",
-                        endpoint_id: event.endpoint_id.as_deref(),
-                        delivery_id: event.delivery_id.as_deref(),
-                        event_type: &event.event_type,
-                    },
-                )),
-                encryption: Some("sealed-v3".into()),
-                ..event
             }
         }
 
@@ -982,7 +783,7 @@ mod tests {
             RelayEvent {
                 id,
                 event_type: "issue_comment".into(),
-                payload: json!(seal::seal_v1_for_test(
+                payload: json!(crypto::seal_payload_for_test(
                     &payload.to_string(),
                     &self.public_key
                 )),
@@ -996,7 +797,7 @@ mod tests {
             RelayEvent {
                 id,
                 event_type: "bug.reported".into(),
-                payload: json!(seal::seal_v1_for_test(
+                payload: json!(crypto::seal_payload_for_test(
                     &json!({"id": report, "title": "Wakes stopped"}).to_string(),
                     &self.public_key
                 )),
@@ -1012,7 +813,7 @@ mod tests {
 
         fn sealed_v2_bug_event(&self, id: i64, report: i64) -> RelayEvent {
             RelayEvent {
-                payload: json!(seal::seal_v2_for_test(
+                payload: json!(crypto::seal_v2_for_test(
                     &json!({"id": report, "title": "Sealed v2"}).to_string(),
                     &self.public_key
                 )),
@@ -1048,17 +849,12 @@ mod tests {
         (url, task)
     }
 
-    /// A classical channel whose sealing registration this process has
-    /// already attempted, so a sync makes no registration request.
-    async fn seed_sync_channel(orch: &Orchestrator, feed: &SealedFeed, cursor: String) {
-        assert!(orch.relay.claim_sealing_registration());
+    async fn seed_sync_channel(db: &crate::storage::LocalDb, feed: &SealedFeed, cursor: String) {
         let encrypted =
             crypto::encrypt_private_key(&feed.private_key, &crypto::get_machine_id()).unwrap();
-        let public_key = feed.public_key.clone();
-        channel::update_relay_channel(&orch.db.local, move |channel| {
+        channel::update_relay_channel(db, move |channel| {
             channel.channel_id = Some("ch-1".into());
             channel.secret = Some("secret".into());
-            channel.public_key = Some(public_key);
             channel.private_key_encrypted = Some(encrypted);
             channel.last_event_sync = Some(cursor);
         })
@@ -1074,18 +870,18 @@ mod tests {
             received_at: "2026-10-18T13:00:01.114000-07:00".into(),
             ..Default::default()
         };
-        assert!(!is_after_request_cursor(&event, cursor).unwrap());
+        assert!(!is_after_cursor(&event, cursor).unwrap());
         event.id = 8;
-        assert!(!is_after_request_cursor(&event, cursor).unwrap());
+        assert!(!is_after_cursor(&event, cursor).unwrap());
         event.id = 10;
-        assert!(is_after_request_cursor(&event, cursor).unwrap());
-        assert!(!is_after_request_cursor(&event, Some("2026-10-18T20:00:01.114Z")).unwrap());
+        assert!(is_after_cursor(&event, cursor).unwrap());
+        assert!(!is_after_cursor(&event, Some("2026-10-18T20:00:01.114Z")).unwrap());
         event.received_at = "2026-10-18T20:00:01.115Z".into();
         event.id = 1;
-        assert!(is_after_request_cursor(&event, cursor).unwrap());
+        assert!(is_after_cursor(&event, cursor).unwrap());
         event.received_at = "2026-10-18T20:00:01.113Z".into();
         event.id = 99;
-        assert!(!is_after_request_cursor(&event, cursor).unwrap());
+        assert!(!is_after_cursor(&event, cursor).unwrap());
     }
 
     #[tokio::test]
@@ -1098,25 +894,17 @@ mod tests {
         // A replay must be discarded before decryption, not merely deduped by
         // the endpoint consumer: opening this body would pause the channel.
         replay.payload = json!("not a sealed body");
-        seed_sync_channel(&orch, &feed, cursor).await;
+        seed_sync_channel(&db, &feed, cursor).await;
         let before = channel::get_relay_channel(&db).await.unwrap();
-        assert_eq!(before.drained_at, None);
         let (url, server) = serve_page(vec![replay]).await;
-        let started = chrono::Utc::now();
+        let writes = db.write_transaction_count();
         sync_once(&orch, &url).await.unwrap();
+        assert_eq!(db.write_transaction_count(), writes + 1);
         let mut after = channel::get_relay_channel(&db).await.unwrap();
-        let drained_at = after.drained_at.take().expect("the sync records its drain");
-        assert!(chrono::DateTime::parse_from_rfc3339(&drained_at).unwrap() >= started);
+        assert!(after.drained_at.is_some());
+        after.drained_at = before.drained_at.clone();
         assert_eq!(after, before);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM ingress_events").await, 0);
-        assert_eq!(
-            count(
-                &db,
-                "SELECT COUNT(*) FROM fact_log WHERE source = 'ingress'"
-            )
-            .await,
-            0
-        );
         server.abort();
     }
 
@@ -1125,40 +913,23 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
         let feed = SealedFeed::new(&db).await;
-        seed_sync_channel(&orch, &feed, "2026-10-18T20:00:02.000Z|2".into()).await;
+        seed_sync_channel(&db, &feed, "2026-10-18T20:00:02.000Z|2".into()).await;
         channel::mark_rejected(&db).await.unwrap();
-        let rejected = channel::get_relay_channel(&db).await.unwrap();
         let (url, server) = serve_page(vec![]).await;
+        let writes = db.write_transaction_count();
         sync_once(&orch, &url).await.unwrap();
-        let mut cleared = channel::get_relay_channel(&db).await.unwrap();
-        assert!(cleared.drained_at.take().is_some());
+        assert_eq!(db.write_transaction_count(), writes + 2);
         assert_eq!(
-            cleared,
-            RelayChannel {
-                health_state: Some("healthy".into()),
-                health_reason: None,
-                first_failure_at: None,
-                last_failure_at: None,
-                ..rejected
-            }
+            channel::get_relay_channel(&db)
+                .await
+                .unwrap()
+                .health_state
+                .as_deref(),
+            Some("healthy")
         );
-
-        // Failure evidence that is not a rejection survives an accepted page.
-        channel::update_relay_channel(&db, |channel| {
-            channel.health_state = Some("suspect".into());
-            channel.health_reason = Some("relay_key_mismatch".into());
-            channel.first_failure_at = Some("2026-10-18T21:00:00Z".into());
-            channel.last_failure_at = Some("2026-10-18T21:00:00Z".into());
-            channel.consecutive_failures = Some(1);
-        })
-        .await
-        .unwrap();
-        let suspect = channel::get_relay_channel(&db).await.unwrap();
+        let writes = db.write_transaction_count();
         sync_once(&orch, &url).await.unwrap();
-        let mut after = channel::get_relay_channel(&db).await.unwrap();
-        assert_ne!(after.drained_at, suspect.drained_at);
-        after.drained_at = suspect.drained_at.clone();
-        assert_eq!(after, suspect);
+        assert_eq!(db.write_transaction_count(), writes + 1);
         server.abort();
     }
 
@@ -1168,7 +939,7 @@ mod tests {
         let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
         let feed = SealedFeed::new(&db).await;
         let mut replay = feed.bug_event(2, "src_bugs", 7);
-        seed_sync_channel(&orch, &feed, event_cursor(&replay)).await;
+        seed_sync_channel(&db, &feed, event_cursor(&replay)).await;
         replay.payload = json!("not a sealed body");
         let new = feed.bug_event(3, "src_bugs", 8);
         let expected = event_cursor(&new);
@@ -1195,7 +966,7 @@ mod tests {
             let event = feed.bug_event(2, endpoint, 7);
             let cursor = event_cursor(&event);
             apply_page(&orch, vec![event], &feed.ctx()).await.unwrap();
-            seed_sync_channel(&orch, &feed, cursor.clone()).await;
+            seed_sync_channel(&db, &feed, cursor.clone()).await;
             // Use a sentinel to prove a replay cannot restamp successful
             // delivery or clear failure evidence that arrived since it.
             channel::update_relay_channel(&db, |channel| {
@@ -1214,18 +985,15 @@ mod tests {
                 request_cursor: Some(&cursor),
                 ..feed.ctx()
             };
-            let events = count(&db, "SELECT COUNT(*) FROM ingress_events").await;
+            let writes = db.write_transaction_count();
             assert_eq!(
                 apply_page(&orch, vec![feed.bug_event(2, endpoint, 7)], &ctx)
                     .await
                     .unwrap(),
                 None
             );
+            assert_eq!(db.write_transaction_count(), writes);
             assert_eq!(channel::get_relay_channel(&db).await.unwrap(), before);
-            assert_eq!(
-                count(&db, "SELECT COUNT(*) FROM ingress_events").await,
-                events
-            );
         }
     }
 
@@ -1267,9 +1035,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
         let feed = SealedFeed::new(&db).await;
-        let (other_public, _) = seal::generate_keypair();
+        let (other_public, _) = crypto::generate_keypair();
         let mut foreign = feed.sealed_v2_bug_event(9, 12);
-        foreign.payload = json!(seal::seal_v2_for_test("{}", &other_public));
+        foreign.payload = json!(crypto::seal_v2_for_test("{}", &other_public));
         apply_page(&orch, vec![foreign], &feed.ctx())
             .await
             .unwrap_err();
@@ -1304,260 +1072,6 @@ mod tests {
             .await,
             1
         );
-    }
-
-    /// A sealed-v3 endpoint event opens with the install's sealing key and
-    /// is delivered like any other.
-    #[tokio::test]
-    async fn a_sealed_v3_endpoint_event_is_delivered() {
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
-        let feed = SealedFeed::new(&db).await;
-        let event = feed.sealed_v3_bug_event(8, 21, &feed.sealing_public_key);
-        apply_page(&orch, vec![event], &feed.ctx()).await.unwrap();
-        assert_eq!(
-            count(&db, "SELECT COUNT(*) FROM ingress_events WHERE status = 'ok' AND delivery_id = 'bug-report:21'").await,
-            1
-        );
-        let channel = channel::get_relay_channel(&db).await.unwrap();
-        assert_eq!(channel.health_state.as_deref(), Some("healthy"));
-    }
-
-    /// A sealed-v3 body naming a key the install does not hold is an exact
-    /// key mismatch, and pauses the channel as v1 and v2 do.
-    #[tokio::test]
-    async fn a_sealed_v3_body_for_another_key_pauses() {
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
-        let feed = SealedFeed::new(&db).await;
-        let other = seal::sealing_public_key(&seal::generate_sealing_seed()).unwrap();
-        apply_page(
-            &orch,
-            vec![feed.sealed_v3_bug_event(9, 22, &other)],
-            &feed.ctx(),
-        )
-        .await
-        .unwrap_err();
-        let channel = channel::get_relay_channel(&db).await.unwrap();
-        assert_eq!(channel.last_event_sync, None);
-        assert_eq!(channel.health_state.as_deref(), Some("suspect"));
-        assert_eq!(channel.health_reason.as_deref(), Some("relay_key_mismatch"));
-    }
-
-    /// A row whose plaintext columns were swapped no longer matches its
-    /// body's AAD: it is undeliverable, and the channel keeps moving.
-    #[tokio::test]
-    async fn a_sealed_v3_row_with_a_swapped_column_is_undeliverable_not_a_pause() {
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
-        let feed = SealedFeed::new(&db).await;
-        let mut event = feed.sealed_v3_bug_event(10, 23, &feed.sealing_public_key);
-        event.delivery_id = Some("bug-report:99".into());
-        let event_cursor = event_cursor(&event);
-        let cursor = apply_page(&orch, vec![event], &feed.ctx()).await.unwrap();
-        assert_eq!(cursor.as_deref(), Some(event_cursor.as_str()));
-        let channel = channel::get_relay_channel(&db).await.unwrap();
-        assert_eq!(channel.health_state.as_deref(), Some("skipping"));
-        assert_eq!(channel.health_reason.as_deref(), Some("ingress_no_body"));
-    }
-
-    /// Once the channel is hybrid, a classical row at or before the boundary
-    /// still opens, and one after it is refused as a downgrade and pauses the
-    /// channel, for an endpoint event and a legacy GitHub event alike.
-    #[tokio::test]
-    async fn a_classical_row_past_the_sealing_boundary_pauses_the_channel() {
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
-        let feed = SealedFeed::new(&db).await;
-        let before = feed.sealed_v2_bug_event(2, 31);
-        let boundary = event_cursor(&before);
-        let ctx = PageContext {
-            downgrade_after: Some(Some(&boundary)),
-            ..feed.ctx()
-        };
-        let delivered = apply_page(&orch, vec![before], &ctx).await.unwrap();
-        assert_eq!(delivered.as_deref(), Some(boundary.as_str()));
-
-        apply_page(&orch, vec![feed.sealed_v2_bug_event(3, 32)], &ctx)
-            .await
-            .unwrap_err();
-        let channel = channel::get_relay_channel(&db).await.unwrap();
-        assert_eq!(channel.last_event_sync.as_deref(), Some(boundary.as_str()));
-        assert_eq!(channel.health_state.as_deref(), Some("suspect"));
-        assert_eq!(
-            channel.health_reason.as_deref(),
-            Some("ingress_downgraded_encryption")
-        );
-        assert_eq!(channel.failing_event_id.as_deref(), Some("3"));
-        assert_eq!(
-            count(
-                &db,
-                "SELECT COUNT(*) FROM ingress_events WHERE delivery_id = 'bug-report:32'"
-            )
-            .await,
-            0
-        );
-
-        let mut hook = feed.poison_github_event(4);
-        hook.encryption = Some("sealed-v1".into());
-        apply_page(&orch, vec![hook], &ctx).await.unwrap_err();
-        let channel = channel::get_relay_channel(&db).await.unwrap();
-        assert_eq!(channel.last_event_sync.as_deref(), Some(boundary.as_str()));
-        assert_eq!(channel.health_state.as_deref(), Some("key_mismatch"));
-        assert_eq!(
-            channel.health_reason.as_deref(),
-            Some("ingress_downgraded_encryption")
-        );
-
-        // A channel that went hybrid with no rows refuses every classical one.
-        let all = PageContext {
-            downgrade_after: Some(None),
-            ..feed.ctx()
-        };
-        assert!(matches!(
-            decrypt_event_payload(&feed.sealed_v2_bug_event(1, 33), &all),
-            Err(RelayPayloadError::Downgraded(encryption)) if encryption == "sealed-v2"
-        ));
-    }
-
-    /// After the operator's Repair, refused rows at or before the api's
-    /// rotation cursor are recorded undeliverable with the downgrade reason
-    /// and passed, endpoint and GitHub rows alike, and the next v3 row
-    /// delivers. A downgrade after that cursor pauses again.
-    #[tokio::test]
-    async fn repair_passes_over_refused_downgrades_and_delivery_resumes() {
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
-        let feed = SealedFeed::new(&db).await;
-        let boundary = "2026-10-18T20:00:01.000Z|1".to_string();
-        let repaired_through = "2026-10-18T20:00:03.000Z|3".to_string();
-        let ctx = PageContext {
-            downgrade_after: Some(Some(&boundary)),
-            downgrades_passed_through: Some(&repaired_through),
-            ..feed.ctx()
-        };
-        let refused = feed.sealed_v2_bug_event(2, 51);
-        let mut hook = feed.poison_github_event(3);
-        hook.encryption = Some("sealed-v2".into());
-        let fresh = feed.sealed_v3_bug_event(4, 52, &feed.sealing_public_key);
-        let fresh_cursor = event_cursor(&fresh);
-        let cursor = apply_page(&orch, vec![refused, hook, fresh], &ctx)
-            .await
-            .unwrap();
-        assert_eq!(cursor.as_deref(), Some(fresh_cursor.as_str()));
-        assert_eq!(
-            count(&db, "SELECT COUNT(*) FROM ingress_events WHERE status = 'undeliverable' AND delivery_id = 'bug-report:51'").await,
-            1
-        );
-        assert_eq!(
-            count(&db, "SELECT COUNT(*) FROM ingress_events WHERE status = 'ok' AND delivery_id = 'bug-report:52'").await,
-            1
-        );
-        assert_eq!(
-            channel::get_relay_channel(&db)
-                .await
-                .unwrap()
-                .health_state
-                .as_deref(),
-            Some("healthy")
-        );
-
-        let late = feed.sealed_v2_bug_event(5, 53);
-        apply_page(&orch, vec![late], &ctx).await.unwrap_err();
-    }
-
-    /// The first sync registers the sealing key through the rotation route;
-    /// the classical row at the boundary still opens; and once the drain has
-    /// passed the boundary the install has the api delete the classical rows
-    /// through it and discards its X25519 private key.
-    #[tokio::test]
-    async fn the_first_sync_registers_the_sealing_key_then_retires_the_classical_path() {
-        use std::sync::{Arc, Mutex};
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
-        let feed = SealedFeed::new(&db).await;
-        let classical = feed.bug_event(2, "src_bugs", 41);
-        let boundary = event_cursor(&classical);
-        let encrypted =
-            crypto::encrypt_private_key(&feed.private_key, &crypto::get_machine_id()).unwrap();
-        let public_key = feed.public_key.clone();
-        channel::update_relay_channel(&db, move |channel| {
-            channel.channel_id = Some("ch-1".into());
-            channel.secret = Some("secret".into());
-            channel.public_key = Some(public_key);
-            channel.private_key_encrypted = Some(encrypted);
-        })
-        .await
-        .unwrap();
-
-        let deleted_through: Arc<Mutex<Vec<String>>> = Arc::default();
-        let page = json!({"events": [{
-            "id": classical.id, "event_type": classical.event_type, "payload": classical.payload,
-            "received_at": classical.received_at, "encrypted": true,
-            "endpoint_id": classical.endpoint_id, "delivery_id": classical.delivery_id,
-            "verification": classical.verification, "encryption": "sealed-v1"
-        }], "has_more": false});
-        let app = axum::Router::new()
-            .route(
-                "/events/{channel}",
-                axum::routing::get(move || {
-                    let page = page.clone();
-                    async move { axum::Json(page) }
-                }),
-            )
-            .route(
-                "/channels/{channel}/public-key",
-                axum::routing::put(|axum::Json(body): axum::Json<Value>| async move {
-                    let sealing = body["sealingKey"]["publicKey"].as_str().unwrap();
-                    axum::Json(json!({
-                        "rotation_cursor": {"received_at": "2026-10-18T20:00:02.000Z", "id": 2},
-                        "sealing_key_id": seal::sealing_key_id_hex(sealing).unwrap(),
-                    }))
-                }),
-            )
-            .route(
-                "/channels/{channel}/classical-events",
-                axum::routing::delete({
-                    let deleted_through = deleted_through.clone();
-                    move |axum::extract::Query(query): axum::extract::Query<
-                        std::collections::HashMap<String, String>,
-                    >| {
-                        let deleted_through = deleted_through.clone();
-                        async move {
-                            deleted_through
-                                .lock()
-                                .unwrap()
-                                .push(query["through"].clone());
-                            axum::Json(json!({"deleted": 1}))
-                        }
-                    }
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server =
-            cairn_common::task::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-        sync_once(&orch, &url).await.unwrap();
-
-        let channel = channel::get_relay_channel(&db).await.unwrap();
-        assert!(channel.is_hybrid());
-        assert_eq!(channel.sealing_boundary.as_deref(), Some(boundary.as_str()));
-        assert!(channel.intact_sealing_seed().is_some());
-        assert_eq!(channel.last_event_sync.as_deref(), Some(boundary.as_str()));
-        assert_eq!(
-            count(&db, "SELECT COUNT(*) FROM ingress_events WHERE status = 'ok' AND delivery_id = 'bug-report:41'").await,
-            1
-        );
-        assert_eq!(*deleted_through.lock().unwrap(), vec![boundary]);
-        assert!(channel.classical_retired_at.is_some());
-        assert_eq!(channel.private_key_encrypted, None);
-        assert_eq!(
-            channel.public_key.as_deref(),
-            Some(feed.public_key.as_str())
-        );
-        assert!(channel.keys_intact());
-        server.abort();
     }
 
     #[test]
@@ -1688,9 +1202,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
         let feed = SealedFeed::new(&db).await;
-        let (other_public, _) = seal::generate_keypair();
+        let (other_public, _) = crypto::generate_keypair();
         let mut foreign = feed.bug_event(5, "src_bugs", 9);
-        foreign.payload = json!(seal::seal_v1_for_test("{}", &other_public));
+        foreign.payload = json!(crypto::seal_payload_for_test("{}", &other_public));
 
         apply_page(
             &orch,

@@ -1,5 +1,4 @@
 use super::*;
-use cairn_config::project_source::ConfigRevision;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,20 +42,16 @@ pub(crate) struct CheckContractSnapshot {
     /// attribution target ([`manual_attribution_target`]). The key above names
     /// it for a base-relative check, and the transport is built from it.
     pub(super) change: BaseRelativeChange,
-    /// The immutable configuration snapshot captured when this lane was sealed.
-    pub(super) governing_revision: ConfigRevision,
-    pub(super) workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
-    pub(super) sealed_workspace_check:
-        Option<cairn_common::executor_protocol::WorkspaceCheckConfig>,
+    /// The commit whose `.cairn/config.yaml` declared the requested check. An
+    /// explicitly requested branch supplies both the definition and the content,
+    /// so a manual check on one branch can never run another branch's definition.
+    pub(super) defined_by_commit: String,
     pub(super) configured_check: CheckCommand,
     /// Where this run may be placed and whose answer counts, after the
     /// request's override was applied to `configured_check`. The configured
     /// check itself stays untouched: it is what the cache key is computed from.
     pub(super) placement: crate::execution::check_placement::EffectiveCheckPlacement,
     pub(super) plan: CheckPlan,
-    /// Set when `plan` is the change's related selection rather than the
-    /// whole suite: what it was selected from, which every reply names.
-    pub(super) related: Option<RelatedSelection>,
     pub(super) timeout_ms: u64,
     /// How a manual run captured the commit it judges. `None` for the main
     /// cadence and the pinBump lanes, which are handed an exact commit.
@@ -122,36 +117,6 @@ impl CheckCapture {
 /// by design (see [`crate::threads`]). So this is a structural refusal, not a
 /// lookup failure — and the reader can act on it, because naming a coordinate
 /// explicitly supplies the sealed commit the job cannot.
-/// What a related-selection run was selected from: the changed files its
-/// inputs matched, since the base it was measured against.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct RelatedSelection {
-    pub(crate) files: usize,
-    pub(crate) base: String,
-}
-
-impl RelatedSelection {
-    /// The population a related run judged, as every verdict surface names
-    /// it, so its green never reads as a whole-suite one.
-    pub(crate) fn label(&self, parsed: Option<&ParsedCheckResult>) -> String {
-        let base: String = self.base.chars().take(12).collect();
-        let files = match self.files {
-            1 => "1 changed file".to_string(),
-            n => format!("{n} changed files"),
-        };
-        let scope = format!("related selection from {files} since {base}");
-        match parsed {
-            Some(parsed) if parsed.selection == "full" => format!(
-                "{scope}, widened by its planner to every test ({} ran)",
-                parsed.tests_run()
-            ),
-            Some(parsed) => format!("{scope}: {} ran, not the whole suite", parsed.tests_run()),
-            None => format!("{scope}, not the whole suite"),
-        }
-    }
-}
-
 pub(super) fn thread_session_coordinate_refusal(check_name: &str) -> String {
     format!(
         "cairn check run records {check_name:?} against the sealed commit of the branch whose \
@@ -247,8 +212,7 @@ pub(super) async fn load_manual_job_row(
 #[derive(Debug, Clone)]
 pub(crate) enum ManualCheckRevision {
     /// The requesting job's own head. When the job owns a managed branch, the
-    /// run prepares it against its declared base first, exactly once, and a
-    /// check request records the commit that preparation produced.
+    /// run prepares it against its declared base first, exactly once.
     OwnHead,
     /// The requesting job's logical head exactly as it stands. A lookup that
     /// only reads (the cache context) never prepares anything.
@@ -293,23 +257,16 @@ impl std::fmt::Display for ManualCheckError {
     }
 }
 
-/// `request_number` is the check request this capture serves, when it serves
-/// one: a carry it causes names that request to the branch's owner.
 pub(super) async fn capture_manual_check_coordinate(
     orch: &Orchestrator,
     row: &ManualRunRow,
     revision: ManualCheckRevision,
     check_name: &str,
-    request_number: Option<u64>,
 ) -> Result<ManualCheckCoordinate, ManualCheckError> {
-    let request_named = match request_number {
-        Some(number) => Some(check_request_named(orch, row, number, check_name).await),
-        None => None,
-    };
     let captured = match revision {
         ManualCheckRevision::Captured(captured) => *captured,
         ManualCheckRevision::Managed(revision) => {
-            capture_managed_for_check(orch, *revision, request_named).await?
+            capture_managed_for_check(orch, *revision).await?
         }
         // A job with no branch of its own works directly on its base, which it
         // does not manage: its head is taken as it stands.
@@ -322,7 +279,7 @@ pub(super) async fn capture_manual_check_coordinate(
                     &row.job_id,
                 )
                 .await?;
-                capture_managed_for_check(orch, revision, request_named).await?
+                capture_managed_for_check(orch, revision).await?
             }
             None => {
                 return own_logical_head(orch, row, check_name)
@@ -343,31 +300,6 @@ pub(super) async fn capture_manual_check_coordinate(
         attribution_commit,
         capture: Some(CheckCapture::of(&captured)),
     })
-}
-
-/// How the branch owner's carry note names the check request a capture
-/// serves: its address, its suite, and who filed it, because a request may name
-/// another node's branch and move that owner's head.
-async fn check_request_named(
-    orch: &Orchestrator,
-    row: &ManualRunRow,
-    number: u64,
-    check_name: &str,
-) -> String {
-    use super::requests::{load_request_by_segment, request_db, request_uri};
-    let uri = request_uri(&row.project_key, number);
-    let requester = match request_db(orch, &row.project_id).await {
-        Ok(db) => load_request_by_segment(&db, &row.project_id, &number.to_string())
-            .await
-            .ok()
-            .flatten()
-            .map(|(request, _)| request.requester_ref),
-        Err(_) => None,
-    };
-    match requester {
-        Some(requester) => format!("{uri} (`{check_name}`, filed by {requester})"),
-        None => format!("{uri} (`{check_name}`)"),
-    }
 }
 
 /// The job's logical head as it stands, measured against its integration
@@ -396,17 +328,16 @@ pub(super) async fn own_logical_head(
 pub(super) async fn capture_managed_for_check(
     orch: &Orchestrator,
     revision: TypedRevision,
-    request_named: Option<String>,
 ) -> Result<CapturedRevision, ManualCheckError> {
-    use crate::mcp::handlers::branch::CapturePurpose;
     let store = manual_check_store(orch, &revision.project_path).await?;
-    let purpose = match request_named {
-        Some(named) => CapturePurpose::CheckRequest { named },
-        None => CapturePurpose::Check,
-    };
-    crate::mcp::handlers::branch::capture_revision(orch, revision, store, purpose)
-        .await
-        .map_err(ManualCheckError::Capture)
+    crate::mcp::handlers::branch::capture_revision(
+        orch,
+        revision,
+        store,
+        crate::mcp::handlers::branch::CapturePurpose::Check,
+    )
+    .await
+    .map_err(ManualCheckError::Capture)
 }
 
 /// The managed store a manual check resolves and reads in, initialized if absent.
@@ -434,8 +365,6 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
     check_name: &str,
     revision: ManualCheckRevision,
     placement_override: Option<&crate::execution::check_placement::CheckPlacementOverride>,
-    request_number: Option<u64>,
-    selection: RequestedSelection,
 ) -> Result<CheckContractSnapshot, ManualCheckError> {
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
@@ -444,8 +373,7 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
     // Capture the coordinate FIRST: the captured commit supplies the content to
     // check AND the definition to check it with, and nothing after this point
     // resolves the requested name again.
-    let coordinate =
-        capture_manual_check_coordinate(orch, &row, revision, check_name, request_number).await?;
+    let coordinate = capture_manual_check_coordinate(orch, &row, revision, check_name).await?;
     let ManualRunRow {
         job_id,
         project_id,
@@ -453,30 +381,7 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
         repository_path,
         ..
     } = row;
-    let recorded_context = if let Some(number) = request_number {
-        let context = db
-            .query_opt_text(
-                "SELECT context_json FROM check_requests WHERE project_id=?1 AND number=?2",
-                cairn_db::turso::params![project_id.as_str(), number as i64],
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        context
-            .map(|json| {
-                serde_json::from_str::<ManualCheckRecoveryContext>(&json)
-                    .map_err(|error| format!("unreadable sealed manual check context: {error}"))
-            })
-            .transpose()?
-    } else {
-        None
-    };
-    let recorded_revision = recorded_context.as_ref().map(|context| {
-        context
-            .governing_revision
-            .clone()
-            .unwrap_or_else(|| ConfigRevision::InTreeCommit(coordinate.commit.clone()))
-    });
-    let mut snapshot = resolve_check_contract_at_revision(
+    let mut snapshot = resolve_check_contract_at_commit(
         orch,
         db,
         CheckRunTarget {
@@ -488,18 +393,11 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
             attribution_commit: coordinate.attribution_commit,
         },
         coordinate.commit,
-        recorded_revision.as_ref(),
         check_name,
         placement_override,
-        selection,
     )
     .await?;
-    // Re-driving captures the immutable commit by id, not the original branch
-    // name. Keep the capture that was sealed with the request, rather than
-    // rewriting its provenance and refusing an otherwise identical contract.
-    snapshot.capture = recorded_context
-        .map(|context| context.capture)
-        .unwrap_or(coordinate.capture);
+    snapshot.capture = coordinate.capture;
     Ok(snapshot)
 }
 
@@ -583,11 +481,9 @@ pub(crate) struct CheckRunTarget {
 }
 
 /// Resolve every mutable input to one configured check at one already-resolved
-/// commit: the definition that commit declares, its placement, its plan (the
-/// change's related selection unless `selection` names the full suite or there
-/// is no change to select from; see `manual_check_plan`), and its input key.
-/// This is the run-independent half of the trusted manual producer, shared
-/// with the main cadence so both record the same shape.
+/// commit: the definition that commit declares, its placement, its whole-suite
+/// plan, and its input key. This is the run-independent half of the trusted
+/// manual producer, shared with the main cadence so both record the same shape.
 pub(crate) async fn resolve_check_contract_at_commit(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -595,31 +491,6 @@ pub(crate) async fn resolve_check_contract_at_commit(
     commit: String,
     check_name: &str,
     placement_override: Option<&crate::execution::check_placement::CheckPlacementOverride>,
-    selection: RequestedSelection,
-) -> Result<CheckContractSnapshot, String> {
-    resolve_check_contract_at_revision(
-        orch,
-        db,
-        target,
-        commit,
-        None,
-        check_name,
-        placement_override,
-        selection,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn resolve_check_contract_at_revision(
-    orch: &Orchestrator,
-    db: Arc<LocalDb>,
-    target: CheckRunTarget,
-    commit: String,
-    revision: Option<&ConfigRevision>,
-    check_name: &str,
-    placement_override: Option<&crate::execution::check_placement::CheckPlacementOverride>,
-    selection: RequestedSelection,
 ) -> Result<CheckContractSnapshot, String> {
     let CheckRunTarget {
         job_id,
@@ -630,31 +501,6 @@ pub(crate) async fn resolve_check_contract_at_revision(
         attribution_commit,
     } = target;
     let repository = PathBuf::from(&repository_path);
-    let sealed = match revision {
-        Some(revision) => {
-            load_checks_contract_at_revision(
-                &db,
-                &orch.config_dir,
-                &project_id,
-                &repository,
-                &commit,
-                revision,
-            )
-            .await
-        }
-        None => {
-            load_checks_contract_at_commit_detailed(
-                &db,
-                &orch.config_dir,
-                &project_id,
-                &repository,
-                &commit,
-            )
-            .await
-        }
-    }
-    .map_err(|error| error.manual_diagnostic(&commit))?;
-    let sealed_workspace_check = sealed.workspace_check_config();
     let CommitChecksContract {
         contract:
             ChecksContract {
@@ -663,10 +509,14 @@ pub(crate) async fn resolve_check_contract_at_revision(
                 unsupported,
                 budgets: _,
             },
-        governing_revision,
-        workspace_policy,
-        ..
-    } = sealed;
+        defined_by_commit,
+    } = load_checks_contract_at_commit_detailed(&repository, &commit)
+        .await
+        .map_err(|error| error.manual_diagnostic(&commit))?;
+    assert_eq!(
+        defined_by_commit, commit,
+        "a manual check must be defined by the commit it evaluates"
+    );
     let check = checks
         .get(check_name)
         .ok_or_else(|| match unsupported.get(check_name) {
@@ -687,22 +537,12 @@ pub(crate) async fn resolve_check_contract_at_revision(
         &[&commit],
     )?;
     let tree_hash = crate::jj::logical_tree_hash(&jj, &repository, &commit)?;
-    let entries = crate::jj::tree_entries(&jj, &repository, &commit);
-    let entries = if workspace_policy.is_some() {
-        Some(entries.map_err(|error| {
-            format!("could not validate sealed Workspace runner support at {commit}: {error}")
-        })?)
-    } else {
-        entries.ok()
-    };
+    let entries = crate::jj::tree_entries(&jj, &repository, &commit).ok();
     let blobs = TreeBlobs {
         jj: &jj,
         repository: &repository,
     };
     let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
-    if workspace_policy.is_some() {
-        crate::execution::inputs::workspace_runner_support(&snapshot)?;
-    }
     let inputs = ResolvedInputs::resolve(&checks, &extra_inputs, &snapshot);
     let change = resolve_base_relative_change(
         &orch.jj_binary_path,
@@ -713,12 +553,6 @@ pub(crate) async fn resolve_check_contract_at_revision(
         attribution_commit.as_deref().unwrap_or(&attribution_target),
         check_name,
         Some((db.clone(), project_id.clone())),
-        crate::execution::lint_baseline::BaselineGoverning::sealed(
-            &governing_revision,
-            &checks,
-            &extra_inputs,
-            workspace_policy.as_ref(),
-        ),
     )
     .await
     .map_err(|error| {
@@ -735,29 +569,7 @@ pub(crate) async fn resolve_check_contract_at_revision(
         check_name,
         &repository,
         change.basis(),
-        (selection == RequestedSelection::Related).then_some(change.changed.as_slice()),
     )?;
-    let input_hash = match workspace_policy.as_ref() {
-        Some(policy) => {
-            plan.workspace_inputs_reusable =
-                crate::execution::check_identity::workspace_inputs_reusable(policy);
-            crate::execution::check_identity::workspace_input_hash(
-                &input_hash,
-                check,
-                policy,
-                &extra_inputs,
-            )
-        }
-        None => input_hash,
-    };
-    let related = (plan.scope == CheckScope::Partial).then(|| RelatedSelection {
-        files: crate::execution::selection::matched_change_paths(
-            inputs.for_check(check_name),
-            &change.changed,
-        )
-        .len(),
-        base: change.base.clone(),
-    });
     // Reuse answers only what this request may count: the narrowed platforms,
     // and for a named machine, that machine's own observations.
     plan.verdict_platforms = placement.verdict_platforms.clone();
@@ -772,7 +584,7 @@ pub(crate) async fn resolve_check_contract_at_revision(
         crate::execution::cache::get_check_result(db, &project_id, check_name, &input_hash)?;
     let sealed_coordinate = crate::execution::cache::SealedCheckCoordinate::new(
         &commit,
-        governing_revision.clone(),
+        &defined_by_commit,
         &tree_hash,
         &input_hash,
     );
@@ -784,19 +596,16 @@ pub(crate) async fn resolve_check_contract_at_revision(
             commit_sha: commit,
             tree_hash,
             input_hash,
-            cacheable: plan.workspace_inputs_reusable,
+            cacheable: true,
             entry,
         },
         sealed_coordinate,
         repository_path,
         change,
-        governing_revision,
-        sealed_workspace_check,
-        workspace_policy,
+        defined_by_commit,
         configured_check,
         placement,
         plan,
-        related,
         timeout_ms: timeout_ms.into(),
         capture: None,
     })
@@ -835,7 +644,6 @@ pub(super) async fn base_relative_transport(
         target,
         check_name,
         baseline_store,
-        crate::execution::lint_baseline::BaselineGoverning::InTree,
     )
     .await?;
     let check_name = check_name.to_string();
@@ -915,8 +723,7 @@ pub(crate) fn immutable_read_jj(
 ///
 /// With `baseline_store` (the store and project the run records into), a check
 /// judged against its base's findings reads that base's recorded set here,
-/// before the run is keyed ([`crate::execution::lint_baseline`]), under the
-/// definition `governing` that the run's own contract was loaded with.
+/// before the run is keyed ([`crate::execution::lint_baseline`]).
 // Each argument is a distinct, already-resolved fact about this one run.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_base_relative_change(
@@ -928,7 +735,6 @@ pub(super) async fn resolve_base_relative_change(
     target_revision: &str,
     check_name: &str,
     baseline_store: Option<(Arc<LocalDb>, String)>,
-    governing: crate::execution::lint_baseline::BaselineGoverning,
 ) -> Result<BaseRelativeChange, String> {
     let jj = crate::jj::environment(jj_binary_path, config_dir);
     let repository = {
@@ -967,7 +773,6 @@ pub(super) async fn resolve_base_relative_change(
         let base_findings = baseline_store.and_then(|(db, project_id)| {
             crate::execution::lint_baseline::lint_baseline_for(
                 &crate::execution::lint_baseline::LintBaselineSource {
-                    governing: &governing,
                     jj: &jj,
                     object_repository: &object_repository,
                     repository: &repository,
@@ -1037,13 +842,11 @@ pub(super) fn manual_check_batch_item(
     check: &CheckCommand,
     placement: &crate::execution::check_placement::EffectiveCheckPlacement,
     resource_class: CheckResourceClass,
-    memory_class: crate::execution::selection::MemoryClass,
     timeout_ms: u64,
     infra_scopes: InfraScopes,
     transport_env: Vec<(String, String)>,
 ) -> PlannedCheckBatchItem {
     PlannedCheckBatchItem {
-        sealed_workspace_check: None,
         recording_plan: None,
         index: 0,
         name: check_name.to_string(),
@@ -1051,7 +854,6 @@ pub(super) fn manual_check_batch_item(
         resource_identity: CheckResourceIdentityInput::Configured {
             name: check_name.to_string(),
             check: check.clone(),
-            memory_class,
         },
         command: String::new(),
         stream_id: String::new(),
@@ -1087,8 +889,6 @@ pub async fn manual_check_cache_context(
         check_name,
         ManualCheckRevision::OwnHeadLiteral,
         None,
-        None,
-        RequestedSelection::Related,
     )
     .await
     .map_err(|error| error.to_string())?
@@ -1144,10 +944,6 @@ pub struct ManualConfiguredCheckResult {
     /// `fast tier: N ran, D deferred` when the run was the rust-tests fast
     /// tier, so a reader never takes its green for a whole-suite one.
     pub tier: Option<String>,
-    /// Set when the run judged the change's related selection rather than the
-    /// whole suite: what it was selected from and how many tests ran, so a
-    /// reader never takes its verdict for a whole-suite one.
-    pub selection: Option<String>,
     pub exit_code: Option<i32>,
     /// Set when the run produced NO VERDICT about the tree.
     pub no_verdict: Option<ManualCheckNoVerdict>,
@@ -1301,7 +1097,6 @@ pub(super) fn manual_configured_check_result(
         verified,
         unverified_reason,
         tier,
-        selection: None,
         exit_code: outcome.exit_code,
         no_verdict,
         left_running: outcome.left_running,
@@ -1423,100 +1218,8 @@ pub(crate) struct ManualCheckRequest<'a> {
     pub revision: ManualCheckRevision,
     pub placement: Option<crate::execution::check_placement::CheckPlacementOverride>,
     pub retry: bool,
-    /// How much of the suite the request asked for.
-    pub selection: RequestedSelection,
     /// The `check_requests` row this run resolves and records under.
-    pub check_request: Option<ManualCheckRequestRow<'a>>,
-    /// A deliberate one-off request (filed with the `requested` cadence),
-    /// which waits behind every other kind of work (tenet 1502). A handoff or
-    /// carried request is filed as a request row too, and is not.
-    pub deferred: bool,
-}
-
-/// The durable check request a manual run serves: its row id, and the number
-/// that addresses it within its project.
-#[derive(Clone, Copy)]
-pub(crate) struct ManualCheckRequestRow<'a> {
-    pub id: &'a str,
-    pub number: u64,
-    /// Whether a complete red already recorded for this suite at the judged
-    /// commit answers the request before anything is placed
-    /// ([`recorded_red_at_commit`]): an explicitly requested check filed
-    /// without `retry`.
-    pub answer_from_record: bool,
-}
-
-/// Write what a check request's one capture resolved to onto its row: the
-/// judged commit (for a managed revision, the head its preparation produced),
-/// its tree and input key, and the capture itself for the request's page.
-///
-/// The commit is fixed the first time it is written: a re-driven request
-/// judges that commit again, never a head that moved on while the runner was
-/// down, and a capture that resolved elsewhere is refused.
-pub(super) async fn record_request_resolution(
-    db: &LocalDb,
-    handle: &str,
-    contract: &CheckContractSnapshot,
-) -> Result<(), ManualCheckError> {
-    let recovery = ManualCheckRecoveryContext {
-        governing_revision: Some(contract.governing_revision.clone()),
-        project_key: contract.context.project_key.clone(),
-        command: Some(contract.plan.command.clone()),
-        placement: contract.placement.clone(),
-        capture: contract.capture.clone(),
-        related: contract.related.clone(),
-        runtime_instruments: contract
-            .plan
-            .verdict_runtime
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect(),
-    };
-    let context = serde_json::to_string(&recovery).map_err(|error| error.to_string())?;
-    let updated = db
-        .execute(
-            "UPDATE check_requests SET context_json=?1,commit_sha=?4,tree_hash=?5,input_hash=?6,disposition='fresh',
-                    state=CASE WHEN state='accepted' THEN 'queued' ELSE state END,
-                    queued_at_ms=COALESCE(queued_at_ms,?7),updated_ms=?7
-             WHERE project_id=?2 AND id=?3 AND (commit_sha IS NULL OR commit_sha=?4)
-               AND (context_json IS NULL OR context_json=?1
-                    OR (?8=1 AND json_extract(context_json,'$.governing_revision') IS NULL))",
-            cairn_db::turso::params![
-                context, contract.context.project_id.as_str(), handle,
-                contract.context.commit_sha.as_str(), contract.context.tree_hash.as_str(),
-                contract.context.input_hash.as_str(), chrono::Utc::now().timestamp_millis(),
-                i64::from(matches!(contract.governing_revision, ConfigRevision::InTreeCommit(_))),
-            ],
-        )
-        .await
-        .map_err(|error| format!("could not persist check request context: {error}"))?;
-    if updated != 1 {
-        return Err(ManualCheckError::Other(format!(
-            "check request {handle} has no durable row, or it already resolved to a different sealed contract than {}",
-            contract.context.commit_sha
-        )));
-    }
-    Ok(())
-}
-
-/// The capture a check request recorded with its resolution, if it recorded
-/// one: how its judged commit was captured, including the head before a carry.
-pub(crate) async fn recorded_request_capture(
-    db: &LocalDb,
-    project_id: &str,
-    handle: &str,
-) -> Option<CheckCapture> {
-    let context = db
-        .query_opt_text(
-            "SELECT context_json FROM check_requests WHERE project_id=?1 AND id=?2",
-            (project_id.to_string(), handle.to_string()),
-        )
-        .await
-        .ok()
-        .flatten()?;
-    serde_json::from_str::<ManualCheckRecoveryContext>(&context)
-        .ok()?
-        .capture
+    pub check_request: Option<&'a str>,
 }
 
 /// Execute one named configured suite at the revision a check request names,
@@ -1539,9 +1242,7 @@ pub(crate) async fn run_manual_configured_check_with_progress(
         revision,
         placement,
         retry,
-        selection,
         check_request,
-        deferred,
     } = request;
     let contract = resolve_manual_check_contract_snapshot(
         orch,
@@ -1549,23 +1250,48 @@ pub(crate) async fn run_manual_configured_check_with_progress(
         check_name,
         revision,
         placement.as_ref(),
-        check_request.map(|request| request.number),
-        selection,
     )
     .await?;
-    let answer_from_record = check_request.is_some_and(|request| request.answer_from_record);
-    let check_request = check_request.map(|request| request.id);
     let db = crate::execution::routing::owning_db_for_job(&orch.db, &contract.context.job_id)
         .await
         .map_err(|error| error.to_string())?;
     let job_id = contract.context.job_id.clone();
     if let Some(handle) = check_request {
-        record_request_resolution(&db, handle, &contract).await?;
-        if answer_from_record && !retry {
-            if let Some(result) = recorded_red_at_commit(orch, db.clone(), &contract).await {
-                note_recorded_disposition(&db, handle, &contract.context.project_id).await;
-                return Ok(result);
-            }
+        let recovery = ManualCheckRecoveryContext {
+            project_key: contract.context.project_key.clone(),
+            command: Some(contract.plan.command.clone()),
+            placement: contract.placement.clone(),
+            capture: contract.capture.clone(),
+            runtime_instruments: contract
+                .plan
+                .verdict_runtime
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect(),
+        };
+        let context = serde_json::to_string(&recovery).map_err(|error| error.to_string())?;
+        // The commit a request resolved to is fixed the first time it is
+        // written: a re-driven request judges that commit again, never a head
+        // that moved on while the runner was down.
+        let updated = db
+            .execute(
+                "UPDATE check_requests SET context_json=?1,commit_sha=?4,tree_hash=?5,input_hash=?6,disposition='fresh',
+                        state=CASE WHEN state='accepted' THEN 'queued' ELSE state END,
+                        queued_at_ms=COALESCE(queued_at_ms,?7),updated_ms=?7
+                 WHERE project_id=?2 AND id=?3 AND (commit_sha IS NULL OR commit_sha=?4)",
+                cairn_db::turso::params![
+                    context, contract.context.project_id.as_str(), handle,
+                    contract.context.commit_sha.as_str(), contract.context.tree_hash.as_str(),
+                    contract.context.input_hash.as_str(), chrono::Utc::now().timestamp_millis(),
+                ],
+            )
+            .await
+            .map_err(|error| format!("could not persist check request context: {error}"))?;
+        if updated != 1 {
+            return Err(ManualCheckError::Other(format!(
+                "check request {handle} has no durable row, or it already resolved to a different commit than {}",
+                contract.context.commit_sha
+            )));
         }
     }
     execute_check_contract(
@@ -1585,178 +1311,13 @@ pub(crate) async fn run_manual_configured_check_with_progress(
             },
             node_kind: "manual-check".to_string(),
             owner_job_id: Some(job_id),
-            seat: if deferred {
-                crate::fleet::seat::CheckSeat::Deferred
-            } else {
-                crate::fleet::seat::CheckSeat::Ordinary
-            },
+            purpose: None,
         },
         retry,
         progress,
     )
     .await
     .map_err(Into::into)
-}
-
-/// [`ManualConfiguredCheckResult::disposition`] of a request answered by a red
-/// already in the ledger at its exact commit, without placing anything.
-pub(crate) const RECORDED_DISPOSITION: &str = "recorded";
-
-/// The answer the ledger already holds for an explicit check request: the
-/// newest complete verdict of the suite at the exact commit the request
-/// judges, when that verdict is a red the code owns.
-///
-/// The ordinary reuse path answers only an identical input key, and a request
-/// is keyed by the suite's whole-suite command, so a turn-end lane's red over a
-/// filtered selection never answered it: the request ran the suite again. A
-/// red of any selection does answer the whole suite, because every test it
-/// failed is a test the whole suite runs. A green does not: a filtered or
-/// fast-tier pass says nothing about the tests it did not select, so a newest
-/// green leaves the request to run (an identical whole-suite green is reused by
-/// the cache path as before).
-///
-/// Only a verdict answers. A row with a `failure_kind` (timeout, spawn error,
-/// signal death, infrastructure, runner error, environment, cancellation) or
-/// one recorded incomplete is not one and is never read here, so such a stop
-/// always reruns. The verdict must come from a platform the suite counts and
-/// satisfy any placement the request demanded; otherwise the request runs.
-async fn recorded_red_at_commit(
-    orch: &Orchestrator,
-    db: Arc<LocalDb>,
-    contract: &CheckContractSnapshot,
-) -> Option<ManualConfiguredCheckResult> {
-    if matches!(
-        contract.governing_revision,
-        ConfigRevision::WorkspaceCommit { .. }
-    ) {
-        return None;
-    }
-    let (project, commit, suite) = (
-        contract.context.project_id.clone(),
-        contract.context.commit_sha.clone(),
-        contract.plan.name.clone(),
-    );
-    let platforms = contract.placement.verdict_platforms.clone();
-    let lane = format!("{suite} at {commit}");
-    let found = db
-        .read(|conn| {
-            let (project, commit, suite, platforms) =
-                (project.clone(), commit.clone(), suite.clone(), platforms.clone());
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT id,number,tree_hash,input_hash,environment_fingerprint,reusable,ran_at,
-                                exit_code,verdict,verdict_result_json,output_tail,duration_ms,
-                                executor_id,verdict_platform,toolchain_fingerprint
-                           FROM check_result_observations
-                          WHERE project_id=?1 AND commit_sha=?2 AND check_name=?3
-                            AND complete=1 AND failure_kind IS NULL AND number IS NOT NULL
-                          ORDER BY ran_at DESC, number DESC LIMIT 32",
-                        cairn_db::turso::params![project.as_str(), commit.as_str(), suite.as_str()],
-                    )
-                    .await?;
-                while let Some(row) = rows.next().await? {
-                    let platform = row.opt_text(13)?;
-                    if !platforms.is_empty()
-                        && !platform
-                            .as_ref()
-                            .is_some_and(|platform| platforms.contains(platform))
-                    {
-                        continue;
-                    }
-                    if row.text(8)? != "failed" {
-                        return Ok(None);
-                    }
-                    let parsed = row
-                        .opt_text(9)?
-                        .and_then(|json| serde_json::from_str::<ParsedCheckResult>(&json).ok());
-                    let executor_id = row.opt_text(12)?;
-                    let outcome = CheckOutcome {
-                        left_running: None,
-                        consumer_guard: None,
-                        name: suite.clone(),
-                        passed: false,
-                        exit_code: Some(row.i64(7)? as i32),
-                        failure_kind: None,
-                        parsed,
-                        output_tail: row.text(10)?,
-                        cached: false,
-                        duration_ms: row.i64(11)?,
-                        suppressed_after: None,
-                        recorded: Some(crate::execution::cache::RecordedCheckObservation {
-                            id: row.text(0)?,
-                            number: u64::try_from(row.i64(1)?).unwrap_or_default(),
-                            ran_at: row.i64(6)?,
-                            environment_fingerprint: row.text(4)?,
-                            executor_id: executor_id.clone(),
-                            reusable: row.i64(5)? != 0,
-                        }),
-                        not_recorded: None,
-                    };
-                    let machine = crate::execution::cache::ObservationMachine {
-                        executor_id,
-                        verdict_platform: platform,
-                        toolchain_fingerprint: row.opt_text(14)?,
-                    };
-                    return Ok(Some((outcome, row.text(2)?, row.text(3)?, machine)));
-                }
-                Ok(None)
-            })
-        })
-        .await
-        .map_err(|error| {
-            log::warn!("recorded verdicts of {lane} unreadable, so it runs: {error}")
-        })
-        .ok()
-        .flatten()?;
-    let (outcome, tree_hash, input_hash, machine) = found;
-    let mut result = manual_configured_check_result(
-        &contract.plan.name,
-        &contract.context.project_key,
-        contract.context.commit_sha.clone(),
-        tree_hash,
-        input_hash,
-        Some(contract.plan.command.as_str()),
-        outcome,
-    );
-    if result.no_verdict.is_some() {
-        return None;
-    }
-    let instruments = contract
-        .plan
-        .verdict_runtime
-        .iter()
-        .map(|(name, _)| name.clone())
-        .collect::<Vec<_>>();
-    enrich_manual_check_result(
-        orch,
-        &mut result,
-        Some(machine),
-        &contract.placement,
-        &instruments,
-    );
-    if result.placement_unmet.is_some() {
-        return None;
-    }
-    result.disposition = RECORDED_DISPOSITION.to_string();
-    result.capture = contract.capture.clone();
-    Some(result)
-}
-
-/// Say on the request row that the ledger answered it, so nothing reads the
-/// resolution's provisional `fresh` as a run it placed.
-async fn note_recorded_disposition(db: &LocalDb, handle: &str, project_id: &str) {
-    if let Err(error) = db
-        .execute(
-            "UPDATE check_requests SET disposition=?3 WHERE project_id=?1 AND id=?2",
-            cairn_db::turso::params![project_id, handle, RECORDED_DISPOSITION],
-        )
-        .await
-    {
-        log::warn!(
-            "check request {handle} was answered from the ledger but could not say so: {error}"
-        );
-    }
 }
 
 /// The physical batch item a restarted runner re-attaches a check run to: the
@@ -1806,37 +1367,9 @@ pub(crate) async fn execute_adopted_check_item(
         .await
         .map_err(|error| error.to_string())?
         .ok_or("the adoption project no longer exists")?;
-    recording
-        .governing_revision
-        .validate_for_project(&claim.project_id)?;
-    // InTree adoption records its retained plan without requiring the original
-    // checkout. Workspace recovery additionally requires the retained store snapshot.
-    if matches!(
-        recording.governing_revision,
-        ConfigRevision::WorkspaceCommit { .. }
-    ) {
-        let repository = db
-            .query_opt_text(
-                "SELECT repo_path FROM projects WHERE id=?1",
-                (claim.project_id.clone(),),
-            )
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or("the adoption project has no repository")?;
-        load_checks_contract_at_revision(
-            &db,
-            &orch.config_dir,
-            &claim.project_id,
-            Path::new(&repository),
-            &recording.evaluated_commit,
-            &recording.governing_revision,
-        )
-        .await
-        .map_err(|error| error.manual_diagnostic(&recording.evaluated_commit))?;
-    }
     let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
         &recording.evaluated_commit,
-        recording.governing_revision.clone(),
+        &recording.defined_by_commit,
         &recording.tree_hash,
         &recording.input_hash,
     );
@@ -1870,7 +1403,7 @@ pub(crate) async fn execute_adopted_check_item(
         &claim.project_id,
         CheckRunCommit {
             evaluated: &recording.evaluated_commit,
-            governing_revision: &recording.governing_revision,
+            defined_by: &recording.defined_by_commit,
         },
         &recording.tree_hash,
         &recording.job_id,
@@ -2021,10 +1554,9 @@ pub(crate) struct CheckRunProducer {
     /// The real job this run serves, when there is one. The main cadence has
     /// none: its `main:{project}` identity names no job row.
     pub(crate) owner_job_id: Option<String>,
-    /// How this run waits for room among other waiting work, and the
-    /// standing question it answers when at most one live answer may exist at
-    /// a time.
-    pub(crate) seat: crate::fleet::seat::CheckSeat,
+    /// The standing question this run answers, when at most one live answer
+    /// may exist at a time.
+    pub(crate) purpose: Option<crate::fleet::purpose::PurposeKey>,
 }
 
 /// Execute one resolved configured-check contract and record its observation.
@@ -2053,7 +1585,6 @@ pub(crate) async fn execute_check_contract(
             );
         }
         let mut result = execute_adopted_check_item(orch, db, &claim, adopt.item_index).await?;
-        result.selection = contract.related.as_ref().map(|related| related.label(None));
         // The claim is matched by suite and input hash, not commit, so the
         // contract's capture is reported only when it names the judged head.
         result.capture = contract
@@ -2064,10 +1595,8 @@ pub(crate) async fn execute_check_contract(
     let check_name = contract.plan.name.clone();
     let check_name = check_name.as_str();
     let capture = contract.capture;
-    let related = contract.related;
     let placement = contract.placement;
     let context = contract.context;
-    let sealed_workspace_check = contract.sealed_workspace_check;
     let repository_path = contract.repository_path;
     let repository = PathBuf::from(&repository_path);
     let plan = contract.plan;
@@ -2105,7 +1634,7 @@ pub(crate) async fn execute_check_contract(
         tool_use_id,
         node_kind,
         owner_job_id,
-        seat,
+        purpose,
         adopt: _,
     } = producer;
     let project_id = context.project_id.clone();
@@ -2124,7 +1653,6 @@ pub(crate) async fn execute_check_contract(
         Some(orch),
         InfraScopeInputs {
             project_id: &project_id,
-            workspace_policy: contract.workspace_policy.as_ref(),
             job_id: &job_id,
             commit_sha: &commit_sha,
             repository: &repository_path,
@@ -2144,12 +1672,10 @@ pub(crate) async fn execute_check_contract(
         &command_check,
         &placement,
         plan.resource_class,
-        plan.memory_class,
         timeout_ms,
         infra_scopes[0].clone(),
         transport_env,
     );
-    item_template.sealed_workspace_check = sealed_workspace_check;
     item_template.recording_plan = Some(CheckAdoptionRecordingPlan::new(
         &plan,
         &sealed_coordinates[0],
@@ -2166,7 +1692,7 @@ pub(crate) async fn execute_check_contract(
         &project_id,
         CheckRunCommit {
             evaluated: &commit_sha,
-            governing_revision: &contract.governing_revision,
+            defined_by: &contract.defined_by_commit,
         },
         &context.tree_hash,
         &job_id,
@@ -2193,7 +1719,7 @@ pub(crate) async fn execute_check_contract(
             let status_board = status_board.clone();
             let node_kind = node_kind.clone();
             let owner_job_id = owner_job_id.clone();
-            let seat = seat.clone();
+            let purpose = purpose.clone();
             let attempts = submitted_attempts.clone();
             let submitted_producer = submitted_producer.clone();
             async move {
@@ -2225,7 +1751,7 @@ pub(crate) async fn execute_check_contract(
                         run_context: None,
                         status_board: Some(status_board.clone()),
                         on_complete: None,
-                        seat,
+                        purpose,
                         publication: None,
                     },
                 )
@@ -2282,9 +1808,6 @@ pub(crate) async fn execute_check_contract(
             }
         }
     }
-    let selection = related
-        .as_ref()
-        .map(|related| related.label(outcome.parsed.as_ref()));
     let mut result = manual_configured_check_result(
         check_name,
         &context.project_key,
@@ -2294,7 +1817,6 @@ pub(crate) async fn execute_check_contract(
         Some(plan.command.as_str()),
         outcome,
     );
-    result.selection = selection;
     let machine = result.observation_id.as_deref().and_then(|id| {
         crate::execution::cache::get_check_observation_machine(db.clone(), &project_id, id)
             .ok()
@@ -2313,8 +1835,6 @@ pub(crate) async fn execute_check_contract(
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ManualCheckRecoveryContext {
-    #[serde(default)]
-    pub(super) governing_revision: Option<ConfigRevision>,
     pub(super) project_key: String,
     /// The configured command the request ran, so a recovered reply judges its
     /// green by the same bar the live one did. Absent from requests recorded
@@ -2327,10 +1847,6 @@ pub(super) struct ManualCheckRecoveryContext {
     /// recorded before it was kept.
     #[serde(default)]
     pub(super) capture: Option<CheckCapture>,
-    /// What a related-selection run was selected from, so a recovered reply
-    /// names its selection as the live one did. Absent for a whole-suite run.
-    #[serde(default)]
-    pub(super) related: Option<RelatedSelection>,
     pub(super) runtime_instruments: Vec<String>,
 }
 
@@ -2409,10 +1925,6 @@ pub(crate) async fn recover_manual_check_result(
             .filter(|empty| *empty)
             .map(|_| "the selected legacy executor did not report a complete verdict environment identity".to_string());
         let check_name = row.text(7)?;
-        let selection = context
-            .related
-            .as_ref()
-            .map(|related| related.label(parsed.as_ref()));
         let outcome = CheckOutcome {
             left_running: None,
             consumer_guard: None,
@@ -2432,11 +1944,10 @@ pub(crate) async fn recover_manual_check_result(
             }),
             not_recorded,
         };
-        let mut result = manual_configured_check_result(
+        let result = manual_configured_check_result(
             &check_name, &context.project_key, row.text(0)?, row.text(1)?, row.text(2)?,
             context.command.as_deref(), outcome,
         );
-        result.selection = selection;
         let machine = crate::execution::cache::ObservationMachine {
             executor_id, verdict_platform: row.opt_text(18)?, toolchain_fingerprint: row.opt_text(19)?,
         };
@@ -2479,10 +1990,7 @@ impl CheckContractSnapshot {
                 entry: None,
             },
             sealed_coordinate: crate::execution::cache::SealedCheckCoordinate::new(
-                "tip",
-                ConfigRevision::InTreeCommit("tip".into()),
-                "tree",
-                "inputs",
+                "tip", "tip", "tree", "inputs",
             ),
             repository_path: orch.config_dir.to_string_lossy().into_owned(),
             change: BaseRelativeChange {
@@ -2495,13 +2003,10 @@ impl CheckContractSnapshot {
                 base_entries: None,
                 base_findings: None,
             },
-            governing_revision: ConfigRevision::InTreeCommit("tip".into()),
-            workspace_policy: None,
-            sealed_workspace_check: None,
+            defined_by_commit: "tip".into(),
             configured_check,
             placement,
             plan: CheckPlan {
-                workspace_inputs_reusable: true,
                 name: "rust-tests".into(),
                 applies: true,
                 command: "echo checked".into(),
@@ -2512,44 +2017,9 @@ impl CheckContractSnapshot {
                 verdict_runtime: vec![],
                 verdict_executor_ids: None,
                 config_error: None,
-                memory_class: Default::default(),
             },
-            related: None,
             timeout_ms: 1000,
             capture: None,
         }
-    }
-}
-
-#[cfg(test)]
-mod sealed_recovery_tests {
-    use super::*;
-
-    #[test]
-    fn manual_recovery_context_preserves_workspace_revision_and_legacy_unknown() {
-        let revision = ConfigRevision::WorkspaceCommit {
-            project_id: "project".into(),
-            sha: "sealed-store-sha".into(),
-        };
-        let context = ManualCheckRecoveryContext {
-            governing_revision: Some(revision.clone()),
-            project_key: "project".into(),
-            command: Some("echo checked".into()),
-            placement: crate::execution::check_placement::EffectiveCheckPlacement {
-                selector: None,
-                verdict_platforms: vec![],
-                executor_name: None,
-                note: None,
-            },
-            capture: None,
-            related: None,
-            runtime_instruments: vec![],
-        };
-        let mut stored = serde_json::to_value(&context).unwrap();
-        let restored: ManualCheckRecoveryContext = serde_json::from_value(stored.clone()).unwrap();
-        assert_eq!(restored.governing_revision, Some(revision));
-        stored.as_object_mut().unwrap().remove("governing_revision");
-        let legacy: ManualCheckRecoveryContext = serde_json::from_value(stored).unwrap();
-        assert_eq!(legacy.governing_revision, None);
     }
 }

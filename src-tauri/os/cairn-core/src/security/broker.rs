@@ -82,7 +82,7 @@ use zeroize::Zeroizing;
 use crate::config::mcp_servers::McpServerConfig;
 
 use super::registry::registry;
-use super::secret::{BrokeredSecret, SecretCategory, SecretId, SecretMaterial};
+use super::secret::{SecretCategory, SecretId, SecretMaterial};
 
 /// The workspace every brokered credential is scoped to.
 ///
@@ -156,16 +156,6 @@ pub enum CredentialSource {
     /// that one server's calls, each attributed to its own run by the MCP
     /// endpoint (`mcp::run_bearer::bind_request_to_pool_thread`).
     CodexPoolMcpBearer { server_id: String, serial: u64 },
-    /// One field of a secret slot the operator supplied on a `secret_slot`
-    /// card, resolved by [`slot`] for the consumer its grant binds. Named by
-    /// the slot's scope and name rather than its store reference: a first
-    /// supply registers its values before the store has minted one.
-    SecretSlot {
-        /// The scope's key: `ws` or `project:<id>`.
-        scope: String,
-        name: String,
-        field: String,
-    },
 }
 
 /// The provider name every GitHub credential is scoped under.
@@ -230,12 +220,6 @@ impl CredentialSource {
             Self::CodexPoolMcpBearer { .. } => AuthorityPlace::Workspace {
                 workspace_id: workspace_id(),
             },
-            // A slot's authority is the grant at its own `SecretSlot` place,
-            // which `slot` adjudicates on every use. Here the scope is only
-            // registration provenance, and nothing leases a slot.
-            Self::SecretSlot { .. } => AuthorityPlace::Workspace {
-                workspace_id: workspace_id(),
-            },
         };
         AuthorityScope::new(place, AuthorityAction::Run)
     }
@@ -271,9 +255,6 @@ impl CredentialSource {
             Self::CodexPoolMcpBearer { server_id, serial } => {
                 format!("codex-pool-mcp-bearer:{server_id}:{serial}")
             }
-            Self::SecretSlot { scope, name, field } => {
-                format!("secret-slot:{scope}/{name}:{field}")
-            }
         })
     }
 
@@ -281,9 +262,7 @@ impl CredentialSource {
         match self {
             Self::McpVar { .. } => SecretCategory::ConfiguredMcp,
             Self::McpOAuth { .. } | Self::PackOAuth { .. } => SecretCategory::OAuthToken,
-            Self::WebProvider { .. } | Self::PackCredential { .. } | Self::SecretSlot { .. } => {
-                SecretCategory::ProviderKey
-            }
+            Self::WebProvider { .. } | Self::PackCredential { .. } => SecretCategory::ProviderKey,
             Self::GitHubApp { .. } => SecretCategory::ProviderSigningKey,
             Self::GitHubInstallation { .. } => SecretCategory::ProviderToken,
             Self::ModelBackend { .. } => SecretCategory::ModelBackendKey,
@@ -292,6 +271,34 @@ impl CredentialSource {
                 SecretCategory::CallbackCredential
             }
         }
+    }
+}
+
+/// A credential the broker resolved.
+///
+/// Deliberately missing: `Debug`, `Display`, `Serialize`, `Deserialize`,
+/// `Clone`, and `PartialEq`. There is exactly one way to reach the bytes —
+/// [`Self::expose`] — so every place plaintext leaves the broker is a named,
+/// greppable call rather than an incidental `{:?}` or `to_string`.
+/// `security::crossing` proves the absence of those impls at compile time.
+pub struct BrokeredSecret {
+    value: Zeroizing<String>,
+    id: SecretId,
+}
+
+impl BrokeredSecret {
+    /// The credential's plaintext, for injection into a transport.
+    ///
+    /// The deliberate exposure. The returned borrow belongs in an HTTP header,
+    /// a child process environment, or a request body — never in a log line, a
+    /// serializer, a database row, or anything a model observes.
+    pub fn expose(&self) -> &str {
+        &self.value
+    }
+
+    /// Non-secret identity, safe in logs and detection reports.
+    pub fn id(&self) -> &SecretId {
+        &self.id
     }
 }
 
@@ -353,19 +360,15 @@ enum Origin {
 /// funnels through it, and so does [`super::lease`] when it issues a lease, so
 /// "was this registered before it was returned?" has one answer instead of one
 /// per call site.
-///
-/// A refusal is returned rather than swallowed, so each caller decides what an
-/// unprotected credential means for it: most still use it and log the refusal
-/// ([`Unregistered::logged`]); a secret slot's supply refuses to store it.
 pub(super) fn register(
     source: &CredentialSource,
     declared: Declared,
     purpose: &str,
     value: String,
-) -> Result<SecretId, Unregistered> {
+) -> SecretId {
     let secret_id = source.secret_id();
     if declared == Declared::Configuration {
-        return Ok(secret_id);
+        return secret_id;
     }
     let scope = source.scope();
     debug_assert_eq!(
@@ -391,34 +394,15 @@ pub(super) fn register(
             // on scope exit would unregister while output carrying the value is
             // still in flight.
             guard.retain_for_process();
-            Ok(secret_id)
         }
-        Err(error) => Err(Unregistered {
-            id: secret_id,
-            error: error.to_string(),
-        }),
+        Err(error) => {
+            // Loud and non-secret. A refusal means observed output is NOT
+            // protected against this credential, which an operator needs to
+            // know.
+            log::warn!("credential {secret_id} not registered for scrubbing: {error}");
+        }
     }
-}
-
-/// A registration the registry refused (a value too short or too repetitive to
-/// scrub for safely): observed output is not protected against it.
-pub(super) struct Unregistered {
-    pub id: SecretId,
-    pub error: String,
-}
-
-impl Unregistered {
-    /// Log the refusal and carry on with the id, for a caller that uses the
-    /// credential whether or not it could be registered. Loud and non-secret,
-    /// because an operator needs to know observed output is not covered.
-    pub(super) fn logged(self) -> SecretId {
-        log::warn!(
-            "credential {} not registered for scrubbing: {}",
-            self.id,
-            self.error
-        );
-        self.id
-    }
+    secret_id
 }
 
 /// Read one MCP `${VAR}` from the OS keychain.
@@ -534,13 +518,6 @@ fn resolve_mcp_var(
     var: &str,
     purpose: &str,
 ) -> Result<Option<String>, String> {
-    // A slot reference resolves only through `slot`, under its grant; it never
-    // reaches an override, the keychain's MCP namespace or the environment.
-    if slot::parse_reference(var).is_some() {
-        return Err(format!(
-            "`${{{var}}}` is a secret slot and resolves only under its grant"
-        ));
-    }
     let resolved = match overrides.get(var).filter(|value| !value.is_empty()) {
         Some(value) => Some((value.clone(), Origin::Override)),
         None => cached_mcp_value(credential_key, var)
@@ -559,7 +536,7 @@ fn resolve_mcp_var(
         credential_key: credential_key.to_string(),
         var: var.to_string(),
     };
-    register(&source, declared, purpose, value.clone()).unwrap_or_else(Unregistered::logged);
+    register(&source, declared, purpose, value.clone());
     Ok(Some(value))
 }
 
@@ -571,11 +548,7 @@ fn resolve_mcp_var(
 ///
 /// `purpose` is audit metadata: it is recorded with the registration and is
 /// never security input.
-///
-/// A `${slot:<name>/<field>}` reference resolves through [`slot`] under the
-/// grant its supply minted, before anything else is read; a refused slot
-/// refuses the whole server and never falls back to the environment.
-pub async fn mcp_server(
+pub fn mcp_server(
     credential_key: &str,
     authored: &McpServerConfig,
     overrides: &HashMap<String, String>,
@@ -595,13 +568,8 @@ pub async fn mcp_server(
             );
         }
     }
-    let slots = slot::resolve_mcp(credential_key, authored, purpose).await?;
     let mut values = HashMap::new();
     for var in &referenced {
-        if let Some(value) = slots.get(var) {
-            values.insert(var.clone(), value.to_string());
-            continue;
-        }
         let value = resolve_mcp_var(credential_key, authored, overrides, var, purpose)
             .map_err(|cause| format!("Refusing MCP server `{credential_key}`: {cause}"))?;
         values.insert(var.clone(), value.unwrap_or_default());
@@ -620,8 +588,7 @@ pub fn mcp_secret_is_set(credential_key: &str, var: &str) -> Result<bool, String
         credential_key: credential_key.to_string(),
         var: var.to_string(),
     };
-    register(&source, Declared::Secret, "mcp secret status", value)
-        .unwrap_or_else(Unregistered::logged);
+    register(&source, Declared::Secret, "mcp secret status", value);
     Ok(true)
 }
 
@@ -630,18 +597,12 @@ pub fn mcp_secret_is_set(credential_key: &str, var: &str) -> Result<bool, String
 /// The readiness probe. It resolves through the same chain as connecting, so a
 /// server reported ready is a server whose credentials actually resolve — and a
 /// value materialized here is registered on the same terms as one materialized
-/// at connect. A `${slot:...}` reference is not a variable: its readiness is
-/// [`slot::mcp_readiness`].
+/// at connect.
 pub fn mcp_var_is_set(
     credential_key: &str,
     authored: &McpServerConfig,
     var: &str,
 ) -> Result<bool, String> {
-    if slot::parse_reference(var).is_some() {
-        return Err(format!(
-            "`${{{var}}}` is a slot reference, answered by slot readiness"
-        ));
-    }
     Ok(resolve_mcp_var(
         credential_key,
         authored,
@@ -678,9 +639,11 @@ pub async fn mcp_oauth_token(
     let source = CredentialSource::McpOAuth {
         credential_key: credential_key.to_string(),
     };
-    register(&source, Declared::Secret, purpose, value.clone())
-        .unwrap_or_else(Unregistered::logged);
-    Ok(Some(BrokeredSecret::registered(value, source.secret_id())))
+    register(&source, Declared::Secret, purpose, value.clone());
+    Ok(Some(BrokeredSecret {
+        value: Zeroizing::new(value),
+        id: source.secret_id(),
+    }))
 }
 
 /// A credential a pack declares, for that pack's provider to send.
@@ -704,9 +667,11 @@ pub fn pack_credential(
         credential: credential.to_string(),
         var: var.to_string(),
     };
-    register(&source, Declared::Secret, purpose, value.clone())
-        .unwrap_or_else(Unregistered::logged);
-    Ok(Some(BrokeredSecret::registered(value, source.secret_id())))
+    register(&source, Declared::Secret, purpose, value.clone());
+    Ok(Some(BrokeredSecret {
+        value: Zeroizing::new(value),
+        id: source.secret_id(),
+    }))
 }
 
 /// The access token of a pack's `oauth` credential, refreshed when the store
@@ -727,9 +692,11 @@ pub async fn pack_oauth_token(
         pack: pack.to_string(),
         credential: credential.to_string(),
     };
-    register(&source, Declared::Secret, purpose, value.clone())
-        .unwrap_or_else(Unregistered::logged);
-    Ok(Some(BrokeredSecret::registered(value, source.secret_id())))
+    register(&source, Declared::Secret, purpose, value.clone());
+    Ok(Some(BrokeredSecret {
+        value: Zeroizing::new(value),
+        id: source.secret_id(),
+    }))
 }
 
 /// What [`adopt_legacy_key`] did.
@@ -790,9 +757,11 @@ pub fn web_provider_key(
         provider: provider.to_string(),
         var: var.to_string(),
     };
-    register(&source, Declared::Secret, purpose, value.clone())
-        .unwrap_or_else(Unregistered::logged);
-    Ok(Some(BrokeredSecret::registered(value, source.secret_id())))
+    register(&source, Declared::Secret, purpose, value.clone());
+    Ok(Some(BrokeredSecret {
+        value: Zeroizing::new(value),
+        id: source.secret_id(),
+    }))
 }
 
 /// GitHub App authentication, performed by the broker rather than handed out.
@@ -985,42 +954,12 @@ pub mod github {
                 base_headers()
             };
             let url = current.as_str();
-            let sent = match method {
-                HttpMethod::Get => http.get(url, headers).await,
-                HttpMethod::Post => http.post(url, body.clone(), headers).await,
-                HttpMethod::Put => http.put(url, body.clone(), headers).await,
-                HttpMethod::Patch => http.patch(url, body.clone(), headers).await,
-                HttpMethod::Delete => http.delete(url, headers).await,
-            };
-            // The one place GitHub API calls are made, so the one place an
-            // unreachable forge is told apart from an answer. Any response,
-            // whatever its status, is GitHub answering. A transport failure is
-            // the forge being unreachable only for the network's own kinds; a
-            // TLS or proxy failure stays the error it is, for a person.
-            let response = match sent {
-                Ok(response) => {
-                    if credentialed {
-                        crate::github::reachability::note_answered();
-                    }
-                    response
-                }
-                Err(error) => {
-                    let unreachable = credentialed
-                        .then(|| {
-                            crate::github::reachability::ForgeUnreachable::from_kind(error.kind)
-                        })
-                        .flatten();
-                    return Err(match unreachable {
-                        Some(unreachable) => {
-                            // The raw chain can hold a URL; it is logged,
-                            // never put in a reply.
-                            log::warn!("GitHub request failed in transport: {}", error.detail);
-                            crate::github::reachability::note_unreachable(&unreachable);
-                            unreachable.sentence()
-                        }
-                        None => error.detail,
-                    });
-                }
+            let response = match method {
+                HttpMethod::Get => http.get(url, headers).await?,
+                HttpMethod::Post => http.post(url, body.clone(), headers).await?,
+                HttpMethod::Put => http.put(url, body.clone(), headers).await?,
+                HttpMethod::Patch => http.patch(url, body.clone(), headers).await?,
+                HttpMethod::Delete => http.delete(url, headers).await?,
             };
 
             let target = response.redirect_target().cloned();
@@ -1169,8 +1108,7 @@ pub mod github {
             super::Declared::Secret,
             "github app signing key",
             private_key.to_string(),
-        )
-        .unwrap_or_else(super::Unregistered::logged);
+        );
         app_authority_from_key(app_id, &private_key)
     }
 
@@ -1354,778 +1292,9 @@ pub mod github {
     }
 }
 
-/// Secret slots: credentials the operator supplied on a `secret_slot` card,
-/// usable only by the consumer the supply bound them to.
-///
-/// # Where a slot lives
-///
-/// In the sealed secret store, as one store slot at [`locator`]: family
-/// `operator`, the slot's scope, its name as the owner, and the fixed field
-/// [`STORE_FIELD`], with every field the card named sealed into its one value.
-/// The store mints the slot's reference and owns its only generation; the grant
-/// the supply minted binds that reference and that generation.
-///
-/// # The binding is checked at every use
-///
-/// A use reads the slot's metadata from the store first. A locked or unreadable
-/// store answers every caller with the store's own reason, before any grant is
-/// read, so that answer says nothing about grants. The use's facts are then
-/// built from the call site itself (which entry point is running and, for an
-/// MCP server, its configuration identity now; where the request is going; the
-/// generation the store holds) and [`crate::authorization::slot_use`] decides
-/// whether the standing grant the supply minted covers exactly that. Only an
-/// allowed use unseals, and only at the generation it was allowed for. Past the
-/// store's availability, a refused use returns one fixed sentence whatever the
-/// cause, so the refusal is no oracle; the journal records the real cause.
-///
-/// # Where the grant store comes from
-///
-/// Resolution happens in MCP expansion, which has no database in hand, so the
-/// runner installs its private database here once at start ([`install`]).
-/// Without it, every slot reference is refused rather than resolved.
-pub mod slot {
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, OnceLock};
-
-    use cairn_common::authorization::{
-        AuthorityAction, AuthorityMutation, AuthorityRequest, AuthorityScope, SlotConsumer, SlotUse,
-    };
-    use cairn_common::secret_slot::{HttpOrigin, SlotScope};
-    use cairn_db::storage::secret_slots;
-    use cairn_secret_store::{
-        Family, Locator, Provenance, SecretBackend, SecretRef, SlotKind, SlotMeta, SlotValue,
-        SlotWrite, Unavailable,
-    };
-    use zeroize::Zeroizing;
-
-    use super::{store, BrokeredSecret, CredentialSource, Declared};
-    use crate::config::mcp_servers::{McpServerConfig, NotReady};
-    use crate::storage::LocalDb;
-
-    static AUTHORITY: OnceLock<Arc<LocalDb>> = OnceLock::new();
-
-    /// How long [`register_stored`] waits for the store to open beside
-    /// startup before giving up on registering ahead of first use.
-    const STORE_OPEN_POLL: std::time::Duration = std::time::Duration::from_millis(500);
-
-    /// The field every slot's store locator names. A slot's own fields are
-    /// sealed together inside its one value, so the locator needs no field of
-    /// its own.
-    pub const STORE_FIELD: &str = "value";
-
-    /// Give the broker the database its slot grants live in. Called once at
-    /// runner start; a second call is ignored.
-    pub fn install(db: Arc<LocalDb>) {
-        let _ = AUTHORITY.set(db);
-    }
-
-    fn authority() -> Option<Arc<LocalDb>> {
-        AUTHORITY.get().cloned()
-    }
-
-    /// The one sentence every refused use returns, whatever its cause.
-    pub fn refusal(name: &str) -> String {
-        format!(
-            "This consumer cannot use secret slot {name}. File a secret_slot request naming this consumer and audience; the operator decides."
-        )
-    }
-
-    /// The answer when the store cannot answer at all: its own reason. Given
-    /// before any grant is read, so every caller gets the same one.
-    fn unavailable(name: &str, error: &Unavailable) -> String {
-        log::warn!("secret slot {name} refused: the secret store is unavailable: {error}");
-        unavailable_reason(name, error)
-    }
-
-    fn unavailable_reason(name: &str, error: &Unavailable) -> String {
-        format!("The secret store cannot answer for secret slot {name}: {error}")
-    }
-
-    /// Where a slot sits in the secret store. One slot per (scope, name), which
-    /// the `secret_slots` table's unique index matches.
-    pub fn locator(scope: &SlotScope, name: &str) -> Result<Locator, String> {
-        let scope = match scope {
-            SlotScope::Workspace => cairn_secret_store::Scope::Workspace,
-            SlotScope::Project { project_id } => {
-                cairn_secret_store::Scope::project(project_id.clone())
-                    .map_err(|error| error.to_string())?
-            }
-        };
-        Locator::new(Family::Operator, scope, name, STORE_FIELD).map_err(|error| error.to_string())
-    }
-
-    /// One `${slot:...}` reference in an MCP configuration.
-    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-    pub struct SlotReference {
-        pub project: bool,
-        pub name: String,
-        pub field: String,
-    }
-
-    /// Parse a `${VAR}` name as a slot reference: `slot:<name>/<field>` or
-    /// `slot:project/<name>/<field>`. `None` for a variable that is not one;
-    /// `Some(Err)` for one that is malformed.
-    pub fn parse_reference(var: &str) -> Option<Result<SlotReference, String>> {
-        let rest = var.strip_prefix("slot:")?;
-        let (project, rest) = match rest.strip_prefix("project/") {
-            Some(rest) => (true, rest),
-            None => (false, rest),
-        };
-        Some(match rest.split_once('/') {
-            Some((name, field))
-                if cairn_common::secret_slot::valid_slot_name(name)
-                    && cairn_common::secret_slot::valid_field_name(field) =>
-            {
-                Ok(SlotReference {
-                    project,
-                    name: name.to_string(),
-                    field: field.to_string(),
-                })
-            }
-            _ => Err(format!(
-                "`${{{var}}}` is not a slot reference: use ${{slot:<name>/<field>}} or ${{slot:project/<name>/<field>}}"
-            )),
-        })
-    }
-
-    /// The consumer an MCP server is when it uses a slot: its credential key
-    /// and the identity of its authored configuration. The identity hashes the
-    /// `${slot:...}` text as written, so rotation never changes it, while any
-    /// edit to the server does.
-    pub fn mcp_consumer(credential_key: &str, authored: &McpServerConfig) -> SlotConsumer {
-        SlotConsumer::McpServer {
-            canonical_name: credential_key.to_string(),
-            fingerprint: cairn_packs::server_config::fingerprint_mcp_config(
-                crate::authorization::WORKSPACE_ID,
-                None,
-                credential_key,
-                "use",
-                Some(authored),
-            ),
-        }
-    }
-
-    /// Where an MCP server sends what it is given: a remote server's URL
-    /// origin, or no audience for a local process.
-    pub fn mcp_audience(authored: &McpServerConfig) -> Result<Option<HttpOrigin>, String> {
-        if authored.transport == "stdio" {
-            return Ok(None);
-        }
-        let url = authored
-            .url
-            .as_deref()
-            .ok_or("a remote MCP server names no URL")?;
-        HttpOrigin::of_url(url).map(Some)
-    }
-
-    /// A slot's resolved fields, each registered before it was returned.
-    pub struct SlotValues {
-        values: BTreeMap<String, BrokeredSecret>,
-    }
-
-    impl SlotValues {
-        pub fn field(&self, field: &str) -> Option<&BrokeredSecret> {
-            self.values.get(field)
-        }
-    }
-
-    fn source(scope: &SlotScope, name: &str, field: &str) -> CredentialSource {
-        CredentialSource::SecretSlot {
-            scope: scope.key(),
-            name: name.to_string(),
-            field: field.to_string(),
-        }
-    }
-
-    /// Register a value the operator is supplying, before it is stored. A
-    /// value the registry refuses is refused here, so it is never stored
-    /// unprotected.
-    pub(crate) fn register_supplied(
-        scope: &SlotScope,
-        name: &str,
-        field: &str,
-        value: &str,
-    ) -> Result<(), String> {
-        super::register(
-            &source(scope, name, field),
-            Declared::Secret,
-            "secret_slot supply",
-            value.to_string(),
-        )
-        .map(|_| ())
-        .map_err(|refused| refused.error)
-    }
-
-    /// Store a slot's fields in one write. The store creates the slot (a fresh
-    /// reference at generation 1) or rotates it (the same reference, the next
-    /// generation); the metadata it returns carries both. A locked or
-    /// unavailable store refuses with its own reason.
-    pub(crate) fn store_fields(
-        scope: &SlotScope,
-        name: &str,
-        label: &str,
-        audience: Option<&HttpOrigin>,
-        provenance: Provenance,
-        fields: &[(String, Zeroizing<String>)],
-    ) -> Result<SlotMeta, String> {
-        // Another card for this slot now replaces a stored value.
-        crate::operator_requests::republish::signal(
-            crate::operator_requests::republish::FactsInput::SecretSlots,
-        );
-        let value = fields
-            .iter()
-            .fold(SlotValue::empty(), |value, (field, text)| {
-                value.with(field.clone(), text.clone())
-            });
-        let write = SlotWrite {
-            locator: locator(scope, name)?,
-            kind: SlotKind::Secret,
-            label: label.to_string(),
-            provenance,
-            audience: audience.map(ToString::to_string),
-            value,
-        };
-        store::put_fields(&|field| source(scope, name, field), write, &[])
-            .map_err(|error| error.to_string())
-    }
-
-    /// A slot's metadata, from the store alone: no plaintext, no grant. `None`
-    /// when the store holds no slot at its locator.
-    pub(crate) fn stored(scope: &SlotScope, name: &str) -> Result<Option<SlotMeta>, String> {
-        store::lookup(&locator(scope, name)?).map_err(|error| error.to_string())
-    }
-
-    /// Resolve `fields` of the slot `name` in `scope` for `consumer`, sending
-    /// to `audience`. Refused unless the slot's standing grant binds exactly
-    /// this consumer, audience and the generation the store holds now.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn resolve(
-        db: &Arc<LocalDb>,
-        scope: &SlotScope,
-        name: &str,
-        fields: &[String],
-        consumer: SlotConsumer,
-        audience: Option<HttpOrigin>,
-        run_id: Option<&str>,
-        purpose: &str,
-    ) -> Result<SlotValues, String> {
-        let backend = store::backend().map_err(|error| unavailable(name, &error))?;
-        resolve_in(
-            &*backend, db, scope, name, fields, consumer, audience, run_id, purpose,
-        )
-        .await
-    }
-
-    /// Which consumer and audience [`admit`] asks about.
-    pub(crate) enum Bound {
-        /// This consumer, sending to this audience: a use, or a probe of one.
-        To {
-            consumer: SlotConsumer,
-            audience: Option<HttpOrigin>,
-        },
-        /// Whatever the slot's last supply bound: whether the slot is filled.
-        Recorded,
-    }
-
-    /// Whether [`admit`] is answering an actual use, which is journaled, or a
-    /// probe that uses nothing.
-    #[derive(Clone, Copy)]
-    pub(crate) enum Asking<'a> {
-        Probe,
-        Use { run_id: Option<&'a str> },
-    }
-
-    /// Why [`admit`] did not admit.
-    #[derive(Debug, PartialEq, Eq)]
-    pub(crate) enum Refused {
-        /// The store could not answer: its own reason, the same for every
-        /// caller, given before any grant is read.
-        Unavailable(String),
-        /// The store holds no slot at its locator.
-        Absent,
-        /// The store holds it and this consumer may not use it: the one
-        /// [`refusal`] sentence, never which check failed.
-        Denied(String),
-    }
-
-    /// A slot admitted for a consumer: the store's metadata for the generation
-    /// the grant binds, the slot's row, and the binding admitted.
-    pub(crate) struct Admitted {
-        pub meta: SlotMeta,
-        pub row: secret_slots::SecretSlotRow,
-        pub consumer: SlotConsumer,
-        pub audience: Option<HttpOrigin>,
-    }
-
-    /// The one definition of "this consumer may use this slot", shared by the
-    /// use path, readiness and the card's "filled" fact. In order: the
-    /// store's metadata (a store that cannot answer answers alike for every
-    /// caller), the slot's row and the reference it records, the fields, and
-    /// a live standing grant binding exactly this consumer, audience and the
-    /// generation the store holds now. It reads metadata only and never
-    /// unseals.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn admit(
-        backend: &dyn SecretBackend,
-        db: &Arc<LocalDb>,
-        scope: &SlotScope,
-        name: &str,
-        fields: &[String],
-        bound: Bound,
-        asking: Asking<'_>,
-        purpose: &str,
-    ) -> Result<Admitted, Refused> {
-        let deny = |cause: String| {
-            match asking {
-                Asking::Use { .. } => {
-                    log::warn!("secret slot {name} refused for {purpose}: {cause}")
-                }
-                Asking::Probe => {
-                    log::debug!("secret slot {name} not admitted for {purpose}: {cause}")
-                }
-            }
-            Refused::Denied(refusal(name))
-        };
-        let locator = locator(scope, name).map_err(deny)?;
-        let meta = backend
-            .lookup(&locator)
-            .map_err(|error| {
-                Refused::Unavailable(match asking {
-                    Asking::Use { .. } => unavailable(name, &error),
-                    Asking::Probe => unavailable_reason(name, &error),
-                })
-            })?
-            .ok_or(Refused::Absent)?;
-        let row = secret_slots::get_slot(db, crate::authorization::WORKSPACE_ID, scope, name)
-            .await
-            .map_err(|e| deny(format!("slot row unreadable: {e}")))?
-            .ok_or_else(|| deny("never supplied".into()))?;
-        // A supply that wrote the store but died before its transaction leaves
-        // the store ahead of every grant, so the slot is refused until it is
-        // supplied again.
-        if meta.slot_ref.as_str() != row.slot_ref {
-            return Err(deny(
-                "the store holds no slot under the supplied reference".into(),
-            ));
-        }
-        for field in fields {
-            if !row.fields.iter().any(|known| known.name == *field) {
-                return Err(deny(format!("no field {field}")));
-            }
-        }
-        let (consumer, audience) = match bound {
-            Bound::To { consumer, audience } => (consumer, audience),
-            Bound::Recorded => recorded_binding(db, &row.grant_id).await.map_err(deny)?,
-        };
-        let request = AuthorityRequest::new(
-            AuthorityScope::new(
-                cairn_common::authorization::AuthorityPlace::SecretSlot {
-                    workspace_id: crate::authorization::WORKSPACE_ID.to_string(),
-                    slot_ref: row.slot_ref.clone(),
-                    scope: scope.key(),
-                    name: name.to_string(),
-                },
-                AuthorityAction::Run,
-            ),
-            AuthorityMutation::Update,
-            format!("use secret slot {name} ({purpose})"),
-        )
-        .with_slot_use(SlotUse {
-            consumer: consumer.clone(),
-            audience: audience.clone(),
-            generation: meta.generation,
-        });
-        let decision = match asking {
-            Asking::Use { run_id } => crate::authorization::slot_use(db, &request, run_id).await,
-            Asking::Probe => crate::authorization::slot_grant(db, &request).await,
-        }
-        .map_err(deny)?;
-        if !decision.is_allowed() {
-            return Err(deny(
-                "no grant binds this consumer, audience and generation".into(),
-            ));
-        }
-        Ok(Admitted {
-            meta,
-            row,
-            consumer,
-            audience,
-        })
-    }
-
-    /// The consumer and audience the grant a slot's last supply minted binds.
-    async fn recorded_binding(
-        db: &LocalDb,
-        grant_id: &str,
-    ) -> Result<(SlotConsumer, Option<HttpOrigin>), String> {
-        crate::authorization::get_grant(db, grant_id)
-            .await?
-            .ok_or("the slot's grant is gone")?
-            .constraints
-            .constraints
-            .into_iter()
-            .find_map(|constraint| match constraint {
-                cairn_common::authorization::AuthorityConstraint::SlotBinding {
-                    consumer,
-                    audience,
-                    ..
-                } => Some((consumer, audience)),
-                _ => None,
-            })
-            .ok_or_else(|| "the slot's grant binds no consumer".to_string())
-    }
-
-    /// The slot `name` in `scope` as its last supply bound it, when that
-    /// binding is admitted now. `Err` only when the store cannot answer.
-    pub(crate) async fn filled(
-        db: &Arc<LocalDb>,
-        scope: &SlotScope,
-        name: &str,
-    ) -> Result<Option<Admitted>, String> {
-        let backend = store::backend().map_err(|error| unavailable_reason(name, &error))?;
-        match admit(
-            &*backend,
-            db,
-            scope,
-            name,
-            &[],
-            Bound::Recorded,
-            Asking::Probe,
-            "slot presence",
-        )
-        .await
-        {
-            Ok(admitted) => Ok(Some(admitted)),
-            Err(Refused::Unavailable(reason)) => Err(reason),
-            Err(Refused::Absent | Refused::Denied(_)) => Ok(None),
-        }
-    }
-
-    /// [`resolve`] against a given store: [`admit`], journaled, and only then
-    /// the unseal, refused if the slot has moved past the generation
-    /// authorized.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn resolve_in(
-        backend: &dyn SecretBackend,
-        db: &Arc<LocalDb>,
-        scope: &SlotScope,
-        name: &str,
-        fields: &[String],
-        consumer: SlotConsumer,
-        audience: Option<HttpOrigin>,
-        run_id: Option<&str>,
-        purpose: &str,
-    ) -> Result<SlotValues, String> {
-        let refuse = |cause: String| {
-            log::warn!("secret slot {name} refused for {purpose}: {cause}");
-            refusal(name)
-        };
-        let Admitted { meta, .. } = admit(
-            backend,
-            db,
-            scope,
-            name,
-            fields,
-            Bound::To { consumer, audience },
-            Asking::Use { run_id },
-            purpose,
-        )
-        .await
-        .map_err(|refused| match refused {
-            Refused::Unavailable(reason) | Refused::Denied(reason) => reason,
-            Refused::Absent => refuse("the store holds no slot".into()),
-        })?;
-        let wanted: Vec<&str> = fields.iter().map(String::as_str).collect();
-        // Only an admitted caller reaches the unseal, so a store failure here
-        // (a value that needs entering again) may carry the store's reason.
-        match store::resolve_with(
-            backend,
-            &meta.slot_ref,
-            &wanted,
-            Some(meta.generation),
-            &|field| source(scope, name, field),
-            purpose,
-        )
-        .map_err(|error| unavailable(name, &error))?
-        {
-            store::SlotFields::Absent => Err(refuse("the slot left the store".into())),
-            store::SlotFields::Moved { generation } => Err(refuse(format!(
-                "rotated to generation {generation} after generation {} was authorized",
-                meta.generation
-            ))),
-            store::SlotFields::Resolved { mut values, .. } => {
-                let mut resolved = BTreeMap::new();
-                for field in fields {
-                    let value = values
-                        .remove(field.as_str())
-                        .ok_or_else(|| refuse(format!("field {field} is absent")))?;
-                    resolved.insert(field.clone(), value);
-                }
-                Ok(SlotValues { values: resolved })
-            }
-        }
-    }
-
-    /// The project a project-scoped MCP server's credential key names, by its
-    /// repository path.
-    async fn project_of(db: &LocalDb, credential_key: &str) -> Result<String, String> {
-        let path = credential_key
-            .strip_prefix("project/")
-            .and_then(|rest| rest.rsplit_once('/'))
-            .map(|(path, _)| path.to_string())
-            .ok_or("a project slot is referenced only by a project MCP server")?;
-        db.query_opt(
-            "SELECT id FROM projects WHERE repo_path=?1 LIMIT 1".to_string(),
-            (path,),
-            |row| crate::storage::RowExt::text(row, 0),
-        )
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "the project of this MCP server is not known".to_string())
-    }
-
-    /// One slot an MCP configuration references, placed: its scope and name,
-    /// the audience the server sends to, and each `(variable, field)` naming
-    /// one of its fields.
-    struct McpSlot {
-        scope: SlotScope,
-        name: String,
-        audience: Option<HttpOrigin>,
-        vars: Vec<(String, String)>,
-    }
-
-    impl McpSlot {
-        fn fields(&self) -> Vec<String> {
-            self.vars.iter().map(|(_, field)| field.clone()).collect()
-        }
-    }
-
-    /// Every slot an MCP configuration references, placed for its use, with
-    /// the grant store they are checked against. `None` when it references
-    /// none, so a configuration without slots never reaches the grant store.
-    /// `Err` is the slot (or the malformed reference) and the refusal a use of
-    /// them gets before any slot is read.
-    async fn mcp_slots(
-        db: Option<&Arc<LocalDb>>,
-        credential_key: &str,
-        authored: &McpServerConfig,
-    ) -> Result<Option<(Arc<LocalDb>, Vec<McpSlot>)>, (String, String)> {
-        let mut wanted: BTreeMap<(bool, String), Vec<(String, String)>> = BTreeMap::new();
-        for var in authored.referenced_vars() {
-            if let Some(reference) = parse_reference(&var) {
-                let reference = reference.map_err(|error| (var.clone(), error))?;
-                wanted
-                    .entry((reference.project, reference.name.clone()))
-                    .or_default()
-                    .push((var.clone(), reference.field));
-            }
-        }
-        if wanted.is_empty() {
-            return Ok(None);
-        }
-        let Some(db) = db else {
-            let (_, name) = wanted.keys().next().expect("nonempty");
-            log::warn!("secret slot {name} refused: the broker has no grant store");
-            return Err((name.clone(), refusal(name)));
-        };
-        let mut slots = Vec::with_capacity(wanted.len());
-        for ((project, name), vars) in wanted {
-            let refuse = |cause: String| {
-                log::warn!("secret slot {name} refused: {cause}");
-                (name.clone(), refusal(&name))
-            };
-            let audience = mcp_audience(authored).map_err(refuse)?;
-            let scope = if project {
-                SlotScope::Project {
-                    project_id: project_of(db, credential_key).await.map_err(refuse)?,
-                }
-            } else {
-                SlotScope::Workspace
-            };
-            slots.push(McpSlot {
-                scope,
-                name,
-                audience,
-                vars,
-            });
-        }
-        Ok(Some((db.clone(), slots)))
-    }
-
-    /// Resolve every `${slot:...}` an MCP configuration references, by its
-    /// variable name. Empty when it references none.
-    pub(super) async fn resolve_mcp(
-        credential_key: &str,
-        authored: &McpServerConfig,
-        purpose: &str,
-    ) -> Result<std::collections::HashMap<String, Zeroizing<String>>, String> {
-        let mut out = std::collections::HashMap::new();
-        let Some((db, slots)) = mcp_slots(authority().as_ref(), credential_key, authored)
-            .await
-            .map_err(|(_, refusal)| refusal)?
-        else {
-            return Ok(out);
-        };
-        let consumer = mcp_consumer(credential_key, authored);
-        for slot in slots {
-            let values = resolve(
-                &db,
-                &slot.scope,
-                &slot.name,
-                &slot.fields(),
-                consumer.clone(),
-                slot.audience,
-                None,
-                purpose,
-            )
-            .await?;
-            for (var, field) in slot.vars {
-                let secret = values.field(&field).ok_or_else(|| refusal(&slot.name))?;
-                out.insert(var, Zeroizing::new(secret.expose().to_string()));
-            }
-        }
-        Ok(out)
-    }
-
-    /// What an MCP server's slot references mean for its readiness: the
-    /// variables of slots the store does not hold (missing, like any unset
-    /// variable), or why it cannot connect: the store's own reason when the
-    /// store cannot answer, else the one refusal sentence for a slot it holds
-    /// that [`admit`] refuses this server. It asks exactly what the connect
-    /// will, through the same rule, and never unseals.
-    ///
-    /// Synchronous because readiness is: it crosses the one sync-to-async
-    /// database bridge and reads the slot's row and grants fresh on every
-    /// call. Nothing is cached, so a revoked grant or a replaced slot is seen
-    /// by the next reading.
-    pub fn mcp_readiness(
-        credential_key: &str,
-        authored: &McpServerConfig,
-    ) -> Result<Vec<String>, NotReady> {
-        readiness_in(store::backend(), authority(), credential_key, authored)
-    }
-
-    /// [`mcp_readiness`] against a given store and grant store.
-    pub(crate) fn readiness_in(
-        backend: Result<Arc<dyn SecretBackend>, Unavailable>,
-        db: Option<Arc<LocalDb>>,
-        credential_key: &str,
-        authored: &McpServerConfig,
-    ) -> Result<Vec<String>, NotReady> {
-        if !authored
-            .referenced_vars()
-            .iter()
-            .any(|var| parse_reference(var).is_some())
-        {
-            return Ok(Vec::new());
-        }
-        crate::storage::run_db_blocking(move || async move {
-            Ok(mcp_readiness_async(backend, db.as_ref(), credential_key, authored).await)
-        })
-        .unwrap_or_else(|error| Err(NotReady::CredentialUnavailable { error }))
-    }
-
-    async fn mcp_readiness_async(
-        backend: Result<Arc<dyn SecretBackend>, Unavailable>,
-        db: Option<&Arc<LocalDb>>,
-        credential_key: &str,
-        authored: &McpServerConfig,
-    ) -> Result<Vec<String>, NotReady> {
-        let Some((db, slots)) = mcp_slots(db, credential_key, authored)
-            .await
-            .map_err(|(slot, error)| NotReady::SlotRefused { slot, error })?
-        else {
-            return Ok(Vec::new());
-        };
-        let consumer = mcp_consumer(credential_key, authored);
-        let mut missing = Vec::new();
-        for slot in slots {
-            let backend = backend
-                .as_ref()
-                .map_err(|error| NotReady::CredentialUnavailable {
-                    error: unavailable_reason(&slot.name, error),
-                })?;
-            match admit(
-                &**backend,
-                &db,
-                &slot.scope,
-                &slot.name,
-                &slot.fields(),
-                Bound::To {
-                    consumer: consumer.clone(),
-                    audience: slot.audience.clone(),
-                },
-                Asking::Probe,
-                "mcp readiness probe",
-            )
-            .await
-            {
-                Ok(_) => {}
-                Err(Refused::Absent) => missing.extend(slot.vars.into_iter().map(|(var, _)| var)),
-                Err(Refused::Unavailable(error)) => {
-                    return Err(NotReady::CredentialUnavailable { error })
-                }
-                Err(Refused::Denied(error)) => {
-                    return Err(NotReady::SlotRefused {
-                        slot: slot.name,
-                        error,
-                    })
-                }
-            }
-        }
-        Ok(missing)
-    }
-
-    /// Register every stored slot's values, so output that echoes one is
-    /// scrubbed before any consumer has used it in this process. Registration
-    /// is not use: no grant is consulted and nothing is returned. The store
-    /// opens beside startup, so this waits for it (the caller bounds the wait).
-    pub async fn register_stored(db: &LocalDb) -> usize {
-        let rows = match secret_slots::list_slots(db, crate::authorization::WORKSPACE_ID).await {
-            Ok(rows) => rows,
-            Err(error) => {
-                log::warn!("stored secret slots could not be listed for scrubbing: {error}");
-                return 0;
-            }
-        };
-        if rows.is_empty() {
-            return 0;
-        }
-        let backend = loop {
-            match store::backend() {
-                Ok(backend) => break backend,
-                Err(_) => tokio::time::sleep(STORE_OPEN_POLL).await,
-            }
-        };
-        let mut registered = 0;
-        for row in rows {
-            let Ok(slot) = SecretRef::parse(&row.slot_ref) else {
-                log::warn!("secret slot {} has an unreadable reference", row.name);
-                continue;
-            };
-            let fields: Vec<&str> = row.fields.iter().map(|field| field.name.as_str()).collect();
-            match store::resolve_with(
-                &*backend,
-                &slot,
-                &fields,
-                None,
-                &|field| source(&row.scope, &row.name, field),
-                "startup registration",
-            ) {
-                Ok(store::SlotFields::Resolved { values, .. }) => registered += values.len(),
-                Ok(_) => {}
-                Err(error) => {
-                    log::warn!("secret slot {} unreadable for scrubbing: {error}", row.name)
-                }
-            }
-        }
-        registered
-    }
-}
-
 /// This desktop's own account credentials.
 pub mod account {
-    use super::{register, CredentialSource, Declared, Unregistered};
+    use super::{register, CredentialSource, Declared};
 
     /// Register this device's account credential.
     ///
@@ -2141,8 +1310,7 @@ pub mod account {
             Declared::Secret,
             "cairn account device credential",
             value.to_string(),
-        )
-        .unwrap_or_else(Unregistered::logged);
+        );
     }
 }
 
@@ -2254,375 +1422,7 @@ pub mod backend {
             Declared::Secret,
             "agent process credential (unleased injection)",
             value.to_string(),
-        )
-        .unwrap_or_else(super::Unregistered::logged);
-    }
-}
-
-/// The secret store, brokered.
-///
-/// Metadata (`presence`, `lookup`, group generations) needs no plaintext and
-/// registers nothing. A value leaves the store only through [`resolve`], which
-/// unseals with this process's one [`BrokerKey`] and registers what it unseals
-/// before returning it. [`put`] registers an incoming secret before sealing
-/// it, so a value is a scrub target from the moment Cairn holds it.
-///
-/// Nothing here is reachable from an agent's tool call: the writers are
-/// desktop mutation routes, Cairn's own minting and refresh code, and the
-/// migrator. A structural test keeps `store::put` out of tool dispatch.
-pub mod store {
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, OnceLock};
-
-    use cairn_secret_store::{
-        BrokerKey, Locator, Presence, Provenance, SecretBackend, SecretRef, SlotKind, SlotMeta,
-        SlotValue, SlotWrite, StoreError, Unavailable,
-    };
-
-    use super::{register, CredentialSource, Declared, Unregistered};
-    use crate::security::BrokeredSecret;
-
-    /// This process's capability to unseal. The only construction in the
-    /// workspace; see `cairn_secret_store::BrokerKey`.
-    fn broker_key() -> &'static BrokerKey {
-        static KEY: OnceLock<BrokerKey> = OnceLock::new();
-        KEY.get_or_init(BrokerKey::new)
-    }
-
-    pub(super) fn backend() -> Result<Arc<dyn SecretBackend>, Unavailable> {
-        crate::security::secret_store::backend()
-            .ok_or_else(|| Unavailable::new("the secret store has not been opened yet"))
-    }
-
-    fn declared(kind: SlotKind) -> Declared {
-        match kind {
-            SlotKind::Secret => Declared::Secret,
-            SlotKind::Configuration => Declared::Configuration,
-        }
-    }
-
-    pub fn presence(locator: &Locator) -> Result<Presence, Unavailable> {
-        backend()?.presence(locator)
-    }
-
-    pub fn lookup(locator: &Locator) -> Result<Option<SlotMeta>, Unavailable> {
-        backend()?.lookup(locator)
-    }
-
-    pub fn group_generation(group: &str) -> Result<u64, Unavailable> {
-        backend()?.group_generation(group)
-    }
-
-    /// Create or rotate a slot, bumping each named witness group in the same
-    /// write. `source` names the credential for registration.
-    pub fn put(
-        source: &CredentialSource,
-        write: SlotWrite,
-        groups: &[&str],
-    ) -> Result<SlotMeta, StoreError> {
-        put_fields(&|_| source.clone(), write, groups)
-    }
-
-    /// [`put`] for a slot whose fields are separate credentials: each field
-    /// registers under `source_of(field)` before it is sealed.
-    pub fn put_fields(
-        source_of: &dyn Fn(&str) -> CredentialSource,
-        write: SlotWrite,
-        groups: &[&str],
-    ) -> Result<SlotMeta, StoreError> {
-        put_with(&*backend()?, source_of, write, groups)
-    }
-
-    pub fn delete(locator: &Locator, groups: &[&str]) -> Result<bool, StoreError> {
-        backend()?.delete(locator, groups)
-    }
-
-    /// What a read of a slot's fields found.
-    pub enum SlotFields {
-        /// No slot has this reference.
-        Absent,
-        /// The slot holds another generation than the one asked for. Nothing
-        /// was registered or returned.
-        Moved { generation: u64 },
-        /// The requested fields the slot holds, each registered, with the
-        /// generation they belong to.
-        Resolved {
-            generation: u64,
-            values: BTreeMap<String, BrokeredSecret>,
-        },
-    }
-
-    /// One field of a slot, registered under `source` before it is returned.
-    /// An unavailable store is an error, never an absent value.
-    pub fn resolve(
-        source: &CredentialSource,
-        slot: &SecretRef,
-        field: &str,
-        purpose: &str,
-    ) -> Result<Option<BrokeredSecret>, Unavailable> {
-        resolve_one(&*backend()?, source, slot, field, purpose)
-    }
-
-    /// Several fields of one slot from a single unseal, so every value belongs
-    /// to the one generation returned. Each registers under `source_of(field)`
-    /// before anything is returned. With `generation`, a slot at any other
-    /// generation is [`SlotFields::Moved`] and nothing is registered.
-    pub fn resolve_fields(
-        slot: &SecretRef,
-        fields: &[&str],
-        generation: Option<u64>,
-        source_of: &dyn Fn(&str) -> CredentialSource,
-        purpose: &str,
-    ) -> Result<SlotFields, Unavailable> {
-        resolve_with(&*backend()?, slot, fields, generation, source_of, purpose)
-    }
-
-    fn put_with(
-        backend: &dyn SecretBackend,
-        source_of: &dyn Fn(&str) -> CredentialSource,
-        write: SlotWrite,
-        groups: &[&str],
-    ) -> Result<SlotMeta, StoreError> {
-        let declared = declared(write.kind);
-        for name in write.value.field_names() {
-            if let Some(value) = write.value.field(name) {
-                register(
-                    &source_of(name),
-                    declared,
-                    "secret store write",
-                    value.to_string(),
-                )
-                .unwrap_or_else(Unregistered::logged);
-            }
-        }
-        backend.put(write, groups)
-    }
-
-    fn resolve_one(
-        backend: &dyn SecretBackend,
-        source: &CredentialSource,
-        slot: &SecretRef,
-        field: &str,
-        purpose: &str,
-    ) -> Result<Option<BrokeredSecret>, Unavailable> {
-        Ok(
-            match resolve_with(backend, slot, &[field], None, &|_| source.clone(), purpose)? {
-                SlotFields::Resolved { mut values, .. } => values.remove(field),
-                SlotFields::Absent | SlotFields::Moved { .. } => None,
-            },
-        )
-    }
-
-    /// The one unseal-and-register path: every plaintext the store gives up
-    /// passes through here.
-    pub(super) fn resolve_with(
-        backend: &dyn SecretBackend,
-        slot: &SecretRef,
-        fields: &[&str],
-        generation: Option<u64>,
-        source_of: &dyn Fn(&str) -> CredentialSource,
-        purpose: &str,
-    ) -> Result<SlotFields, Unavailable> {
-        let Some(unsealed) = backend.unseal_slot(broker_key(), slot)? else {
-            return Ok(SlotFields::Absent);
-        };
-        let held = unsealed.meta.generation;
-        if generation.is_some_and(|wanted| wanted != held) {
-            return Ok(SlotFields::Moved { generation: held });
-        }
-        let declared = declared(unsealed.meta.kind);
-        let mut values = BTreeMap::new();
-        for field in fields {
-            let Some(value) = unsealed.value.field(field) else {
-                continue;
-            };
-            let id = register(&source_of(field), declared, purpose, value.to_string())
-                .unwrap_or_else(Unregistered::logged);
-            values.insert(
-                field.to_string(),
-                BrokeredSecret::registered(value.to_string(), id),
-            );
-        }
-        Ok(SlotFields::Resolved {
-            generation: held,
-            values,
-        })
-    }
-
-    /// The broker as the provider-account resolver for the crates below
-    /// `cairn-core`. Installed at startup by `security::secret_store::start`.
-    pub struct BrokerAccountSecrets;
-
-    impl cairn_models::accounts::AccountSecrets for BrokerAccountSecrets {
-        fn resolve(
-            &self,
-            slot: &SecretRef,
-            field: &str,
-            provider: &str,
-            account_id: &str,
-            purpose: &str,
-        ) -> Result<Option<BrokeredSecret>, Unavailable> {
-            let source = CredentialSource::ModelBackend {
-                provider: provider.to_string(),
-                account_id: account_id.to_string(),
-            };
-            resolve(&source, slot, field, purpose)
-        }
-
-        fn put(
-            &self,
-            provider: &str,
-            locator: Locator,
-            label: String,
-            value: SlotValue,
-            provenance: Provenance,
-        ) -> Result<SlotMeta, StoreError> {
-            let source = CredentialSource::ModelBackend {
-                provider: provider.to_string(),
-                account_id: locator.owner.clone(),
-            };
-            let write = SlotWrite {
-                locator,
-                kind: SlotKind::Secret,
-                label,
-                provenance,
-                audience: None,
-                value,
-            };
-            put(&source, write, &[])
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use std::time::Duration;
-
-        use cairn_common::identity::PrincipalRef;
-        use cairn_secret_store::custody::MemoryCustody;
-        use cairn_secret_store::{Dek, Family, Scope, SealedFileStore, Via};
-        use zeroize::Zeroizing;
-
-        use super::*;
-        use crate::security::registry;
-
-        fn is_registered(id: &str) -> bool {
-            registry()
-                .metadata()
-                .iter()
-                .any(|entry| entry.id.as_str() == id)
-        }
-
-        fn source(account: &str) -> CredentialSource {
-            CredentialSource::ModelBackend {
-                provider: "anthropic".into(),
-                account_id: account.into(),
-            }
-        }
-
-        fn write(account: &str, value: &str, kind: SlotKind) -> SlotWrite {
-            let machine = PrincipalRef::Machine {
-                device_id: "dev_test".into(),
-            };
-            SlotWrite {
-                locator: Locator::new(Family::Provider, Scope::Workspace, account, "apiKey")
-                    .unwrap(),
-                kind,
-                label: "API key".into(),
-                provenance: Provenance {
-                    requester: None,
-                    supplier: Some(machine.clone()),
-                    supplier_appearance: None,
-                    writer: machine,
-                    supplied_at: 0,
-                    via: Via::Settings,
-                },
-                audience: None,
-                value: SlotValue::single("apiKey", Zeroizing::new(value.to_string())),
-            }
-        }
-
-        #[test]
-        fn a_stored_secret_is_registered_on_write_and_on_resolve() {
-            let home = tempfile::tempdir().unwrap();
-            let store = SealedFileStore::open(
-                home.path(),
-                Arc::new(MemoryCustody::new()),
-                Duration::from_secs(10),
-            );
-            let account = "acct-broker-store-write";
-            let meta = put_with(
-                &store,
-                &|_| source(account),
-                write(account, "sk-ant-broker-store-9Qw2Er7Ty4", SlotKind::Secret),
-                &[],
-            )
-            .unwrap();
-            let id = format!("model-backend:anthropic:{account}");
-            assert!(is_registered(&id), "registered before it was sealed");
-
-            let resolved = resolve_one(&store, &source(account), &meta.slot_ref, "apiKey", "test")
-                .unwrap()
-                .unwrap();
-            assert_eq!(resolved.expose(), "sk-ant-broker-store-9Qw2Er7Ty4");
-            assert_eq!(resolved.id().as_str(), id);
-            assert!(
-                resolve_one(&store, &source(account), &meta.slot_ref, "other", "test")
-                    .unwrap()
-                    .is_none()
-            );
-        }
-
-        #[test]
-        fn configuration_slots_resolve_without_registering() {
-            let home = tempfile::tempdir().unwrap();
-            let store = SealedFileStore::open(
-                home.path(),
-                Arc::new(MemoryCustody::new()),
-                Duration::from_secs(10),
-            );
-            let account = "acct-broker-store-config";
-            let meta = put_with(
-                &store,
-                &|_| source(account),
-                write(
-                    account,
-                    "/Users/someone/Applications/tool",
-                    SlotKind::Configuration,
-                ),
-                &[],
-            )
-            .unwrap();
-            let resolved = resolve_one(&store, &source(account), &meta.slot_ref, "apiKey", "test")
-                .unwrap()
-                .unwrap();
-            assert_eq!(resolved.expose(), "/Users/someone/Applications/tool");
-            assert!(!is_registered(&format!(
-                "model-backend:anthropic:{account}"
-            )));
-        }
-
-        #[test]
-        fn a_locked_store_refuses_and_registers_nothing() {
-            let home = tempfile::tempdir().unwrap();
-            let custody = Arc::new(MemoryCustody::holding(Dek::generate()));
-            custody.stall();
-            let store =
-                SealedFileStore::open(home.path(), custody.clone(), Duration::from_millis(50));
-            let account = "acct-broker-store-locked";
-            let slot =
-                SecretRef::parse("secret-store/sl_0123456789abcdef0123456789abcdef").unwrap();
-            assert!(resolve_one(&store, &source(account), &slot, "apiKey", "test").is_err());
-            assert!(matches!(
-                put_with(
-                    &store,
-                    &|_| source(account),
-                    write(account, "sk-ant-never-stored-3Fg6Hj8Kl1", SlotKind::Secret),
-                    &[]
-                ),
-                Err(StoreError::Unavailable(_))
-            ));
-            custody.release();
-        }
+        );
     }
 }
 
@@ -2661,14 +1461,7 @@ mod tests {
         let provider_key = std::thread::spawn(move || web_provider_key(server, var, "test"));
         let mut config = authored(&[var]);
         config.env.insert(var.to_string(), format!("${{{var}}}"));
-        match futures_util::FutureExt::now_or_never(mcp_server(
-            server,
-            &config,
-            &HashMap::new(),
-            "test",
-        ))
-        .expect("expansion without a slot completes at once")
-        {
+        match mcp_server(server, &config, &HashMap::new(), "test") {
             Ok(_) => panic!("an unavailable keychain must not connect using the environment"),
             Err(error) => error,
         };
@@ -3440,21 +2233,21 @@ mod tests {
 
         absence_probe!(
             secret_debug,
-            crate::security::BrokeredSecret,
+            crate::security::broker::BrokeredSecret,
             std::fmt::Debug,
             brokered_secret_has_no_debug,
             "BrokeredSecret must not be formattable"
         );
         absence_probe!(
             secret_serialize,
-            crate::security::BrokeredSecret,
+            crate::security::broker::BrokeredSecret,
             serde::Serialize,
             brokered_secret_has_no_serde,
             "BrokeredSecret must not be serializable"
         );
         absence_probe!(
             secret_clone,
-            crate::security::BrokeredSecret,
+            crate::security::broker::BrokeredSecret,
             Clone,
             brokered_secret_cannot_be_cloned,
             "BrokeredSecret must not be cloneable into an un-zeroized copy"

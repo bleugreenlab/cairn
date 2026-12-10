@@ -55,10 +55,10 @@ pub(crate) async fn read_project_map(
     project_key: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> Result<String, String> {
+) -> String {
     let path = match map_path(params) {
         Ok(path) => path,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let now = chrono::Utc::now().timestamp();
     let key = project_key.to_owned();
@@ -72,23 +72,31 @@ pub(crate) async fn read_project_map(
     .await
     {
         Ok(found) => found,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
 
-    // Activity and machines were read independently of the code map, so a
-    // code-map cache failure leaves them standing beside an unavailable map.
-    let view = codemap::current(orch, db, &project.project_id).await.ok();
-    let state = match view.as_ref() {
-        None => MapState::Unavailable,
-        Some(view) => match (view.map.as_ref(), view.stale, view.unmappable) {
-            (_, _, true) => MapState::Unavailable,
-            (Some(map), true, false) => MapState::Stale(map),
-            (Some(map), false, false) => MapState::Fresh(map),
-            (None, false, false) => MapState::Computing(view.head.as_deref()),
-            (None, true, false) => MapState::Computing(view.head.as_deref()),
-        },
+    let view = match codemap::current(orch, db, &project.project_id).await {
+        Ok(view) => view,
+        Err(_) => {
+            return render_map(
+                project_key,
+                &path,
+                MapState::Unavailable,
+                &activity,
+                &machines(orch),
+                now,
+                limits,
+            );
+        }
     };
-    Ok(render_map(
+    let state = match (view.map.as_ref(), view.stale, view.unmappable) {
+        (_, _, true) => MapState::Unavailable,
+        (Some(map), true, false) => MapState::Stale(map),
+        (Some(map), false, false) => MapState::Fresh(map),
+        (None, false, false) => MapState::Computing(view.head.as_deref()),
+        (None, true, false) => MapState::Computing(view.head.as_deref()),
+    };
+    render_map(
         project_key,
         &path,
         state,
@@ -96,7 +104,7 @@ pub(crate) async fn read_project_map(
         &machines(orch),
         now,
         limits,
-    ))
+    )
 }
 
 fn map_path(params: &[QueryParam]) -> Result<String, String> {

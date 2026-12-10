@@ -66,7 +66,6 @@ fn native_route() -> DecisionRoute {
         headers: vec![],
         context_limits: None,
         extras: Default::default(),
-        withdrawal: None,
     })
 }
 
@@ -83,7 +82,6 @@ fn systemone_route_measured(measured_by: MeasuredBy) -> DecisionRoute {
             headers: vec![],
             context_limits: None,
             extras: Default::default(),
-            withdrawal: None,
         },
         measured_by,
     }

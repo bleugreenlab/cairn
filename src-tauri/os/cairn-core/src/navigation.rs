@@ -19,9 +19,6 @@ const NAVIGATION_METADATA_SQL: &str = "WITH metadata AS (
                        'p/' || p.key || '/' || t.name
                   FROM threads t JOIN projects p ON p.id = t.project_id
                  WHERE p.id IN (SELECT value FROM json_each(?1))
-                   -- Top-level threads: a child thread is reached through its
-                   -- parent until the palette learns the tree.
-                   AND t.parent_thread_id IS NULL
             ), matches AS (
                 SELECT *, CASE
                     WHEN (?5 AND (lower(uri) = ?6 OR lower(project_key || '/' || COALESCE(name, number)) = ?6))
@@ -116,9 +113,7 @@ pub async fn search_navigation_metadata(
                     let thread_name = row.opt_text(6)?;
                     let uri = match (issue_number, thread_name.as_deref()) {
                         (Some(number), _) => build_issue_uri(&project_key, number),
-                        (_, Some(name)) => {
-                            build_thread_uri(&project_key, &cairn_uri::ThreadHome::top(name))
-                        }
+                        (_, Some(name)) => build_thread_uri(&project_key, name),
                         _ => return Err(DbError::Row("Navigation row has no address".into())),
                     };
                     Ok(NavigationMetadataResult {

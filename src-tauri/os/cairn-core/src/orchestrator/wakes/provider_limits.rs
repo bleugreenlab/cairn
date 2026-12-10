@@ -1077,8 +1077,7 @@ const ORPHANED_HOLD: &str = "state='active' AND (
              LEFT JOIN threads th ON th.id=j.thread_id
              WHERE j.id=provider_limit_holds.job_id
                AND (j.status='cancelled' OR i.merged_at IS NOT NULL
-                    OR i.closed_at IS NOT NULL OR i.done_at IS NOT NULL
-                     OR th.status<>'active'))
+                    OR i.closed_at IS NOT NULL OR th.status<>'active'))
            OR (kind='yield' AND NOT EXISTS (
               SELECT 1 FROM jobs j JOIN turns t ON t.id=j.current_turn_id
               WHERE j.id=provider_limit_holds.job_id AND t.id=provider_limit_holds.turn_id
@@ -1233,7 +1232,7 @@ async fn job_ineligible_conn(
 ) -> DbResult<bool> {
     let mut rows = conn
         .query(
-            "SELECT j.status, i.merged_at, COALESCE(i.closed_at, i.done_at), th.status
+            "SELECT j.status, i.merged_at, i.closed_at, th.status
              FROM jobs j
              LEFT JOIN executions e ON e.id=j.execution_id
              LEFT JOIN issues i ON i.id=COALESCE(j.issue_id,e.issue_id)

@@ -221,7 +221,7 @@ pub(crate) async fn lane_trip_conn(
                     duration_ms, ran_at, job_id, failure_kind, executor_id, executor_device_id,
                     executor_connection_generation, executor_slot_id, executor_lease_epoch,
                     executor_started_at_unix_ms, executor_finished_at_unix_ms,
-                    toolchain_fingerprint, defined_by_commit_sha, config_source, config_project_id, config_store_sha
+                    toolchain_fingerprint, defined_by_commit_sha
                FROM check_result_observations
               INDEXED BY idx_check_result_observations_reusable_lookup
               WHERE project_id=?1 AND check_name=?2 AND input_hash=?3
@@ -268,13 +268,6 @@ pub(crate) async fn lane_trip_conn(
         executor_finished_at_unix_ms: row.opt_i64(16)?,
         toolchain_fingerprint: row.opt_text(17)?,
         defined_by_commit_sha: row.opt_text(18)?,
-        governing_revision: cairn_config::project_source::ConfigRevision::from_storage(
-            row.opt_text(19)?.as_deref(),
-            row.opt_text(18)?.as_deref(),
-            row.opt_text(20)?.as_deref(),
-            row.opt_text(21)?.as_deref(),
-        )
-        .map_err(crate::storage::DbError::internal)?,
     };
     Ok(Some(SuppressedCheck {
         domain: crate::execution::cache::InfraRepairDomain::Lane,
@@ -425,20 +418,16 @@ pub async fn held_review_lanes(dbs: &crate::db::DbState) -> Result<Vec<HeldLane>
                 Box::pin(async move {
                     let mut rows = conn
                         .query(
-                            concat!(
-                                "SELECT c.project_id, COALESCE(p.key, c.project_id),
+                            "SELECT c.project_id, COALESCE(p.key, c.project_id),
                                     c.check_name, c.input_hash, c.job_id,
                                     COALESCE(c.cached, 0)
                                FROM issues i
                               CROSS JOIN jobs j ON j.issue_id = i.id
                               CROSS JOIN check_result_cache c ON c.job_id = j.id
                                LEFT JOIN projects p ON p.id = c.project_id
-                              WHERE i.status NOT IN (",
-                                cairn_db::resolved_issue_statuses_sql!(),
-                                ")
+                              WHERE i.status NOT IN ('merged', 'closed')
                                 AND c.failure_kind = 'infrastructure'
-                              ORDER BY c.ran_at DESC"
-                            ),
+                              ORDER BY c.ran_at DESC",
                             (),
                         )
                         .await?;

@@ -186,13 +186,6 @@ impl ClaudeCli {
                 "a tool-free Claude session can only be a new one".to_string(),
             ));
         }
-        if let SessionStart::Rewind { rewind, .. } = &spec.start {
-            if rewind.provider() != crate::interface::rewind::RewindProvider::Claude {
-                return Err(SessionError::Setup(
-                    "a Claude session rewinds only at a Claude checkpoint".to_string(),
-                ));
-            }
-        }
         if !names_its_config_dir(spec) {
             return Err(SessionError::Setup(NO_CONFIG_DIR.to_string()));
         }
@@ -345,8 +338,6 @@ impl SessionProvider for ClaudeCli {
                 session_id.clone()
             }
             SessionStart::Resume { backend_id, .. } => backend_id.clone(),
-            // A rewind keeps the session id; only its history is cut.
-            SessionStart::Rewind { rewind, .. } => rewind.conversation_id().to_string(),
         };
         Ok(LaunchedSession {
             control,

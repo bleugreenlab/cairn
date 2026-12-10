@@ -150,7 +150,6 @@ pub enum TurnEndReason {
     UserStop,
     IssueMerged,
     IssueClosed,
-    IssueDone,
     Crash,
     OrphanedPending,
     /// The provider account serving the turn was depleted. The turn produced
@@ -187,8 +186,6 @@ pub enum TurnEndReason {
     /// own goal or a successor turn the recovery starts on the same session.
     /// Not a failure.
     WatchdogRecovery,
-    /// An inherited turn was cut off while the runner was unavailable.
-    RunnerOutageRecovery,
     /// The provider aborted the turn (Codex `interrupted`, `replaced` or
     /// `review_ended`) with no interrupt Cairn had asked for. The turn was cut
     /// off; nothing continues it automatically. Not a failure.
@@ -200,10 +197,7 @@ impl TurnEndReason {
     /// its work is unfinished, so the job rests resumable instead of either
     /// completing (and firing downstream) or being claimed afresh.
     pub fn truncates_work(&self) -> bool {
-        matches!(
-            self,
-            Self::WatchdogRecovery | Self::RunnerOutageRecovery | Self::ProviderInterrupt
-        )
+        matches!(self, Self::WatchdogRecovery | Self::ProviderInterrupt)
     }
 }
 
@@ -214,7 +208,6 @@ impl std::fmt::Display for TurnEndReason {
             TurnEndReason::UserStop => write!(f, "user_stop"),
             TurnEndReason::IssueMerged => write!(f, "issue_merged"),
             TurnEndReason::IssueClosed => write!(f, "issue_closed"),
-            TurnEndReason::IssueDone => write!(f, "issue_done"),
             TurnEndReason::Crash => write!(f, "crash"),
             TurnEndReason::OrphanedPending => write!(f, "orphaned_pending"),
             TurnEndReason::ProviderDepleted => write!(f, "provider_depleted"),
@@ -226,7 +219,6 @@ impl std::fmt::Display for TurnEndReason {
             TurnEndReason::HostRestart => write!(f, "host_restart"),
             TurnEndReason::ProviderFailure => write!(f, "provider_failure"),
             TurnEndReason::WatchdogRecovery => write!(f, "watchdog_recovery"),
-            TurnEndReason::RunnerOutageRecovery => write!(f, "runner_outage_recovery"),
             TurnEndReason::ProviderInterrupt => write!(f, "provider_interrupt"),
         }
     }
@@ -241,7 +233,6 @@ impl std::str::FromStr for TurnEndReason {
             "user_stop" => Ok(TurnEndReason::UserStop),
             "issue_merged" => Ok(TurnEndReason::IssueMerged),
             "issue_closed" => Ok(TurnEndReason::IssueClosed),
-            "issue_done" => Ok(TurnEndReason::IssueDone),
             "crash" => Ok(TurnEndReason::Crash),
             "orphaned_pending" => Ok(TurnEndReason::OrphanedPending),
             "provider_depleted" => Ok(TurnEndReason::ProviderDepleted),
@@ -253,7 +244,6 @@ impl std::str::FromStr for TurnEndReason {
             "host_restart" => Ok(TurnEndReason::HostRestart),
             "provider_failure" => Ok(TurnEndReason::ProviderFailure),
             "watchdog_recovery" => Ok(TurnEndReason::WatchdogRecovery),
-            "runner_outage_recovery" => Ok(TurnEndReason::RunnerOutageRecovery),
             "provider_interrupt" => Ok(TurnEndReason::ProviderInterrupt),
             _ => Err(format!("Unknown turn end reason: {}", s)),
         }
@@ -272,10 +262,6 @@ pub enum TurnStartReason {
     ManagerWake,
     DependencyUnblock,
     WaitResolved,
-    /// Created by the boot restart pass to deliver again a message correction
-    /// whose interrupted turn chain no model is known to have answered. The
-    /// reason is the turn's durable ownership of that correction.
-    CorrectionRecovery,
 }
 
 impl std::fmt::Display for TurnStartReason {
@@ -289,7 +275,6 @@ impl std::fmt::Display for TurnStartReason {
             TurnStartReason::ManagerWake => write!(f, "manager_wake"),
             TurnStartReason::DependencyUnblock => write!(f, "dependency_unblock"),
             TurnStartReason::WaitResolved => write!(f, "wait_resolved"),
-            TurnStartReason::CorrectionRecovery => write!(f, "correction_recovery"),
         }
     }
 }
@@ -307,7 +292,6 @@ impl std::str::FromStr for TurnStartReason {
             "manager_wake" => Ok(TurnStartReason::ManagerWake),
             "dependency_unblock" => Ok(TurnStartReason::DependencyUnblock),
             "wait_resolved" => Ok(TurnStartReason::WaitResolved),
-            "correction_recovery" => Ok(TurnStartReason::CorrectionRecovery),
             _ => Err(format!("Unknown start reason: {}", s)),
         }
     }
@@ -377,8 +361,6 @@ mod tests {
             TurnStartReason::Retry,
             TurnStartReason::ManagerWake,
             TurnStartReason::DependencyUnblock,
-            TurnStartReason::WaitResolved,
-            TurnStartReason::CorrectionRecovery,
         ] {
             let s = reason.to_string();
             let parsed: TurnStartReason = s.parse().unwrap();

@@ -18,11 +18,6 @@
 //!   ever says whether a text is a document or a query.
 //! - **Large requests are split** into consecutive requests within the offer's
 //!   limits and joined in input order; any failure fails the whole call.
-//! - **Long texts are fitted** to the offer's per-input token limit, and to
-//!   the limit a server states when it refuses one as too long; the head is
-//!   kept and [`Embeddings::truncated`] names every text that was cut. A text
-//!   that still does not fit is an [`EmbedError::InvalidRequest`], a refusal
-//!   of the input that says nothing about the provider's health.
 //!
 //! Usage is returned, not recorded: the caller owns persistence.
 //!
@@ -119,9 +114,6 @@ pub struct Embeddings {
     /// Input tokens, and cost where the provider reported it. Only what was
     /// reported is measured.
     pub usage: MeteredUsage,
-    /// The texts, by index, that were cut to fit the model's per-input
-    /// limit before they were embedded: each one's vector is of its head.
-    pub truncated: Vec<usize>,
 }
 
 /// Which embedding wire a call is sent over, and the deployment it goes to.

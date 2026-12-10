@@ -335,9 +335,7 @@ impl Fleet {
                 machine_services: Vec::new(),
                 credential_floor_service_residents: false,
                 resident_output_end: false,
-                terminal_command_hold: false,
                 service_bounds: None,
-                fence_unavailable: None,
             },
             current_load: 0,
             observed_at_unix_ms: unix_time_ms(),
@@ -406,9 +404,6 @@ impl Fleet {
                 policy,
             });
         }
-        if let Some(roots) = self.weight_roots_message(&executor_id, peer_protocol) {
-            let _ = sender.send(roots);
-        }
         // A machine whose turn it is stays held across a link bounce; the pass
         // that ends the turn is what releases it.
         let update_hold = self.self_update.lock().unwrap().holds(&executor_id);
@@ -429,13 +424,8 @@ impl Fleet {
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         let advertised_scratches = advertisement.node_scratches.clone();
-        self.host_memory_history
-            .lock()
-            .unwrap()
-            .invalidate_member(&executor_id, "executor link attached or replaced");
         let mut connection = ExecutorConnectionState {
             identity,
-            host_memory_history: self.host_memory_history.clone(),
             advertisement: Arc::new(advertisement),
             warm_roots: Arc::new(warm_roots::WarmRootSet::from_inventory(warm_roots)),
             warm_roots_resync_requested: false,
@@ -685,10 +675,6 @@ impl Fleet {
                 .is_some_and(|entry| entry.generation == generation)
             {
                 connections.remove(executor_id);
-                self.host_memory_history
-                    .lock()
-                    .unwrap()
-                    .invalidate_member(executor_id, "configured member disconnected");
                 true
             } else {
                 false

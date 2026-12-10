@@ -470,17 +470,16 @@ async fn resolve_mcp_route(
 ) -> Result<McpRoute, String> {
     // Resolve the run's project path for the project-level overlay; fall back to
     // workspace-only servers when there is no active run context.
-    let project = match run_context {
-        Some(ctx) => {
-            crate::mcp::handlers::mcp_resources::run_project_source(orch, &ctx.project_id).await
-        }
+    let project_path = match run_context {
+        Some(ctx) => crate::config::get_project_path(&orch.db.local, &ctx.project_id)
+            .await
+            .ok(),
         None => None,
     };
-    let source = project.as_ref().map(|project| project.source());
 
     match crate::config::mcp_servers::machine_service_entry_named(
         &orch.config_dir,
-        source.as_ref(),
+        project_path.as_deref(),
         server,
     ) {
         Some(Ok(key)) => return Ok(McpRoute::MachineService { key, machine: None }),
@@ -492,23 +491,21 @@ async fn resolve_mcp_route(
         None => {}
     }
 
-    let project_servers = source
-        .as_ref()
+    let project_servers = project_path
+        .as_deref()
         .map(crate::config::mcp_servers::load_project_mcp_servers)
         .unwrap_or_default();
     let machines = crate::config::machine_services::MachineServiceSnapshot::capture(orch);
     let servers = crate::config::mcp_servers::resolve_mcp_server_entries(
         &orch.config_dir,
-        source.as_ref(),
+        project_path.as_deref(),
         &machines,
     );
 
     match servers.get(server) {
         Some(entry) => {
-            // Credentials stay keyed by checkout, whichever source declares the server.
-            let project_scope = project
-                .as_ref()
-                .map(|project| project.checkout.as_path())
+            let project_scope = project_path
+                .as_deref()
                 .filter(|_| project_servers.contains_key(server));
             let credential_key = crate::config::secrets::credential_key(server, project_scope);
             Ok(McpRoute::Gateway {

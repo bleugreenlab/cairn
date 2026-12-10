@@ -114,8 +114,7 @@ async fn lookup_job_context_async(
             let mut rows = conn
                 .query(
                     "SELECT j.uri_segment, j.node_name, p.key, i.number, e.seq,
-                            parent.uri_segment AS parent_uri_segment, t.name, j.thread_id,
-                            (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id)
+                            parent.uri_segment AS parent_uri_segment, t.name, j.thread_id
                      FROM jobs j
                      LEFT JOIN issues i ON j.issue_id = i.id
                      JOIN projects p ON p.id = COALESCE(i.project_id, j.project_id)
@@ -135,10 +134,7 @@ async fn lookup_job_context_async(
             let node_name = row.opt_text(1)?.unwrap_or_else(|| "unknown".to_string());
             let project_key = row.text(2)?;
             let issue_number = row.opt_i64(3)?.map(|number| number as i32);
-            let thread_home = match row.opt_text(6)? {
-                Some(name) => Some(cairn_db::lineage::thread_home(name, row.opt_text(8)?)),
-                None => None,
-            };
+            let thread_name = row.opt_text(6)?;
             let thread_id = row.opt_text(7)?;
             drop(rows);
             // The one job-to-home resolution, so a sub-task at any depth is
@@ -150,9 +146,9 @@ async fn lookup_job_context_async(
                     format!("{project_key}/{issue_number}"),
                     home,
                 )
-            } else if let (Some(thread_home), Some(thread_id)) = (thread_home, thread_id) {
+            } else if let (Some(thread_name), Some(thread_id)) = (thread_name, thread_id) {
                 let uri =
-                    home.or_else(|| Some(cairn_uri::build_thread_uri(&project_key, &thread_home)));
+                    home.or_else(|| Some(cairn_uri::build_thread_uri(&project_key, &thread_name)));
                 (ChannelType::Thread, thread_id, uri)
             } else {
                 return Ok(None);

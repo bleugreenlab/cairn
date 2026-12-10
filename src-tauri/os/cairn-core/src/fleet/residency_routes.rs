@@ -201,11 +201,6 @@ pub(crate) struct HomePrices {
     /// could not run. An existing home is never moved for it. Empty for a terminal, a REPL, or a
     /// service, which an older executor still serves.
     pub(crate) required_peer_features: Vec<cairn_common::executor_protocol::PeerFeature>,
-    /// [`CellRequest::fenced_spawn`] of the work the home is acquired for: an
-    /// agent batch whose fence dial applies a sandbox, so a fresh home is never
-    /// placed on a machine that cannot fence, where every such batch after it
-    /// would be refused. An existing home is never moved for it.
-    pub(crate) fenced_spawn: bool,
 }
 
 impl HomePrices {
@@ -213,7 +208,6 @@ impl HomePrices {
     pub(super) fn placement(&self, acquisition: &ResidencyAcquireRequest) -> CellRequest {
         let mut request = residency_placement_request(acquisition);
         request.required_peer_features = self.required_peer_features.clone();
-        request.fenced_spawn = self.fenced_spawn;
         request
     }
 }
@@ -414,9 +408,6 @@ pub(super) fn resident_process_label(
         ResidentProcessKind::Service { .. } => "a service process".into(),
         ResidentProcessKind::DevInstance { .. } => "a dev instance".into(),
         ResidentProcessKind::WorkflowRuntime { workflow } => format!("workflow `{workflow}`"),
-        ResidentProcessKind::BranchPreview { branch, .. } => {
-            format!("the preview of `{branch}`")
-        }
     }
 }
 
@@ -830,8 +821,7 @@ impl Fleet {
                     ResidencyHolder::ProjectTerminals { .. } => 1,
                     ResidencyHolder::Workflow { .. } => 2,
                     ResidencyHolder::DevInstance { .. } => 3,
-                    ResidencyHolder::BranchPreview { .. } => 4,
-                    ResidencyHolder::Service { .. } => 5,
+                    ResidencyHolder::Service { .. } => 4,
                 };
                 let owner_ref_matches = residency.owner_ref.as_ref().is_some_and(|owner| {
                     owner.project_id == project_id && owner.job_id.as_deref() == Some(job_id)
@@ -842,7 +832,6 @@ impl Fleet {
                     ResidencyHolder::ProjectTerminals { project_id } => project_id.clone(),
                     ResidencyHolder::Workflow { run_id } => run_id.clone(),
                     ResidencyHolder::Service { service_id } => service_id.clone(),
-                    ResidencyHolder::BranchPreview { preview_id } => preview_id.clone(),
                 };
                 let holder_id_matches =
                     residency.owner_ref.is_none() && (holder_id == job_id || holder_id == run_id);
@@ -981,7 +970,7 @@ impl Fleet {
         // stack, which deep callers such as terminal start overflowed.
         match operation {
             ResidencyOperation::Acquire { request } => {
-                self.acquire_priced_home(orch, *request, HomePrices::default())
+                self.acquire_priced_home(orch, request, HomePrices::default())
                     .await
             }
             operation => Box::pin(self.operate_residency_rpc(orch, operation)).await,
@@ -1055,16 +1044,14 @@ impl Fleet {
         original: &ResidencyAcquireRequest,
     ) -> Reattached {
         let holder = acquisition.holder.clone();
-        let reattaching = ReattachingGuard::begin(self, &holder, executor_id);
         let result = self
             .operate_residency_rpc(
                 orch,
                 ResidencyOperation::Acquire {
-                    request: Box::new(acquisition),
+                    request: acquisition,
                 },
             )
             .await;
-        drop(reattaching);
         if !matches!(
             result,
             ResidencyResult::Failed {
@@ -1089,41 +1076,6 @@ impl Fleet {
         ))
         .await;
         Reattached::RouteForgotten
-    }
-
-    /// The reattachment to `holder`'s existing environment that is waiting on
-    /// its machine, if one is, with the phase that machine last reported for
-    /// it. A reattachment builds nothing (the machine converges on what it
-    /// holds or answers that it holds nothing), so time spent here is time
-    /// spent behind another operation on that environment, and the phase
-    /// names it when the machine knows.
-    pub(crate) fn home_reattachment(&self, holder: &ResidencyHolder) -> Option<HomeReattachment> {
-        let Reattaching {
-            executor_id,
-            since_unix_ms,
-            ..
-        } = self
-            .reattaching_homes
-            .lock()
-            .unwrap()
-            .get(&holder.storage_key())
-            .cloned()?;
-        let phase = self
-            .lock_connections()
-            .get(&executor_id)
-            .and_then(|entry| {
-                entry
-                    .snapshot
-                    .in_flight_residency_operations
-                    .get(&residency_queue_entry_id(holder))
-                    .cloned()
-            })
-            .and_then(|evidence| evidence.diagnostic);
-        Some(HomeReattachment {
-            executor_name: self.executor_name_for_text(&executor_id),
-            since_unix_ms,
-            phase,
-        })
     }
 
     /// Drop the one route, and the grant evidence beside it, that says
@@ -1248,7 +1200,7 @@ impl Fleet {
                     // An acquisition is what provisions the environment, so
                     // it never names one to run inside.
                     execution_residency: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    standing: false,
                 },
                 unix_time_ms(),
             ) else {
@@ -1305,7 +1257,6 @@ impl Fleet {
                 selected,
                 mut decision,
                 headroom,
-                shared_charge_id,
                 ..
             } = match self
                 .await_assignment(
@@ -1326,8 +1277,6 @@ impl Fleet {
                     )
                 }
             };
-            let mut shared_grant =
-                super::assignments::PendingSharedGrant::new(self, shared_charge_id);
             // Each attempt starts from the submitted coordinate. A remote
             // decline must not erase a colocated path for the next candidate.
             let mut acquisition = original.clone();
@@ -1365,7 +1314,6 @@ impl Fleet {
                     &selected,
                     &mut decision,
                     headroom,
-                    shared_charge_id,
                 )
                 .await
             {
@@ -1378,7 +1326,7 @@ impl Fleet {
                             &placement,
                             &prepared.placement_policy,
                             Some(&entry_id),
-                            vec![self.unanswered_offer_rejection(&selected.executor_id)],
+                            Vec::new(),
                         )),
                     )
                 }
@@ -1499,7 +1447,7 @@ impl Fleet {
                         correlation_id,
                         config: ResidencyRuntimeConfig::Install(prepared.executor_config.clone()),
                         operation: ResidencyOperation::Acquire {
-                            request: Box::new(granted_request.clone()),
+                            request: granted_request.clone(),
                         },
                         granted_entry_id: Some(entry_id.clone()),
                     },
@@ -1519,7 +1467,6 @@ impl Fleet {
                     None,
                 );
             }
-            shared_grant.delivered();
             entry_guard.granted_to = Some(selected.executor_id.clone());
             let mut response = rx;
             let mut dispatched_generation = selected.generation;
@@ -1725,7 +1672,7 @@ impl Fleet {
             correlation_id,
             config: ResidencyRuntimeConfig::Install(config.clone()),
             operation: ResidencyOperation::Acquire {
-                request: Box::new(acquisition.clone()),
+                request: acquisition.clone(),
             },
             granted_entry_id: None,
         });
@@ -2165,10 +2112,12 @@ impl Fleet {
         let relayed_start = match &operation {
             ResidencyOperation::StartProcess {
                 process_key,
-                process,
+                process:
+                    cairn_common::executor_protocol::ResidentProcessSpec {
+                        relay: Some(grant), ..
+                    },
                 ..
-            } if process.relay.is_some() => {
-                let grant = process.relay.as_ref().expect("guarded above");
+            } => {
                 if let Err(diagnostic) = self.resident_relays().bind(
                     &grant.relay_id,
                     &selected.executor_id,
@@ -2353,8 +2302,7 @@ impl Fleet {
             // A materialization writes files into a cell that already exists, so
             // it neither establishes nor retires a residency route.
             ResidencyResult::ConflictMaterialized { .. }
-            | ResidencyResult::AttachmentMaterialized { .. }
-            | ResidencyResult::CheckoutHeld { .. } => {}
+            | ResidencyResult::AttachmentMaterialized { .. } => {}
             ResidencyResult::Failed { .. } => {}
         }
     }
@@ -3762,64 +3710,6 @@ impl Fleet {
 
 /// Stable request identity for an acquisition; the runner queue mints a distinct
 /// entry id for each fresh attempt at this holder.
-/// One reattachment in flight, as [`Fleet::home_reattachment`] reads it.
-#[derive(Clone, Debug)]
-pub(crate) struct Reattaching {
-    executor_id: String,
-    since_unix_ms: u64,
-    /// Which reattachment this is, so one that ends never clears another's
-    /// record for the same holder.
-    token: u64,
-}
-
-/// A reattachment waiting on the machine that holds its environment.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HomeReattachment {
-    pub executor_name: String,
-    pub since_unix_ms: u64,
-    /// What that machine last said the reattachment is doing, when it said.
-    pub phase: Option<String>,
-}
-
-struct ReattachingGuard {
-    homes: Arc<std::sync::Mutex<HashMap<String, Reattaching>>>,
-    key: String,
-    token: u64,
-}
-
-impl ReattachingGuard {
-    fn begin(fleet: &Fleet, holder: &ResidencyHolder, executor_id: &str) -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let key = holder.storage_key();
-        fleet.reattaching_homes.lock().unwrap().insert(
-            key.clone(),
-            Reattaching {
-                executor_id: executor_id.to_owned(),
-                since_unix_ms: unix_time_ms(),
-                token,
-            },
-        );
-        Self {
-            homes: fleet.reattaching_homes.clone(),
-            key,
-            token,
-        }
-    }
-}
-
-impl Drop for ReattachingGuard {
-    fn drop(&mut self) {
-        let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
-        if homes
-            .get(&self.key)
-            .is_some_and(|reattaching| reattaching.token == self.token)
-        {
-            homes.remove(&self.key);
-        }
-    }
-}
-
 pub(crate) fn residency_queue_entry_id(holder: &ResidencyHolder) -> String {
     format!("residency-acquire:{}", holder.storage_key())
 }
@@ -3830,17 +3720,12 @@ pub(crate) fn residency_queue_entry_id(holder: &ResidencyHolder) -> String {
 /// A placement request as the fresh-pipe floor classifies it. An acquisition
 /// rides placement as a request too, and is a residency, never a command.
 pub(super) fn pipe_floor_work(request: &CellRequest) -> PipeFloorWork {
-    PipeFloorWork::of(request.priority, admission_kind(request))
-}
-
-/// What a placement request asks the machine to admit: an acquisition is a
-/// residency, everything else a command. Its offer carries the same kind.
-pub(super) fn admission_kind(request: &CellRequest) -> CellAdmissionKind {
-    if request.attempt_id == RESIDENCY_ACQUIRE_ATTEMPT_ID {
+    let kind = if request.attempt_id == RESIDENCY_ACQUIRE_ATTEMPT_ID {
         CellAdmissionKind::Residency
     } else {
         CellAdmissionKind::Command
-    }
+    };
+    PipeFloorWork::of(request.priority, kind)
 }
 
 pub(super) fn acquired_residency_holder(request: &CellRequest) -> Option<ResidencyHolder> {
@@ -3856,27 +3741,14 @@ pub(crate) fn residency_placement_request_for_test(
     residency_placement_request(request)
 }
 
-/// Whether a residency serves the operator's own machine: its ports, its
-/// browser, its localhost. A dev instance does, and so does a branch preview,
-/// whose runner and Vite answer on `127.0.0.1` and whose cell the runner reads
-/// from its own filesystem. Such a residency runs only on the colocated
-/// executor, against the colocated repository.
-fn serves_operator_localhost(holder: &ResidencyHolder) -> bool {
-    matches!(
-        holder,
-        ResidencyHolder::DevInstance { .. } | ResidencyHolder::BranchPreview { .. }
-    )
-}
-
 /// The queue entry an acquisition creates, named deterministically so the runner
 /// can report that it is still waiting for this exact entry.
 pub(super) fn residency_placement_request(acquisition: &ResidencyAcquireRequest) -> CellRequest {
-    let colocated = serves_operator_localhost(&acquisition.holder);
     CellRequest {
         request_id: residency_queue_entry_id(&acquisition.holder),
         attempt_id: RESIDENCY_ACQUIRE_ATTEMPT_ID.into(),
         project_id: acquisition.repository.project_id().to_string(),
-        repository: if colocated {
+        repository: if matches!(acquisition.holder, ResidencyHolder::DevInstance { .. }) {
             acquisition.repository.clone()
         } else {
             match &acquisition.repository {
@@ -3896,9 +3768,7 @@ pub(super) fn residency_placement_request(acquisition: &ResidencyAcquireRequest)
         command_class: cairn_common::executor_protocol::CellCommandClass::Other,
         placement_work_class: match acquisition.holder {
             ResidencyHolder::Service { .. } => PlacementWorkClass::Services,
-            ResidencyHolder::DevInstance { .. } | ResidencyHolder::BranchPreview { .. } => {
-                PlacementWorkClass::DevInstances
-            }
+            ResidencyHolder::DevInstance { .. } => PlacementWorkClass::DevInstances,
             ResidencyHolder::Job { .. }
             | ResidencyHolder::ProjectTerminals { .. }
             | ResidencyHolder::Workflow { .. } => PlacementWorkClass::AgentSessions,
@@ -3923,10 +3793,14 @@ pub(super) fn residency_placement_request(acquisition: &ResidencyAcquireRequest)
         requesting_job_id: None,
         affinity_key: Some(format!("residency:{}", acquisition.holder.storage_key())),
         executor: acquisition.executor.clone(),
-        pinned_executor_id: colocated.then(|| COLOCATED_EXECUTOR_ID.to_string()),
+        // A dev instance serves the operator's own machine: its ports, its
+        // browser, its localhost. It has to run where they are.
+        pinned_executor_id: matches!(acquisition.holder, ResidencyHolder::DevInstance { .. })
+            .then(|| COLOCATED_EXECUTOR_ID.to_string()),
         // A residency stays on the executor that acquires it, but an unpinned
-        // acquisition may choose any compatible live executor.
-        placement_mobility: if colocated {
+        // acquisition may choose any compatible live executor. Dev instances are
+        // pinned above because their localhost surface is inherently colocated.
+        placement_mobility: if matches!(acquisition.holder, ResidencyHolder::DevInstance { .. }) {
             PlacementMobility::PinnedOrColocated
         } else {
             PlacementMobility::SpillEligible
@@ -3934,7 +3808,6 @@ pub(super) fn residency_placement_request(acquisition: &ResidencyAcquireRequest)
         verdict_platforms: Vec::new(),
         avoided_executor_ids: Vec::new(),
         project_requirements: Default::default(),
-        sealed_workspace_check: None,
         command_resource_identity: None,
         resource_reservation: acquisition.footprint.reservation(),
         learned_estimate: None,
@@ -3942,7 +3815,6 @@ pub(super) fn residency_placement_request(acquisition: &ResidencyAcquireRequest)
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
-        fenced_spawn: false,
     }
 }
 

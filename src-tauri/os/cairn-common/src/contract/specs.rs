@@ -31,7 +31,7 @@ pub(crate) const OPERATOR_CONTENT: KeySpec = KeySpec::new(
 pub(crate) const OPERATOR_VIA: KeySpec = KeySpec::new(
     "via",
     KeyType::Str,
-    "cairn://channels/app | cairn://channels/imessage | cairn://channels/telegram; a channel cairn://operator lists with a purpose line. Required, except from a child thread, whose claim goes to its parent and uses no channel",
+    "cairn://channels/app | cairn://channels/imessage | cairn://channels/telegram; a channel cairn://operator lists with a purpose line",
 );
 pub(crate) const OPERATOR_DEFAULT: KeySpec = KeySpec::new(
     "default",
@@ -72,7 +72,7 @@ pub(crate) const MESSAGE_URGENCY: KeySpec = KeySpec::new(
 );
 pub(crate) const MESSAGE_CC: KeySpec = KeySpec::new(
     "cc",
-    KeyType::Array(&KeyType::Str),
+    KeyType::Array,
     "more recipients of this one message: node, task or thread addresses (or their /messages). Each is woken on its own, under its own mutes, and sees the others; a reply reaches only the address it names. Any bad entry refuses the whole send",
 );
 pub(crate) const PROGRESS_KIND: KeySpec = KeySpec::new("kind", KeyType::Str, "phase | log");
@@ -138,7 +138,7 @@ pub(crate) const REPL_INTERPRETER: KeySpec = KeySpec::new(
 );
 pub(crate) const REPL_DEPS: KeySpec = KeySpec::new(
     "deps",
-    KeyType::Array(&KeyType::Str),
+    KeyType::Array,
     "python-only: package names preloaded via uv (uv run --with)",
 );
 /// The selector a terminal or REPL create takes: `run`'s own, under the same
@@ -263,7 +263,7 @@ pub(crate) const BROWSER_HANDLE: KeySpec = KeySpec::with_aliases(
 );
 pub(crate) const BROWSER_KINDS: KeySpec = KeySpec::new(
     "kinds",
-    KeyType::Array(&KeyType::Str),
+    KeyType::Array,
     "data buckets for clearData: cookies|cache|storage (default cookies+cache); clears the live webview's persistent website data",
 );
 pub(crate) const DESCRIPTION: KeySpec = KeySpec::new("description", KeyType::Str, "");
@@ -293,46 +293,18 @@ pub(crate) const REFERENCE_REFRESH: KeySpec = KeySpec::new(
     "when true, refresh the git reference after patching",
 );
 pub(crate) const TITLE: KeySpec = KeySpec::new("title", KeyType::Str, "");
-/// The executions-collection append's own keys, shared by the issue-create
-/// `execution` block.
-pub(crate) const EXECUTION_RECIPE: KeySpec = KeySpec::new(
-    "recipe",
-    KeyType::Str,
-    "recipe id to run exactly; omit and Cairn chooses (defaultRecipe). Discover ids via cairn://recipes",
-);
-pub(crate) const EXECUTION_BRANCH: KeySpec = KeySpec::new(
-    "branch",
-    KeyType::Str,
-    "new|base — where this execution's work lands; defaults to new (mint a branch and ship a PR). Only a recipe that declares the target accepts it",
-);
-pub(crate) const EXECUTION_CONTINUITY: KeySpec = KeySpec::new(
-    "continuity",
-    KeyType::Str,
-    "what this execution does with committed work earlier executions of this issue left on their branches. Defaults to auto: carry the latest valid committed head forward when exactly one exists, and refuse (naming the candidates) when several unrelated heads make 'latest' undefined. `clean` starts at the base branch and supersedes prior work; a node URI, branch name, or commit id from a refusal adopts that one. An explicit node URI can also carry a branch-bearing head from another issue in the same project. Either explicit form binds later retries too, so a head one execution sets aside is not reinstated by the next",
-);
 pub(crate) const EXECUTION: KeySpec = KeySpec::new(
     "execution",
     KeyType::Object,
-    "true | {recipe?, branch?, continuity?, overrides?, after?} to also start an execution once the issue is created; omit to create only. With no recipe Cairn chooses: the workspace setting defaultRecipe until a measured chooser exists, refused (and no issue created) when it is unset; a named recipe is run exactly. The reply is one sentence (`Filed P/N on recipe R; it is running 4/25.`, `queued 3`, or `held until after ...`), a second only for what the filer may need to act on (an overlapping issue, a gate that can never hold), and data {projectKey, number, uri, execution:{uri, recipe, state, agent, model}}, where model is what the first agent step would pick now (each step selects at its own launch, so this is a prediction, not a lock). Read the execution (cairn://p/P/N/executions/SEQ) for how its recipe was resolved, what it ends in, and each step's model at filing. A recipe that publishes a PR is wrong for a result that should not become one: file on the pack recipe `report`, or define another shape in cairn://p/P/recipes. Change a step live with patch {agent, snapshot:{models:[...]}} on the execution; re-run on another recipe or allotment by appending {recipe, overrides:{agents:{AGENT:{models:[...]}}}} to cairn://p/P/N/executions, which supersedes the running execution. `overrides` takes the same launch deltas the executions collection does, so a child can be created with review already off in one call. `after` takes the same gate clauses the executions collection does: the execution is filed HELD and starts only once every gate is satisfied",
-)
-.with_nested(
-    &[
-        EXECUTION_RECIPE,
-        EXECUTION_BRANCH,
-        EXECUTION_CONTINUITY,
-        LAUNCH_OVERRIDES,
-        AFTER_GATES,
-    ],
-    false,
-)
-.with_true_as_empty();
+    "true | {recipe?, branch?, continuity?, overrides?, after?} to also start an execution once the issue is created; omit to create only. With no recipe Cairn chooses: the workspace setting defaultRecipe until a measured chooser exists, refused (and no issue created) when it is unset; a named recipe is run exactly. The reply carries the resolution: the recipe and what decided it, what the recipe ends in (`publishes a PR`, or the artifact it hands off) with the pack recipe `report` as the alternative for a result that should not become a PR and the project's recipes collection as where to define another shape, one line per agent step with its allotment and what it would pick `now:` (each step selects at its own launch, so this is a prediction, not a lock; a single-model allotment is exact), and the URIs to change a step live or re-run on another recipe. `overrides` takes the same launch deltas the executions collection does, so a child can be created with review already off in one call. `after` takes the same gate clauses the executions collection does: the execution is filed HELD and starts only once every gate is satisfied",
+);
 /// `after:` gates, shared verbatim by the executions-collection append, the
 /// issue-create `execution` block, and the execution patch — one grammar,
 /// described once.
 pub(crate) const AFTER_GATES: KeySpec = KeySpec::new(
     "after",
-    KeyType::Array(&KeyType::Object),
-    "gate clause OBJECTS (never prose); the execution is filed HELD — no jobs, no slot — and starts by itself, exactly once, when every clause is satisfied. Facts: {fact:\"issue_resolution\",issue:URI,resolution?:\"merged\"|\"closed\"|\"done\"} (done: a report-ending issue's success; `merged` naming such an issue is filed as done, with an Adjusted line) · {fact:\"pr_state\",issue:URI,state?:\"open\"|\"merged\"|\"closed\"} · {fact:\"artifact_confirmed\",issue:URI,artifact?:TYPE} · {fact:\"check_verdict\",check:NAME,issue:URI,verdict?:\"passed\"|\"failed\"} · {fact:\"clock\",notBefore:RFC3339} · {fact:\"tenet_verdict\",tenet:\"cairn://p/PROJECT/tenets/N\",outcome:\"answered\"|\"ratified\"} (the operator's verdict on a tenet proposed through cairn://p/PROJECT/tenets; the only way to hold a filing on one) · {fact:\"criterion\",issue:URI,metric?:NAME,outcome:\"met\"|\"missed\"|\"answered\"} (an issue's success criterion: with metric, that one criterion's verdict; without, met when every live criterion is met, missed when any is, answered when all have a verdict, not enough data included). Request gates use {fact:\"request\",request:\"cairn://requests/N\",outcome:\"accepted\"|\"done\"}: both fields mandatory and scalar, always read from the private DB of this install even for team work. Accepted means historical acceptance membership; done means successful fulfillment, never merely a finished failed attempt. Other optional fields mean any when omitted, and an array means any of. A clause that can never come true leaves the execution held and wakes its filer; a wait cycle across issues is refused",
+    KeyType::Array,
+    "gate clause OBJECTS (never prose); the execution is filed HELD — no jobs, no slot — and starts by itself, exactly once, when every clause is satisfied. Facts: {fact:\"issue_resolution\",issue:URI,resolution?:\"merged\"|\"closed\"} · {fact:\"pr_state\",issue:URI,state?:\"open\"|\"merged\"|\"closed\"} · {fact:\"artifact_confirmed\",issue:URI,artifact?:TYPE} · {fact:\"check_verdict\",check:NAME,issue:URI,verdict?:\"passed\"|\"failed\"} · {fact:\"clock\",notBefore:RFC3339} · {fact:\"tenet_verdict\",tenet:\"cairn://p/PROJECT/tenets/N\",outcome:\"answered\"|\"ratified\"} (the operator's verdict on a tenet proposed through cairn://p/PROJECT/tenets; the only way to hold a filing on one). Request gates use {fact:\"request\",request:\"cairn://requests/N\",outcome:\"accepted\"|\"done\"}: both fields mandatory and scalar, always read from the private DB of this install even for team work. Accepted means historical acceptance membership; done means successful fulfillment, never merely a finished failed attempt. Other optional fields mean any when omitted, and an array means any of. A clause that can never come true leaves the execution held and wakes its filer; a wait cycle across issues is refused",
 );
 /// Ad-hoc launch deltas, shared verbatim by the executions-collection append and
 /// the issue-create `execution` block — one grammar, described once.
@@ -346,28 +318,16 @@ pub(crate) const PARENT: KeySpec = KeySpec::new(
     KeyType::Str,
     "canonical issue URI (cairn://p/PROJECT/N) or thread URI (cairn://p/PROJECT/thread-name) of the parent: an issue parent also confers branch ancestry (the child branches from / PRs into it), a thread parent routes attention only; defaults to the thread the creating agent is acting for, and to unparented outside a thread",
 );
-/// An issue's success criteria (cairn/8651), on create and patch.
-pub(crate) const SUCCESS: KeySpec = KeySpec::with_aliases(
-    "success",
-    &["criteria", "success_criteria"],
-    KeyType::Array(&KeyType::Object),
-    "success criteria: [{metric, comparison:\"<\"|\"<=\"|\">\"|\">=\"|\"=\", threshold, within:\"14d\" (1h to 180d), starts?:\"live\" (default: the project's liveAt)|\"merge\"|\"revision\", min_n?, confidence?:0-1}], each a prediction that a project metric's mean over `within` after the change goes live satisfies comparison threshold. Baselined now (or at the metric's first reading, if it has none yet), frozen at merge, judged by Cairn, and the verdict (met, missed, or not enough data) sent to the thread that filed the issue. A patch upserts by metric and never withdraws by omission; {metric, withdraw:true} withdraws one; refused once the issue is resolved. criteria and success_criteria are accepted for success, op for comparison, and one object for a list of one",
-);
-pub(crate) const TODOS: KeySpec = KeySpec::new("todos", KeyType::Array(&KeyType::Object), "");
+pub(crate) const TODOS: KeySpec = KeySpec::new("todos", KeyType::Array, "");
 pub(crate) const CONFIRMED: KeySpec = KeySpec::new(
     "confirmed",
     KeyType::Bool,
-    "set true to confirm a gated artifact and advance the DAG; omit to edit data. It confirms the version you last read; when the artifact has moved on since, nothing is confirmed and the reply shows what changed",
-);
-pub(crate) const CONFIRM_VERSION: KeySpec = KeySpec::new(
-    "version",
-    KeyType::Int,
-    "with confirmed:true, the version you are confirming; refused with what changed when it is not the current version (absent = the version you last read)",
+    "set true to confirm a gated artifact and advance the DAG; omit to edit data",
 );
 pub(crate) const DEFER: KeySpec = KeySpec::new(
     "defer",
     KeyType::Object,
-    "{until:[gate clause, ...]} — defer a gated artifact pending on you until every clause holds, in the `after:` vocabulary (issue_resolution, pr_state, artifact_confirmed, check_verdict, clock, tenet_verdict, request, criterion); e.g. {until:[{fact:\"request\",request:\"cairn://requests/N\",outcome:\"done\"}]}; you are woken once when it comes true or can no longer come true. Deferring again replaces the last deferral (mutually exclusive with confirmed and action)",
+    "{until:[gate clause, ...]} — defer a gated artifact pending on you until every clause holds, in the `after:` vocabulary (issue_resolution, pr_state, artifact_confirmed, check_verdict, clock, tenet_verdict, request); e.g. {until:[{fact:\"request\",request:\"cairn://requests/N\",outcome:\"done\"}]}; you are woken once when it comes true or can no longer come true. Deferring again replaces the last deferral (mutually exclusive with confirmed and action)",
 );
 pub(crate) const PR_METHOD: KeySpec = KeySpec::new(
     "method",
@@ -449,16 +409,6 @@ pub(crate) const BATCH_ACTION: KeySpec = KeySpec::new(
     KeyType::Str,
     "cancel — stop this one run batch: its machine work ends, a call waiting on it resumes once with a result saying who cancelled it, and it releases its branch; nothing else on the node is touched. A batch already publishing its result is left to finish, and its commit stands. Any thread on the install (its sessions and their tasks), its owning node, a node sharing its branch, or the operator may cancel it",
 );
-pub(crate) const TASK_ACTION: KeySpec = KeySpec::new(
-    "action",
-    KeyType::Str,
-    "stop (cancel and abort mean it too) — end this task: its turn is interrupted the way the operator's Stop does it (child runs interrupted, in-flight batches cancelled, inline commands killed), then it and its unfinished sub-tasks are cancelled and their terminals closed. A call blocked on it returns at once saying it was stopped, with its last message and any partial artifact; a background task's notice says the same. Its spawner (or the spawner's own spawner) and the operator may stop it; the task itself, a sibling and any other node are refused. A task that already finished is left as it is",
-);
-pub(crate) const TASK_STOP_REASON: KeySpec = KeySpec::new(
-    "reason",
-    KeyType::Str,
-    "why the task is being stopped; recorded, and quoted to whoever waited on it",
-);
 pub(crate) const BATCH_CANCEL_REASON: KeySpec = KeySpec::new(
     "reason",
     KeyType::Str,
@@ -471,7 +421,7 @@ pub(crate) const REBASE_CATCH_UP_MODE: KeySpec = KeySpec::new(
 );
 pub(crate) const REBASE_REVIEW_PATHS: KeySpec = KeySpec::new(
     "review_paths",
-    KeyType::Array(&KeyType::Str),
+    KeyType::Array,
     "catch-up-mode merge only: path globs (`*` within a directory, `**` across, a trailing `/` for a whole directory) whose base-side changes the owner must review before the branch lands",
 );
 pub(crate) const REBASE_REVIEWED_THROUGH: KeySpec = KeySpec::new(
@@ -489,7 +439,7 @@ pub(crate) const REBASE_FINGERPRINT: KeySpec = KeySpec::new(
     KeyType::Str,
     "the session fingerprint you read; a request naming a stale one is refused with a fresh diagnostic",
 );
-pub(crate) const UPDATES: KeySpec = KeySpec::new("updates", KeyType::Array(&KeyType::Object), "");
+pub(crate) const UPDATES: KeySpec = KeySpec::new("updates", KeyType::Array, "");
 pub(crate) const SKILL_NAME: KeySpec = KeySpec::new("name", KeyType::Str, "");
 
 /// Dedicated to the pack member: `install` materializes an available pack,
@@ -517,7 +467,7 @@ pub(crate) const PACK_ITEM_ID: KeySpec = KeySpec::new(
 pub(crate) const SKILL_PROMPT: KeySpec = KeySpec::new("prompt", KeyType::Str, "SKILL.md body");
 pub(crate) const SKILL_ALLOWED_TOOLS: KeySpec = KeySpec::new(
     "allowedTools",
-    KeyType::Array(&KeyType::Str),
+    KeyType::Array,
     "tool names this skill is allowed to use; empty clears the restriction",
 );
 pub(crate) const SKILL_SOURCE_ISSUE: KeySpec = KeySpec::new(
@@ -549,7 +499,7 @@ pub(crate) const LABEL_COLOR: KeySpec = KeySpec::new(
 );
 pub(crate) const LABELS: KeySpec = KeySpec::new(
     "labels",
-    KeyType::Array(&KeyType::Str),
+    KeyType::Array,
     "full replacement label refs by name or slug; a name the workspace vocabulary lacks is created",
 );
 pub(crate) const SUBAGENT_TYPE: KeySpec = KeySpec::with_aliases(
@@ -563,7 +513,7 @@ pub(crate) const TASK_DESCRIPTION: KeySpec = KeySpec::new(
     KeyType::Str,
     "short title for what this task is",
 );
-pub(crate) const QUESTIONS: KeySpec = KeySpec::new("questions", KeyType::Array(&KeyType::Object), "canonical nested form; a single flat question string with options, multiSelect and header is also accepted; string options become {label} with Adjusted");
+pub(crate) const QUESTIONS: KeySpec = KeySpec::new("questions", KeyType::Array, "");
 pub(crate) const ANSWER: KeySpec = KeySpec::new(
     "answer",
     KeyType::Any,
@@ -610,7 +560,7 @@ pub(crate) const PERMISSION_MESSAGE: KeySpec = KeySpec::new(
 );
 pub(crate) const ANSWERS: KeySpec = KeySpec::new(
     "answers",
-    KeyType::Array(&KeyType::Any),
+    KeyType::Array,
     "indexed answers for one or more questions; each item is {index(int), selection(str option label) | selections(array of labels, for multiSelect), text?(str rationale)} or {index, text(str free-form/'Other')}; text beside a choice is its rationale, delivered after the choice with structured selections retained; a bare string item is shorthand for {index:<position>, text:<string>}",
 );
 pub(crate) const BUG_CATEGORY: KeySpec = KeySpec::new(
@@ -657,16 +607,13 @@ pub(crate) const AGENT_PROMPT: KeySpec = KeySpec::new(
 );
 pub(crate) const AGENT_MODELS: KeySpec = KeySpec::new(
     "models",
-    KeyType::Array(&KeyType::Str),
+    KeyType::Array,
     "the allotment a node running this agent selects its model within: pool ids (sm, md, lg as cairn://models/ladder defines them) and provider/model pairs, e.g. [lg] or [claude/opus]; omitted means the workspace default",
 );
 pub(crate) const AGENT_FENCE: KeySpec =
     KeySpec::new("fence", KeyType::Str, "deny | ask (default) | allow");
-pub(crate) const AGENT_SKILLS: KeySpec = KeySpec::new(
-    "skills",
-    KeyType::Array(&KeyType::Str),
-    "skill ids to inject",
-);
+pub(crate) const AGENT_SKILLS: KeySpec =
+    KeySpec::new("skills", KeyType::Array, "skill ids to inject");
 pub(crate) const AGENT_ICON: KeySpec =
     KeySpec::new("icon", KeyType::Str, "icon name shown beside the agent");
 pub(crate) const AGENT_HOOKS: KeySpec = KeySpec::new(
@@ -717,11 +664,8 @@ pub(crate) const MCP_TYPE: KeySpec =
     KeySpec::new("type", KeyType::Str, "stdio (default) | http | sse");
 pub(crate) const MCP_COMMAND: KeySpec =
     KeySpec::new("command", KeyType::Str, "stdio: program to spawn");
-pub(crate) const MCP_ARGS: KeySpec = KeySpec::new(
-    "args",
-    KeyType::Array(&KeyType::Str),
-    "stdio: command arguments",
-);
+pub(crate) const MCP_ARGS: KeySpec =
+    KeySpec::new("args", KeyType::Array, "stdio: command arguments");
 pub(crate) const MCP_ENV: KeySpec = KeySpec::new(
     "env",
     KeyType::Object,
@@ -768,7 +712,7 @@ pub(crate) const EXECUTOR_SSH_USER: KeySpec = KeySpec::with_aliases(
 pub(crate) const EXECUTOR_PROJECT_KEYS: KeySpec = KeySpec::with_aliases(
     "projectKeys",
     &["project_keys"],
-    KeyType::Array(&KeyType::Str),
+    KeyType::Array,
     "project keys this machine serves; omitted or empty means every project",
 );
 pub(crate) const EXECUTOR_BINARY_PATH: KeySpec = KeySpec::with_aliases(
@@ -804,7 +748,7 @@ pub(crate) const EXECUTOR_DISPLAY_NAME: KeySpec = KeySpec::with_aliases(
 pub(crate) const EXECUTOR_EXTRA_SSH_ARGS: KeySpec = KeySpec::with_aliases(
     "extraSshArgs",
     &["extra_ssh_args"],
-    KeyType::Array(&KeyType::Str),
+    KeyType::Array,
     "transport-only ssh arguments; -4 or -6",
 );
 pub(crate) const EXECUTOR_NEW_NAME: KeySpec = KeySpec::with_aliases(
@@ -838,11 +782,6 @@ pub(crate) const EXECUTOR_BUILD_ROOT: KeySpec = KeySpec::new(
     "buildRoot",
     KeyType::Str,
     "local only: an existing directory on another volume where the runner's own executor keeps its cells, managed objects, dependency catalog and build caches; null restores the home. Written while the volume is mounted (it gets a marker), and takes effect at the next runner start. While the volume is unplugged the machine stays attached and declines work that needs a cell, and it adopts its cells again when the volume returns",
-);
-pub(crate) const EXECUTOR_WEIGHT_ROOTS: KeySpec = KeySpec::new(
-    "weightRoots",
-    KeyType::Array(&KeyType::Str),
-    "absolute directories on this machine, such as another account's Hugging Face cache or model folder, where its inference starts look for pinned model files to reuse (verified by hash) before any download; replaces the earlier list, [] removes them. A root its executor's account cannot read is named on this page once the machine reports",
 );
 pub(crate) const EXECUTOR_MEMORY_DIAGNOSTIC: KeySpec = KeySpec::new(
     "memoryDiagnostic", KeyType::Object,
@@ -1050,7 +989,7 @@ pub(crate) const SETTINGS_MODELS: KeySpec = KeySpec::new(
 );
 pub(crate) const SETTINGS_ENABLED_PROVIDERS: KeySpec = KeySpec::new(
     "enabledProviders",
-    KeyType::Array(&KeyType::Str),
+    KeyType::Array,
     "providers installed in this workspace, e.g. [claude, openrouter]; refused when it would strand call routing",
 );
 pub(crate) const SETTINGS_DECISION_MODEL: KeySpec = KeySpec::new(
@@ -1113,7 +1052,7 @@ pub(crate) const SETTINGS_INFERENCE: KeySpec = KeySpec::new(
 pub(crate) const SETTINGS_SERVED_API: KeySpec = KeySpec::new(
     "servedApi",
     KeyType::Object,
-    "{bind?:\"addr:port\", tls?:{certPath,keyPath}, loadWaitSecs?}|null replaces the section; the OpenAI-compatible listener for outside clients (off without bind; the listener starts, stops or rebinds as the section changes, unless the orch's --served-api-listen holds it), and how long a request waits for a local model to load; clients name models by their real names; client keys live at cairn://models/clients",
+    "{bind?:\"addr:port\", tls?:{certPath,keyPath}, loadWaitSecs?}|null replaces the section; the OpenAI-compatible listener for outside clients (off without bind; a restart applies a changed bind), and how long a request waits for a local model to load; clients name models by their real names; client keys live at cairn://models/clients",
 );
 pub(crate) const SETTINGS_MAX_THINKING_TOKENS: KeySpec = KeySpec::new(
     "maxThinkingTokens",
@@ -1182,11 +1121,6 @@ pub(crate) const SETTINGS_EXTERNAL_REPLIES: KeySpec = KeySpec::new(
     KeyType::Str,
     "policy for replies addressed to an external correspondent",
 );
-pub(crate) const SETTINGS_AGY_PLAN_CHOICE: KeySpec = KeySpec::new(
-    "agyPlanChoice",
-    KeyType::Str,
-    "billing option of provider-reported Antigravity Ultra; null clears the choice",
-);
 pub(crate) const SETTINGS_OPENROUTER_ROUTING: KeySpec = KeySpec::new(
     "openrouterRouting",
     KeyType::Object,
@@ -1250,16 +1184,12 @@ pub(crate) const PROJECT_REF_STORE_PRUNE: KeySpec = KeySpec::with_aliases(
 );
 
 // --- project settings ---
-pub(crate) const PS_SETUP_COMMANDS: KeySpec = KeySpec::with_aliases(
-    "setupCommands",
-    &["setup_commands"],
-    KeyType::Array(&KeyType::Str),
-    "",
-);
+pub(crate) const PS_SETUP_COMMANDS: KeySpec =
+    KeySpec::with_aliases("setupCommands", &["setup_commands"], KeyType::Array, "");
 pub(crate) const PS_TERMINAL_COMMANDS: KeySpec = KeySpec::with_aliases(
     "terminalCommands",
     &["terminal_commands"],
-    KeyType::Array(&KeyType::Object),
+    KeyType::Array,
     "[{name,command}]",
 );
 pub(crate) const PS_MATERIALIZATION_POPULATE: KeySpec = KeySpec::with_aliases(
@@ -1276,8 +1206,8 @@ pub(crate) const PS_ACCOUNT_OVERRIDES: KeySpec = KeySpec::with_aliases(
 );
 pub(crate) const PS_REFERENCES: KeySpec = KeySpec::new(
     "references",
-    KeyType::Any,
-    "{add[{name, git|path, description?, branch?}], remove[names], refresh[names]}; Workspace also accepts a complete reference array or null reset",
+    KeyType::Object,
+    "{add[{name, git|path, description?, branch?}], remove[names], refresh[names]}",
 );
 
 // --- posts ---
@@ -1293,7 +1223,7 @@ pub(crate) const POST_SCOPE: KeySpec = KeySpec::new(
 pub(crate) const POST_CAMP: KeySpec = KeySpec::new(
     "camp",
     KeyType::Str,
-    "with scope:\"camp\" only: canonical camp URI of your own project (cairn://p/PROJECT/camps/SLUG); your thread must be a member; every open top-level thread is in base camp",
+    "with scope:\"camp\" only: canonical camp URI of your own project (cairn://p/PROJECT/camps/SLUG); your thread must be a member; every open thread is in base camp",
 );
 pub(crate) const FEED_ACK: KeySpec = KeySpec::new(
     "ack",

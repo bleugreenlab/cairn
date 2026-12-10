@@ -741,10 +741,8 @@ async fn no_prompt_grant_or_listing_holds_an_unsalted_act_digest() {
     assert_eq!(stored_text.len(), 1);
     assert!(stored_text[0].contains("\"salt\""), "{}", stored_text[0]);
     stored_text.push(prompt_row);
-    stored_text.push(crate::grants::read_grants(&f.orch.db.local).await.unwrap());
-    let page = crate::grants::read_grant(&f.orch.db.local, &grant.id)
-        .await
-        .unwrap();
+    stored_text.push(crate::grants::read_grants(&f.orch.db.local).await);
+    let page = crate::grants::read_grant(&f.orch.db.local, &grant.id).await;
     assert!(
         page.contains("exactly the approved act sha256:v2:"),
         "{page}"

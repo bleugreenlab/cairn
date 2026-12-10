@@ -1,9 +1,7 @@
-//! Project and workspace configuration.
+//! File-based configuration reading.
 //!
-//! The project's database row selects its configuration source. The canonical
-//! `project_source` reader resolves either live/immutable InTree content or a
-//! pinned commit in the Workspace project store. Library readers receive the
-//! selected definitions root separately from the checkout used to populate code.
+//! This module reads recipes, agents, and skills directly from files.
+//! Files are the source of truth - the database only stores runtime state (executions, jobs, etc.).
 //!
 //! ## File Structure
 //!
@@ -18,7 +16,7 @@
 //!     └── my-skill.md
 //! ```
 //!
-//! InTree project-level configs (with the project's existing trust policy):
+//! Project-level configs (stored in project directory, can be version-controlled):
 //! ```text
 //! [project-dir]/.cairn/
 //! ├── recipes/
@@ -28,11 +26,6 @@
 //! └── skills/
 //!     └── project-skill.md
 //! ```
-//!
-//! Workspace-held project configs use `<cairn-home>/project-config/<stable-id>/`.
-//! Its Git root contains `config.yaml` and the definition directories directly,
-//! not another `.cairn/`. Readers use retained, commit-specific materialized views;
-//! writes publish attributed child commits without touching the code checkout.
 //!
 //! ## ID = Filename
 //!
@@ -47,16 +40,13 @@ pub mod credential_witness;
 pub mod dev_commands;
 pub mod keybinds;
 pub mod keychain_read;
-pub mod library_roots;
 pub mod machine_services;
 pub mod mcp_import;
 pub mod mcp_servers;
 pub mod mcp_setup;
 pub mod mcp_tools;
 pub mod pack;
-pub mod project_config_store;
 pub mod project_settings;
-pub mod project_source_context;
 pub mod recipes;
 pub mod responses;
 pub mod routes;
@@ -66,13 +56,10 @@ pub mod skill_archive;
 pub mod skill_package;
 pub mod skills;
 pub mod snapshot_migrate;
-pub mod tree_readers;
 pub mod workflows;
 pub mod yaml_edit;
 pub use cairn_config::files::*;
 pub use cairn_config::library;
-pub use cairn_config::project_source;
-pub use cairn_config::served_api;
 
 use cairn_config::library::LibraryRoots;
 use std::path::{Path, PathBuf};
@@ -114,6 +101,108 @@ pub async fn get_project_path(db: &LocalDb, project_id: &str) -> Result<PathBuf,
     Ok(PathBuf::from(repo_path))
 }
 
+/// Commit project-scoped config changes in a project's **canonical checkout**.
+///
+/// Project resource mutations (`write cairn://p/PROJECT/skills/...` and friends)
+/// and read-path config migrations rewrite files under `[project]/.cairn/`. Those
+/// edits land in the user's canonical repo — not the runner logical head — so without
+/// committing them they float as uncommitted dirty state in the user's repo.
+///
+/// Stages only the `.cairn` tree (leaving unrelated dirty state untouched) and
+/// commits it with Cairn's inline identity. The commit is **best effort**: the
+/// file write has already succeeded and is never rolled back, so a failure here
+/// is logged as a warning rather than surfaced as a mutation error. Returns the
+/// new commit sha when a commit was actually made; returns `None` when
+/// `project_path` is not inside a git work tree (e.g. a workspace `~/.cairn`
+/// directory), when there was nothing to commit, or when staging/committing
+/// failed.
+fn commit_project_config_change(project_path: &Path, msg: &str) -> Option<String> {
+    // Only operate inside a real git work tree. Workspace config lives in
+    // ~/.cairn, which is not a repo, so this guard makes the helper a safe no-op
+    // for workspace-scoped writes.
+    let inside = crate::env::git()
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(project_path)
+        .output()
+        .ok()?;
+    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+        return None;
+    }
+
+    // Stage only the .cairn config tree so unrelated dirty state in the canonical
+    // checkout is left alone.
+    match crate::env::git()
+        .args(["add", "--", ".cairn"])
+        .current_dir(project_path)
+        .output()
+    {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            log::warn!(
+                "Failed to stage project config in {:?}: {}",
+                project_path,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            return None;
+        }
+        Err(e) => {
+            log::warn!("Failed to stage project config in {:?}: {e}", project_path);
+            return None;
+        }
+    }
+
+    git_commit_with_identity(project_path, msg)
+}
+
+/// Commit the currently-staged index in `repo_root` with Cairn's inline
+/// identity, returning the new commit sha. A "nothing to commit" result is the
+/// expected no-op when staging produced no change, not a failure.
+fn git_commit_with_identity(repo_root: &Path, msg: &str) -> Option<String> {
+    match crate::env::git()
+        .args([
+            "-c",
+            "user.name=Cairn",
+            "-c",
+            "user.email=cairn@local.invalid",
+            "commit",
+            "-m",
+            msg,
+        ])
+        .current_dir(repo_root)
+        .output()
+    {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if !combined.contains("nothing to commit") {
+                log::warn!(
+                    "Failed to commit config in {:?}: {}",
+                    repo_root,
+                    combined.trim()
+                );
+            }
+            return None;
+        }
+        Err(e) => {
+            log::warn!("Failed to commit config in {:?}: {e}", repo_root);
+            return None;
+        }
+    }
+
+    let head = crate::env::git()
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo_root)
+        .output()
+        .ok()?;
+    head.status
+        .success()
+        .then(|| String::from_utf8_lossy(&head.stdout).trim().to_string())
+}
+
 /// Ensure config directories exist
 pub fn ensure_config_dirs(config_dir: &Path) -> Result<(), String> {
     for dir in ["recipes", "agents", "responses", "routes", "skills"] {
@@ -142,16 +231,17 @@ pub fn slugify(name: &str) -> String {
 /// This loads recipes from YAML files rather than the database, since files
 /// are the source of truth for recipe configuration.
 pub(crate) fn get_recipe_from_files(
-    roots: &LibraryRoots,
+    config_dir: &std::path::Path,
+    project_path: Option<&std::path::Path>,
     recipe_id: &str,
 ) -> Result<crate::models::Recipe, String> {
     log::info!(
-        "get_recipe_from_files: loading recipe_id={} from selected project layer={:?}",
+        "get_recipe_from_files: loading recipe_id={} from project_path={:?}",
         recipe_id,
-        roots.project
+        project_path
     );
 
-    let file_recipe = recipes::get_recipe(roots, recipe_id)?
+    let file_recipe = recipes::get_recipe(&LibraryRoots::at(config_dir, project_path), recipe_id)?
         .ok_or_else(|| format!("Recipe not found: {}", recipe_id))?;
 
     log::info!(
@@ -216,9 +306,11 @@ pub async fn get_recipe_as_snapshot(
     use crate::models::{AgentSnapshot, RecipeNodeType, RecipeSnapshot};
     use std::collections::HashMap;
 
-    // Pin one source snapshot for the recipe and every referenced agent.
-    let roots = library_roots::load(db, config_dir, Some(project_id)).await?;
-    let recipe = get_recipe_from_files(&roots, recipe_id)?;
+    // Get project path for file-based config lookup
+    let project_path = get_project_path(db, project_id).await?;
+
+    // Load the recipe from files
+    let recipe = get_recipe_from_files(config_dir, Some(&project_path), recipe_id)?;
 
     // Build recipe snapshot
     let recipe_snapshot = RecipeSnapshot {
@@ -249,7 +341,10 @@ pub async fn get_recipe_as_snapshot(
             continue;
         }
 
-        if let Ok(Some(file_agent)) = agents::get_agent(&roots, &agent_id) {
+        if let Ok(Some(file_agent)) = agents::get_agent(
+            &LibraryRoots::at(config_dir, Some(&project_path)),
+            &agent_id,
+        ) {
             agents.insert(agent_id.clone(), file_agent.snapshot());
         }
     }

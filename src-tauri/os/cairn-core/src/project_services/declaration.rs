@@ -7,10 +7,9 @@
 //! and the [`ServiceSource`] seam through which the supervisor reads packages.
 //!
 //! The seam exists so that *where* a package comes from stays a property of
-//! the selected source. [`BaseTipSource`] reads an InTree project's default-branch
-//! tip; [`WorkspaceSource`] reads a pinned configuration-store commit under
-//! `services/`. Both reuse bounded object reads and never read working files.
-//! Nothing outside this module may assume the base tip.
+//! one implementation. Today that is [`BaseTipSource`], which reads the
+//! project's default-branch tip from the object store and never the operator's
+//! working copy. Nothing outside this module may assume the base tip.
 
 use cairn_codec::objects::{ObjectReadError, ObjectStore, TreeEntryKind};
 use cairn_common::executor_protocol::ExecutorSelector;
@@ -22,6 +21,8 @@ use std::time::Duration;
 
 use crate::orchestrator::Orchestrator;
 
+/// The directory every project service package lives under.
+pub(crate) const SERVICES_DIR: &str = ".cairn/services";
 /// The manifest filename inside a service package.
 pub(crate) const MANIFEST_FILE: &str = "service.yaml";
 /// The entry a manifest that names none runs.
@@ -509,10 +510,9 @@ pub(crate) struct PackageOrigin {
 impl PackageOrigin {
     /// `.cairn/services/<id>` at the base tip.
     pub(crate) fn repository(id: &str) -> Self {
-        let services_dir = cairn_config::project_source::tree_rel("services");
         Self {
-            package: format!("{services_dir}/{id}"),
-            manifest: format!("{services_dir}/{id}/{MANIFEST_FILE}"),
+            package: format!("{SERVICES_DIR}/{id}"),
+            manifest: format!("{SERVICES_DIR}/{id}/{MANIFEST_FILE}"),
             pack_owned: false,
         }
     }
@@ -552,8 +552,12 @@ pub(crate) fn is_valid_service_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-/// Parse and validate a manifest for the service `id`, naming `origin` in its
-/// errors.
+/// Parse and validate a manifest for the service `id`.
+pub(crate) fn parse_service_manifest(id: &str, text: &str) -> Result<ServiceDeclaration, String> {
+    parse_service_manifest_in(&PackageOrigin::repository(id), id, text)
+}
+
+/// [`parse_service_manifest`], naming `origin` in its errors.
 pub(crate) fn parse_service_manifest_in(
     origin: &PackageOrigin,
     id: &str,
@@ -1166,17 +1170,12 @@ pub(crate) fn package_from_files_in(
 pub(crate) struct BaseTipSource {
     repo_path: PathBuf,
     commit: String,
-    services_dir: String,
 }
 
 impl BaseTipSource {
     /// A source at `commit` in the repository at `repo_path`.
     pub(crate) fn at_commit(repo_path: PathBuf, commit: String) -> Result<Self, String> {
-        let source = Self {
-            repo_path,
-            commit,
-            services_dir: cairn_config::project_source::tree_rel("services"),
-        };
+        let source = Self { repo_path, commit };
         source.store()?;
         Ok(source)
     }
@@ -1191,28 +1190,17 @@ impl BaseTipSource {
                 .await?
                 .filter(|path| !path.is_empty())
                 .ok_or_else(|| format!("project {project_id} has no repository"))?;
-        let branch = crate::orchestrator::base_advance::load_project_default_branch(
-            &db,
-            &orch.config_dir,
-            project_id,
-        )
-        .await?
-        .filter(|branch| !branch.is_empty())
-        .ok_or_else(|| format!("project {project_id} has no default branch"))?;
+        let branch =
+            crate::orchestrator::base_advance::load_project_default_branch(&db, project_id)
+                .await?
+                .filter(|branch| !branch.is_empty())
+                .ok_or_else(|| format!("project {project_id} has no default branch"))?;
         let repo_root = PathBuf::from(&repo_path);
         // Checked here because git, spawned in a missing directory, reports
         // only "No such file or directory", naming neither the path nor why.
         if !tokio::fs::try_exists(&repo_root).await.unwrap_or(false) {
             return Err(format!(
                 "project {project_id}'s repository {repo_path} does not exist"
-            ));
-        }
-        // A service is code the repository ships, so an untrusted project's
-        // `.cairn/services` are not in force.
-        if !crate::config::library::trust::is_trusted(&repo_root) {
-            return Err(crate::config::library::untrusted_config_reason(
-                &repo_root,
-                "Its services",
             ));
         }
         let commit = crate::projects::codemap::head_commit(orch, &repo_root, &branch).await?;
@@ -1228,14 +1216,6 @@ impl BaseTipSource {
             .map_err(|error| format!("open repository object store: {error}"))
     }
 
-    fn origin(&self, id: &str) -> PackageOrigin {
-        PackageOrigin {
-            package: format!("{}/{id}", self.services_dir),
-            manifest: format!("{}/{id}/{MANIFEST_FILE}", self.services_dir),
-            pack_owned: false,
-        }
-    }
-
     fn limits() -> cairn_codec::objects::ObjectReadLimits {
         crate::mcp::handlers::read::object_read::serve_limits()
     }
@@ -1249,8 +1229,7 @@ impl ServiceSource for BaseTipSource {
     fn list(&self) -> Result<Vec<ServiceListing>, String> {
         let store = self.store()?;
         let limits = Self::limits();
-        let services_dir = &self.services_dir;
-        let entries = match store.entries_at_commit(&self.commit, services_dir, &limits) {
+        let entries = match store.entries_at_commit(&self.commit, SERVICES_DIR, &limits) {
             Ok(entries) => entries,
             Err(ObjectReadError::PathNotFound(_)) => return Ok(Vec::new()),
             Err(error) => return Err(error.to_string()),
@@ -1260,7 +1239,7 @@ impl ServiceSource for BaseTipSource {
             if entry.kind != TreeEntryKind::Tree {
                 continue;
             }
-            let manifest_path = format!("{services_dir}/{}/{MANIFEST_FILE}", entry.name);
+            let manifest_path = format!("{SERVICES_DIR}/{}/{MANIFEST_FILE}", entry.name);
             let text = match store.read_path_at_commit(&self.commit, &manifest_path, &limits) {
                 Ok(bytes) => bytes,
                 // A directory without a manifest is not a service.
@@ -1268,7 +1247,7 @@ impl ServiceSource for BaseTipSource {
                 Err(error) => return Err(error.to_string()),
             };
             let declaration = match std::str::from_utf8(&text) {
-                Ok(text) => parse_service_manifest_in(&self.origin(&entry.name), &entry.name, text),
+                Ok(text) => parse_service_manifest(&entry.name, text),
                 Err(_) => Err(format!("{manifest_path} is not UTF-8")),
             };
             listings.push(ServiceListing {
@@ -1284,7 +1263,7 @@ impl ServiceSource for BaseTipSource {
         if !is_valid_service_id(id) {
             return Ok(None);
         }
-        let prefix = format!("{}/{id}", self.services_dir);
+        let prefix = format!("{SERVICES_DIR}/{id}");
         let store = self.store()?;
         let limits = Self::limits();
         let items = match store.walk_commit(&self.commit, &prefix, &limits) {
@@ -1311,30 +1290,7 @@ impl ServiceSource for BaseTipSource {
         if !files.iter().any(|(path, _)| path == MANIFEST_FILE) {
             return Ok(None);
         }
-        package_from_files_in(&self.origin(id), id, files).map(Some)
-    }
-}
-
-/// Packages from one pinned, committed Workspace snapshot, never its working files.
-pub(crate) struct WorkspaceSource(BaseTipSource);
-
-impl WorkspaceSource {
-    pub(crate) fn at_commit(repo_path: PathBuf, commit: String) -> Result<Self, String> {
-        let mut source = BaseTipSource::at_commit(repo_path, commit)?;
-        source.services_dir = "services".to_string();
-        Ok(Self(source))
-    }
-}
-
-impl ServiceSource for WorkspaceSource {
-    fn revision(&self) -> &str {
-        self.0.revision()
-    }
-    fn list(&self) -> Result<Vec<ServiceListing>, String> {
-        self.0.list()
-    }
-    fn package(&self, id: &str) -> Result<Option<ServicePackage>, String> {
-        self.0.package(id)
+        package_from_files(id, files).map(Some)
     }
 }
 
@@ -1343,10 +1299,6 @@ mod tests {
     use super::*;
 
     const ECHO: &str = "name: Echo\ndescription: Says it back.\n";
-
-    fn parse_service_manifest(id: &str, text: &str) -> Result<ServiceDeclaration, String> {
-        parse_service_manifest_in(&PackageOrigin::repository(id), id, text)
-    }
 
     fn files(entries: &[(&str, &str)]) -> Vec<(String, Vec<u8>)> {
         entries
@@ -1721,49 +1673,6 @@ probe:
             advanced.package("echo").unwrap().unwrap().source_hash,
             package.source_hash
         );
-    }
-
-    #[test]
-    fn workspace_packages_are_pinned_and_ignore_nested_tree_services() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        git(repo, &["init", "-b", "main"]);
-        write(repo, "services/echo/service.yaml", ECHO);
-        write(repo, "services/echo/main.ts", "store-v1");
-        write(repo, ".cairn/services/planted/service.yaml", ECHO);
-        write(repo, ".cairn/services/planted/main.ts", "planted");
-        git(repo, &["add", "."]);
-        git(repo, &["commit", "-m", "initial"]);
-        let first = git(repo, &["rev-parse", "HEAD"]);
-        let source = WorkspaceSource::at_commit(repo.to_path_buf(), first.clone()).unwrap();
-        assert_eq!(source.revision(), first);
-        assert_eq!(
-            source
-                .list()
-                .unwrap()
-                .iter()
-                .map(|s| s.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["echo"]
-        );
-        assert!(source.package("planted").unwrap().is_none());
-        let package = source.package("echo").unwrap().unwrap();
-        assert_eq!(
-            package.files,
-            files(&[("main.ts", "store-v1"), ("service.yaml", ECHO)])
-        );
-        write(repo, "services/echo/main.ts", "store-v2");
-        assert_eq!(source.package("echo").unwrap().unwrap(), package);
-        git(repo, &["add", "."]);
-        git(repo, &["commit", "-m", "edit"]);
-        let next =
-            WorkspaceSource::at_commit(repo.to_path_buf(), git(repo, &["rev-parse", "HEAD"]))
-                .unwrap();
-        assert_ne!(
-            next.package("echo").unwrap().unwrap().source_hash,
-            package.source_hash
-        );
-        assert_eq!(source.package("echo").unwrap().unwrap(), package);
     }
 
     #[test]

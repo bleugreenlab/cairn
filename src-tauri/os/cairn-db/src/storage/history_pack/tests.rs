@@ -866,9 +866,7 @@ async fn the_scope_migration_keeps_a_populated_catalog() {
     use crate::storage::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
 
     let temp = tempfile::tempdir().unwrap();
-    let db = LocalDb::open_unsynced_for_test(temp.path().join("scopes.db"))
-        .await
-        .unwrap();
+    let db = LocalDb::open(temp.path().join("scopes.db")).await.unwrap();
     let before: Vec<_> = TURSO_MIGRATIONS
         .iter()
         // The reconstruction and eviction columns are added to the table this

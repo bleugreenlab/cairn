@@ -54,7 +54,7 @@ fn model_defaults(settings: &cairn_core::models::Settings) -> String {
     .concat()
 }
 
-pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String> {
+pub(super) async fn read_settings(orch: &Orchestrator) -> String {
     let mut out = String::from("# Workspace settings\n\n");
 
     // Capture YAML-backed sections together; runtime probes and awaits must
@@ -68,8 +68,10 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
                 cairn_core::config::settings::load_build_services(&orch.config_dir),
             ))
         });
-    let (settings, inference, served, build_services) =
-        snapshot.map_err(|error| format!("Settings unavailable: {error}"))?;
+    let (settings, inference, served, build_services) = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(error) => return format!("{out}Settings unavailable: {error}\n"),
+    };
 
     // --- App preferences ---
     out.push_str(&format!(
@@ -307,28 +309,16 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
 
     // --- Served API ---
     out.push_str("## Served API\n\n");
-    {
-        use cairn_core::internal::orchestrator::served_api::{listener, listener_status};
-        match &served.bind {
-            None => out.push_str("- bind: none (off)\n"),
-            Some(bind) => out.push_str(&format!(
-                "- bind: {bind} ({})\n",
-                if served.tls.is_some() {
-                    "TLS"
-                } else {
-                    "plain HTTP"
-                }
-            )),
-        }
-        if let Some(flag) = listener::flag() {
-            out.push_str(&format!(
-                "- held by the orch's --served-api-listen {flag}, over the bind\n"
-            ));
-        }
-        out.push_str(&format!(
-            "- listener: {} (follows a write at once)\n",
-            listener_status()
-        ));
+    match &served.bind {
+        None => out.push_str("- listener: off (no `servedApi.bind`)\n"),
+        Some(bind) => out.push_str(&format!(
+            "- listener: {bind} ({})\n",
+            if served.tls.is_some() {
+                "TLS"
+            } else {
+                "plain HTTP"
+            }
+        )),
     }
     out.push_str(&format!("- load wait: {}s\n", served.load_wait().as_secs()));
     out.push_str("- clients and status: cairn://models/clients\n\n");
@@ -363,93 +353,12 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
     }
     out.push('\n');
 
-    out.push_str(&secret_store_section(
-        &cairn_core::security::secret_store_escrow::summary(),
-    ));
-
-    Ok(out)
-}
-
-fn when(at: Option<i64>) -> String {
-    at.and_then(|at| chrono::DateTime::from_timestamp(at, 0))
-        .map_or("never".into(), |at| {
-            at.format("%Y-%m-%d %H:%M UTC").to_string()
-        })
-}
-
-/// What agents may know of the secret store's escrow: whether each kind is
-/// set up and when. No code id, address or path; escrow and restore are
-/// desktop acts.
-fn secret_store_section(
-    summary: &cairn_core::security::secret_store_escrow::EscrowSummary,
-) -> String {
-    let mut out = String::from("## Secret store (read-only)\n\n");
-    out.push_str(&format!("- state: {}\n", summary.state));
-    out.push_str(&format!(
-        "- recovery code: {}\n",
-        if summary.recovery_code.issued {
-            format!("issued {}", when(summary.recovery_code.issued_at))
-        } else {
-            "not set up".into()
-        }
-    ));
-    out.push_str(&format!(
-        "- OpenBao escrow: {}\n",
-        if summary.openbao.configured {
-            format!(
-                "configured, last verified {}",
-                when(summary.openbao.last_verified_at)
-            )
-        } else {
-            "not configured".into()
-        }
-    ));
-    out.push_str(&format!(
-        "- backup: {}\n",
-        if summary.backup.configured {
-            format!(
-                "configured, last success {}, last failure {}",
-                when(summary.backup.last_success_at),
-                when(summary.backup.last_failure_at)
-            )
-        } else {
-            "not configured".into()
-        }
-    ));
-    out.push_str("- escrow and restore are desktop-only, behind Touch ID\n\n");
     out
 }
 
 #[cfg(test)]
 mod tests {
     use cairn_core::models::UpdateSettings;
-
-    #[test]
-    fn the_secret_store_section_says_only_whether_and_when() {
-        use cairn_core::security::secret_store_escrow::*;
-        let text = super::secret_store_section(&EscrowSummary {
-            state: "ready",
-            recovery_code: RecoveryCodeSummary {
-                issued: true,
-                issued_at: Some(1_764_979_200),
-            },
-            openbao: OpenbaoSummary {
-                configured: false,
-                last_verified_at: None,
-            },
-            backup: BackupSummary {
-                configured: false,
-                last_success_at: None,
-                last_failure_at: None,
-            },
-        });
-        assert!(
-            text.contains("- recovery code: issued 2025-12-06 00:00 UTC"),
-            "{text}"
-        );
-        assert!(text.contains("- OpenBao escrow: not configured"), "{text}");
-        assert!(!text.contains("R-"), "no code id: {text}");
-    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn every_model_default_renders_set_or_as_what_unset_means() {
@@ -461,7 +370,7 @@ mod tests {
             embedding_model: Some(Some("ollama/nomic-embed-text".into())),
             ..Default::default()
         });
-        let set = super::read_settings(&orch).await.unwrap();
+        let set = super::read_settings(&orch).await;
         for line in [
             "- decisionModel: `sm`",
             "- imageModel: `codex/gpt-image-2`",

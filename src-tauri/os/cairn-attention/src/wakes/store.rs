@@ -161,11 +161,10 @@ fn issue_resolution_watch(
             .collect(),
         _ => return None,
     };
-    // Every terminal status, spelled with or without `done`: a definition
-    // written before `done` existed still means the whole set.
-    let statuses: std::collections::BTreeSet<_> = statuses.into_iter().collect();
-    (statuses == std::collections::BTreeSet::from(["closed", "failed", "merged"])
-        || statuses == std::collections::BTreeSet::from(["closed", "done", "failed", "merged"]))
+    (statuses
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        == std::collections::BTreeSet::from(["closed", "failed", "merged"]))
     .then(|| cairn_uri::canonicalize_uri_identity(issue))
 }
 

@@ -10,6 +10,7 @@ use crate::agent_process::stream::TranscriptEvent;
 use crate::backends::{self, SessionConfig, SessionStart};
 use crate::identity::CredentialStoreExt;
 use crate::models::Model;
+use cairn_config::library::LibraryRoots;
 use cairn_models::wire::claude_stream::ClaudeEvent;
 use cairn_session::agent_process::stream::TranscriptJson;
 
@@ -1088,9 +1089,7 @@ struct SessionDbContext {
     /// Active project threads, for the Project Threads section. Empty when
     /// the run's job was delegated by another job (`cairn:~/tasks`): its
     /// parent owns cross-thread routing, so it is not handed the thread list.
-    /// `(home, jurisdiction)` in prompt order: each top-level thread, then its
-    /// child threads.
-    available_threads: Vec<(cairn_uri::ThreadHome, Option<String>)>,
+    available_threads: Vec<(String, Option<String>)>,
 }
 
 fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbContext, String> {
@@ -1181,23 +1180,13 @@ fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbCont
                             // an agent may address, so it carries active threads
                             // only. A closed thread leaves the block on the next
                             // session built and returns to it on reopen.
-                            // A child thread rides under its parent (tenet 1510).
-                            "SELECT t.name, t.jurisdiction, parent.name FROM threads t
-                               LEFT JOIN threads parent ON parent.id = t.parent_thread_id
-                              WHERE t.project_id = ?1 AND t.status = 'active'
-                                AND (parent.id IS NULL OR parent.status = 'active')
-                              ORDER BY COALESCE(parent.name, t.name), parent.name IS NOT NULL, t.name",
+                            "SELECT name, jurisdiction FROM threads
+                             WHERE project_id = ?1 AND status = 'active' ORDER BY name",
                             (project_id,),
                         )
                         .await?;
                     while let Some(thread_row) = thread_rows.next().await? {
-                        available_threads.push((
-                            cairn_db::lineage::thread_home(
-                                thread_row.text(0)?,
-                                thread_row.opt_text(2)?,
-                            ),
-                            thread_row.opt_text(1)?,
-                        ));
+                        available_threads.push((thread_row.text(0)?, thread_row.opt_text(1)?));
                     }
                 }
 
@@ -1564,7 +1553,7 @@ fn build_project_checks_section(
 
     let mut out = String::from("## Project checks\n\n");
     out.push_str(
-        "Configured checks from the selected project configuration, run automatically on a cadence:\n\n\
+        "Configured checks from `.cairn/config.yaml`, run automatically on a cadence:\n\n\
          - `when: write` checks run right after each source-touching commit; their verdicts \
          (with test counts) are appended to the committing tool result.\n\
          - `when: review` checks run in the background at every turn-end, re-running the \
@@ -1598,9 +1587,7 @@ fn build_project_checks_section(
          finished diff. When a suite verdict on another revision is genuinely the question — is \
          this red already on the base, is there a baseline for whoever comes next — \
          a check request answers it and records the observation through the same trusted \
-         path: `write` an append of `{suite, revision?, executor?}` to `cairn:~/checks`. Then \
-         either end your turn and the request's outcome wakes you when it settles (no call \
-         needed), or stay in the turn with \
+         path: `write` an append of `{suite, revision?, executor?}` to `cairn:~/checks`, then \
          `run({commands:[{waitFor:{kind:\"checks\",ref:\"<request URI>\",on:\"verdict\"}}]})`, \
          which holds no batch, slot or branch while it waits (`cairn check run` files the same \
          request from a shell and exits); a suite you run in a shell answers only for that shell. What checks \
@@ -2011,10 +1998,6 @@ async fn injected_channels_for_job(
 /// past the cursor costs its whole history, which is that channel's size, never
 /// the workspace's. The own-job exclusion is a correlated primary-key probe,
 /// because an `IN (SELECT ...)` list under `OR` is rebuilt for every row.
-///
-/// A channel message already handed to this job as a direct copy (see
-/// [`ISSUE_CHANNEL_COPY_PREFIX`]) is skipped too, by a probe of the copy's
-/// recipient rows on their primary key, so the issue's agent reads it once.
 const CHANNEL_MESSAGES_SQL: &str = "SELECT rowid, sender_name, content, created_at
      FROM messages INDEXED BY idx_messages_channel_seq
      WHERE channel_type = ?1 AND channel_id = ?2
@@ -2022,16 +2005,8 @@ const CHANNEL_MESSAGES_SQL: &str = "SELECT rowid, sender_name, content, created_
        AND (?4 = 1 OR sender_name != 'system')
        AND NOT EXISTS (SELECT 1 FROM runs r
                         WHERE r.id = messages.sender_run_id AND r.job_id = ?5)
-       AND NOT EXISTS (SELECT 1 FROM message_recipients mr
-                        WHERE mr.message_id = 'issue-channel:' || messages.id
-                          AND mr.recipient_job_id = ?5)
      ORDER BY rowid DESC
      LIMIT ?6";
-
-/// The id prefix of the direct copy of an issue-channel message delivered to
-/// the issue's agent: the copy of channel message `X` is `issue-channel:X`.
-/// [`CHANNEL_MESSAGES_SQL`] spells the same prefix.
-pub(crate) const ISSUE_CHANNEL_COPY_PREFIX: &str = "issue-channel:";
 
 /// The newest `limit` messages across `channels`, oldest first, excluding every
 /// run of `exclude_job_id` (a recipient never hears its own posts) and, unless
@@ -2476,114 +2451,6 @@ pub(crate) fn assemble_prompt_segments(
     segments
 }
 
-/// The segments a run's `system:prompt` event recorded, rebuilt exactly: the
-/// prompt that run's process was launched with. `None` unless the recorded
-/// text, its byte spans and its hash all agree (an archived stub or an event
-/// predating the boundary map does not), so a caller never launches with an
-/// approximation of the original.
-pub(crate) fn recorded_prompt_segments(data: &str) -> Option<Vec<PromptSegment>> {
-    let event: serde_json::Value = serde_json::from_str(data).ok()?;
-    let content = event.get("content")?.as_str()?;
-    let raw = event.get("raw")?;
-    if raw.get("hash")?.as_str()? != sha256_hex(content) {
-        return None;
-    }
-    let mut segments = Vec::new();
-    let mut at = 0usize;
-    for span in raw.get("segments")?.as_array()? {
-        let kind = match span.get("kind")?.as_str()? {
-            SEGMENT_KIND_CAIRN => SEGMENT_KIND_CAIRN,
-            SEGMENT_KIND_WORKSPACE => SEGMENT_KIND_WORKSPACE,
-            SEGMENT_KIND_PROJECT => SEGMENT_KIND_PROJECT,
-            SEGMENT_KIND_AGENT => SEGMENT_KIND_AGENT,
-            SEGMENT_KIND_DYNAMIC => SEGMENT_KIND_DYNAMIC,
-            _ => return None,
-        };
-        let offset = usize::try_from(span.get("byteOffset")?.as_u64()?).ok()?;
-        let len = usize::try_from(span.get("byteLen")?.as_u64()?).ok()?;
-        if offset != at {
-            return None;
-        }
-        segments.push(PromptSegment::new(
-            kind,
-            content.get(offset..offset.checked_add(len)?)?,
-        ));
-        at += len;
-    }
-    (at == content.len() && !segments.is_empty()).then_some(segments)
-}
-
-#[cfg(test)]
-mod recorded_prompt_tests {
-    use super::*;
-
-    /// The event exactly as `persist_system_prompt_event` serializes it.
-    fn recorded(segments: &[PromptSegment]) -> serde_json::Value {
-        let full = flatten_prompt_segments(segments);
-        let mut offset = 0;
-        let map: Vec<_> = segments
-            .iter()
-            .map(|segment| {
-                let span = serde_json::json!({"kind": segment.kind, "byteOffset": offset, "byteLen": segment.text.len()});
-                offset += segment.text.len();
-                span
-            })
-            .collect();
-        let event = TranscriptEvent {
-            event_type: "system:prompt".to_string(),
-            session_id: None,
-            parent_tool_use_id: None,
-            content: Some(full.clone()),
-            thinking: None,
-            tool_name: None,
-            tool_input: None,
-            tool_uses: None,
-            tool_use_id: None,
-            tool_result: None,
-            is_error: false,
-            thinking_ms: None,
-            queued_message_id: None,
-            raw: Some(serde_json::json!({
-                "backend": "claude",
-                "bytes": full.len(),
-                "hash": sha256_hex(&full),
-                "segments": map,
-            })),
-        };
-        serde_json::from_str(&event.observed().to_event_json()).unwrap()
-    }
-
-    #[test]
-    fn a_recorded_launch_prompt_rebuilds_exactly_or_not_at_all() {
-        let segments = assemble_prompt_segments(
-            "cairn",
-            Some("workspace"),
-            None,
-            Some("role\n<orientation/>"),
-            Some("<orientation/>"),
-        );
-        let event = recorded(&segments);
-        let rebuilt = recorded_prompt_segments(&event.to_string()).unwrap();
-        assert_eq!(
-            rebuilt
-                .iter()
-                .map(|segment| (segment.kind, segment.text.as_str()))
-                .collect::<Vec<_>>(),
-            segments
-                .iter()
-                .map(|segment| (segment.kind, segment.text.as_str()))
-                .collect::<Vec<_>>()
-        );
-
-        let mut altered = event.clone();
-        altered["content"] = serde_json::json!("cairn, archived");
-        assert!(recorded_prompt_segments(&altered.to_string()).is_none());
-        let mut unmapped = event;
-        unmapped["raw"]["segments"] = serde_json::json!([]);
-        assert!(recorded_prompt_segments(&unmapped.to_string()).is_none());
-    }
-}
-
 /// Concatenate every segment's text into the full system prompt string. Used by
 /// backends that deliver the prompt as a single blob (Claude's
 /// `--system-prompt-file`, OpenRouter's `system` message).
@@ -2702,25 +2569,20 @@ pub fn start_agent_session(
     let process_residence = process_residence.to_string_lossy().to_string();
     log::info!("Session home URI: {}", home_uri);
 
-    // The session's library and contextual policy come from the project's
-    // selected config source, resolved once for the whole launch.
-    let project_source = db_context
-        .project_id
-        .as_deref()
-        .map(|project_id| orch.project_source_context(project_id))
-        .transpose()?;
-    if let Some(source) = &project_source {
+    if let (Some(project_id), Some(project_path)) = (
+        db_context.project_id.as_deref(),
+        db_context.project_path.as_deref(),
+    ) {
         super::config_resource::migrate_contextual_disables_blocking(
             orch,
-            &source.project_id,
-            source,
+            project_id,
+            project_path,
         )?;
     }
-    let session_library =
-        crate::config::library_roots::roots(&orch.config_dir, project_source.as_ref());
     let contextual_ready = std::time::Instant::now();
-    let contextual_policy =
-        crate::config::library_roots::contextual_packages(project_source.as_ref());
+    let contextual_policy = crate::config::contextual_packages::load_contextual_packages(
+        db_context.project_path.as_deref(),
+    );
 
     // Compose and shadow once, then apply the same selected agent set to both
     // MCP initialization and the Available Agents prompt roster. The session's
@@ -2730,7 +2592,12 @@ pub fn start_agent_session(
         use crate::config::contextual_packages::ContextualPackageKind;
         use crate::config::{agents as config_agents, ConfigResult};
         let mut by_id = std::collections::BTreeMap::new();
-        for result in config_agents::list_agents(&session_library).unwrap_or_default() {
+        for result in config_agents::list_agents(&LibraryRoots::at(
+            &orch.config_dir,
+            db_context.project_path.as_deref(),
+        ))
+        .unwrap_or_default()
+        {
             if let ConfigResult::Ok(agent) = result {
                 by_id.entry(agent.id.clone()).or_insert(agent);
             }
@@ -2856,7 +2723,11 @@ pub fn start_agent_session(
 
         // Get list of available skills from files
         let available_skills_for_prompt: Vec<(String, String, String)> = {
-            let skills = config_skills::list_skills(&session_library).unwrap_or_default();
+            let skills = config_skills::list_skills(&LibraryRoots::at(
+                &orch.config_dir,
+                project_path_for_prompt.as_deref(),
+            ))
+            .unwrap_or_default();
             let mut by_id = std::collections::BTreeMap::new();
             for result in skills {
                 if let ConfigResult::Ok(skill) = result {
@@ -3008,53 +2879,24 @@ pub fn start_agent_session(
                 content.push_str(&format!(
                     "Read the full collection at cairn://p/{project_key}/threads. Threads in this project:\n\n"
                 ));
-                let mut children = false;
-                for (home, jurisdiction) in &available_threads_for_prompt {
-                    // A child thread is an indented line under its parent, its
-                    // charter cut to one line: route to the parent unless the
-                    // child's charter names the thing exactly.
-                    let (indent, charter) = if home.is_child() {
-                        children = true;
-                        (
-                            "  ",
-                            jurisdiction.as_deref().map(|value| {
-                                let flat = value.split_whitespace().collect::<Vec<_>>().join(" ");
-                                if flat.chars().count() > 160 {
-                                    format!("{}…", flat.chars().take(159).collect::<String>())
-                                } else {
-                                    flat
-                                }
-                            }),
-                        )
-                    } else {
-                        ("", jurisdiction.clone())
-                    };
+                for (name, jurisdiction) in &available_threads_for_prompt {
                     content.push_str(&format!(
-                        "{indent}- {}{}\n",
-                        cairn_uri::build_thread_uri(project_key, home),
-                        charter
+                        "- cairn://p/{project_key}/{}{}\n",
+                        name,
+                        jurisdiction
+                            .as_ref()
                             .map(|value| format!(" — {value}"))
                             .unwrap_or_default()
                     ));
-                }
-                if children {
-                    content.push_str(
-                        "\nAn indented thread is a child of the thread above it and reports to it. Route to the parent unless the child's charter names the thing exactly.\n",
-                    );
                 }
             }
 
             // Only locally configured server identity belongs in the trusted
             // prompt. Remote tool metadata is discovered through MCP resource
             // reads, never through the catalog store during prompt assembly.
-            // The launch's one resolved source (one pinned snapshot for a
-            // Workspace project), the same its library came from, feeds every
-            // project-config section of this prompt. A launch whose source
-            // cannot be resolved has already been refused.
-            let source = project_source.as_ref().map(|project| project.source());
             let mcp_servers = crate::config::mcp_servers::prompt_mcp_servers(
                 &orch.config_dir,
-                source.as_ref(),
+                project_path_for_prompt.as_deref(),
                 &crate::config::machine_services::MachineServiceSnapshot::capture(orch),
             );
             if let Some(section) =
@@ -3067,17 +2909,15 @@ pub fn start_agent_session(
             }
 
             // Inject project-config-derived sections: available terminals and
-            // project references. Both read from the same loaded project config,
-            // as it is in force: an untrusted in-tree project suggests no command.
-            if let Some(source) = source.as_ref() {
+            // project references. Both read from the same loaded project config.
+            if let Some(ref project_path) = project_path_for_prompt {
                 let proj_config =
-                    crate::config::project_settings::load_project_settings_in_force(source);
+                    crate::config::project_settings::load_project_settings_read_only(project_path);
 
                 // A reading role never commits, so the check cadence and the
                 // project's shortcut terminals are not its concern.
                 if let Some(checks) = proj_config.checks.as_ref().filter(|_| authoring) {
-                    let section = build_project_checks_section(checks);
-                    if let Some(section) = section {
+                    if let Some(section) = build_project_checks_section(checks) {
                         if !content.is_empty() {
                             content.push_str("\n\n");
                         }
@@ -3246,7 +3086,11 @@ pub fn start_agent_session(
     let resolved_identity = if let Some(identity) = identity_override {
         Some(identity)
     } else if let Some(provider) = routed_provider {
-        let session_id = session_start.session_id().to_string();
+        let session_id = match &session_start {
+            SessionStart::New { session_id }
+            | SessionStart::Resume { session_id, .. }
+            | SessionStart::Fork { session_id, .. } => session_id.clone(),
+        };
         resolve_routed_session_identity(
             orch,
             provider,
@@ -3527,7 +3371,6 @@ mod tests {
                     base_relative: false,
                     main_cadence: None,
                     tree: Default::default(),
-                    narrow_memory_class: None,
                 },
             ),
             (
@@ -3549,7 +3392,6 @@ mod tests {
                     base_relative: false,
                     main_cadence: None,
                     tree: Default::default(),
-                    narrow_memory_class: None,
                 },
             ),
         ]);
@@ -4911,7 +4753,6 @@ mod tests {
         let db = Arc::new(migrated_db().await);
         let fixture = crate::test_support::seed_thread_session(&db).await;
         let project = tempdir().unwrap();
-        crate::config::trust_for_test(project.path(), "project");
         std::fs::create_dir_all(project.path().join(".cairn")).unwrap();
         std::fs::write(
             project.path().join(".cairn/config.yaml"),
@@ -4962,7 +4803,7 @@ mod tests {
         let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let prompt_for = |run_id: &str, session_id: &str, agent_id: &str| {
             let agent = cairn_config::agents::get_agent(
-                &cairn_config::library::LibraryRoots::workspace(&orch.config_dir),
+                &LibraryRoots::workspace(&orch.config_dir),
                 agent_id,
             )
             .unwrap()
@@ -5067,7 +4908,7 @@ mod tests {
             context
                 .available_threads
                 .iter()
-                .map(|(home, _)| home.path())
+                .map(|(name, _)| name.clone())
                 .collect::<Vec<_>>()
         };
         let context = session_db_context(&orch, "run-threads").unwrap();
@@ -5684,49 +5525,10 @@ mod tests {
             "the read must seek its one channel:\n{plan}"
         );
         assert!(
-            !crate::storage::plan_has_sort(&plan),
+            !plan.contains("SORTER"),
             "a sorter materializes the whole channel instead of stopping at the limit:\n{plan}"
         );
         assert!(!plan.contains("SCAN messages"), "{plan}");
-    }
-
-    /// An issue-channel message delivered to the issue's agent as a direct copy
-    /// is not injected into that agent's catch-up a second time; every other
-    /// agent of the issue still hears it on the channel.
-    #[tokio::test]
-    async fn a_channel_message_delivered_as_a_direct_copy_is_not_injected_again() {
-        let db = migrated_db().await;
-        seed_session(&db).await;
-        insert_msg(
-            &db, "m1", "issue", "proj/1", None, "operator", "rebase", 1000,
-        )
-        .await;
-        let copy = format!("{ISSUE_CHANNEL_COPY_PREFIX}m1");
-        db.execute(
-            "INSERT INTO messages(id, channel_type, channel_id, sender_name, content, created_at)
-               VALUES(?1, 'direct', NULL, 'operator', 'rebase', 1000);
-             ",
-            params![copy.as_str()],
-        )
-        .await
-        .unwrap();
-        db.execute(
-            "INSERT INTO message_recipients(message_id, position, recipient_job_id, created_at, wake)
-               VALUES(?1, 0, 'j', 1000, 'wake')",
-            params![copy.as_str()],
-        )
-        .await
-        .unwrap();
-
-        assert!(
-            fetch_recent(&db, "proj/1", Some("j"), None)
-                .await
-                .is_empty(),
-            "the agent handed the copy must not read the channel row again"
-        );
-        let other = fetch_recent(&db, "proj/1", Some("another-job"), None).await;
-        assert_eq!(other.len(), 1, "every other agent still hears the channel");
-        assert_eq!(other[0].content, "rebase");
     }
 
     /// Both channels a run reads arrive as one oldest-first window of the newest

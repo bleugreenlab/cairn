@@ -69,15 +69,9 @@ pub async fn delete_issue(orch: &Orchestrator, issue_id: &str) -> Result<(), Str
         let _ = crate::orchestrator::lifecycle::kill_session(orch, run_id);
     }
 
-    let released = crud::delete_db(&owning_db, issue_id, &orch.anon_device_manager.device_id())
+    crud::delete_db(&owning_db, issue_id)
         .await
         .map_err(|e| e.to_string())?;
-
-    if released {
-        if let Err(error) = crate::execution::queue::settle(orch).await {
-            log::warn!("Queue settlement after issue deletion failed: {error}");
-        }
-    }
 
     if let Some(uri) = issue_uri.as_deref() {
         orch.enqueue_resource_delete(uri);

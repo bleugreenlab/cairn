@@ -83,18 +83,14 @@ pub fn payload_keys_are_schema_resolved(kind: ResourceKind) -> bool {
     )
 }
 
-/// Rough JSON type of a payload key, for documentation in rejections/affordances
-/// and for checking a value before the payload-key normalizer moves it onto a
-/// key whose spelling it nearly matches.
+/// Rough JSON type of a payload key, for documentation in rejections/affordances.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyType {
     Str,
     Bool,
     Int,
     Float,
-    /// An array whose elements are of the given type; `Any` when elements
-    /// legitimately take more than one shape.
-    Array(&'static KeyType),
+    Array,
     Object,
     Any,
 }
@@ -106,80 +102,10 @@ impl KeyType {
             KeyType::Bool => "bool",
             KeyType::Int => "int",
             KeyType::Float => "float",
-            KeyType::Array(_) => "array",
+            KeyType::Array => "array",
             KeyType::Object => "object",
             KeyType::Any => "any JSON value",
         }
-    }
-
-    /// Whether `value`'s JSON type is this type. Only the outer type is
-    /// checked: an array's elements are the handler's to validate. `null`
-    /// fits every type, because a patch clears a key by sending it.
-    pub fn admits(self, value: &serde_json::Value) -> bool {
-        use serde_json::Value;
-        match (self, value) {
-            (_, Value::Null) | (KeyType::Any, _) => true,
-            (KeyType::Str, Value::String(_)) | (KeyType::Bool, Value::Bool(_)) => true,
-            (KeyType::Int, Value::Number(n)) => n.is_i64() || n.is_u64(),
-            (KeyType::Float, Value::Number(_)) => true,
-            (KeyType::Array(_), Value::Array(_)) | (KeyType::Object, Value::Object(_)) => true,
-            _ => false,
-        }
-    }
-
-    /// The scalar element type when this is an array of one scalar type, the
-    /// shape in which a lone scalar can mean exactly a one-element array.
-    pub fn scalar_items(self) -> Option<KeyType> {
-        match self {
-            KeyType::Array(item) if item.is_scalar() => Some(*item),
-            _ => None,
-        }
-    }
-
-    fn is_scalar(self) -> bool {
-        matches!(
-            self,
-            KeyType::Str | KeyType::Bool | KeyType::Int | KeyType::Float
-        )
-    }
-
-    /// The type as a phrase that completes "which takes ...".
-    pub fn describe(self) -> String {
-        match self {
-            KeyType::Str => "a string".into(),
-            KeyType::Bool => "a boolean".into(),
-            KeyType::Int => "an integer".into(),
-            KeyType::Float => "a number".into(),
-            KeyType::Object => "an object".into(),
-            KeyType::Any => "any JSON value".into(),
-            KeyType::Array(KeyType::Any) => "an array".into(),
-            KeyType::Array(item) => format!("an array of {}", item.plural()),
-        }
-    }
-
-    fn plural(self) -> &'static str {
-        match self {
-            KeyType::Str => "strings",
-            KeyType::Bool => "booleans",
-            KeyType::Int => "integers",
-            KeyType::Float => "numbers",
-            KeyType::Array(_) => "arrays",
-            KeyType::Object => "objects",
-            KeyType::Any => "values",
-        }
-    }
-}
-
-/// The JSON type of a value as a phrase that completes "you sent ...".
-pub fn describe_value(value: &serde_json::Value) -> &'static str {
-    use serde_json::Value;
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "a boolean",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "an array",
-        Value::Object(_) => "an object",
     }
 }
 
@@ -200,25 +126,6 @@ pub struct KeySpec {
     pub aliases: &'static [&'static str],
     pub ty: KeyType,
     note: &'static str,
-    /// The keys of an object-typed key, where the contract declares them. Only
-    /// declared so a key sent one level too high can be moved into the one
-    /// object it belongs to; the handler still validates the interior.
-    pub nested: Option<NestedKeys>,
-}
-
-/// The declared interior of an object-typed payload key.
-#[derive(Debug, Clone, Copy)]
-pub struct NestedKeys {
-    /// Every key the object accepts.
-    pub keys: &'static [KeySpec],
-    /// Whether a payload without the object means the same as one with an
-    /// empty object. When false, sending the object is itself a choice (an
-    /// issue filing's `execution` starts a run), so a key is moved into it
-    /// only when the caller sent it.
-    pub absent_is_empty: bool,
-    /// Whether `true` sent for the object is shorthand for an empty one (an
-    /// issue filing's `execution: true`), so a key can be moved into it.
-    pub true_is_empty: bool,
 }
 
 impl KeySpec {
@@ -232,33 +139,6 @@ impl KeySpec {
             aliases: &[],
             ty,
             note,
-            nested: None,
-        }
-    }
-
-    /// Declare the keys this object-typed key accepts inside it.
-    pub(crate) const fn with_nested(self, keys: &'static [KeySpec], absent_is_empty: bool) -> Self {
-        Self {
-            nested: Some(NestedKeys {
-                keys,
-                absent_is_empty,
-                true_is_empty: false,
-            }),
-            ..self
-        }
-    }
-
-    /// Declare that `true` for this object means an empty one.
-    pub(crate) const fn with_true_as_empty(self) -> Self {
-        match self.nested {
-            Some(nested) => Self {
-                nested: Some(NestedKeys {
-                    true_is_empty: true,
-                    ..nested
-                }),
-                ..self
-            },
-            None => self,
         }
     }
 
@@ -273,7 +153,6 @@ impl KeySpec {
             aliases,
             ty,
             note,
-            nested: None,
         }
     }
 

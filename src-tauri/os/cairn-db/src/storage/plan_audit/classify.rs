@@ -353,10 +353,6 @@ pub struct Classified {
     /// Every table the statement opens, directly or through an index, in any
     /// program. What the runner's staleness check calls "seen".
     pub tables: BTreeSet<String>,
-    /// Every index the statement reads through, in any program: one a `Rewind`,
-    /// `Last` or `Seek*` positions a cursor on. An index a write only maintains
-    /// is not here, so an index no sighted statement names has no reader.
-    pub indexes: BTreeSet<String>,
     /// Every stepped seek through an index that is not a point read, on any
     /// table, wide or not.
     pub range_seeks: Vec<RangeSeek>,
@@ -464,13 +460,11 @@ fn classify_program(
             }
             "Rewind" | "Last" => {
                 if let Some(cursor) = cursors.get(&instr.p1) {
-                    out.indexes.extend(index_name(&cursor.object));
                     walks.push((at, instr.p1, cursor.object.clone()));
                 }
             }
             "SeekGE" | "SeekGT" | "SeekLE" | "SeekLT" => {
                 if let Some(cursor) = cursors.get(&instr.p1) {
-                    out.indexes.extend(index_name(&cursor.object));
                     let point = is_point_seek(cursor, program, at, schema);
                     seeks.push((at, instr.p1, cursor.object.clone(), point));
                 }
@@ -623,18 +617,10 @@ fn is_reachable(program: &[Instr], at: usize) -> bool {
     let after_goto = at > 0 && program[at - 1].opcode == "Goto";
     let addr = program[at].addr;
     !after_goto
-        || program.iter().enumerate().any(|(index, instr)| {
-            index != at && instr.p2 == addr && !is_rowid_null_test(program, instr)
-        })
-}
-
-/// An `IsNull` on a register a `RowId` loaded never jumps: a rowid is never
-/// NULL. The engine compiles `max(rowid)` with one ahead of a step back.
-fn is_rowid_null_test(program: &[Instr], instr: &Instr) -> bool {
-    instr.opcode == "IsNull"
-        && program
+        || program
             .iter()
-            .any(|load| load.opcode == "RowId" && load.p2 == instr.p1)
+            .enumerate()
+            .any(|(index, instr)| index != at && instr.p2 == addr)
 }
 
 /// `trigger` or `fk action`, from the `Halt` that ends a subprogram.

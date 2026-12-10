@@ -1,4 +1,5 @@
 use super::*;
+use cairn_config::library::LibraryRoots;
 
 /// Capture the thread's model and agent snapshot under the same execution lock
 /// used by pin writers. A launch already preparing may have loaded its job
@@ -7,12 +8,13 @@ use super::*;
 pub(super) fn load_launch_agent_config(
     orch: &Orchestrator,
     job: &mut DbJob,
+    project_path: Option<&Path>,
 ) -> Result<Option<AgentConfig>, String> {
     if crate::threads::owner_of_job(job) != crate::threads::JobOwner::Thread {
-        return load_agent_config(orch, job);
+        return load_agent_config(orch, job, project_path);
     }
     let Some(execution_id) = job.execution_id.clone() else {
-        return load_agent_config(orch, job);
+        return load_agent_config(orch, job, project_path);
     };
     run_db_borrowed(async {
         let lock = orch.execution_lock(&execution_id);
@@ -23,7 +25,7 @@ pub(super) fn load_launch_agent_config(
         job.model = load_job(owning, job.id.clone(), "Job not found at launch")
             .await?
             .model;
-        load_agent_config(orch, job)
+        load_agent_config(orch, job, project_path)
     })
 }
 
@@ -36,8 +38,9 @@ pub(super) fn load_launch_agent_config(
 pub(super) fn load_agent_config(
     orch: &Orchestrator,
     job: &DbJob,
+    project_path: Option<&Path>,
 ) -> Result<Option<AgentConfig>, String> {
-    let Some(mut agent) = load_agent_definition(orch, job)? else {
+    let Some(mut agent) = load_agent_definition(orch, job, project_path)? else {
         return Ok(None);
     };
     // The stored selection supplies the model when the agent names none, and
@@ -65,7 +68,11 @@ pub(super) fn load_agent_config(
     Ok(Some(agent))
 }
 
-fn load_agent_definition(orch: &Orchestrator, job: &DbJob) -> Result<Option<AgentConfig>, String> {
+fn load_agent_definition(
+    orch: &Orchestrator,
+    job: &DbJob,
+    project_path: Option<&Path>,
+) -> Result<Option<AgentConfig>, String> {
     let Some(aid) = &job.agent_config_id else {
         return Ok(None);
     };
@@ -124,39 +131,40 @@ fn load_agent_definition(orch: &Orchestrator, job: &DbJob) -> Result<Option<Agen
         );
     }
 
-    // Fall back to config files, through the source the project selects.
+    // Fall back to config files.
     let project_id = &job.project_id;
-    let roots = orch.library_roots(Some(project_id))?;
-    let agent = config_agents::get_agent(&roots, aid)
-        .ok()
-        .flatten()
-        .map(|fa| {
-            let snapshot = fa.snapshot();
-            AgentConfig {
-                id: snapshot.id,
-                name: snapshot.name,
-                description: snapshot.description,
-                prompt: snapshot.prompt,
-                models: snapshot_models.clone().unwrap_or(snapshot.models),
-                workspace_id: if fa.is_project_scoped() {
-                    None
-                } else {
-                    Some("workspace".to_string())
-                },
-                project_id: if fa.is_project_scoped() {
-                    Some(project_id.clone())
-                } else {
-                    None
-                },
-                created_at: 0,
-                updated_at: 0,
-                skills: snapshot.skills,
-                fence: snapshot.fence,
-                icon: fa.icon.clone(),
-                selection: snapshot.selection,
-                extras: snapshot.extras,
-            }
-        });
+    let agent = config::get_config_dir().ok().and_then(|cd| {
+        config_agents::get_agent(&LibraryRoots::at(&cd, project_path), aid)
+            .ok()
+            .flatten()
+            .map(|fa| {
+                let snapshot = fa.snapshot();
+                AgentConfig {
+                    id: snapshot.id,
+                    name: snapshot.name,
+                    description: snapshot.description,
+                    prompt: snapshot.prompt,
+                    models: snapshot_models.clone().unwrap_or(snapshot.models),
+                    workspace_id: if fa.is_project_scoped() {
+                        None
+                    } else {
+                        Some("workspace".to_string())
+                    },
+                    project_id: if fa.is_project_scoped() {
+                        Some(project_id.clone())
+                    } else {
+                        None
+                    },
+                    created_at: 0,
+                    updated_at: 0,
+                    skills: snapshot.skills,
+                    fence: snapshot.fence,
+                    icon: fa.icon.clone(),
+                    selection: snapshot.selection,
+                    extras: snapshot.extras,
+                }
+            })
+    });
 
     Ok(agent)
 }

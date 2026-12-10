@@ -10,7 +10,7 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
     description: "Durable requests on this install. Filing returns immediately and joins equal open requests. Origin and wake destination come from the authenticated live run, never the payload. Known kinds without a registered consumer refuse by name before creating work. Acceptance and decline are operator-proven desktop commands, not resource mutations.",
     read_projections: &[
         ProjectionSpec { key: "status", values: "open | accepted | acting | done | failed | declined | withdrawn" },
-        ProjectionSpec { key: "kind", values: "rebuild | lift_drain | fenced_command | secret_slot" },
+        ProjectionSpec { key: "kind", values: "rebuild | lift_drain | fenced_command" },
         ProjectionSpec { key: "requester", values: "canonical requester origin URI" },
         ProjectionSpec { key: "waiting", values: "canonical waiting issue or thread URI" },
         ProjectionSpec { key: "offset", values: "requests skipped in recent update order (default 0)" },
@@ -21,7 +21,7 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
     mutations: &[MutationSpec {
         mode: ChangeMode::Append,
         required: &[
-            KeySpec::new("kind", KeyType::Str, "rebuild | lift_drain | fenced_command (run one command once in the operator's shell) | secret_slot (the operator stores a named secret for one consumer; you never see the value)"),
+            KeySpec::new("kind", KeyType::Str, "rebuild | lift_drain | fenced_command (run one command once in the operator's shell)"),
             KeySpec::new("rationale", KeyType::Str, "nonblank requester rationale; untrusted content"),
         ],
         optional: &[
@@ -29,17 +29,12 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
             KeySpec::new("cwd", KeyType::Str, "fenced_command: directory inside your checkout, default its root; a directory elsewhere becomes a leading cd"),
             KeySpec::new("timeout", KeyType::Int, "fenced_command: ms; default and ceiling are the run batch ceiling"),
             KeySpec::new("executor", KeyType::Str, "fenced_command: executor public name; default the operator's desktop machine"),
-            KeySpec::new("sandbox", KeyType::Str, "fenced_command: \"none\" to run with no sandbox, for a tool that refuses inside any sandbox (Apple log, ps, sudo, tccutil). Omitted, Cairn retries once with none if the tool refuses, from the start, so it can take up to twice the timeout"),
             KeySpec::new("declared", KeyType::Str, "fenced_command: a project-declared approved command by name, instead of command"),
             KeySpec::new("params", KeyType::Object, "fenced_command: the declared command's params by name"),
-            KeySpec::new("slot", KeyType::Object, "secret_slot: {name, scope?:\"workspace\"|{project}, label, description?, fields:[{name,label}], consumer:{kind:\"storage_backend\"}|{kind:\"mcp_server\",server}, audience?}; never a value"),
-            KeySpec::new("suggestedImport", KeyType::Object, "secret_slot: {path, map:{field: ENV_KEY}}, a host env file the operator may import from"),
-            KeySpec::new("rotate", KeyType::Bool, "secret_slot: replace a filled slot's value (default false: a filled, matching slot is reported as it is)"),
-            KeySpec::new("waiting", KeyType::Array(&KeyType::Str), "canonical issue or thread URIs; defaults to your issue or thread"),
+            KeySpec::new("waiting", KeyType::Array, "canonical issue or thread URIs; defaults to your issue or thread"),
             KeySpec::new("wait", KeyType::Bool, "whether this call holds for the outcome; default true for fenced_command"),
             KeySpec::new("target", KeyType::Str, "rebuild and lift_drain only: kind-specific target"),
-            KeySpec::new("requirements", KeyType::Object, "{commits:[...]} for rebuild")
-                .with_nested(&[KeySpec::new("commits", KeyType::Array(&KeyType::Str), "")], true),
+            KeySpec::new("requirements", KeyType::Object, "{commits:[...]} for rebuild"),
         ],
         label: "file or join an operator request",
         example: r#"write({changes:[{target:"cairn://requests",mode:"append",payload:{kind:"fenced_command",command:"gh auth status",rationale:"Check which account gh is signed in as"}}]})"#,
@@ -52,7 +47,6 @@ pub(crate) const REQUEST_CONTRACT: ResourceContract = ResourceContract {
     name: "Operator request",
     description: "One durable request identity, addressed by its number, with requester contributions, actor facts and attempt history. A run request (fenced_command) reads first as its command, where it runs, and its latest result. Withdrawing removes only this authenticated origin's open contribution; it cannot cancel an accepted act. No resource mutation can accept, decline, set status, or write actor facts.",
     read_projections: &[
-        ProjectionSpec { key: "format", values: "json: complete request record, including exact stored documents and output; omit for text" },
         ProjectionSpec { key: "section", values: "output: a run request's stored output alone" },
         ProjectionSpec { key: "offset", values: "lines skipped" },
         ProjectionSpec { key: "limit", values: "lines shown" },
@@ -92,6 +86,5 @@ mod tests {
         assert!(append.optional.iter().any(|key| key.key == "command"));
         assert!(append.optional.iter().any(|key| key.key == "waiting"));
         assert!(append.example.contains("kind:\"fenced_command\",command:"));
-        assert!(append.optional.iter().any(|key| key.key == "slot"));
     }
 }

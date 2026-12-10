@@ -1,7 +1,7 @@
-//! Project settings parsed from the explicitly selected configuration source.
+//! File-based project settings.
 //!
-//! Preparation is pure. InTree persistence stays here; authenticated Workspace
-//! publication belongs to core's append-only project-config store.
+//! Project settings are stored in `[project]/.cairn/config.yaml` and are the source of truth.
+//! These files can be version-controlled with the project.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -16,71 +16,6 @@ use std::path::{Path, PathBuf};
 
 use crate::models::{Preset, TerminalCommand};
 use crate::project_reference::ProjectReference;
-use crate::project_source::{ProjectConfigSource, Revision};
-
-/// The frontend roots served by a branch preview and fingerprinted for freshness.
-pub const PREVIEW_UI_TREE: &[&str] = &["src", "packages/ui"];
-
-/// Opt-in preview policy. Within this section, missing fields retain the default frontend impact policy.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PreviewSettings {
-    #[serde(default)]
-    pub required: PreviewRequiredSettings,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PreviewRequiredSettings {
-    #[serde(default = "default_preview_impact")]
-    pub impact: Vec<String>,
-    #[serde(default = "default_preview_exclude")]
-    pub exclude: Vec<String>,
-}
-
-fn default_preview_impact() -> Vec<String> {
-    PREVIEW_UI_TREE
-        .iter()
-        .map(|root| format!("{root}/**"))
-        .collect()
-}
-
-fn default_preview_exclude() -> Vec<String> {
-    vec!["**/*.test.*".into(), "**/__tests__/**".into()]
-}
-
-impl PreviewRequiredSettings {
-    pub fn validate(&self) -> Result<(), String> {
-        for pattern in &self.impact {
-            let prefix = pattern.split(['*', '?', '[', '{']).next().unwrap_or("");
-            if !PREVIEW_UI_TREE
-                .iter()
-                .any(|root| pattern.as_str() == *root || prefix.starts_with(&format!("{root}/")))
-            {
-                return Err(format!(
-                    "previews.required.impact: glob `{pattern}` is outside the served UI roots: {}; impact may only narrow these trees",
-                    PREVIEW_UI_TREE.join(", ")
-                ));
-            }
-            validate_repo_glob(pattern)
-                .map_err(|error| format!("previews.required.impact: {error}"))?;
-        }
-        for pattern in &self.exclude {
-            validate_repo_glob(pattern)
-                .map_err(|error| format!("previews.required.exclude: {error}"))?;
-        }
-        Ok(())
-    }
-}
-
-impl Default for PreviewRequiredSettings {
-    fn default() -> Self {
-        Self {
-            impact: default_preview_impact(),
-            exclude: default_preview_exclude(),
-        }
-    }
-}
 
 /// Executor materialization settings.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -100,7 +35,7 @@ pub struct MaterializationSettings {
 use crate::models::{read_declared_check, DeclaredCheck};
 pub use crate::models::{
     CheckCommand, CheckPolicy, CheckResourceClass, CheckScopeSelector, CheckTree, CheckVocabulary,
-    CheckWhen, MainCadence, NarrowMemoryClass, PopulateConfig, RuntimeInstrument, UnsupportedCheck,
+    CheckWhen, MainCadence, PopulateConfig, RuntimeInstrument, UnsupportedCheck,
 };
 
 /// Project settings as stored in YAML file.
@@ -170,9 +105,6 @@ pub struct ProjectSettingsFile {
     /// the branch being landed, so no branch can change the rules it lands by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<LandingSettings>,
-    /// Preview impact policy, read from the default branch's committed config.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previews: Option<PreviewSettings>,
     /// The node scratch: how much of a node's `$TMPDIR` may travel between
     /// machines. See docs/execution-fabric.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,34 +126,6 @@ pub struct ProjectSettingsFile {
     /// GitHub Actions. See docs/releases.md, "Publish as placement".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish: Option<PublishSettings>,
-    /// When a merged change counts as live, which is when an issue's success
-    /// criteria start their clock: `merge` (also the meaning when absent) or
-    /// `runnerBoot`. Kept as the raw text: a value this build does not know
-    /// (a later build's `releaseTag`) must not make the whole file unreadable,
-    /// so it is interpreted only where a criterion freezes, from the revision
-    /// being landed onto. See [`LiveAt`] and docs/checks.md.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub live_at: Option<String>,
-}
-
-/// The values of `liveAt` this build knows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LiveAt {
-    Merge,
-    RunnerBoot,
-}
-
-impl LiveAt {
-    pub const VALUES: &'static [&'static str] = &["merge", "runnerBoot"];
-
-    /// The kind a declared `liveAt` names; `Err` carries the value unread.
-    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
-        match raw.map(str::trim) {
-            None | Some("merge") => Ok(Self::Merge),
-            Some("runnerBoot") => Ok(Self::RunnerBoot),
-            Some(other) => Err(other.to_string()),
-        }
-    }
 }
 
 /// The `publish` section of `.cairn/config.yaml`.
@@ -801,25 +705,6 @@ impl LandingMergeRule {
 }
 
 impl ProjectSettingsFile {
-    /// These settings without any key that makes Cairn run a command: what an
-    /// untrusted project has in force. Trust covers the whole in-repo
-    /// `.cairn/`, but only these keys are cleared rather than the whole file,
-    /// because the rest (the default branch above all, which fixes the base a
-    /// project's branches are cut from) must not change when trust is granted.
-    pub fn without_commands(mut self) -> Self {
-        self.setup_commands = None;
-        self.terminal_commands = None;
-        self.checks = None;
-        self.unsupported_checks.clear();
-        self.pin_bumps = None;
-        self.approved_commands = None;
-        self.mcp_servers = None;
-        if let Some(landing) = self.landing.as_mut() {
-            landing.regenerate.clear();
-        }
-        self
-    }
-
     /// The legacy global default provider this project config still carries, if any.
     pub fn legacy_active_backend(&self) -> Option<&str> {
         self.active_backend.as_deref()
@@ -876,8 +761,6 @@ struct LegacyProjectSettingsFile {
     #[serde(default)]
     landing: Option<LandingSettings>,
     #[serde(default)]
-    previews: Option<PreviewSettings>,
-    #[serde(default)]
     pin_bumps: Option<BTreeMap<String, PinBumpSpec>>,
     #[serde(default)]
     approved_commands: Option<BTreeMap<String, ApprovedCommandSpec>>,
@@ -889,10 +772,6 @@ struct LegacyProjectSettingsFile {
     check_budgets: Option<CheckBudgets>,
     #[serde(default)]
     publish: Option<PublishSettings>,
-    /// Any YAML value: one this build cannot read as text is kept as its
-    /// rendering, so the criterion that reads it can say what it found.
-    #[serde(default)]
-    live_at: Option<serde_yaml::Value>,
 }
 
 /// Legacy terminal command with persistent field
@@ -903,6 +782,11 @@ struct LegacyTerminalCommand {
     command: String,
     #[serde(default)]
     persistent: bool,
+}
+
+/// Get the path to the project config file (\[project\]/.cairn/config.yaml)
+pub fn get_project_config_path(project_path: &Path) -> PathBuf {
+    project_path.join(".cairn").join("config.yaml")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -950,6 +834,10 @@ pub enum ProjectConfigError {
         path: PathBuf,
         source: String,
     },
+    Commit {
+        path: PathBuf,
+        source: String,
+    },
 }
 
 impl fmt::Display for ProjectConfigError {
@@ -964,86 +852,41 @@ impl fmt::Display for ProjectConfigError {
             Self::Render { path, source } => write!(f, "failed to render project config at {}: {source}", path.display()),
             Self::DestructiveChange { path, before_lines, after_lines, before_bytes, after_bytes } => write!(f, "refusing destructive project config rewrite at {} (non-comment lines {before_lines} -> {after_lines}, bytes {before_bytes} -> {after_bytes})", path.display()),
             Self::Persist { path, source } => write!(f, "failed to persist project config at {}: {source}", path.display()),
+            Self::Commit { path, source } => write!(f, "failed to commit project config at {}: {source}", path.display()),
         }
     }
 }
 
 impl std::error::Error for ProjectConfigError {}
 
-/// Where `source`'s config file lives on disk: the checkout's live file, or the
-/// immutable published view of a Workspace commit, whose path changes with
-/// every commit. For diagnostics and change detection; bytes are read through
-/// [`crate::project_source::resolve`].
-pub fn source_config_path(source: &ProjectConfigSource<'_>) -> PathBuf {
-    match source {
-        ProjectConfigSource::InTree { checkout } => {
-            crate::project_source::live_config_path(checkout)
-        }
-        ProjectConfigSource::Workspace { snapshot } => {
-            snapshot.definitions_root().join("config.yaml")
-        }
-    }
-}
-
 /// Strictly load the project configuration without writing or migrating it.
 pub fn load_project_settings_strict(
-    source: &ProjectConfigSource<'_>,
+    project_path: &Path,
 ) -> Result<(ProjectSettingsFile, ProjectConfigMigration), ProjectConfigError> {
-    let path = source_config_path(source);
-    let bytes = crate::project_source::resolve(source, crate::project_source::Revision::Live)
-        .map_err(|error| ProjectConfigError::Read {
-            path: path.clone(),
-            source: error.to_string(),
-        })?
-        .bytes
-        .ok_or_else(|| ProjectConfigError::Missing { path: path.clone() })?;
+    let path = get_project_config_path(project_path);
+    let bytes = std::fs::read(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            ProjectConfigError::Missing { path: path.clone() }
+        } else {
+            ProjectConfigError::Read {
+                path: path.clone(),
+                source: error.to_string(),
+            }
+        }
+    })?;
     parse_project_settings_bytes(&path, &bytes)
 }
 
 /// Tolerant, read-only projection. Missing or invalid configuration becomes the
 /// default, but is never migrated or otherwise written as a side effect.
-pub fn load_project_settings_read_only(source: &ProjectConfigSource<'_>) -> ProjectSettingsFile {
-    match load_project_settings_strict(source) {
+pub fn load_project_settings_read_only(project_path: &Path) -> ProjectSettingsFile {
+    match load_project_settings_strict(project_path) {
         Ok((file, _)) => file,
         Err(ProjectConfigError::Missing { .. }) => ProjectSettingsFile::default(),
         Err(e) => {
             log::error!("Using default read-only project settings: {e}");
             ProjectSettingsFile::default()
         }
-    }
-}
-
-/// The checkout whose missing operator trust keeps what `source` declares to
-/// run out of force, or `None` when its commands are in force.
-///
-/// An InTree source is asked of the checkout it names, which must be the
-/// project's primary checkout: trust is recorded for that path, never for a
-/// worktree. A Workspace source is trusted by construction: its store holds
-/// only what authenticated principals committed, and no file planted in the
-/// checkout is ever read through it.
-pub fn untrusted_checkout<'a>(source: &ProjectConfigSource<'a>) -> Option<&'a Path> {
-    match source {
-        ProjectConfigSource::InTree { checkout }
-            if !crate::library::trust::is_trusted(checkout) =>
-        {
-            Some(checkout)
-        }
-        _ => None,
-    }
-}
-
-/// The project's settings as they are in force for `source`:
-/// [`load_project_settings_read_only`], with every key that makes Cairn run a
-/// command cleared when an InTree project is untrusted
-/// ([`ProjectSettingsFile::without_commands`], [`untrusted_checkout`]). A
-/// caller that acts on the settings reads here; one that shows or edits the
-/// file reads it whole.
-pub fn load_project_settings_in_force(source: &ProjectConfigSource<'_>) -> ProjectSettingsFile {
-    let file = load_project_settings_read_only(source);
-    if untrusted_checkout(source).is_some() {
-        file.without_commands()
-    } else {
-        file
     }
 }
 
@@ -1071,10 +914,10 @@ pub fn resolve_default_branch(
 /// resolves it here, so the config's precedence over the stored column is
 /// decided in one place.
 pub fn effective_default_branch(
-    source: Option<&ProjectConfigSource<'_>>,
+    project_path: Option<&Path>,
     stored_default_branch: Option<&str>,
 ) -> String {
-    let config = source
+    let config = project_path
         .map(load_project_settings_read_only)
         .unwrap_or_default();
     resolve_default_branch(&config, stored_default_branch)
@@ -1082,10 +925,8 @@ pub fn effective_default_branch(
 
 /// Load the raw project settings file.
 /// Returns (settings, needs_migration) where needs_migration is true if legacy fields were found.
-fn load_project_settings_file(
-    source: &ProjectConfigSource<'_>,
-) -> Result<(ProjectSettingsFile, bool), String> {
-    match load_project_settings_strict(source) {
+fn load_project_settings_file(project_path: &Path) -> Result<(ProjectSettingsFile, bool), String> {
+    match load_project_settings_strict(project_path) {
         Ok((settings, migration)) => Ok((settings, migration == ProjectConfigMigration::Legacy)),
         Err(ProjectConfigError::Missing { .. }) => Ok((ProjectSettingsFile::default(), false)),
         Err(error) => Err(error.to_string()),
@@ -1239,24 +1080,14 @@ fn parse_project_settings_under(
         mcp_servers: legacy.mcp_servers,
         contextual_packages: legacy.contextual_packages,
         landing: legacy.landing,
-        previews: legacy.previews,
         pin_bumps: legacy.pin_bumps,
         approved_commands: legacy.approved_commands,
         scratch: legacy.scratch,
         requires: legacy.requires,
         check_budgets: legacy.check_budgets,
         publish: legacy.publish,
-        live_at: legacy.live_at.map(|value| match value {
-            serde_yaml::Value::String(text) => text,
-            other => serde_yaml::to_string(&other)
-                .map(|text| text.trim().to_string())
-                .unwrap_or_else(|_| format!("{other:?}")),
-        }),
     };
 
-    if let Some(previews) = &settings.previews {
-        previews.required.validate()?;
-    }
     if let Some(policy) = &mut settings.contextual_packages {
         policy.normalize()?;
     }
@@ -1329,16 +1160,8 @@ fn note_unsupported_checks(unsupported: &BTreeMap<String, UnsupportedCheck>) {
 /// Reads `[project_path]/.cairn/config.yaml` directly without the migration
 /// rewrite that `load_project_settings_read_only` performs, so it is safe on the hot
 /// logical-fence policy-build path. Returns an empty list when absent or invalid.
-///
-/// An InTree `source` names the project's primary checkout, and an untrusted
-/// project's shortcuts are not in force: the list is empty.
-pub fn load_terminal_commands(
-    source: &ProjectConfigSource<'_>,
-) -> Vec<crate::models::TerminalCommand> {
-    if untrusted_checkout(source).is_some() {
-        return Vec::new();
-    }
-    load_project_settings_file(source)
+pub fn load_terminal_commands(project_path: &Path) -> Vec<crate::models::TerminalCommand> {
+    load_project_settings_file(project_path)
         .map(|(file, _)| file.terminal_commands.unwrap_or_default())
         .unwrap_or_default()
 }
@@ -1377,37 +1200,24 @@ struct ExecutionPolicySection {
     requires: Option<Vec<String>>,
 }
 
-///
-/// An untrusted project's `setupCommands` are not in force: the policy carries
-/// none, while its population and machine requirements, which run nothing,
-/// stand. The file is still read, so a broken one refuses placement whether
-/// or not the project is trusted.
 pub fn load_execution_project_policy(
-    source: &ProjectConfigSource<'_>,
+    project_path: &Path,
 ) -> Result<ExecutionProjectPolicy, String> {
-    let path = source_config_path(source);
-    let bytes = crate::project_source::resolve(source, crate::project_source::Revision::Live)
-        .map_err(|error| {
-            ProjectConfigError::Read {
-                path: path.clone(),
+    let path = get_project_config_path(project_path);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ExecutionProjectPolicy::default())
+        }
+        Err(error) => {
+            return Err(ProjectConfigError::Read {
+                path,
                 source: error.to_string(),
             }
-            .to_string()
-        })?
-        .bytes;
-    let Some(bytes) = bytes else {
-        return Ok(ExecutionProjectPolicy::default());
+            .to_string())
+        }
     };
-    let mut policy = execution_project_policy_from(&path, &bytes)?;
-    if let Some(checkout) = untrusted_checkout(source).filter(|_| !policy.setup_commands.is_empty())
-    {
-        log::debug!(
-            "{}",
-            crate::library::untrusted_config_reason(checkout, "Its setup commands")
-        );
-        policy.setup_commands.clear();
-    }
-    Ok(policy)
+    execution_project_policy_from(&path, &bytes)
 }
 
 /// [`ExecutionProjectPolicy`] from the bytes of a config document; `path`
@@ -1489,8 +1299,8 @@ fn read_project_config_under(
     };
     let unreadable =
         |cost, reason| ProjectConfigReading::Unreadable(UnreadableProjectConfig { cost, reason });
-    let path = Path::new(crate::project_source::CONFIG_REL_PATH);
-    if let Err(reason) = execution_project_policy_from(path, bytes) {
+    let path = Path::new(".cairn").join("config.yaml");
+    if let Err(reason) = execution_project_policy_from(&path, bytes) {
         return unreadable(UnreadableConfigCost::EveryExecution, reason);
     }
     // The policy read above confirmed the bytes are UTF-8.
@@ -1569,20 +1379,21 @@ fn judge_landing_config_under(
     }
 }
 
-pub fn load_setup_commands(source: &ProjectConfigSource<'_>) -> Result<Vec<String>, String> {
-    load_execution_project_policy(source).map(|policy| policy.setup_commands)
+pub fn load_setup_commands(project_path: &Path) -> Result<Vec<String>, String> {
+    load_execution_project_policy(project_path).map(|policy| policy.setup_commands)
 }
 
 /// Load just the `checks` contract from a project's `.cairn/config.yaml`.
 ///
-/// Reads the file without a migration rewrite, like
-/// [`load_project_settings_read_only`] and [`load_terminal_commands`]. The synchronous `when:write` check runner calls
+/// Reads the file directly without the migration rewrite (and its scoped git
+/// commit) that `load_project_settings_read_only` performs, mirroring
+/// [`load_terminal_commands`]. The synchronous `when:write` check runner calls
 /// this against the project's LIVE main checkout on every sealed commit, so it
 /// must stay side-effect free — a migration commit fired from inside an agent
 /// run would be surprising. Returns `None` when the file is absent, invalid, or
 /// declares no checks.
-pub fn load_checks(source: &ProjectConfigSource<'_>) -> Option<HashMap<String, CheckCommand>> {
-    load_checks_contract(source).map(|contract| contract.checks)
+pub fn load_checks(project_path: &Path) -> Option<HashMap<String, CheckCommand>> {
+    load_checks_contract(project_path).map(|contract| contract.checks)
 }
 
 /// A project's checks contract: the checks themselves plus the node-level extra
@@ -1609,14 +1420,8 @@ pub struct ChecksContract {
 /// evaluating (core’s `execution::checks::checks_contract_at_commit`), because a
 /// project-sourced contract is what let one branch's config edit rewrite every
 /// sibling job's checks (CAIRN-3333).
-///
-/// An untrusted InTree project declares no checks in force, so this is `None`
-/// for it.
-pub fn load_checks_contract(source: &ProjectConfigSource<'_>) -> Option<ChecksContract> {
-    if untrusted_checkout(source).is_some() {
-        return None;
-    }
-    let (file, _) = load_project_settings_file(source).ok()?;
+pub fn load_checks_contract(project_path: &Path) -> Option<ChecksContract> {
+    let (file, _) = load_project_settings_file(project_path).ok()?;
     checks_contract_from(file)
 }
 
@@ -1649,9 +1454,6 @@ const MANAGED_TOP_LEVEL_KEYS: &[&str] = &[
     "extraInputs",
     "defaultBranch",
     "references",
-    "materialization",
-    "scratch",
-    "requires",
     "worktree",
     // The retired tier keys are deliberately unmanaged: a save leaves them as
     // the user wrote them, and they convert in memory on every read.
@@ -1659,12 +1461,10 @@ const MANAGED_TOP_LEVEL_KEYS: &[&str] = &[
     "mcpServers",
     "contextualPackages",
     "landing",
-    "previews",
     "pinBumps",
     "approvedCommands",
     "checkBudgets",
     "publish",
-    "liveAt",
     // Legacy keys the load-path migration strips.
     "ciCommands",
     "copyFiles",
@@ -1672,23 +1472,44 @@ const MANAGED_TOP_LEVEL_KEYS: &[&str] = &[
 
 static PROJECT_SETTINGS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-/// Validated bytes to publish, or `None` for a semantic no-op. Preparation has no side effects.
-pub struct PreparedProjectSettings<T> {
-    pub output: T,
-    pub bytes: Option<Vec<u8>>,
+/// Mutate project settings as one process-wide, fail-closed transaction.
+///
+/// Existing non-empty documents are always updated through the preserving YAML
+/// merge. A missing or empty file may be serialized from scratch. The rendered
+/// bytes are canonically reparsed and atomically replaced before a scoped commit
+/// is attempted.
+pub fn mutate_project_settings<T>(
+    project_path: &Path,
+    mutate: impl FnOnce(&mut ProjectSettingsFile) -> Result<T, String>,
+) -> Result<T, ProjectConfigError> {
+    let result = mutate_project_settings_inner(project_path, mutate);
+    if let Err(error) = &result {
+        log::error!("{error}");
+    }
+    result
 }
 
-pub fn prepare_project_settings<T>(
-    source: &ProjectConfigSource<'_>,
+fn mutate_project_settings_inner<T>(
+    project_path: &Path,
     mutate: impl FnOnce(&mut ProjectSettingsFile) -> Result<T, String>,
-) -> Result<PreparedProjectSettings<T>, ProjectConfigError> {
-    let path = source_config_path(source);
-    let original = crate::project_source::resolve(source, Revision::Live)
-        .map_err(|error| ProjectConfigError::Read {
-            path: path.clone(),
-            source: error.to_string(),
-        })?
-        .bytes;
+) -> Result<T, ProjectConfigError> {
+    let lock = PROJECT_SETTINGS_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let path = get_project_config_path(project_path);
+    let index_already_tracked = project_config_is_tracked(&path);
+    let staged_index_entry = staged_project_config_entry(&path);
+    let original = match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(ProjectConfigError::Read {
+                path,
+                source: error.to_string(),
+            })
+        }
+    };
     let existing_nonempty = original
         .as_deref()
         .is_some_and(|bytes| !bytes.iter().all(u8::is_ascii_whitespace));
@@ -1718,355 +1539,18 @@ pub fn prepare_project_settings<T>(
     let retired_tier_grid = had_tier_grid && !settings.has_tier_grid();
 
     if before == after && migration == ProjectConfigMigration::Current && !retired_tier_grid {
-        return Ok(PreparedProjectSettings {
-            output: value,
-            bytes: None,
-        });
+        return Ok(value);
     }
 
     let rendered = render_settings_yaml(&path, original.as_deref(), existing_nonempty, &settings)?;
     parse_project_settings_bytes(&path, rendered.as_bytes())?;
     if original.as_deref() == Some(rendered.as_bytes()) {
-        return Ok(PreparedProjectSettings {
-            output: value,
-            bytes: None,
-        });
+        return Ok(value);
     }
     if let Some(original) = original.as_deref() {
         guard_destructive_change(&path, original, rendered.as_bytes())?;
     }
 
-    Ok(PreparedProjectSettings {
-        output: value,
-        bytes: Some(rendered.into_bytes()),
-    })
-}
-
-/// All writable top-level config keys. Patches replace a supplied field in full;
-/// null removes its declaration. Absent fields remain unchanged.
-pub const PROJECT_SETTINGS_KEYS: &[&str] = &[
-    "setupCommands",
-    "terminalCommands",
-    "checks",
-    "extraInputs",
-    "defaultBranch",
-    "references",
-    "materialization",
-    "tierDefaults",
-    "activeBackend",
-    "backends",
-    "models",
-    "mcpServers",
-    "contextualPackages",
-    "pinBumps",
-    "approvedCommands",
-    "landing",
-    "scratch",
-    "requires",
-    "checkBudgets",
-    "publish",
-    "liveAt",
-];
-
-/// Validate a newly supplied Workspace field, including keys serde normally ignores.
-/// Existing documents still use the tolerant canonical parser; unrelated future
-/// declarations must survive an edit made by an older build.
-pub fn validate_workspace_settings_field(
-    key: &str,
-    value: &serde_json::Value,
-) -> Result<(), String> {
-    if !PROJECT_SETTINGS_KEYS.contains(&key) {
-        return Err(format!("unknown config field '{key}'"));
-    }
-    if value.is_null() {
-        return Ok(());
-    }
-    // Reading tolerates a value this build does not know; a save it makes
-    // need not write one.
-    if key == "liveAt" {
-        return match value.as_str() {
-            Some(raw) if LiveAt::parse(Some(raw)).is_ok() => Ok(()),
-            _ => Err(format!(
-                "liveAt is one of {}; got {value}",
-                LiveAt::VALUES.join(", ")
-            )),
-        };
-    }
-    let content = serde_yaml::to_string(&serde_json::json!({key:value}))
-        .map_err(|error| error.to_string())?;
-    let (settings, _) = parse_project_settings(&content)?;
-    if !settings.unsupported_checks.is_empty() {
-        return Err(format!(
-            "new check declarations contain unsupported fields or vocabulary: {:?}",
-            settings.unsupported_checks
-        ));
-    }
-    let mut ignored = Vec::new();
-    let _: LegacyProjectSettingsFile =
-        serde_ignored::deserialize(serde_yaml::Deserializer::from_str(&content), |path| {
-            ignored.push(path.to_string())
-        })
-        .map_err(|error| error.to_string())?;
-    if key == "checks" {
-        if let Some(checks) = value.as_object() {
-            for (name, check) in checks {
-                let content = serde_yaml::to_string(check).map_err(|error| error.to_string())?;
-                let _: CheckCommand = serde_ignored::deserialize(
-                    serde_yaml::Deserializer::from_str(&content),
-                    |path| ignored.push(format!("checks.{name}.{path}")),
-                )
-                .map_err(|error| error.to_string())?;
-            }
-        }
-    }
-    if ignored.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("unknown config field(s): {}", ignored.join(", ")))
-    }
-}
-
-/// Prepare a document edit without losing retired fields or unsupported checks.
-/// The canonical parser validates the complete result before it can be published.
-pub fn prepare_project_settings_document<T>(
-    source: &ProjectConfigSource<'_>,
-    mutate: impl FnOnce(&mut serde_yaml::Mapping) -> Result<T, String>,
-) -> Result<PreparedProjectSettings<T>, ProjectConfigError> {
-    let path = source_config_path(source);
-    let original = crate::project_source::resolve(source, Revision::Live)
-        .map_err(|error| ProjectConfigError::Read {
-            path: path.clone(),
-            source: error.to_string(),
-        })?
-        .bytes;
-    let mut root = match original.as_deref() {
-        Some(bytes) => {
-            parse_project_settings_bytes(&path, bytes)?;
-            match parse_project_config_root(&path, bytes)?.1 {
-                serde_yaml::Value::Mapping(root) => root,
-                _ => serde_yaml::Mapping::new(),
-            }
-        }
-        None => serde_yaml::Mapping::new(),
-    };
-    let before = root.clone();
-    let output = mutate(&mut root).map_err(|source| ProjectConfigError::Mutation {
-        path: path.clone(),
-        source,
-    })?;
-    if root == before {
-        return Ok(PreparedProjectSettings {
-            output,
-            bytes: None,
-        });
-    }
-    let rendered = if let Some(original) = original.as_deref().filter(|bytes| !bytes.is_empty()) {
-        let original = std::str::from_utf8(original).expect("validated UTF-8");
-        super::yaml_edit::merge_into_yaml(original, &root, PROJECT_SETTINGS_KEYS)
-    } else {
-        serde_yaml::to_string(&root).map_err(|error| error.to_string())
-    }
-    .map_err(|source| ProjectConfigError::Render {
-        path: path.clone(),
-        source,
-    })?;
-    parse_project_settings_bytes(&path, rendered.as_bytes())?;
-    Ok(PreparedProjectSettings {
-        output,
-        bytes: Some(rendered.into_bytes()),
-    })
-}
-
-/// Why a prepared settings edit cannot be carried onto a moved document.
-#[derive(Debug)]
-pub enum SettingsRebaseError {
-    /// Both sides changed these dotted key paths, to different values.
-    Conflict(Vec<String>),
-    Invalid(ProjectConfigError),
-}
-
-/// Carry a settings edit onto a document that moved after it was prepared.
-///
-/// `base` is the document the edit was prepared from, `ours` the bytes it
-/// prepared, and `head` the document now current. Every value the edit changed
-/// is applied to `head`, key by key and recursing through mappings, so edits to
-/// different keys (or different entries of one mapping) both survive. A value
-/// both sides changed differently is a conflict, named by its key path. The
-/// result keeps `head`'s formatting and passes the canonical parser. `None`
-/// means `head` already holds the result.
-pub fn rebase_project_settings(
-    path: &Path,
-    base: Option<&[u8]>,
-    ours: &[u8],
-    head: Option<&[u8]>,
-) -> Result<Option<Vec<u8>>, SettingsRebaseError> {
-    fn nonempty(bytes: Option<&[u8]>) -> Option<&[u8]> {
-        bytes.filter(|bytes| !bytes.iter().all(u8::is_ascii_whitespace))
-    }
-    let root = |bytes: Option<&[u8]>| -> Result<serde_yaml::Mapping, SettingsRebaseError> {
-        Ok(match nonempty(bytes) {
-            Some(bytes) => match parse_project_config_root(path, bytes)
-                .map_err(SettingsRebaseError::Invalid)?
-                .1
-            {
-                serde_yaml::Value::Mapping(root) => root,
-                _ => serde_yaml::Mapping::new(),
-            },
-            None => serde_yaml::Mapping::new(),
-        })
-    };
-    let (base_root, ours_root, head_root) = (root(base)?, root(Some(ours))?, root(head)?);
-    let mut conflicts = Vec::new();
-    let merged = merge_settings_mappings("", &base_root, &ours_root, &head_root, &mut conflicts);
-    if !conflicts.is_empty() {
-        return Err(SettingsRebaseError::Conflict(conflicts));
-    }
-    if merged == head_root {
-        return Ok(None);
-    }
-    let rendered = match nonempty(head) {
-        Some(head) => {
-            let head = std::str::from_utf8(head).expect("parsed as UTF-8 above");
-            // The merged mapping is the whole document, so every key it drops
-            // is deleted, not only the schema's own.
-            let present: Vec<&str> = head_root
-                .keys()
-                .filter_map(serde_yaml::Value::as_str)
-                .collect();
-            let managed: Vec<&str> = PROJECT_SETTINGS_KEYS
-                .iter()
-                .copied()
-                .chain(present)
-                .collect();
-            super::yaml_edit::merge_into_yaml(head, &merged, &managed)
-        }
-        None => serde_yaml::to_string(&merged).map_err(|error| error.to_string()),
-    }
-    .map_err(|source| {
-        SettingsRebaseError::Invalid(ProjectConfigError::Render {
-            path: path.to_path_buf(),
-            source,
-        })
-    })?;
-    parse_project_settings_bytes(path, rendered.as_bytes())
-        .map_err(SettingsRebaseError::Invalid)?;
-    Ok(Some(rendered.into_bytes()))
-}
-
-fn merge_settings_mappings(
-    prefix: &str,
-    base: &serde_yaml::Mapping,
-    ours: &serde_yaml::Mapping,
-    theirs: &serde_yaml::Mapping,
-    conflicts: &mut Vec<String>,
-) -> serde_yaml::Mapping {
-    let mut merged = serde_yaml::Mapping::new();
-    for key in theirs
-        .keys()
-        .chain(ours.keys().filter(|key| !theirs.contains_key(*key)))
-    {
-        let label = match key {
-            serde_yaml::Value::String(key) => key.clone(),
-            other => serde_yaml::to_string(other)
-                .unwrap_or_default()
-                .trim()
-                .to_owned(),
-        };
-        let path = if prefix.is_empty() {
-            label
-        } else {
-            format!("{prefix}.{label}")
-        };
-        if let Some(value) = merge_settings_value(
-            path,
-            base.get(key),
-            ours.get(key),
-            theirs.get(key),
-            conflicts,
-        ) {
-            merged.insert(key.clone(), value);
-        }
-    }
-    merged
-}
-
-fn merge_settings_value(
-    path: String,
-    base: Option<&serde_yaml::Value>,
-    ours: Option<&serde_yaml::Value>,
-    theirs: Option<&serde_yaml::Value>,
-    conflicts: &mut Vec<String>,
-) -> Option<serde_yaml::Value> {
-    if ours == base {
-        return theirs.cloned();
-    }
-    if theirs == base || theirs == ours {
-        return ours.cloned();
-    }
-    match (base, ours, theirs) {
-        (
-            None | Some(serde_yaml::Value::Mapping(_)),
-            Some(serde_yaml::Value::Mapping(ours)),
-            Some(serde_yaml::Value::Mapping(theirs)),
-        ) => {
-            let empty = serde_yaml::Mapping::new();
-            let base = base
-                .and_then(serde_yaml::Value::as_mapping)
-                .unwrap_or(&empty);
-            Some(serde_yaml::Value::Mapping(merge_settings_mappings(
-                &path, base, ours, theirs, conflicts,
-            )))
-        }
-        _ => {
-            conflicts.push(path);
-            theirs.cloned()
-        }
-    }
-}
-
-/// Mutate project settings as one process-wide, fail-closed transaction.
-///
-/// Existing non-empty documents are always updated through the preserving YAML
-/// merge. A missing or empty file may be serialized from scratch. The rendered
-/// bytes are canonically reparsed and atomically replaced for unversioned
-/// directories. Versioned project changes are refused before persistence: they
-/// must be authored on a review branch through the ordinary file transaction.
-pub fn mutate_project_settings<T>(
-    source: &ProjectConfigSource<'_>,
-    mutate: impl FnOnce(&mut ProjectSettingsFile) -> Result<T, String>,
-) -> Result<T, ProjectConfigError> {
-    let result = mutate_project_settings_inner(source, mutate);
-    if let Err(error) = &result {
-        log::error!("{error}");
-    }
-    result
-}
-
-fn mutate_project_settings_inner<T>(
-    source: &ProjectConfigSource<'_>,
-    mutate: impl FnOnce(&mut ProjectSettingsFile) -> Result<T, String>,
-) -> Result<T, ProjectConfigError> {
-    let lock = PROJECT_SETTINGS_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let ProjectConfigSource::InTree {
-        checkout: project_path,
-    } = source
-    else {
-        return Err(ProjectConfigError::Mutation { path: source_config_path(source), source: "Workspace settings must be published through the authenticated config-store transaction".into() });
-    };
-    let path = source_config_path(source);
-    let prepared = prepare_project_settings(source, mutate)?;
-    let Some(rendered) = prepared.bytes else {
-        return Ok(prepared.output);
-    };
-    super::ensure_project_config_write_allowed(Some(project_path)).map_err(|source| {
-        ProjectConfigError::Mutation {
-            path: path.clone(),
-            source,
-        }
-    })?;
     let parent = path.parent().expect("project config always has a parent");
     std::fs::create_dir_all(parent).map_err(|error| ProjectConfigError::Persist {
         path: path.clone(),
@@ -2078,7 +1562,7 @@ fn mutate_project_settings_inner<T>(
             source: format!("failed to create temporary file: {error}"),
         })?;
     temporary
-        .write_all(rendered.as_slice())
+        .write_all(rendered.as_bytes())
         .and_then(|()| temporary.as_file().sync_all())
         .map_err(|error| ProjectConfigError::Persist {
             path: path.clone(),
@@ -2091,7 +1575,135 @@ fn mutate_project_settings_inner<T>(
             source: format!("failed to atomically replace config: {}", error.error),
         })?;
 
-    Ok(prepared.output)
+    if let Err(source) = super::commit_config_path_required(&path, "cairn: update project config") {
+        rollback_project_config(&path, original.as_deref(), index_already_tracked).map_err(
+            |rollback| ProjectConfigError::Commit {
+                path: path.clone(),
+                source: format!("{source}; rollback also failed: {rollback}"),
+            },
+        )?;
+        return Err(ProjectConfigError::Commit { path, source });
+    }
+    if let Some(entry) = staged_index_entry {
+        restore_project_config_index(&path, &entry).map_err(|source| {
+            ProjectConfigError::Commit {
+                path: path.clone(),
+                source: format!(
+                    "config committed but prior staged state could not be restored: {source}"
+                ),
+            }
+        })?;
+    }
+    Ok(value)
+}
+
+#[derive(Debug)]
+struct StagedIndexEntry {
+    mode: String,
+    object: String,
+    root: PathBuf,
+    relative: PathBuf,
+}
+
+fn staged_project_config_entry(path: &Path) -> Option<StagedIndexEntry> {
+    let root = super::git_work_tree_root(path.parent()?)?;
+    let relative = super::git_relative_path(path, &root)?;
+    let output = crate::env::git()
+        .args(["ls-files", "--stage", "--"])
+        .arg(&relative)
+        .current_dir(&root)
+        .output()
+        .ok()?;
+    let line = std::str::from_utf8(&output.stdout).ok()?.lines().next()?;
+    let mut fields = line.split_whitespace();
+    let mode = fields.next()?.to_string();
+    let object = fields.next()?.to_string();
+    let head_object = crate::env::git()
+        .arg("rev-parse")
+        .arg(format!("HEAD:{}", relative.to_string_lossy()))
+        .current_dir(&root)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+    if head_object.as_deref() == Some(object.as_str()) {
+        return None;
+    }
+    Some(StagedIndexEntry {
+        mode,
+        object,
+        root,
+        relative,
+    })
+}
+
+fn restore_project_config_index(_path: &Path, entry: &StagedIndexEntry) -> Result<(), String> {
+    let cache_info = format!(
+        "{},{},{}",
+        entry.mode,
+        entry.object,
+        entry.relative.to_string_lossy()
+    );
+    let output = crate::env::git()
+        .args(["update-index", "--cacheinfo", &cache_info])
+        .current_dir(&entry.root)
+        .output()
+        .map_err(|error| format!("failed to restore staged config entry: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+fn project_config_is_tracked(path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    crate::env::git()
+        .args(["ls-files", "--error-unmatch", "--"])
+        .arg(name)
+        .current_dir(parent)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn rollback_project_config(
+    path: &Path,
+    original: Option<&[u8]>,
+    index_already_tracked: bool,
+) -> Result<(), String> {
+    match original {
+        Some(bytes) => std::fs::write(path, bytes)
+            .map_err(|error| format!("failed to restore original bytes: {error}"))?,
+        None => match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("failed to remove newly created config: {error}")),
+        },
+    }
+    if index_already_tracked {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "config has no parent".to_string())?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| "config has no file name".to_string())?;
+    let output = crate::env::git()
+        .args(["reset", "--"])
+        .arg(name)
+        .current_dir(parent)
+        .output()
+        .map_err(|error| format!("failed to restore Git index: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "failed to restore Git index: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 impl ProjectSettingsFile {
@@ -2155,10 +1767,10 @@ pub fn convert_project_tiers(
 /// It still receives all strict loading, merge, guard, and persistence guarantees.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn save_project_settings(
-    source: &ProjectConfigSource<'_>,
+    project_path: &Path,
     settings: &ProjectSettingsFile,
 ) -> Result<(), String> {
-    mutate_project_settings(source, |current| {
+    mutate_project_settings(project_path, |current| {
         *current = settings.clone();
         Ok(())
     })
@@ -2267,7 +1879,7 @@ fn guard_destructive_change(
 
 /// Create a default project config file with commented template
 pub fn create_default_project_config(project_path: &Path) -> Result<(), String> {
-    let path = crate::project_source::live_config_path(project_path);
+    let path = get_project_config_path(project_path);
 
     // Don't overwrite existing config
     if path.exists() {
@@ -2329,196 +1941,27 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn a_settings_rebase_keeps_both_edits_and_names_a_key_both_changed() {
-        let path = Path::new("config.yaml");
-        let base = b"# kept\nsetupCommands: [a]\nmcpServers:\n  one: {command: one}\n";
-        let ours =
-            b"# kept\nsetupCommands: [a]\nmcpServers:\n  one: {command: one}\n  two: {command: two}\n";
-        let head = b"# kept\nsetupCommands: [b]\nmcpServers:\n  one: {command: one}\n  three: {command: three}\n";
-        let merged = rebase_project_settings(path, Some(base), ours, Some(head))
-            .unwrap()
-            .unwrap();
-        let merged = String::from_utf8(merged).unwrap();
-        assert!(merged.starts_with("# kept\n"), "{merged}");
-        let (settings, _) = parse_project_settings(&merged).unwrap();
-        assert_eq!(settings.setup_commands.unwrap(), ["b"]);
-        let mut servers: Vec<_> = settings.mcp_servers.unwrap().into_keys().collect();
-        servers.sort();
-        assert_eq!(servers, ["one", "three", "two"]);
-        // HEAD already holds the edit.
-        assert!(rebase_project_settings(path, Some(base), ours, Some(ours))
-            .unwrap()
-            .is_none());
-        let conflicting = b"# kept\nsetupCommands: [c]\nmcpServers:\n  one: {command: changed}\n";
-        match rebase_project_settings(path, Some(base), conflicting, Some(head)) {
-            Err(SettingsRebaseError::Conflict(keys)) => assert_eq!(keys, ["setupCommands"]),
-            other => panic!("expected a conflict, got {other:?}"),
-        }
-        let both = b"setupCommands: [a]\nmcpServers:\n  one: {command: mine}\n";
-        let theirs = b"setupCommands: [a]\nmcpServers:\n  one: {command: theirs}\n";
-        match rebase_project_settings(path, Some(base), both, Some(theirs)) {
-            Err(SettingsRebaseError::Conflict(keys)) => {
-                assert_eq!(keys, ["mcpServers.one.command"])
-            }
-            other => panic!("expected a conflict, got {other:?}"),
-        }
-    }
-
-    /// Record the checkout at `path` as a trusted project, so what its config
-    /// declares is in force.
-    fn trusted(path: &Path) {
-        crate::library::trust::set(path, "test", crate::library::ProjectTrust::Trusted);
-    }
-
-    #[test]
-    fn an_untrusted_project_runs_nothing_its_config_declares() {
-        let temp = TempDir::new().unwrap();
-        let project = temp.path();
-        let config_path = project.join(crate::project_source::CONFIG_REL_PATH);
-        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &config_path,
-            "defaultBranch: trunk\nsetupCommands: [bun install]\n\
-             checks:\n  lint:\n    command: bun run lint\n\
-             terminalCommands:\n  - name: Dev\n    command: bun dev\n\
-             materialization:\n  populate:\n    copy: [.env]\n",
-        )
-        .unwrap();
-        let source = ProjectConfigSource::InTree { checkout: project };
-
-        let policy = load_execution_project_policy(&source).unwrap();
-        assert!(policy.setup_commands.is_empty(), "{policy:?}");
-        assert_eq!(
-            policy.populate.copy,
-            vec![".env"],
-            "population runs nothing"
-        );
-        assert!(load_checks_contract(&source).is_none());
-        assert!(load_terminal_commands(&source).is_empty());
-        let in_force = load_project_settings_in_force(&source);
-        assert!(in_force.setup_commands.is_none() && in_force.checks.is_none());
-        assert_eq!(
-            in_force.default_branch.as_deref(),
-            Some("trunk"),
-            "the base a project's branches are cut from does not wait on trust"
-        );
-
-        trusted(project);
-        assert_eq!(
-            load_execution_project_policy(&source)
-                .unwrap()
-                .setup_commands,
-            vec!["bun install"]
-        );
-        assert!(load_checks_contract(&source)
-            .unwrap()
-            .checks
-            .contains_key("lint"));
-        assert_eq!(load_terminal_commands(&source).len(), 1);
-        assert!(load_project_settings_in_force(&source).checks.is_some());
-        crate::library::trust::remove(project);
-    }
-
-    #[test]
-    fn workspace_settings_prepare_exact_snapshot_without_touching_files() {
-        struct Snapshot;
-        impl crate::project_source::WorkspaceSnapshotAccess for Snapshot {
-            fn project_id(&self) -> &str {
-                "stable"
-            }
-            fn sha(&self) -> &str {
-                "sealed"
-            }
-            fn definitions_root(&self) -> &Path {
-                Path::new("/must-not-read")
-            }
-            fn file(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
-                assert_eq!(path, "config.yaml");
-                Ok(Some(
-                    b"# retained\nsetupCommands: [store]\nactiveBackend: claude\n".to_vec(),
-                ))
-            }
-        }
-        let source = ProjectConfigSource::Workspace {
-            snapshot: &Snapshot,
-        };
-        assert!(validate_workspace_settings_field(
-            "materialization",
-            &serde_json::json!({"poplate": {}})
-        )
-        .is_err());
-        assert!(validate_workspace_settings_field(
-            "checks",
-            &serde_json::json!({"unit":{"command":"true", "typo":true}})
-        )
-        .is_err());
-        assert!(validate_workspace_settings_field(
-            "checks",
-            &serde_json::json!({"unit":{"command":"true", "policy":"gate", "when":"review"}})
-        )
-        .is_ok());
-        assert_eq!(load_setup_commands(&source).unwrap(), vec!["store"]);
-        let prepared = prepare_project_settings_document(&source, |root| {
-            root.remove(serde_yaml::Value::String("activeBackend".into()));
-            root.insert(
-                serde_yaml::Value::String("scratch".into()),
-                serde_yaml::from_str("ceilingMiB: 7").unwrap(),
-            );
-            Ok(42)
-        })
-        .unwrap();
-        assert_eq!(prepared.output, 42);
-        let bytes = prepared.bytes.unwrap();
-        let content = std::str::from_utf8(&bytes).unwrap();
-        assert!(content.contains("# retained"));
-        let settings = parse_project_settings(content).unwrap().0;
-        assert!(settings.active_backend.is_none());
-        assert_eq!(settings.scratch.unwrap().ceiling_mib, Some(7));
-        assert!(prepare_project_settings_document(&source, |_| Ok(()))
-            .unwrap()
-            .bytes
-            .is_none());
-        assert!(prepare_project_settings_document(&source, |root| {
-            root.insert(
-                serde_yaml::Value::String("scratch".into()),
-                serde_yaml::from_str("typo: 7").unwrap(),
-            );
-            Ok(())
-        })
-        .is_err());
-        assert!(mutate_project_settings(&source, |_| Ok(())).is_err());
-    }
-
-    #[test]
     fn strict_loader_distinguishes_missing_invalid_utf8_parse_and_root() {
         let temp = TempDir::new().unwrap();
-        let path = crate::project_source::live_config_path(temp.path());
+        let path = get_project_config_path(temp.path());
         assert!(matches!(
-            load_project_settings_strict(&ProjectConfigSource::InTree {
-                checkout: temp.path()
-            }),
+            load_project_settings_strict(temp.path()),
             Err(ProjectConfigError::Missing { .. })
         ));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, [0xff]).unwrap();
         assert!(matches!(
-            load_project_settings_strict(&ProjectConfigSource::InTree {
-                checkout: temp.path()
-            }),
+            load_project_settings_strict(temp.path()),
             Err(ProjectConfigError::InvalidUtf8 { .. })
         ));
         std::fs::write(&path, "checks: [").unwrap();
         assert!(matches!(
-            load_project_settings_strict(&ProjectConfigSource::InTree {
-                checkout: temp.path()
-            }),
+            load_project_settings_strict(temp.path()),
             Err(ProjectConfigError::Parse { .. })
         ));
         std::fs::write(&path, "- list\n").unwrap();
         assert!(matches!(
-            load_project_settings_strict(&ProjectConfigSource::InTree {
-                checkout: temp.path()
-            }),
+            load_project_settings_strict(temp.path()),
             Err(ProjectConfigError::InvalidRoot { .. })
         ));
     }
@@ -2528,28 +1971,23 @@ mod tests {
         let temp = TempDir::new().unwrap();
         create_default_project_config(temp.path()).unwrap();
 
-        let (settings, migration) = load_project_settings_strict(&ProjectConfigSource::InTree {
-            checkout: temp.path(),
-        })
-        .unwrap();
+        let (settings, migration) = load_project_settings_strict(temp.path()).unwrap();
         assert_eq!(
             serde_yaml::to_string(&settings).unwrap(),
             serde_yaml::to_string(&ProjectSettingsFile::default()).unwrap()
         );
         assert_eq!(migration, ProjectConfigMigration::Current);
 
-        let policy = load_execution_project_policy(&ProjectConfigSource::InTree {
-            checkout: temp.path(),
-        })
-        .unwrap();
+        let policy = load_execution_project_policy(temp.path()).unwrap();
         assert_eq!(policy, ExecutionProjectPolicy::default());
     }
 
     #[test]
     fn saving_onto_generated_template_preserves_comments_and_appends_keys() {
         let temp = TempDir::new().unwrap();
+        init_git_repo(temp.path());
         create_default_project_config(temp.path()).unwrap();
-        let config_path = crate::project_source::live_config_path(temp.path());
+        let config_path = get_project_config_path(temp.path());
         let template = std::fs::read_to_string(&config_path).unwrap();
 
         let settings = ProjectSettingsFile {
@@ -2557,23 +1995,14 @@ mod tests {
             setup_commands: Some(vec!["bun install".to_string()]),
             ..Default::default()
         };
-        save_project_settings(
-            &ProjectConfigSource::InTree {
-                checkout: temp.path(),
-            },
-            &settings,
-        )
-        .unwrap();
+        save_project_settings(temp.path(), &settings).unwrap();
 
         let written = std::fs::read_to_string(&config_path).unwrap();
         assert!(
             written.starts_with(&template),
             "comment template must survive"
         );
-        let (reloaded, _) = load_project_settings_strict(&ProjectConfigSource::InTree {
-            checkout: temp.path(),
-        })
-        .unwrap();
+        let (reloaded, _) = load_project_settings_strict(temp.path()).unwrap();
         assert_eq!(reloaded.default_branch.as_deref(), Some("develop"));
         assert_eq!(
             reloaded.setup_commands,
@@ -2636,33 +2065,24 @@ mod tests {
     #[test]
     fn transactional_mutation_refuses_malformed_and_preserves_unknown_content() {
         let temp = TempDir::new().unwrap();
-        let path = crate::project_source::live_config_path(temp.path());
+        init_git_repo(temp.path());
+        let path = get_project_config_path(temp.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "checks: [").unwrap();
-        let error = mutate_project_settings(
-            &ProjectConfigSource::InTree {
-                checkout: temp.path(),
-            },
-            |settings| {
-                settings.default_branch = Some("next".into());
-                Ok(())
-            },
-        )
+        let error = mutate_project_settings(temp.path(), |settings| {
+            settings.default_branch = Some("next".into());
+            Ok(())
+        })
         .unwrap_err();
         assert!(matches!(error, ProjectConfigError::Parse { .. }));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "checks: [");
 
         let original = "# keep me\nfutureKey:\n  nested: true\ndefaultBranch: main\n";
         std::fs::write(&path, original).unwrap();
-        mutate_project_settings(
-            &ProjectConfigSource::InTree {
-                checkout: temp.path(),
-            },
-            |settings| {
-                settings.default_branch = Some("next".into());
-                Ok(())
-            },
-        )
+        mutate_project_settings(temp.path(), |settings| {
+            settings.default_branch = Some("next".into());
+            Ok(())
+        })
         .unwrap();
         let rendered = std::fs::read_to_string(&path).unwrap();
         assert!(rendered.contains("# keep me"));
@@ -2673,25 +2093,15 @@ mod tests {
     #[test]
     fn transactional_mutation_creates_noops_and_guards_large_deletions() {
         let temp = TempDir::new().unwrap();
-        let path = crate::project_source::live_config_path(temp.path());
-        mutate_project_settings(
-            &ProjectConfigSource::InTree {
-                checkout: temp.path(),
-            },
-            |settings| {
-                settings.default_branch = Some("main".into());
-                Ok(())
-            },
-        )
+        init_git_repo(temp.path());
+        let path = get_project_config_path(temp.path());
+        mutate_project_settings(temp.path(), |settings| {
+            settings.default_branch = Some("main".into());
+            Ok(())
+        })
         .unwrap();
         let created = std::fs::read(&path).unwrap();
-        mutate_project_settings(
-            &ProjectConfigSource::InTree {
-                checkout: temp.path(),
-            },
-            |_| Ok(()),
-        )
-        .unwrap();
+        mutate_project_settings(temp.path(), |_| Ok(())).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), created);
 
         let before = (0..30)
@@ -3211,7 +2621,8 @@ checks:
     #[test]
     fn a_settings_save_keeps_a_check_this_build_cannot_read() {
         let temp = TempDir::new().unwrap();
-        let path = crate::project_source::live_config_path(temp.path());
+        init_git_repo(temp.path());
+        let path = get_project_config_path(temp.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
@@ -3219,32 +2630,21 @@ checks:
         )
         .unwrap();
 
-        let (loaded, _) = load_project_settings_strict(&ProjectConfigSource::InTree {
-            checkout: temp.path(),
-        })
-        .unwrap();
+        let (loaded, _) = load_project_settings_strict(temp.path()).unwrap();
         assert!(loaded.unsupported_checks.contains_key("future"));
         // The settings editor saves the whole map of the checks it can show.
-        mutate_project_settings(
-            &ProjectConfigSource::InTree {
-                checkout: temp.path(),
-            },
-            |settings| {
-                let mut checks = settings.checks.clone().unwrap();
-                checks.get_mut("frontend").unwrap().policy = CheckPolicy::Gate;
-                settings.checks = Some(checks);
-                Ok(())
-            },
-        )
+        mutate_project_settings(temp.path(), |settings| {
+            let mut checks = settings.checks.clone().unwrap();
+            checks.get_mut("frontend").unwrap().policy = CheckPolicy::Gate;
+            settings.checks = Some(checks);
+            Ok(())
+        })
         .unwrap();
 
         let rendered = std::fs::read_to_string(&path).unwrap();
         assert!(rendered.contains("when: nightly"), "{rendered}");
         assert!(rendered.contains("# from a newer Cairn"), "{rendered}");
-        let (reloaded, _) = load_project_settings_strict(&ProjectConfigSource::InTree {
-            checkout: temp.path(),
-        })
-        .unwrap();
+        let (reloaded, _) = load_project_settings_strict(temp.path()).unwrap();
         assert_eq!(reloaded.unsupported_checks["future"].value, "nightly");
         assert_eq!(
             reloaded.checks.unwrap()["frontend"].policy,
@@ -3288,15 +2688,11 @@ checks:
         // and commit. `load_checks` must read the checks WITHOUT that side effect.
         let legacy =
             "ciCommands:\n  - npm test\nchecks:\n  frontend:\n    command: vitest run\n    when: write\n";
-        let config_path = crate::project_source::live_config_path(project_path);
+        let config_path = get_project_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, legacy).unwrap();
-        trusted(project_path);
 
-        let checks = load_checks(&ProjectConfigSource::InTree {
-            checkout: project_path,
-        })
-        .expect("checks present");
+        let checks = load_checks(project_path).expect("checks present");
         assert!(checks.contains_key("frontend"));
         assert_eq!(
             std::fs::read_to_string(&config_path).unwrap(),
@@ -3316,6 +2712,7 @@ checks:
     #[test]
     fn test_legacy_copy_files_triggers_migration() {
         let temp = TempDir::new().unwrap();
+        init_git_repo(temp.path());
         let project_path = temp.path();
 
         // Write a legacy config with copyFiles
@@ -3325,18 +2722,13 @@ copyFiles:
   - .env
   - config/secrets.yaml
 "#;
-        let config_path = crate::project_source::live_config_path(project_path);
+        let config_path = get_project_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, legacy_content).unwrap();
 
         // Migration runs only through the transaction boundary.
-        let loaded = mutate_project_settings(
-            &ProjectConfigSource::InTree {
-                checkout: project_path,
-            },
-            |settings| Ok(settings.clone()),
-        )
-        .unwrap();
+        let loaded =
+            mutate_project_settings(project_path, |settings| Ok(settings.clone())).unwrap();
         assert_eq!(loaded.setup_commands, Some(vec!["npm install".to_string()]));
 
         // Verify file was migrated (no copyFiles)
@@ -3347,6 +2739,7 @@ copyFiles:
     #[test]
     fn test_file_save_and_load() {
         let temp = TempDir::new().unwrap();
+        init_git_repo(temp.path());
         let project_path = temp.path();
 
         let settings = ProjectSettingsFile {
@@ -3355,17 +2748,9 @@ copyFiles:
             ..Default::default()
         };
 
-        save_project_settings(
-            &ProjectConfigSource::InTree {
-                checkout: project_path,
-            },
-            &settings,
-        )
-        .unwrap();
+        save_project_settings(project_path, &settings).unwrap();
 
-        let loaded = load_project_settings_read_only(&ProjectConfigSource::InTree {
-            checkout: project_path,
-        });
+        let loaded = load_project_settings_read_only(project_path);
         assert_eq!(loaded.setup_commands, settings.setup_commands);
         assert_eq!(loaded.default_branch, settings.default_branch);
     }
@@ -3410,6 +2795,15 @@ copyFiles:
             .unwrap_or(0)
     }
 
+    fn git_branch(path: &Path) -> String {
+        let out = crate::env::git()
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
     fn origin_has_branch(origin: &Path, branch: &str) -> bool {
         crate::env::git()
             .args(["rev-parse", "--verify", "--quiet"])
@@ -3421,7 +2815,7 @@ copyFiles:
     }
 
     #[test]
-    fn save_project_settings_refuses_versioned_project_without_commit_or_push() {
+    fn save_project_settings_commits_scoped_and_pushes() {
         let temp = TempDir::new().unwrap();
         let origin = temp.path().join("origin.git");
         std::fs::create_dir_all(&origin).unwrap();
@@ -3436,20 +2830,38 @@ copyFiles:
             setup_commands: Some(vec!["npm install".to_string()]),
             ..Default::default()
         };
-        let before = git_status(&proj);
-        let error =
-            save_project_settings(&ProjectConfigSource::InTree { checkout: &proj }, &settings)
-                .unwrap_err();
-        assert!(error.contains("reviewed branch"), "{error}");
-        assert_eq!(git_commit_count(&proj), 0);
-        assert_eq!(git_status(&proj), before);
-        assert!(!crate::project_source::live_config_path(&proj).exists());
-        assert!(!origin_has_branch(&origin, "main"));
+        save_project_settings(&proj, &settings).unwrap();
+
+        // Exactly one scoped commit (no migration/double commit).
+        assert_eq!(git_commit_count(&proj), 1);
+        let status = git_status(&proj);
+        assert!(
+            status.contains("unrelated.txt"),
+            "unrelated stays dirty: {status:?}"
+        );
+        assert!(
+            !status.contains("config.yaml"),
+            "config.yaml committed: {status:?}"
+        );
+        // The commit is pushed to origin best-effort on a detached thread, so a
+        // diverged local main can never break issue PR merges. Poll until the
+        // background push lands the branch.
+        let branch = git_branch(&proj);
+        let mut pushed = false;
+        for _ in 0..40 {
+            if origin_has_branch(&origin, &branch) {
+                pushed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(pushed, "settings save should push its commit to origin");
     }
 
     #[test]
     fn test_populate_config_save_and_load_roundtrip() {
         let temp = TempDir::new().unwrap();
+        init_git_repo(temp.path());
         let project_path = temp.path();
 
         let settings = ProjectSettingsFile {
@@ -3462,17 +2874,9 @@ copyFiles:
             ..Default::default()
         };
 
-        save_project_settings(
-            &ProjectConfigSource::InTree {
-                checkout: project_path,
-            },
-            &settings,
-        )
-        .unwrap();
+        save_project_settings(project_path, &settings).unwrap();
 
-        let loaded = load_project_settings_read_only(&ProjectConfigSource::InTree {
-            checkout: project_path,
-        });
+        let loaded = load_project_settings_read_only(project_path);
         let config = loaded.populate_config();
         assert_eq!(config.copy, vec![".env", ".env.*"]);
     }
@@ -3504,6 +2908,7 @@ materialization:
     #[test]
     fn test_create_default_config_no_overwrite() {
         let temp = TempDir::new().unwrap();
+        init_git_repo(temp.path());
         let project_path = temp.path();
 
         // Create a custom config first
@@ -3511,20 +2916,12 @@ materialization:
             setup_commands: Some(vec!["custom".to_string()]),
             ..Default::default()
         };
-        save_project_settings(
-            &ProjectConfigSource::InTree {
-                checkout: project_path,
-            },
-            &settings,
-        )
-        .unwrap();
+        save_project_settings(project_path, &settings).unwrap();
 
         // Try to create default - should not overwrite
         create_default_project_config(project_path).unwrap();
 
-        let loaded = load_project_settings_read_only(&ProjectConfigSource::InTree {
-            checkout: project_path,
-        });
+        let loaded = load_project_settings_read_only(project_path);
         assert_eq!(loaded.setup_commands, Some(vec!["custom".to_string()]));
     }
 
@@ -3576,14 +2973,12 @@ terminalCommands:
     persistent: true
 defaultBranch: main
 "#;
-        let config_path = crate::project_source::live_config_path(project_path);
+        let config_path = get_project_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, legacy_content).unwrap();
 
         // Load should trigger migration
-        let loaded = load_project_settings_read_only(&ProjectConfigSource::InTree {
-            checkout: project_path,
-        });
+        let loaded = load_project_settings_read_only(project_path);
 
         // Verify deprecated fields are gone
         assert_eq!(loaded.setup_commands, Some(vec!["npm install".to_string()]));
@@ -3617,13 +3012,11 @@ backends:
       options:
         reasoningEffort: high
 "#;
-        let config_path = crate::project_source::live_config_path(project_path);
+        let config_path = get_project_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, content).unwrap();
 
-        let loaded = load_project_settings_read_only(&ProjectConfigSource::InTree {
-            checkout: project_path,
-        });
+        let loaded = load_project_settings_read_only(project_path);
 
         // Preset fields must survive the legacy parse path
         assert_eq!(loaded.legacy_active_backend(), Some("codex"));
@@ -3645,14 +3038,11 @@ terminalCommands:
     write:
       - "~/.aws"
 "#;
-        let config_path = crate::project_source::live_config_path(project_path);
+        let config_path = get_project_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, content).unwrap();
-        trusted(project_path);
 
-        let loaded = load_terminal_commands(&ProjectConfigSource::InTree {
-            checkout: project_path,
-        });
+        let loaded = load_terminal_commands(project_path);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "Dev");
         assert_eq!(loaded[0].command, "bun dev:instance --seed empty");
@@ -3701,16 +3091,12 @@ terminalCommands:
     #[test]
     fn execution_policy_loads_setup_and_populate_without_rewriting() {
         let temp = TempDir::new().unwrap();
-        let config_path = crate::project_source::live_config_path(temp.path());
+        let config_path = get_project_config_path(temp.path());
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         let content = "ciCommands:\n  - old\nsetupCommands:\n  - bun install\nmaterialization:\n  populate:\n    copy: [.env, cache/]\n";
         std::fs::write(&config_path, content).unwrap();
-        trusted(temp.path());
 
-        let policy = load_execution_project_policy(&ProjectConfigSource::InTree {
-            checkout: temp.path(),
-        })
-        .unwrap();
+        let policy = load_execution_project_policy(temp.path()).unwrap();
         assert_eq!(policy.setup_commands, vec!["bun install"]);
         assert_eq!(policy.populate.copy, vec![".env", "cache/"]);
     }
@@ -3718,47 +3104,37 @@ terminalCommands:
     #[test]
     fn execution_policy_surfaces_a_retired_symlink_rule_instead_of_defaulting() {
         let temp = TempDir::new().unwrap();
-        let config_path = crate::project_source::live_config_path(temp.path());
+        let config_path = get_project_config_path(temp.path());
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         let content = "materialization:\n  populate:\n    symlink: [cache/]\n";
         std::fs::write(&config_path, content).unwrap();
 
-        load_execution_project_policy(&ProjectConfigSource::InTree {
-            checkout: temp.path(),
-        })
-        .unwrap_err();
+        load_execution_project_policy(temp.path()).unwrap_err();
     }
 
     #[test]
     fn setup_command_hot_path_is_fallible_and_side_effect_free() {
         let temp = TempDir::new().unwrap();
-        let config_path = crate::project_source::live_config_path(temp.path());
+        let config_path = get_project_config_path(temp.path());
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, "setupCommands: [unterminated").unwrap();
-        assert!(load_setup_commands(&ProjectConfigSource::InTree {
-            checkout: temp.path()
-        })
-        .is_err());
-        trusted(temp.path());
+        assert!(load_setup_commands(temp.path()).is_err());
 
         let legacy = "ciCommands:\n  - npm test\nsetupCommands:\n  - npm install\n";
         std::fs::write(&config_path, legacy).unwrap();
         assert_eq!(
-            load_setup_commands(&ProjectConfigSource::InTree {
-                checkout: temp.path()
-            })
-            .unwrap(),
+            load_setup_commands(temp.path()).unwrap(),
             vec!["npm install".to_string()]
         );
     }
 
     #[test]
-    fn legacy_config_migration_refuses_versioned_project_without_rewriting() {
+    fn legacy_config_migration_commits_in_canonical_repo() {
         let temp = TempDir::new().unwrap();
         let project_path = temp.path();
         init_git_repo(project_path);
 
-        let config_path = crate::project_source::live_config_path(project_path);
+        let config_path = get_project_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(
             &config_path,
@@ -3767,22 +3143,22 @@ terminalCommands:
         .unwrap();
         commit_all(project_path, "seed legacy config");
 
-        let before = std::fs::read(&config_path).unwrap();
-        let error = mutate_project_settings(
-            &ProjectConfigSource::InTree {
-                checkout: project_path,
-            },
-            |settings| Ok(settings.clone()),
-        )
-        .unwrap_err();
-        assert!(matches!(error, ProjectConfigError::Mutation { .. }));
-        assert_eq!(std::fs::read(&config_path).unwrap(), before);
-        assert_eq!(git_commit_count(project_path), 1);
-        assert!(git_status(project_path).is_empty());
+        // A transaction migrates the file (drops ciCommands) and commits the
+        // rewrite; the tolerant read-only path above remains side-effect free.
+        let loaded =
+            mutate_project_settings(project_path, |settings| Ok(settings.clone())).unwrap();
+        assert_eq!(loaded.setup_commands, Some(vec!["npm install".to_string()]));
+
+        let migrated = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!migrated.contains("ciCommands"));
+        assert!(
+            git_status(project_path).is_empty(),
+            "migration left the canonical repo dirty"
+        );
     }
 
     #[test]
-    fn refused_transaction_preserves_staged_config_and_worktree() {
+    fn transaction_restores_preexisting_staged_config_entry_after_commit() {
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -3794,7 +3170,7 @@ terminalCommands:
         };
         let project_path = repo.as_path();
         init_git_repo(project_path);
-        let config_path = crate::project_source::live_config_path(project_path);
+        let config_path = get_project_config_path(project_path);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, "defaultBranch: main\n").unwrap();
         commit_all(project_path, "seed config");
@@ -3808,20 +3184,11 @@ terminalCommands:
             .success());
         std::fs::write(&config_path, "defaultBranch: worktree\n").unwrap();
 
-        let before = git_status(project_path);
-        let error = mutate_project_settings(
-            &ProjectConfigSource::InTree {
-                checkout: project_path,
-            },
-            |settings| {
-                settings.default_branch = Some("app".to_string());
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error, ProjectConfigError::Mutation { .. }));
-        assert_eq!(git_commit_count(project_path), 1);
-        assert_eq!(git_status(project_path), before);
+        mutate_project_settings(project_path, |settings| {
+            settings.default_branch = Some("app".to_string());
+            Ok(())
+        })
+        .unwrap();
 
         let staged = crate::env::git()
             .args(["show", ":.cairn/config.yaml"])
@@ -3839,11 +3206,11 @@ terminalCommands:
             .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&committed.stdout),
-            "defaultBranch: main\n"
+            "defaultBranch: app\n"
         );
         assert_eq!(
             std::fs::read_to_string(config_path).unwrap(),
-            "defaultBranch: worktree\n"
+            "defaultBranch: app\n"
         );
     }
 
@@ -3871,7 +3238,7 @@ terminalCommands:
     }
 
     fn write_project_config(project_path: &Path, content: &str) -> PathBuf {
-        let path = crate::project_source::live_config_path(project_path);
+        let path = get_project_config_path(project_path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, content).unwrap();
         path
@@ -3920,66 +3287,23 @@ terminalCommands:
     #[test]
     fn a_project_save_keeps_its_retired_tier_keys() {
         let temp = TempDir::new().unwrap();
+        init_git_repo(temp.path());
         let path = write_project_config(
             temp.path(),
             "# project\ndefaultBranch: main\ntierDefaults: {lg: codex}\nbackends:\n  codex:\n    lg: {model: gpt-5.5}\n",
         );
-        mutate_project_settings(
-            &ProjectConfigSource::InTree {
-                checkout: temp.path(),
-            },
-            |settings| {
-                settings.default_branch = Some("develop".to_string());
-                Ok(())
-            },
-        )
+        mutate_project_settings(temp.path(), |settings| {
+            settings.default_branch = Some("develop".to_string());
+            Ok(())
+        })
         .unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.contains("defaultBranch: develop"), "{written}");
         assert!(written.contains("tierDefaults: {lg: codex}"), "{written}");
         assert!(written.contains("model: gpt-5.5"), "{written}");
         assert!(!written.contains("models:"), "{written}");
-        let file = load_project_settings_read_only(&ProjectConfigSource::InTree {
-            checkout: temp.path(),
-        });
+        let file = load_project_settings_read_only(temp.path());
         assert!(file.has_tier_grid());
         assert!(convert_project_tiers(&file, &workspace(), &installed()).is_some());
-    }
-}
-
-#[cfg(test)]
-mod preview_policy_tests {
-    use super::*;
-
-    #[test]
-    fn preview_impact_can_only_narrow_served_roots() {
-        for pattern in [
-            "web/**",
-            "**/*.tsx",
-            "src*/**",
-            "packages/uix/**",
-            "{src,web}/**",
-            "src/../web/**",
-        ] {
-            let yaml = format!("previews: {{required: {{impact: ['{pattern}']}}}}");
-            let error = parse_project_settings(&yaml).unwrap_err();
-            assert!(error.contains(pattern), "{error}");
-            if pattern != "src/../web/**" {
-                assert!(error.contains("src, packages/ui"), "{error}");
-            }
-        }
-        for pattern in [
-            "src",
-            "packages/ui",
-            "src/**",
-            "src/components/*.tsx",
-            "packages/ui/{src,styles}/**",
-        ] {
-            let yaml = format!("previews: {{required: {{impact: ['{pattern}']}}}}");
-            parse_project_settings(&yaml).unwrap();
-        }
-        for yaml in ["{}", "previews: {}", "previews: {required: {impact: []}}"] {
-            parse_project_settings(yaml).unwrap();
-        }
     }
 }

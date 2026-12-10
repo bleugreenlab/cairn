@@ -93,7 +93,7 @@ fn resource_mutation_reference() -> String {
                 .required
                 .iter()
                 .chain(spec.optional.iter())
-                .any(|k| matches!(k.ty, KeyType::Array(_) | KeyType::Object));
+                .any(|k| matches!(k.ty, KeyType::Array | KeyType::Object));
             if nests {
                 out.push_str(&format!("    e.g. {}\n", spec.example));
             }
@@ -332,38 +332,6 @@ mod tests {
             .expect("the question");
         assert!(request < question, "a run request is the first move");
         assert!(prompt.contains("Never write the operator a list of shell commands"));
-    }
-
-    /// The verb model tells every agent that appending `content` sends a
-    /// message at each address kind it names. The write gate routes only what
-    /// the resource contracts declare, so each named kind must declare that
-    /// append; dropping one from a contract silently turns the instruction into
-    /// a refusal.
-    #[test]
-    fn every_address_the_message_instruction_names_accepts_a_content_append() {
-        use cairn_common::contract::ChangeMode;
-        use cairn_uri::ResourceKind as K;
-        let prompt = cairn_system_prompt(PromptProfile::Reading);
-        assert!(prompt.contains(
-            "Send a message by appending `content` to a messages, issue, node, or task URI"
-        ));
-        for kind in [
-            K::ProjectMessages,
-            K::IssueMessages,
-            K::NodeMessages,
-            K::TaskMessages,
-            K::Issue,
-            K::Node,
-            K::Task,
-        ] {
-            let append = contract_for(kind)
-                .and_then(|contract| contract.mutation(ChangeMode::Append))
-                .unwrap_or_else(|| panic!("{kind:?} declares no append"));
-            assert!(
-                append.required.iter().any(|key| key.key == "content"),
-                "{kind:?}'s append does not take content"
-            );
-        }
     }
 
     #[test]

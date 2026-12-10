@@ -537,27 +537,6 @@ async fn only_operator_directs_leave_the_watcher_a_catchup() {
         "agent traffic inside the child must not catch up its watcher"
     );
 
-    let mut unverified = callback_request("write", None);
-    unverified.origin = Some(cairn_common::protocol::DispatchOrigin::UnverifiedLocal);
-    append_direct_message(
-        &orch,
-        &unverified,
-        "proj",
-        42,
-        1,
-        "builder",
-        None,
-        "a local process to builder",
-        false,
-    )
-    .await
-    .expect("an unverified local process may message the builder");
-    assert_eq!(
-        catchup_count(&db, "coordinator").await,
-        0,
-        "a run-less sender nothing verifies is not the operator intervening"
-    );
-
     append_direct_message(
         &orch,
         &callback_request("write", None),

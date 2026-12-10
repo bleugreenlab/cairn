@@ -51,7 +51,6 @@ use cairn_common::wire_vocabulary::CellAdmissionKind;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
-use super::seat::Seat;
 use super::RequestIdentity;
 
 /// How long a refusal keeps the entry's place in a line for the machine that
@@ -209,18 +208,12 @@ pub(crate) struct QueueEntry {
     /// This entry's place in arrival order, the last tiebreak of
     /// [`queue_rank`].
     sequence: u64,
-    /// Where this work sits among kinds of waiting work (tenet 1502), the same
-    /// seat the dispatcher ranks it by, so a machine's provisioning line and
-    /// the dispatcher always agree. A main-cadence attestation of a project's
-    /// default branch yields to branch review until its freshness ceiling,
-    /// then goes ahead of all of it: the base branch's own observation is what
-    /// every branch verdict is compared against, so a burst of branch lanes
-    /// may delay it, never keep it unobserved. A deliberate one-off run waits
-    /// behind every other kind of work.
-    seat: Seat,
-    /// The placement read `seat` was last set from; see
-    /// [`ExecutionQueue::set_seat`]. Zero for the seat it was queued with.
-    seat_read: u64,
+    /// Whether this work is the live answer to a standing question (a
+    /// main-cadence attestation of a project's default branch). It goes ahead
+    /// of one-off work in a line for a machine's provisioning hold: the base
+    /// branch's own observation is what every branch verdict is compared
+    /// against, and a burst of branch lanes must not keep it unobserved.
+    standing: bool,
     pub(crate) state: EntryState,
     /// The latest answer each machine that declined gave, keyed by executor id.
     ///
@@ -309,10 +302,10 @@ impl QueueEntry {
         self.sequence
     }
 
-    /// Where this entry sits among kinds of waiting work; see the field.
-    #[cfg(test)]
-    pub(crate) fn seat(&self) -> Seat {
-        self.seat
+    /// Whether this entry is the live answer to a standing question; see the
+    /// field.
+    pub(crate) fn standing(&self) -> bool {
+        self.standing
     }
 
     /// How many binding steps have scrolled out of [`Self::chain`].
@@ -375,11 +368,11 @@ impl QueueEntry {
     }
 
     /// Where this entry stands in a line for something one machine does for
-    /// one request at a time. Larger is earlier: the seat's tier, then the
-    /// executor's own admission order, exactly as the dispatcher ranks it.
-    fn line_rank(&self, now_unix_ms: u64) -> (u8, QueueRank) {
+    /// one request at a time. Larger is earlier: standing work first, then the
+    /// executor's own admission order.
+    fn line_rank(&self, now_unix_ms: u64) -> (bool, QueueRank) {
         (
-            self.seat.tier(now_unix_ms),
+            self.standing,
             queue_rank(
                 self.request.priority,
                 self.queued_at_unix_ms,
@@ -448,7 +441,6 @@ impl QueueEntry {
             "an offer describes an attempt of this entry"
         );
         OfferSummary {
-            shared_memory_grant_id: None,
             request_id: attempt.request_id.clone(),
             attempt_id: attempt.attempt_id.clone(),
             project_id: attempt.project_id.clone(),
@@ -736,9 +728,9 @@ pub(crate) struct NewEntry {
     pub(crate) admission_kind: CellAdmissionKind,
     pub(crate) interactive: bool,
     pub(crate) execution_residency: Option<ResidencyFence>,
-    /// Where the work sits among kinds of waiting work; see
-    /// [`QueueEntry::seat`].
-    pub(crate) seat: Seat,
+    /// Whether the work answers a standing question; see
+    /// [`QueueEntry::standing`].
+    pub(crate) standing: bool,
 }
 
 impl ExecutionQueue {
@@ -971,8 +963,7 @@ impl ExecutionQueue {
                 stated => stated.min(now_unix_ms),
             },
             sequence,
-            seat: new.seat,
-            seat_read: 0,
+            standing: new.standing,
             requesting_job_id: new.request.requesting_job_id.clone(),
             headroom: HeadroomPlan::new(match new.request.waiting_since_unix_ms {
                 0 => now_unix_ms,
@@ -1038,24 +1029,6 @@ impl ExecutionQueue {
         let state = self.entries.lock().unwrap();
         let id = state.by_identity.get(identity)?;
         state.entries.get(id).map(read)
-    }
-
-    /// The entry `identity` names now waits in `seat`, as placement read it
-    /// under its lock in read order `read`: another request coalesced onto
-    /// its execution ([`super::seat::Seat::of_all`]). Published after that
-    /// lock is dropped, so a read older than the one already applied is
-    /// ignored rather than undoing it.
-    pub(crate) fn set_seat(&self, identity: &RequestIdentity, seat: Seat, read: u64) {
-        let mut state = self.entries.lock().unwrap();
-        let Some(id) = state.by_identity.get(identity).cloned() else {
-            return;
-        };
-        if let Some(entry) = state.entries.get_mut(&id) {
-            if read > entry.seat_read {
-                entry.seat = seat;
-                entry.seat_read = read;
-            }
-        }
     }
 
     pub(crate) fn headroom_plan(&self, id: &str, now_unix_ms: u64) -> Option<HeadroomPlan> {
@@ -1305,8 +1278,7 @@ impl ExecutionQueue {
 
     /// The machines, among `generations` (executor id to its current link
     /// generation), whose freed room the precedence lane queued as `identity`
-    /// takes first. Empty for any other request, and for a main-cadence lane
-    /// still yielding before its freshness ceiling.
+    /// takes first. Empty for any other request.
     pub(crate) fn room_taken_first_on(
         &self,
         identity: &RequestIdentity,
@@ -1325,9 +1297,6 @@ impl ExecutionQueue {
         else {
             return Vec::new();
         };
-        if !entry.seat.stands(now_unix_ms) {
-            return Vec::new();
-        }
         let mut machines: Vec<String> = generations
             .iter()
             .filter(|(executor_id, generation)| {
@@ -1373,8 +1342,7 @@ impl ExecutionQueue {
     }
 
     /// Every precedence lane waiting for `executor_id`'s freed room on
-    /// `generation`, front first: main-cadence lanes past their freshness
-    /// ceiling. One still yielding takes no room ahead of anyone.
+    /// `generation`, front first.
     fn room_holders(
         state: &QueueState,
         executor_id: &str,
@@ -1387,9 +1355,9 @@ impl ExecutionQueue {
             .values()
             .filter_map(|entry| {
                 let key = precedence.get(&entry.identity())?;
-                (entry.seat.stands(now_unix_ms)
-                    && entry.in_room_line(executor_id, generation, now_unix_ms))
-                .then(|| (entry.line_rank(now_unix_ms), entry, key))
+                entry
+                    .in_room_line(executor_id, generation, now_unix_ms)
+                    .then(|| (entry.line_rank(now_unix_ms), entry, key))
             })
             .collect();
         holders.sort_by(|(left, _, _), (right, _, _)| right.cmp(left));
@@ -1789,7 +1757,6 @@ fn journal_row(
         scoring_json: serde_json::json!({
             "affinityKey": entry.request.affinity_key,
             "priority": entry.request.priority,
-            "seat": entry.seat.describe(now_unix_ms),
             "reservation": entry.request.resource_reservation,
         })
         .to_string(),
@@ -1964,26 +1931,15 @@ impl ExecutionQueue {
             .collect()
     }
 
-    /// The request ids somebody is still waiting for that this link holds:
-    /// those bound to it, offered or claimed, and those of `reserved` (the
-    /// entries it was asked to hold room for) still queued. One read under
-    /// the queue's lock, so an entry moving between queued and offered to
-    /// this link is named in either state and never missed between two.
-    pub(crate) fn waiting_request_ids(
-        &self,
-        executor_id: &str,
-        generation: u64,
-        reserved: &[EntryId],
-    ) -> Vec<String> {
+    /// The request ids bound to this link that somebody is still waiting for.
+    pub(crate) fn waiting_request_ids(&self, executor_id: &str, generation: u64) -> Vec<String> {
         let state = self.entries.lock().unwrap();
         state
             .entries
             .values()
             .filter(|entry| {
-                let bound = entry.state.executor_id() == Some(executor_id)
-                    && entry.state.generation() == Some(generation);
-                let held = entry.state == EntryState::Queued && reserved.contains(&entry.id);
-                (bound || held)
+                entry.state.executor_id() == Some(executor_id)
+                    && entry.state.generation() == Some(generation)
                     && entry
                         .waiter
                         .as_ref()
@@ -2401,7 +2357,6 @@ impl super::Fleet {
             verdict_platforms: Vec::new(),
             avoided_executor_ids: Vec::new(),
             project_requirements: Default::default(),
-            sealed_workspace_check: None,
             command_resource_identity: None,
             resource_reservation: Default::default(),
             learned_estimate: None,
@@ -2409,7 +2364,6 @@ impl super::Fleet {
             home_affinity: None,
             publication: None,
             required_peer_features: Vec::new(),
-            fenced_spawn: false,
         };
         let (entry_id, receiver) = self
             .queue
@@ -2419,7 +2373,7 @@ impl super::Fleet {
                     admission_kind: super::CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    standing: false,
                 },
                 now,
             )
@@ -2482,7 +2436,6 @@ impl super::Fleet {
                         verdict_platforms: Vec::new(),
                         avoided_executor_ids: Vec::new(),
                         project_requirements: Default::default(),
-                        sealed_workspace_check: None,
                         command_resource_identity: None,
                         resource_reservation: Default::default(),
                         learned_estimate: None,
@@ -2490,12 +2443,11 @@ impl super::Fleet {
                         home_affinity: None,
                         publication: None,
                         required_peer_features: Vec::new(),
-                        fenced_spawn: false,
                     },
                     admission_kind: super::CellAdmissionKind::Command,
                     interactive: true,
                     execution_residency: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    standing: false,
                 },
                 now,
             )
@@ -2837,7 +2789,7 @@ pub(super) mod tests {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    standing: false,
                 },
                 100,
             )
@@ -2903,7 +2855,6 @@ pub(super) mod tests {
             verdict_platforms: Vec::new(),
             avoided_executor_ids: Vec::new(),
             project_requirements: Default::default(),
-            sealed_workspace_check: None,
             command_resource_identity: None,
             resource_reservation: Default::default(),
             learned_estimate: None,
@@ -2911,7 +2862,6 @@ pub(super) mod tests {
             home_affinity: None,
             publication: None,
             required_peer_features: Vec::new(),
-            fenced_spawn: false,
         }
     }
 
@@ -2927,7 +2877,7 @@ pub(super) mod tests {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    standing: false,
                 },
                 1,
             )
@@ -2948,7 +2898,7 @@ pub(super) mod tests {
             admission_kind: CellAdmissionKind::Command,
             interactive: false,
             execution_residency: None,
-            seat: crate::fleet::seat::Seat::Ordinary,
+            standing: false,
         };
         let _re_presented = queue.enqueue(stated("re-presented", 40), 100).unwrap();
         let _skewed = queue.enqueue(stated("skewed", 500), 100).unwrap();
@@ -3108,7 +3058,7 @@ pub(super) mod tests {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    standing: false,
                 },
                 1,
             )
@@ -3129,7 +3079,7 @@ pub(super) mod tests {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    standing: false,
                 },
                 3,
             )

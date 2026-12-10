@@ -95,7 +95,6 @@ pub trait AgyHost: Send + Sync {
     fn emitter(&self) -> &Arc<dyn cairn_platform::services::emitter::EventEmitter>;
     fn error(&self, message: &str);
     fn first_output(&self);
-    fn subscription_tier(&self, id: Option<&str>, name: Option<&str>);
     /// The turn's `result:*` row is written; settle the Cairn turn.
     /// `terminal_tool_called` says the turn handed its work off.
     fn complete(&self, end: AgyTurnEnd, terminal_tool_called: bool);
@@ -181,19 +180,12 @@ impl AgyRuntime {
                 (ReadEnd::Closed, None) => break,
                 (_, None) => continue,
             };
-            if let SessionEvent::SubscriptionTier { provider, id, name } = &event {
-                if provider == "agy" {
-                    self.host.subscription_tier(id.as_deref(), name.as_deref());
-                }
-                continue;
-            }
             if !first_output {
                 first_output = true;
                 self.host.first_output();
             }
             watchdog.progress();
             match event {
-                SessionEvent::SubscriptionTier { .. } => unreachable!("handled above"),
                 SessionEvent::Started {
                     backend_session_id,
                     model,
@@ -1058,7 +1050,6 @@ mod tests {
             self.errors.lock().unwrap().push(message.to_string());
         }
         fn first_output(&self) {}
-        fn subscription_tier(&self, _id: Option<&str>, _name: Option<&str>) {}
         fn complete(&self, end: AgyTurnEnd, _terminal_tool_called: bool) {
             self.ends.lock().unwrap().push(end);
         }

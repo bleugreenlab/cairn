@@ -26,9 +26,6 @@
 //! an agent records on a row is the proposing thread's dismissal, beside the
 //! judge's verdict and never in place of it.
 
-pub mod anchors;
-pub mod candidates;
-pub mod digest;
 pub mod dismissal;
 pub mod events;
 pub mod judge;
@@ -43,7 +40,7 @@ use std::time::Duration;
 
 pub use dismissal::{dismiss, Dismissal, Dismissed};
 pub use vectors::tenet_embed_text;
-pub use worker::{judgement, spawn};
+pub use worker::spawn;
 
 /// The evidence table, as `db-change` names it.
 pub const EVIDENCE_TABLE: &str = "tenet_evidence";
@@ -59,33 +56,6 @@ pub const KNN_FLOOR: f32 = 0.55;
 /// The measured probability of the chosen sign below which a verdict is not
 /// recorded.
 pub const CONFIDENCE_FLOOR: f64 = 0.7;
-/// The measured probability below which a `retires` verdict is not recorded.
-/// Higher than [`CONFIDENCE_FLOOR`] because one such row wakes a thread on
-/// its own. Set on the 30-day replay (`tenet_evidence_dry_run --replay`).
-pub const RETIRE_FLOOR: f64 = 0.85;
-/// How many tenets the retirement channel adds to one merge's decision. On
-/// the 30-day replay a merge that retires a subsystem (cairn/7546) names
-/// terms that hundreds of tenets carry, and the two it retired ranked 11th
-/// and 13th by [`candidates::prepare`]'s weighting.
-pub const RETIRE_CANDIDATES_MAX: usize = 16;
-/// How many tenets one retired term named by more than [`TERM_REACH_ALL`]
-/// tenets can bring to the retirement channel: those with the strongest
-/// retirement evidence, then nearest the merge's prose.
-pub const TERM_REACH: usize = 4;
-/// A retired term named by at most this many tenets reaches every one.
-pub const TERM_REACH_ALL: usize = 8;
-/// A retired term named by more than this share of the approved tenets (and
-/// by at least [`COMMON_TERM_MIN`] of them) is an ordinary word of the
-/// project, such as `operator` or `thread`, and reaches no tenet.
-pub const COMMON_TERM_SHARE: f64 = 0.05;
-/// The fewest tenets that make a term common, so a small project's few
-/// tenets never make every term common.
-pub const COMMON_TERM_MIN: usize = 10;
-/// The cap on a merge digest as the judge reads it, in characters.
-pub const DIGEST_CHARS: usize = 2500;
-/// How long a merged event waits for its merged commit to be recorded before
-/// it is judged on its prose alone.
-pub const DIGEST_WAIT_SECS: i64 = 15 * 60;
 /// The decayed contradiction weight that wakes the proposing thread.
 pub const WAKE_THRESHOLD: f64 = 1.2;
 /// A contradiction's weight halves every this many days.

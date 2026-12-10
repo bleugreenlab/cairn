@@ -59,21 +59,6 @@ impl Notifier {
         }
     }
 
-    /// Announce that `artifact_id`, a version under `job_id`, was deleted. The
-    /// row is gone, so the scope is read from its job.
-    pub(crate) async fn artifact_deleted(
-        &self,
-        db: &crate::storage::LocalDb,
-        job_id: &str,
-        artifact_id: &str,
-    ) {
-        let change = match load_job_scope(db, job_id).await {
-            Some(scope) => artifact_db_change("delete", artifact_id, &scope),
-            None => json!({"table": "artifacts", "action": "delete", "artifactId": artifact_id}),
-        };
-        let _ = self.emitter.emit("db-change", change);
-    }
-
     pub fn comment(&self, _c: &models::Comment) {
         self.emit_change("comments");
     }
@@ -112,8 +97,6 @@ mod tests {
             updated_at: 2000,
             last_child_activity_at: None,
             active_child_count: 0,
-            parent_thread_id: None,
-            parent_name: None,
         }
     }
 
@@ -162,9 +145,6 @@ mod tests {
             created_at: 1000,
             updated_at: 2000,
             author: None,
-            done_at: None,
-            done_artifact_uri: None,
-            done_title: None,
             author_display: None,
             backend_override: None,
             merged_at: None,

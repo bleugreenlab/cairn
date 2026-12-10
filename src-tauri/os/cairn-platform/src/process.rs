@@ -1,6 +1,6 @@
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -124,7 +124,6 @@ pub fn observed_status(command: &mut Command) -> std::io::Result<ExitStatus> {
 
 fn spawn_pipe_reader<R: Read + Send + 'static>(
     mut reader: R,
-    closed: Arc<(Mutex<u8>, Condvar)>,
 ) -> (
     std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
     thread::JoinHandle<()>,
@@ -133,9 +132,6 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     let handle = thread::spawn(move || {
         let mut bytes = Vec::new();
         let result = reader.read_to_end(&mut bytes).map(|_| bytes);
-        let (lock, cvar) = &*closed;
-        *lock.lock().unwrap_or_else(|error| error.into_inner()) += 1;
-        cvar.notify_one();
         let _ = tx.send(result);
     });
     (rx, handle)
@@ -269,14 +265,11 @@ fn run_bounded(
         reap_deadline.and_then(|_| cairn_common::process_identity::process_start_token(child.id()));
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    let closed = Arc::new((Mutex::new(0_u8), Condvar::new()));
-    let (stdout_rx, stdout_reader) = spawn_pipe_reader(stdout, closed.clone());
-    let (stderr_rx, stderr_reader) = spawn_pipe_reader(stderr, closed.clone());
+    let (stdout_rx, stdout_reader) = spawn_pipe_reader(stdout);
+    let (stderr_rx, stderr_reader) = spawn_pipe_reader(stderr);
 
     let deadline = Instant::now() + timeout;
     let mut pipe_deadline = None;
-    let mut poll_ms = 1;
-    let mut pipes_closed_seen = false;
     let (status, timed_out) = loop {
         match child
             .try_wait()
@@ -318,31 +311,7 @@ fn run_bounded(
                     }
                 }
             }
-            None => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let (lock, cvar) = &*closed;
-                let guard = lock.lock().unwrap_or_else(|error| error.into_inner());
-                if *guard < 2 {
-                    let (guard, _) = cvar
-                        .wait_timeout(guard, Duration::from_millis(poll_ms).min(remaining))
-                        .unwrap_or_else(|error| error.into_inner());
-                    if *guard >= 2 && !pipes_closed_seen {
-                        pipes_closed_seen = true;
-                        poll_ms = 1;
-                        continue;
-                    }
-                } else if !pipes_closed_seen {
-                    pipes_closed_seen = true;
-                    poll_ms = 1;
-                    continue;
-                } else {
-                    // EOF can precede exit. Once observed, it must not keep
-                    // resetting the backoff while the child keeps computing.
-                    drop(guard);
-                    thread::sleep(Duration::from_millis(poll_ms).min(remaining));
-                }
-                poll_ms = next_poll_ms(poll_ms);
-            }
+            None => thread::sleep(Duration::from_millis(50)),
         }
     };
     let stdout = finish_pipe_reader(stdout_rx, stdout_reader, ctx, "stdout", pipe_deadline)
@@ -360,10 +329,6 @@ fn run_bounded(
         stdout,
         stderr,
     })
-}
-
-fn next_poll_ms(ms: u64) -> u64 {
-    ms.saturating_mul(2).min(25)
 }
 
 fn kill_group(child: &mut Child) {
@@ -499,77 +464,6 @@ mod tests {
             assert!(Instant::now() < deadline, "grandchild survived the timeout");
             thread::sleep(Duration::from_millis(20));
         }
-    }
-
-    #[test]
-    fn polling_backoff_caps_without_resetting() {
-        let mut ms = 1;
-        for expected in [1, 2, 4, 8, 16, 25, 25, 25] {
-            assert_eq!(ms, expected);
-            ms = next_poll_ms(ms);
-        }
-        assert_eq!(next_poll_ms(u64::MAX), 25);
-    }
-
-    #[test]
-    fn bounded_fast_exit_preserves_output_and_status_without_cleanup() {
-        let output = bounded_command_output_reaped(
-            Command::new("/bin/sh").args(["-c", "printf out; printf err >&2; exit 3"]),
-            Duration::from_secs(5),
-            "fast exit",
-            &|| panic!("a completed child needs no timeout cleanup"),
-        )
-        .unwrap();
-        assert_eq!(output.status.code(), Some(3));
-        assert_eq!(output.stdout, b"out");
-        assert_eq!(output.stderr, b"err");
-    }
-
-    #[test]
-    fn child_exit_is_reaped_even_when_a_descendant_retains_both_pipes() {
-        // The descendant releases the pipes only after its parent is reaped.
-        // Waiting for EOF instead of polling exit would deadlock until timeout.
-        let output = bounded_command_output(
-            Command::new("/bin/sh").args([
-                "-c",
-                "parent=$$; (while kill -0 \"$parent\" 2>/dev/null; do /bin/sleep 0.01; done; printf descendant; printf retained >&2) & exit 0",
-            ]),
-            Duration::from_secs(5),
-            "retained pipes",
-        )
-        .unwrap();
-        assert!(output.status.success());
-        assert_eq!(output.stdout, b"descendant");
-        assert_eq!(output.stderr, b"retained");
-    }
-
-    #[test]
-    fn child_can_close_both_pipes_before_finishing() {
-        let temp = tempfile::tempdir().unwrap();
-        let closed = temp.path().join("closed");
-        let release = temp.path().join("release");
-        let script = format!(
-            "exec 1>&- 2>&-; touch '{}'; while test ! -f '{}'; do /bin/sleep 0.01; done; exit 7",
-            closed.display(),
-            release.display(),
-        );
-        let run = thread::spawn(move || {
-            bounded_command_output(
-                Command::new("/bin/sh").args(["-c", &script]),
-                Duration::from_secs(5),
-                "early EOF",
-            )
-        });
-        let guard = Instant::now() + Duration::from_secs(5);
-        while !closed.exists() {
-            assert!(Instant::now() < guard, "child never closed its pipes");
-            thread::sleep(Duration::from_millis(1));
-        }
-        std::fs::write(release, b"").unwrap();
-        let output = run.join().unwrap().unwrap();
-        assert_eq!(output.status.code(), Some(7));
-        assert!(output.stdout.is_empty());
-        assert!(output.stderr.is_empty());
     }
 
     #[test]

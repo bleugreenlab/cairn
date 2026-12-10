@@ -1,5 +1,4 @@
 use super::*;
-use cairn_config::project_source::ConfigRevision;
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -96,7 +95,7 @@ pub(super) fn sealed_coordinates(
         .map(|(_, input_hash)| {
             crate::execution::cache::SealedCheckCoordinate::new(
                 commit.evaluated,
-                commit.governing_revision.clone(),
+                commit.defined_by,
                 tree_hash,
                 input_hash,
             )
@@ -116,14 +115,20 @@ pub(super) fn slot_check_env(mut env: Vec<(String, String)>) -> Vec<(String, Str
     env
 }
 
-/// The immutable code and configuration one planned run is bound to.
-/// A fold may advance the evaluated code, but retains the governing revision.
+/// The commit coordinates one planned check run is bound to.
+///
+/// `evaluated` and `defined_by` are distinct concepts and are recorded
+/// separately: a verdict is only interpretable when you know both which content
+/// was checked and which tree declared the check that produced it. They are the
+/// same commit for every cadence; the write cadence's fix fold is the one
+/// legitimate divergence, where a definition read from the sealed commit is
+/// re-run against the commit the fix produced.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CheckRunCommit<'a> {
     /// The immutable commit whose content the checks evaluate.
     pub(crate) evaluated: &'a str,
-    /// The immutable selected configuration that declared these checks.
-    pub(crate) governing_revision: &'a ConfigRevision,
+    /// The commit whose `.cairn/config.yaml` declared these checks.
+    pub(crate) defined_by: &'a str,
 }
 
 /// Test-only shorthand for a run with no commit coordinate of its own: the tree
@@ -152,7 +157,7 @@ where
 {
     let commit = CheckRunCommit {
         evaluated: tree_hash,
-        governing_revision: &ConfigRevision::InTreeCommit(tree_hash.to_string()),
+        defined_by: tree_hash,
     };
     let coordinates = sealed_coordinates(commit, tree_hash, plans);
     let infra_scopes = head_infra_scopes(plans.len(), job_id, commit.evaluated);
@@ -477,22 +482,67 @@ pub(crate) async fn execute_job_verdict(
         .await
         .map_err(|error| format!("checkpoint branch '{branch}' is unresolvable: {error}"))?;
 
-    let request = job_verdict_request(
+    let outcome = submit_planned_check(
         orch,
-        &db,
-        JobVerdictTarget {
-            project_id,
-            project_key,
+        PlannedCheckRequest {
+            producer: CheckProducer::new(CheckConsumer::Requested, job_id),
+            project_id: project_id.clone(),
             repository,
             store_dir,
-            coordinate: coordinate.clone(),
+            sealed_commit: coordinate.clone(),
+            requesting_job_id: job_id.to_string(),
+            owner: cairn_common::executor_protocol::CellOwnerRef {
+                project_id,
+                project_key: Some(project_key),
+                issue_number: None,
+                job_id: Some(job_id.to_string()),
+                execution_seq: None,
+                node_kind: Some(name.to_string()),
+            },
+            priority: CellPriority::ReviewCheck,
+            // No PATH: a check resolves its tools against the PATH the executor
+            // composed on the machine that runs it, the same as every other
+            // check batch. Stating this host's PATH here would name directories
+            // that exist on the runner and nowhere else.
+            env: Vec::new(),
+            item: PlannedCheckBatchItem {
+                recording_plan: None,
+                index: 0,
+                name: name.to_string(),
+                input_hash: coordinate.clone(),
+                resource_identity: CheckResourceIdentityInput::Checkpoint {
+                    name: name.to_string(),
+                    command: command.to_string(),
+                },
+                command: command.to_string(),
+                stream_id: format!("checkpoint:{job_id}"),
+                env: Vec::new(),
+                verdict_environment_names: Vec::new(),
+                // Workflow checkpoints are check verdicts, so elapsed time has
+                // no termination authority here either.
+                timeout_ms: 0,
+                executor: None,
+                // A checkpoint is an undeclared command whose exit status gates a
+                // workflow, which is a verdict by every meaning that matters. It
+                // gets the same default as an undeclared project check: the
+                // platform the runner is on.
+                verdict_platforms: vec![
+                    crate::execution::check_identity::gating_platform().to_string()
+                ],
+                resource_class: CheckResourceClass::Shared,
+                // A checkpoint names no machine, so there is no placement
+                // question to derive a fleet counter from.
+                infra_scopes: InfraScopes::head_only(job_id, &coordinate),
+                avoid_executor_ids: Vec::new(),
+            },
+            run_context: None,
+            status_board: None,
+            on_complete: None,
+            purpose: None,
+            publication: None,
         },
-        job_id,
-        name,
-        command,
     )
     .await?;
-    let outcome = submit_planned_check(orch, request).await?;
     let result = outcome
         .results
         .into_iter()
@@ -536,101 +586,6 @@ pub(crate) async fn execute_job_verdict(
     })
 }
 
-/// Where a job's checkpoint runs: its project, and the code coordinate its
-/// branch resolved to.
-pub(crate) struct JobVerdictTarget {
-    pub(crate) project_id: String,
-    pub(crate) project_key: String,
-    pub(crate) repository: String,
-    pub(crate) store_dir: PathBuf,
-    pub(crate) coordinate: String,
-}
-
-/// The request a workflow checkpoint submits. A Workspace project's
-/// checkpoint carries the store snapshot sealed here, so the cell's
-/// preparation and the runner declarations its command reads come from one
-/// snapshot and never from the checkout's `.cairn/config.yaml`.
-pub(crate) async fn job_verdict_request(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    target: JobVerdictTarget,
-    job_id: &str,
-    name: &str,
-    command: &str,
-) -> Result<PlannedCheckRequest, String> {
-    let sealed_workspace_check = seal_workspace_command(
-        orch,
-        db,
-        &target.project_id,
-        &target.store_dir,
-        &target.coordinate,
-    )
-    .await?;
-    let JobVerdictTarget {
-        project_id,
-        project_key,
-        repository,
-        store_dir,
-        coordinate,
-    } = target;
-    Ok(PlannedCheckRequest {
-        producer: CheckProducer::new(CheckConsumer::Requested, job_id),
-        project_id: project_id.clone(),
-        repository,
-        store_dir,
-        sealed_commit: coordinate.clone(),
-        requesting_job_id: job_id.to_string(),
-        owner: cairn_common::executor_protocol::CellOwnerRef {
-            project_id,
-            project_key: Some(project_key),
-            issue_number: None,
-            job_id: Some(job_id.to_string()),
-            execution_seq: None,
-            node_kind: Some(name.to_string()),
-        },
-        priority: CellPriority::ReviewCheck,
-        // No PATH: a check resolves its tools against the PATH the executor
-        // composed on the machine that runs it, the same as every other
-        // check batch. Stating this host's PATH here would name directories
-        // that exist on the runner and nowhere else.
-        env: Vec::new(),
-        item: PlannedCheckBatchItem {
-            sealed_workspace_check,
-            recording_plan: None,
-            index: 0,
-            name: name.to_string(),
-            input_hash: coordinate.clone(),
-            resource_identity: CheckResourceIdentityInput::Checkpoint {
-                name: name.to_string(),
-                command: command.to_string(),
-            },
-            command: command.to_string(),
-            stream_id: format!("checkpoint:{job_id}"),
-            env: Vec::new(),
-            verdict_environment_names: Vec::new(),
-            // Workflow checkpoints are check verdicts, so elapsed time has
-            // no termination authority here either.
-            timeout_ms: 0,
-            executor: None,
-            // A checkpoint is an undeclared command whose exit status gates a
-            // workflow, which is a verdict by every meaning that matters. It
-            // gets the same default as an undeclared project check: the
-            // platform the runner is on.
-            verdict_platforms: vec![crate::execution::check_identity::gating_platform().to_string()],
-            resource_class: CheckResourceClass::Shared,
-            // A checkpoint names no machine, so there is no placement
-            // question to derive a fleet counter from.
-            infra_scopes: InfraScopes::head_only(job_id, &coordinate),
-            avoid_executor_ids: Vec::new(),
-        },
-        run_context: None,
-        status_board: None,
-        on_complete: None,
-        seat: crate::fleet::seat::CheckSeat::Ordinary,
-        publication: None,
-    })
-}
-
 /// The placement question one check asks, which is also what decides the fleet
 /// counter it is bounded by.
 pub(crate) struct CheckPlacementQuestion {
@@ -655,7 +610,6 @@ pub(crate) struct InfraScopeInputs<'a> {
     pub commit_sha: &'a str,
     pub repository: &'a str,
     pub mutation_policy: MutationPolicy,
-    pub workspace_policy: Option<&'a crate::config::project_settings::ExecutionProjectPolicy>,
     /// The class the wave's checks are placed as, which a machine's role
     /// accepts or refuses like any other eligibility fact.
     pub work_class: crate::fleet::PlacementWorkClass,
@@ -707,20 +661,9 @@ pub(crate) async fn plan_infra_scopes(
     };
     // The same requirements preparation stamps on the request, so the machines
     // these scopes count are the machines the lane can actually be placed on.
-    let project_requirements = if let Some(policy) = inputs.workspace_policy {
-        orch.fleet.project_requirements_with_policy(
-            inputs.project_id,
-            policy,
-            std::path::Path::new(inputs.repository),
-        )
-    } else {
-        orch.fleet.project_requirements_at(
-            &orch.db.local,
-            &orch.config_dir,
-            inputs.project_id,
-            std::path::Path::new(inputs.repository),
-        )
-    };
+    let project_requirements = orch
+        .fleet
+        .project_requirements_at(inputs.project_id, std::path::Path::new(inputs.repository));
     placements
         .iter()
         .map(|placement| {
@@ -744,7 +687,7 @@ pub(crate) async fn plan_infra_scopes(
                 pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
                 publication: None,
                 required_peer_features: &[],
-                fenced_spawn: false,
+                reservation: None,
             };
             let environments: Vec<(String, String)> = orch
                 .fleet
@@ -791,7 +734,6 @@ pub(crate) fn review_placement_occupancy(
     orch: &Orchestrator,
     project_id: &str,
     repository: &str,
-    workspace_policy: Option<&crate::config::project_settings::ExecutionProjectPolicy>,
     placement: &CheckPlacementQuestion,
 ) -> crate::fleet::occupancy::MachineOccupancy {
     let locator = RepositoryLocator::ColocatedPath {
@@ -799,17 +741,9 @@ pub(crate) fn review_placement_occupancy(
         repository_id: project_id.to_string(),
         absolute_path: repository.to_string(),
     };
-    let project_requirements = if let Some(policy) = workspace_policy {
-        orch.fleet
-            .project_requirements_with_policy(project_id, policy, Path::new(repository))
-    } else {
-        orch.fleet.project_requirements_at(
-            &orch.db.local,
-            &orch.config_dir,
-            project_id,
-            Path::new(repository),
-        )
-    };
+    let project_requirements = orch
+        .fleet
+        .project_requirements_at(project_id, Path::new(repository));
     orch.fleet.occupancy_for(crate::fleet::PlacementScope {
         project_id,
         repository: &locator,
@@ -827,7 +761,7 @@ pub(crate) fn review_placement_occupancy(
         pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
         publication: None,
         required_peer_features: &[],
-        fenced_spawn: false,
+        reservation: None,
     })
 }
 
@@ -941,8 +875,8 @@ pub(crate) fn refuse_unplaceable_items(
 /// Remove every cell item while the project's canonical execution policy does
 /// not load, returning each one's refusal by index.
 ///
-/// Preparation reads the selected project's policy before it places anything,
-/// and refuses every request in the project while it fails. Asked
+/// Preparation reads that policy from the project checkout before it places
+/// anything, and refuses every request in the project while it fails. Asked
 /// here first, the refusal is known for what it is, a file this build cannot
 /// read rather than a machine, so it is recorded as its own outcome and moves
 /// no infrastructure streak. Like [`refuse_unplaceable_items`] it is re-asked
@@ -953,38 +887,22 @@ pub(super) async fn refuse_items_under_unreadable_config(
     project_id: &str,
     items: &mut Vec<PlannedCheckBatchItem>,
 ) -> HashMap<usize, Result<CheckExecResult, CheckExecutionFailure>> {
-    if items.is_empty()
-        || items
-            .iter()
-            .all(|item| item.sealed_workspace_check.is_some())
-    {
+    if items.is_empty() {
         return HashMap::new();
     }
-    let policy = async {
-        let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
-            .await
-            .map_err(|error| format!("Cannot resolve check project database: {error}"))?;
-        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
-            &db,
-            &orch.config_dir,
-            project_id,
-        )
-        .await?;
-        // A Workspace item executes the preparation sealed with it. One that
-        // arrives without it was never sealed and may not borrow today's HEAD.
-        if context.workspace.is_some() {
-            return Err(
-                "a Workspace check reached execution without its sealed configuration".to_string(),
-            );
-        }
-        crate::config::project_settings::load_execution_project_policy(&context.source())
-            .map_err(|error| crate::fleet::project_config_refusal(&error))?;
-        Ok::<(), String>(())
-    }
-    .await;
-    let Err(refusal) = policy else {
+    // Without a local checkout there is no canonical policy to read here, and
+    // preparation answers for itself.
+    let Ok((Some(project_path), _)) =
+        crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id).await
+    else {
         return HashMap::new();
     };
+    let Err(error) = crate::config::project_settings::load_execution_project_policy(
+        std::path::Path::new(&project_path),
+    ) else {
+        return HashMap::new();
+    };
+    let refusal = crate::fleet::project_config_refusal(&error);
     items
         .drain(..)
         .map(|item| {
@@ -1039,29 +957,9 @@ impl CheckPatience {
         };
         // Scoped by the avoid set as well as the selector: a group must never be
         // told it is waiting on machines that could not take it anyway.
-        let sealed = batch
-            .items
-            .first()
-            .and_then(|item| item.sealed_workspace_check.as_ref());
-        let project_requirements = if let Some(sealed) = sealed {
-            let policy = crate::config::project_settings::ExecutionProjectPolicy {
-                setup_commands: sealed.setup_commands.clone(),
-                populate: sealed.populate.clone(),
-                requires: sealed.requires.clone(),
-            };
-            orch.fleet.project_requirements_with_policy(
-                &batch.project_id,
-                &policy,
-                Path::new(&batch.repository),
-            )
-        } else {
-            orch.fleet.project_requirements_at(
-                &orch.db.local,
-                &orch.config_dir,
-                &batch.project_id,
-                Path::new(&batch.repository),
-            )
-        };
+        let project_requirements = orch
+            .fleet
+            .project_requirements_at(&batch.project_id, std::path::Path::new(&batch.repository));
         GroupWait::from_occupancy(orch.fleet.occupancy_for(crate::fleet::PlacementScope {
             project_id: &batch.project_id,
             repository: &repository,
@@ -1078,7 +976,7 @@ impl CheckPatience {
             pipe_floor: cairn_common::pipe_health::PipeFloorWork::Process,
             publication: None,
             required_peer_features: &[],
-            fenced_spawn: false,
+            reservation: None,
         }))
     }
 }
@@ -1521,17 +1419,6 @@ pub(super) async fn submit_single_planned_check_batch(
             batch.items.len()
         ));
     }
-    let sealed_workspace_check = batch
-        .items
-        .first()
-        .and_then(|item| item.sealed_workspace_check.clone());
-    if batch
-        .items
-        .iter()
-        .any(|item| item.sealed_workspace_check != sealed_workspace_check)
-    {
-        return Err("checks in one batch name different sealed configurations".into());
-    }
     let (executor, verdict_platforms) = merge_batch_selector(&batch.items)?;
     // Unlike the two above, this is not a configuration error: it is a live
     // condition of the fleet, so it is reported as a substrate refusal per item
@@ -1588,7 +1475,6 @@ pub(super) async fn submit_single_planned_check_batch(
     );
     let indexed: Vec<_> = batch.items.iter().map(|item| item.index).collect();
     let mut request = wire.request;
-    request.sealed_workspace_check = sealed_workspace_check;
     // All groups, including capacity retries, share the wave's waiting origin.
     // Check requests retain the wire's durable parked horizon; elapsed time has
     // no authority to turn an unanswered check into a verdict.
@@ -1699,7 +1585,7 @@ pub(super) async fn submit_single_planned_check_batch(
                     .status_board
                     .clone()
                     .filter(|board| board.engine_owns_verdicts() || board.is_observed()),
-                batch.seat,
+                batch.purpose,
             )
         });
         match board {
@@ -2161,8 +2047,7 @@ where
     E: Into<CheckExecutionFailure>,
     N: Fn(Vec<CheckStatusEntry>) + Send + Sync + 'static,
 {
-    // Keep the generic lane engine out of each cadence and request poll frame.
-    Box::pin(run_planned_checks_selected(
+    run_planned_checks_selected(
         db,
         project_id,
         commit,
@@ -2182,7 +2067,7 @@ where
         &record_fresh_check_observation,
         execute,
         notify,
-    ))
+    )
     .await
 }
 
@@ -2245,8 +2130,8 @@ where
             "evaluated commit must match its sealed witness"
         );
         assert_eq!(
-            commit.governing_revision,
-            coordinate.governing_revision(),
+            commit.defined_by,
+            coordinate.defined_by_commit(),
             "defining commit must match its sealed witness"
         );
         assert_eq!(
@@ -2285,14 +2170,9 @@ where
         // even though the whole-tree hash moved.
         let schema_version = crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64;
         // Legacy, incomplete, unstable, or environment-mismatched evidence is diagnostic only.
-        let Some(reused) = reusable_verdict_for_plan(
-            db.clone(),
-            project_id,
-            commit.governing_revision,
-            plan,
-            input_hash,
-            effective_env,
-        ) else {
+        let Some(reused) =
+            reusable_verdict_for_plan(db.clone(), project_id, plan, input_hash, effective_env)
+        else {
             misses.push(index);
             continue;
         };
@@ -2318,7 +2198,7 @@ where
                 // THIS alias is a statement about the commit being evaluated: it
                 // is that commit's definition the reuse was admitted under. The
                 // source observation keeps its own defining commit.
-                governing_revision: commit.governing_revision.clone(),
+                defined_by_commit_sha: commit.defined_by.to_string(),
                 tree_hash: tree_hash.to_string(),
                 check_name: plan.name.clone(),
                 input_hash: input_hash.to_string(),
@@ -2417,8 +2297,7 @@ where
                     plan.command.clone()
                 };
                 let started = Instant::now();
-                // Submission carries a durable snapshot and its own deep poll chain.
-                let exec_outcome = Box::pin(execute(index, command, stream_id))
+                let exec_outcome = execute(index, command, stream_id)
                     .await
                     .map_err(Into::<CheckExecutionFailure>::into);
 
@@ -2804,10 +2683,7 @@ where
                         let (verdict_platform, verdict_arch) = observed_on.verdict_platform();
                         let legacy_write = CheckResultCacheWrite {
                             project_id: project_id.to_string(),
-                            defined_by_commit_sha: match commit.governing_revision {
-                                ConfigRevision::InTreeCommit(sha) => Some(sha.clone()),
-                                _ => None,
-                            },
+                            defined_by_commit_sha: Some(commit.defined_by.to_string()),
                             tree_hash: tree_hash.to_string(),
                             input_hash: input_hash.clone(),
                             check_name: plan.name.clone(),
@@ -2901,12 +2777,12 @@ where
                                 observation.sealed_coordinate =
                                     crate::execution::cache::SealedCheckCoordinate::new(
                                         &physical.evaluated_commit,
-                                        physical.governing_revision.clone(),
+                                        &physical.defined_by_commit,
                                         &physical.tree_hash,
                                         &physical.input_hash,
                                     );
                                 observation.commit_sha = physical.evaluated_commit;
-                                observation.governing_revision = physical.governing_revision;
+                                observation.defined_by_commit_sha = physical.defined_by_commit;
                                 observation.tree_hash = physical.tree_hash;
                                 observation.job_id = Some(physical.job_id);
                                 observation.manual_handle = physical.producer.request_id.clone();
@@ -2940,26 +2816,11 @@ where
                             diagnostic_orch
                                 .is_some_and(|orch| orch.fleet.check_claim(request).is_some())
                         });
-                        let (config_source, config_commit, config_project, config_store) =
-                            match &observation.governing_revision {
-                                ConfigRevision::InTreeCommit(sha) => {
-                                    ("in_tree", Some(sha.as_str()), None, None)
-                                }
-                                ConfigRevision::WorkspaceCommit { project_id, sha } => (
-                                    "workspace",
-                                    None,
-                                    Some(project_id.as_str()),
-                                    Some(sha.as_str()),
-                                ),
-                                ConfigRevision::InTreeCheckout => unreachable!(
-                                    "a Live checkout cannot govern a sealed observation"
-                                ),
-                            };
                         let recording = loop {
                             let existing = match &request_identity {
                             Some(_) => db.query_opt(
-                                "SELECT id, number, ran_at, environment_fingerprint, executor_id, reusable FROM check_result_observations WHERE id=?1 AND project_id=?2 AND commit_sha=?3 AND check_name=?4 AND input_hash=?5 AND config_source=?6 AND defined_by_commit_sha IS ?7 AND config_project_id IS ?8 AND config_store_sha IS ?9",
-                                cairn_db::turso::params![observation.id.clone(), project_id, observation.commit_sha.as_str(), plan.name.as_str(), input_hash.as_str(), config_source, config_commit, config_project, config_store],
+                                "SELECT id, number, ran_at, environment_fingerprint, executor_id, reusable FROM check_result_observations WHERE id=?1 AND project_id=?2 AND commit_sha=?3 AND check_name=?4 AND input_hash=?5",
+                                cairn_db::turso::params![observation.id.clone(), project_id, observation.commit_sha.as_str(), plan.name.as_str(), input_hash.as_str()],
                                 |row| Ok(crate::execution::cache::RecordedCheckObservation {
                                     id: row.text(0)?, number: u64::try_from(row.i64(1)?).unwrap_or_default(), ran_at: row.i64(2)?,
                                     environment_fingerprint: row.text(3)?, executor_id: row.opt_text(4)?,
@@ -3084,13 +2945,13 @@ where
                             // Cross-commit sharing creates an alias only when the
                             // normal reuse contract admits this exact source.
                             if request_identity.is_some() && reusable_verdict_for_plan(
-                                db.clone(), project_id, commit.governing_revision, plan, input_hash, effective_env,
+                                db.clone(), project_id, plan, input_hash, effective_env,
                             ).is_some_and(|reused| reused.source_observation_id == source.id) {
                                 record_cached_check_observation(db.clone(), CachedCheckObservationWrite {
                                     manual_handle: None,
                                     project_id: project_id.to_string(),
                                     commit_sha: commit.evaluated.to_string(),
-                                    governing_revision: commit.governing_revision.clone(),
+                                    defined_by_commit_sha: commit.defined_by.to_string(),
                                     tree_hash: tree_hash.to_string(),
                                     check_name: plan.name.clone(),
                                     input_hash: input_hash.clone(),
@@ -3347,19 +3208,14 @@ pub(super) fn effective_verdict_environment_hash(
 pub(super) fn needs_execution(
     db: Arc<LocalDb>,
     project_id: &str,
-    governing_revision: &ConfigRevision,
     plan: &CheckPlan,
     input_hash: &str,
     effective_env: &[(String, String)],
 ) -> bool {
-    if !plan.workspace_inputs_reusable {
-        return true;
-    }
     get_reusable_check_result(
         db,
         ReusableCheckLookup {
             project_id,
-            governing_revision,
             check_name: &plan.name,
             input_hash,
             verdict_platforms: &plan.verdict_platforms,
@@ -3568,10 +3424,7 @@ pub(super) fn record_unattempted_check(
             executor_started_at_unix_ms: None,
             executor_finished_at_unix_ms: None,
             toolchain_fingerprint: None,
-            defined_by_commit_sha: match commit.governing_revision {
-                ConfigRevision::InTreeCommit(sha) => Some(sha.clone()),
-                _ => None,
-            },
+            defined_by_commit_sha: Some(commit.defined_by.to_string()),
             environment_fingerprint: infra_suppression_scope(job_id, commit.evaluated),
             verdict_platform: None,
             verdict_arch: None,
@@ -3849,41 +3702,22 @@ pub(super) async fn run_prospective_tree_checks(
     // The gate's definition comes from the PROSPECTIVE commit it is verifying,
     // not from the project checkout: the combined tree is what merges, so the
     // checks it must satisfy are the ones that tree declares.
-    let sealed = match load_checks_contract_at_commit_detailed(
-        &result_db,
-        &orch.config_dir,
-        project_id,
-        Path::new(repository),
-        commit_id,
-    )
-    .await
-    {
-        Ok(sealed) => sealed,
-        Err(
-            CommitChecksContractError::Missing
-            | CommitChecksContractError::NoChecks
-            | CommitChecksContractError::Untrusted(_),
-        ) => return Ok(Vec::new()),
-        Err(error) => return Err(error.manual_diagnostic(commit_id)),
-    };
-    let sealed_workspace_check = sealed.workspace_check_config();
-    let CommitChecksContract {
+    let Some(CommitChecksContract {
         contract:
             ChecksContract {
                 checks,
                 extra_inputs,
                 ..
             },
-        governing_revision,
-        workspace_policy,
-        ..
-    } = sealed;
-    if let ConfigRevision::InTreeCommit(defining) = &governing_revision {
-        assert_eq!(
-            defining, commit_id,
-            "a combined-tree gate must be defined by the tree it verifies"
-        );
-    }
+        defined_by_commit,
+    }) = load_checks_contract_at_commit(Path::new(repository), commit_id).await
+    else {
+        return Ok(Vec::new());
+    };
+    assert_eq!(
+        defined_by_commit, commit_id,
+        "a combined-tree gate must be defined by the tree it verifies"
+    );
     // The gate evaluates the PROSPECTIVE tree, so its input closures are derived
     // from that tree's manifests — the same entries it keys verdicts by.
     let gate_repository = PathBuf::from(repository);
@@ -3900,10 +3734,7 @@ pub(super) async fn run_prospective_tree_checks(
     };
     let snapshot = TreeSnapshot::new(Some(tree_entries), &blobs);
     let inputs = ResolvedInputs::resolve(&checks, &extra_inputs, &snapshot);
-    let expected_toolchain =
-        crate::execution::check_identity::expected_planning_toolchain(&checks, planning_root);
-    let mut plans =
-        applicable_combined_tree_gate_checks(&checks, &inputs, changed, &expected_toolchain);
+    let mut plans = applicable_combined_tree_gate_checks(&checks, &inputs, changed, planning_root);
     retain_gating_platform_plans(
         &mut plans,
         &checks,
@@ -3914,9 +3745,6 @@ pub(super) async fn run_prospective_tree_checks(
     }
     if let Some(error) = plans.iter().find_map(|plan| plan.config_error.as_deref()) {
         return Err(format!("check planning failed before execution: {error}"));
-    }
-    if workspace_policy.is_some() {
-        crate::execution::inputs::workspace_runner_support(&snapshot)?;
     }
 
     let platform = check_platform_identity();
@@ -3935,12 +3763,6 @@ pub(super) async fn run_prospective_tree_checks(
         .any(|plan| crate::execution::lint_baseline::subtracts_base_findings(&plan.name))
     {
         let planned: Vec<String> = plans.iter().map(|plan| plan.name.clone()).collect();
-        let governing = crate::execution::lint_baseline::BaselineGoverning::sealed(
-            &governing_revision,
-            &checks,
-            &extra_inputs,
-            workspace_policy.as_ref(),
-        );
         let (jj, repository, base, head, db, project) = (
             gate_jj.clone(),
             gate_repository.clone(),
@@ -3952,7 +3774,6 @@ pub(super) async fn run_prospective_tree_checks(
         tokio::task::spawn_blocking(move || {
             crate::execution::lint_baseline::lint_baseline_for(
                 &crate::execution::lint_baseline::LintBaselineSource {
-                    governing: &governing,
                     jj: &jj,
                     object_repository: &repository,
                     repository: &repository,
@@ -3970,7 +3791,7 @@ pub(super) async fn run_prospective_tree_checks(
     } else {
         None
     };
-    let mut keyed = key_review_tree_plans(
+    let keyed = key_review_tree_plans(
         plans,
         &checks,
         &inputs,
@@ -3984,22 +3805,6 @@ pub(super) async fn run_prospective_tree_checks(
             base_findings: base_findings.as_ref(),
         },
     );
-
-    if let Some(policy) = &workspace_policy {
-        for (plan, key) in &mut keyed {
-            let check = checks
-                .get(&plan.name)
-                .expect("planned check retains definition");
-            *key = crate::execution::check_identity::workspace_input_hash(
-                key,
-                check,
-                policy,
-                &extra_inputs,
-            );
-            plan.workspace_inputs_reusable =
-                crate::execution::check_identity::workspace_inputs_reusable(policy);
-        }
-    }
 
     let attributed_changed = changed;
     let base_content = if keyed
@@ -4048,7 +3853,6 @@ pub(super) async fn run_prospective_tree_checks(
             CheckResourceIdentityInput::Configured {
                 name: plan.name.clone(),
                 check: executed,
-                memory_class: plan.memory_class,
             }
         })
         .collect();
@@ -4084,7 +3888,6 @@ pub(super) async fn run_prospective_tree_checks(
         Some(orch),
         InfraScopeInputs {
             project_id,
-            workspace_policy: workspace_policy.as_ref(),
             job_id: requesting_job_id,
             commit_sha: commit_id,
             repository: &repository,
@@ -4120,7 +3923,7 @@ pub(super) async fn run_prospective_tree_checks(
         let execution_env = env.clone();
         let commit_coordinate = CheckRunCommit {
             evaluated: commit_id,
-            governing_revision: &governing_revision,
+            defined_by: &defined_by_commit,
         };
         let sealed_coordinates = sealed_coordinates(commit_coordinate, tree_hash, &keyed);
         let recording_plans: Vec<_> = keyed
@@ -4165,7 +3968,6 @@ pub(super) async fn run_prospective_tree_checks(
                 let resource_class = keyed_ref[index].0.resource_class;
                 let check_name = keyed_ref[index].0.name.clone();
                 let recording_plan = recording_plans[index].clone();
-                let sealed_workspace_check = sealed_workspace_check.clone();
                 async move {
                     let request_id = uuid::Uuid::new_v4().to_string();
                     orch.set_turn_end_check_request_id(
@@ -4173,7 +3975,7 @@ pub(super) async fn run_prospective_tree_checks(
                         check_name.clone(),
                         request_id.clone(),
                     );
-                    let mut request = build_review_check_request(ReviewCheckWireInput {
+                    let request = build_review_check_request(ReviewCheckWireInput {
                         request_id,
                         attempt_id: uuid::Uuid::new_v4().to_string(),
                         project_id: project.clone(),
@@ -4190,7 +3992,6 @@ pub(super) async fn run_prospective_tree_checks(
                         resource_identity,
                         resource_class,
                     });
-                    request.sealed_workspace_check = sealed_workspace_check;
                     submit_review_check(
                         orch,
                         crate::execution::cache::CheckResultIdentity::new(
@@ -4250,10 +4051,6 @@ pub(super) fn review_tree_gate_result(outcomes: Vec<CheckOutcome>) -> ReviewTree
 }
 
 impl CheckContractSnapshot {
-    pub(crate) fn cadence_inputs_reusable(&self) -> bool {
-        self.context.cacheable
-    }
-
     pub(crate) fn cadence_placement(
         &self,
     ) -> crate::execution::check_placement::EffectiveCheckPlacement {

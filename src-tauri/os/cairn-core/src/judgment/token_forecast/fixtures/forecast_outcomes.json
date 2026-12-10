@@ -42,6 +42,6 @@
   {
     "outcome": "not_applicable",
     "reason": "maker_not_anthropic",
-    "detail": "its first step's model is made by openai, and the forecaster is validated only on issues whose first step runs an Anthropic model"
+    "detail": "filed with a openai model; the forecaster is validated on Anthropic-filed issues only"
   }
 ]

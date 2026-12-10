@@ -67,7 +67,6 @@ pub(super) fn decision_route(route: &Route) -> cairn_models::interface::decide::
                     headers,
                     context_limits: None,
                     extras: Default::default(),
-                    withdrawal: Some(route.withdrawal.clone()),
                 },
             }
         }

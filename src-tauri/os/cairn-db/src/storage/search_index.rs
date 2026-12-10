@@ -10,8 +10,7 @@ use crate::models::{SearchContentType, SearchFilters};
 use serde_json::Value as JsonValue;
 use tantivy::collector::{Collector, Count, DocSetCollector, TopDocs};
 use tantivy::query::{
-    BooleanQuery, BoostQuery, ConstScoreQuery, EnableScoring, FuzzyTermQuery, Occur, Query,
-    RangeQuery, TermQuery, Weight,
+    BooleanQuery, BoostQuery, ConstScoreQuery, FuzzyTermQuery, Occur, Query, RangeQuery, TermQuery,
 };
 use tantivy::schema::{
     Field, IndexRecordOption, NumericOptions, Schema, TantivyDocument, Value, FAST, STORED, STRING,
@@ -19,22 +18,14 @@ use tantivy::schema::{
 };
 use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::TokenStream;
-use tantivy::{
-    DocAddress, DocId, DocSet, Index, IndexReader, IndexWriter, ReloadPolicy, Score, Searcher,
-    SegmentReader, Term, TERMINATED,
-};
+use tantivy::{DocAddress, Index, IndexReader, IndexWriter, ReloadPolicy, Term};
 
 use super::{DbError, DbResult, LocalDb, MigrationRunner, RowExt};
 
-pub mod backfill;
-#[cfg(test)]
-mod coverage_tests;
 mod documents;
 
-pub use documents::{
-    ArtifactAddress, SearchDocumentMeta, SEARCH_MIGRATIONS, SEARCH_SCHEMA_VERSION,
-};
 use documents::{Locator, MetaChange};
+pub use documents::{SearchDocumentMeta, SEARCH_MIGRATIONS, SEARCH_SCHEMA_VERSION};
 
 /// Pending outbox entries one drain applies: one index commit and one
 /// metadata transaction per batch, however long the queue.
@@ -46,37 +37,11 @@ const INDEX_WRITER_MEMORY_BUDGET: usize = 50_000_000;
 /// same term appearing only in the body.
 const TITLE_BOOST: tantivy::Score = 2.0;
 
-/// The share of documents under which a query word is distinctive: held by
-/// fewer than one document in a thousand. Ranking counts how many distinctive
-/// words a document holds before it weighs relevance (see `build_text_query`).
-/// Measured on real multi-word searches (`bench/search-ranking`): counting
-/// every word let filler (`of`, `the`, `when`) buy as much rank as the words
-/// that carry the topic, and a wider share reached words common enough that
-/// gathering their documents cost seconds.
-const DISTINCTIVE_SHARE: f64 = 0.001;
-
-/// The fewest documents a word may be held by and still be distinctive,
-/// whatever the share: below 15,000 documents `DISTINCTIVE_SHARE` alone admits
-/// almost nothing (under 1,000 it is less than one document, so no word could
-/// count and ranking fell back to BM25 alone). Measured on subsamples of
-/// `bench/search-ranking` from 300 to 10,000 documents: 15 recovered the
-/// accuracy those sizes lost, a larger floor began to lose top-ten hits, and
-/// filler held by most documents never came near it.
-const DISTINCTIVE_FLOOR: f64 = 15.0;
-
-/// Bodies longer than this are excerpted from a window around their first
-/// query word rather than tokenized whole: an excerpt of a multi-megabyte
-/// document otherwise costs most of a search.
-const SNIPPET_SCAN_BYTES: usize = 32 * 1024;
-
-/// The window a long body is excerpted from.
-const SNIPPET_WINDOW_BYTES: usize = 4 * 1024;
-
-/// How far into a long body its excerpt window is looked for; a match past
-/// it excerpts the body's start instead. Searching a whole multi-hundred-
-/// megabyte body for each query word cost a second, and a megabyte per
-/// candidate still cost a third of one across a page's candidates.
-const SNIPPET_SEARCH_BYTES: usize = 256 * 1024;
+/// Multiplier on the all-tokens clause a multi-token query carries alongside its
+/// per-token should-clauses (see `build_text_query`). At 1.0 a document holding
+/// every token scores its tokens twice — decisively above any partial match —
+/// without the clause being able to exclude a partial match outright.
+const ALL_TOKENS_BOOST: tantivy::Score = 1.0;
 
 /// How many query tokens each additional required match buys. A longer query is
 /// more evidence about the topic, so the bar rises with it: two tokens require
@@ -107,19 +72,11 @@ pub struct SearchIndexHit {
     pub job_id: Option<String>,
     /// The thread the document belongs to (see [`ThreadOwners`]).
     pub thread_id: Option<String>,
-    /// Every issue and thread the document is filed under: its own, then a
-    /// message's parties'. The `issue_id`/`thread_id` filters match any.
-    issue_ids: Vec<String>,
-    thread_ids: Vec<String>,
     /// Author-role facet (see `SearchFilters::role`); empty when not applicable.
     role: String,
     pub title: String,
     pub snippet: String,
     pub rank: f64,
-    /// The query words this document holds: bit `i` is word `i` of
-    /// [`SearchIndex::query_terms`]. Zero for a hit the text index did not
-    /// produce.
-    pub matched: u64,
     pub created_at: i64,
 }
 
@@ -147,88 +104,15 @@ impl SearchIndexHit {
             id,
             content_type: SearchContentType::Event,
             project_id,
-            issue_ids: issue_id.iter().cloned().collect(),
             issue_id,
             job_id,
             thread_id: None,
-            thread_ids: Vec::new(),
             role: String::new(),
             title,
             snippet,
             rank,
-            matched: 0,
             created_at,
         }
-    }
-}
-
-/// How many of a query's distinct words take part in it. Coverage is one bit
-/// per word, so a 65th distinct word and any after it are ignored.
-pub const MAX_QUERY_TERMS: usize = 64;
-
-/// One distinct word of a lexical query, as the index's analyzer reads it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueryTerm {
-    pub text: String,
-    /// The query's last word, which also matches as a prefix: the word a
-    /// searcher may still be typing.
-    pub prefix: bool,
-    /// Whether any indexed document holds the word (or, for the last word, a
-    /// word it begins) in its title or body. A word the corpus never holds
-    /// takes no part in matching, so it cannot keep any document from holding
-    /// every word that can be held.
-    pub in_corpus: bool,
-    /// Documents holding the word itself, in title or body (the larger of the
-    /// two fields' counts).
-    pub doc_freq: u64,
-    /// Held by some document but by fewer than `DISTINCTIVE_SHARE` of them
-    /// (or `DISTINCTIVE_FLOOR`, in a small corpus): a word that carries the
-    /// query's topic, which coverage counts.
-    pub distinctive: bool,
-}
-
-/// A lexical query's distinct words, in query order.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct QueryTerms {
-    pub terms: Vec<QueryTerm>,
-    /// Documents in the index when the words were counted.
-    pub num_docs: u64,
-}
-
-impl QueryTerms {
-    /// The bits of the distinctive words: the ones a hit's coverage counts.
-    pub fn counted_mask(&self) -> u64 {
-        self.terms
-            .iter()
-            .enumerate()
-            .filter(|(_, term)| term.distinctive)
-            .fold(0, |mask, (bit, _)| mask | 1 << bit)
-    }
-
-    /// The distinctive words.
-    pub fn counted(&self) -> Vec<&str> {
-        self.terms
-            .iter()
-            .filter(|term| term.distinctive)
-            .map(|term| term.text.as_str())
-            .collect()
-    }
-
-    fn live_words(&self) -> Vec<String> {
-        self.terms
-            .iter()
-            .filter(|term| term.in_corpus)
-            .map(|term| term.text.clone())
-            .collect()
-    }
-
-    /// The words no document holds.
-    pub fn dead(&self) -> Vec<&str> {
-        self.terms
-            .iter()
-            .filter(|term| !term.in_corpus)
-            .map(|term| term.text.as_str())
-            .collect()
     }
 }
 
@@ -249,80 +133,6 @@ struct SearchDocument {
     /// place it without reading the event (or its pack) again.
     turn_id: Option<String>,
     session_id: Option<String>,
-    /// A message's parties (its sender's and every recipient's thread and
-    /// issue), indexed beside the document's own thread and issue so a scoped
-    /// search from any party finds it. Empty for every other kind.
-    party_threads: Vec<String>,
-    party_issues: Vec<String>,
-    /// A direct's recipient jobs in position order, which the locator renders
-    /// into its title. Not stored in the index.
-    recipient_jobs: Vec<String>,
-}
-
-impl SearchDocument {
-    fn push_party_thread(&mut self, thread_id: String) {
-        if self.thread_id.as_ref() != Some(&thread_id) && !self.party_threads.contains(&thread_id) {
-            self.party_threads.push(thread_id);
-        }
-    }
-
-    fn push_party_issue(&mut self, issue_id: String) {
-        if self.issue_id.as_ref() != Some(&issue_id) && !self.party_issues.contains(&issue_id) {
-            self.party_issues.push(issue_id);
-        }
-    }
-}
-
-/// Raw timestamps at or above this are milliseconds: as seconds it would be
-/// the year 5138, and as milliseconds it is March 1973.
-const MILLISECONDS_FLOOR: i64 = 100_000_000_000;
-
-/// How far past now a document's time may be once normalized.
-const MAX_FUTURE_SECS: i64 = 30 * 365 * 24 * 60 * 60;
-
-/// A timestamp in epoch seconds, whichever unit its writer used. Every
-/// document's `created_at` passes through here at ingest, so the index and
-/// the metadata file hold one unit and `since=`/`until=` compare like with
-/// like. Thread tables in particular are written by agent SQL, which stamps
-/// whatever it likes.
-pub fn epoch_seconds(raw: i64) -> i64 {
-    if raw >= MILLISECONDS_FLOOR {
-        raw / 1000
-    } else {
-        raw
-    }
-}
-
-/// A document whose time, normalized, still lies implausibly far ahead (a
-/// microsecond stamp, or garbage). It is refused rather than written: it
-/// would pass every `since=` and fail every `until=`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FutureTimestamp {
-    pub key: String,
-    pub created_at: i64,
-}
-
-impl std::fmt::Display for FutureTimestamp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "search document {} is dated {} (epoch seconds), more than 30 years ahead; not indexed",
-            self.key, self.created_at
-        )
-    }
-}
-
-impl std::error::Error for FutureTimestamp {}
-
-/// Refuse a document dated past `now` plus [`MAX_FUTURE_SECS`].
-fn admit_time(document: &SearchDocument, now: i64) -> Result<(), FutureTimestamp> {
-    if document.created_at > now.saturating_add(MAX_FUTURE_SECS) {
-        return Err(FutureTimestamp {
-            key: source_key(&document.content_type, &document.source_id),
-            created_at: document.created_at,
-        });
-    }
-    Ok(())
 }
 
 /// Ranked keys from [`SearchIndex::search_keys`].
@@ -386,39 +196,7 @@ enum Action {
 }
 
 /// A search's text query (for snippets) and its filtered query (for retrieval).
-/// A search's text query (for snippets), its filtered query (for retrieval),
-/// and each live word's own clause (for coverage).
-struct PreparedQuery {
-    snippet: Box<dyn Query>,
-    search: Box<dyn Query>,
-    coverage: Coverage,
-    /// The words the corpus holds, which a long body's excerpt centres on.
-    words: Vec<String>,
-}
-
-/// Each distinctive query word's clause, by its bit in a hit's `matched`.
-struct Coverage(Vec<(u32, Box<dyn Query>)>);
-
-/// [`Coverage`]'s clauses as weights, shared by every segment's collector.
-type WordWeights = Arc<Vec<(u32, Box<dyn Weight>)>>;
-
-impl Coverage {
-    /// The clauses as weights a collector can open per segment. Scoring is
-    /// off: a clause only answers whether a document holds its word.
-    fn weights(&self, searcher: &Searcher) -> DbResult<WordWeights> {
-        let weights = self
-            .0
-            .iter()
-            .map(|(bit, clause)| {
-                Ok((
-                    *bit,
-                    clause.weight(EnableScoring::disabled_from_searcher(searcher))?,
-                ))
-            })
-            .collect::<DbResult<Vec<_>>>()?;
-        Ok(Arc::new(weights))
-    }
-}
+type PreparedQuery = (Box<dyn Query>, Box<dyn Query>);
 
 /// One database's share of a rebuild.
 struct RebuildPart {
@@ -510,11 +288,7 @@ struct SearchFields {
 pub struct SearchIndex {
     index: Index,
     reader: IndexReader,
-    /// Opened by the first write (see [`SearchIndex::with_writer`]): a writer
-    /// takes the directory's `.tantivy-writer.lock`, reserves its memory
-    /// budget and spawns indexing and merge threads, which an index that is
-    /// only ever read never needs.
-    writer: Mutex<Option<IndexWriter<TantivyDocument>>>,
+    writer: Mutex<IndexWriter<TantivyDocument>>,
     // Serialize source reads through commit and acknowledgement: a stale
     // snapshot must never overwrite a newer, already-acknowledged outbox drain.
     operation_gate: tokio::sync::Mutex<()>,
@@ -583,11 +357,12 @@ impl SearchIndex {
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
+        let writer = open_writer_with_retry(&index)?;
 
         Ok(Self {
             index,
             reader,
-            writer: Mutex::new(None),
+            writer: Mutex::new(writer),
             operation_gate: tokio::sync::Mutex::new(()),
             fields,
             needs_rebuild: AtomicBool::new(needs_rebuild),
@@ -599,24 +374,6 @@ impl SearchIndex {
 
     pub fn needs_rebuild(&self) -> bool {
         self.needs_rebuild.load(Ordering::SeqCst)
-    }
-
-    /// Run `write` against the index writer, opening it on first use. Only
-    /// the paths that change the index come through here, so an index that is
-    /// only searched never holds the directory's writer lock.
-    fn with_writer<R>(
-        &self,
-        write: impl FnOnce(&mut IndexWriter<TantivyDocument>) -> DbResult<R>,
-    ) -> DbResult<R> {
-        let mut slot = self
-            .writer
-            .lock()
-            .map_err(|error| DbError::Search(format!("search writer lock poisoned: {error}")))?;
-        let writer = match &mut *slot {
-            Some(writer) => writer,
-            empty => empty.insert(open_writer_with_retry(&self.index)?),
-        };
-        write(writer)
     }
 
     /// Register the reader of thread databases. The first registration wins.
@@ -661,26 +418,12 @@ impl SearchIndex {
         documents::rows_by_key(&*self.metadata_db().await?, keys).await
     }
 
-    /// The newest stored version's time of each artifact. Every version is
-    /// its own document; this is what a hit on an older one is compared
-    /// against.
-    pub async fn newest_artifact_versions(
-        &self,
-        artifacts: &[ArtifactAddress],
-    ) -> DbResult<HashMap<ArtifactAddress, i64>> {
-        if artifacts.is_empty() {
-            return Ok(HashMap::new());
-        }
-        documents::newest_artifact_versions(&*self.metadata_db().await?, artifacts).await
-    }
-
     pub async fn rebuild(&self, db: &LocalDb) -> DbResult<usize> {
         let metadata = self.metadata_db().await?;
         let _operation = self.operation_gate.lock().await;
         let part = self.rebuild_part(db).await?;
         let (indexed_count, mut pending) = self.write_rebuild(&metadata, vec![part]).await?;
         mark_applied(db, &pending.pop().unwrap_or_default()).await?;
-        backfill::complete_all(db).await?;
         self.needs_rebuild.store(false, Ordering::SeqCst);
         Ok(indexed_count)
     }
@@ -704,7 +447,6 @@ impl SearchIndex {
         // rebuild commits.
         for (db, outbox_ids) in dbs.iter().zip(pending) {
             mark_applied(db, &outbox_ids).await?;
-            backfill::complete_all(db).await?;
         }
         self.needs_rebuild.store(false, Ordering::SeqCst);
         Ok(indexed_count)
@@ -743,26 +485,23 @@ impl SearchIndex {
         let mut indexed_count = 0;
         let mut rows = Vec::new();
         let mut pending = Vec::with_capacity(parts.len());
-        let now = chrono::Utc::now().timestamp();
-        self.with_writer(|writer| {
+        {
+            let mut writer = self.writer.lock().map_err(|error| {
+                DbError::Search(format!("search writer lock poisoned: {error}"))
+            })?;
             writer.delete_all_documents()?;
             for part in parts {
+                indexed_count += part.documents.len();
                 // Consumed one by one, so each body is handed to the writer
                 // and dropped while the metadata rows accumulate.
                 for mut document in part.documents {
-                    if let Err(refused) = admit_time(&document, now) {
-                        log::warn!("search: {refused}");
-                        continue;
-                    }
-                    indexed_count += 1;
                     rows.extend(part.locator.locate(&mut document));
                     writer.add_document(self.tantivy_document(document))?;
                 }
                 pending.push(part.pending_outbox_ids);
             }
             writer.commit()?;
-            Ok(())
-        })?;
+        }
         self.reader.reload()?;
         documents::rewrite_all(metadata, rows).await?;
         Ok((indexed_count, pending))
@@ -983,8 +722,11 @@ impl SearchIndex {
         let retags = issue_subtree_threads(db, retagged_issues).await?;
 
         let mut changes = Vec::with_capacity(actions.len());
-        let now = chrono::Utc::now().timestamp();
-        self.with_writer(|writer| {
+        {
+            let mut writer = self.writer.lock().map_err(|error| {
+                DbError::Search(format!("search writer lock poisoned: {error}"))
+            })?;
+
             for action in actions {
                 match action {
                     Action::DeleteJobEvents(job_id) => {
@@ -999,11 +741,6 @@ impl SearchIndex {
                         owners.tag(&mut document);
                         let key = source_key(&document.content_type, &document.source_id);
                         writer.delete_term(Term::from_field_text(self.fields.source_key, &key));
-                        if let Err(refused) = admit_time(&document, now) {
-                            log::warn!("search: {refused}");
-                            changes.push(MetaChange::Delete(key));
-                            continue;
-                        }
                         changes.push(match locator.locate(&mut document) {
                             Some(meta) => MetaChange::Upsert(Box::new(meta)),
                             None => MetaChange::Delete(key),
@@ -1014,8 +751,7 @@ impl SearchIndex {
             }
 
             writer.commit()?;
-            Ok(())
-        })?;
+        }
 
         self.reader.reload()?;
         if !retags.is_empty() {
@@ -1132,12 +868,6 @@ impl SearchIndex {
             for address in searcher.search(query.as_ref(), &DocSetCollector)? {
                 let mut document =
                     self.stored_document(&searcher.doc::<TantivyDocument>(address)?)?;
-                // A message filed under the issue only as a party keeps its
-                // own thread; its party thread refreshes when it is next
-                // indexed.
-                if document.issue_id.as_ref() != Some(issue_id) {
-                    continue;
-                }
                 if document.thread_id != *thread_id {
                     document.thread_id = thread_id.clone();
                     retagged.push(document);
@@ -1148,7 +878,10 @@ impl SearchIndex {
             return Ok(Vec::new());
         }
         let mut changes = Vec::with_capacity(retagged.len());
-        self.with_writer(|writer| {
+        {
+            let mut writer = self.writer.lock().map_err(|error| {
+                DbError::Search(format!("search writer lock poisoned: {error}"))
+            })?;
             for document in retagged {
                 let key = source_key(&document.content_type, &document.source_id);
                 writer.delete_term(Term::from_field_text(self.fields.source_key, &key));
@@ -1159,8 +892,7 @@ impl SearchIndex {
                 writer.add_document(self.tantivy_document(document))?;
             }
             writer.commit()?;
-            Ok(())
-        })?;
+        }
         self.reader.reload()?;
         Ok(changes)
     }
@@ -1192,7 +924,6 @@ impl SearchIndex {
     /// or `None` when the search cannot match anything.
     fn prepared_query(
         &self,
-        searcher: &Searcher,
         query: &str,
         filters: &SearchFilters,
         project_ids: Option<&[String]>,
@@ -1206,98 +937,19 @@ impl SearchIndex {
         {
             return Ok(None);
         }
-        let fields = self.query_fields(filters.title_only);
-        let terms = self.terms_in(searcher, query, &fields)?;
-        let Some((text_query, coverage)) = self.build_text_query(&terms, &fields) else {
-            return Ok(None);
-        };
-        let snippet = text_query.box_clone();
-        let search = self.filtered_query(text_query, filters, project_ids);
-        Ok(Some(PreparedQuery {
-            snippet,
-            search,
-            coverage,
-            words: terms.live_words(),
-        }))
-    }
-
-    /// `in=title` restricts matching to the title field alone; otherwise a
-    /// query matches over both title and body.
-    fn query_fields(&self, title_only: bool) -> Vec<Field> {
-        if title_only {
+        // `in=title` restricts matching to the title field alone; otherwise the
+        // query matches over both title and body.
+        let query_fields: Vec<Field> = if filters.title_only {
             vec![self.fields.title]
         } else {
             vec![self.fields.title, self.fields.body]
-        }
-    }
-
-    /// The distinct words `query` searches for, as [`Self::search`] reads
-    /// it: bit `i` of a hit's `matched` is word `i`.
-    pub fn query_terms(&self, query: &str, title_only: bool) -> DbResult<QueryTerms> {
-        let searcher = self.reader.searcher();
-        self.terms_in(&searcher, query, &self.query_fields(title_only))
-    }
-
-    fn terms_in(&self, searcher: &Searcher, query: &str, fields: &[Field]) -> DbResult<QueryTerms> {
-        let tokens = self.tokenize(query)?;
-        let last = tokens.len().saturating_sub(1);
-        let mut terms: Vec<QueryTerm> = Vec::new();
-        for (index, token) in tokens.into_iter().enumerate() {
-            let prefix = index == last;
-            if let Some(term) = terms.iter_mut().find(|term| term.text == token) {
-                term.prefix |= prefix;
-            } else if terms.len() < MAX_QUERY_TERMS {
-                terms.push(QueryTerm {
-                    text: token,
-                    prefix,
-                    in_corpus: false,
-                    doc_freq: 0,
-                    distinctive: false,
-                });
-            }
-        }
-        let num_docs = searcher.num_docs();
-        let threshold = (DISTINCTIVE_SHARE * num_docs as f64).max(DISTINCTIVE_FLOOR);
-        for term in &mut terms {
-            term.doc_freq = self.doc_freq(searcher, term, fields)?;
-            term.in_corpus = term.doc_freq > 0 || self.prefix_in_corpus(searcher, term, fields)?;
-            term.distinctive = term.doc_freq > 0 && (term.doc_freq as f64) < threshold;
-        }
-        Ok(QueryTerms { terms, num_docs })
-    }
-
-    fn doc_freq(&self, searcher: &Searcher, term: &QueryTerm, fields: &[Field]) -> DbResult<u64> {
-        let mut freq = 0;
-        for &field in fields {
-            freq = freq.max(searcher.doc_freq(&Term::from_field_text(field, &term.text))?);
-        }
-        Ok(freq)
-    }
-
-    /// Whether the corpus holds a word the trailing query word begins.
-    fn prefix_in_corpus(
-        &self,
-        searcher: &Searcher,
-        term: &QueryTerm,
-        fields: &[Field],
-    ) -> DbResult<bool> {
-        if !term.prefix {
-            return Ok(false);
-        }
-        for segment in searcher.segment_readers() {
-            for &field in fields {
-                let index = segment.inverted_index(field)?;
-                let mut stream = index
-                    .terms()
-                    .range()
-                    .ge(term.text.as_bytes())
-                    .into_stream()?;
-                if stream.advance() && stream.key().starts_with(term.text.as_bytes()) {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+        };
+        let Some(text_query) = self.build_text_query(query, &query_fields)? else {
+            return Ok(None);
+        };
+        let snippet_query = text_query.box_clone();
+        let search_query = self.filtered_query(text_query, filters, project_ids);
+        Ok(Some((snippet_query, search_query)))
     }
 
     fn search_scoped(
@@ -1313,30 +965,31 @@ impl SearchIndex {
         if limit == Some(0) {
             return Ok(Vec::new());
         }
-        let searcher = self.reader.searcher();
-        let Some(prepared) = self.prepared_query(&searcher, query, &filters, project_ids)? else {
+        let Some((snippet_query, search_query)) =
+            self.prepared_query(query, &filters, project_ids)?
+        else {
             return Ok(Vec::new());
         };
+        let searcher = self.reader.searcher();
         let mut snippet_generator =
-            SnippetGenerator::create(&searcher, prepared.snippet.as_ref(), self.fields.body)?;
+            SnippetGenerator::create(&searcher, snippet_query.as_ref(), self.fields.body)?;
         snippet_generator.set_max_num_chars(150);
 
         // TopDocs needs a concrete size; an unlimited search sizes it by
         // counting the matches, so it collects exactly every one.
         let collect = match limit {
             Some(limit) => limit,
-            None => searcher.search(prepared.search.as_ref(), &Count)?,
+            None => searcher.search(search_query.as_ref(), &Count)?,
         };
         if collect == 0 {
             return Ok(Vec::new());
         }
-        let coverage = prepared.coverage.weights(&searcher)?;
-        let top_docs = searcher.search(prepared.search.as_ref(), &ranked(collect, coverage))?;
+        let top_docs = searcher.search(search_query.as_ref(), &ranked(collect))?;
 
         let mut hits = Vec::new();
-        for (key, address) in top_docs {
+        for (rank, address) in top_docs {
             let doc = searcher.doc::<TantivyDocument>(address)?;
-            let hit = self.hit_from_doc(&doc, key, &snippet_generator, &prepared.words)?;
+            let hit = self.hit_from_doc(&doc, rank as f64, &snippet_generator)?;
             if hit_matches_filters(&hit, &filters) {
                 hits.push(hit);
                 if limit.is_some_and(|limit| hits.len() >= limit) {
@@ -1362,14 +1015,12 @@ impl SearchIndex {
         if cap == Some(0) || project_ids.is_some_and(<[String]>::is_empty) {
             return Ok(SearchKeyHits::default());
         }
-        let searcher = self.reader.searcher();
-        let Some(prepared) = self.prepared_query(&searcher, query, filters, project_ids)? else {
+        let Some((_, search_query)) = self.prepared_query(query, filters, project_ids)? else {
             return Ok(SearchKeyHits::default());
         };
-        let search_query = prepared.search;
-        let coverage = prepared.coverage.weights(&searcher)?;
+        let searcher = self.reader.searcher();
         let (top_docs, matched) = match cap {
-            Some(cap) => searcher.search(search_query.as_ref(), &(ranked(cap, coverage), Count))?,
+            Some(cap) => searcher.search(search_query.as_ref(), &(ranked(cap), Count))?,
             // TopDocs needs a concrete size: count the matches, then collect
             // exactly every one.
             None => {
@@ -1377,8 +1028,7 @@ impl SearchIndex {
                 if matched == 0 {
                     return Ok(SearchKeyHits::default());
                 }
-                let top_docs =
-                    searcher.search(search_query.as_ref(), &ranked(matched, coverage))?;
+                let top_docs = searcher.search(search_query.as_ref(), &ranked(matched))?;
                 (top_docs, matched)
             }
         };
@@ -1401,7 +1051,7 @@ impl SearchIndex {
             };
             let mut key = String::new();
             if column.ord_to_str(ord, &mut key)? {
-                hits.push((key, f64::from(rank.score)));
+                hits.push((key, rank as f64));
             }
         }
         Ok(SearchKeyHits { hits, matched })
@@ -1415,19 +1065,10 @@ impl SearchIndex {
         query: Option<&str>,
     ) -> DbResult<HashMap<String, StoredBody>> {
         let searcher = self.reader.searcher();
-        let fields = self.query_fields(false);
-        let terms = match query.map(str::trim).filter(|query| !query.is_empty()) {
-            Some(query) => Some(self.terms_in(&searcher, query, &fields)?),
-            None => None,
-        };
-        let words = terms
-            .as_ref()
-            .map(QueryTerms::live_words)
-            .unwrap_or_default();
-        let snippet_generator = match &terms {
-            Some(terms) => {
-                self.build_text_query(terms, &fields)
-                    .map(|(text_query, _)| {
+        let snippet_generator = match query.map(str::trim).filter(|query| !query.is_empty()) {
+            Some(query) => {
+                self.build_text_query(query, &[self.fields.title, self.fields.body])?
+                    .map(|text_query| {
                         SnippetGenerator::create(&searcher, text_query.as_ref(), self.fields.body)
                             .map(|mut generator| {
                                 generator.set_max_num_chars(150);
@@ -1458,7 +1099,7 @@ impl SearchIndex {
             let body = doc_text(&doc, self.fields.body)?;
             let snippet = snippet_generator
                 .as_ref()
-                .map(|generator| snippet_text(generator, &doc, &body, &words));
+                .map(|generator| snippet_text(generator, &doc, &body));
             stored.insert(key.clone(), StoredBody { body, snippet });
         }
         Ok(stored)
@@ -1480,24 +1121,18 @@ impl SearchIndex {
         Ok(tokens)
     }
 
-    /// Build the scored text query and its coverage clauses.
+    /// Build the scored text query.
     ///
-    /// Every word the corpus holds becomes a `Should` clause, so a multi-word
-    /// query is a scored disjunction: one document need not hold every word.
-    /// That matters because the corpus is largely single-event documents, and a
-    /// conversation spreads its vocabulary across adjacent events — requiring
-    /// all words in one document made every multi-word question about a
-    /// discussion structurally unanswerable. A word no document holds is left
-    /// out entirely, so it can neither match nor stand between a document and
-    /// holding every word that can be held.
-    ///
-    /// Ranking, not exclusion, does the filtering, and it weighs coverage before
-    /// relevance: a document holding more of the query's distinctive words
-    /// (`DISTINCTIVE_SHARE`, `DISTINCTIVE_FLOOR`) ranks above one holding fewer, however often the
-    /// fewer repeat, and BM25 orders documents that hold as many. Each
-    /// distinctive word's exact-term clause is returned as [`Coverage`] for the
-    /// collector to count. Consumers that group event hits into conversation
-    /// spans then count a span's words across its turns (see
+    /// Every token becomes a `Should` clause, so a multi-word query is a scored
+    /// disjunction: one document need not hold every word. That matters because
+    /// the corpus is largely single-event documents, and a conversation spreads
+    /// its vocabulary across adjacent events — requiring all tokens in one
+    /// document made every multi-word question about a discussion structurally
+    /// unanswerable. Ranking, not exclusion, does the filtering: BM25 sums the
+    /// matched should-clauses, and an extra all-tokens clause (boosted by
+    /// `ALL_TOKENS_BOOST`) scores a document holding every word twice, so a full
+    /// match still outranks a partial one. Consumers that group event hits into
+    /// conversation spans then re-concentrate the partial matches (see
     /// `cairn_core::search`).
     ///
     /// A floor of required matches scales with query length
@@ -1509,53 +1144,49 @@ impl SearchIndex {
     /// — a prefix-fuzzy term. That is classic search-as-you-type without fuzzing
     /// words the user already finished, the biggest source of fuzz noise.
     /// Title-field clauses are boosted so title matches outrank body matches.
-    fn build_text_query(
-        &self,
-        terms: &QueryTerms,
-        fields: &[Field],
-    ) -> Option<(Box<dyn Query>, Coverage)> {
-        let live: Vec<(u32, Box<dyn Query>)> = terms
-            .terms
-            .iter()
-            .enumerate()
-            .filter(|(_, term)| term.in_corpus)
-            .map(|(bit, term)| {
-                (
-                    bit as u32,
-                    self.token_clause(&term.text, term.prefix, fields),
-                )
-            })
-            .collect();
-        let text_query: Box<dyn Query> = match live.len() {
-            0 => return None,
-            1 => live[0].1.box_clone(),
-            count => {
-                let clauses: Vec<(Occur, Box<dyn Query>)> = live
-                    .iter()
-                    .map(|(_, clause)| (Occur::Should, clause.box_clone()))
-                    .collect();
-                Box::new(BooleanQuery::with_minimum_required_clauses(
-                    clauses,
-                    required_matches(count),
-                ))
-            }
+    fn build_text_query(&self, query: &str, fields: &[Field]) -> DbResult<Option<Box<dyn Query>>> {
+        let tokens = self.tokenize(query)?;
+        let Some(last_index) = tokens.len().checked_sub(1) else {
+            return Ok(None);
         };
-        // A distinctive word counts by its exact form: the trailing word's
-        // prefix widens what matches, but gathering every word it begins would
-        // make counting as costly as a common word.
-        let coverage = terms
-            .terms
+        let token_clauses: Vec<Box<dyn Query>> = tokens
             .iter()
             .enumerate()
-            .filter(|(_, term)| term.distinctive)
-            .map(|(bit, term)| (bit as u32, self.token_clause(&term.text, false, fields)))
+            .map(|(index, token)| self.token_clause(token, index == last_index, fields))
             .collect();
-        Some((text_query, Coverage(coverage)))
+
+        // A single token has nothing to disjoin: its own cross-field clause is
+        // the whole query, and wrapping it would only add an identical copy.
+        if token_clauses.len() == 1 {
+            return Ok(token_clauses.into_iter().next());
+        }
+
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = token_clauses
+            .iter()
+            .map(|clause| (Occur::Should, clause.box_clone()))
+            .collect();
+        let all_tokens: Vec<(Occur, Box<dyn Query>)> = token_clauses
+            .into_iter()
+            .map(|clause| (Occur::Must, clause))
+            .collect();
+        clauses.push((
+            Occur::Should,
+            Box::new(BoostQuery::new(
+                Box::new(BooleanQuery::new(all_tokens)),
+                ALL_TOKENS_BOOST,
+            )),
+        ));
+        // The all-tokens clause rides along as an extra Should. It can only be
+        // satisfied by a document that already matched every token, so it never
+        // helps a document clear the floor it would otherwise miss.
+        Ok(Some(Box::new(BooleanQuery::with_minimum_required_clauses(
+            clauses,
+            required_matches(tokens.len()),
+        ))))
     }
 
     /// A single token's cross-field `Should` group (see `build_text_query`).
     fn token_clause(&self, token: &str, is_last: bool, fields: &[Field]) -> Box<dyn Query> {
-        // `is_last`: the word also matches as a prefix.
         let mut inner: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         for &field in fields {
             let boost_title = field == self.fields.title;
@@ -1663,12 +1294,6 @@ impl SearchIndex {
             clauses.push((
                 Occur::MustNot,
                 self.exact_filter_query(self.fields.content_type, content_type),
-            ));
-        }
-        for key in &filters.exclude_keys {
-            clauses.push((
-                Occur::MustNot,
-                self.exact_filter_query(self.fields.source_key, key),
             ));
         }
 
@@ -1801,21 +1426,12 @@ impl SearchIndex {
         doc.add_text(self.fields.source_id, document.source_id);
         doc.add_text(self.fields.content_type, document.content_type.to_string());
         doc.add_text(self.fields.project_id, document.project_id);
-        // The document's own issue and thread are each field's first value
-        // (empty when absent), and a message's parties follow: the fields are
-        // multi-valued, so a term filter matches any of them.
         doc.add_text(self.fields.issue_id, document.issue_id.unwrap_or_default());
-        for issue_id in document.party_issues {
-            doc.add_text(self.fields.issue_id, issue_id);
-        }
         doc.add_text(self.fields.job_id, document.job_id.unwrap_or_default());
         doc.add_text(
             self.fields.thread_id,
             document.thread_id.unwrap_or_default(),
         );
-        for thread_id in document.party_threads {
-            doc.add_text(self.fields.thread_id, thread_id);
-        }
         doc.add_text(self.fields.role, document.role);
         doc.add_text(self.fields.title, document.title);
         doc.add_text(self.fields.body, document.body);
@@ -1841,18 +1457,14 @@ impl SearchIndex {
             created_at: doc_i64(doc, self.fields.created_at)?,
             turn_id: None,
             session_id: None,
-            party_threads: doc_texts(doc, self.fields.thread_id).skip(1).collect(),
-            party_issues: doc_texts(doc, self.fields.issue_id).skip(1).collect(),
-            recipient_jobs: Vec::new(),
         })
     }
 
     fn hit_from_doc(
         &self,
         doc: &TantivyDocument,
-        key: RankKey,
+        rank: f64,
         snippet_generator: &SnippetGenerator,
-        words: &[String],
     ) -> DbResult<SearchIndexHit> {
         let content_type: SearchContentType = doc_text(doc, self.fields.content_type)?
             .parse::<SearchContentType>()
@@ -1867,96 +1479,12 @@ impl SearchIndex {
             issue_id: empty_to_none(doc_text(doc, self.fields.issue_id)?),
             job_id: empty_to_none(doc_text(doc, self.fields.job_id)?),
             thread_id: empty_to_none(doc_text(doc, self.fields.thread_id)?),
-            issue_ids: doc_texts(doc, self.fields.issue_id)
-                .filter(|value| !value.is_empty())
-                .collect(),
-            thread_ids: doc_texts(doc, self.fields.thread_id)
-                .filter(|value| !value.is_empty())
-                .collect(),
             role: doc_text(doc, self.fields.role)?,
             title: doc_text(doc, self.fields.title)?,
-            snippet: snippet_text(snippet_generator, doc, &body, words),
-            rank: f64::from(key.score),
-            matched: key.matched,
+            snippet: snippet_text(snippet_generator, doc, &body),
+            rank,
             created_at: doc_i64(doc, self.fields.created_at)?,
         })
-    }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl SearchIndex {
-    /// Replace the index and its metadata with `fixture`: each document's
-    /// metadata row and the body indexed under it. The key's content-type
-    /// prefix names the document's type; the title is the row's.
-    ///
-    /// `background` adds that many documents of `background_body` with no
-    /// metadata row and no project, which no scoped search returns: they stand
-    /// in for the rest of a large corpus, so a word's rarity weighs as it
-    /// would there.
-    pub async fn load_fixture(
-        &self,
-        fixture: Vec<(SearchDocumentMeta, String)>,
-        background: usize,
-        background_body: &str,
-    ) -> DbResult<()> {
-        let metadata = self.metadata_db().await?;
-        let mut rows = Vec::with_capacity(fixture.len());
-        self.with_writer(|writer| {
-            writer.delete_all_documents()?;
-            for index in 0..background {
-                writer.add_document(self.tantivy_document(SearchDocument {
-                    source_id: format!("background-{index}"),
-                    content_type: SearchContentType::Post,
-                    project_id: "background".to_string(),
-                    issue_id: None,
-                    job_id: None,
-                    thread_id: None,
-                    role: String::new(),
-                    title: String::new(),
-                    body: background_body.to_string(),
-                    created_at: 0,
-                    turn_id: None,
-                    session_id: None,
-                    party_threads: Vec::new(),
-                    party_issues: Vec::new(),
-                    recipient_jobs: Vec::new(),
-                }))?;
-            }
-            for (meta, body) in fixture {
-                let (content_type, source_id) = meta.key.split_once(':').ok_or_else(|| {
-                    DbError::Search(format!("fixture key {} names no content type", meta.key))
-                })?;
-                let content_type: SearchContentType =
-                    content_type.parse().map_err(DbError::Search)?;
-                writer.add_document(self.tantivy_document(SearchDocument {
-                    source_id: source_id.to_string(),
-                    content_type,
-                    project_id: meta.project_id.clone(),
-                    issue_id: meta.issue.map(|number| number.to_string()),
-                    job_id: meta.job_id.clone(),
-                    thread_id: meta.thread_id.clone(),
-                    role: meta.role.clone(),
-                    title: meta.title.clone(),
-                    body,
-                    created_at: meta.created_at,
-                    turn_id: None,
-                    session_id: None,
-                    party_threads: Vec::new(),
-                    party_issues: Vec::new(),
-                    recipient_jobs: Vec::new(),
-                }))?;
-                rows.push(meta);
-            }
-            writer.commit()?;
-            Ok(())
-        })?;
-        self.reader.reload()?;
-        documents::rewrite_all(&metadata, rows).await
-    }
-
-    /// The words the index's analyzer reads `text` as.
-    pub fn analyze(&self, text: &str) -> DbResult<Vec<String>> {
-        self.tokenize(text)
     }
 }
 
@@ -1998,156 +1526,13 @@ fn search_fields(schema: &Schema) -> DbResult<SearchFields> {
     })
 }
 
-// Each source's SELECT, shared by the single-row drain (`source_query`) and the
-// rebuild (`rebuild_source_queries`) so the two cannot drift. Columns: 0 id,
-// 1 content type, 2 project, 3 issue, 4 job, 5 title, 6 body, 7 created_at;
-// events add 8 turn and 9 session; messages add 10 role, 11 thread, 12 the
-// recipient parties and 13 the sender party (`message_parties`).
-
-/// An issue's body is its description and a `labels:` line.
-macro_rules! issues_select {
-    () => {
-        "SELECT i.id, 'issue', i.project_id, i.id, NULL, i.title,
-                COALESCE(i.description, '') || COALESCE(char(10) || 'labels: ' || (
-                    SELECT group_concat(l.name, ', ')
-                      FROM issue_labels il JOIN labels l ON l.id = il.label_id
-                     WHERE il.issue_id = i.id), ''),
-                i.created_at
-         FROM issues i"
-    };
-}
-
-macro_rules! comments_select {
-    () => {
-        "SELECT c.id, 'comment', i.project_id, c.issue_id, NULL,
-                CASE WHEN c.source = 'user' THEN 'User Comment' ELSE 'Agent Comment' END,
-                c.content,
-                c.created_at
-         FROM comments c
-         JOIN issues i ON i.id = c.issue_id"
-    };
-}
-
-/// An artifact's body is its `content`; else, for the `{title, body}` shape
-/// (PR bodies, reports, implementation and verification records), the title
-/// and body together; else its `summary`; else its title alone.
-macro_rules! artifacts_select {
-    () => {
-        "SELECT a.id, 'artifact', j.project_id, j.issue_id, a.job_id, a.artifact_type,
-                COALESCE(
-                    json_extract(a.data, '$.content'),
-                    CASE WHEN json_extract(a.data, '$.body') IS NOT NULL THEN
-                        COALESCE(json_extract(a.data, '$.title') || char(10), '')
-                            || json_extract(a.data, '$.body')
-                    END,
-                    json_extract(a.data, '$.summary'),
-                    json_extract(a.data, '$.title'),
-                    ''
-                ),
-                a.created_at
-         FROM artifacts a
-         JOIN jobs j ON j.id = a.job_id
-         WHERE a.job_id IS NOT NULL"
-    };
-}
-
-/// A tenet's body is its statement and rationale, then its verdict and the
-/// verdict comment once answered.
-macro_rules! tenets_select {
-    () => {
-        "SELECT t.id, 'tenet', t.project_id, NULL, NULL, t.statement,
-                t.statement || char(10) || char(10) || COALESCE(t.rationale, '')
-                    || COALESCE(char(10) || char(10) || 'verdict: ' || t.verdict, '')
-                    || COALESCE(char(10) || 'comment: ' || t.comment, ''),
-                t.created_at
-         FROM tenets t"
-    };
-}
-
-/// A message, placed by the rule its URI's read applies (`message_in_project`
-/// in cairn-resources): a channel message in the project its channel names
-/// (`KEY` for a project board, `KEY/NUMBER` for an issue, a thread's id); a
-/// direct in the project of its first recipient job. A direct also takes that
-/// recipient's issue and thread. The role is `system` for a machine sender,
-/// `operator` for the operator (in-app as `operator`, through a channel as
-/// `operator via ...`, on a thread's opening as `external`), else `agent`.
-macro_rules! messages_select {
-    () => {
-        "SELECT m.id, 'message',
-                CASE m.channel_type
-                    WHEN 'project' THEN (
-                        SELECT p.id FROM projects p WHERE lower(p.key) = lower(m.channel_id))
-                    WHEN 'issue' THEN (
-                        SELECT p.id FROM projects p
-                         WHERE lower(p.key) = lower(substr(m.channel_id, 1, instr(m.channel_id, '/') - 1)))
-                    WHEN 'thread' THEN (SELECT t.project_id FROM threads t WHERE t.id = m.channel_id)
-                    ELSE (
-                        SELECT COALESCE(ri.project_id, rj.project_id)
-                          FROM message_recipients r
-                          JOIN jobs rj ON rj.id = r.recipient_job_id
-                          LEFT JOIN issues ri ON ri.id = rj.issue_id
-                         WHERE r.message_id = m.id
-                         ORDER BY r.position LIMIT 1)
-                END,
-                CASE m.channel_type
-                    WHEN 'issue' THEN (
-                        SELECT i.id FROM issues i JOIN projects p ON p.id = i.project_id
-                         WHERE lower(p.key) = lower(substr(m.channel_id, 1, instr(m.channel_id, '/') - 1))
-                           AND i.number = CAST(substr(m.channel_id, instr(m.channel_id, '/') + 1) AS INTEGER))
-                    WHEN 'direct' THEN (
-                        SELECT COALESCE(rj.issue_id, rp.issue_id)
-                          FROM message_recipients r
-                          JOIN jobs rj ON rj.id = r.recipient_job_id
-                          LEFT JOIN jobs rp ON rp.id = rj.parent_job_id
-                         WHERE r.message_id = m.id
-                         ORDER BY r.position LIMIT 1)
-                END,
-                NULL,
-                m.sender_name,
-                m.content,
-                m.created_at,
-                NULL,
-                NULL,
-                CASE
-                    WHEN m.sender_name IN ('system', 'main cadence', 'default-branch watch')
-                      OR m.sender_name LIKE 'route:%'
-                      OR m.sender_name LIKE '%/camps/%' THEN 'system'
-                    WHEN m.sender_name IN ('operator', 'external')
-                      OR m.sender_name LIKE 'operator via %' THEN 'operator'
-                    ELSE 'agent'
-                END,
-                CASE m.channel_type
-                    WHEN 'thread' THEN m.channel_id
-                    WHEN 'direct' THEN (
-                        SELECT COALESCE(rj.thread_id, rp.thread_id)
-                          FROM message_recipients r
-                          JOIN jobs rj ON rj.id = r.recipient_job_id
-                          LEFT JOIN jobs rp ON rp.id = rj.parent_job_id
-                         WHERE r.message_id = m.id
-                         ORDER BY r.position LIMIT 1)
-                END,
-                (SELECT group_concat(
-                            r.position || char(31) || COALESCE(rj.id, '') || char(31)
-                              || COALESCE(rj.thread_id, rp.thread_id, '') || char(31)
-                              || COALESCE(rj.issue_id, rp.issue_id, ''),
-                            char(30))
-                   FROM message_recipients r
-                   LEFT JOIN jobs rj ON rj.id = r.recipient_job_id
-                   LEFT JOIN jobs rp ON rp.id = rj.parent_job_id
-                  WHERE r.message_id = m.id),
-                (SELECT COALESCE(sj.id, '') || char(31) || COALESCE(sj.thread_id, sp.thread_id, '')
-                          || char(31) || COALESCE(sj.issue_id, sp.issue_id, '')
-                   FROM runs s
-                   JOIN jobs sj ON sj.id = s.job_id
-                   LEFT JOIN jobs sp ON sp.id = sj.parent_job_id
-                  WHERE s.id = m.sender_run_id)
-         FROM messages m"
-    };
-}
-
 fn source_query(source_table: &str) -> Option<&'static str> {
     match source_table {
-        "issues" => Some(concat!(issues_select!(), " WHERE i.id = ?1")),
+        "issues" => Some(
+            "SELECT id, 'issue', project_id, id, NULL, title, COALESCE(description, ''), created_at
+             FROM issues
+             WHERE id = ?1",
+        ),
         "posts" => Some(
             "SELECT CAST(id AS TEXT), 'post', COALESCE(project_id, ''), NULL, NULL,
                     COALESCE(title, 'Post'), content, created_at
@@ -2159,9 +1544,35 @@ fn source_query(source_table: &str) -> Option<&'static str> {
              FROM post_comments c JOIN posts p ON p.id = c.post_id
              WHERE c.id = CAST(?1 AS INTEGER)",
         ),
-        "comments" => Some(concat!(comments_select!(), " WHERE c.id = ?1")),
-        "artifacts" => Some(concat!(artifacts_select!(), " AND a.id = ?1")),
-        "tenets" => Some(concat!(tenets_select!(), " WHERE t.id = ?1")),
+        "comments" => Some(
+            "SELECT c.id, 'comment', i.project_id, c.issue_id, NULL,
+                    CASE WHEN c.source = 'user' THEN 'User Comment' ELSE 'Agent Comment' END,
+                    c.content,
+                    c.created_at
+             FROM comments c
+             JOIN issues i ON i.id = c.issue_id
+             WHERE c.id = ?1",
+        ),
+        "artifacts" => Some(
+            "SELECT a.id, 'artifact', j.project_id, j.issue_id, a.job_id, a.artifact_type,
+                    COALESCE(
+                        json_extract(a.data, '$.content'),
+                        json_extract(a.data, '$.title'),
+                        json_extract(a.data, '$.summary'),
+                        json_extract(a.data, '$.body'),
+                        ''
+                    ),
+                    a.created_at
+             FROM artifacts a
+             JOIN jobs j ON j.id = a.job_id
+             WHERE a.id = ?1 AND a.job_id IS NOT NULL",
+        ),
+        "tenets" => Some(
+            "SELECT id, 'tenet', project_id, NULL, NULL, statement,
+                    statement || char(10) || char(10) || COALESCE(rationale, ''),
+                    created_at
+             FROM tenets WHERE id = ?1",
+        ),
         // The two trailing columns place the event in its conversation
         // (`row_to_search_document`).
         "events" => Some(
@@ -2174,7 +1585,22 @@ fn source_query(source_table: &str) -> Option<&'static str> {
                AND e.event_type IN ('assistant', 'text', 'tool_result', 'user')
                AND json_extract(e.data, '$.content') IS NOT NULL",
         ),
-        "messages" => Some(concat!(messages_select!(), " WHERE m.id = ?1")),
+        "messages" => Some(
+            "SELECT m.id, 'message',
+                    CASE
+                        WHEN m.channel_type = 'project' THEN m.channel_id
+                        WHEN m.channel_type = 'issue' THEN i.project_id
+                        ELSE NULL
+                    END,
+                    CASE WHEN m.channel_type = 'issue' THEN m.channel_id ELSE NULL END,
+                    NULL,
+                    m.sender_name,
+                    m.content,
+                    m.created_at
+             FROM messages m
+             LEFT JOIN issues i ON m.channel_type = 'issue' AND i.id = m.channel_id
+             WHERE m.id = ?1",
+        ),
         _ => None,
     }
 }
@@ -2252,7 +1678,6 @@ impl ThreadOwners {
         for document in documents {
             job_ids.extend(document.job_id.clone());
             issue_ids.extend(document.issue_id.clone());
-            issue_ids.extend(document.party_issues.iter().cloned());
         }
         if job_ids.is_empty() && issue_ids.is_empty() {
             return Ok(Self::default());
@@ -2283,7 +1708,7 @@ impl ThreadOwners {
         if document.content_type == SearchContentType::ThreadRow {
             return;
         }
-        let derived = document
+        document.thread_id = document
             .job_id
             .as_ref()
             .and_then(|job_id| self.jobs.get(job_id))
@@ -2294,20 +1719,6 @@ impl ThreadOwners {
                     .and_then(|issue_id| self.issues.get(issue_id))
             })
             .cloned();
-        // A message under no issue thread keeps the thread its row names (a
-        // thread channel's, a direct's first recipient's).
-        document.thread_id = match document.content_type {
-            SearchContentType::Message => derived.or(document.thread_id.take()),
-            _ => derived,
-        };
-        let party_threads: Vec<String> = document
-            .party_issues
-            .iter()
-            .filter_map(|issue_id| self.issues.get(issue_id).cloned())
-            .collect();
-        for thread_id in party_threads {
-            document.push_party_thread(thread_id);
-        }
     }
 
     fn tag_all(&self, documents: &mut [SearchDocument]) {
@@ -2366,16 +1777,48 @@ async fn issue_project(db: &LocalDb, issue_id: &str) -> DbResult<Option<String>>
 /// separately by `load_event_documents` so archived rows reconstruct first.
 fn rebuild_source_queries() -> [&'static str; 7] {
     [
-        issues_select!(),
-        comments_select!(),
-        artifacts_select!(),
-        messages_select!(),
+        "SELECT id, 'issue', project_id, id, NULL, title, COALESCE(description, ''), created_at
+         FROM issues",
+        "SELECT c.id, 'comment', i.project_id, c.issue_id, NULL,
+                CASE WHEN c.source = 'user' THEN 'User Comment' ELSE 'Agent Comment' END,
+                c.content,
+                c.created_at
+         FROM comments c
+         JOIN issues i ON i.id = c.issue_id",
+        "SELECT a.id, 'artifact', j.project_id, j.issue_id, a.job_id, a.artifact_type,
+                COALESCE(
+                    json_extract(a.data, '$.content'),
+                    json_extract(a.data, '$.title'),
+                    json_extract(a.data, '$.summary'),
+                    json_extract(a.data, '$.body'),
+                    ''
+                ),
+                a.created_at
+         FROM artifacts a
+         JOIN jobs j ON j.id = a.job_id
+         WHERE a.job_id IS NOT NULL",
+        "SELECT m.id, 'message',
+                CASE
+                    WHEN m.channel_type = 'project' THEN m.channel_id
+                    WHEN m.channel_type = 'issue' THEN i.project_id
+                    ELSE NULL
+                END,
+                CASE WHEN m.channel_type = 'issue' THEN m.channel_id ELSE NULL END,
+                NULL,
+                m.sender_name,
+                m.content,
+                m.created_at
+         FROM messages m
+         LEFT JOIN issues i ON m.channel_type = 'issue' AND i.id = m.channel_id",
         "SELECT CAST(id AS TEXT), 'post', COALESCE(project_id, ''), NULL, NULL,
                 COALESCE(title, 'Post'), content, created_at FROM posts",
         "SELECT CAST(c.id AS TEXT), 'post_comment', COALESCE(p.project_id, ''), NULL, NULL,
                 'Post Comment', c.content, c.created_at
          FROM post_comments c JOIN posts p ON p.id = c.post_id",
-        tenets_select!(),
+        "SELECT id, 'tenet', project_id, NULL, NULL, statement,
+                statement || char(10) || char(10) || COALESCE(rationale, ''),
+                created_at
+         FROM tenets",
     ]
 }
 
@@ -2544,12 +1987,9 @@ fn event_search_document(
         role,
         title: event.event_type,
         body: normalize_search_body(&body),
-        created_at: epoch_seconds(event.created_at),
+        created_at: event.created_at,
         turn_id: event.turn_id,
         session_id: event.session_id,
-        party_threads: Vec::new(),
-        party_issues: Vec::new(),
-        recipient_jobs: Vec::new(),
     })
 }
 
@@ -2656,21 +2096,14 @@ fn row_to_search_document(row: &turso::Row) -> DbResult<Option<SearchDocument>> 
         .parse::<SearchContentType>()
         .map_err(DbError::Search)?;
     let title = row.text(5)?;
-    let mut role = derive_role(&content_type, &title);
+    let role = derive_role(&content_type, &title);
     // Only the event source query selects the turn and session.
     let (turn_id, session_id) = if content_type == SearchContentType::Event {
         (row.opt_text(8)?, row.opt_text(9)?)
     } else {
         (None, None)
     };
-    let mut thread_id = None;
-    let mut parties = MessageParties::default();
-    if content_type == SearchContentType::Message {
-        role = row.opt_text(10)?.unwrap_or_default();
-        thread_id = row.opt_text(11)?;
-        parties = message_parties(row.opt_text(12)?.as_deref(), row.opt_text(13)?.as_deref());
-    }
-    let mut document = SearchDocument {
+    Ok(Some(SearchDocument {
         turn_id,
         session_id,
         source_id: row.text(0)?,
@@ -2678,68 +2111,12 @@ fn row_to_search_document(row: &turso::Row) -> DbResult<Option<SearchDocument>> 
         project_id,
         issue_id: row.opt_text(3)?,
         job_id: row.opt_text(4)?,
-        thread_id,
+        thread_id: None,
         role,
         title,
         body: normalize_search_body(&body),
-        created_at: epoch_seconds(row.i64(7)?),
-        party_threads: Vec::new(),
-        party_issues: Vec::new(),
-        recipient_jobs: parties.recipient_jobs,
-    };
-    for thread_id in parties.threads {
-        document.push_party_thread(thread_id);
-    }
-    for issue_id in parties.issues {
-        document.push_party_issue(issue_id);
-    }
-    Ok(Some(document))
-}
-
-/// A message's parties, read from its source row's party columns.
-#[derive(Debug, Default, PartialEq)]
-struct MessageParties {
-    /// Recipient jobs, in position order.
-    recipient_jobs: Vec<String>,
-    /// Every party's thread and issue, recipients then sender.
-    threads: Vec<String>,
-    issues: Vec<String>,
-}
-
-/// Parse the recipient column (one `position US job US thread US issue` per
-/// recipient, joined by RS, in no promised order) and the sender column
-/// (`job US thread US issue`). Empty fields are absent values.
-fn message_parties(recipients: Option<&str>, sender: Option<&str>) -> MessageParties {
-    const UNIT: char = '\u{1f}';
-    const RECORD: char = '\u{1e}';
-    let present = |value: &str| (!value.is_empty()).then(|| value.to_string());
-    let mut ordered: Vec<(i64, Vec<&str>)> = recipients
-        .unwrap_or_default()
-        .split(RECORD)
-        .filter_map(|record| {
-            let fields: Vec<&str> = record.split(UNIT).collect();
-            (fields.len() == 4).then(|| (fields[0].parse().unwrap_or(i64::MAX), fields))
-        })
-        .collect();
-    ordered.sort_by_key(|(position, _)| *position);
-    let mut parties = MessageParties::default();
-    let mut push = |job: &str, thread: &str, issue: &str, recipient: bool| {
-        if recipient {
-            parties.recipient_jobs.extend(present(job));
-        }
-        parties.threads.extend(present(thread));
-        parties.issues.extend(present(issue));
-    };
-    for (_, fields) in &ordered {
-        push(fields[1], fields[2], fields[3], true);
-    }
-    if let Some(sender) = sender {
-        let fields: Vec<&str> = sender.split(UNIT).collect();
-        if fields.len() == 3 {
-            push(fields[0], fields[1], fields[2], false);
-        }
-    }
-    parties
+        created_at: row.i64(7)?,
+    }))
 }
 
 fn normalize_search_body(body: &str) -> String {
@@ -2790,83 +2167,25 @@ pub fn source_key(content_type: &SearchContentType, source_id: &str) -> String {
 /// BM25 relevance dominates; the recency term (bounded well under a single
 /// point) tips ties toward newer documents without reordering meaningfully
 /// different scores. `created_at` is the existing FAST field.
-fn ranked(
-    limit: usize,
-    coverage: WordWeights,
-) -> impl Collector<Fruit = Vec<(RankKey, DocAddress)>> {
+fn ranked(limit: usize) -> impl Collector<Fruit = Vec<(tantivy::Score, DocAddress)>> {
     let now_secs = chrono::Utc::now().timestamp();
-    TopDocs::with_limit(limit).tweak_score(move |segment_reader: &SegmentReader| {
+    TopDocs::with_limit(limit).tweak_score(move |segment_reader: &tantivy::SegmentReader| {
         let created = segment_reader.fast_fields().i64("created_at").ok();
-        let words = WordMatchers::open(&coverage, segment_reader);
-        move |doc: DocId, original_score: Score| {
+        move |doc: tantivy::DocId, original_score: tantivy::Score| {
             let created_at = created
                 .as_ref()
                 .and_then(|column| column.first(doc))
                 .unwrap_or(0);
-            let matched = words.matched(doc);
-            RankKey {
-                covered: matched.count_ones(),
-                score: original_score + recency_bonus(now_secs, created_at),
-                matched,
-            }
+            original_score + recency_bonus(now_secs, created_at)
         }
     })
 }
 
-/// A hit's place in the ranking: how many of the query's distinctive words it
-/// holds, then relevance (BM25 plus the recency term), compared in that order.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-struct RankKey {
-    covered: u32,
-    score: Score,
-    matched: u64,
-}
-
-/// Each counted word's documents in one segment, gathered once. The counted
-/// words are the corpus's distinctive ones, so each set is small; a word as
-/// common as "the" is never gathered.
-struct WordMatchers(Vec<(u32, HashSet<DocId>)>);
-
-impl WordMatchers {
-    fn open(weights: &[(u32, Box<dyn Weight>)], segment: &SegmentReader) -> Self {
-        Self(
-            weights
-                .iter()
-                .filter_map(|(bit, weight)| {
-                    let mut scorer = weight.scorer(segment, 1.0).ok()?;
-                    let mut docs = HashSet::new();
-                    while scorer.doc() != TERMINATED {
-                        docs.insert(scorer.doc());
-                        scorer.advance();
-                    }
-                    Some((*bit, docs))
-                })
-                .collect(),
-        )
-    }
-
-    fn matched(&self, doc: DocId) -> u64 {
-        self.0
-            .iter()
-            .filter(|(_, docs)| docs.contains(&doc))
-            .fold(0, |matched, (bit, _)| matched | 1 << bit)
-    }
-}
-
 /// A hit's highlighted excerpt, or the body's first 150 characters when the
 /// query matched no body text.
-fn snippet_text(
-    generator: &SnippetGenerator,
-    doc: &TantivyDocument,
-    body: &str,
-    words: &[String],
-) -> String {
-    let snippet = if body.len() <= SNIPPET_SCAN_BYTES {
-        generator.snippet_from_doc(doc)
-    } else {
-        generator.snippet(match_window(body, words))
-    };
-    let snippet = snippet
+fn snippet_text(generator: &SnippetGenerator, doc: &TantivyDocument, body: &str) -> String {
+    let snippet = generator
+        .snippet_from_doc(doc)
         .to_html()
         .replace("<b>", "<mark>")
         .replace("</b>", "</mark>");
@@ -2875,31 +2194,6 @@ fn snippet_text(
     } else {
         snippet
     }
-}
-
-/// `SNIPPET_WINDOW_BYTES` of `body` around the first place any of `words`
-/// appears within its first `SNIPPET_SEARCH_BYTES` (ASCII case folded, as the
-/// analyzer folds), or its start when none does.
-fn match_window<'a>(body: &'a str, words: &[String]) -> &'a str {
-    let mut searched = body.len().min(SNIPPET_SEARCH_BYTES);
-    while !body.is_char_boundary(searched) {
-        searched -= 1;
-    }
-    let folded = body[..searched].to_ascii_lowercase();
-    let at = words
-        .iter()
-        .filter_map(|word| folded.find(word.as_str()))
-        .min()
-        .unwrap_or(0);
-    let mut start = at.saturating_sub(SNIPPET_WINDOW_BYTES / 2);
-    while !body.is_char_boundary(start) {
-        start -= 1;
-    }
-    let mut end = (start + SNIPPET_WINDOW_BYTES).min(body.len());
-    while !body.is_char_boundary(end) {
-        end += 1;
-    }
-    &body[start..end]
 }
 
 /// The search document of one thread-database row.
@@ -2919,12 +2213,9 @@ fn thread_row_document(
         role: String::new(),
         title: row.table,
         body: row.body,
-        created_at: row.created_at.map_or(now, epoch_seconds),
+        created_at: row.created_at.unwrap_or(now),
         turn_id: None,
         session_id: None,
-        party_threads: Vec::new(),
-        party_issues: Vec::new(),
-        recipient_jobs: Vec::new(),
     }
 }
 
@@ -2974,9 +2265,15 @@ fn boost_if(query: Box<dyn Query>, apply: bool) -> Box<dyn Query> {
 }
 
 /// Small additive recency bonus in `(0, RECENCY_WEIGHT]`, decaying with document
-/// age. `created_at` is epoch seconds for every document ([`epoch_seconds`]).
+/// age. `created_at` units vary by source table (seconds vs milliseconds), so a
+/// value that is clearly milliseconds is normalized down to seconds first.
 fn recency_bonus(now_secs: i64, created_at: i64) -> f32 {
-    let age = (now_secs - created_at).max(0) as f64;
+    let created_secs = if created_at > 1_000_000_000_000 {
+        created_at / 1000
+    } else {
+        created_at
+    };
+    let age = (now_secs - created_secs).max(0) as f64;
     (RECENCY_WEIGHT as f64 / (1.0 + age / RECENCY_HALF_LIFE_SECS)) as f32
 }
 
@@ -3017,12 +2314,6 @@ fn doc_text(doc: &TantivyDocument, field: Field) -> DbResult<String> {
         .ok_or_else(|| DbError::Search(format!("missing stored text field {field:?}")))
 }
 
-/// Every value of a multi-valued text field, in the order it was written.
-fn doc_texts(doc: &TantivyDocument, field: Field) -> impl Iterator<Item = String> + '_ {
-    doc.get_all(field)
-        .filter_map(|value| value.as_str().map(ToString::to_string))
-}
-
 fn doc_i64(doc: &TantivyDocument, field: Field) -> DbResult<i64> {
     doc.get_first(field)
         .and_then(|value| value.as_i64())
@@ -3037,13 +2328,13 @@ fn hit_matches_filters(hit: &SearchIndexHit, filters: &SearchFilters) -> bool {
     }
 
     if let Some(ref issue_id) = filters.issue_id {
-        if !hit.issue_ids.contains(issue_id) {
+        if hit.issue_id.as_ref() != Some(issue_id) {
             return false;
         }
     }
 
     if let Some(ref thread_id) = filters.thread_id {
-        if !hit.thread_ids.contains(thread_id) {
+        if hit.thread_id.as_ref() != Some(thread_id) {
             return false;
         }
     }
@@ -3073,7 +2364,6 @@ fn hit_matches_filters(hit: &SearchIndexHit, filters: &SearchFilters) -> bool {
     if filters
         .exclude_content_types
         .contains(&hit.content_type.to_string())
-        || filters.exclude_keys.contains(&hit.key)
     {
         return false;
     }
@@ -3500,44 +2790,6 @@ mod tests {
             assert!(fixture.index.rebuild(&fixture.db).await.is_err());
             assert_eq!(found(&fixture.index), before);
         }
-    }
-
-    #[tokio::test]
-    async fn the_writer_opens_on_the_first_write_not_on_open() {
-        let db_dir = tempfile::tempdir().unwrap();
-        let index_dir = tempfile::tempdir().unwrap();
-        let lock = index_dir.path().join(".tantivy-writer.lock");
-        let db = LocalDb::open_migrated_for_test(db_dir.path().join("lazy.db"))
-            .await
-            .unwrap();
-        db.execute_script(
-            "INSERT INTO workspaces (id,name,created_at,updated_at) VALUES ('w','W',1,1);
-             INSERT INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at)
-               VALUES ('p','w','P','prj','/tmp/p',1,1);
-             INSERT INTO issues (id,project_id,number,title,status,attention,created_at,updated_at)
-               VALUES ('i','p',1,'Lazy writer probe','active','none',1,1);",
-        )
-        .await
-        .unwrap();
-
-        let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
-        index.prepare().await.unwrap();
-        assert!(index.needs_rebuild());
-        assert!(index.search("probe", None).unwrap().is_empty());
-        assert!(index
-            .document_metadata(&["issue:i".to_string()])
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(!lock.exists(), "reads must not open the writer");
-
-        assert_eq!(index.rebuild(&db).await.unwrap(), 1);
-        assert!(lock.exists(), "the first write opens the writer");
-        let hits = index.search("probe", None).unwrap();
-        assert_eq!(
-            hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
-            ["i"]
-        );
     }
 
     #[test]

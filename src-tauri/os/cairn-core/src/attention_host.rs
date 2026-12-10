@@ -36,13 +36,9 @@ impl cairn_attention::runtime::RecipientHost for CoreRecipients {
     ) -> DbResult<bool> {
         let mut rows = conn
             .query(
-                concat!(
-                    "SELECT 1 FROM jobs j JOIN issues i ON i.id = j.issue_id
-                 WHERE j.id = ?1 AND j.thread_id IS NULL AND i.status IN (",
-                    cairn_db::resolved_issue_statuses_sql!(),
-                    ")
-                 LIMIT 1"
-                ),
+                "SELECT 1 FROM jobs j JOIN issues i ON i.id = j.issue_id
+                 WHERE j.id = ?1 AND j.thread_id IS NULL AND i.status IN ('merged', 'closed')
+                 LIMIT 1",
                 params![job_id],
             )
             .await?;

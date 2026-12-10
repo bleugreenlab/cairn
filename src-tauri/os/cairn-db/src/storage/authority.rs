@@ -134,33 +134,7 @@ fn grant_from_row(row: &crate::turso::Row) -> DbResult<AuthorityGrant> {
 }
 
 /// Persist a newly minted grant.
-///
-/// Refuses a grant at a secret slot: those are minted only inside the
-/// `secret_slot` supply transaction ([`super::requests::supply_secret_slot`]),
-/// from what the card showed when the operator stored the value. No approval,
-/// `cairn://grants` write or other path can bind a slot.
 pub async fn insert_grant(db: &LocalDb, grant: &AuthorityGrant) -> DbResult<()> {
-    if matches!(
-        grant.scope.place,
-        cairn_common::authorization::AuthorityPlace::SecretSlot { .. }
-    ) {
-        return Err(DbError::internal(
-            "a secret slot grant is minted only by the operator storing the slot",
-        ));
-    }
-    let grant = grant.clone();
-    db.write(move |conn| {
-        let grant = grant.clone();
-        Box::pin(async move { insert_grant_conn(conn, &grant).await })
-    })
-    .await
-}
-
-/// Insert a grant in the caller's transaction.
-pub(super) async fn insert_grant_conn(
-    conn: &super::TrackedConnection,
-    grant: &AuthorityGrant,
-) -> DbResult<()> {
     let scope_json = serde_json::to_string(&grant.scope)
         .map_err(|e| DbError::internal(format!("scope is not serializable: {e}")))?;
     let constraints_json = serde_json::to_string(&grant.constraints)
@@ -185,50 +159,55 @@ pub(super) async fn insert_grant_conn(
     let lifetime_anchor = grant.lifetime.anchor().map(str::to_string);
     let created_at = grant.created_at;
     let expires_at = grant.expires_at;
-    conn.execute(
-        "INSERT INTO authority_grants (id,scope_key,place_kind,action,scope_json,\
-         constraints_json,principal_json,audience_json,workspace_id,lifetime_kind,\
-         lifetime_anchor,provenance_json,created_at,expires_at,actor_principal_json,\
-         appearance_snapshot_json) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-        params![
-            id,
-            scope_key,
-            place_kind,
-            action,
-            scope_json,
-            constraints_json,
-            principal_json,
-            audience_json,
-            workspace_id,
-            lifetime_kind,
-            lifetime_anchor,
-            provenance_json,
-            created_at,
-            expires_at,
-            actor_principal_json,
-            appearance_snapshot_json
-        ],
-    )
-    .await?;
-    Ok(())
-}
 
-/// Revoke a grant in the caller's transaction; false when already revoked.
-pub(super) async fn revoke_grant_conn(
-    conn: &super::TrackedConnection,
-    id: &str,
-    revoked_by: &str,
-    now: i64,
-) -> DbResult<bool> {
-    let changed = conn
-        .execute(
-            "UPDATE authority_grants SET revoked_at=?2, revoked_by=?3 \
-             WHERE id=?1 AND revoked_at IS NULL",
-            params![id, now, revoked_by],
-        )
-        .await?;
-    Ok(changed > 0)
+    db.write(move |conn| {
+        let values = (
+            id.clone(),
+            scope_key.clone(),
+            place_kind.clone(),
+            action.clone(),
+            scope_json.clone(),
+            constraints_json.clone(),
+            principal_json.clone(),
+            audience_json.clone(),
+            workspace_id.clone(),
+            lifetime_kind.clone(),
+            lifetime_anchor.clone(),
+            provenance_json.clone(),
+        );
+        let actor_principal_json = actor_principal_json.clone();
+        let appearance_snapshot_json = appearance_snapshot_json.clone();
+        Box::pin(async move {
+            conn.execute(
+                "INSERT INTO authority_grants (id,scope_key,place_kind,action,scope_json,\
+                 constraints_json,principal_json,audience_json,workspace_id,lifetime_kind,\
+                 lifetime_anchor,provenance_json,created_at,expires_at,actor_principal_json,\
+                 appearance_snapshot_json) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                params![
+                    values.0,
+                    values.1,
+                    values.2,
+                    values.3,
+                    values.4,
+                    values.5,
+                    values.6,
+                    values.7,
+                    values.8,
+                    values.9,
+                    values.10,
+                    values.11,
+                    created_at,
+                    expires_at,
+                    actor_principal_json,
+                    appearance_snapshot_json
+                ],
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
 }
 
 /// Every grant that could possibly authorize this scope in this workspace.
@@ -286,23 +265,6 @@ pub async fn grants_by_actor(
     Ok(grants)
 }
 
-/// [`get_grant`] in the caller's transaction.
-pub(super) async fn get_grant_conn(
-    conn: &super::TrackedConnection,
-    id: &str,
-) -> DbResult<Option<AuthorityGrant>> {
-    let mut rows = conn
-        .query(
-            &format!("SELECT {GRANT_COLUMNS} FROM authority_grants WHERE id=?1"),
-            params![id],
-        )
-        .await?;
-    match rows.next().await? {
-        Some(row) => Ok(Some(grant_from_row(&row)?)),
-        None => Ok(None),
-    }
-}
-
 pub async fn get_grant(db: &LocalDb, id: &str) -> DbResult<Option<AuthorityGrant>> {
     db.query_opt(
         format!("SELECT {GRANT_COLUMNS} FROM authority_grants WHERE id=?1"),
@@ -310,38 +272,6 @@ pub async fn get_grant(db: &LocalDb, id: &str) -> DbResult<Option<AuthorityGrant
         grant_from_row,
     )
     .await
-}
-
-/// The highest generation any grant binds for each secret slot, by slot ref:
-/// every grant, live or spent, since a restore must land above all of them.
-pub async fn slot_grant_generations(
-    db: &LocalDb,
-    workspace_id: &str,
-) -> DbResult<std::collections::BTreeMap<String, u64>> {
-    use cairn_common::authorization::{AuthorityConstraint, AuthorityPlace};
-    let grants = db
-        .query_all(
-            format!(
-                "SELECT {GRANT_COLUMNS} FROM authority_grants \
-                 WHERE workspace_id=?1 AND place_kind='secret_slot'"
-            ),
-            (workspace_id.to_string(),),
-            grant_from_row,
-        )
-        .await?;
-    let mut highest = std::collections::BTreeMap::new();
-    for grant in grants {
-        let AuthorityPlace::SecretSlot { slot_ref, .. } = &grant.scope.place else {
-            continue;
-        };
-        for constraint in &grant.constraints.constraints {
-            if let AuthorityConstraint::SlotBinding { generation, .. } = constraint {
-                let seen = highest.entry(slot_ref.clone()).or_insert(0);
-                *seen = (*seen).max(*generation);
-            }
-        }
-    }
-    Ok(highest)
 }
 
 /// Every grant in a workspace, newest first.
@@ -521,37 +451,14 @@ pub const REQUEST_ACCEPTANCE_REASON: &str = "operator_request_acceptance";
 /// parent acceptance's verified report (`RequestAcceptance::chained_from`).
 pub const CHAINED_ACCEPTANCE_REASON: &str = "operator_request_chained_acceptance";
 
-/// The journal reason of an acceptance the runner carried across its restart
-/// (`RequestAcceptance::carried_from`).
-pub const CARRIED_ACCEPTANCE_REASON: &str = "operator_request_carried_acceptance";
-
-/// The reason an acceptance's journal event records: chained, carried or
-/// operator.
+/// The reason an acceptance's journal event records: chained or operator.
 pub(super) fn acceptance_reason(
     acceptance: &cairn_common::requests::RequestAcceptance,
 ) -> &'static str {
     if acceptance.chained_from.is_some() {
         CHAINED_ACCEPTANCE_REASON
-    } else if acceptance.carried_from.is_some() {
-        CARRIED_ACCEPTANCE_REASON
     } else {
         REQUEST_ACCEPTANCE_REASON
-    }
-}
-
-/// The principal an acceptance's journal event records: always the operator,
-/// and for a carried acceptance the runner as the instrument that asserted it.
-pub(super) fn acceptance_principal(
-    acceptance: &cairn_common::requests::RequestAcceptance,
-) -> AuthorityPrincipal {
-    AuthorityPrincipal {
-        actor: Some(acceptance.operator.clone()),
-        instrument: acceptance.carried_from.as_ref().map(|_| {
-            cairn_common::authorization::AuthorityInstrument::RunnerCarry {
-                install_id: acceptance.install_id.clone(),
-            }
-        }),
-        ..Default::default()
     }
 }
 
@@ -562,11 +469,6 @@ pub(super) async fn append_request_acceptance_conn(
     use cairn_common::authorization::{AuthorityAction, AuthorityPlace};
     let summary = if acceptance.chained_from.is_some() {
         format!("chain a {} operator request", acceptance.kind.as_str())
-    } else if acceptance.carried_from.is_some() {
-        format!(
-            "carry a {} operator request's acceptance across a runner restart",
-            acceptance.kind.as_str()
-        )
     } else {
         format!("accept {} operator request", acceptance.kind.as_str())
     };
@@ -581,7 +483,10 @@ pub(super) async fn append_request_acceptance_conn(
         summary,
         outcome: "request_accepted".into(),
         reason: acceptance_reason(acceptance).into(),
-        principal: acceptance_principal(acceptance),
+        principal: AuthorityPrincipal {
+            actor: Some(acceptance.operator.clone()),
+            ..Default::default()
+        },
         audience: AuthorityAudience::workspace(&acceptance.workspace_id),
         run_id: None,
         request_uri: Some(format!("cairn://requests/{}", acceptance.request_ids[0])),
@@ -770,7 +675,6 @@ mod tests {
             None,
             VerificationStrength::new("strong").unwrap(),
             900,
-            vec![cairn_common::identity::ProofAlgorithm::Ed25519],
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(

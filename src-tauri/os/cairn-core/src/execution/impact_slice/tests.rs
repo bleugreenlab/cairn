@@ -176,7 +176,6 @@ fn lane_with_env(
     item_env: Vec<(String, String)>,
 ) -> (PlannedCheckBatchRequest, PlannedCheckBatchItem) {
     let item = PlannedCheckBatchItem {
-        sealed_workspace_check: None,
         recording_plan: None,
         index: 0,
         name: "migrations".into(),
@@ -221,7 +220,7 @@ fn lane_with_env(
         mutation_policy: crate::fleet::MutationPolicy::AllowDelta,
         status_board: None,
         on_group_complete: None,
-        seat: crate::fleet::seat::CheckSeat::Ordinary,
+        purpose: None,
         publication: None,
     };
     (batch, item)

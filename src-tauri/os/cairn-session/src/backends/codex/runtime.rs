@@ -175,14 +175,6 @@ pub(crate) const CODEX_TURN_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(
 pub(crate) const CODEX_POST_TOOL_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
 pub(crate) const CODEX_TURN_WATCHDOG_POLL: Duration = Duration::from_secs(1);
 pub(crate) const CODEX_TURN_WATCHDOG_HEARTBEAT: Duration = Duration::from_secs(15);
-// The ledger's progress coalescing is derived from the shortest phase deadline.
-const _: () = assert!(
-    CODEX_POST_TOOL_SILENCE_TIMEOUT.as_secs() as i64
-        >= crate::runs::watchdog_ledger::WATCHDOG_SHORTEST_PHASE_SECS
-        && CODEX_TURN_NO_PROGRESS_TIMEOUT.as_secs() as i64
-            >= crate::runs::watchdog_ledger::WATCHDOG_SHORTEST_PHASE_SECS
-        && CODEX_TURN_WATCHDOG_POLL.as_secs() <= 1
-);
 
 pub(crate) fn is_deferred_goal_turn(
     deferred: &HashSet<String>,
@@ -472,7 +464,6 @@ pub(crate) enum WorkerTick {
 pub(crate) struct WatchdogWorker {
     last_phase: Option<CodexTurnWatchdogPhase>,
     last_persisted_progress: u64,
-    progress_writer: crate::runs::watchdog_ledger::WatchdogProgressWriter,
     last_heartbeat: Instant,
     /// The lease generation this worker already expired. Its recovery owns
     /// that lease from then on, and the worker carries on with the next turn
@@ -487,7 +478,6 @@ impl Default for WatchdogWorker {
         Self {
             last_phase: None,
             last_persisted_progress: 0,
-            progress_writer: Default::default(),
             last_heartbeat: Instant::now(),
             expired_generation: None,
         }
@@ -495,13 +485,8 @@ impl Default for WatchdogWorker {
 }
 
 impl WatchdogWorker {
-    /// Persist the watched turn's phase and deadline when they move (coalesced
-    /// by the ledger's [`WatchdogProgressWriter`]), heartbeat the lease, and
-    /// on expiry hand it to `recover`. A coalesced refresh leaves the progress
-    /// unpersisted, so later polls retry it and the final deadline of a turn
-    /// that stopped progressing lands within one write interval.
-    ///
-    /// [`WatchdogProgressWriter`]: crate::runs::watchdog_ledger::WatchdogProgressWriter
+    /// Persist the watched turn's phase and deadline when they move, heartbeat
+    /// the lease, and on expiry hand it to `recover`.
     pub(crate) fn tick(
         &mut self,
         state: &Mutex<CodexTurnProgressWatchdog>,
@@ -533,28 +518,18 @@ impl WatchdogWorker {
             if self.last_phase != Some(phase) || self.last_persisted_progress != progress {
                 let id = current_identity.clone();
                 let phase_db = db.clone();
-                let refreshed = self.progress_writer.refresh(
-                    &current_identity,
-                    phase.into(),
-                    deadline,
-                    wall_now,
-                    || {
-                        watchdog_db(phase_db.clone(), async move {
-                            crate::runs::watchdog_ledger::refresh_watchdog_progress(
-                                &phase_db,
-                                &id,
-                                phase.into(),
-                                deadline,
-                                wall_now,
-                                wall_now,
-                            )
-                            .await
-                        })
-                    },
-                );
-                match refreshed {
-                    None => {}
-                    Some(Ok(true)) => {
+                match watchdog_db(phase_db.clone(), async move {
+                    crate::runs::watchdog_ledger::refresh_watchdog_progress(
+                        &phase_db,
+                        &id,
+                        phase.into(),
+                        deadline,
+                        wall_now,
+                        wall_now,
+                    )
+                    .await
+                }) {
+                    Ok(true) => {
                         let phase_changed =
                             self.last_phase.is_some() && self.last_phase != Some(phase);
                         self.last_persisted_progress = progress;
@@ -575,11 +550,11 @@ impl WatchdogWorker {
                             }
                         }
                     }
-                    Some(Ok(false)) if self.last_phase.is_some() => {
+                    Ok(false) if self.last_phase.is_some() => {
                         log::error!("Codex watchdog phase CAS lost for {:?}", current_identity)
                     }
-                    Some(Ok(false)) => {}
-                    Some(Err(error)) => log::error!(
+                    Ok(false) => {}
+                    Err(error) => log::error!(
                         "Failed to persist Codex watchdog phase for {:?}: {}",
                         current_identity,
                         error
@@ -1100,32 +1075,6 @@ impl CodexReaderOwners {
         bindings
     }
 
-    /// A thread route is not a turn binding. Content needs both the explicit
-    /// provider identity and the still-live host owner; terminal/usage reports
-    /// retain their separate accounting path after retirement.
-    fn accepts_content(
-        &self,
-        state: &AgentProcessState,
-        named: Option<&str>,
-        current: &Mutex<Option<String>>,
-    ) -> bool {
-        let Some(id) = named else { return false };
-        if self.seen.contains(id)
-            || self.settled_usage.contains_key(id)
-            || current.lock().ok().and_then(|id| id.clone()).as_deref() != Some(id)
-        {
-            return false;
-        }
-        match self.peek(Some(id)) {
-            Some(Some(owner)) => !owner.accounting_only() && state.is_turn_owner_current(&owner),
-            Some(None) => {
-                state.is_process_identity_current(&self.identity)
-                    && (self.one_shot || state.is_untracked_busy_for_identity(&self.identity))
-            }
-            None => false,
-        }
-    }
-
     fn claim_start(&mut self, id: &str) -> bool {
         !self.seen.contains(id) && self.started.insert(id.to_string())
     }
@@ -1425,37 +1374,6 @@ impl CodexRuntime {
                 continue;
             }
             let notification = Notification::parse(&msg);
-            if let Notification::TurnStarted {
-                turn_id: Some(turn_id),
-            } = notification
-            {
-                let cached = current_turn_id.lock().ok().and_then(|id| id.clone());
-                // A provider successor may enter after retirement or be deferred,
-                // but a different start cannot rename a still-live delivery.
-                if cached.as_deref().is_some_and(|id| id != turn_id)
-                    && owners.accepts_content(
-                        &host.process_state,
-                        cached.as_deref(),
-                        &current_turn_id,
-                    )
-                {
-                    continue;
-                }
-            }
-            if matches!(
-                notification,
-                Notification::AgentMessageDelta { .. }
-                    | Notification::ReasoningDelta { .. }
-                    | Notification::ItemStarted { .. }
-                    | Notification::ItemCompleted { .. }
-                    | Notification::CommandOutputDelta { .. }
-            ) && !owners.accepts_content(
-                &host.process_state,
-                notification_turn_id(&msg),
-                &current_turn_id,
-            ) {
-                continue;
-            }
             let retired_provider = notification_turn_id(&msg).is_some_and(|id| {
                 owners.settled_usage.contains_key(id) || owners.seen.contains(id)
             });

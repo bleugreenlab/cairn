@@ -147,19 +147,6 @@ pub(crate) async fn terminal_owner(
     db: &LocalDb,
     resource: &CairnResource,
 ) -> DbResult<Option<TerminalOwner>> {
-    let resource = resource.clone();
-    db.read(|conn| {
-        let resource = resource.clone();
-        Box::pin(async move { terminal_owner_conn(conn, &resource).await })
-    })
-    .await
-}
-
-/// [`terminal_owner`] on the caller's connection.
-pub(crate) async fn terminal_owner_conn(
-    conn: &crate::storage::TrackedConnection,
-    resource: &CairnResource,
-) -> DbResult<Option<TerminalOwner>> {
     let (project, number, exec_seq, node_id, task_name) = match resource {
         CairnResource::NodeTerminal {
             project,
@@ -183,7 +170,7 @@ pub(crate) async fn terminal_owner_conn(
             Some(task_name.as_str()),
         ),
         CairnResource::ProjectTerminal { project, .. } => {
-            return Ok(project_id_for_key_conn(conn, project)
+            return Ok(project_id_for_key(db, project)
                 .await?
                 .map(|project_id| TerminalOwner::Project { project_id }));
         }
@@ -194,51 +181,11 @@ pub(crate) async fn terminal_owner_conn(
             )))
         }
     };
-    Ok(crate::jobs::queries::job_id_for_node_coordinate_conn(
-        conn, project, number, exec_seq, node_id, task_name,
+    Ok(crate::jobs::queries::job_id_for_node_coordinate(
+        db, project, number, exec_seq, node_id, task_name,
     )
     .await?
     .map(|job_id| TerminalOwner::Job { job_id }))
-}
-
-/// Whether the terminal at canonical `uri` is still live (running, recovering,
-/// closing), so an exit or output wake held on it can still fire. The exit
-/// reconciler's rule: a terminal whose row reads `exited`, or that has no row
-/// or owner at all, owes its subscribers nothing more.
-pub(crate) async fn terminal_is_live_conn(
-    conn: &crate::storage::TrackedConnection,
-    uri: &str,
-) -> DbResult<bool> {
-    let Some(resource) = terminal_resource(uri) else {
-        return Ok(false);
-    };
-    let slug = match &resource {
-        CairnResource::NodeTerminal { slug, .. }
-        | CairnResource::TaskTerminal { slug, .. }
-        | CairnResource::ProjectTerminal { slug, .. } => slug.clone(),
-        _ => return Ok(false),
-    };
-    let mut rows = match terminal_owner_conn(conn, &resource).await? {
-        None => return Ok(false),
-        Some(TerminalOwner::Job { job_id }) => {
-            conn.query(
-                "SELECT 1 FROM job_terminals
-                  WHERE job_id = ?1 AND slug = ?2 AND status != 'exited' LIMIT 1",
-                params![job_id.as_str(), slug.as_str()],
-            )
-            .await?
-        }
-        Some(TerminalOwner::Project { project_id }) => {
-            conn.query(
-                "SELECT 1 FROM job_terminals
-                  WHERE project_id = ?1 AND job_id IS NULL AND slug = ?2 AND status != 'exited'
-                  LIMIT 1",
-                params![project_id.as_str(), slug.as_str()],
-            )
-            .await?
-        }
-    };
-    Ok(rows.next().await?.is_some())
 }
 
 pub(crate) async fn owner_of(
@@ -275,26 +222,20 @@ pub(crate) async fn owner_of(
 }
 
 async fn project_id_for_key(db: &LocalDb, project_key: &str) -> DbResult<Option<String>> {
-    let project_key = project_key.to_string();
+    let key = uri::canonical_project(project_key);
     db.read(|conn| {
-        let project_key = project_key.clone();
-        Box::pin(async move { project_id_for_key_conn(conn, &project_key).await })
+        let key = key.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT id FROM projects WHERE key = ?1 LIMIT 1",
+                    params![key.as_str()],
+                )
+                .await?;
+            rows.next().await?.map(|row| row.text(0)).transpose()
+        })
     })
     .await
-}
-
-async fn project_id_for_key_conn(
-    conn: &crate::storage::TrackedConnection,
-    project_key: &str,
-) -> DbResult<Option<String>> {
-    let key = uri::canonical_project(project_key);
-    let mut rows = conn
-        .query(
-            "SELECT id FROM projects WHERE key = ?1 LIMIT 1",
-            params![key.as_str()],
-        )
-        .await?;
-    rows.next().await?.map(|row| row.text(0)).transpose()
 }
 
 /// The slugs one owner holds, for a refusal that shows what the searched scope

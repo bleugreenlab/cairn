@@ -893,7 +893,6 @@ impl Ceremony<'_> {
             challenge_id: &challenge_id,
             intent_digest: &digest,
             enrollment_id: self.enrollment_id,
-            requires_phone_proof_algorithm: issued.records_proof_algorithms,
         };
         let claims = match self
             .client

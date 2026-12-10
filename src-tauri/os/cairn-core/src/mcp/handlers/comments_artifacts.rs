@@ -3,7 +3,7 @@
 //! Handles: add_comment, and artifact writes/patches submitted through the
 //! `write` verb (the replacement for the deleted dynamic `return` tool).
 
-use crate::mcp::text_replacement::{FieldNoun, FieldSearch, FieldsEdited, TextReplacement};
+use crate::mcp::text_replacement::{ChosenField, FieldNoun, FieldSearch, TextReplacement};
 use crate::mcp::types::McpCallbackRequest;
 use crate::models::ConfirmPolicy;
 use crate::orchestrator::inference_generate::profile as inference_profile;
@@ -527,14 +527,6 @@ pub async fn preview_artifact_change(
     )
 }
 
-/// What [`write_artifact_change`] stored: its reply, the version it wrote, and
-/// a create-pr sync deferred past the caller's store lock.
-pub struct ArtifactWritten {
-    pub summary: String,
-    pub version: i32,
-    pub deferred_pr_sync: Option<crate::pr_data::actions::DeferredPrSync>,
-}
-
 /// Store (or patch) a node/task artifact submitted through the `write` verb.
 ///
 /// ## Lifecycle design
@@ -554,14 +546,13 @@ pub struct ArtifactWritten {
 /// not run here: the stored version comes back as a [`DeferredPrSync`] for the
 /// write to complete after it releases the lock.
 ///
-/// `pr_gate` is what the caller's own live read through
-/// [`crate::pr_data::actions::ensure_pr_artifact_writable`] established for
-/// this write (the `write` dispatch reads it, before its commit barrier, for a
-/// write addressed to `create-pr`). Without it a create-pr write outside the
-/// store lock reads GitHub here, so a write that only resolves to create-pr
-/// (the generic `/artifact` alias) is held to the same live read before its
-/// prose is synced. When GitHub could not be reached the version is stored and
-/// its publication held ([`crate::pr_data::actions::forge_wait`]).
+/// `pr_gate_read_live` says the caller already read GitHub live through
+/// [`crate::pr_data::actions::ensure_pr_artifact_writable`] for this write
+/// (the `write` dispatch does, before its commit barrier, for a write addressed
+/// to `create-pr`). Otherwise a create-pr write outside the store lock reads
+/// GitHub here, so a write that only resolves to create-pr (the generic
+/// `/artifact` alias) is held to the same live read before its prose is
+/// synced.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_artifact_change(
     orch: &Orchestrator,
@@ -575,8 +566,8 @@ pub async fn write_artifact_change(
     payload: &serde_json::Value,
     is_patch: bool,
     defer_pr_sync: bool,
-    pr_gate: Option<&crate::pr_data::actions::PrGate>,
-) -> Result<ArtifactWritten, String> {
+    pr_gate_read_live: bool,
+) -> Result<(String, Option<crate::pr_data::actions::DeferredPrSync>), String> {
     let services = &orch.services;
     refuse_thread_session_artifact(number, exec_seq, node_name, task_name, artifact_name)?;
     // Resolve the project's owning database (a team project's jobs/artifacts live
@@ -682,24 +673,18 @@ pub async fn write_artifact_change(
     // terminal never triggers it. The reserved `action:` merge/close/refresh paths
     // return earlier and never reach here.
     let is_create_pr_write = is_create_pr_identity(artifact_name, &output_name, &artifact_type);
-    let mut forge_unreachable = None;
     if is_create_pr_write {
         // GitHub is read once per write: here, unless the caller already read
         // it or the write holds the store lock (where no network call may run,
         // and the deferred sync reads it after the lock is released). The
         // recorded seal is checked either way, at no network cost.
-        let gate = crate::pr_data::actions::ensure_pr_artifact_writable(
+        crate::pr_data::actions::ensure_pr_artifact_writable(
             orch,
             &job_id,
-            !defer_pr_sync && pr_gate.is_none(),
+            !defer_pr_sync && !pr_gate_read_live,
             crate::pr_data::actions::GatedAct::NewVersion,
         )
         .await?;
-        if let Some(crate::pr_data::actions::PrGate::Unreachable(unreachable)) =
-            pr_gate.cloned().or(Some(gate))
-        {
-            forge_unreachable = Some(unreachable);
-        }
         let job = crate::jobs::queries::get_job(&db, &job_id)
             .await
             .map_err(|e| {
@@ -724,14 +709,6 @@ pub async fn write_artifact_change(
 
     let data_json = serde_json::to_string(&effective_payload)
         .map_err(|e| format!("Failed to serialize artifact: {e}"))?;
-    // An auto-confirmed handoff of the terminal artifact is its confirmation:
-    // on a report-ending recipe it resolves the issue done. Only a fresh create
-    // is a handoff; a living document or an undeclared name never is.
-    let report_handoff = confirmed
-        && !is_patch
-        && contract.addressed == AddressedArtifact::Terminal
-        && matches!(policy, ConfirmPolicy::Auto);
-    let written_by_job_id = writing_agent_job(orch, request).await;
     let stored = store_artifact(
         orch,
         &job_id,
@@ -739,8 +716,6 @@ pub async fn write_artifact_change(
         &output_name,
         data_json,
         confirmed,
-        report_handoff,
-        written_by_job_id.as_deref(),
     )
     .await?;
     if let Some((_, binding)) = &profile_render {
@@ -761,26 +736,13 @@ pub async fn write_artifact_change(
     }
 
     let mut deferred_pr_sync = None;
-    let mut held_publication = None;
     let synced_pr_metadata = if let Some((title, body)) = create_pr_artifact_details(
         &effective_payload,
         artifact_name,
         stored.output_name.as_deref(),
         &stored.artifact_type,
     ) {
-        if let Some(unreachable) = &forge_unreachable {
-            held_publication = Some(
-                crate::pr_data::actions::forge_wait::hold_prose_for_job(
-                    orch,
-                    &job_id,
-                    &stored.artifact_id,
-                    stored.version,
-                    unreachable,
-                )
-                .await?,
-            );
-            false
-        } else if defer_pr_sync {
+        if defer_pr_sync {
             deferred_pr_sync = Some(crate::pr_data::actions::DeferredPrSync {
                 job_id: job_id.clone(),
                 output_name: stored
@@ -792,50 +754,13 @@ pub async fn write_artifact_change(
             });
             false
         } else {
-            match crate::pr_data::actions::sync_create_pr_artifact_for_job(
+            crate::pr_data::actions::sync_create_pr_artifact_for_job(
                 orch,
                 &job_id,
                 &title,
                 body.as_deref(),
             )
-            .await
-            {
-                Ok(synced) => {
-                    // This version reached GitHub: an older held one is moot.
-                    if synced {
-                        crate::pr_data::actions::forge_wait::clear_prose_hold_through(
-                            orch,
-                            &job_id,
-                            stored.version,
-                        )
-                        .await;
-                    }
-                    synced
-                }
-                // GitHub answered the gate but not the push or the edit: the
-                // version is stored either way, so it is held like one written
-                // while GitHub was unreachable from the start.
-                Err(error) => {
-                    match crate::github::reachability::ForgeUnreachable::from_command_failure(
-                        &error,
-                    ) {
-                        Some(unreachable) => {
-                            held_publication = Some(
-                                crate::pr_data::actions::forge_wait::hold_prose_for_job(
-                                    orch,
-                                    &job_id,
-                                    &stored.artifact_id,
-                                    stored.version,
-                                    &unreachable,
-                                )
-                                .await?,
-                            );
-                            false
-                        }
-                        None => return Err(error),
-                    }
-                }
-            }
+            .await?
         }
     } else {
         false
@@ -1027,18 +952,15 @@ pub async fn write_artifact_change(
         },
         if deferred_pr_sync.is_some() {
             format!(" — {}", crate::pr_data::actions::DEFERRED_PR_SYNC_PENDING)
-        } else if let Some(held) = &held_publication {
-            format!("\n{held}")
         } else {
             String::new()
         },
         terminal_handoff_suffix(should_arm_terminal_interrupt)
     );
-    Ok(ArtifactWritten {
-        summary: cairn_common::adjustment::with_summary(summary, &adjustments),
-        version: stored.version,
+    Ok((
+        cairn_common::adjustment::with_summary(summary, &adjustments),
         deferred_pr_sync,
-    })
+    ))
 }
 
 /// Server-side capture of a schema-constrained ephemeral call's NATIVE
@@ -1109,17 +1031,7 @@ pub(crate) async fn capture_call_structured_output(
         .map_err(|e| format!("Failed to serialize captured structured output: {e}"))?;
 
     // A call has no review gate, so its captured artifact auto-confirms.
-    let stored = store_artifact(
-        orch,
-        &job_id,
-        &output_name,
-        &output_name,
-        data_json,
-        true,
-        false,
-        Some(&job_id),
-    )
-    .await?;
+    let stored = store_artifact(orch, &job_id, &output_name, &output_name, data_json, true).await?;
 
     let artifact = crate::models::Artifact {
         id: stored.artifact_id.clone(),
@@ -1455,7 +1367,7 @@ fn apply_artifact_text_replacement(
 
     reject_mixed_artifact_text_patch_keys(patch_obj)?;
 
-    let edits = match patch_obj.get("field") {
+    let (field, updated) = match patch_obj.get("field") {
         Some(field) => {
             let field = field.as_str().ok_or_else(|| {
                 "Artifact text replacement field selector must be a string".to_string()
@@ -1466,21 +1378,15 @@ fn apply_artifact_text_replacement(
                 .ok_or_else(|| {
                     format!("Artifact text replacement field `{field}` is missing or not a string")
                 })?;
-            vec![(field.to_string(), edit.apply(current)?)]
+            (field.to_string(), edit.apply(current)?)
         }
         None => {
-            let edited = choose_artifact_text_fields(&base_obj, edit)?;
-            adjustments.extend(edited.adjustment);
-            edited
-                .fields
-                .into_iter()
-                .map(|field| (field.name, field.replaced))
-                .collect()
+            let chosen = choose_artifact_text_field(&base_obj, edit)?;
+            adjustments.extend(chosen.adjustment);
+            (chosen.name, chosen.replaced)
         }
     };
-    for (field, updated) in edits {
-        base_obj.insert(field, serde_json::Value::String(updated));
-    }
+    base_obj.insert(field, serde_json::Value::String(updated));
     Ok(serde_json::Value::Object(base_obj))
 }
 
@@ -1503,15 +1409,14 @@ fn reject_mixed_artifact_text_patch_keys(
     }
 }
 
-/// Apply a text replacement that names no `field` to the artifact fields it
-/// means, among its top-level string fields. The prose field (`content`, else
-/// `body`) is the default and takes the edit whenever it contains old_string;
-/// otherwise the one other string field that does, or under `replace_all`
-/// every one that does.
-fn choose_artifact_text_fields(
+/// Apply a text replacement that names no `field` to the artifact's one field
+/// it can mean, among its top-level string fields. The prose field (`content`,
+/// else `body`) is the default and takes the edit whenever it contains
+/// old_string; otherwise the one other string field that does.
+fn choose_artifact_text_field(
     base_obj: &serde_json::Map<String, serde_json::Value>,
     edit: TextReplacement<'_>,
-) -> Result<FieldsEdited, String> {
+) -> Result<ChosenField, String> {
     let text = |name: &str| base_obj.get(name).and_then(|value| value.as_str());
     let default = ["content", "body"]
         .into_iter()
@@ -1533,7 +1438,7 @@ fn choose_artifact_text_fields(
                 .to_string(),
         );
     }
-    edit.apply_where_found(&FieldSearch {
+    edit.apply_to_one_of(&FieldSearch {
         noun: FieldNoun::Field,
         owner: "this artifact",
         default,
@@ -1644,24 +1549,6 @@ async fn resolve_terminal_artifact_name(orch: &Orchestrator, job_id: &str) -> Op
         .and_then(|info| info.artifact_name)
 }
 
-/// The job whose authenticated agent run made this request, or `None` when no
-/// agent run did. A desktop operator's request carries no run, and a caller
-/// that speaks for no run names none. The CLI's `_cairn_origin` stamp is not
-/// consulted: an agent's own shell runs the CLI under its run, and that write
-/// is still the agent's, so the review push must leave it out.
-async fn writing_agent_job(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<String> {
-    if request.speaks_for_no_run() {
-        return None;
-    }
-    super::run_context::authenticated_agent(&orch.db, request)
-        .await
-        .ok()
-        .map(|agent| agent.job_id)
-}
-
-/// Store the next version of `(job_id, output_name)`. `written_by_job_id` is
-/// the agent job whose run wrote it (see [`writing_agent_job`]), or `None`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn store_artifact(
     orch: &Orchestrator,
     job_id: &str,
@@ -1669,24 +1556,20 @@ pub(crate) async fn store_artifact(
     output_name: &str,
     data_json: String,
     confirmed: bool,
-    report_handoff: bool,
-    written_by_job_id: Option<&str>,
 ) -> Result<StoredArtifact, String> {
     let job_id = job_id.to_string();
     let artifact_type = artifact_type.to_string();
     let output_name = output_name.to_string();
-    let written_by_job_id = written_by_job_id.map(str::to_string);
     let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id).await?;
     let written_at_commit = crate::artifacts::written_at_commit(orch, &db, &job_id).await;
     db.write(|conn| {
         let written_at_commit = written_at_commit.clone();
-        let written_by_job_id = written_by_job_id.clone();
         let job_id = job_id.clone();
         let data_json = data_json.clone();
         let artifact_type = artifact_type.clone();
         let output_name = output_name.clone();
         Box::pin(async move {
-            let stored = insert_next_artifact_version(
+            insert_next_artifact_version(
                 conn,
                 &job_id,
                 &artifact_type,
@@ -1694,18 +1577,8 @@ pub(crate) async fn store_artifact(
                 &data_json,
                 confirmed,
                 written_at_commit.as_deref(),
-                written_by_job_id.as_deref(),
             )
-            .await?;
-            if report_handoff {
-                crate::execution::report_resolution::note_confirmed_conn(
-                    conn,
-                    &stored.artifact_id,
-                    crate::execution::report_resolution::DoneVia::Handoff,
-                )
-                .await?;
-            }
-            Ok(stored)
+            .await
         })
     })
     .await
@@ -1751,7 +1624,6 @@ pub(crate) async fn append_restored_artifact_versions(
                             json,
                             *confirmed,
                             written_at_commit.as_deref(),
-                            None,
                         )
                         .await?,
                     );
@@ -1788,7 +1660,6 @@ pub(crate) async fn append_restored_artifact_versions(
 /// never bumps name B's version and links its parent only within its own chain.
 /// A node that only ever writes one name increments exactly as a per-job chain
 /// did.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_next_artifact_version(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -1797,7 +1668,6 @@ pub(crate) async fn insert_next_artifact_version(
     data_json: &str,
     confirmed: bool,
     written_at_commit: Option<&str>,
-    written_by_job_id: Option<&str>,
 ) -> Result<StoredArtifact, DbError> {
     let mut rows = conn
         .query(
@@ -1828,10 +1698,9 @@ pub(crate) async fn insert_next_artifact_version(
         "
         INSERT INTO artifacts (
             id, job_id, artifact_type, schema_version, data, version,
-            parent_version_id, output_name, confirmed, created_at, updated_at, written_at_commit,
-            written_by_job_id
+            parent_version_id, output_name, confirmed, created_at, updated_at, written_at_commit
         )
-        VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?11)
+        VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)
         ",
         params![
             artifact_id.as_str(),
@@ -1843,23 +1712,12 @@ pub(crate) async fn insert_next_artifact_version(
             output_name,
             if confirmed { 1 } else { 0 },
             now,
-            written_at_commit,
-            written_by_job_id
+            written_at_commit
         ],
     )
     .await?;
     let _ = cairn_db::stored_status::notifications::artifact_version_written(conn, &artifact_id)
         .await?;
-    if let Some(writer) = written_by_job_id {
-        crate::execution::artifact_reads::record_read_conn(
-            conn,
-            writer,
-            job_id,
-            Some(output_name),
-            version.into(),
-        )
-        .await?;
-    }
 
     Ok(StoredArtifact {
         artifact_id,
@@ -2413,36 +2271,19 @@ mod capture_tests {
         .unwrap();
 
         // A producer without a branch still writes, with explicit unknown provenance.
-        let branchless = super::store_artifact(
-            &orch,
-            "j-call",
-            "notes",
-            "notes",
-            "{}".into(),
-            true,
-            false,
-            None,
-        )
-        .await
-        .unwrap();
+        let branchless =
+            super::store_artifact(&orch, "j-call", "notes", "notes", "{}".into(), true)
+                .await
+                .unwrap();
         db.execute(
             "UPDATE jobs SET branch = 'producer' WHERE id = 'j-call'",
             (),
         )
         .await
         .unwrap();
-        let v1 = super::store_artifact(
-            &orch,
-            "j-call",
-            "plan",
-            "plan",
-            "{}".into(),
-            false,
-            false,
-            None,
-        )
-        .await
-        .unwrap();
+        let v1 = super::store_artifact(&orch, "j-call", "plan", "plan", "{}".into(), false)
+            .await
+            .unwrap();
         db.execute(
             "UPDATE jobs SET uri_segment = 'builder', node_name = 'builder' WHERE id = 'j-call'",
             (),
@@ -2458,18 +2299,9 @@ mod capture_tests {
             false,
         ).await.unwrap();
         crate::jj::set_bookmark_at(&jj, &store, "producer", &checkout_head).unwrap();
-        let v2 = super::store_artifact(
-            &orch,
-            "j-call",
-            "plan",
-            "plan",
-            "{}".into(),
-            false,
-            false,
-            None,
-        )
-        .await
-        .unwrap();
+        let v2 = super::store_artifact(&orch, "j-call", "plan", "plan", "{}".into(), false)
+            .await
+            .unwrap();
         assert_eq!(
             v2.parent_version_id.as_deref(),
             Some(v1.artifact_id.as_str())
@@ -2522,18 +2354,9 @@ mod capture_tests {
         db.execute("UPDATE jobs SET branch = 'missing' WHERE id = 'j-call'", ())
             .await
             .unwrap();
-        let unknown = super::store_artifact(
-            &orch,
-            "j-call",
-            "plan",
-            "plan",
-            "{}".into(),
-            false,
-            false,
-            None,
-        )
-        .await
-        .unwrap();
+        let unknown = super::store_artifact(&orch, "j-call", "plan", "plan", "{}".into(), false)
+            .await
+            .unwrap();
         assert_eq!(unknown.version, 4);
         let commit = db
             .query_opt_text(

@@ -6,7 +6,6 @@
 
 use crate::config::project_settings::{CheckCommand, CheckResourceClass};
 use crate::execution::checks::{PlannedCheckBatchItem, PlannedCheckBatchRequest};
-use crate::execution::selection::MemoryClass;
 use crate::fleet::{
     CellPriority, CellRequest, CommandResourceIdentity, MutationPolicy, PureVerdictBatchItem,
 };
@@ -17,58 +16,14 @@ use sha2::{Digest, Sha256};
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum CheckResourceIdentityInput {
-    Configured {
-        name: String,
-        check: CheckCommand,
-        /// Which of the check's profiles this run is placed by. Applied to
-        /// the identity here, never hashed into its key.
-        #[serde(default)]
-        memory_class: MemoryClass,
-    },
-    Checkpoint {
-        name: String,
-        command: String,
-    },
-}
-
-/// The runner's hint of the class its run was placed as. Informational: the
-/// runner reports the class it actually compiled in its result, and that, not
-/// this, decides which profile the run teaches.
-pub(crate) const CHECK_MEMORY_CLASS_ENV: &str = "CAIRN_CHECK_MEMORY_CLASS";
-
-/// The placement-class hint for an item, when its check declares the split.
-fn memory_class_hint(input: &CheckResourceIdentityInput) -> Option<(String, String)> {
-    match input {
-        CheckResourceIdentityInput::Configured {
-            check,
-            memory_class,
-            ..
-        } if check.narrow_memory_class.is_some() => Some((
-            CHECK_MEMORY_CLASS_ENV.to_string(),
-            memory_class.as_str().to_string(),
-        )),
-        _ => None,
-    }
+    Configured { name: String, check: CheckCommand },
+    Checkpoint { name: String, command: String },
 }
 
 fn resource_identity(input: &CheckResourceIdentityInput) -> CommandResourceIdentity {
     let (key, name) = match input {
-        CheckResourceIdentityInput::Configured {
-            name,
-            check,
-            memory_class,
-        } => {
-            let identity = CommandResourceIdentity {
-                version: cairn_common::executor_protocol::COMMAND_RESOURCE_IDENTITY_VERSION,
-                key: configured_check_resource_key(name, check),
-                // The check's name outlives any one configuration of it, so
-                // the runner learns the suite's largest process under it.
-                suite: Some(name.clone()).filter(|name| !name.is_empty()),
-            };
-            return match memory_class {
-                MemoryClass::Heavy => identity,
-                MemoryClass::Narrow => crate::fleet::narrow_identity(&identity),
-            };
+        CheckResourceIdentityInput::Configured { name, check } => {
+            (configured_check_resource_key(name, check), name)
         }
         CheckResourceIdentityInput::Checkpoint { name, command } => {
             let mut hasher = Sha256::new();
@@ -81,6 +36,8 @@ fn resource_identity(input: &CheckResourceIdentityInput) -> CommandResourceIdent
     CommandResourceIdentity {
         version: cairn_common::executor_protocol::COMMAND_RESOURCE_IDENTITY_VERSION,
         key,
+        // The check's name outlives any one configuration of it, so the
+        // runner learns the suite's largest process under it.
         suite: Some(name.clone()).filter(|name| !name.is_empty()),
     }
 }
@@ -90,7 +47,6 @@ pub(crate) fn check_resource_identity(name: &str, check: &CheckCommand) -> Comma
     resource_identity(&CheckResourceIdentityInput::Configured {
         name: name.to_string(),
         check: check.clone(),
-        memory_class: MemoryClass::Heavy,
     })
 }
 
@@ -189,17 +145,6 @@ pub(crate) fn build_check_batch_wire(
     verdict_platforms: Vec<String>,
     avoided_executor_ids: Vec<String>,
 ) -> CheckBatchWire {
-    let sealed = batch
-        .items
-        .first()
-        .and_then(|item| item.sealed_workspace_check.as_ref());
-    assert!(
-        batch
-            .items
-            .iter()
-            .all(|item| item.sealed_workspace_check.as_ref() == sealed),
-        "one batch cannot mix sealed configurations"
-    );
     let timeout_ms = batch
         .items
         .iter()
@@ -238,10 +183,6 @@ pub(crate) fn build_check_batch_wire(
         placement_mobility: batch_placement_mobility(&batch.mutation_policy),
         verdict_platforms,
         avoided_executor_ids: avoided_executor_ids.clone(),
-        sealed_workspace_check: batch
-            .items
-            .first()
-            .and_then(|item| item.sealed_workspace_check.clone()),
         project_requirements: Default::default(),
         command_resource_identity: None,
         resource_reservation: declared_batch_reservation(&batch.items),
@@ -252,7 +193,6 @@ pub(crate) fn build_check_batch_wire(
         // A cadence check's items run in the batch's own mode and carry no
         // per-item override, so they need nothing an older executor lacks.
         required_peer_features: Vec::new(),
-        fenced_spawn: false,
     });
     let items = batch
         .items
@@ -269,20 +209,7 @@ pub(crate) fn build_check_batch_wire(
                 execution: ProcessBatchExecution::Direct,
                 program: "bash".into(),
                 args: vec!["-c".into(), item.command.clone()],
-                env: {
-                    let mut env = item.env.clone();
-                    if let Some(sealed) = &item.sealed_workspace_check {
-                        env.retain(|(key, _)| {
-                            key != crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV
-                        });
-                        env.push((
-                            crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV.into(),
-                            sealed.runner_inputs.clone(),
-                        ));
-                    }
-                    env.extend(memory_class_hint(&item.resource_identity));
-                    env
-                },
+                env: item.env.clone(),
                 stdin: None,
                 timeout_ms: item.timeout_ms,
                 // Set by the fleet when it shapes the batch, per cadence.
@@ -331,11 +258,7 @@ pub(crate) fn build_review_check_request(input: ReviewCheckWireInput) -> CellReq
         command: input.command,
         owner: input.owner,
         cwd: String::new(),
-        env: input
-            .env
-            .into_iter()
-            .chain(memory_class_hint(&input.resource_identity))
-            .collect(),
+        env: input.env,
         priority: input.priority,
         wait_horizon_unix_ms,
         waiting_since_unix_ms: unix_time_ms(),
@@ -351,7 +274,6 @@ pub(crate) fn build_review_check_request(input: ReviewCheckWireInput) -> CellReq
         // reservation, so no avoid set has been computed for it. Claiming one
         // here would be inventing a placement constraint from nothing.
         avoided_executor_ids: Vec::new(),
-        sealed_workspace_check: None,
         project_requirements: Default::default(),
         command_resource_identity: Some(resource_identity(&input.resource_identity)),
         resource_reservation: declared_check_reservation(input.resource_class),
@@ -360,7 +282,6 @@ pub(crate) fn build_review_check_request(input: ReviewCheckWireInput) -> CellReq
         home_affinity: None,
         publication: None,
         required_peer_features: Vec::new(),
-        fenced_spawn: false,
     })
 }
 

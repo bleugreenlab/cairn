@@ -1,6 +1,6 @@
 //! `build_*` URI constructors and the `CairnResource::to_uri` serializer.
 
-use super::types::{AttachmentRef, AttachmentScopeRef, CairnResource, ThreadHome, PROJECT_SCOPE};
+use super::types::{AttachmentRef, AttachmentScopeRef, CairnResource, PROJECT_SCOPE};
 
 pub fn canonical_project(project: impl AsRef<str>) -> String {
     project.as_ref().to_lowercase()
@@ -144,7 +144,7 @@ fn attachment_scope_prefix(project: &str, scope: &AttachmentScopeRef) -> String 
     let base = build_project_uri(project);
     match scope {
         AttachmentScopeRef::Issue(number) => format!("{base}/{number}"),
-        AttachmentScopeRef::Thread(home) => build_thread_uri(project, home),
+        AttachmentScopeRef::Thread(name) => format!("{base}/{name}"),
         AttachmentScopeRef::Project => base,
     }
 }
@@ -231,8 +231,8 @@ pub fn build_project_threads_uri(project: &str) -> String {
     format!("{}/threads", build_project_uri(project))
 }
 
-pub fn build_thread_uri(project: &str, home: &ThreadHome) -> String {
-    format!("{}/{}", build_project_uri(project), home.path())
+pub fn build_thread_uri(project: &str, name: &str) -> String {
+    format!("{}/{}", build_project_uri(project), name)
 }
 
 /// The canonical home URI for a sub-agent task a thread's session spawned.
@@ -241,17 +241,12 @@ pub fn build_thread_uri(project: &str, home: &ThreadHome) -> String {
 /// the task hangs beneath its parent as `/task/{segment}`, on the thread address
 /// rather than an issue coordinate. This is the form the thread read surface
 /// already resolves, by the task's `parent_job_id` and `uri_segment`.
-pub fn build_thread_task_uri(project: &str, home: &ThreadHome, task_segment: &str) -> String {
-    format!("{}/task/{}", build_thread_uri(project, home), task_segment)
+pub fn build_thread_task_uri(project: &str, name: &str, task_segment: &str) -> String {
+    format!("{}/task/{}", build_thread_uri(project, name), task_segment)
 }
 
-/// A top-level thread's child-thread collection: `{thread}/threads`.
-pub fn build_thread_children_uri(project: &str, home: &ThreadHome) -> String {
-    format!("{}/threads", build_thread_uri(project, home))
-}
-
-pub fn build_thread_queue_uri(project: &str, home: &ThreadHome) -> String {
-    format!("{}/queue", build_thread_uri(project, home))
+pub fn build_thread_queue_uri(project: &str, name: &str) -> String {
+    format!("{}/queue", build_thread_uri(project, name))
 }
 
 pub fn build_project_issues_uri(project: &str) -> String {
@@ -388,22 +383,6 @@ fn build_issue_changed_uri(project: &str, number: i32) -> String {
     format!("{}/changed", build_issue_uri(project, number))
 }
 
-pub fn build_issue_preview_uri(project: &str, number: i32) -> String {
-    format!("{}/preview", build_issue_uri(project, number))
-}
-
-pub fn build_project_previews_uri(project: &str) -> String {
-    format!("{}/previews", build_project_uri(project))
-}
-
-pub fn build_project_metrics_uri(project: &str) -> String {
-    format!("{}/metrics", build_project_uri(project))
-}
-
-pub fn build_project_metric_uri(project: &str, name: &str) -> String {
-    format!("{}/{name}", build_project_metrics_uri(project))
-}
-
 pub fn build_issue_executions_uri(project: &str, number: i32) -> String {
     format!("{}/executions", build_issue_uri(project, number))
 }
@@ -422,13 +401,12 @@ pub fn build_issue_execution_uri(project: &str, number: i32, exec_seq: i32) -> S
 /// session job has neither an issue nor an execution, yet it owns the same
 /// job-scoped resource families a node does — todos, tasks, terminals, wakes,
 /// artifacts. Those families therefore carry the reserved `(0, 0, thread-name)`
-/// coordinate, which [`NodeAddress::new`] is the one place that recognizes and
-/// reads as the thread's [`ThreadHome`].
+/// coordinate, which [`NodeAddress::new`] is the one place that recognizes.
 ///
 /// The sentinel is safe because it is unspellable: every numeric segment of a
 /// parsed node URI goes through `parse_positive_i32`, so no URI a caller can
 /// write ever produces `(0, 0)`. `thread_coordinate_is_unspellable` pins that.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeAddress<'a> {
     Node {
         number: i32,
@@ -436,7 +414,7 @@ pub enum NodeAddress<'a> {
         node_id: &'a str,
     },
     Thread {
-        home: ThreadHome,
+        name: &'a str,
     },
 }
 
@@ -449,12 +427,7 @@ impl<'a> NodeAddress<'a> {
     /// rather than leaking `cairn://p/PROJECT/0/0/thread-name/...`.
     pub fn new(number: i32, exec_seq: i32, node_id: &'a str) -> Self {
         if number == 0 && exec_seq == 0 {
-            // A malformed coordinate stays an unresolvable home of its own
-            // text, never the parent its prefix names.
-            return Self::Thread {
-                home: ThreadHome::from_session_coordinate(node_id)
-                    .unwrap_or_else(|| ThreadHome::top(node_id)),
-            };
+            return Self::Thread { name: node_id };
         }
         Self::Node {
             number,
@@ -476,7 +449,7 @@ impl<'a> NodeAddress<'a> {
                 exec_seq,
                 node_id
             ),
-            Self::Thread { home } => build_thread_uri(project, home),
+            Self::Thread { name } => build_thread_uri(project, name),
         }
     }
 }
@@ -599,14 +572,6 @@ pub fn build_node_artifact_uri_named(
 
 fn build_node_diff_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
     build_node_subresource_uri(project, number, exec_seq, node_id, "diff")
-}
-
-pub fn build_node_preview_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
-    build_node_subresource_uri(project, number, exec_seq, node_id, "preview")
-}
-
-pub fn build_node_metrics_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
-    build_node_subresource_uri(project, number, exec_seq, node_id, "metrics")
 }
 
 pub fn build_node_terminal_uri(
@@ -1242,29 +1207,24 @@ pub fn build_project_publication_leg_log_uri(
 }
 
 /// The services a thread owns (`cairn://p/{project}/{thread}/services`).
-pub fn build_thread_services_uri(project: &str, home: &ThreadHome) -> String {
-    format!("{}/services", build_thread_uri(project, home))
-}
-
-/// The metrics a thread owns, a filtered view of the project's collection.
-pub fn build_thread_metrics_uri(project: &str, home: &ThreadHome) -> String {
-    format!("{}/metrics", build_thread_uri(project, home))
+pub fn build_thread_services_uri(project: &str, thread: &str) -> String {
+    format!("{}/services", build_thread_uri(project, thread))
 }
 
 /// One thread-owned service, and the home its runs act under.
-pub fn build_thread_service_uri(project: &str, home: &ThreadHome, service: &str) -> String {
-    format!("{}/{service}", build_thread_services_uri(project, home))
+pub fn build_thread_service_uri(project: &str, thread: &str, service: &str) -> String {
+    format!("{}/{service}", build_thread_services_uri(project, thread))
 }
 
-pub fn build_thread_service_status_uri(project: &str, home: &ThreadHome, service: &str) -> String {
+pub fn build_thread_service_status_uri(project: &str, thread: &str, service: &str) -> String {
     format!(
         "{}/status",
-        build_thread_service_uri(project, home, service)
+        build_thread_service_uri(project, thread, service)
     )
 }
 
-pub fn build_thread_service_log_uri(project: &str, home: &ThreadHome, service: &str) -> String {
-    format!("{}/log", build_thread_service_uri(project, home, service))
+pub fn build_thread_service_log_uri(project: &str, thread: &str, service: &str) -> String {
+    format!("{}/log", build_thread_service_uri(project, thread, service))
 }
 
 pub fn build_routes_uri() -> String {
@@ -1457,56 +1417,54 @@ impl CairnResource {
             Self::ProjectThreads { project } => build_project_threads_uri(project),
             Self::Thread {
                 project,
-                home,
+                name,
                 path,
             } => {
-                let mut uri = build_thread_uri(project, home);
+                let mut uri = build_thread_uri(project, name);
                 for segment in path {
                     uri.push('/');
                     uri.push_str(segment);
                 }
                 uri
             }
-            Self::ThreadChildren { project, home } => build_thread_children_uri(project, home),
-            Self::ThreadQueue { project, home } => build_thread_queue_uri(project, home),
-            Self::ThreadDb { project, home } => {
-                format!("{}/db", build_thread_uri(project, home))
+            Self::ThreadQueue { project, thread } => build_thread_queue_uri(project, thread),
+            Self::ThreadDb { project, name } => {
+                format!("{}/db", build_thread_uri(project, name))
             }
-            Self::ThreadDbSchema { project, home } => {
-                format!("{}/db/schema", build_thread_uri(project, home))
+            Self::ThreadDbSchema { project, name } => {
+                format!("{}/db/schema", build_thread_uri(project, name))
             }
             Self::ThreadDbTable {
                 project,
-                home,
+                name,
                 table,
-            } => build_db_table_uri(&format!("{}/db", build_thread_uri(project, home)), table),
+            } => build_db_table_uri(&format!("{}/db", build_thread_uri(project, name)), table),
             Self::ThreadDbRow {
                 project,
-                home,
+                name,
                 table,
                 pk,
             } => build_db_row_uri(
-                &format!("{}/db", build_thread_uri(project, home)),
+                &format!("{}/db", build_thread_uri(project, name)),
                 table,
                 pk,
             ),
-            Self::ThreadServices { project, home } => build_thread_services_uri(project, home),
-            Self::ThreadMetrics { project, home } => build_thread_metrics_uri(project, home),
+            Self::ThreadServices { project, name } => build_thread_services_uri(project, name),
             Self::ThreadService {
                 project,
-                home,
+                name,
                 service,
-            } => build_thread_service_uri(project, home, service),
+            } => build_thread_service_uri(project, name, service),
             Self::ThreadServiceStatus {
                 project,
-                home,
+                name,
                 service,
-            } => build_thread_service_status_uri(project, home, service),
+            } => build_thread_service_status_uri(project, name, service),
             Self::ThreadServiceLog {
                 project,
-                home,
+                name,
                 service,
-            } => build_thread_service_log_uri(project, home, service),
+            } => build_thread_service_log_uri(project, name, service),
             Self::Node {
                 project,
                 number,
@@ -1881,22 +1839,6 @@ impl CairnResource {
                 exec_seq,
                 node_id,
             } => build_node_subresource_uri(project, *number, *exec_seq, node_id, "rebase"),
-            Self::NodePreview {
-                project,
-                number,
-                exec_seq,
-                node_id,
-            } => build_node_preview_uri(project, *number, *exec_seq, node_id),
-            Self::IssuePreview { project, number } => build_issue_preview_uri(project, *number),
-            Self::ProjectPreviews { project } => build_project_previews_uri(project),
-            Self::ProjectMetrics { project } => build_project_metrics_uri(project),
-            Self::ProjectMetric { project, name } => build_project_metric_uri(project, name),
-            Self::NodeMetrics {
-                project,
-                number,
-                exec_seq,
-                node_id,
-            } => build_node_metrics_uri(project, *number, *exec_seq, node_id),
             Self::ProjectTerminal { project, slug } => build_project_terminal_uri(project, slug),
             Self::ProjectBrowser { project, slug } => build_project_browser_uri(project, slug),
             Self::ProjectBrowserNetworkRequest {
@@ -2148,16 +2090,4 @@ impl CairnResource {
             Self::ProjectSettings { project } => build_project_settings_uri(project),
         }
     }
-}
-
-/// Build a transcript event under a job home, using the same grammar as readers.
-pub fn build_transcript_event_uri(home: &str, run_seq: i32, event_seq: i32) -> Option<String> {
-    let home = crate::delegate_thread_descendant(crate::parse_uri(home)?).ok()?;
-    match &home {
-        CairnResource::Node { .. } | CairnResource::Task { .. } => {}
-        CairnResource::Thread { path, .. } if path.is_empty() => {}
-        _ => return None,
-    }
-    crate::parse_transcript_event_uri(&format!("{}/chat/{run_seq}/{event_seq}", home.to_uri()))
-        .map(|event| event.to_uri())
 }

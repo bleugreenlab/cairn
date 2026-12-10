@@ -378,6 +378,8 @@ pub enum RunStage {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Retrying {
+    pub attempt: i64,
+    pub of: i64,
     /// The engine its newer draft runs, once it wrote one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
@@ -678,21 +680,16 @@ pub(crate) fn project(run: &RunRow, facts: &Facts) -> (RunStage, Option<String>)
         let newer_draft = generation
             .draft_written_at
             .is_some_and(|at| at > verification.started_at);
-        let reason = if verification.infrastructure_failure() {
-            format!(
-                "{} for a reason outside the profile, so the same draft is verified again",
-                attempt_failed(&verification.stage)
-            )
-        } else {
-            attempt_failed(&verification.stage)
-        };
+        let retrying = (generation.attempts < generate::LAST_ATTEMPT).then(|| Retrying {
+            attempt: generation.attempts + 1,
+            of: generate::LAST_ATTEMPT,
+            engine: facts.draft_engine.clone().filter(|_| newer_draft),
+        });
         return (
             RunStage::Failed {
-                reason,
+                reason: attempt_failed(&verification.stage),
                 engine_error: last_line(verification.reason.as_deref()),
-                retrying: Some(Retrying {
-                    engine: facts.draft_engine.clone().filter(|_| newer_draft),
-                }),
+                retrying,
             },
             None,
         );
@@ -1037,12 +1034,10 @@ async fn begin(
 }
 
 /// Cancel run `id` for `by`: its generation's agent is stopped and the
-/// generation ends cancelled, a verification it started that is still running
-/// is cancelled (its deployment unloaded and its pool freed), a request still
-/// waiting is cancelled, and the run ends `cancelled`. A request already
-/// answered ready has nothing left to cancel: what it loaded stays under
-/// placement's ordinary rules, as any load's does, and unloading it is its
-/// own act.
+/// generation ends cancelled, a request still waiting is cancelled, and the
+/// run ends `cancelled`. A request already answered ready has nothing left to
+/// cancel: what it loaded stays under placement's ordinary rules, as any
+/// load's does, and unloading it is its own act.
 pub async fn cancel(orch: &Orchestrator, id: i64, by: &str) -> Result<String, String> {
     let db = &orch.db.local;
     let run = get_run(db, id)
@@ -1055,16 +1050,6 @@ pub async fn cancel(orch: &Orchestrator, id: i64, by: &str) -> Result<String, St
     if let Some(generation) = facts.generation.as_ref().filter(|g| g.is_open()) {
         if let Err(error) = generate::cancel(orch, &generation.id).await {
             log::warn!("inference: cancelling run {id}'s generation failed: {error}");
-        }
-    }
-    // Ending the generation cancels its verification; this covers one the
-    // generation's ending did not reach.
-    if let Some(verification) = run.verification_id.as_deref() {
-        let reason = format!("its run {id} was cancelled by {by}");
-        if let Err(error) =
-            super::inference_verify::cancel_if_running(orch, verification, &reason).await
-        {
-            log::warn!("inference: cancelling run {id}'s verification failed: {error}");
         }
     }
     if let Some((request, _)) = facts
@@ -1163,12 +1148,7 @@ async fn materialize(
         .profiles
         .get(&InferenceProfileId::from(profile))
         .ok_or_else(|| format!("profile {profile} is gone"))?;
-    let deployment = deployment_on(
-        &inventory,
-        record,
-        ordinary_deployment_id(&record.id, &pool.key),
-        pool,
-    )?;
+    let deployment = deployment_on(record, ordinary_deployment_id(&record.id, &pool.key), pool)?;
     if let Some(conflict) = identity_conflict(&inventory, &deployment) {
         return Err(conflict);
     }
@@ -1458,7 +1438,6 @@ mod tests {
             generation_id: Some("g".into()),
             run_id: Some(1),
             created_deployment: true,
-            cause: None,
         }
     }
     fn pending(id: &str) -> Pending {
@@ -1668,17 +1647,17 @@ mod tests {
             RunStage::Cancelled,
             "a cancelled request is not a failure"
         );
-        let mut gave_up = generation("gaveUp");
-        gave_up.outcome = Some(serde_json::json!({"why": "no build fits its memory"}));
+        let mut exhausted = generation("exhausted");
+        exhausted.outcome = Some(serde_json::json!({"why": "its third candidate failed"}));
         assert_eq!(
             stage(
                 &run(),
                 Facts {
-                    generation: Some(gave_up),
+                    generation: Some(exhausted),
                     ..Facts::default()
                 }
             ),
-            RunStage::failed("generation g ended gaveUp: no build fits its memory")
+            RunStage::failed("generation g ended exhausted: its third candidate failed")
         );
         assert_eq!(
             stage(
@@ -1724,7 +1703,11 @@ mod tests {
             RunStage::Failed {
                 reason: "It failed while loading".into(),
                 engine_error: Some("ValueError: Unsupported model type: inkling2".into()),
-                retrying: Some(Retrying { engine: None }),
+                retrying: Some(Retrying {
+                    attempt: 2,
+                    of: 3,
+                    engine: None,
+                }),
             },
             "the failed draft is no engine Cairn is trying instead"
         );
@@ -1746,28 +1729,13 @@ mod tests {
             RunStage::Question,
             "a question the operator can act on wins over the failure"
         );
-        open.attempts = 5;
+        open.attempts = 3;
         assert!(
             matches!(
                 stage(&run(), facts(&open)),
-                RunStage::Failed {
-                    retrying: Some(_),
-                    ..
-                }
+                RunStage::Failed { retrying: None, .. }
             ),
-            "no number of submissions stops an open generation trying again"
-        );
-        let mut infra = facts(&open);
-        if let Some(verification) = infra.verification.as_mut() {
-            verification.cause = Some(cairn_inference::control::FailureCause::Infrastructure);
-        }
-        assert!(
-            matches!(
-                stage(&run(), infra),
-                RunStage::Failed { reason, .. }
-                    if reason == "It failed while loading for a reason outside the profile, so the same draft is verified again"
-            ),
-            "a failure the infrastructure caused says so"
+            "no candidates left: nothing is being retried"
         );
     }
     #[test]
@@ -1900,12 +1868,14 @@ mod tests {
                 reason: "x".into(),
                 engine_error: Some("y".into()),
                 retrying: Some(Retrying {
+                    attempt: 2,
+                    of: 3,
                     engine: Some("llama.cpp".into()),
                 }),
             })
             .unwrap(),
             serde_json::json!({"kind": "failed", "reason": "x", "engineError": "y",
-                "retrying": {"engine": "llama.cpp"}})
+                "retrying": {"attempt": 2, "of": 3, "engine": "llama.cpp"}})
         );
         assert_eq!(
             serde_json::to_value(RunStage::Cancelled).unwrap(),

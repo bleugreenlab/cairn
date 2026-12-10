@@ -27,21 +27,6 @@ fn base_bundle_selects_protocol_and_changed_rust_wire_paths() {
     assert!(!paths.contains("src/unrelated.rs"));
 }
 
-#[test]
-fn base_bundle_covers_the_source_of_a_rename_out_of_a_wire_path() {
-    let paths = executor_base_content_paths(
-        &test_wire_policy(),
-        &[GraphFileChange {
-            path: "src/elsewhere.rs".into(),
-            previous_path: Some("src-tauri/cairn-exec/src/moved.rs".into()),
-            status: "renamed".into(),
-            ..changed("src/elsewhere.rs")
-        }],
-    );
-    assert!(paths.contains("src-tauri/cairn-exec/src/moved.rs"));
-    assert!(!paths.contains("src/elsewhere.rs"));
-}
-
 /// The process env one manual run hands the fleet: the producer's item,
 /// through the same wire builder every placement uses. The fleet turns each
 /// `*_CONTENT` entry into a cell file (pinned by the fleet's own
@@ -89,7 +74,6 @@ fn manual_check_wire(
             )
             .unwrap(),
             CheckResourceClass::Shared,
-            crate::execution::selection::MemoryClass::Heavy,
             0,
             InfraScopes::head_only("job", "commit"),
             transport,
@@ -120,7 +104,7 @@ fn manual_check_wire(
         mutation_policy: MutationPolicy::PureVerdict,
         status_board: None,
         on_group_complete: None,
-        seat: crate::fleet::seat::CheckSeat::Ordinary,
+        purpose: None,
         publication: None,
     };
     crate::execution::wire::build_check_batch_wire(

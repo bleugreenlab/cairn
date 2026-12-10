@@ -56,7 +56,7 @@ async fn a_passive_push_to_a_crashed_thread_run_rides_the_next_resume_inline() {
     .await
     .unwrap();
 
-    let (pushes, prompt, _) = drain_resume_pushes(&orch, &db, "j").await;
+    let (pushes, prompt) = drain_resume_pushes(&orch, &db, "j").await;
 
     assert_eq!(pushes.len(), 1, "{pushes:?}");
     let prompt = prompt.expect("the passive push renders into the resume prompt");

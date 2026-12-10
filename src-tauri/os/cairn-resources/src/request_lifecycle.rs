@@ -75,7 +75,7 @@ pub(crate) async fn parked_section(orch: &Orchestrator, executor_id: &str) -> Op
     }
     let now_ms = chrono::Utc::now().timestamp_millis();
     let mut out = format!(
-        "\n## Parked against this machine ({})\n\nRequests waiting for room here that this machine has not been offered, so its own queue does not count them. Each names the closures of this machine's room that hold it, or else what its own need waits for here, judged as admission judges it.\n\n",
+        "\n## Parked against this machine ({})\n\nRequests waiting for room here that this machine has not been offered, so its own queue does not count them. Each names the closures of this machine's room that hold it, judged by its own need as admission judges it.\n\n",
         rows.len()
     );
     for row in rows {
@@ -84,15 +84,9 @@ pub(crate) async fn parked_section(orch: &Orchestrator, executor_id: &str) -> Op
             project_id,
             since_unix_ms: since,
             holds,
-            waits_for,
         } = row;
         let held = if holds.is_empty() {
-            match waits_for {
-                Some(waits_for) => format!("no closure holds it; it needs {waits_for}"),
-                None => {
-                    "nothing holds it here; it is offered at the next dispatch pass".to_string()
-                }
-            }
+            "no closure holds it; it waits for room to free".to_string()
         } else {
             holds
                 .iter()
@@ -128,19 +122,14 @@ pub(crate) async fn parked_section(orch: &Orchestrator, executor_id: &str) -> Op
 }
 
 /// Read one request's lifecycle as Markdown or (`json`) as one JSON object.
-pub async fn read_request(
-    orch: &Orchestrator,
-    project: &str,
-    id: &str,
-    json: bool,
-) -> Result<String, String> {
+pub async fn read_request(orch: &Orchestrator, project: &str, id: &str, json: bool) -> String {
     let db = orch.db.for_project(project).await;
     let project_id =
         match cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project)
             .await
         {
             Ok(project_id) => project_id,
-            Err(error) => return Err(error),
+            Err(error) => return error,
         };
     let local = &orch.db.local;
     let checks_db =
@@ -149,19 +138,19 @@ pub async fn read_request(
             .ok();
     let resolution = match resolve(&db, local, checks_db.as_deref(), &project_id, id).await {
         Ok(resolution) => resolution,
-        Err(error) => return Err(format!("Unable to resolve `{id}`: {error}")),
+        Err(error) => return format!("Unable to resolve `{id}`: {error}"),
     };
     let requests = resolution.request_ids();
-    Ok(match requests.as_slice() {
+    match requests.as_slice() {
         [] => match &resolution.check_request {
             Some(check) => check_request_only(project, check, json),
-            None => return Err(unknown(id, json)),
+            None => unknown(id, json),
         },
         [request_id] => {
             let wait_hint = resolution.waits.get(request_id).map(String::as_str);
             let facts = match gather(&db, local, request_id, wait_hint).await {
                 Ok(facts) => facts,
-                Err(error) => return Err(format!("Unable to read request {request_id}: {error}")),
+                Err(error) => return format!("Unable to read request {request_id}: {error}"),
             };
             let context = Context::live(orch, &db, request_id, &facts).await;
             let lifecycle = build(
@@ -173,7 +162,7 @@ pub async fn read_request(
                 &context,
             );
             if json {
-                serde_json::to_string_pretty(&lifecycle).map_err(|error| error.to_string())?
+                serde_json::to_string_pretty(&lifecycle).unwrap_or_else(|error| error.to_string())
             } else {
                 render(&lifecycle)
             }
@@ -181,14 +170,12 @@ pub async fn read_request(
         many => {
             let rows = match summaries(&db, many).await {
                 Ok(rows) => rows,
-                Err(error) => {
-                    return Err(format!("Unable to list the requests `{id}` names: {error}"))
-                }
+                Err(error) => return format!("Unable to list the requests `{id}` names: {error}"),
             };
             let run = run_row(&db, id).await.ok().flatten();
             disambiguation(project, id, &resolution, &rows, run.as_ref(), json)
         }
-    })
+    }
 }
 
 // --- Resolution -----------------------------------------------------------
@@ -484,8 +471,6 @@ struct DetachedRow {
     notified_ms: Option<i64>,
     waiting_on: Option<String>,
     holds_branch: bool,
-    granted_ms: Option<i64>,
-    published_ms: Option<i64>,
     output: Option<String>,
     commit: String,
     snapshot: Option<String>,
@@ -496,11 +481,6 @@ impl From<detached::DetachedBatch> for DetachedRow {
     fn from(row: detached::DetachedBatch) -> Self {
         Self {
             holds_branch: row.holds_branch,
-            granted_ms: row
-                .settlement
-                .as_ref()
-                .and_then(|settlement| settlement.granted_ms),
-            published_ms: row.published_ms,
             commit: detached::commit_phrase(&row),
             snapshot: detached::snapshot_phrase(&row),
             late_report: row
@@ -1663,33 +1643,6 @@ fn cores(value: Option<f64>) -> String {
     )
 }
 
-fn batch_commit_sentence(
-    commits: bool,
-    state: &str,
-    published_ms: Option<i64>,
-    granted_ms: Option<i64>,
-) -> String {
-    if !commits {
-        "- Commits: none; it has no commit_msg, so it cannot commit and does not hold the branch."
-            .to_string()
-    } else if let Some(published) = published_ms {
-        format!(
-            "- Commits: its commit barrier finished at {}, so it has nothing left to publish and holds no branch. Its call is waiting for the write checks its commit fired.",
-            clock(published)
-        )
-    } else if state == "parked" {
-        "- Commits: it carries a commit_msg. It holds no branch until a machine is granted it, and then it runs on the branch head as of that moment.".to_string()
-    } else if state == "running" {
-        format!(
-            "- Commits: it carries a commit_msg. From its grant at {} until its commit is published, it defers the branch's base advance, its merge and other batches' publication. File writes to the branch still land, and its commit is merged onto them when it publishes.",
-            clock_of(granted_ms)
-        )
-    } else {
-        "- Commits: it carried a commit_msg, but this batch has ended and holds no branch."
-            .to_string()
-    }
-}
-
 fn render(lifecycle: &RequestLifecycle) -> String {
     let mut lines = vec![
         format!("# Request `{}`", lifecycle.request_id),
@@ -1933,12 +1886,11 @@ fn render(lifecycle: &RequestLifecycle) -> String {
         });
         match row.state.as_str() {
             "parked" | "running" => {
-                lines.push(batch_commit_sentence(
-                    row.commits,
-                    &row.state,
-                    row.published_ms,
-                    row.granted_ms,
-                ));
+                if !row.commits {
+                    lines.push("- Commits: none; it has no commit_msg, so it cannot commit and does not hold the branch.".to_string());
+                } else if row.holds_branch {
+                    lines.push("- Commits: it carries a commit_msg and holds its captured base until settlement, including while queued.".to_string());
+                }
                 lines.push(if inline {
                     "- Its result returns on the call while it remains connected. Do not re-run it."
                         .to_string()
@@ -2102,33 +2054,3 @@ fn disambiguation(
 #[cfg(test)]
 #[path = "request_lifecycle_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod grant_text_tests {
-    use super::*;
-
-    #[test]
-    fn commit_sentences_distinguish_queued_granted_and_published() {
-        let parked = batch_commit_sentence(true, "parked", None, None);
-        assert!(parked.contains("holds no branch until a machine is granted it"));
-        assert!(parked.contains("branch head as of that moment"));
-        let running = batch_commit_sentence(true, "running", None, Some(2_000));
-        assert!(running.contains("From its grant at 1970-01-01 00:00:02Z"));
-        assert!(running.contains("defers the branch's base advance"));
-        assert!(running.contains("File writes to the branch still land"));
-        assert!(!running.contains("including while queued"));
-        let legacy = batch_commit_sentence(true, "running", None, None);
-        assert!(legacy.contains("an unrecorded time"));
-        let published = batch_commit_sentence(true, "running", Some(3_000), Some(2_000));
-        assert!(published.contains("finished at 1970-01-01 00:00:03Z"));
-        assert!(published.contains("holds no branch"));
-        for state in ["settled", "lost"] {
-            assert!(batch_commit_sentence(true, state, None, Some(2_000))
-                .contains("has ended and holds no branch"));
-        }
-        for state in ["parked", "running"] {
-            let commitless = batch_commit_sentence(false, state, None, None);
-            assert!(commitless.contains("cannot commit and does not hold the branch"));
-        }
-    }
-}

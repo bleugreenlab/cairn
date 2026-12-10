@@ -32,14 +32,14 @@
 //! account: the only way to Apple silicon's GPU. Its start fetches and
 //! verifies the pinned files as a container's does, into the machine's own
 //! Hugging Face cache, which `{cache}`, `{snapshot}` and `{weights}` name.
-//! It fetches the pinned artifact into `<inference>/artifacts/<sha256>`,
-//! checks it against its hash and
+//! It fetches the pinned artifact into
+//! `~/.cairn/inference/artifacts/<sha256>`, checks it against its hash and
 //! makes it runnable there once: an archive unpacked whole, a wheel installed
 //! with its dependencies into an environment of its own by the `uv` Cairn
 //! provisions, resolving them only to releases published before the pin's
 //! cutoff. It then stops any server left under the deployment's name, starts
-//! the server detached with its pid, start time and artifact directory in
-//! `<inference>/run/<name>.pid`, and waits for health, failing with
+//! the server detached with its pid and start time in
+//! `~/.cairn/inference/run/<name>.pid`, and waits for health, failing with
 //! the server's error lines if it exits first. Stop sends that pid TERM, only
 //! while it is still the process that start launched, and waits for it to
 //! exit; it never kills it (see [`STOP_GRACE_SECS`]). The server runs offline
@@ -49,11 +49,6 @@
 //! runnable surface approved before a generated profile runs. The scripts
 //! use nothing beyond what macOS's bash 3.2 has.
 //!
-//! `<inference>` is the directory the head's executor names in
-//! [`INFERENCE_DIR_ENV`] for every script it runs, on its build root, where
-//! it also prunes what stopped servers leave there. A peer reached over ssh
-//! is not given the variable and uses its account's `~/.cairn/inference`.
-//!
 //! A deployment's API key never appears in a script. The head runs every
 //! script with it in [`API_KEY_ENV`], and the scripts only name that
 //! variable: the head's own health poll sends it as a bearer, and a server
@@ -61,17 +56,6 @@
 //! reads (a container through `-e NAME`, which copies the value from the
 //! runtime's own environment). A start given no key fails at once rather than
 //! run a server anyone on the network could use.
-//!
-//! A server listens on its machine's own address, the one the orch reaches
-//! it at (`{host}`, [`MachineAt::listen`]), never on every interface: on Linux
-//! before the fix for CVE-2026-143532 a local process, an agent's batch among
-//! them, can take a port bound to `0.0.0.0` over through IPv6
-//! `SO_REUSEPORT`. A profile written before `{host}` names `0.0.0.0`, and so
-//! does an operator's command start; the renderer reads that wildcard as the
-//! machine's address ([`EVERY_INTERFACE`]), so the profile, and the digest its
-//! verifications are bound to, stay as they are. A start polls its server's
-//! health at that address too, since nothing listens on the machine's
-//! loopback. A container shares the host's network to bind it.
 //!
 //! Every value placed in a script is single-quoted by [`quote`], so no profile
 //! field reaches the shell as syntax. An argument or env value may span lines
@@ -89,7 +73,6 @@ use crate::machine::MachineName;
 use crate::profile::{
     is_folder_name, placeholders, secret_references, AcceleratorFamily, AcceleratorRuntime,
     Container, Engine, InferenceProfile, MountSource, Native, Packaging, Server, WeightFile,
-    OMLX_DISK_CACHE_BYTES,
 };
 
 /// What the head runs for one deployment.
@@ -109,46 +92,9 @@ pub struct MachineAt {
     /// Where the head reaches it over ssh. Needed for every peer; the head's
     /// own is used only for its health URL.
     pub address: Option<String>,
-    /// The address a server on it listens on, which `{host}` fills in:
-    /// [`crate::machine::Addresses::listen_on`].
-    pub listen: Option<String>,
     /// Its address on the pool's fast link, which `{head.link}` and
     /// `{self.link}` fill in.
     pub link: Option<String>,
-}
-
-/// The wildcard address a profile written before `{host}`, or an operator's
-/// command start, names for its server to listen on. The renderer reads it
-/// as the machine's own address ([`listen_where`]).
-pub const EVERY_INTERFACE: &str = "0.0.0.0";
-
-/// `text` with every [`EVERY_INTERFACE`] in it replaced by `address`: the
-/// whole dotted quad only, never part of a longer address (`10.0.0.0.1`).
-fn listen_where(text: &str, address: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    let part_of_address = |c: char| c.is_ascii_digit() || c == '.';
-    while let Some(at) = rest.find(EVERY_INTERFACE) {
-        let end = at + EVERY_INTERFACE.len();
-        let whole = !out
-            .chars()
-            .chain(rest[..at].chars())
-            .next_back()
-            .is_some_and(part_of_address)
-            && !rest[end..].chars().next().is_some_and(part_of_address);
-        out.push_str(&rest[..at]);
-        out.push_str(if whole { address } else { EVERY_INTERFACE });
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Why `machine` has no address for a server to listen on.
-fn no_listen_address(machine: &MachineName) -> String {
-    format!(
-        "machine {machine} has no address for its server to listen on: a server listens on the IP address the orch reaches its machine at, its machine record's or else the one its executor connects from, never on every interface, and {machine} has neither (a record naming a host rather than an IP address does not count); add a machine record with its IP address"
-    )
 }
 
 /// The variable a deployment's head sets, in every script it runs for the
@@ -208,23 +154,16 @@ pub fn engine_names_on(deployment: &Deployment, machine: &str) -> Vec<String> {
         .collect()
 }
 
-/// The variable the head's executor runs every script of a deployment with,
-/// naming the directory the deployment's state goes in: cairn-common's
-/// `executor_paths::INFERENCE_DIR_ENV`, which this facet cannot depend on.
-pub const INFERENCE_DIR_ENV: &str = "CAIRN_INFERENCE_DIR";
-
-/// Where the renderer checks out a profile's pinned source files: under the
-/// executor's inference directory, or, on a peer, the account's
-/// `~/.cairn/inference` (cairn-common's `executor_paths::INFERENCE_SOURCES_DIR`).
-const SOURCES: &str = "${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/sources";
+/// Where the renderer checks out a profile's pinned source files, under the
+/// executor account's home.
+const SOURCES: &str = "$HOME/.cairn/inference/sources";
 
 /// Where a native profile's artifacts are made runnable, one directory per
-/// artifact hash (`executor_paths::INFERENCE_ARTIFACTS_DIR`).
-const ARTIFACTS: &str = "${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/artifacts";
+/// artifact hash, under the executor account's home.
+const ARTIFACTS: &str = "$HOME/.cairn/inference/artifacts";
 
-/// Where a native server's pid file, output and own state are kept, by its
-/// name (`executor_paths::INFERENCE_RUN_DIR`).
-const RUN: &str = "${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/run";
+/// Where a native server's pid and output are kept, by its name.
+const RUN: &str = "$HOME/.cairn/inference/run";
 
 /// What `{cache}` fills in for a native engine before quoting: a mark that
 /// [`native_word`] turns into the script's `"$hf"`, the machine's Hugging
@@ -276,34 +215,11 @@ pub fn render(
         }
     }
     match &profile.engine {
-        Engine::Command { start, stop, .. } => {
-            // An operator's own command is run as written, except that it
-            // too listens on its head's address, not every interface. What
-            // a script it calls binds is outside Cairn's sight.
-            let start = if listen_where(start, "") == *start {
-                start.clone()
-            } else {
-                let head = machines
-                    .iter()
-                    .find(|machine| machine.name == deployment.head)
-                    .ok_or_else(|| {
-                        Refusal(format!(
-                            "machine {} of deployment {} was not given to the renderer",
-                            deployment.head, deployment.id
-                        ))
-                    })?;
-                let address = head
-                    .listen
-                    .as_deref()
-                    .ok_or_else(|| Refusal(no_listen_address(&head.name)))?;
-                listen_where(start, address)
-            };
-            Ok(Rendered {
-                start,
-                stop: stop.clone(),
-                cleanup: stop.clone(),
-            })
-        }
+        Engine::Command { start, stop, .. } => Ok(Rendered {
+            start: start.clone(),
+            stop: stop.clone(),
+            cleanup: stop.clone(),
+        }),
         Engine::Native(native) => {
             if profile.requirements.machines != 1 {
                 return Err(Refusal(format!(
@@ -463,7 +379,6 @@ fn values(
         )
     });
     BTreeMap::from([
-        ("host", ranks.machines[rank].listen.clone()),
         ("cache", cache.map(str::to_string)),
         ("snapshot", snapshot),
         ("port", Some(deployment.api_port.to_string())),
@@ -480,7 +395,6 @@ fn values(
 
 fn why_unfilled(name: &str, ranks: &Ranks<'_>, rank: usize) -> String {
     match name {
-        "host" => no_listen_address(&ranks.machines[rank].name),
         "revision" => "the profile pins no weight file".into(),
         "head.link" => format!(
             "the head {} has no link address: it reports no fast link joining it to a pool",
@@ -498,8 +412,7 @@ fn why_unfilled(name: &str, ranks: &Ranks<'_>, rank: usize) -> String {
     }
 }
 
-/// `text` with every placeholder filled in, and [`EVERY_INTERFACE`] read as
-/// `{host}`.
+/// `text` with every placeholder filled in.
 fn fill(
     profile: &InferenceProfile,
     text: &str,
@@ -507,9 +420,8 @@ fn fill(
     ranks: &Ranks<'_>,
     rank: usize,
 ) -> Result<String, Refusal> {
-    let text = listen_where(text, "{host}");
-    let mut out = text.clone();
-    for name in placeholders(&text) {
+    let mut out = text.to_string();
+    for name in placeholders(text) {
         let value = match values.get(name) {
             Some(Some(value)) => value,
             Some(None) => {
@@ -529,15 +441,6 @@ fn fill(
         out = out.replace(&format!("{{{name}}}"), value);
     }
     Ok(out)
-}
-
-/// The address rank `rank`'s server listens on, where its start polls it.
-fn listening<'a>(ranks: &Ranks<'a>, rank: usize) -> Result<&'a str, Refusal> {
-    let machine = ranks.machines[rank];
-    machine
-        .listen
-        .as_deref()
-        .ok_or_else(|| Refusal(no_listen_address(&machine.name)))
 }
 
 fn no_newline(profile: &InferenceProfile, value: &str) -> Result<(), Refusal> {
@@ -561,10 +464,8 @@ fn mounts_cache(container: &Container) -> bool {
 /// machine's token when it has one (`$HF_TOKEN`, else the cache's `token`
 /// file), so a gated repository's files arrive without the container ever
 /// seeing the token. The header travels through a file descriptor, never
-/// argv, and curl drops it on a redirect to another host. It resumes a partial
-/// file another source left (`-C -`): the bytes are the same file's by
-/// construction, and the pin is checked over the whole.
-const HF_GET: &str = r#"hf_get() { if [ -z "${HF_TOKEN:-}" ] && [ -s "$hf/token" ]; then HF_TOKEN="$(cat "$hf/token")"; fi; if [ -n "${HF_TOKEN:-}" ]; then curl -fsSL --retry 3 -C - -H @<(printf 'Authorization: Bearer %s\n' "$HF_TOKEN") -o "$2" "$1"; else curl -fsSL --retry 3 -C - -o "$2" "$1"; fi; }"#;
+/// argv, and curl drops it on a redirect to another host.
+const HF_GET: &str = r#"hf_get() { if [ -z "${HF_TOKEN:-}" ] && [ -s "$hf/token" ]; then HF_TOKEN="$(cat "$hf/token")"; fi; if [ -n "${HF_TOKEN:-}" ]; then curl -fsSL --retry 3 -H @<(printf 'Authorization: Bearer %s\n' "$HF_TOKEN") -o "$2" "$1"; else curl -fsSL --retry 3 -o "$2" "$1"; fi; }"#;
 
 const RUNTIME: &str = r#"if command -v docker >/dev/null 2>&1; then rt=docker; elif command -v podman >/dev/null 2>&1; then rt=podman; else echo "neither docker nor podman is installed on $(hostname)" >&2; exit 1; fi"#;
 
@@ -589,11 +490,13 @@ cairn_size() {{ stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || ec
     );
 }
 
-/// `cairn_verify <file> <sha256|blob> <pin>`, whether a file matches its
-/// pin, and `cairn_learn <sha256|blob> <hash> <file>`, which tells the
-/// executor a file's verified hash at its current size and time through
-/// `$CAIRN_LOCAL_LEARNED`, when that is set.
-const CAIRN_VERIFY: &str = r#"cairn_progress_every=10
+/// `cairn_fetch <rank> <file> <expected|-> <url> <dest> <sha256|blob> <pin>`:
+/// fetch one pinned file into `dest` unless it is there, verified against its
+/// pin and landing whole or not at all, saying so as it goes. While the
+/// transfer runs it samples the partial file's size every
+/// `cairn_progress_every` ticks of 0.2s. A transfer or verification that
+/// fails says why, removes the partial file and ends the start.
+const CAIRN_FETCH: &str = r#"cairn_progress_every=10
 cairn_verify() {
   case "$2" in
     sha256) echo "$3  $1" | sha256sum -c --quiet - ;;
@@ -601,120 +504,20 @@ cairn_verify() {
     *) return 1 ;;
   esac
 }
-cairn_learn() {
-  if [ -n "${CAIRN_LOCAL_LEARNED:-}" ]; then
-    printf '%s %s %s %s %s\n' "$1" "$2" "$(cairn_size "$3")" "$(cairn_mtime "$3")" "$3" >>"$CAIRN_LOCAL_LEARNED" || true
-  fi
-}"#;
-
-/// `cairn_local <rank> <file> <expected> <dest> <sha256|blob> <pin>`: place
-/// a file found elsewhere on the head's machine at `dest`, without a
-/// transfer, when one matches the pin. `$CAIRN_LOCAL_SOURCES` names the
-/// executor's private list of candidate files, one per line as
-/// `<size> <mtime> <sha256|-> <blob|-> <hint|-> <path>`, where `sha256` and
-/// `blob` are hashes Cairn verified for exactly that size and modification
-/// time, `hint` one the file's download metadata claims, and `#` lines
-/// roots the executor's account could not read. Only a file of the pinned
-/// size is a candidate; one whose verified hash differs is skipped unread,
-/// and the rest are tried verified first, then hinted, then unknown. A
-/// verified hash is trusted only while the file still has that size and
-/// time; any other candidate is hashed now, and every hash computed goes to
-/// `$CAIRN_LOCAL_LEARNED` for the executor to remember. A match is placed
-/// beside `dest` as an APFS clone on macOS or a reflink elsewhere, else a
-/// hardlink, else a copy, and kept only if the source was not modified
-/// meanwhile. The source itself is never moved or written.
-const CAIRN_LOCAL: &str = r#"cairn_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
-cairn_hash() {
-  case "$2" in
-    sha256) sha256sum "$1" | cut -d ' ' -f 1 ;;
-    blob) { printf 'blob %d\0' "$(wc -c <"$1")"; cat "$1"; } | sha1sum | cut -d ' ' -f 1 ;;
-  esac
-}
-cairn_place() {
-  rm -f "$2"
-  if [ "$(uname)" = Darwin ]; then
-    if cp -c "$1" "$2" 2>/dev/null; then echo clone; return 0; fi
-  elif cp --reflink=always "$1" "$2" 2>/dev/null; then
-    echo clone; return 0
-  fi
-  rm -f "$2"
-  if ln "$1" "$2" 2>/dev/null; then echo link; return 0; fi
-  if cp "$1" "$2" 2>/dev/null; then echo copy; return 0; fi
-  rm -f "$2"
-  return 1
-}
-cairn_local() {
-  local rank="$1" id="$2" expected="$3" f="$4" kind="$5" pin="$6"
-  local column=3 lines size mtime sha blob hint src known hash how
-  if [ "$expected" = - ] || [ -z "${CAIRN_LOCAL_SOURCES:-}" ] || [ ! -r "$CAIRN_LOCAL_SOURCES" ]; then
-    return 1
-  fi
-  if [ "$kind" = blob ]; then column=4; fi
-  lines="$(awk -v s="$expected" -v k="$column" -v p="$pin" '$1 == s && ($k == "-" || $k == p) { print (($k == p) ? 0 : (($5 == p) ? 1 : 2)) " " $0 }' "$CAIRN_LOCAL_SOURCES" | sort -s -n -k 1,1 | cut -d ' ' -f 2-)"
-  if [ -z "$lines" ]; then
-    return 1
-  fi
-  cairn_event localBegin "$rank" ",\"file\":\"$id\""
-  while read -r size mtime sha blob hint src <&4; do
-    if [ ! -f "$src" ] || [ ! -r "$src" ] || [ "$(cairn_size "$src")" != "$size" ] || [ "$(cairn_mtime "$src")" != "$mtime" ]; then
-      continue
-    fi
-    if [ "$kind" = sha256 ]; then known="$sha"; else known="$blob"; fi
-    if [ "$known" != "$pin" ]; then
-      hash="$(cairn_hash "$src" "$kind" || true)"
-      if [ -n "$hash" ] && [ -n "${CAIRN_LOCAL_LEARNED:-}" ]; then
-        printf '%s %s %s %s %s\n' "$kind" "$hash" "$size" "$mtime" "$src" >>"$CAIRN_LOCAL_LEARNED" || true
-      fi
-      if [ "$hash" != "$pin" ]; then
-        continue
-      fi
-    fi
-    if ! how="$(cairn_place "$src" "$f.local")"; then
-      continue
-    fi
-    if [ "$(cairn_size "$src")" != "$size" ] || [ "$(cairn_mtime "$src")" != "$mtime" ] || [ "$(cairn_size "$f.local")" != "$size" ]; then
-      rm -f "$f.local"
-      continue
-    fi
-    mv "$f.local" "$f"
-    echo "$id: reused $src ($how), no transfer" >&2
-    cairn_event found "$rank" ",\"file\":\"$id\",\"bytes\":$size,\"from\":\"$src\""
+cairn_fetch() {
+  local rank="$1" id="$2" expected="$3" url="$4" f="$5" kind="$6" pin="$7" pid ticks=0
+  if [ -f "$f" ]; then
+    cairn_event cached "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
     return 0
-  done 4<<<"$lines"
-  return 1
-}
-if [ -n "${CAIRN_LOCAL_SOURCES:-}" ] && [ -r "$CAIRN_LOCAL_SOURCES" ]; then
-  sed -n 's/^# //p' "$CAIRN_LOCAL_SOURCES" >&2
-fi"#;
-
-/// `cairn_fetch <rank> <file> <expected|-> <url> <dest> <sha256|blob> <pin>`:
-/// fetch one pinned file into `dest` unless it is there, verified against its
-/// pin and landing whole or not at all, saying so as it goes. While a
-/// transfer runs it samples the partial file's size every
-/// `cairn_progress_every` ticks of 0.2s.
-///
-/// On the head (rank 0) a file of the pinned size elsewhere on the machine
-/// that matches the pin is placed first, with no transfer ([`CAIRN_LOCAL`]).
-/// Then, when its executor was granted LAN peers that hold some of the
-/// start's files, `$CAIRN_BLOB_SOURCES` names a private file of lines
-/// `<sha256> <label> <url> <spki-pin|-> <token|->`, in preference order. A
-/// file pinned by sha256 is tried from each of its peer lines before Hugging
-/// Face, each attempt resuming the partial file the last one left; a peer
-/// that is unreachable, busy, stalls, fails or serves bytes that miss the pin
-/// is given up on with a `fetchFallback` event naming why. A peer's token
-/// reaches curl through a file descriptor, never argv, and never the Hugging
-/// Face request; a peer request never carries the Hugging Face token and
-/// follows no redirect. Peer ranks reach their machines over ssh without
-/// either file, so they fetch from Hugging Face. `source` rides on the fetch
-/// events only when the peer file is set, so an executor that predates peer
-/// sources reads the events it always read. A file that lands is reported to
-/// the executor with its pin ([`CAIRN_VERIFY`]'s `cairn_learn`).
-///
-/// A Hugging Face transfer or verification that fails says why, removes the
-/// partial file and ends the start; a checksum miss on bytes resumed from a
-/// peer's partial file is retried once from scratch first.
-const CAIRN_FETCH: &str = r#"cairn_watch() {
-  local rank="$1" id="$2" f="$3" pid="$4" ticks=0
+  fi
+  mkdir -p "$(dirname "$f")"
+  if [ "$expected" = - ]; then
+    cairn_event fetchBegin "$rank" ",\"file\":\"$id\""
+  else
+    cairn_event fetchBegin "$rank" ",\"file\":\"$id\",\"expected\":$expected"
+  fi
+  hf_get "$url" "$f.part" &
+  pid=$!
   while kill -0 "$pid" 2>/dev/null; do
     sleep 0.2
     ticks=$((ticks + 1))
@@ -722,124 +525,19 @@ const CAIRN_FETCH: &str = r#"cairn_watch() {
       cairn_event fetchProgress "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f.part")"
     fi
   done
-  wait "$pid"
-}
-cairn_fresh_part() {
-  if [ "$2" = - ]; then
-    rm -f "$1.part"
-  elif [ -f "$1.part" ] && [ "$(cairn_size "$1.part")" -ge "$2" ]; then
-    rm -f "$1.part"
+  if ! wait "$pid"; then
+    cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"transfer\""
+    rm -f "$f.part"
+    exit 1
   fi
-}
-cairn_peer_get() {
-  local url="$1" pin="$2" token="$3" out="$4"
-  set -- -fsS --connect-timeout 5 --speed-limit 5000000 --speed-time 20 -C - -o "$out" -w '%{http_code}'
-  if [ "$pin" != - ]; then
-    set -- "$@" -k --pinnedpubkey "sha256//$pin"
-  fi
-  if [ "$token" != - ]; then
-    curl "$@" -H @<(printf 'Authorization: Bearer %s\n' "$token") "$url"
-  else
-    curl "$@" "$url"
-  fi
-}
-cairn_fetch() {
-  local rank="$1" id="$2" expected="$3" url="$4" f="$5" kind="$6" pin="$7"
-  local tagged=0 sources="" first=hf by="" rc code codes reason retried s label purl ppin ptoken
-  if [ -f "$f" ]; then
-    cairn_event cached "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
-    return 0
-  fi
-  mkdir -p "$(dirname "$f")"
-  if [ "$rank" = 0 ] && cairn_local "$rank" "$id" "$expected" "$f" "$kind" "$pin"; then
-    return 0
-  fi
-  if [ "$rank" = 0 ] && [ -n "${CAIRN_BLOB_SOURCES:-}" ] && [ -r "$CAIRN_BLOB_SOURCES" ]; then
-    tagged=1
-    if [ "$kind" = sha256 ]; then
-      sources="$(grep -F "$pin " "$CAIRN_BLOB_SOURCES" || true)"
-    fi
-    if [ -n "$sources" ]; then
-      first="$(printf '%s\n' "$sources" | head -n 1 | cut -d ' ' -f 2)"
-    fi
-  fi
-  local more=""
-  if [ "$expected" != - ]; then
-    more=",\"expected\":$expected"
-  fi
-  if [ "$tagged" = 1 ]; then
-    more="$more,\"source\":\"$first\""
-  fi
-  cairn_event fetchBegin "$rank" ",\"file\":\"$id\"$more"
-  if [ -n "$sources" ]; then
-    while read -r s label purl ppin ptoken <&3; do
-      [ "$s" = "$pin" ] || continue
-      retried=0
-      while :; do
-        cairn_fresh_part "$f" "$expected"
-        codes="$(mktemp "${TMPDIR:-/tmp}/cairn-fetch.XXXXXX")"
-        cairn_peer_get "$purl" "$ppin" "$ptoken" "$f.part" >"$codes" &
-        if cairn_watch "$rank" "$id" "$f" $!; then rc=0; else rc=$?; fi
-        code="$(cat "$codes" 2>/dev/null || true)"
-        rm -f "$codes"
-        if [ "$rc" != 0 ] && [ "$code" = 416 ] && [ "$retried" = 0 ]; then
-          rm -f "$f.part"
-          retried=1
-          continue
-        fi
-        break
-      done
-      ptoken=""
-      if [ "$rc" = 0 ]; then
-        if cairn_verify "$f.part" "$kind" "$pin"; then
-          by="$label"
-          break
-        fi
-        reason=checksum
-        rm -f "$f.part"
-      elif [ "$code" = 503 ]; then
-        reason=busy
-      elif [ "$rc" = 6 ] || [ "$rc" = 7 ] || { [ "$rc" = 28 ] && [ "$code" = 000 ]; }; then
-        reason=unreachable
-      else
-        reason=transfer
-      fi
-      cairn_event fetchFallback "$rank" ",\"file\":\"$id\",\"from\":\"$label\",\"reason\":\"$reason\""
-    done 3<<<"$sources"
-  fi
-  if [ -z "$by" ]; then
-    retried=0
-    while :; do
-      cairn_fresh_part "$f" "$expected"
-      local resumed=0
-      if [ -s "$f.part" ]; then resumed=1; fi
-      hf_get "$url" "$f.part" &
-      if ! cairn_watch "$rank" "$id" "$f" $!; then
-        cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"transfer\""
-        rm -f "$f.part"
-        exit 1
-      fi
-      if cairn_verify "$f.part" "$kind" "$pin"; then
-        break
-      fi
-      rm -f "$f.part"
-      if [ "$resumed" = 1 ] && [ "$retried" = 0 ]; then
-        retried=1
-        continue
-      fi
-      echo "$id does not match its pinned $kind" >&2
-      cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"checksum\""
-      exit 1
-    done
-    by=hf
+  if ! cairn_verify "$f.part" "$kind" "$pin"; then
+    echo "$id does not match its pinned $kind" >&2
+    cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"checksum\""
+    rm -f "$f.part"
+    exit 1
   fi
   mv "$f.part" "$f"
-  cairn_learn "$kind" "$pin" "$f"
-  more=""
-  if [ "$tagged" = 1 ]; then
-    more=",\"source\":\"$by\""
-  fi
-  cairn_event fetchEnd "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")$more"
+  cairn_event fetchEnd "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
 }
 "#;
 
@@ -849,21 +547,7 @@ fn cache_prelude(out: &mut String) {
     out.push_str("hf=\"${HF_HOME:-$HOME/.cache/huggingface}\"\n");
     out.push_str(HF_GET);
     out.push('\n');
-    out.push_str(CAIRN_VERIFY);
-    out.push('\n');
-    out.push_str(CAIRN_LOCAL);
-    out.push('\n');
     out.push_str(CAIRN_FETCH);
-}
-
-/// The event and fetch helpers exactly as a start renders them, for tests
-/// that run `cairn_fetch` against real servers.
-#[cfg(any(test, feature = "test-utils"))]
-pub fn fetch_helpers() -> String {
-    let mut out = String::new();
-    events_prelude(&mut out);
-    cache_prelude(&mut out);
-    out
 }
 
 /// A pinned file as its events name it, `repo@revision/path`. It is printed
@@ -1022,13 +706,12 @@ fn rank_script(
     if host.ipc_host {
         flags.extend(["--ipc".into(), "host".into()]);
     }
-    if !host.network_host {
-        return Err(Refusal(format!(
-            "profile {} runs its container on the runtime's bridge network: its server listens on the machine's own address, which only a container sharing the host's network has (host.networkHost), and a port published from the bridge listens on every interface. Import or generate the profile again, which shares the host's network",
-            profile.id
-        )));
+    if host.network_host {
+        flags.extend(["--network".into(), "host".into()]);
+    } else {
+        let port = deployment.api_port;
+        flags.extend(["-p".into(), format!("{port}:{port}")]);
     }
-    flags.extend(["--network".into(), "host".into()]);
     if let Some(size) = &host.shm_size {
         no_newline(profile, size)?;
         flags.extend(["--shm-size".into(), quote(size)]);
@@ -1234,7 +917,10 @@ fn start_script(
     out.push_str(&rank_script(profile, container, deployment, ranks, 0)?);
     let name = quote(&container_name(deployment.id.as_str(), 0));
     no_newline(profile, &deployment.health_path)?;
-    let health = quote(&deployment.health_url(listening(ranks, 0)?));
+    let health = quote(&format!(
+        "http://127.0.0.1:{}{}",
+        deployment.api_port, deployment.health_path
+    ));
     let _ = writeln!(
         out,
         "while true; do\n  if curl -fsS -o /dev/null --max-time 5 {KEY_HEADER} {health}; then exit 0; fi\n  if [ \"$(\"$rt\" inspect -f '{{{{.State.Running}}}}' {name} 2>/dev/null)\" != true ]; then\n    echo \"container {} exited before it was healthy; its last errors:\"\n    \"$rt\" logs --tail 400 {name} 2>&1 | grep -E 'Error|error|Exception' | tail -n 6 || \"$rt\" logs --tail 10 {name} 2>&1\n    exit 1\n  fi\n  sleep {HEALTH_POLL_SECS}\ndone",
@@ -1469,76 +1155,45 @@ fn native_start_script(
             native.context,
         );
         // Without --no-hf-cache oMLX also offers, and loads on request,
-        // every model in the machine's Hugging Face cache. Without a
-        // --paged-ssd-cache-max-size its SSD prefix cache in `$base/cache`
-        // is `auto`, half the free disk.
-        let disk_cache = native.disk_cache_bytes.unwrap_or(OMLX_DISK_CACHE_BYTES);
-        command.extend([
-            "'--model-dir'".into(),
-            "\"$models\"".into(),
-            "'--base-path'".into(),
-            "\"$base\"".into(),
-            "'--paged-ssd-cache-max-size'".into(),
-            quote(&disk_cache.to_string()),
-            "'--no-hf-cache'".into(),
-        ]);
+        // every model in the machine's Hugging Face cache.
+        command.extend(
+            [
+                "'--model-dir'",
+                "\"$models\"",
+                "'--base-path'",
+                "\"$base\"",
+                "'--no-hf-cache'",
+            ]
+            .map(String::from),
+        );
     }
     no_newline(profile, &deployment.health_path)?;
-    let address = listening(ranks, 0)?;
-    let health = quote(&deployment.health_url(address));
+    let health = quote(&format!(
+        "http://127.0.0.1:{}{}",
+        deployment.api_port, deployment.health_path
+    ));
     let _ = writeln!(
         out,
-        "stop_server\nmkdir -p \"$run\"\ncd \"$run\"\n{setup}cairn_event engineStart 0\n{} >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\n{RECORD_PID}",
+        "stop_server\nmkdir -p \"$run\"\ncd \"$run\"\n{setup}cairn_event engineStart 0\n{} >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\nprintf '%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" >\"$run/$name.pid\"",
         command.join(" "),
     );
     let answered = match native.server {
         // oMLX's health answers once its startup load has finished, whether
         // or not the model loaded (a 507 when it does not fit is logged, not
-        // fatal), so the answer must count the model in. And it must be this
-        // server's: its status, asked with this deployment's key, lists the
-        // served name, which another deployment's server on the port does not.
-        Server::Omlx => {
-            let status = quote(&deployment.url(address, "/v1/models/status"));
-            let listed = quote(&format!(
-                "\"id\": *\"{}\"",
-                regex_literal(&profile.served_name)
-            ));
-            format!(
-                "if health=\"$(curl -fsS --max-time 5 {KEY_HEADER} {health})\" && curl -fsS --max-time 5 {KEY_HEADER} {status} | grep -Eq {listed}; then\n    if printf '%s' \"$health\" | grep -Eq '\"loaded_count\": *[1-9]'; then exit 0; fi\n    echo \"server $name answers its health check with no model loaded, so its load failed; its last errors:\"\n    {ERROR_LINES}\n    stop_server || true\n    exit 1\n  fi"
-            )
-        }
-        _ => {
-            format!("if curl -fsS -o /dev/null --max-time 5 {KEY_HEADER} {health}; then exit 0; fi")
-        }
+        // fatal), so the answer must count the model in.
+        Server::Omlx => format!(
+            "if health=\"$(curl -fsS --max-time 5 {KEY_HEADER} {health})\"; then\n    if printf '%s' \"$health\" | grep -Eq '\"loaded_count\": *[1-9]'; then exit 0; fi\n    echo \"server $name answers its health check with no model loaded, so its load failed; its last errors:\"\n    {ERROR_LINES}\n    stop_server || true\n    exit 1\n  fi"
+        ),
+        _ => format!("if curl -fsS -o /dev/null --max-time 5 {KEY_HEADER} {health}; then exit 0; fi"),
     };
     let _ = writeln!(
         out,
-        "while true; do\n  if ! kill -0 \"$pid\" 2>/dev/null; then\n    echo \"server $name exited before it was healthy; its last errors:\"\n    {ERROR_LINES}\n    rm -f \"$run/$name.pid\"\n    exit 1\n  fi\n  {answered}\n  sleep {HEALTH_POLL_SECS}\ndone"
+        "while true; do\n  {answered}\n  if ! kill -0 \"$pid\" 2>/dev/null; then\n    echo \"server $name exited before it was healthy; its last errors:\"\n    {ERROR_LINES}\n    rm -f \"$run/$name.pid\"\n    exit 1\n  fi\n  sleep {HEALTH_POLL_SECS}\ndone"
     );
     Ok(out)
 }
 
-/// What start records of the server it launched, in `$run/$name.pid`: its
-/// pid, its start time, and the artifact directory it runs from. The executor
-/// reads all three (`cairn-exec`'s `inference_engines::PidFile`): the first
-/// two identify the live process, and the third keeps its runtime from being
-/// pruned while it runs.
-const RECORD_PID: &str =
-    r#"printf '%s\n%s\n%s\n' "$pid" "$(launched_at "$pid")" "$art" >"$run/$name.pid""#;
-
 /// The server's last error lines from its log, else its last lines.
-/// `text` as an extended regular expression matching it literally.
-fn regex_literal(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if "\\.^$|?*+()[]{}".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
 const ERROR_LINES: &str = r#"grep -E 'Error|error|ERROR|Exception' "$run/$name.log" | tail -n 6 || tail -n 10 "$run/$name.log""#;
 
 /// What an oMLX start makes before the server starts: `$models`, the folder
@@ -1556,12 +1211,6 @@ const ERROR_LINES: &str = r#"grep -E 'Error|error|ERROR|Exception' "$run/$name.l
 /// `/v1/models` `max_model_len`. The settings file is the pinned release's
 /// (`version` 3 is oMLX 0.8.4's), so a profile pinning another release is
 /// verified before it is trusted, like any change.
-///
-/// The server's own settings (`$base/settings.json`) are oMLX's to write:
-/// the start passes the SSD cache bound as `--paged-ssd-cache-max-size`,
-/// which outranks the file and the environment and which oMLX 0.8.4 and
-/// 0.8.5 persist into the file at startup, so the file states the bound
-/// too. The same release caution holds for the flag.
 fn omlx_setup(out: &mut String, served: &str, snapshot: &str, context: Option<u64>) {
     let context = context
         .map(|tokens| format!(r#","max_context_window":{tokens}"#))
@@ -1650,7 +1299,6 @@ mod tests {
             api_port: port,
             api_path: "/v1".into(),
             health_path: "/v1/models".into(),
-            standby: false,
         }
     }
 
@@ -1687,13 +1335,11 @@ mod tests {
             MachineAt {
                 name: "bginf-sp1".into(),
                 address: Some("10.20.20.40".into()),
-                listen: Some("10.20.20.40".into()),
                 link: Some("10.0.1.1".into()),
             },
             MachineAt {
                 name: "bginf-sp2".into(),
                 address: Some("10.20.20.41".into()),
-                listen: Some("10.20.20.41".into()),
                 link: Some("10.0.1.2".into()),
             },
         ]
@@ -1835,7 +1481,6 @@ mod tests {
             }],
             host: HostOptions {
                 gpus: true,
-                network_host: true,
                 ..HostOptions::default()
             },
             files: None,
@@ -1952,7 +1597,6 @@ mod tests {
                 &[MachineAt {
                     name: "fedora".into(),
                     address: None,
-                    listen: Some("10.20.20.43".into()),
                     link: None,
                 }],
             );
@@ -1995,7 +1639,6 @@ mod tests {
                 &[MachineAt {
                     name: "fedora".into(),
                     address: None,
-                    listen: Some("10.20.20.43".into()),
                     link: None,
                 }],
             )
@@ -2018,7 +1661,6 @@ mod tests {
             &[MachineAt {
                 name: "fedora".into(),
                 address: Some("10.20.20.43".into()),
-                listen: Some("10.20.20.43".into()),
                 link: None,
             }],
         )
@@ -2027,69 +1669,10 @@ mod tests {
         assert!(!start.contains("ssh "));
         assert!(start.contains("sha256sum -c"));
         assert!(start.contains("'/models/hub/models--Qwen--Qwen3-Embedding-4B-GGUF/snapshots/6821d6ad3681a4b137b066b76094fa82ebd0a380/Qwen3-Embedding-4B-Q8_0.gguf'"));
-        // The embedder names 0.0.0.0, as every profile written before
-        // `{host}` does: it listens on the machine's address all the same.
         assert!(
-            start.contains("--network host")
-                && start.contains("'--host' '10.20.20.43' '--port' '8090'")
-                && start.contains("'http://10.20.20.43:8090/v1/models'"),
-            "it listens, and is polled, on its machine's address: {start}"
+            start.contains("-p 8090:8090"),
+            "no host network: the port is published"
         );
-        assert!(!start.contains(EVERY_INTERFACE) && !start.contains("127.0.0.1"));
-    }
-
-    #[test]
-    fn a_server_never_listens_on_every_interface() {
-        assert_eq!(
-            listen_where("--host 0.0.0.0 --bind=0.0.0.0:80 '0.0.0.0'", "{host}"),
-            "--host {host} --bind={host}:80 '{host}'"
-        );
-        assert_eq!(
-            listen_where("10.0.0.0.1 0.0.0.01 1.0.0.0.0", "x"),
-            "10.0.0.0.1 0.0.0.01 1.0.0.0.0",
-            "only the whole address"
-        );
-
-        // A container on the bridge network cannot bind the machine's
-        // address, and a port published from it listens everywhere.
-        let mut bridged = embedder();
-        let Engine::Container(container) = &mut bridged.engine else {
-            unreachable!()
-        };
-        container.host.network_host = false;
-        let why = render(&bridged, &deployment("embed", &["fedora"], 8090), &fedora())
-            .unwrap_err()
-            .0;
-        assert!(why.contains("bridge network"), "{why}");
-
-        // A machine with no address of its own renders no server.
-        let mut unknown = fedora();
-        unknown[0].listen = None;
-        let why = render(
-            &embedder(),
-            &deployment("embed", &["fedora"], 8090),
-            &unknown,
-        )
-        .unwrap_err()
-        .0;
-        assert!(
-            why.contains("no address for its server to listen on"),
-            "{why}"
-        );
-
-        // An operator's command start listens on its head's address too.
-        let mut command = embedder();
-        command.engine = Engine::Command {
-            start: "podman run --network host x --host 0.0.0.0 --port 8090".into(),
-            stop: None,
-            description: None,
-        };
-        let rendered = render(&command, &deployment("embed", &["fedora"], 8090), &fedora());
-        assert_eq!(
-            rendered.unwrap().start,
-            "podman run --network host x --host 10.20.20.43 --port 8090"
-        );
-        render(&command, &deployment("embed", &["fedora"], 8090), &unknown).unwrap_err();
     }
 
     /// Every `-v` a script's container runs pass, as `(host side, container
@@ -2119,7 +1702,6 @@ mod tests {
         vec![MachineAt {
             name: "fedora".into(),
             address: None,
-            listen: Some("10.20.20.43".into()),
             link: None,
         }]
     }
@@ -2241,7 +1823,6 @@ mod tests {
         let fedora = [MachineAt {
             name: "fedora".into(),
             address: None,
-            listen: Some("10.20.20.43".into()),
             link: None,
         }];
         let mut profile = embedder();
@@ -2298,7 +1879,6 @@ mod tests {
             &[MachineAt {
                 name: "fedora".into(),
                 address: None,
-                listen: Some("10.20.20.43".into()),
                 link: None,
             }],
         )
@@ -2330,7 +1910,6 @@ mod tests {
             &[MachineAt {
                 name: "fedora".into(),
                 address: None,
-                listen: Some("10.20.20.43".into()),
                 link: None,
             }],
         )
@@ -2394,7 +1973,6 @@ mod tests {
             .to_vec(),
             env: BTreeMap::new(),
             context: None,
-            disk_cache_bytes: None,
         });
         profile
     }
@@ -2432,12 +2010,11 @@ mod tests {
                 },
             },
             program: MLX_PROGRAM.into(),
-            args: ["--model", "{snapshot}", "--host", "{host}", "--port", "{port}"]
+            args: ["--model", "{snapshot}", "--host", "0.0.0.0", "--port", "{port}"]
                 .map(String::from)
                 .to_vec(),
             env: BTreeMap::new(),
             context: None,
-            disk_cache_bytes: None,
         });
         profile
     }
@@ -2446,7 +2023,6 @@ mod tests {
         vec![MachineAt {
             name: "studio".into(),
             address: Some("10.20.20.60".into()),
-            listen: Some("10.20.20.60".into()),
             link: None,
         }]
     }
@@ -2486,8 +2062,7 @@ mod tests {
             !start.contains("$rt") && !start.contains("ssh "),
             "no container runtime and no peers"
         );
-        assert!(start.contains("art=\"${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/artifacts\"/'a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8'"));
-        assert!(start.contains("run=\"${CAIRN_INFERENCE_DIR:-$HOME/.cairn/inference}/run\""));
+        assert!(start.contains("art=\"$HOME/.cairn/inference/artifacts\"/'a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8'"));
         assert!(start.contains("| sha256sum -c --quiet -"));
         assert!(
             start.contains("cairn_fetch 0 'Qwen/Qwen3-Embedding-4B-GGUF@6821d6ad3681a4b137b066b76094fa82ebd0a380/Qwen3-Embedding-4B-Q8_0.gguf' 1073741824 'https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/Qwen3-Embedding-4B-Q8_0.gguf'"),
@@ -2510,10 +2085,10 @@ mod tests {
         );
         assert!(start.contains("name='cairn-embed-r0'"));
         assert!(start.contains(
-            "printf '%s\\n%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" \"$art\" >\"$run/$name.pid\""
+            "printf '%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" >\"$run/$name.pid\""
         ));
         assert!(
-            start.contains("--max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://10.20.20.60:8090/v1/models'")
+            start.contains("--max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://127.0.0.1:8090/v1/models'")
         );
         assert!(
             start.find("stop_server\n").unwrap() < start.find("nohup env").unwrap(),
@@ -2572,12 +2147,11 @@ mod tests {
                 },
             },
             program: OMLX_PROGRAM.into(),
-            args: ["serve", "--host", "{host}", "--port", "{port}", "--headless"]
+            args: ["serve", "--host", "0.0.0.0", "--port", "{port}", "--headless"]
                 .map(String::from)
                 .to_vec(),
             env: BTreeMap::new(),
             context: None,
-            disk_cache_bytes: None,
         });
         profile
     }
@@ -2605,19 +2179,12 @@ mod tests {
             "the model is pinned, so oMLX loads it before /health answers: {start}"
         );
         assert!(
-            start.contains("\"$art/env/bin\"/'omlx' 'serve' '--host' '10.20.20.60' '--port' '8000' '--headless' '--model-dir' \"$models\" '--base-path' \"$base\" '--paged-ssd-cache-max-size' '8589934592' '--no-hf-cache' >\"$run/$name.log\""),
+            start.contains("\"$art/env/bin\"/'omlx' 'serve' '--host' '0.0.0.0' '--port' '8000' '--headless' '--model-dir' \"$models\" '--base-path' \"$base\" '--no-hf-cache' >\"$run/$name.log\""),
             "{start}"
         );
-        assert!(
-            start.contains(
-                "if health=\"$(curl -fsS --max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://10.20.20.60:8000/health')\" && curl -fsS --max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://10.20.20.60:8000/v1/models/status' | grep -Eq '\"id\": *\"DeepSeek-V4\\.1-Flash-1017\"'; then"
-            ),
-            "the answer is this deployment's own server, asked with its key: {start}"
-        );
-        assert!(
-            start.find("if ! kill -0 \"$pid\"").unwrap() < start.find("if health=").unwrap(),
-            "a server that lost its port exits; it is caught before another's answer is read: {start}"
-        );
+        assert!(start.contains(
+            "if health=\"$(curl -fsS --max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://127.0.0.1:8000/health')\"; then"
+        ));
         assert!(
             start.contains("grep -Eq '\"loaded_count\": *[1-9]'"),
             "a health answer with nothing loaded is a failed load"
@@ -2627,7 +2194,7 @@ mod tests {
         // and its start time is recorded beside it: the executor attributes
         // memory to the process this pid file names.
         assert!(
-            start.contains("'--no-hf-cache' >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\nprintf '%s\\n%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" \"$art\" >\"$run/$name.pid\""),
+            start.contains("'--no-hf-cache' >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\nprintf '%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" >\"$run/$name.pid\""),
             "{start}"
         );
         assert!(start.contains("nohup env -i "), "nohup and env both exec");
@@ -2656,79 +2223,6 @@ mod tests {
             "{start}"
         );
         assert!(!start.contains("131072'"), "no flag carries it: {start}");
-    }
-
-    /// oMLX's SSD prefix cache defaults to `auto`, half the free disk
-    /// (`omlx/settings.py` `CacheSettings.ssd_cache_max_size`), and holds
-    /// the GDN sidecars on the same budget (`omlx/cache/paged_ssd_cache.py`
-    /// `_tracked_ssd_size`). Every rendered start bounds it, by the
-    /// profile's `diskCacheBytes` or the default, and no profile can put
-    /// `auto` or another bound back.
-    #[test]
-    fn an_omlx_ssd_cache_is_always_a_finite_bound() {
-        let bound = |start: &str| -> u64 {
-            let flag = "'--paged-ssd-cache-max-size' '";
-            assert_eq!(
-                start.matches("--paged-ssd-cache-max-size").count(),
-                1,
-                "{start}"
-            );
-            let at = start.find(flag).unwrap() + flag.len();
-            let bytes = &start[at..at + start[at..].find('\'').unwrap()];
-            bytes.parse().unwrap()
-        };
-        let with = |set: &dyn Fn(&mut Native)| {
-            let mut profile = omlx_chat();
-            let Engine::Native(native) = &mut profile.engine else {
-                unreachable!()
-            };
-            set(native);
-            render(&profile, &omlx_deployment(), &studio()).map(|rendered| rendered.start)
-        };
-        assert_eq!(bound(&with(&|_| {}).unwrap()), OMLX_DISK_CACHE_BYTES);
-        assert_eq!(
-            bound(&with(&|native| native.disk_cache_bytes = Some(20 << 30)).unwrap()),
-            20 << 30
-        );
-        for refused in [
-            with(&|native| native.disk_cache_bytes = Some(0)),
-            with(&|native| {
-                native
-                    .args
-                    .extend(["--paged-ssd-cache-max-size".into(), "auto".into()])
-            }),
-            with(&|native| native.args.push("--paged-ssd-cache-max-size=auto".into())),
-            with(&|native| {
-                native
-                    .args
-                    .extend(["--paged-ssd-cache-dir".into(), "/tmp".into()])
-            }),
-            with(&|native| {
-                native
-                    .env
-                    .insert("OMLX_SSD_CACHE_MAX_SIZE".into(), "auto".into());
-            }),
-            with(&|native| {
-                native
-                    .env
-                    .insert("OMLX_SSD_CACHE_DIR".into(), "/tmp".into());
-            }),
-        ] {
-            let refusal = refused.unwrap_err();
-            assert!(refusal.0.contains("diskCacheBytes"), "{refusal:?}");
-        }
-        let mut mlx = mlx_chat();
-        let Engine::Native(native) = &mut mlx.engine else {
-            unreachable!()
-        };
-        native.disk_cache_bytes = Some(8 << 30);
-        let refusal = render(&mlx, &deployment("chat", &["studio"], 8000), &studio()).unwrap_err();
-        assert!(
-            refusal
-                .0
-                .contains("only an omlx server takes diskCacheBytes"),
-            "{refusal:?}"
-        );
     }
 
     #[test]
@@ -2784,32 +2278,6 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout), "");
-    }
-
-    /// The renderer spells the executor's inference layout itself, since this
-    /// facet cannot depend on cairn-common; the two must agree.
-    #[test]
-    fn the_scripts_keep_their_state_where_the_executor_says() {
-        use cairn_common::executor_paths as executor;
-        assert_eq!(INFERENCE_DIR_ENV, executor::INFERENCE_DIR_ENV);
-        let inference = format!(
-            "${{{}:-$HOME/.cairn/{}}}",
-            executor::INFERENCE_DIR_ENV,
-            executor::INFERENCE_DIR
-        );
-        assert_eq!(
-            SOURCES,
-            format!("{inference}/{}", executor::INFERENCE_SOURCES_DIR)
-        );
-        assert_eq!(
-            ARTIFACTS,
-            format!("{inference}/{}", executor::INFERENCE_ARTIFACTS_DIR)
-        );
-        assert_eq!(RUN, format!("{inference}/{}", executor::INFERENCE_RUN_DIR));
-        assert_eq!(
-            executor::user_inference_dir(std::path::Path::new("/u")),
-            std::path::Path::new("/u/.cairn/inference")
-        );
     }
 
     #[test]
@@ -2966,8 +2434,7 @@ mod tests {
                 Some(&StartEvent::FetchBegin {
                     rank: 2,
                     file: file(),
-                    expected: None,
-                    source: None,
+                    expected: None
                 })
             );
             assert_eq!(
@@ -2975,8 +2442,7 @@ mod tests {
                 Some(&StartEvent::FetchEnd {
                     rank: 2,
                     file: file(),
-                    bytes: 5000,
-                    source: None,
+                    bytes: 5000
                 })
             );
             let samples = samples(&ran.events);
@@ -3002,8 +2468,7 @@ mod tests {
                 Some(&StartEvent::FetchBegin {
                     rank: 0,
                     file: "o/m@r/a".into(),
-                    expected: Some(5000),
-                    source: None,
+                    expected: Some(5000)
                 })
             );
             let begins = ran
@@ -3018,8 +2483,7 @@ mod tests {
                     StartEvent::FetchEnd {
                         rank: 0,
                         file: "o/m@r/a".into(),
-                        bytes: 5000,
-                        source: None,
+                        bytes: 5000
                     },
                     StartEvent::Cached {
                         rank: 0,
@@ -3085,312 +2549,6 @@ mod tests {
                 ran.events.last(),
                 Some(StartEvent::FetchEnd { bytes: 5000, .. })
             ));
-        }
-
-        /// A stub peer per URL: `busy` answers 503, `dead` never connects,
-        /// `good` serves `$src`, `bad` serves the wrong bytes, `cut` serves
-        /// 2000 bytes then fails, `range` answers 416 once and then serves.
-        /// Each call records the partial file's size when it began, and
-        /// whether it saw the Hugging Face token, in `$d/calls`.
-        const PEERS: &str = r#"
-cairn_peer_get() {
-  echo "$1 $(cairn_size "$4" 2>/dev/null || echo 0) token=$3 hf=${HF_TOKEN:-none}" >>"$d/calls"
-  case "$1" in
-    busy) printf 503; return 22 ;;
-    dead) printf 000; return 7 ;;
-    good) cat "$src" >"$4"; printf 200 ;;
-    bad) head -c 5000 /dev/urandom >"$4"; printf 200 ;;
-    cut) head -c 2000 /dev/zero >"$4"; printf 200; return 18 ;;
-    range) if [ -e "$d/ranged" ]; then cat "$src" >"$4"; printf 206; else touch "$d/ranged"; printf 416; return 22; fi ;;
-  esac
-}
-hf_get() { echo "hf $(cairn_size "$2" 2>/dev/null || echo 0)" >>"$d/calls"; size=$(cairn_size "$2" 2>/dev/null || echo 0); head -c $((5000 - size)) /dev/zero >>"$2"; }
-export CAIRN_BLOB_SOURCES="$d/sources"
-"#;
-
-        fn sources(dir: &std::path::Path, peers: &[&str]) -> String {
-            let lines: String = peers
-                .iter()
-                .map(|peer| format!("$pin peer:{peer} {peer} pinpin tok-{peer}\\n"))
-                .collect();
-            let _ = dir;
-            format!("printf \"{lines}\" >\"$d/sources\"\n")
-        }
-
-        fn calls(dir: &std::path::Path) -> Vec<String> {
-            std::fs::read_to_string(dir.join("calls"))
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_string)
-                .collect()
-        }
-
-        fn fallbacks(events: &[StartEvent]) -> Vec<(String, PeerSourceFailure)> {
-            events
-                .iter()
-                .filter_map(|event| match event {
-                    StartEvent::FetchFallback { from, reason, .. } => Some((from.clone(), *reason)),
-                    _ => None,
-                })
-                .collect()
-        }
-
-        fn ended_by(events: &[StartEvent]) -> Option<String> {
-            events.iter().find_map(|event| match event {
-                StartEvent::FetchEnd { source, .. } => source.clone(),
-                _ => None,
-            })
-        }
-
-        use cairn_common::inference_start_events::FallbackReason as PeerSourceFailure;
-
-        #[test]
-        fn peers_are_tried_in_order_and_each_given_up_on_says_why() {
-            let dir = tempfile::tempdir().unwrap();
-            let body = format!(
-                "{PEERS}{}cairn_fetch 0 'o/m@r/w' 5000 unused \"$d/hf/w\" sha256 \"$pin\"\n",
-                sources(dir.path(), &["busy", "dead", "good"])
-            );
-            let ran = run(dir.path(), &body);
-            assert!(ran.ok, "{:?}", ran.events);
-            assert!(matches!(
-                ran.events.first(),
-                Some(StartEvent::FetchBegin { source: Some(source), .. }) if source == "peer:busy"
-            ));
-            assert_eq!(
-                fallbacks(&ran.events),
-                [
-                    ("peer:busy".to_string(), PeerSourceFailure::Busy),
-                    ("peer:dead".to_string(), PeerSourceFailure::Unreachable),
-                ]
-            );
-            assert_eq!(ended_by(&ran.events).as_deref(), Some("peer:good"));
-            let calls = calls(dir.path());
-            assert!(
-                calls.iter().all(|call| !call.starts_with("hf ")),
-                "{calls:?}"
-            );
-            assert!(dir.path().join("hf/w").exists());
-        }
-
-        #[test]
-        fn a_peer_that_dies_mid_body_is_resumed_from_hugging_face() {
-            let dir = tempfile::tempdir().unwrap();
-            let body = format!(
-                "{PEERS}{}cairn_fetch 0 'o/m@r/w' 5000 unused \"$d/hf/w\" sha256 \"$pin\"\n",
-                sources(dir.path(), &["cut"])
-            );
-            let ran = run(dir.path(), &body);
-            assert!(ran.ok, "{:?}", ran.events);
-            assert_eq!(
-                fallbacks(&ran.events),
-                [("peer:cut".to_string(), PeerSourceFailure::Transfer)]
-            );
-            assert_eq!(ended_by(&ran.events).as_deref(), Some("hf"));
-            assert!(calls(dir.path()).contains(&"hf 2000".to_string()));
-        }
-
-        #[test]
-        fn wrong_bytes_from_a_peer_fall_back_to_hugging_face_from_scratch() {
-            let dir = tempfile::tempdir().unwrap();
-            let body = format!(
-                "{PEERS}{}cairn_fetch 0 'o/m@r/w' 5000 unused \"$d/hf/w\" sha256 \"$pin\"\n",
-                sources(dir.path(), &["bad"])
-            );
-            let ran = run(dir.path(), &body);
-            assert!(ran.ok, "{:?}", ran.events);
-            assert_eq!(
-                fallbacks(&ran.events),
-                [("peer:bad".to_string(), PeerSourceFailure::Checksum)]
-            );
-            assert!(calls(dir.path()).contains(&"hf 0".to_string()));
-            assert_eq!(ended_by(&ran.events).as_deref(), Some("hf"));
-        }
-
-        #[test]
-        fn a_stale_whole_part_is_refetched_from_zero_and_a_416_is_retried_once() {
-            let dir = tempfile::tempdir().unwrap();
-            let body = format!(
-                "{PEERS}{}mkdir -p \"$d/hf\"; head -c 6000 /dev/zero >\"$d/hf/w.part\"\ncairn_fetch 0 'o/m@r/w' 5000 unused \"$d/hf/w\" sha256 \"$pin\"\n",
-                sources(dir.path(), &["range"])
-            );
-            let ran = run(dir.path(), &body);
-            assert!(ran.ok, "{:?}", ran.events);
-            let calls = calls(dir.path());
-            assert_eq!(calls.len(), 2, "{calls:?}");
-            assert!(
-                calls.iter().all(|call| call.starts_with("range 0 ")),
-                "{calls:?}"
-            );
-            assert!(fallbacks(&ran.events).is_empty());
-            assert_eq!(ended_by(&ran.events).as_deref(), Some("peer:range"));
-        }
-
-        #[test]
-        fn tokens_stay_with_their_own_source() {
-            let dir = tempfile::tempdir().unwrap();
-            let body = format!(
-                "{PEERS}{}export HF_TOKEN=hf-secret\nhf_get() {{ echo \"hf peer=${{ptoken:-none}}\" >>\"$d/calls\"; cat \"$src\" >\"$2\"; }}\ncairn_fetch 0 'o/m@r/w' 5000 unused \"$d/hf/w\" sha256 \"$pin\"\n",
-                sources(dir.path(), &["busy"])
-            );
-            let ran = run(dir.path(), &body);
-            assert!(ran.ok, "{:?}", ran.events);
-            let calls = calls(dir.path());
-            assert_eq!(
-                calls,
-                ["busy 0 token=tok-busy hf=hf-secret", "hf peer=none"],
-                "the stub peer sees the variable, which the real request never sends"
-            );
-        }
-
-        #[test]
-        fn without_a_sources_file_or_off_the_head_events_keep_their_old_shape() {
-            let dir = tempfile::tempdir().unwrap();
-            let body = format!(
-                "{PEERS}{}cairn_fetch 1 'o/m@r/x' 5000 unused \"$d/hf/x\" sha256 \"$pin\"\nunset CAIRN_BLOB_SOURCES\ncairn_fetch 0 'o/m@r/y' 5000 unused \"$d/hf/y\" sha256 \"$pin\"\n",
-                sources(dir.path(), &["good"])
-            );
-            let ran = run(dir.path(), &body);
-            assert!(ran.ok, "{:?}", ran.events);
-            assert!(ran.events.iter().all(|event| !matches!(
-                event,
-                StartEvent::FetchBegin {
-                    source: Some(_),
-                    ..
-                } | StartEvent::FetchEnd {
-                    source: Some(_),
-                    ..
-                }
-            )));
-            assert!(calls(dir.path()).iter().all(|call| call.starts_with("hf ")));
-        }
-
-        /// Local sources as the executor writes them: `local_line <path>
-        /// [verified sha256] [hint]` lists a file at its size and time. Hugging
-        /// Face serves `$src` and records each call in `$d/calls`.
-        const LOCAL: &str = r#"
-hf_get() { echo hf >>"$d/calls"; cat "$src" >"$2"; }
-export CAIRN_LOCAL_SOURCES="$d/local" CAIRN_LOCAL_LEARNED="$d/learned"
-mkdir -p "$d/elsewhere"
-local_line() { printf '%s %s %s - %s %s\n' "$(cairn_size "$1")" "$(cairn_mtime "$1")" "${2:--}" "${3:--}" "$1" >>"$d/local"; }
-"#;
-
-        fn learned(dir: &std::path::Path) -> Vec<String> {
-            std::fs::read_to_string(dir.join("learned"))
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_string)
-                .collect()
-        }
-
-        #[test]
-        fn a_matching_file_elsewhere_on_the_machine_is_placed_not_downloaded() {
-            let dir = tempfile::tempdir().unwrap();
-            let body = format!(
-                "{LOCAL}cp \"$src\" \"$d/elsewhere/other rev.bin\"; head -c 5000 /dev/urandom >\"$d/elsewhere/decoy\"\nlocal_line \"$d/elsewhere/decoy\"; local_line \"$d/elsewhere/other rev.bin\"\ncairn_fetch 0 'o/m@r/w' 5000 unused \"$d/hf/w\" sha256 \"$pin\"\n"
-            );
-            let ran = run(dir.path(), &body);
-            assert!(ran.ok, "{:?}", ran.events);
-            let from = dir.path().join("elsewhere/other rev.bin");
-            assert_eq!(
-                ran.events,
-                [
-                    StartEvent::LocalBegin {
-                        rank: 0,
-                        file: "o/m@r/w".into(),
-                    },
-                    StartEvent::Found {
-                        rank: 0,
-                        file: "o/m@r/w".into(),
-                        bytes: 5000,
-                        from: from.display().to_string(),
-                    },
-                ]
-            );
-            assert!(calls(dir.path()).is_empty(), "nothing was downloaded");
-            assert_eq!(
-                std::fs::read(dir.path().join("hf/w")).unwrap(),
-                vec![0u8; 5000]
-            );
-            assert_eq!(
-                std::fs::read(&from).unwrap(),
-                vec![0u8; 5000],
-                "the source is left as it was"
-            );
-            let learned = learned(dir.path());
-            assert_eq!(learned.len(), 2, "{learned:?}");
-            assert!(learned[0].ends_with("/elsewhere/decoy"), "{learned:?}");
-            assert!(
-                learned[1].starts_with("sha256 ")
-                    && learned[1].ends_with("/elsewhere/other rev.bin"),
-                "{learned:?}"
-            );
-        }
-
-        #[test]
-        fn a_file_of_the_pinned_size_that_misses_the_pin_is_downloaded() {
-            let dir = tempfile::tempdir().unwrap();
-            let body = format!(
-                "{LOCAL}head -c 5000 /dev/urandom >\"$d/elsewhere/decoy\"; local_line \"$d/elsewhere/decoy\"\ncairn_fetch 0 'o/m@r/w' 5000 unused \"$d/hf/w\" sha256 \"$pin\"\n"
-            );
-            let ran = run(dir.path(), &body);
-            assert!(ran.ok, "{:?}", ran.events);
-            assert!(matches!(
-                ran.events.first(),
-                Some(StartEvent::LocalBegin { .. })
-            ));
-            assert!(matches!(
-                ran.events.last(),
-                Some(StartEvent::FetchEnd { bytes: 5000, .. })
-            ));
-            assert!(!ran
-                .events
-                .iter()
-                .any(|event| matches!(event, StartEvent::Found { .. })));
-            assert_eq!(calls(dir.path()), ["hf"]);
-            let learned = learned(dir.path());
-            assert_eq!(learned.len(), 2, "{learned:?}");
-            assert!(learned[0].ends_with("/elsewhere/decoy"), "{learned:?}");
-            assert!(
-                learned[1].ends_with(&format!("{}", dir.path().join("hf/w").display())),
-                "a file that lands is remembered with its pin: {learned:?}"
-            );
-        }
-
-        #[test]
-        fn a_remembered_hash_is_trusted_only_at_its_size_and_time_and_a_different_one_is_not_read()
-        {
-            let dir = tempfile::tempdir().unwrap();
-            let other = "0".repeat(64);
-            let body = format!(
-                "{LOCAL}cp \"$src\" \"$d/elsewhere/known\"; local_line \"$d/elsewhere/known\" \"$pin\"\n\
-                 cairn_fetch 0 'o/m@r/a' 5000 unused \"$d/hf/a\" sha256 \"$pin\"\n\
-                 : >\"$d/local\"; head -c 5000 /dev/urandom >\"$d/elsewhere/liar\"; local_line \"$d/elsewhere/liar\" \"$pin\"; touch -m -t 202001010000 \"$d/elsewhere/liar\"\n\
-                 cp \"$src\" \"$d/elsewhere/differs\"; local_line \"$d/elsewhere/differs\" {other}\n\
-                 cairn_fetch 0 'o/m@r/b' 5000 unused \"$d/hf/b\" sha256 \"$pin\"\n"
-            );
-            let ran = run(dir.path(), &body);
-            assert!(ran.ok, "{:?}", ran.events);
-            assert!(ran.events.iter().any(|event| matches!(
-                event,
-                StartEvent::Found { file, .. } if file == "o/m@r/a"
-            )));
-            assert!(matches!(
-                ran.events.last(),
-                Some(StartEvent::FetchEnd { file, .. }) if file == "o/m@r/b"
-            ));
-            assert_eq!(
-                calls(dir.path()),
-                ["hf"],
-                "only the second file was downloaded"
-            );
-            let learned = learned(dir.path());
-            assert!(
-                learned
-                    .iter()
-                    .all(|line| !line.contains("/elsewhere/")),
-                "no candidate was hashed: the first was trusted, the liar had moved, the third's hash differs: {learned:?}"
-            );
         }
     }
 

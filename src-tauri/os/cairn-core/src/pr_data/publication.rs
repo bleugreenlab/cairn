@@ -374,7 +374,7 @@ impl HeadDivergence {
     }
 }
 
-pub(crate) fn short_commit(commit: &str) -> &str {
+fn short_commit(commit: &str) -> &str {
     let end = commit
         .char_indices()
         .nth(12)

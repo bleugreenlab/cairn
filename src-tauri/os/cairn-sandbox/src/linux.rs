@@ -178,15 +178,13 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
                 AccessFs::from_read(abi_from_kernel(version.unwrap_or(0)))
             )
         }
-        ReadScope::Withholding { .. } => "withholding refused-on-linux".to_string(),
     };
-    let network = match &policy.reach.network {
+    let network = match policy.reach.network {
         NetworkScope::Ambient => "ambient".to_string(),
         NetworkScope::RelayOnly { port } => format!(
             "tcp-connect-only={port} enforced={}",
             version.is_some_and(|v| v >= NET_TCP_ABI)
         ),
-        NetworkScope::Loopback { .. } => "loopback refused-on-linux".to_string(),
     };
     format!(
         "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] resolve-unix-allow=[{}] reads={reads} network={network} user-runtime={}",
@@ -211,24 +209,10 @@ pub fn is_available() -> bool {
         .is_ok()
 }
 
-/// Why this kernel cannot apply the write floor, read once per process: a
-/// kernel's Landlock support is fixed at boot. See [`crate::fence_unavailable`].
-pub(crate) fn fence_unavailable() -> Option<String> {
-    static REASON: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    REASON
-        .get_or_init(|| crate::landlock_floor_shortfall(kernel_abi(), is_available()))
-        .clone()
-}
-
 /// Install a `pre_exec` hook that confines the child's writes to the policy's
 /// writable set and its unix-socket connections to its own domain plus the
 /// socket-resolvable set. Fail-closed: if the write floor cannot be applied,
 /// the spawn fails rather than running unconfined.
-///
-/// What can be known before the fork is refused here, with its reason: a
-/// kernel without the write floor, and a policy Landlock cannot express. A
-/// failure inside the hook reaches the parent only as an errno, so the hook
-/// is the backstop for what only the child can discover.
 ///
 /// For a read-only-checkout policy the live checkout is absent from
 /// [`SandboxPolicy::writable_paths`] and from
@@ -238,49 +222,24 @@ pub(crate) fn fence_unavailable() -> Option<String> {
 /// Below ABI 9, on a host whose [`user_runtime::host`] measured the mask as
 /// buildable, the hook first hides the user runtime directory; a spawn whose
 /// mask fails is refused like one whose write floor fails.
-pub fn install_pre_exec(cmd: &mut std::process::Command, policy: &SandboxPolicy) -> io::Result<()> {
-    install_pre_exec_given(cmd, policy, fence_unavailable())
-}
-
-/// [`install_pre_exec`] on a host whose ability to fence is `unavailable`.
-fn install_pre_exec_given(
-    cmd: &mut std::process::Command,
-    policy: &SandboxPolicy,
-    unavailable: Option<String>,
-) -> io::Result<()> {
+pub fn install_pre_exec(cmd: &mut std::process::Command, policy: &SandboxPolicy) {
     // Keep clients such as libsystemd-linked tmux from discovering the host
     // user manager. On its own this is not isolation: an explicit address
     // still reaches a socket the runtime mask or Landlock does not cover.
     cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
     cmd.env_remove("XDG_RUNTIME_DIR");
-    if let Some(reason) = unavailable {
-        return Err(crate::fence_unavailable_error(&reason));
-    }
     let runtime_mask = match user_runtime::host() {
         user_runtime::RuntimeMask::Masked(mask) => Some(mask.clone()),
         _ => None,
     };
     let (writable, resolvable) = rule_paths(policy);
-    // Landlock allow-lists, so it cannot withhold a subtree inside a readable
-    // tree, and a preview's reads are its boundary. Refuse the spawn rather
-    // than run branch code with the operator's home readable.
-    if matches!(policy.reach.reads, ReadScope::Withholding { .. })
-        || matches!(policy.reach.network, NetworkScope::Loopback { .. })
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "a branch-preview policy withholds the operator's home, which Landlock cannot enforce; previews run on macOS",
-        ));
-    }
     let readable = match &policy.reach.reads {
         ReadScope::Broad => None,
         ReadScope::Allowlist { roots } => Some(roots.clone()),
-        ReadScope::Withholding { .. } => unreachable!("refused above"),
     };
-    let relay = match &policy.reach.network {
+    let relay = match policy.reach.network {
         NetworkScope::Ambient => None,
-        NetworkScope::RelayOnly { port } => Some(*port),
-        NetworkScope::Loopback { .. } => unreachable!("refused above"),
+        NetworkScope::RelayOnly { port } => Some(port),
     };
 
     // SAFETY: the closure runs in the forked child before exec. The mask makes
@@ -295,7 +254,6 @@ fn install_pre_exec_given(
             restrict(&writable, &resolvable, readable.as_deref(), relay)
         });
     }
-    Ok(())
 }
 
 /// The two rule sets a policy installs, never merged: the writable set (which
@@ -392,21 +350,7 @@ fn restrict(
     Ok(())
 }
 
-/// A ruleset failure as the hook's error. Only an errno crosses back to the
-/// parent (std substitutes EINVAL for an error without one), so the
-/// syscall's own errno is kept where the failure carries it: ENOSYS or
-/// EOPNOTSUPP says what happened, EINVAL says nothing.
-fn to_io<E: std::error::Error + 'static>(e: E) -> io::Error {
-    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&e);
-    while let Some(error) = cause {
-        if let Some(errno) = error
-            .downcast_ref::<io::Error>()
-            .and_then(io::Error::raw_os_error)
-        {
-            return io::Error::from_raw_os_error(errno);
-        }
-        cause = error.source();
-    }
+fn to_io<E: std::fmt::Display>(e: E) -> io::Error {
     io::Error::other(format!("landlock: {e}"))
 }
 
@@ -428,32 +372,13 @@ mod tests {
                     command.env(name, "host-runtime");
                 }
             }
-            install_pre_exec(&mut command, &policy).unwrap();
+            install_pre_exec(&mut command, &policy);
             for name in names {
                 assert!(command
                     .get_envs()
                     .any(|(key, value)| key == OsStr::new(name) && value.is_none()));
             }
         }
-    }
-
-    /// On a kernel with no Landlock the fenced spawn is refused before the
-    /// fork, with words naming Landlock, rather than failing in the hook and
-    /// reaching the caller as `Invalid argument (os error 22)`.
-    #[test]
-    fn a_kernel_without_landlock_refuses_the_spawn_naming_landlock() {
-        let policy = SandboxPolicy::for_run(Path::new("/work/wt"), &[], Vec::new());
-        let mut command = std::process::Command::new("/bin/true");
-        let refused = install_pre_exec_given(
-            &mut command,
-            &policy,
-            crate::landlock_floor_shortfall(None, false),
-        )
-        .expect_err("no fence, no spawn");
-        assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
-        assert_eq!(refused.raw_os_error(), None);
-        let message = refused.to_string();
-        assert!(message.contains("no Landlock (ABI none)"), "{message}");
     }
 
     #[test]
@@ -498,7 +423,7 @@ mod tests {
         let mkdir = |dir: &Path| {
             let mut command = std::process::Command::new("/bin/sh");
             command.args(["-c", &format!("mkdir '{}'", dir.display())]);
-            install_pre_exec(&mut command, &policy).unwrap();
+            install_pre_exec(&mut command, &policy);
             command.output().unwrap()
         };
 
@@ -529,7 +454,7 @@ mod tests {
         let mkdir = |dir: &Path| {
             let mut command = std::process::Command::new("/bin/sh");
             command.args(["-c", &format!("mkdir '{}'", dir.display())]);
-            install_pre_exec(&mut command, &policy).unwrap();
+            install_pre_exec(&mut command, &policy);
             command.output().unwrap()
         };
 
@@ -581,7 +506,7 @@ mod tests {
         let write = |policy: &SandboxPolicy, path: &Path| {
             let mut command = std::process::Command::new("/bin/sh");
             command.args(["-c", &format!("echo after > '{}'", path.display())]);
-            install_pre_exec(&mut command, policy).unwrap();
+            install_pre_exec(&mut command, policy);
             command.output().unwrap()
         };
 

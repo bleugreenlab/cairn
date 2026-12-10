@@ -295,7 +295,7 @@ fn init_line(request: &RenderRequest<'_>, limits: RenderLimits) -> Value {
             "entry": data.get("entry").and_then(Value::as_str).unwrap_or(DEFAULT_ENTRY),
             "files": data.get("files").cloned().unwrap_or_else(|| json!({})),
             "home": {
-                "thread": request.address.thread_home().map(|home| home.path()),
+                "thread": request.address.thread_name(),
                 "project": request.address.project,
             },
         },

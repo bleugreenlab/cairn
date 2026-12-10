@@ -2374,13 +2374,12 @@ mod backend_turn {
         seed_suspended_parent_with_running_child(&db, running_child_snapshot()).await;
         db.execute_script(
             // One row per wake: an INSERT body reads no table, where a counter
-            // UPDATE would walk parent_wake_count and the plan audit would
-            // charge that trigger scan to the production `UPDATE turns`
-            // firing it.
-            "CREATE TABLE parent_wake_count(turn_id TEXT NOT NULL);
+            // UPDATE would walk parent_wakes and the plan audit would charge
+            // that trigger scan to the production `UPDATE turns` firing it.
+            "CREATE TABLE parent_wakes(turn_id TEXT NOT NULL);
              CREATE TRIGGER count_parent_wake AFTER UPDATE OF state ON turns
              WHEN NEW.id='succ' AND OLD.state='pending' AND NEW.state!='pending'
-             BEGIN INSERT INTO parent_wake_count(turn_id) VALUES(NEW.id); END;",
+             BEGIN INSERT INTO parent_wakes(turn_id) VALUES(NEW.id); END;",
         )
         .await
         .unwrap();
@@ -2446,7 +2445,7 @@ mod backend_turn {
         assert_eq!(
             orch.db
                 .local
-                .query_opt_i64("SELECT COUNT(*) FROM parent_wake_count", ())
+                .query_opt_i64("SELECT COUNT(*) FROM parent_wakes", ())
                 .await
                 .unwrap(),
             Some(1)

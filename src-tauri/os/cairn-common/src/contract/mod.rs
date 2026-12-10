@@ -19,13 +19,11 @@ mod globals;
 mod inference;
 mod issues;
 mod jobs;
-mod metrics;
 mod models;
 mod nodes;
 mod operator;
 mod pages;
 mod posts;
-mod previews;
 mod projects;
 mod publish;
 mod registry;
@@ -42,7 +40,6 @@ mod vcs;
 mod workspace;
 
 pub use nodes::ARTIFACT_PATCH_LABEL;
-pub use search::SEARCH_KIND_VALUES;
 pub use specs::BROWSER_ACTIONS;
 pub use types::*;
 
@@ -192,17 +189,9 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     projects::PROJECT_TERMINAL_CONTRACT,
     projects::PROJECT_BROWSER_CONTRACT,
     projects::PROJECT_BROWSER_NETWORK_REQUEST_CONTRACT,
-    previews::PROJECT_PREVIEWS_CONTRACT,
-    previews::ISSUE_PREVIEW_CONTRACT,
-    previews::NODE_PREVIEW_CONTRACT,
-    metrics::PROJECT_METRICS_CONTRACT,
-    metrics::PROJECT_METRIC_CONTRACT,
-    metrics::THREAD_METRICS_CONTRACT,
-    metrics::NODE_METRICS_CONTRACT,
     issues::ISSUE_CONTRACT,
     issues::PROJECT_THREADS_CONTRACT,
     issues::THREAD_CONTRACT,
-    issues::THREAD_CHILDREN_CONTRACT,
     issues::THREAD_QUEUE_CONTRACT,
     issues::THREAD_DB_CONTRACT,
     issues::THREAD_DB_SCHEMA_CONTRACT,
@@ -386,8 +375,6 @@ mod tests {
             ResourceKind::IssueMessages,
             ResourceKind::ProjectMessages,
             ResourceKind::TaskMessages,
-            ResourceKind::Node,
-            ResourceKind::Task,
         ] {
             assert_eq!(append_keys(kind), node, "{kind:?}");
         }

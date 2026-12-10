@@ -14,30 +14,15 @@ use crate::orchestrator::Orchestrator;
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use crate::transcripts::stream_store::{insert_event_conn, EventInsert};
 
-static KICK: std::sync::LazyLock<tokio::sync::Notify> =
-    std::sync::LazyLock::new(tokio::sync::Notify::new);
-
-/// Deliver committed intents now instead of at the next interval tick. Called
-/// after a commit that enqueued one, so a card's change event reaches it
-/// within milliseconds of the write. A kick with no pass waiting is kept for
-/// the next one.
-pub(crate) fn kick() {
-    KICK.notify_one();
-}
-
 /// Hosts call this once with the other process-lifetime workers. The immediate
-/// first tick recovers committed intents even when no new request is filed;
-/// the interval is the backstop for a commit nobody kicked.
+/// first tick recovers committed intents even when no new request is filed.
 pub(crate) fn spawn(orch: Orchestrator) {
     cairn_common::task::spawn(async move {
         let mut passes = 0_u32;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tokio::select! {
-                _ = interval.tick() => {}
-                () = KICK.notified() => {}
-            }
+            interval.tick().await;
             passes = (passes + 1) % 720;
             if passes == 1 {
                 if let Err(error) =
@@ -109,14 +94,7 @@ async fn deliver(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), Stri
             Ok(())
         }
         "wake" => deliver_wake(orch, intent).await,
-        "reference" => match intent
-            .payload
-            .get("phase")
-            .and_then(serde_json::Value::as_str)
-        {
-            Some("settled") => deliver_settled(orch, intent).await,
-            _ => deliver_reference(orch, intent).await,
-        },
+        "reference" => deliver_reference(orch, intent).await,
         "dispatch" => {
             let event_id = payload_str(intent, "authorization_event_id")?;
             match requests::dispatch_disposition(&orch.db.local, event_id)
@@ -149,10 +127,24 @@ fn payload_str<'a>(intent: &'a RequestOutbox, key: &str) -> Result<&'a str, Stri
 async fn thread_target(
     orch: &Orchestrator,
     project: &str,
-    home: &cairn_uri::ThreadHome,
+    name: &str,
 ) -> Result<(Arc<LocalDb>, String), String> {
     let db = orch.db.for_project(project).await;
-    let id = crate::threads::thread_id_by_home(&db, project, home)
+    let (project, name) = (project.to_string(), name.to_string());
+    let id = db
+        .read(move |conn| {
+            let (project, name) = (project.clone(), name.clone());
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT t.id FROM threads t JOIN projects p ON p.id=t.project_id
+                 WHERE p.key=?1 COLLATE NOCASE AND t.name=?2 LIMIT 1",
+                        params![project.as_str(), name.as_str()],
+                    )
+                    .await?;
+                rows.next().await?.map(|row| row.text(0)).transpose()
+            })
+        })
         .await
         .map_err(|e| e.to_string())?
         .ok_or("request destination thread is not readable")?;
@@ -235,164 +227,66 @@ fn wake_content(intent: &RequestOutbox) -> Result<String, String> {
     Ok(super::scrub_text(content))
 }
 
-/// Each named request's outcome as a waiting call would have resumed with it,
-/// so a filer that did not wait reads the same answer.
-async fn outcomes(orch: &Orchestrator, intent: &RequestOutbox) -> Result<String, String> {
-    let mut text = String::new();
-    let ids = intent
-        .payload
-        .get("request_ids")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str);
-    for id in ids {
-        if let Some(request) = requests::get_request(&orch.db.local, id)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            text.push_str("\n\n");
-            text.push_str(&super::wait::render_outcome(&request));
-        }
-    }
-    Ok(super::scrub_text(text))
-}
-
-/// Whether the run that filed a contribution can still act on its outcome.
-enum Filer {
-    Live {
-        db: Arc<LocalDb>,
-        job_id: String,
-        run_id: String,
-    },
-    /// Why it cannot: its node ended, or its issue is resolved.
-    Gone(&'static str),
-}
-
-async fn filer(orch: &Orchestrator, run_id: &str) -> Result<Filer, String> {
-    let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let run = run_id.to_string();
-    let row = db
-        .read(move |conn| {
-            let run = run.clone();
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        concat!(
-                            "SELECT j.id, j.status, EXISTS(SELECT 1 FROM issues resolved_issue WHERE resolved_issue.id = j.issue_id AND ",
-                            cairn_db::resolved_issue_sql!(),
-                            ") FROM runs r JOIN jobs j ON j.id = r.job_id WHERE r.id = ?1"
-                        ),
-                        params![run.as_str()],
+async fn deliver_wake(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), String> {
+    let destination = intent
+        .destination
+        .as_deref()
+        .ok_or("request wake lacks destination")?;
+    let content = wake_content(intent)?;
+    match parse_uri(destination) {
+        Some(CairnResource::Thread {
+            project,
+            name,
+            path,
+        }) if path.is_empty() => {
+            let (db, thread_id) = thread_target(orch, &project, &name).await?;
+            let (job_id, run_id) = thread_run(&db, &thread_id).await?;
+            let key = format!("operator-request:{}", intent.id);
+            let recipient_job_id = job_id.clone();
+            db.write(move |conn| {
+                let job_id = recipient_job_id.clone();
+                let run_id = run_id.clone();
+                let content = content.clone();
+                let key = key.clone();
+                Box::pin(async move {
+                    crate::messages::delivery::insert_system_direct_push_once_conn(
+                        conn,
+                        &job_id,
+                        Some(run_id.as_str()),
+                        &content,
+                        DeliveryUrgency::Steer,
+                        &key,
                     )
                     .await?;
-                rows.next()
-                    .await?
-                    .map(|row| Ok((row.text(0)?, row.text(1)?, row.i64(2)? != 0)))
-                    .transpose()
+                    Ok(())
+                })
             })
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    let Some((job_id, status, resolved)) = row else {
-        return Ok(Filer::Gone("its run no longer exists"));
-    };
-    if resolved {
-        return Ok(Filer::Gone("its issue is resolved"));
-    }
-    match status.as_str() {
-        "complete" => return Ok(Filer::Gone("its node completed")),
-        "failed" => return Ok(Filer::Gone("its node failed")),
-        "cancelled" => return Ok(Filer::Gone("its node was cancelled")),
-        _ => {}
-    }
-    // The outcome reaches the node's current session, not the filing one.
-    let run_id = crate::jobs::queries::latest_run_id_for_job(&db, &job_id)
-        .await
-        .unwrap_or_else(|| run_id.to_string());
-    Ok(Filer::Live { db, job_id, run_id })
-}
-
-/// One idempotent system direct to a job, keyed by the intent that carries
-/// it. Every urgency but passive also nudges, and the nudge is retried even
-/// when the receipt already exists: a previous process may have stopped
-/// between its commit and its nudge.
-async fn push_to_job(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    job_id: &str,
-    run_id: &str,
-    intent_id: &str,
-    content: &str,
-    urgency: DeliveryUrgency,
-) -> Result<(), String> {
-    let key = format!("operator-request:{intent_id}");
-    let (job, run, content) = (job_id.to_string(), run_id.to_string(), content.to_string());
-    db.write(move |conn| {
-        let (job, run, content, key) = (job.clone(), run.clone(), content.clone(), key.clone());
-        Box::pin(async move {
-            crate::messages::delivery::insert_system_direct_push_once_conn(
-                conn,
-                &job,
-                Some(run.as_str()),
-                &content,
-                urgency,
-                &key,
-            )
-            .await?;
-            Ok(())
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    orch.services
-        .emitter
-        .emit("db-change", json!({"table":"messages", "action":"insert"}))?;
-    if urgency == DeliveryUrgency::Passive {
-        return Ok(());
-    }
-    let (orch, job_id) = (orch.clone(), job_id.to_string());
-    tokio::task::spawn_blocking(move || {
-        crate::messages::delivery::nudge_job_for_urgency(&orch, &job_id, urgency).map(|_| ())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    Ok(())
-}
-
-/// Delivers `content` to an owner: a thread's session, or a parentless issue's
-/// channel. A passive notice rides along with the owner's next turn and
-/// raises no issue attention; anything else wakes the thread or asks for the
-/// issue's attention.
-async fn notify_owner(
-    orch: &Orchestrator,
-    owner: &str,
-    intent: &RequestOutbox,
-    content: &str,
-    urgency: DeliveryUrgency,
-) -> Result<(), String> {
-    let parsed = parse_uri(owner);
-    if let Some((project, home)) = parsed.as_ref().and_then(cairn_uri::thread_root) {
-        let (db, thread_id) = thread_target(orch, &project, &home).await?;
-        let (job_id, run_id) = thread_run(&db, &thread_id).await?;
-        return push_to_job(orch, &db, &job_id, &run_id, &intent.id, content, urgency).await;
-    }
-    match parsed {
-        Some(CairnResource::Issue { project, .. }) => {
-            let db = orch.db.for_project(&project).await;
-            let attention = urgency != DeliveryUrgency::Passive;
-            let issue_id = deliver_issue_notice(
-                &db,
-                owner,
-                &intent.id,
-                content,
-                intent.created_at,
-                attention,
-            )
             .await
             .map_err(|e| e.to_string())?;
+            orch.services
+                .emitter
+                .emit("db-change", json!({"table":"messages", "action":"insert"}))?;
+            // Retry the nudge even if the sink receipt already exists: the
+            // previous process may have stopped between its commit and nudge.
+            let orch = orch.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::messages::delivery::nudge_job_for_urgency(
+                    &orch,
+                    &job_id,
+                    DeliveryUrgency::Steer,
+                )
+                .map(|_| ())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(())
+        }
+        Some(CairnResource::Issue { project, .. }) => {
+            let db = orch.db.for_project(&project).await;
+            let issue_id =
+                deliver_issue_attention(&db, destination, &intent.id, &content, intent.created_at)
+                    .await
+                    .map_err(|e| e.to_string())?;
             let change = crate::notify::issue_db_change_for_id(&db, &issue_id, "update").await;
             orch.services.emitter.emit("db-change", change)?;
             orch.services
@@ -400,174 +294,18 @@ async fn notify_owner(
                 .emit("db-change", json!({"table":"messages", "action":"insert"}))?;
             Ok(())
         }
-        _ => Err(format!("request owner is not an issue or thread: {owner}")),
+        _ => Err(format!(
+            "request wake destination is not an issue or thread: {destination}"
+        )),
     }
 }
 
-fn gone_notice(home: &str, why: &str) -> String {
-    format!(
-        "Its filer {home} is gone ({why}), so the outcome comes to you: you are the only one left to act on it."
-    )
-}
-
-/// A request's outcome to the run that filed it. A thread that filed its own
-/// request is woken at the thread. A filer that is gone by delivery cannot act
-/// on it: its owner's settlement line names it and carries the outcome, or,
-/// when no line was written for this filer, its owner is woken here.
-async fn deliver_wake(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), String> {
-    let destination = intent
-        .destination
-        .as_deref()
-        .ok_or("request wake lacks destination")?;
-    let content = format!("{}{}", wake_content(intent)?, outcomes(orch, intent).await?);
-    let parsed = parse_uri(destination);
-    // A thread's own session, top-level or a child, is woken at the thread.
-    if parsed.as_ref().and_then(cairn_uri::thread_root).is_some() {
-        return notify_owner(orch, destination, intent, &content, DeliveryUrgency::Steer).await;
-    }
-    match parsed {
-        // Filed before a request's outcome reached its filer: the issue was
-        // the parentless owner.
-        Some(CairnResource::Issue { .. }) => {
-            notify_owner(orch, destination, intent, &content, DeliveryUrgency::Steer).await
-        }
-        _ => match filer(orch, payload_str(intent, "run_id")?).await? {
-            Filer::Live { db, job_id, run_id } => {
-                push_to_job(
-                    orch,
-                    &db,
-                    &job_id,
-                    &run_id,
-                    &intent.id,
-                    &content,
-                    DeliveryUrgency::Steer,
-                )
-                .await
-            }
-            Filer::Gone(_) if intent.payload.get("owner_told") == Some(&json!(true)) => Ok(()),
-            Filer::Gone(why) => {
-                let owner = payload_str(intent, "owner_uri")?;
-                let content = format!("{content}\n\n{}", gone_notice(destination, why));
-                notify_owner(orch, owner, intent, &content, DeliveryUrgency::Steer).await
-            }
-        },
-    }
-}
-
-/// The owner's line about a settled request its children filed: the request,
-/// its filers and its outcome, passively, since the filers hold the outcome.
-/// When a filer that still had the outcome coming is gone, the owner is the
-/// only party left to act, so the line wakes it and carries the outcome.
-async fn deliver_settled(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), String> {
-    let owner = intent
-        .destination
-        .as_deref()
-        .ok_or("request settlement line lacks destination")?;
-    let snapshots = intent
-        .payload
-        .get("requests")
-        .and_then(serde_json::Value::as_array)
-        .filter(|snapshots| !snapshots.is_empty())
-        .ok_or("request settlement line requires request snapshots")?;
-    let filers = intent
-        .payload
-        .get("filers")
-        .and_then(serde_json::Value::as_array)
-        .filter(|filers| !filers.is_empty())
-        .ok_or("request settlement line names no filer")?;
-    let mut lines = Vec::new();
-    for snapshot in snapshots {
-        let text = |key: &str| {
-            snapshot
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| format!("request settlement snapshot lacks {key}"))
-        };
-        let mut line = format!(
-            "- {} ({}): {}",
-            text("request_uri")?,
-            text("kind")?,
-            text("state")?
-        );
-        if let Some(outcome) = snapshot.get("outcome").and_then(serde_json::Value::as_str) {
-            line.push_str(&format!(", its last attempt {outcome}"));
-        }
-        lines.push(line);
-    }
-    let mut filed_by = Vec::new();
-    let mut gone = Vec::new();
-    for filer_json in filers {
-        let home = filer_json
-            .get("home")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("request settlement filer lacks its home")?;
-        let withdrew = filer_json.get("withdrew") == Some(&json!(true));
-        filed_by.push(if withdrew {
-            format!("{home} (which withdrew)")
-        } else {
-            home.to_string()
-        });
-        if withdrew {
-            continue;
-        }
-        let run_id = filer_json
-            .get("run_id")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("request settlement filer lacks its run")?;
-        if let Filer::Gone(why) = filer(orch, run_id).await? {
-            gone.push(gone_notice(home, why));
-        }
-    }
-    let mut content = format!(
-        "Operator request settled, filed by {}:\n{}",
-        filed_by.join(", "),
-        lines.join("\n")
-    );
-    if gone.is_empty() {
-        content.push_str(if filers.len() == 1 {
-            "\nIts filer has the outcome; this is for your information."
-        } else {
-            "\nIts filers have the outcome; this is for your information."
-        });
-        return notify_owner(
-            orch,
-            owner,
-            intent,
-            &super::scrub_text(content),
-            DeliveryUrgency::Passive,
-        )
-        .await;
-    }
-    for notice in gone {
-        content.push('\n');
-        content.push_str(&notice);
-    }
-    let mut woken = intent.clone();
-    woken.payload["request_ids"] = json!(snapshots
-        .iter()
-        .filter_map(|snapshot| snapshot.get("request_id"))
-        .collect::<Vec<_>>());
-    content.push_str(&outcomes(orch, &woken).await?);
-    notify_owner(
-        orch,
-        owner,
-        intent,
-        &super::scrub_text(content),
-        DeliveryUrgency::Steer,
-    )
-    .await
-}
-
-/// One notice in an issue's channel, once per intent. With `attention` it
-/// asks for the operator's attention, unless that was already handled or a
-/// stronger decision is pending; without, it is a line in the channel.
-async fn deliver_issue_notice(
+async fn deliver_issue_attention(
     db: &LocalDb,
     uri: &str,
     intent_id: &str,
     content: &str,
     now: i64,
-    attention: bool,
 ) -> DbResult<String> {
     let (uri, id, content) = (
         uri.to_string(),
@@ -586,9 +324,9 @@ async fn deliver_issue_notice(
             ).await?;
             // Do not re-arm attention after the operator has handled an already
             // delivered notice, and never replace a stronger human decision.
-            if inserted > 0 && attention {
-                conn.execute(concat!("UPDATE issues SET attention = 'needs_input', updated_at = ?2
-                    WHERE id = ?1 AND attention IN ('none','idle') AND status NOT IN (", cairn_db::resolved_issue_statuses_sql!(), ")"),
+            if inserted > 0 {
+                conn.execute("UPDATE issues SET attention = 'needs_input', updated_at = ?2
+                    WHERE id = ?1 AND attention IN ('none','idle') AND status NOT IN ('merged','closed')",
                     params![issue.issue_id.as_str(), now]).await?;
             }
             Ok(issue.issue_id)
@@ -601,11 +339,13 @@ async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> Resul
         .destination
         .as_deref()
         .ok_or("request reference lacks destination")?;
-    let parsed_destination = parse_uri(destination);
-    let thread = parsed_destination.as_ref().and_then(cairn_uri::thread_root);
-    let (db, run_id) = match (thread, parsed_destination) {
-        (Some((project, home)), _) => {
-            let (db, thread_id) = thread_target(orch, &project, &home).await?;
+    let (db, run_id) = match parse_uri(destination) {
+        Some(CairnResource::Thread {
+            project,
+            name,
+            path,
+        }) if path.is_empty() => {
+            let (db, thread_id) = thread_target(orch, &project, &name).await?;
             let event_id = format!("operator-request-reference:{}", intent.id);
             let existing=db.read({
                 let thread_id=thread_id.clone();
@@ -635,19 +375,18 @@ async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> Resul
             };
             (db, run_id)
         }
-        (None, Some(CairnResource::Issue { project, .. })) => {
+        Some(CairnResource::Issue { project, .. }) => {
             let issue_db = orch.db.for_project(&project).await;
             let content = format!(
                 "Operator request {}. Read the request for its decision and report.",
                 request_uri(orch, intent).await?
             );
-            let issue_id = deliver_issue_notice(
+            let issue_id = deliver_issue_attention(
                 &issue_db,
                 destination,
                 &intent.id,
                 &content,
                 intent.created_at,
-                true,
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -953,7 +692,7 @@ mod tests {
             let row = rows.next().await?.unwrap();
             Ok(cairn_uri::build_issue_uri(&row.text(0)?, row.i64(1)? as i32))
         })).await.unwrap();
-        deliver_issue_notice(&db, &uri, "one", "Request completed", 1, true)
+        deliver_issue_attention(&db, &uri, "one", "Request completed", 1)
             .await
             .unwrap();
         assert_eq!(
@@ -969,7 +708,7 @@ mod tests {
             .await
             .unwrap();
         let reopened = LocalDb::open(db.path()).await.unwrap();
-        deliver_issue_notice(&reopened, &uri, "one", "Request completed", 1, true)
+        deliver_issue_attention(&reopened, &uri, "one", "Request completed", 1)
             .await
             .unwrap();
         assert_eq!(
@@ -987,7 +726,7 @@ mod tests {
         )
         .await
         .unwrap();
-        deliver_issue_notice(&db, &uri, "two", "Another outcome", 2, true)
+        deliver_issue_attention(&db, &uri, "two", "Another outcome", 2)
             .await
             .unwrap();
         assert_eq!(

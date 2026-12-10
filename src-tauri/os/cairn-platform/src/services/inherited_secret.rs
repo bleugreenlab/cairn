@@ -130,7 +130,7 @@ mod unix {
         if !matches!(config.confinement, Confinement::Unconfined) {
             return Err("an inherited secret is delivered only to an unconfined spawn".to_string());
         }
-        let command = build_command(config)?;
+        let command = build_command(config);
         let program = command.get_program();
         if !std::path::Path::new(program).is_absolute() {
             return Err(format!(

@@ -164,7 +164,7 @@ pub enum FieldVocabulary {
 }
 
 const ISSUE_STATUSES: &[&str] = &[
-    "backlog", "active", "waiting", "complete", "failed", "merged", "closed", "done",
+    "backlog", "active", "waiting", "complete", "failed", "merged", "closed",
 ];
 const ISSUE_ATTENTIONS: &[&str] = &[
     "none",

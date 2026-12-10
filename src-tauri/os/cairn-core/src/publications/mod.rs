@@ -18,13 +18,9 @@
 //! `force` against a commit the live release already names; in Phase B the
 //! verify follows Cairn's own publish leg and meets its fact at once.
 //!
-//! The ledger is the actor's only state. A runner stop or restart never loses
-//! a publication: a leg the stop cancelled leaves its publication `running`,
-//! and boot settles every publication still running and re-queues what it
-//! asked for (kind, tool, forced targets) through the same start as any other,
-//! at the default branch's tip. Nothing is resumed: the re-queued publication
-//! re-plans from the live release, because the plan is a pure function of the
-//! release and the commit.
+//! The ledger is the actor's only state. A restart fails whatever was running
+//! and settles its publication; the next start re-plans from the live
+//! release, because the plan is a pure function of the release and the commit.
 //!
 //! A target is live when the publication's commit lists it in
 //! `publish.liveTargets` (snapshotted at start). A live target's build,
@@ -63,8 +59,8 @@ use serde_json::Value;
 use crate::config::project_settings::CheckResourceClass;
 use crate::execution::cache::InfraScopes;
 use crate::execution::checks::{
-    seal_workspace_command, submit_planned_check, CheckExecutionFailure, PlannedCheckBatchItem,
-    PlannedCheckBatchOutcome, PlannedCheckRequest,
+    submit_planned_check, CheckExecutionFailure, PlannedCheckBatchItem, PlannedCheckBatchOutcome,
+    PlannedCheckRequest,
 };
 use crate::execution::wire::CheckResourceIdentityInput;
 use crate::fleet::{CellPriority, KnownMachinePlatform};
@@ -169,8 +165,7 @@ pub fn validate(request: &StartRequest) -> Result<(), String> {
 }
 
 /// Record a start and wake the project's driver. One pending publication per
-/// project and kind (tenet 653): a start replaces one of its kind still
-/// queued, carrying that one's forced targets into its own, and queues behind
+/// project (tenet 653): a start replaces one still queued and queues behind
 /// one running.
 ///
 /// The commit is resolved here (the one asked for, else the default branch's
@@ -183,55 +178,14 @@ pub async fn start(
     request: StartRequest,
 ) -> Result<Started, String> {
     validate(&request)?;
-    let (commit, live_targets) = resolve_start(orch, project_id, &request).await?;
-    record_start(orch, project_id, request, commit, live_targets).await
-}
-
-/// The commit a start builds and the live targets that commit declares.
-async fn resolve_start(
-    orch: &Orchestrator,
-    project_id: &str,
-    request: &StartRequest,
-) -> Result<(String, Vec<String>), String> {
     let context = project_context(orch, project_id).await?;
     let commit = resolve_commit(&context, request.commit.as_deref()).await?;
     let live_targets = if request.kind.as_deref().unwrap_or("executor") == "executor" {
-        live_targets_at(
-            config_source(orch, project_id).await?,
-            &context.store_dir,
-            &commit,
-        )
-        .await?
+        live_targets_at(&context.store_dir, &commit).await?
     } else {
         Vec::new()
     };
-    Ok((commit, live_targets))
-}
-
-fn new_publication(
-    project_id: &str,
-    request: &StartRequest,
-    commit: String,
-    live_targets: Vec<String>,
-) -> NewPublication {
-    let mode = if live_targets.is_empty() {
-        "shadow"
-    } else {
-        "live"
-    };
-    NewPublication {
-        id: new_id(),
-        project_id: project_id.to_string(),
-        kind: request.kind.clone().unwrap_or_else(|| "executor".into()),
-        commit: Some(commit),
-        trigger: request.trigger.clone(),
-        requested_by: request.requested_by.clone(),
-        force_targets: request.force.clone(),
-        tool: request.tool.clone(),
-        mode: mode.into(),
-        live_targets,
-        created_at: now_ms(),
-    }
+    record_start(orch, project_id, request, commit, live_targets).await
 }
 
 async fn record_start(
@@ -241,45 +195,33 @@ async fn record_start(
     commit: String,
     live_targets: Vec<String>,
 ) -> Result<Started, String> {
+    let id = new_id();
+    let mode = if live_targets.is_empty() {
+        "shadow"
+    } else {
+        "live"
+    };
     let started = ledger::start(
         &orch.db.local,
-        new_publication(project_id, &request, commit, live_targets),
+        NewPublication {
+            id: id.clone(),
+            project_id: project_id.to_string(),
+            kind: request.kind.clone().unwrap_or_else(|| "executor".into()),
+            commit: Some(commit),
+            trigger: request.trigger.clone(),
+            requested_by: request.requested_by.clone(),
+            force_targets: request.force.clone(),
+            tool: request.tool.clone(),
+            mode: mode.into(),
+            live_targets,
+            created_at: now_ms(),
+        },
         &format!("a newer {} start", request.trigger),
     )
     .await
     .map_err(|error| format!("could not record the publication: {error}"))?;
     spawn_drive(orch, project_id);
     Ok(started)
-}
-
-/// Re-queue a publication a runner stop or restart interrupted: the same
-/// kind, tool, forced targets, trigger and requester, started afresh at the
-/// default branch's tip, settling the interrupted row with the new id in one
-/// transaction. `None` when the row was no longer running.
-async fn requeue(orch: &Orchestrator, row: &Publication) -> Result<Option<Started>, String> {
-    let request = requeue_request(row);
-    let (commit, live_targets) = resolve_start(orch, &row.project_id, &request).await?;
-    ledger::requeue_interrupted(
-        &orch.db.local,
-        &row.id,
-        new_publication(&row.project_id, &request, commit, live_targets),
-        now_ms(),
-    )
-    .await
-    .map_err(|error| format!("could not re-queue the publication: {error}"))
-}
-
-/// What an interrupted publication asked for, as a start with no commit, so
-/// it builds the default branch's tip like any other start.
-fn requeue_request(row: &Publication) -> StartRequest {
-    StartRequest {
-        kind: Some(row.kind.clone()),
-        commit: None,
-        force: row.force_targets.clone(),
-        tool: row.tool.clone(),
-        requested_by: row.requested_by.clone(),
-        trigger: row.trigger.clone(),
-    }
 }
 
 /// The commit a publication builds: the one asked for, else the default
@@ -325,46 +267,16 @@ fn require_on_default_branch(
     }
 }
 
-/// The project's selected config source. One that cannot be selected is an
-/// error, never a read of the built commit's tree in its place.
-async fn config_source(
-    orch: &Orchestrator,
-    project_id: &str,
-) -> Result<crate::config::project_source_context::ProjectSourceContext, String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    crate::config::project_source_context::ProjectSourceContext::load_in(
-        &db,
-        &orch.config_dir,
-        project_id,
-    )
-    .await
-    .map_err(|error| format!("the project's config source could not be selected: {error}"))
-}
-
-/// The live targets (`publish.liveTargets`, validated) that `config` governs
-/// for `commit`: that commit's tree for an in-tree project, the config store's
-/// pinned HEAD for a workspace-held one. No config, or no `publish` section,
-/// declares none.
-async fn live_targets_at(
-    config: crate::config::project_source_context::ProjectSourceContext,
-    store_dir: &std::path::Path,
-    commit: &str,
-) -> Result<Vec<String>, String> {
+/// The live targets `commit` declares (`publish.liveTargets`), validated.
+/// No config, or no `publish` section, declares none.
+async fn live_targets_at(store_dir: &std::path::Path, commit: &str) -> Result<Vec<String>, String> {
     let (store_dir, commit) = (store_dir.to_path_buf(), commit.to_string());
     let bytes = tokio::task::spawn_blocking(move || {
-        crate::config::project_source::resolve(
-            &config.source(),
-            crate::config::project_source::Revision::At {
-                commit: &commit,
-                reader: &crate::config::tree_readers::ObjectRepoTree {
-                    repo: store_dir.clone(),
-                },
-            },
+        crate::mcp::handlers::read::file_at_commit(
+            store_dir,
+            commit,
+            crate::execution::checks::CHECKS_CONFIG_PATH,
         )
-        .map(|resolved| resolved.bytes)
-        .map_err(|error| error.to_string())
     })
     .await
     .map_err(|error| format!("reading the commit's config failed: {error}"))??;
@@ -407,15 +319,8 @@ async fn start_on_merge(orch: &Orchestrator, project_id: &str) -> Result<(), Str
     {
         return Ok(());
     }
-    // The live targets that make a merge run the commit's scripts are the
-    // config source's declaration: an untrusted in-tree project declares none
-    // in force, while a Workspace store's are trusted by construction.
-    let config = config_source(orch, project_id).await?;
-    if crate::config::project_settings::untrusted_checkout(&config.source()).is_some() {
-        return Ok(());
-    }
     let commit = resolve_commit(&context, None).await?;
-    let live_targets = live_targets_at(config, &context.store_dir, &commit).await?;
+    let live_targets = live_targets_at(&context.store_dir, &commit).await?;
     if !merge_starts_a_publication(&live_targets) {
         return Ok(());
     }
@@ -470,37 +375,18 @@ pub(crate) fn spawn_drive(orch: &Orchestrator, project_id: &str) {
     });
 }
 
-/// Boot: settle and re-queue what a restart interrupted, drive whatever is
-/// queued, and start the heartbeat.
+/// Boot: settle what a restart interrupted, drive whatever is queued, and
+/// start the heartbeat.
 pub(crate) async fn boot(orch: &Orchestrator) {
-    let interrupted = match ledger::interrupted(&orch.db.local).await {
-        Ok(rows) => rows,
-        Err(error) => {
-            log::warn!("publications: could not read interrupted publications: {error}");
-            Vec::new()
-        }
-    };
-    for row in interrupted {
-        match requeue(orch, &row).await {
-            Ok(Some(started)) => log::info!(
-                "publications: the restart interrupted {}; re-queued as {}",
-                row.id,
-                started.publication.id
-            ),
-            Ok(None) => {}
-            Err(error) => {
-                log::warn!(
-                    "publications: {} was interrupted and could not be re-queued, so it settles as `{}`: {error}",
-                    row.id,
-                    ledger::RESTARTED_MID_LEG
-                );
-                if let Err(error) =
-                    ledger::settle_interrupted(&orch.db.local, &row.id, now_ms()).await
-                {
-                    log::warn!("publications: could not settle {}: {error}", row.id);
-                }
-            }
-        }
+    match ledger::recover_at_boot(&orch.db.local, now_ms()).await {
+        Ok(settled) if !settled.is_empty() => log::info!(
+            "publications: the restart interrupted {} publication(s), settled as `{}`: {}",
+            settled.len(),
+            ledger::RESTARTED_MID_LEG,
+            settled.join(", ")
+        ),
+        Ok(_) => {}
+        Err(error) => log::warn!("publications: boot recovery failed: {error}"),
     }
     match ledger::projects_with_queued(&orch.db.local).await {
         Ok(projects) => {
@@ -704,26 +590,9 @@ struct FleetPlacer(Orchestrator);
 impl LegPlacer for FleetPlacer {
     fn place(
         &self,
-        mut request: PlannedCheckRequest,
+        request: PlannedCheckRequest,
     ) -> futures_util::future::BoxFuture<'_, Result<PlannedCheckBatchOutcome, String>> {
-        Box::pin(async move {
-            // A Workspace project's leg runs under one sealed store snapshot,
-            // as its checks do; dispatch refuses a Workspace check-class cell
-            // without one.
-            let db =
-                crate::execution::routing::owning_db_for_project(&self.0.db, &request.project_id)
-                    .await
-                    .map_err(|error| error.to_string())?;
-            request.item.sealed_workspace_check = seal_workspace_command(
-                &self.0,
-                &db,
-                &request.project_id,
-                &request.store_dir,
-                &request.sealed_commit,
-            )
-            .await?;
-            submit_planned_check(&self.0, request).await
-        })
+        Box::pin(submit_planned_check(&self.0, request))
     }
 }
 
@@ -738,8 +607,6 @@ struct Actor {
     name_of: Arc<dyn Fn(&str) -> String + Send + Sync>,
     machines: Vec<KnownMachinePlatform>,
     project_key: String,
-    /// Set once a leg ends because the runner is stopping.
-    interrupted: AtomicBool,
 }
 
 impl Actor {
@@ -753,7 +620,6 @@ impl Actor {
             name_of: Arc::new(move |executor: &str| fleet.fleet.executor_name_for_text(executor)),
             machines: orch.fleet.known_machine_platforms(),
             project_key: publication_project_key(orch, publication).await,
-            interrupted: AtomicBool::new(false),
         }
     }
 }
@@ -800,37 +666,9 @@ async fn run_publication(orch: &Orchestrator, publication: &Publication) -> Resu
     } else {
         run_executor(&actor, &context, publication, &commit).await?
     };
-    finish(&actor, publication, &summary).await
-}
-
-/// Settle a publication that ran to its end, unless a runner stop cut one of
-/// its legs short. That one stays `running`, so the next boot settles it and
-/// re-queues what it asked for (`boot`): a settled row could no longer name
-/// the id it was re-queued as, and the stopping runner must not start work.
-async fn finish(actor: &Actor, publication: &Publication, summary: &str) -> Result<(), String> {
-    if actor.interrupted.load(Ordering::SeqCst) {
-        log::info!(
-            "publication {}: a runner stop interrupted it ({summary}); the next boot re-queues it",
-            publication.id
-        );
-        return Ok(());
-    }
-    ledger::settle(&actor.db, &publication.id, summary, now_ms())
+    ledger::settle(&orch.db.local, &publication.id, &summary, now_ms())
         .await
         .map_err(|error| error.to_string())
-}
-
-/// Whether a leg ended because the runner was stopping, rather than for
-/// anything about the leg: cancelled for the stop, or left running on its
-/// builder when the runner stopped waiting.
-fn stopped_by_the_runner(result: &Result<CheckExecResult, CheckExecutionFailure>) -> bool {
-    matches!(
-        result,
-        Err(
-            CheckExecutionFailure::Cancelled(crate::fleet::CancelCause::RunnerStopping)
-                | CheckExecutionFailure::LeftRunning(_)
-        )
-    )
 }
 
 async fn run_tool_pin(
@@ -1449,7 +1287,6 @@ async fn place_leg(
             env: Vec::new(),
             item: PlannedCheckBatchItem {
                 recording_plan: None,
-                sealed_workspace_check: None,
                 index: 0,
                 name: name.clone(),
                 input_hash: format!("{}:{}:{}:{commit}", publication.id, spec.target, spec.leg),
@@ -1478,7 +1315,7 @@ async fn place_leg(
             run_context: None,
             status_board: Some(board),
             on_complete: None,
-            seat: crate::fleet::seat::CheckSeat::Ordinary,
+            purpose: None,
             publication: spec.custody,
         })
         .await;
@@ -1499,9 +1336,6 @@ async fn place_leg(
             "submission failed: {error}"
         ))),
     };
-    if stopped_by_the_runner(&result) {
-        actor.interrupted.store(true, Ordering::SeqCst);
-    }
     let marker = if spec.leg == "plan" {
         plan::PLAN_RESULT_MARKER
     } else {
@@ -1793,14 +1627,8 @@ mod tests {
             std::path::PathBuf::from("../../../../repository/.git"),
         ] {
             std::fs::write(backend.join("git_target"), target.to_str().unwrap()).unwrap();
-            let in_tree = crate::config::project_source_context::ProjectSourceContext {
-                project_id: "project-1".into(),
-                project_key: "P".into(),
-                checkout: repo.clone(),
-                workspace: None,
-            };
             assert_eq!(
-                live_targets_at(in_tree, &store, &commit).await.unwrap(),
+                live_targets_at(&store, &commit).await.unwrap(),
                 ["x86_64-unknown-linux-gnu"]
             );
         }
@@ -1832,8 +1660,6 @@ mod tests {
         struct FakePlacer {
             script: Script,
             placed: Mutex<Vec<Placed>>,
-            /// Legs the runner's stop cancels instead of the script answering.
-            stopped: Mutex<Vec<String>>,
         }
 
         impl LegPlacer for FakePlacer {
@@ -1848,21 +1674,6 @@ mod tests {
                     command: item.command.clone(),
                     custody: request.publication,
                 });
-                if self.stopped.lock().unwrap().contains(&item.name) {
-                    return Box::pin(async move {
-                        Ok(PlannedCheckBatchOutcome {
-                            results: std::collections::HashMap::from([(
-                                0,
-                                Err(CheckExecutionFailure::Cancelled(
-                                    crate::fleet::CancelCause::RunnerStopping,
-                                )),
-                            )]),
-                            request: None,
-                            delta: None,
-                            store_dir: None,
-                        })
-                    });
-                }
                 let (exit, output) = (self.script)(&item.name);
                 Box::pin(async move {
                     Ok(PlannedCheckBatchOutcome {
@@ -1969,7 +1780,6 @@ mod tests {
             let placer = Arc::new(FakePlacer {
                 script,
                 placed: Mutex::new(Vec::new()),
-                stopped: Mutex::new(Vec::new()),
             });
             let actor = Actor {
                 db: db.clone(),
@@ -1979,7 +1789,6 @@ mod tests {
                 name_of: Arc::new(|id: &str| id.to_string()),
                 machines,
                 project_key: "cairn".into(),
-                interrupted: AtomicBool::new(false),
             };
             let context = ProjectContext {
                 project_id: "p".into(),
@@ -2003,20 +1812,6 @@ mod tests {
                 trigger: &str,
                 live_targets: &[&str],
             ) -> (String, Vec<PublicationLeg>) {
-                let publication = self.claim(trigger, live_targets, &[]).await;
-                let summary =
-                    run_executor(&self.actor, &self.context, &publication, &"c".repeat(40))
-                        .await
-                        .unwrap();
-                (summary, ledger::legs(&self.db, "pub-1").await.unwrap())
-            }
-
-            async fn claim(
-                &self,
-                trigger: &str,
-                live_targets: &[&str],
-                force: &[&str],
-            ) -> Publication {
                 ledger::start(
                     &self.db,
                     NewPublication {
@@ -2026,7 +1821,7 @@ mod tests {
                         commit: Some("c".repeat(40)),
                         trigger: trigger.into(),
                         requested_by: None,
-                        force_targets: force.iter().map(|t| t.to_string()).collect(),
+                        force_targets: vec![],
                         tool: None,
                         mode: if live_targets.is_empty() {
                             "shadow"
@@ -2041,7 +1836,12 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                ledger::claim_next(&self.db, "p").await.unwrap().unwrap()
+                let publication = ledger::claim_next(&self.db, "p").await.unwrap().unwrap();
+                let summary =
+                    run_executor(&self.actor, &self.context, &publication, &"c".repeat(40))
+                        .await
+                        .unwrap();
+                (summary, ledger::legs(&self.db, "pub-1").await.unwrap())
             }
 
             fn placed(&self) -> Vec<Placed> {
@@ -2223,72 +2023,6 @@ mod tests {
                 assert_eq!(builders.eligible, ["cairn-publish"]);
                 assert_eq!(row(&legs, target, "publish").assets.len(), 1);
             }
-        }
-
-        /// A leg the runner's stop cancelled leaves its publication running,
-        /// so boot finds it interrupted and re-queues its kind and forced
-        /// targets; a publication that ran to its end settles and is not
-        /// interrupted.
-        #[tokio::test]
-        async fn a_runner_stop_leaves_its_publication_for_boot_to_requeue() {
-            const ARM: &str = "aarch64-unknown-linux-gnu";
-            let h = harness(
-                fleet(),
-                Box::new(|name: &str| match name {
-                    "publish all plan" => (0, plan_output(&[(LINUX, true)], true)),
-                    other => panic!("{other} must not be placed"),
-                }),
-            )
-            .await;
-            h.placer
-                .stopped
-                .lock()
-                .unwrap()
-                .push("publish all plan".into());
-            let publication = h.claim("manual", &[LINUX], &[LINUX, ARM]).await;
-            let summary = run_executor(&h.actor, &h.context, &publication, &"c".repeat(40))
-                .await
-                .unwrap();
-            assert_eq!(summary, "plan failed: cancelled: RunnerStopping");
-            finish(&h.actor, &publication, &summary).await.unwrap();
-            let interrupted = ledger::interrupted(&h.db).await.unwrap();
-            assert_eq!(interrupted.len(), 1, "left running for boot");
-            let request = requeue_request(&interrupted[0]);
-            assert_eq!(
-                (request.kind.as_deref(), request.commit.as_deref()),
-                (Some("executor"), None),
-                "re-queued at the default branch's tip"
-            );
-            let mut again = new_publication("p", &request, "d".repeat(40), vec![LINUX.into()]);
-            again.id = "pub-2".into();
-            let requeued = ledger::requeue_interrupted(&h.db, "pub-1", again, now_ms())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(requeued.publication.force_targets, [LINUX, ARM]);
-            assert_eq!(requeued.publication.trigger, "manual");
-            let cut = ledger::get(&h.db, "pub-1").await.unwrap().unwrap();
-            assert_eq!(
-                cut.summary.as_deref(),
-                Some("runner restarted mid-leg; re-queued as pub-2")
-            );
-
-            let h = harness(
-                fleet(),
-                Box::new(|name: &str| match name {
-                    "publish all plan" => (0, plan_output(&[(LINUX, false)], true)),
-                    other => panic!("{other} must not be placed"),
-                }),
-            )
-            .await;
-            let publication = h.claim("manual", &[LINUX], &[LINUX]).await;
-            let summary = run_executor(&h.actor, &h.context, &publication, &"c".repeat(40))
-                .await
-                .unwrap();
-            finish(&h.actor, &publication, &summary).await.unwrap();
-            assert!(ledger::interrupted(&h.db).await.unwrap().is_empty());
-            let row = ledger::get(&h.db, "pub-1").await.unwrap().unwrap();
-            assert_eq!(row.state, "settled", "{summary}");
         }
 
         /// A publish that fails leaves its build succeeded and defers its

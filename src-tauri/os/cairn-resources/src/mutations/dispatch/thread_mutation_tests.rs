@@ -360,26 +360,10 @@ async fn apply(orch: &Orchestrator, item: &ChangeItem) -> ResourceMutationResult
         .map(|change| change.summary)
 }
 
-/// `item` as the verified desktop operator writes it.
-#[cfg(test)]
-async fn apply_as_operator(
-    orch: &Orchestrator,
-    item: &ChangeItem,
-) -> ResourceMutationResult<String> {
-    let request = McpCallbackRequest {
-        origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
-        ..request()
-    };
-    dispatch_resource_change(orch, &request, 0, item, false)
-        .await
-        .map(|change| change.summary)
-}
-
 async fn seed_thread(orch: &Orchestrator) -> String {
     cairn_core::threads::crud::create(
         &orch.db.local,
         CreateThread {
-            parent_thread_id: None,
             project_id: "p".into(),
             name: Some("roadmap".into()),
             jurisdiction: None,
@@ -641,12 +625,7 @@ async fn session_job_id(orch: &Orchestrator) -> String {
         .local
         .read(|conn| {
             Box::pin(async move {
-                cairn_core::threads::session_job_id_by_home_conn(
-                    conn,
-                    "prj",
-                    &cairn_uri::ThreadHome::top("roadmap"),
-                )
-                .await
+                cairn_core::threads::session_job_id_by_name_conn(conn, "prj", "roadmap").await
             })
         })
         .await
@@ -949,17 +928,14 @@ async fn an_unknown_status_is_refused_and_changes_nothing() {
 async fn thread_overview(orch: &Orchestrator) -> String {
     crate::threads::read_thread(
         &orch.db.local,
-        &orch.db.all_dbs().await,
         "prj",
-        &cairn_uri::ThreadHome::top("roadmap"),
+        "roadmap",
         &[],
-        crate::thread_seed::ChildSelection::Live,
         &cairn_core::internal::execution::jobs::liveness::WorkObserver::read(orch)
             .await
             .unwrap(),
     )
     .await
-    .unwrap()
 }
 
 /// A thread's placement default (cairn/5920): the patch echoes the line, the
@@ -969,7 +945,7 @@ async fn a_thread_placement_default_round_trips_through_patch_and_overview() {
     let orch = seeded_orch().await;
     seed_thread(&orch).await;
 
-    apply_as_operator(
+    apply(
         &orch,
         &patch(serde_json::json!({ "executor": { "os": "linux" } })),
     )
@@ -980,10 +956,9 @@ async fn a_thread_placement_default_round_trips_through_patch_and_overview() {
         overview.contains("Placement default: os linux (set "),
         "{overview}"
     );
-    assert!(overview.contains(" by operator"), "{overview}");
 
     // A rename leaves the default where it was: it is the thread's, by id.
-    apply_as_operator(
+    apply(
         &orch,
         &patch(serde_json::json!({ "name": "north-star", "executor": { "os": "macos" } })),
     )
@@ -999,7 +974,7 @@ async fn a_thread_placement_default_round_trips_through_patch_and_overview() {
         .await
         .contains("Placement default: os macos"));
 
-    apply_as_operator(&orch, &patch(serde_json::json!({ "executor": null })))
+    apply(&orch, &patch(serde_json::json!({ "executor": null })))
         .await
         .unwrap();
     assert!(!thread_overview(&orch).await.contains("Placement default"));
@@ -1011,57 +986,9 @@ async fn a_thread_placement_default_round_trips_through_patch_and_overview() {
 async fn a_placement_default_naming_nothing_is_refused_with_the_machines_that_exist() {
     let orch = seeded_orch().await;
     seed_thread(&orch).await;
-    apply_as_operator(&orch, &patch(serde_json::json!({ "executor": {} })))
+    apply(&orch, &patch(serde_json::json!({ "executor": {} })))
         .await
         .unwrap_err();
-}
-
-/// A missing or unknown run is not the operator: a request that is neither the
-/// verified desktop operator nor an authenticated run cannot set a default, and
-/// the rename riding with it never happens.
-#[tokio::test]
-async fn only_the_desktop_operator_sets_a_placement_default_without_a_run() {
-    use cairn_core::internal::fleet::placement_default::{load, DefaultOwner};
-    let orch = seeded_orch().await;
-    let thread_id = seed_thread(&orch).await;
-    let unattributable = [
-        request(),
-        McpCallbackRequest {
-            origin: Some(cairn_common::protocol::DispatchOrigin::UnverifiedLocal),
-            ..request()
-        },
-        McpCallbackRequest {
-            run_id: Some("run-unknown".to_string()),
-            ..request()
-        },
-    ];
-    for request in unattributable {
-        let item =
-            patch(serde_json::json!({ "name": "north-star", "executor": { "os": "linux" } }));
-        dispatch_resource_change(&orch, &request, 0, &item, false)
-            .await
-            .expect_err("an unattributable writer is refused");
-        dispatch_resource_change(
-            &orch,
-            &request,
-            0,
-            &patch(serde_json::json!({ "name": "north-star", "executor": null })),
-            false,
-        )
-        .await
-        .expect_err("an unattributable writer cannot clear a default either");
-        let thread = cairn_core::threads::crud::get(&orch.db.local, &thread_id)
-            .await
-            .unwrap()
-            .expect("the thread still exists");
-        assert_eq!(thread.name, "roadmap", "the rename must not have applied");
-        assert!(
-            load(&orch.db.local, &DefaultOwner::Thread(thread_id.clone()))
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
 }
 
 /// A thread's task has a default of its own, on its own job, and never shares
@@ -1081,7 +1008,7 @@ async fn a_thread_tasks_placement_default_is_its_own() {
         )
         .await
         .unwrap();
-    apply_as_operator(
+    apply(
         &orch,
         &patch(serde_json::json!({ "executor": { "os": "linux" } })),
     )
@@ -1092,7 +1019,7 @@ async fn a_thread_tasks_placement_default_is_its_own() {
         mode: ChangeMode::Patch,
         payload: Some(serde_json::json!({ "executor": { "os": "macos" } })),
     };
-    apply_as_operator(&orch, &task).await.unwrap();
+    apply(&orch, &task).await.unwrap();
     use cairn_core::internal::fleet::placement_default::{load, DefaultOwner};
     let task_default = load(&orch.db.local, &DefaultOwner::Job("j-probe".into()))
         .await
@@ -1123,7 +1050,7 @@ async fn a_refused_placement_default_applies_none_of_the_patch() {
         serde_json::json!({ "name": "ghost" }),
         serde_json::json!({ "name": "bbs", "os": "linux" }),
     ] {
-        apply_as_operator(
+        apply(
             &orch,
             &patch(serde_json::json!({ "name": "north-star", "executor": executor })),
         )

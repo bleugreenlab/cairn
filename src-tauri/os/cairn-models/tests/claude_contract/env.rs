@@ -1087,9 +1087,8 @@ impl ContractEnv {
                 mode: launch.mode,
             }),
         };
-        let host = self.host();
         let launched = ClaudeCli
-            .open(&host, spec)
+            .open(&self.host(), spec)
             .map_err(|error| error.to_string())?;
         Ok(Session::start(launched, self.tap.clone()))
     }

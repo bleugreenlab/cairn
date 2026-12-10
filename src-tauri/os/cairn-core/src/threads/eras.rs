@@ -33,10 +33,6 @@ pub struct ThreadEra {
     pub minted_generation: i64,
     pub created_at: i64,
     pub summarized_at: Option<i64>,
-    /// The installed replacement revision of the history this era was folded
-    /// from. An era older than the job's current revision may span superseded
-    /// turns; seed composition decides per era whether it is still reusable.
-    pub history_revision: i64,
 }
 
 /// A child issue an era's folded span resolved.
@@ -49,25 +45,8 @@ pub struct EraChild {
 }
 
 const ERA_SELECT: &str = "SELECT seq, start_block, end_block, started_at, ended_at, summary, \
-     summary_status, summary_model, minted_generation, created_at, summarized_at, \
-     history_revision FROM thread_eras";
-
-fn era_from_row(row: &cairn_db::turso::Row) -> DbResult<ThreadEra> {
-    Ok(ThreadEra {
-        seq: row.i64(0)? as i32,
-        start_block: row.i64(1)?,
-        end_block: row.i64(2)?,
-        started_at: row.i64(3)?,
-        ended_at: row.i64(4)?,
-        summary: row.text(5)?,
-        summary_status: row.text(6)?,
-        summary_model: row.opt_text(7)?,
-        minted_generation: row.i64(8)?,
-        created_at: row.i64(9)?,
-        summarized_at: row.opt_i64(10)?,
-        history_revision: row.i64(11)?,
-    })
-}
+     summary_status, summary_model, minted_generation, created_at, summarized_at \
+     FROM thread_eras";
 
 /// Every persisted era for a job, newest sequence first.
 pub async fn list_eras(
@@ -79,7 +58,21 @@ pub async fn list_eras(
     db.query_all(
         format!("{ERA_SELECT} WHERE job_id = ?1 ORDER BY seq DESC LIMIT ?2 OFFSET ?3"),
         params![job_id.to_string(), limit, offset],
-        era_from_row,
+        |row| {
+            Ok(ThreadEra {
+                seq: row.i64(0)? as i32,
+                start_block: row.i64(1)?,
+                end_block: row.i64(2)?,
+                started_at: row.i64(3)?,
+                ended_at: row.i64(4)?,
+                summary: row.text(5)?,
+                summary_status: row.text(6)?,
+                summary_model: row.opt_text(7)?,
+                minted_generation: row.i64(8)?,
+                created_at: row.i64(9)?,
+                summarized_at: row.opt_i64(10)?,
+            })
+        },
     )
     .await
 }
@@ -100,7 +93,21 @@ pub async fn get_era(db: &LocalDb, job_id: &str, seq: i32) -> DbResult<Option<Th
     db.query_opt(
         format!("{ERA_SELECT} WHERE job_id = ?1 AND seq = ?2"),
         params![job_id.to_string(), seq],
-        era_from_row,
+        |row| {
+            Ok(ThreadEra {
+                seq: row.i64(0)? as i32,
+                start_block: row.i64(1)?,
+                end_block: row.i64(2)?,
+                started_at: row.i64(3)?,
+                ended_at: row.i64(4)?,
+                summary: row.text(5)?,
+                summary_status: row.text(6)?,
+                summary_model: row.opt_text(7)?,
+                minted_generation: row.i64(8)?,
+                created_at: row.i64(9)?,
+                summarized_at: row.opt_i64(10)?,
+            })
+        },
     )
     .await
 }

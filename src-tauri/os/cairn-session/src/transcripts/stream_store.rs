@@ -259,16 +259,6 @@ async fn insert_event_at_conn(
         )
         .await?;
     if count > 0 {
-        if event.event_type == "user" && event.parent_tool_use_id.is_none() {
-            if let Ok(data) = serde_json::from_str::<serde_json::Value>(&event.data) {
-                if let Some(queue_id) = data.get("queuedMessageId").and_then(|id| id.as_str()) {
-                    cairn_db::operator_deliveries::record_queued_event_conn(
-                        conn, queue_id, &event.id,
-                    )
-                    .await?;
-                }
-            }
-        }
         cairn_db::storage::skyline_watermarks::record_event_insert(conn, &event.id).await?;
         // A thread's unread count rides the insert: a write-write conflict on
         // its read position retries this whole transaction, so the error
@@ -1505,33 +1495,7 @@ mod tests {
             "the stream reserves the next slot"
         );
 
-        let pre = append_chunks(
-            db.clone(),
-            opened.stream_id(),
-            opened.version(),
-            &[StreamChunkInput::content("pre-steer ")],
-        )
-        .unwrap();
-        assert_eq!(
-            count_one(
-                &db,
-                "SELECT COUNT(*) FROM events WHERE id = ?1",
-                opened.stream_id()
-            )
-            .await,
-            0
-        );
-        let mut delivery = test_event("during", "run-1");
-        delivery.event_type = "user".into();
-        delivery.created_at = opened.stream.created_at;
-        assert!(insert_event(db.clone(), delivery).unwrap());
-        let post = append_chunks(
-            db.clone(),
-            opened.stream_id(),
-            pre.version,
-            &[StreamChunkInput::content("post-steer-canary")],
-        )
-        .unwrap();
+        assert!(insert_event(db.clone(), test_event("during", "run-1")).unwrap());
         assert_eq!(
             sequences(&db, "run-1").await,
             vec![0, 2],
@@ -1542,7 +1506,7 @@ mod tests {
             db.clone(),
             db.clone(),
             opened.stream_id(),
-            post.version,
+            opened.version(),
             None,
             TokenCounts::default(),
         )
@@ -1552,25 +1516,6 @@ mod tests {
             vec![0, 1, 2],
             "the finalized message fills the slot it reserved when it started"
         );
-        let mut history = cairn_db::storage::events::history::HistoryReader::new(&db);
-        let rows = history
-            .run_events(
-                "run-1",
-                cairn_db::storage::events::history::EventFilter::default(),
-            )
-            .await
-            .unwrap()
-            .rows;
-        let assistant = rows
-            .iter()
-            .find(|row| row.event.id == opened.stream_id())
-            .unwrap();
-        let delivery = rows.iter().find(|row| row.event.id == "during").unwrap();
-        assert!(assistant.event.sequence < delivery.event.sequence);
-        assert!(assistant.rowid > delivery.rowid);
-        assert_eq!(assistant.event.created_at, delivery.event.created_at);
-        let body: serde_json::Value = serde_json::from_str(&assistant.event.data).unwrap();
-        assert_eq!(body["content"], "pre-steer post-steer-canary");
     }
 
     /// An aborted stream never becomes an event, so it must release its slot

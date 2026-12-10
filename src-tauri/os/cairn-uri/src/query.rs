@@ -30,12 +30,12 @@ fn next_token_is_query_key(rest: &str, is_query_key: &impl Fn(&str) -> bool) -> 
     is_query_key(token)
 }
 
-/// The raw `key=value` segments of `query`, in order and undecoded, split
-/// exactly as [`parse_query_params`] splits them. Empty segments are kept, so
-/// joining the result with `&` gives back `query`.
-pub fn split_query_segments(query: &str, is_query_key: impl Fn(&str) -> bool) -> Vec<&str> {
+pub fn parse_query_params(
+    query: &str,
+    is_query_key: impl Fn(&str) -> bool,
+) -> Result<Vec<QueryParam>, String> {
     if query.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // Split into segments left-to-right. A `&` is a separator only when the
@@ -59,21 +59,8 @@ pub fn split_query_segments(query: &str, is_query_key: impl Fn(&str) -> bool) ->
         }
     }
     segments.push(&query[segment_start..]);
+
     segments
-}
-
-/// Whether the raw segment `pair` carries a [`RAW_VALUE_KEYS`] value, which is
-/// taken verbatim and never percent-decoded.
-pub fn is_raw_value_segment(pair: &str) -> bool {
-    let raw_key = pair.split_once('=').map_or(pair, |(key, _)| key);
-    RAW_VALUE_KEYS.contains(&raw_key)
-}
-
-pub fn parse_query_params(
-    query: &str,
-    is_query_key: impl Fn(&str) -> bool,
-) -> Result<Vec<QueryParam>, String> {
-    split_query_segments(query, is_query_key)
         .into_iter()
         .filter(|pair| !pair.is_empty())
         .map(|pair| {

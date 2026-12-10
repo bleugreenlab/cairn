@@ -65,7 +65,6 @@ fn waited_on_lanes(
         .map(
             |(name, state, when)| crate::execution::checks_status::NodeCheckStatus {
                 observation_id: None,
-                citation: None,
                 job_id: "j-prod".to_string(),
                 request_id: None,
                 name: name.to_string(),
@@ -107,7 +106,6 @@ fn waited_on_lanes(
         statuses,
         settlement,
         terminal_reason: None,
-        wave_state: None,
         retired: None,
     }
 }
@@ -725,7 +723,7 @@ fn test_orchestrator(db: LocalDb) -> Orchestrator {
 
 /// Producing builder node `j-prod` (issue `i-rev` / `cairn://p/prj/7`, exec
 /// seq 1) whose just-ended turn carries `start_reason`, a watcher job
-/// `j-watch` on its parent issue, and active subscriptions for BOTH so the producing
+/// `j-watch`, and an active issue subscription for BOTH so the producing
 /// node's self-exclusion is exercised.
 async fn seed(db: &LocalDb, start_reason: &str) {
     db.execute_script(format!(
@@ -734,17 +732,13 @@ async fn seed(db: &LocalDb, start_reason: &str) {
             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
               VALUES('p-rev','w','Project','prj','/tmp/repo',1,1);
             INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
-              VALUES('i-rev','p-rev',7,'Rev','active','active','none',1,1),
-                    ('i-watch-parent','p-rev',5,'Parent','active','active','none',1,1);
+              VALUES('i-rev','p-rev',7,'Rev','active','active','none',1,1);
             INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
               VALUES('e-rev','r','i-rev','p-rev','running',1,1);
             INSERT INTO jobs(id, execution_id, project_id, issue_id, status, uri_segment, node_name, branch, created_at, updated_at)
               VALUES('j-prod','e-rev','p-rev','i-rev','complete','builder','builder','b',1,1);
-            INSERT INTO jobs(id, project_id, issue_id, status, node_name, current_session_id, created_at, updated_at)
-              VALUES('j-watch','p-rev','i-watch-parent','running','watcher','s-watch',1,1);
-            INSERT INTO sessions(id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
-              VALUES('s-watch','j-watch','claude','claude-watch','open',1,1,1);
-            UPDATE issues SET parent_issue_id='i-watch-parent', parent_job_id='j-watch' WHERE id='i-rev';
+            INSERT INTO jobs(id, project_id, issue_id, status, node_name, created_at, updated_at)
+              VALUES('j-watch','p-rev','i-rev','running','watcher',1,1);
             INSERT INTO runs(id, project_id, job_id, issue_id, created_at, updated_at)
               VALUES('r-prod','p-rev','j-prod','i-rev',1,1);
             INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
@@ -1039,14 +1033,11 @@ async fn an_unconfirmed_latest_plan_version_is_the_reviewable_ref() {
     insert_plan_chain(&db, 5, &[]).await;
     let orch = test_orchestrator(db);
 
-    let super::review_push::ReviewableRef {
-        content_ref,
-        fingerprint,
-        ..
-    } = super::review_push::review_artifact_ref(&orch.db.local, "prj", 7, "j-prod")
-        .await
-        .unwrap()
-        .expect("an unconfirmed latest plan is reviewable");
+    let (content_ref, fingerprint) =
+        super::review_push::review_artifact_ref(&orch.db.local, "prj", 7, "j-prod")
+            .await
+            .unwrap()
+            .expect("an unconfirmed latest plan is reviewable");
     assert_eq!(content_ref, "cairn://p/prj/7/1/builder/plan");
     assert_eq!(fingerprint, "artifact:5:50");
 
@@ -1060,376 +1051,6 @@ async fn an_unconfirmed_latest_plan_version_is_the_reviewable_ref() {
             .unwrap(),
         Some(Some("artifact:5:50".to_string()))
     );
-}
-
-/// Who edits the child's plan: the parent coordinator's run, the builder's own
-/// run, or the desktop operator, whose request carries no run.
-enum PlanEditor {
-    Parent,
-    Builder,
-    Operator,
-}
-
-/// The review fixture with a parent: issue `i-rev` hangs from coordinator
-/// `j-coord` (on its own issue, with run `r-coord`) through the parent edge,
-/// `j-watch` subscribes to it as a second watcher, and builder `j-prod` holds
-/// an unconfirmed plan that both have already been told about and read.
-async fn seed_reviewed_plan() -> Orchestrator {
-    let orch = seed_plan_under_parent().await;
-    run_review_push(&orch).await;
-    for recipient in ["j-coord", "j-watch"] {
-        let told = pending(&orch, recipient).await;
-        assert_eq!(told.len(), 1, "{recipient} is told of the builder's plan");
-        stamp_delivered(&orch.db.local, &[told[0].id.clone()], "ev-read")
-            .await
-            .unwrap();
-    }
-    orch
-}
-
-/// [`seed_reviewed_plan`] before any review of the plan exists.
-async fn seed_plan_under_parent() -> Orchestrator {
-    let db = test_db().await;
-    seed(&db, "initial").await;
-    db.execute_script(
-        "INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
-           VALUES('i-parent','p-rev',6,'Parent','active','active','none',1,1);
-         INSERT INTO jobs(id, project_id, issue_id, status, uri_segment, node_name,
-                          current_session_id, created_at, updated_at)
-           VALUES('j-coord','p-rev','i-parent','running','coordinator','coordinator',
-                  's-coord',1,1);
-         INSERT INTO sessions(id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
-           VALUES('s-coord','j-coord','claude','claude-coord','open',1,1,1);
-         INSERT INTO runs(id, project_id, job_id, issue_id, session_id, created_at, updated_at)
-           VALUES('r-coord','p-rev','j-coord','i-parent','s-coord',1,1);
-         UPDATE issues SET parent_issue_id = 'i-parent', parent_job_id = 'j-coord' WHERE id = 'i-rev';
-         INSERT INTO artifacts
-           (id, job_id, artifact_type, schema_version, data, version, output_name, confirmed,
-            created_at, updated_at, written_by_job_id)
-           VALUES('a-plan-1','j-prod','plan',1,'{\"title\":\"Plan\",\"content\":\"Do it.\"}',1,
-                  'plan',0,10,10,'j-prod');",
-    )
-    .await
-    .unwrap();
-    test_orchestrator(db)
-}
-
-/// Patch the plan through the artifact write door as `editor`. The caller runs
-/// the readiness edge, so two edits can land before any push for the first.
-async fn edit_plan_as(orch: &Orchestrator, editor: PlanEditor) {
-    let run_id = match editor {
-        PlanEditor::Parent => Some("r-coord".to_string()),
-        PlanEditor::Builder => Some("r-prod".to_string()),
-        PlanEditor::Operator => None,
-    };
-    let request = crate::mcp::types::McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: std::env::temp_dir().to_string_lossy().to_string(),
-        run_id,
-        tool: "write".to_string(),
-        payload: serde_json::json!({}),
-        tool_use_id: None,
-        origin: None,
-    };
-    crate::mcp::handlers::comments_artifacts::write_artifact_change(
-        orch,
-        &request,
-        "prj",
-        7,
-        1,
-        "builder",
-        None,
-        Some("plan"),
-        &serde_json::json!({"content": "Do it, and keep the merge gated on the base."}),
-        true,
-        false,
-        None,
-    )
-    .await
-    .expect("the plan patch is stored");
-}
-
-async fn plan_head_writer(db: &LocalDb) -> Option<String> {
-    db.read(|conn| {
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT written_by_job_id FROM artifacts
-                      WHERE job_id = 'j-prod' AND output_name = 'plan'
-                      ORDER BY version DESC LIMIT 1",
-                    (),
-                )
-                .await?;
-            rows.next().await?.unwrap().opt_text(0)
-        })
-    })
-    .await
-    .unwrap()
-}
-
-/// A reviewer that writes into its child's artifact made the new reviewable
-/// state, so it is not woken with "ready for review" about its own edit. Every
-/// other watcher still is.
-#[tokio::test]
-async fn the_parent_that_edits_its_childs_artifact_is_not_told_of_its_own_edit() {
-    let orch = seed_reviewed_plan().await;
-
-    edit_plan_as(&orch, PlanEditor::Parent).await;
-    run_review_push(&orch).await;
-
-    assert_eq!(
-        plan_head_writer(&orch.db.local).await.as_deref(),
-        Some("j-coord"),
-        "the version records the job whose run wrote it"
-    );
-    assert!(
-        pending(&orch, "j-coord").await.is_empty(),
-        "the editing parent gets no review push for its own edit"
-    );
-    let watcher = pending(&orch, "j-watch").await;
-    assert_eq!(watcher.len(), 1, "the other watcher is told of the edit");
-    assert!(watcher[0].wake.wakes_idle());
-    assert_eq!(watcher[0].content_ref, "cairn://p/prj/7/1/builder/plan");
-}
-
-/// The builder revising its own artifact is the case the review push exists
-/// for: the parent is woken as it always was.
-#[tokio::test]
-async fn the_builder_revising_its_own_artifact_still_wakes_the_parent() {
-    let orch = seed_reviewed_plan().await;
-
-    edit_plan_as(&orch, PlanEditor::Builder).await;
-    run_review_push(&orch).await;
-
-    assert_eq!(
-        plan_head_writer(&orch.db.local).await.as_deref(),
-        Some("j-prod")
-    );
-    for recipient in ["j-coord", "j-watch"] {
-        assert_eq!(
-            pending(&orch, recipient).await.len(),
-            1,
-            "{recipient} is woken for the builder's revision"
-        );
-    }
-    assert!(pending(&orch, "j-prod").await.is_empty());
-}
-
-/// The builder revises its plan and, before any push for that revision exists,
-/// the parent patches one sentence. The head is the parent's, but the change
-/// since the parent was last told is not all its own: it has not been shown
-/// the builder's revision, so it is woken (to read the head, which holds both).
-#[tokio::test]
-async fn a_parent_edit_over_an_unseen_builder_revision_still_wakes_the_parent() {
-    let orch = seed_reviewed_plan().await;
-
-    edit_plan_as(&orch, PlanEditor::Builder).await;
-    edit_plan_as(&orch, PlanEditor::Parent).await;
-    run_review_push(&orch).await;
-
-    assert_eq!(
-        plan_head_writer(&orch.db.local).await.as_deref(),
-        Some("j-coord")
-    );
-    let parent = pending(&orch, "j-coord").await;
-    assert_eq!(
-        parent.len(),
-        1,
-        "the parent hears of the builder's revision it never saw"
-    );
-    assert_eq!(parent[0].content_ref, "cairn://p/prj/7/1/builder/plan");
-    assert_eq!(pending(&orch, "j-watch").await.len(), 1);
-}
-
-/// The operator editing from the desktop is a different principal from the
-/// parent, even when the edit is made on its behalf: the parent did not make
-/// the change and must hear of it.
-#[tokio::test]
-async fn an_operator_edit_from_the_desktop_still_wakes_the_parent() {
-    let orch = seed_reviewed_plan().await;
-
-    edit_plan_as(&orch, PlanEditor::Operator).await;
-    run_review_push(&orch).await;
-
-    assert_eq!(
-        plan_head_writer(&orch.db.local).await,
-        None,
-        "a write with no agent run records no writer"
-    );
-    for recipient in ["j-coord", "j-watch"] {
-        assert_eq!(
-            pending(&orch, recipient).await.len(),
-            1,
-            "{recipient} is woken for the operator's edit"
-        );
-    }
-}
-
-const PLAN_URI: &str = "cairn://p/prj/7/1/builder/plan";
-
-/// The builder's turn that makes the change: started at 100, ended at 300.
-async fn builder_turn(orch: &Orchestrator) {
-    orch.db
-        .local
-        .execute_script(
-            "INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason,
-                               created_at, started_at, ended_at, updated_at)
-               VALUES('t-prod-2','s-prod','j-prod',2,'complete','initial',100,100,300,300);",
-        )
-        .await
-        .unwrap();
-}
-
-/// The builder's run sends the parent a steer direct at `at`, written as the
-/// send path writes it: the message, its recipient row, and the waking
-/// `direct:` push. Returns the push key.
-async fn builder_messages_parent(orch: &Orchestrator, id: &str, at: i64) -> String {
-    orch.db
-        .local
-        .execute_script(format!(
-            "INSERT INTO messages(id, channel_type, sender_run_id, sender_name, content,
-                                  created_at, urgency, wake_cause)
-               VALUES('{id}','direct','r-prod','cairn://p/prj/7/1/builder',
-                      'Revised the plan as asked; the PR body says what changed.',
-                      {at},'steer','addressed');
-             INSERT INTO message_recipients(message_id, position, recipient_job_id, created_at, wake)
-               VALUES('{id}',0,'j-coord',{at},'wake');"
-        ))
-        .await
-        .unwrap();
-    let key = crate::orchestrator::attention_push::direct_push_key(id, None);
-    crate::orchestrator::attention_push::push(
-        &orch.db.local,
-        "j-coord",
-        "cairn://p/prj/7/1/builder",
-        Wake::Wake,
-        crate::orchestrator::attention_push::Boundary::Event,
-        &key,
-    )
-    .await
-    .unwrap();
-    key
-}
-
-async fn waking_keys(orch: &Orchestrator, recipient: &str) -> Vec<String> {
-    crate::orchestrator::attention_push::pending_waking_keys(&orch.db.local, recipient)
-        .await
-        .unwrap()
-}
-
-/// A builder that messages its parent and revises its handed-off artifact in
-/// one turn wakes the parent once, in either order: the review rides along
-/// with the message, and the one delivery names the artifact. A watcher the
-/// builder did not message is still woken.
-#[tokio::test]
-async fn an_update_messaged_in_the_same_turn_rides_along_with_the_message() {
-    for message_first in [true, false] {
-        let orch = seed_reviewed_plan().await;
-        builder_turn(&orch).await;
-        let direct = if message_first {
-            let key = builder_messages_parent(&orch, "m-turn", 200).await;
-            edit_plan_as(&orch, PlanEditor::Builder).await;
-            key
-        } else {
-            edit_plan_as(&orch, PlanEditor::Builder).await;
-            builder_messages_parent(&orch, "m-turn", 200).await
-        };
-        run_review_push(&orch).await;
-
-        assert_eq!(
-            waking_keys(&orch, "j-coord").await,
-            vec![direct],
-            "the message is the parent's only wake (message first: {message_first})"
-        );
-        let delivery = pending(&orch, "j-coord").await;
-        let review = delivery
-            .iter()
-            .find(|push| push.key == REVIEW_KEY)
-            .expect("the update is still delivered to the parent");
-        assert_eq!(review.wake, Wake::Passive);
-        assert_eq!(
-            review.content_ref, PLAN_URI,
-            "the delivery that carries the message names the updated artifact"
-        );
-        assert_eq!(
-            delivery.len(),
-            2,
-            "the message and the update, nothing else"
-        );
-
-        let watcher = pending(&orch, "j-watch").await;
-        assert_eq!(watcher.len(), 1);
-        assert_eq!(
-            watcher[0].wake,
-            Wake::Wake,
-            "an unmessaged watcher is woken"
-        );
-    }
-}
-
-/// A builder that silently changes its PR is what a reviewer most needs to
-/// hear about: with no message in the turn that made the change (including
-/// one sent in an earlier turn), the parent is woken once.
-#[tokio::test]
-async fn an_update_without_a_message_in_its_turn_wakes_the_parent_once() {
-    let orch = seed_reviewed_plan().await;
-    let earlier = builder_messages_parent(&orch, "m-earlier", 50).await;
-    stamp_delivered(
-        &orch.db.local,
-        &[pending(&orch, "j-coord").await[0].id.clone()],
-        "ev-earlier",
-    )
-    .await
-    .unwrap();
-    builder_turn(&orch).await;
-    edit_plan_as(&orch, PlanEditor::Builder).await;
-    run_review_push(&orch).await;
-
-    assert!(!waking_keys(&orch, "j-coord").await.contains(&earlier));
-    assert_eq!(waking_keys(&orch, "j-coord").await, vec![REVIEW_KEY]);
-    let parent = pending(&orch, "j-coord").await;
-    assert_eq!(parent.len(), 1);
-    assert_eq!(parent[0].content_ref, PLAN_URI);
-}
-
-/// The first handoff always wakes its reviewer, even when the builder also
-/// messaged it in the same turn: the parent holds a waking review.
-#[tokio::test]
-async fn the_first_handoff_wakes_the_parent_even_beside_a_message() {
-    let orch = seed_plan_under_parent().await;
-    builder_turn(&orch).await;
-    let direct = builder_messages_parent(&orch, "m-handoff", 200).await;
-    run_review_push(&orch).await;
-
-    let mut waking = waking_keys(&orch, "j-coord").await;
-    waking.sort();
-    assert_eq!(waking, vec![direct, REVIEW_KEY.to_string()]);
-}
-
-/// The parent has already started the turn the message woke (the message is
-/// delivered) when the builder's update lands: the update waits for the
-/// parent's next tool boundary or resume and does not start a turn of its own.
-#[tokio::test]
-async fn an_update_landing_mid_turn_on_the_message_starts_no_second_turn() {
-    let orch = seed_reviewed_plan().await;
-    builder_turn(&orch).await;
-    builder_messages_parent(&orch, "m-turn", 200).await;
-    let message = pending(&orch, "j-coord").await;
-    stamp_delivered(&orch.db.local, &[message[0].id.clone()], "ev-parent-turn")
-        .await
-        .unwrap();
-    edit_plan_as(&orch, PlanEditor::Builder).await;
-    run_review_push(&orch).await;
-
-    assert!(
-        waking_keys(&orch, "j-coord").await.is_empty(),
-        "nothing pending wakes the parent again"
-    );
-    let parent = pending(&orch, "j-coord").await;
-    assert_eq!(parent.len(), 1, "the update is still owed to the parent");
-    assert_eq!(parent[0].key, REVIEW_KEY);
-    assert_eq!(parent[0].wake, Wake::Passive);
 }
 
 /// The cairn/4841 sequence end to end: the watcher is woken for the pending
@@ -1935,99 +1556,6 @@ async fn transient_action_run_defers_then_blocked_fires() {
         .unwrap();
     run_review_push(&orch).await;
     assert_eq!(pending(&orch, "j-watch").await.len(), 1);
-}
-
-fn pr_node() -> crate::models::RecipeNode {
-    crate::models::RecipeNode {
-        id: "pr".into(),
-        name: "pr".into(),
-        node_type: crate::models::RecipeNodeType::Pr,
-        position: crate::models::NodePosition { x: 0.0, y: 0.0 },
-        parent_id: None,
-        trigger_config: None,
-        agent_config: None,
-        action_config: None,
-        checkpoint_config: None,
-        artifact_config: None,
-        condition_config: None,
-        decision_config: None,
-        context_config: None,
-    }
-}
-
-/// A build-recipe child whose builder has handed off: create-pr written, the
-/// PR open, and the `pr` action run still `running` (pushing, opening).
-async fn seed_pr_action_running() -> Orchestrator {
-    let db = test_db().await;
-    seed(&db, "initial").await;
-    insert_artifact(&db, "create-pr", 1).await;
-    insert_open_pr(&db).await;
-    db.execute_script(
-        "INSERT INTO action_runs(id, execution_id, recipe_node_id, action_config_id, issue_id, project_id, parent_job_id, status, created_at)
-         VALUES('ar-pr','e-rev','pr','builtin:pr','i-rev','p-rev','j-prod','running',1);",
-    )
-    .await
-    .unwrap();
-    test_orchestrator(db)
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_pr_action_reaching_its_gate_after_the_turn_end_wave_wakes_the_reviewer() {
-    // rs/2263: the builder obtained its verdicts on the head before handing
-    // off, so the turn-end wave settled from recorded verdicts while the pr
-    // action was still opening the PR. Every edge so far saw an unsettled
-    // issue; the run reaching its open-PR gate is the last fact to settle.
-    let orch = seed_pr_action_running().await;
-    run_review_push(&orch).await; // the turn-end wave completing
-    run_pr_open(&orch).await; // the PR-open edge, inside the still-running action
-    assert!(pending(&orch, "j-watch").await.is_empty());
-
-    crate::execution::actions::complete_action_run(
-        &orch,
-        "ar-pr",
-        &pr_node(),
-        Some(serde_json::json!({"pr_url": "https://github.com/o/r/pull/7"})),
-    )
-    .await
-    .unwrap();
-
-    let watcher = pending(&orch, "j-watch").await;
-    assert_eq!(watcher.len(), 1, "the gate is a readiness edge");
-    assert_eq!(watcher[0].key, REVIEW_KEY);
-    assert_eq!(watcher[0].wake, Wake::Wake);
-    assert!(pending(&orch, "j-prod").await.is_empty());
-
-    // A later edge over the same reviewed state adds nothing.
-    run_review_push(&orch).await;
-    assert_eq!(pending(&orch, "j-watch").await.len(), 1);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_failed_action_run_with_reviewable_output_wakes_the_reviewer() {
-    // A run that fails after the PR opened leaves the PR for the reviewer to
-    // judge; failing is as much an end of running as reaching the gate.
-    let orch = seed_pr_action_running().await;
-    run_review_push(&orch).await;
-    assert!(pending(&orch, "j-watch").await.is_empty());
-
-    let runtime = crate::workflow_host::runtime(&orch);
-    tokio::task::spawn_blocking(move || {
-        cairn_workflow::advancement::mark_action_run_failed(&runtime, "ar-pr", "forge refused")
-    })
-    .await
-    .unwrap()
-    .unwrap();
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let watcher = loop {
-        let watcher = pending(&orch, "j-watch").await;
-        if !watcher.is_empty() || std::time::Instant::now() > deadline {
-            break watcher;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    };
-    assert_eq!(watcher.len(), 1, "the failed run is a readiness edge");
-    assert_eq!(watcher[0].wake, Wake::Wake);
 }
 
 #[tokio::test]
@@ -2809,7 +2337,6 @@ fn claimed_slot(orch: &Orchestrator, job_id: &str) -> (String, crate::orchestrat
 fn plan_at(head: &str) -> Arc<crate::execution::checks_turn_end::WavePlan> {
     Arc::new(crate::execution::checks_turn_end::WavePlan {
         capture: None,
-        governing_revision: None,
         head: head.to_string(),
         base: String::new(),
         tree_hash: String::new(),
@@ -3053,7 +2580,6 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
     )
     .build();
     let plan = crate::execution::selection::CheckPlan {
-        workspace_inputs_reusable: true,
         name: "rust-tests".into(),
         applies: true,
         command: "true".into(),
@@ -3064,7 +2590,6 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
         verdict_runtime: Vec::new(),
         verdict_executor_ids: None,
         config_error: None,
-        memory_class: Default::default(),
     };
     let board = crate::execution::checks_turn_end::review_wave_board(
         &orch,
@@ -3086,295 +2611,4 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
     assert_eq!(check_changes(), 1, "a member starting is announced");
     board.transition(0, "finished", Some("finished in 2s (exit 0)".into()));
     assert_eq!(check_changes(), 2, "a member finishing is announced");
-}
-
-/// Use the artifact writer's actual declared contract, rather than inserting an
-/// unconfirmed row that an ungated writer could never produce.
-async fn gated_output_fixture(name: &str, policy: &str) -> (Orchestrator, String) {
-    let db = test_db().await;
-    seed(&db, "initial").await;
-    let yaml = crate::execution::report_resolution::REPORT_RECIPE_YAML
-        .replace("artifactType: summary", &format!("artifactType: {name}"))
-        .replace("confirmPolicy: user", &format!("confirmPolicy: {policy}"));
-    let recipe = crate::models::RecipeFile::from_yaml(&yaml)
-        .unwrap()
-        .into_recipe(None, Some("p-rev".into()));
-    let worker = recipe
-        .nodes
-        .iter()
-        .find(|node| node.node_type == crate::models::RecipeNodeType::Agent)
-        .unwrap()
-        .id
-        .clone();
-    let snapshot = crate::models::ExecutionSnapshot::new(
-        crate::models::RecipeSnapshot {
-            id: recipe.id,
-            name: recipe.name,
-            description: recipe.description,
-            trigger: recipe.trigger,
-            nodes: recipe.nodes,
-            edges: recipe.edges,
-        },
-        Default::default(),
-        Default::default(),
-        crate::models::TriggerContext {
-            issue_id: Some("i-rev".into()),
-            project_id: "p-rev".into(),
-            trigger_type: crate::models::TriggerType::Manual,
-            event_payload: None,
-            initiated_via: None,
-        },
-    );
-    db.execute(
-        "UPDATE executions SET snapshot=?1 WHERE id='e-rev'",
-        (snapshot.to_json().unwrap(),),
-    )
-    .await
-    .unwrap();
-    db.execute(
-        "UPDATE jobs SET recipe_node_id=?1, branch=NULL WHERE id='j-prod'",
-        (worker,),
-    )
-    .await
-    .unwrap();
-    db.execute_script(
-        "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
-           VALUES('review-thread','p-rev','reviews','active','none',1,1);
-         UPDATE issues SET parent_thread_id='review-thread', parent_issue_id=NULL, parent_job_id=NULL WHERE id='i-rev';",
-    )
-    .await
-    .unwrap();
-    let owner = crate::threads::ensure_thread_session(&db, "review-thread")
-        .await
-        .unwrap();
-    (test_orchestrator(db), owner)
-}
-
-async fn write_declared_review_output(orch: &Orchestrator, name: &str, task: Option<&str>) {
-    let request = crate::mcp::types::McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: std::env::temp_dir().to_string_lossy().into_owned(),
-        run_id: Some("r-prod".into()),
-        tool: "write".into(),
-        payload: serde_json::json!({}),
-        tool_use_id: None,
-        origin: None,
-    };
-    crate::mcp::handlers::comments_artifacts::write_artifact_change(
-        orch,
-        &request,
-        "prj",
-        7,
-        1,
-        "builder",
-        task,
-        Some(name),
-        &if task.is_some() {
-            serde_json::json!({"content": "Measured result"})
-        } else {
-            serde_json::json!({"result": "Measured result"})
-        },
-        false,
-        false,
-        None,
-    )
-    .await
-    .expect("declared output is written through the real artifact door");
-}
-
-async fn review_row_count(orch: &Orchestrator) -> i64 {
-    orch.db
-        .local
-        .read(|conn| {
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT COUNT(*) FROM attention_pushes WHERE key='review:cairn://p/prj/7'",
-                        (),
-                    )
-                    .await?;
-                rows.next().await?.unwrap().i64(0)
-            })
-        })
-        .await
-        .unwrap()
-}
-
-#[tokio::test]
-async fn gated_report_and_arbitrary_declared_output_wake_thread_then_confirmation_stays_quiet() {
-    for name in ["report", "measurement-summary"] {
-        let (orch, owner) = gated_output_fixture(name, "user").await;
-        write_declared_review_output(&orch, name, None).await;
-        run_review_push(&orch).await;
-        let first = pending(&orch, &owner).await;
-        assert_eq!(
-            first.len(),
-            1,
-            "{name}: the thread that can confirm is told"
-        );
-        assert_eq!(first[0].key, REVIEW_KEY);
-        assert_eq!(first[0].wake, Wake::Wake);
-        assert_eq!(
-            first[0].content_ref,
-            format!("cairn://p/prj/7/1/builder/{name}")
-        );
-        assert!(pending(&orch, "j-prod").await.is_empty());
-        // Other explicit subscribers may also receive this review. Deliver all
-        // copies before confirmation so a new receipt cannot hide in coalescing.
-        for recipient in [owner.as_str(), "j-watch"] {
-            let rows = pending(&orch, recipient).await;
-            let ids = rows.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
-            stamp_delivered(&orch.db.local, &ids, "ev-output-read")
-                .await
-                .unwrap();
-        }
-        let before = review_row_count(&orch).await;
-        let operator = crate::execution::checkpoints::Confirmer::Operator(
-            cairn_common::identity::PrincipalRef::Machine {
-                device_id: "test-desktop".into(),
-            },
-        );
-        crate::execution::checkpoints::confirm_gated_artifact(&orch, "j-prod", &operator, None)
-            .await
-            .expect("the operator confirms the declared output");
-        run_review_push(&orch).await;
-        assert_eq!(
-            review_row_count(&orch).await,
-            before,
-            "{name}: confirmation mints no review"
-        );
-        assert!(pending(&orch, &owner).await.is_empty());
-    }
-}
-
-#[tokio::test]
-async fn user_gated_orphan_does_not_wake_an_unrelated_subscriber() {
-    let (orch, owner) = gated_output_fixture("report", "user").await;
-    orch.db
-        .local
-        .execute(
-            "UPDATE issues SET parent_thread_id=NULL WHERE id='i-rev'",
-            (),
-        )
-        .await
-        .unwrap();
-    write_declared_review_output(&orch, "report", None).await;
-    run_review_push(&orch).await;
-    assert_eq!(
-        review_row_count(&orch).await,
-        0,
-        "only the operator can confirm this orphan"
-    );
-    assert!(pending(&orch, &owner).await.is_empty());
-    assert!(pending(&orch, "j-watch").await.is_empty());
-}
-
-#[tokio::test]
-async fn auto_node_output_and_task_return_are_confirmed_and_never_reviewable() {
-    let (orch, owner) = gated_output_fixture("report", "auto").await;
-    write_declared_review_output(&orch, "report", None).await;
-    orch.db.local.execute_script(
-        "INSERT INTO jobs(id,project_id,issue_id,execution_id,parent_job_id,status,uri_segment,node_name,created_at,updated_at)
-           VALUES('j-task-return','p-rev','i-rev','e-rev','j-prod','complete','probe','probe',1,1);"
-    ).await.unwrap();
-    write_declared_review_output(&orch, "return", Some("probe")).await;
-    let flags = orch
-        .db
-        .local
-        .read(|conn| {
-            Box::pin(async move {
-                let mut rows = conn.query(
-            "SELECT confirmed FROM artifacts WHERE job_id IN ('j-prod','j-task-return')", ()
-        ).await?;
-                let mut flags = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    flags.push(row.i64(0)?);
-                }
-                Ok::<_, crate::storage::DbError>(flags)
-            })
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        flags,
-        vec![1, 1],
-        "both real writers persist ungated output confirmed"
-    );
-    // Older delegated returns were stored unconfirmed despite having no gate.
-    orch.db
-        .local
-        .execute(
-            "UPDATE artifacts SET confirmed=0 WHERE job_id='j-task-return'",
-            (),
-        )
-        .await
-        .unwrap();
-    assert!(
-        super::review_push::review_artifact_ref(&orch.db.local, "prj", 7, "j-task-return")
-            .await
-            .unwrap()
-            .is_none(),
-        "an unconfirmed historical return is not a confirmation gate"
-    );
-    run_review_push(&orch).await;
-    super::rearm_review_checks_on_startup(&orch).await;
-    assert_eq!(review_row_count(&orch).await, 0);
-    assert!(pending(&orch, &owner).await.is_empty());
-}
-
-#[tokio::test]
-async fn pending_report_head_is_rearmed_once_across_two_boots_even_after_delivery() {
-    let (orch, owner) = gated_output_fixture("report", "user").await;
-    write_declared_review_output(&orch, "report", None).await;
-    write_declared_review_output(&orch, "report", None).await;
-    super::rearm_review_checks_on_startup(&orch).await;
-    let first = pending(&orch, &owner).await;
-    assert_eq!(first.len(), 1, "only the pending chain head is offered");
-    assert_eq!(first[0].content_ref, "cairn://p/prj/7/1/builder/report");
-    assert_eq!(first[0].wake, Wake::Wake);
-    let fingerprint = latest_push_fingerprint(&orch.db.local, &owner, REVIEW_KEY)
-        .await
-        .unwrap()
-        .flatten()
-        .unwrap();
-    assert!(fingerprint.starts_with("artifact:2:"), "{fingerprint}");
-    for recipient in [owner.as_str(), "j-watch"] {
-        let ids = pending(&orch, recipient)
-            .await
-            .into_iter()
-            .map(|p| p.id)
-            .collect::<Vec<_>>();
-        stamp_delivered(&orch.db.local, &ids, "ev-boot-one")
-            .await
-            .unwrap();
-    }
-    let before = review_row_count(&orch).await;
-    super::rearm_review_checks_on_startup(&orch).await;
-    assert!(
-        pending(&orch, &owner).await.is_empty(),
-        "the delivered fingerprint survives the next boot"
-    );
-    assert_eq!(review_row_count(&orch).await, before);
-}
-
-#[tokio::test]
-async fn user_gated_report_routes_to_its_node_parent() {
-    let (orch, thread_owner) = gated_output_fixture("report", "user").await;
-    orch.db
-        .local
-        .execute(
-            "UPDATE issues SET parent_thread_id=NULL, parent_issue_id='i-watch-parent', parent_job_id='j-watch' WHERE id='i-rev'",
-            (),
-        )
-        .await
-        .unwrap();
-    write_declared_review_output(&orch, "report", None).await;
-    run_review_push(&orch).await;
-    let reviews = pending(&orch, "j-watch").await;
-    assert_eq!(reviews.len(), 1);
-    assert_eq!(reviews[0].wake, Wake::Wake);
-    assert_eq!(reviews[0].content_ref, "cairn://p/prj/7/1/builder/report");
-    assert!(pending(&orch, &thread_owner).await.is_empty());
-    assert!(pending(&orch, "j-prod").await.is_empty());
 }

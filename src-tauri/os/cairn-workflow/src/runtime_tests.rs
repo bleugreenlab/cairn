@@ -63,20 +63,9 @@ impl WorkflowHost for Host {
     async fn databases(&self) -> Vec<Arc<LocalDb>> {
         vec![self.owning.clone()]
     }
-    fn project_default_branches(&self) -> Arc<dyn advancement::ProjectDefaultBranches> {
-        advancement::in_tree_defaults()
-    }
-    fn project_library_roots(
-        &self,
-        _: &LocalDb,
-        _: &str,
-    ) -> Result<cairn_config::library::LibraryRoots, String> {
-        Err("no delegated definitions in this fixture".into())
-    }
     fn claimed_launch_job_ids(&self) -> HashSet<String> {
         HashSet::new()
     }
-    fn action_run_stopped(&self, _: &str) {}
     fn resolve_coordinate(&self, _: &Path, _: &str) -> Result<String, String> {
         Ok(self.head.lock().unwrap().clone())
     }
@@ -217,6 +206,7 @@ async fn fixture(_team: bool) -> (WorkflowRuntime, Arc<Host>, tempfile::TempDir)
         host.clone(),
         private,
         Arc::new(CapturingEmitter::new()),
+        dir.path().to_path_buf(),
         None,
         runtime::EffectPermits::new(16, 8, 8),
     );

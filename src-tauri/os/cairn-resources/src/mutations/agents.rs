@@ -61,10 +61,7 @@ fn parse_enum<T: serde::de::DeserializeOwned>(
 }
 
 /// Apply present payload fields onto an agent. Used by both create and patch.
-pub(super) fn apply_fields(
-    agent: &mut FileAgent,
-    payload: &serde_json::Value,
-) -> Result<(), String> {
+fn apply_fields(agent: &mut FileAgent, payload: &serde_json::Value) -> Result<(), String> {
     if let Some(description) = super::payload_str(payload, "description", &[]) {
         agent.description = description.to_string();
     }
@@ -156,7 +153,8 @@ pub(super) async fn apply_agent_create(
         return Err("Could not derive an agent id from payload.name".to_string());
     }
 
-    let roots = super::scope_roots(orch, request, explicit_project).await?;
+    let project_path = super::scope_project_path(orch, request, explicit_project).await?;
+    let roots = LibraryRoots::at(&orch.config_dir, project_path.as_deref());
     let layer = super::write_layer(payload, &roots, explicit_project)?.unwrap_or(Origin::Workspace);
     if agent_file_exists(&roots, &id, &layer) {
         return Err(format!("Agent already exists: {id}"));
@@ -207,7 +205,8 @@ pub(super) async fn apply_agent_patch(
     agent_id: &str,
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
-    let roots = super::scope_roots(orch, request, explicit_project).await?;
+    let project_path = super::scope_project_path(orch, request, explicit_project).await?;
+    let roots = LibraryRoots::at(&orch.config_dir, project_path.as_deref());
     let mut agent = addressed_agent(&roots, agent_id, explicit_project)?;
     let layer = super::write_layer(payload, &roots, explicit_project)?
         .filter(|layer| *layer != agent.origin);
@@ -238,7 +237,8 @@ pub(super) async fn apply_agent_delete(
     agent_id: &str,
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
-    let roots = super::scope_roots(orch, request, explicit_project).await?;
+    let project_path = super::scope_project_path(orch, request, explicit_project).await?;
+    let roots = LibraryRoots::at(&orch.config_dir, project_path.as_deref());
     let agent = addressed_agent(&roots, agent_id, explicit_project)?;
     let changed = config_agents::delete_agent(&roots, agent_id, Some(&agent.origin))?
         .ok_or_else(|| not_found(agent_id, explicit_project))?;

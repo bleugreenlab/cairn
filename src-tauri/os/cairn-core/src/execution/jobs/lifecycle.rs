@@ -96,12 +96,6 @@ pub(super) fn deliver_prepared_warm_continuation(
         None,
         prepared_launch_author(launch.origin, launch.resume_json.as_deref()),
     )?;
-    crate::backends::rewind_checkpoint::bind_delivered_turn(
-        owning_db,
-        run_id,
-        Some(turn_id),
-        crate::backends::stdin::delivery_receipt(&orch.process_state, run_id),
-    );
     pending_launch_turn.adopted();
     super::stale_plan::confirm_delivered(orch, turn_id, run_id);
     Ok(())
@@ -247,7 +241,7 @@ impl SessionBoundary {
         self
     }
 
-    pub(crate) fn with_reason(mut self, reason: impl Into<String>) -> Self {
+    fn with_reason(mut self, reason: impl Into<String>) -> Self {
         self.reason = Some(reason.into());
         self
     }
@@ -517,42 +511,6 @@ impl Drop for PendingLaunchTurnGuard<'_> {
                     db.write(move |conn| {
                         let turn_id = turn_id.clone();
                         Box::pin(async move {
-                            // A pending turn that owns the job's correction (an
-                            // installed replacement's successor or a recovery
-                            // turn, current or behind a reserved edit) keeps
-                            // that obligation: a failed launch unbinds it and
-                            // leaves it pending for the next launch, boot or
-                            // fence lift, by the same rule admission withdrawal
-                            // uses. Anything else, a stale correction included,
-                            // is cancelled.
-                            // A running turn is settled below exactly as
-                            // before; only a pending one is judged. A failed
-                            // ownership read (a correction chain past its
-                            // bound) rolls this write back: the turn is
-                            // neither called a correction nor cancelled.
-                            use cairn_db::storage::message_replacements as journal;
-                            let mut rows = conn
-                                .query(
-                                    "SELECT 1 FROM turns WHERE id = ?1 AND state = 'pending'",
-                                    cairn_db::turso::params![turn_id.as_str()],
-                                )
-                                .await?;
-                            let pending = rows.next().await?.is_some();
-                            drop(rows);
-                            if pending
-                                && matches!(
-                                    journal::correction_ownership_conn(conn, &turn_id).await?,
-                                    journal::CorrectionOwnership::Current
-                                        | journal::CorrectionOwnership::Blocked
-                                )
-                            {
-                                conn.execute(
-                                    "UPDATE turns SET run_id = NULL, updated_at = ?1 WHERE id = ?2 AND state = 'pending'",
-                                    cairn_db::turso::params![now, turn_id.as_str()],
-                                )
-                                .await?;
-                                return Ok(0);
-                            }
                             let changed = conn.execute(
                                 "UPDATE turns SET state = 'cancelled', end_reason = 'launch_refused', ended_at = ?1, updated_at = ?1 WHERE id = ?2 AND state IN ('pending', 'running')",
                                 cairn_db::turso::params![now, turn_id.as_str()],
@@ -1080,22 +1038,17 @@ pub async fn drain_resume_pushes(
 ) -> (
     Vec<crate::orchestrator::attention_push::Push>,
     Option<String>,
-    Vec<String>,
 ) {
     let pushes = match crate::orchestrator::attention_push::list_pending_live(db, job_id).await {
         Ok(pushes) => retain_resolvable_pushes(db, job_id, pushes).await,
         Err(error) => {
             log::warn!("failed to drain attention pushes for {job_id}: {error}");
-            return (Vec::new(), None, Vec::new());
+            return (Vec::new(), None);
         }
     };
-    let items = cairn_attention::delivery::render_pushes_resolved_items(
-        &crate::attention_host::runtime(orch),
-        &pushes,
-    )
-    .await;
-    let prompt = (!items.is_empty()).then(|| items.join("\n\n"));
-    (pushes, prompt, items)
+    let prompt =
+        crate::orchestrator::attention_delivery::render_pushes_resolved(orch, &pushes).await;
+    (pushes, prompt)
 }
 
 /// Called when a job finishes. Advances the execution DAG if applicable.
@@ -1985,7 +1938,9 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     // prepared so the session opens on the chosen provider. A launch nothing
     // can serve now holds; its refusal still returns, and the seam that would
     // fail the start records it on the hold instead.
-    if let Err(refusal) = node_selection::select_job_model(orch, &owning_db, &job) {
+    if let Err(refusal) =
+        node_selection::select_job_model(orch, &owning_db, &job, Some(Path::new(&repo_path)))
+    {
         if let crate::execution::model_selection::SelectionRefusal::NoSupply(capacity) = &refusal {
             super::hold_refused_launch(
                 &owning_db,
@@ -2008,7 +1963,10 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     ))?;
 
     // ---- Agent config ---------------------------------------------------
-    let agent_config = super::config_loading::load_launch_agent_config(orch, &mut job)?;
+    let project_path = Some(PathBuf::from(repo_path.clone()));
+
+    let agent_config =
+        super::config_loading::load_launch_agent_config(orch, &mut job, project_path.as_deref())?;
     log::info!("[prepare_job] job {job_id}: loaded agent config");
 
     // ---- Create session + run record --------------------------------------
@@ -2321,109 +2279,6 @@ pub(crate) fn continue_job_launch_locked_for_operator_compact<'a>(
     .map(|launch| launch.run)
 }
 
-/// The `digest_reseed` boundary reason of a replacement's cold successor.
-pub(crate) const REPLACEMENT_BOUNDARY_REASON: &str =
-    cairn_db::storage::message_replacements::REPLACEMENT_BOUNDARY_REASON;
-/// Why an ordinary launch rebuilt cold after a replacement that never installed.
-const REPLACEMENT_ABANDONED_BOUNDARY_REASON: &str = "message_replacement_abandoned";
-const REPLACEMENT_FENCE_REFUSAL: &str =
-    "A message replacement is in progress for this job; its input is delivered once it settles.";
-
-/// Launch an installed message replacement's pending turn while its caller
-/// holds this job's launch lock. The funnel derives the delivery, the run and
-/// the session start from the installed operation, exactly as any later launch
-/// of that turn (a held resume, boot recovery) does.
-pub(crate) fn continue_job_launch_locked_for_replacement<'a>(
-    orch: &Orchestrator,
-    job_id: &str,
-    launch_guard: std::sync::MutexGuard<'a, ()>,
-) -> Result<Run, String> {
-    continue_job_launch_locked(
-        WakeCause::Addressed,
-        orch,
-        job_id,
-        None,
-        None,
-        Some(ResumeContext {
-            suppress_self_suspend_note: true,
-            ..Default::default()
-        }),
-        ContinuationIntent::Normal,
-        ResumeTrace {
-            id: &ids::mint_child(job_id),
-            started: std::time::Instant::now(),
-        },
-        Some(launch_guard),
-    )
-    .map(|launch| launch.run)
-}
-
-/// The framed seed a cold replacement successor starts from: active history
-/// strictly before the cut, in the same thread or node shape and framing a
-/// forced reseed uses. Pure; fails rather than seeding from the tip.
-pub(crate) fn compose_replacement_reseed(
-    orch: &Orchestrator,
-    owning_db: &Arc<LocalDb>,
-    job_id: &str,
-    predecessor: &Session,
-    event_id: &str,
-    item_ordinal: i64,
-    cut_at: i64,
-) -> Result<String, String> {
-    compose_replacement_seed_at(
-        orch,
-        owning_db,
-        job_id,
-        predecessor,
-        crate::resource_support::values::ReplacementBoundary::Before {
-            event_id: event_id.to_string(),
-            item_ordinal,
-            cut_at,
-        },
-    )
-}
-
-/// The replacement-safe seed of `job_id` ending at `boundary`, framed for the
-/// session it starts from `predecessor`.
-pub(crate) fn compose_replacement_seed_at(
-    orch: &Orchestrator,
-    owning_db: &Arc<LocalDb>,
-    job_id: &str,
-    predecessor: &Session,
-    boundary: crate::resource_support::values::ReplacementBoundary,
-) -> Result<String, String> {
-    let job = run_db(load_job(
-        owning_db.clone(),
-        job_id.to_string(),
-        "Job not found for replacement seed",
-    ))?;
-    let thread = thread_compaction_capability(owning_db, job_id).is_enabled();
-    let policy = seed_policy_for_job(orch, owning_db, &job);
-    let cut = crate::resource_support::values::ReplacementCut { boundary, thread };
-    let now = orch.services.clock.now();
-    let body = {
-        let db = owning_db.clone();
-        let orch = orch.clone();
-        run_db(async move {
-            let observer = crate::execution::jobs::liveness::WorkObserver::read(&orch).await?;
-            orch.resources()
-                .compose_replacement_seed(&db, &job, &cut, now, policy, &observer)
-                .await
-        })?
-    };
-    if !thread {
-        return Ok(build_reseed_seed_content(&body));
-    }
-    let idle_secs = run_db(load_last_event_time_for_session(
-        owning_db.clone(),
-        predecessor.id.clone(),
-    ))
-    .ok()
-    .flatten()
-    .map(|last_event_at| now.saturating_sub(last_event_at));
-    Ok(build_thread_seed_content(&body, idle_secs))
-}
-
 pub fn resume_job_from_digest(
     orch: &Orchestrator,
     job_id: &str,
@@ -2728,16 +2583,6 @@ pub struct ResumeContext {
     /// rebuilt session. A provider-limit resolution delivers nothing and leaves
     /// this false.
     pub answers_open_tool_call: bool,
-    /// Set only by the boot restart pass: the interrupted head turn it
-    /// compare-and-set under the job's launch lock. It alone may recover a
-    /// message replacement whose correction no model is known to have
-    /// answered. A held restart carries it as a hint: the launch honours it
-    /// only while that turn is still the job's head, and revalidates the chain.
-    pub restart_target_turn_id: Option<String>,
-    /// The thread message the immediate message is, when a launch carries it
-    /// without a push (a thread's opening, on a job that has never run). Its
-    /// `user` event records the message's operator-input delivery.
-    pub carried_thread_message_id: Option<String>,
 }
 
 /// Persist refused continuation inputs and their cause, never credentials or
@@ -2756,10 +2601,6 @@ pub(crate) struct HeldContinuation {
     force_digest_reseed: bool,
     reseed_reason: Option<String>,
     supersede_pending_retry: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    restart_target_turn_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    carried_thread_message_id: Option<String>,
 }
 impl HeldContinuation {
     fn capture(
@@ -2797,8 +2638,6 @@ impl HeldContinuation {
                 ContinuationIntent::ForceDigestReseed { reason } => reason.clone(),
                 _ => None,
             },
-            restart_target_turn_id: c.restart_target_turn_id,
-            carried_thread_message_id: c.carried_thread_message_id,
         }
     }
 
@@ -2865,8 +2704,6 @@ pub(crate) fn resume_held_continuation(
             preclaimed_successor_turn_id: held.preclaimed_successor_turn_id,
             answers_open_tool_call: held.answers_open_tool_call,
             goal_reactivation,
-            restart_target_turn_id: held.restart_target_turn_id,
-            carried_thread_message_id: held.carried_thread_message_id,
             ..Default::default()
         }),
         intent,
@@ -2952,8 +2789,6 @@ pub(crate) fn continue_automatic_retry(
             preclaimed_successor_turn_id: None,
             unwind_preclaimed_start_as: None,
             answers_open_tool_call: false,
-            restart_target_turn_id: None,
-            carried_thread_message_id: None,
         }),
     )
 }
@@ -3238,12 +3073,6 @@ fn continue_job_launch_locked(
     trace: ResumeTrace<'_>,
     mut launch_guard: Option<std::sync::MutexGuard<'_, ()>>,
 ) -> Result<ContinuationLaunch, String> {
-    // A message replacement is stopping, rewinding or installing this job's
-    // head. Whatever asked for this launch stays where it is (a queued message
-    // in its queue) and is delivered once the replacement settles.
-    if crate::messages::replacement::launch_fenced(job_id) {
-        return Err(REPLACEMENT_FENCE_REFUSAL.to_string());
-    }
     // An addressed continuation supersedes the hold, not the input it was
     // carrying. Queued pushes stay in their queues; only inline held input is
     // combined here, under this job's launch mutex. A release racing it blocks
@@ -3274,46 +3103,12 @@ fn continue_job_launch_locked(
             None => old.to_string(),
         });
     let message = merged_message.as_deref().or(message);
-    // An addressed continuation that supersedes a held restart inherits its
-    // restart hint, revalidated like the hold's own resume would be.
-    let prompt_resume = match old_input
-        .as_ref()
-        .and_then(|held| held.restart_target_turn_id.clone())
-    {
-        Some(target) => {
-            let mut context = prompt_resume.unwrap_or_default();
-            context.restart_target_turn_id.get_or_insert(target);
-            Some(context)
-        }
-        None => prompt_resume,
-    };
     let continuation_intent = if matches!(continuation_intent, ContinuationIntent::Normal) {
         match old_input.as_ref().filter(|held| held.force_digest_reseed) {
             Some(held) => ContinuationIntent::ForceDigestReseed {
                 reason: held.reseed_reason.clone(),
             },
             None => continuation_intent,
-        }
-    } else {
-        continuation_intent
-    };
-    // A replacement that never installed may have rewound the provider
-    // conversation. The old history is still active, so the next ordinary
-    // launch rebuilds its context from it rather than resuming that state.
-    let owning_db_for_intent = run_db({
-        let dbs = orch.db.clone();
-        let job_id = job_id.to_string();
-        async move {
-            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
-                .await
-                .map_err(|e| e.to_string())
-        }
-    })?;
-    let unsafe_reseed = matches!(continuation_intent, ContinuationIntent::Normal)
-        && super::replacement::provider_continuation_unsafe(&owning_db_for_intent, job_id)?;
-    let continuation_intent = if unsafe_reseed {
-        ContinuationIntent::ForceDigestReseed {
-            reason: Some(REPLACEMENT_ABANDONED_BOUNDARY_REASON.to_string()),
         }
     } else {
         continuation_intent
@@ -3342,14 +3137,6 @@ fn continue_job_launch_locked(
         trace,
         &mut launch_guard,
     );
-    if unsafe_reseed && result.is_ok() {
-        if let Err(error) =
-            super::replacement::clear_provider_continuation_unsafe(&owning_db_for_intent, job_id)
-        {
-            // Left set, the next launch reseeds once more: safe, only slower.
-            log::warn!("could not clear the unsafe provider continuation of {job_id}: {error}");
-        }
-    }
     if let Err(ref failure) = result {
         let fallback = orch.job_launch_lock(job_id);
         let _fallback_guard = if launch_guard.is_none() {
@@ -3614,25 +3401,7 @@ fn continue_job_launch_locked_inner(
     // Capture identity before publishing our successor. Metadata and settlement
     // text only frame the prompt and can be fetched after reserving the slot.
     let step_started = std::time::Instant::now();
-    // The canonical head is the only turn a restart hint may name. When a
-    // restart asks to resume one, a failed read refuses the launch rather
-    // than continuing it ordinarily over a correction it may owe.
-    let restart_head = match restart_head_turn(&owning_db, job_id) {
-        Ok(head) => head,
-        Err(error)
-            if prompt_resume
-                .as_ref()
-                .is_some_and(|context| context.restart_target_turn_id.is_some()) =>
-        {
-            return Err(format!(
-                "Cannot read the job's head turn to authorize its restart: {error}"
-            ));
-        }
-        Err(error) => {
-            log::warn!("Could not capture restart notice target: {error}");
-            None
-        }
-    };
+    let restart_turn_id = restart_resume_turn_id(&owning_db, job_id);
     emit_resume_step(
         "resume_step_restart_target",
         step_started,
@@ -3641,23 +3410,6 @@ fn continue_job_launch_locked_inner(
     );
     let reservation_started = std::time::Instant::now();
     let step_started = std::time::Instant::now();
-    // A correction-recovery head whose correction is no longer current owns
-    // nothing: settle it so this launch continues from a fresh turn.
-    super::replacement::settle_stale_recovery_head(&owning_db, job_id)?;
-    // The boot restart pass may owe a correction its interrupted chain never
-    // got answered. Its target is a hint, honoured only while it is still the
-    // head this launch captured under the lock; the follow-up then owns the
-    // correction from its first row.
-    let restart_target = prompt_resume
-        .as_ref()
-        .and_then(|context| context.restart_target_turn_id.as_deref())
-        .filter(|target| restart_head.as_ref().map(|head| head.id.as_str()) == Some(*target));
-    let followup_reason = match restart_target {
-        Some(target) if super::replacement::owed_by_restart(&owning_db, job_id, target)? => {
-            TurnStartReason::CorrectionRecovery
-        }
-        _ => TurnStartReason::FollowUp,
-    };
     let precreated_turn_id =
         if preclaimed_successor_turn_id.is_none() && preclaimed_retry_turn_id.is_none() {
             Some(create_followup_turn(
@@ -3665,68 +3417,11 @@ fn continue_job_launch_locked_inner(
                 current_session_id,
                 job_id,
                 supersede_pending_retry,
-                followup_reason,
             )?)
         } else {
             None
         };
     emit_resume_step("resume_step_followup_turn", step_started, resume_id, job_id);
-    // An installed message replacement's pending turn carries its own delivery:
-    // whichever launch takes the turn delivers the corrected message, on the
-    // run installation pre-allocated, with the continuation it prepared. A
-    // pending correction-recovery turn delivers its correction the same way.
-    let replacement = match precreated_turn_id
-        .as_deref()
-        .or(preclaimed_successor_turn_id.as_deref())
-    {
-        Some(turn_id) => super::replacement::launch_for_turn(orch, &owning_db, turn_id)?,
-        None => None,
-    };
-    let recovered_replacement = replacement.as_ref().is_some_and(|launch| launch.recovered);
-    // Read under the launch lock before a session is chosen. The seed composed
-    // from it rechecks the revision it names against the history it reads.
-    let unproven_context = if replacement.is_none() {
-        super::replacement::unproven_replacement_context(&owning_db, job_id)?
-    } else {
-        None
-    };
-    // The rebuild rotates the session, which a launch already held in admission
-    // forbids. Refused here, before this launch owns the pending head it may
-    // have reused: that turn is the held launch's, and must survive.
-    if unproven_context.is_some() {
-        let awaiting = run_db({
-            let db = owning_db.clone();
-            let local = orch.db.local.clone();
-            let session_id = current_session_id.to_string();
-            async move {
-                let awaiting = crate::storage::awaiting_launch_run_for_session(&db, &session_id)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if awaiting.is_some() || Arc::ptr_eq(&db, &local) {
-                    return Ok::<_, String>(awaiting);
-                }
-                crate::storage::awaiting_launch_run_for_session(&local, &session_id)
-                    .await
-                    .map_err(|error| error.to_string())
-            }
-        })?;
-        if let Some(run_id) = awaiting {
-            return Err(format!(
-                "This corrected conversation's rebuilt launch is already queued as run {run_id}."
-            ));
-        }
-    }
-    // The caller's own input keeps its own transcript event; only the
-    // correction, already stored at installation, is never stored again.
-    let own_message = message;
-    let combined_message = replacement.as_ref().map(|launch| match message {
-        Some(other) => format!("{}\n\n{other}", launch.message),
-        None => launch.message.clone(),
-    });
-    let message = combined_message.as_deref().or(message);
-    let mut replacement_continuation = replacement
-        .as_ref()
-        .map(|launch| launch.continuation.clone());
     let mut pending_launch_turn = PendingLaunchTurnGuard {
         orch,
         db: owning_db.clone(),
@@ -3770,17 +3465,7 @@ fn continue_job_launch_locked_inner(
         job_id,
     );
     let step_started = std::time::Instant::now();
-    // A recovered correction starts a conversation that never saw the
-    // interrupted turn, so the restart note has nothing to tell it.
-    let restart_note = if recovered_replacement {
-        None
-    } else {
-        restart_resume_note_for_turn(
-            &owning_db,
-            job_id,
-            restart_note_turn_id(&owning_db, job_id, restart_head.as_ref()),
-        )
-    };
+    let restart_note = restart_resume_note_for_turn(&owning_db, job_id, restart_turn_id);
     emit_resume_step("resume_step_restart_note", step_started, resume_id, job_id);
 
     // ---- Host agent snapshot ---------------------------------------------
@@ -3807,7 +3492,7 @@ fn continue_job_launch_locked_inner(
     // derives its selection from `jobs.model`. A recipe node chose at its
     // cold start.
     if job.recipe_node_id.is_none() {
-        node_selection::select_job_model(orch, &owning_db, &job)?;
+        node_selection::select_job_model(orch, &owning_db, &job, project_path.as_deref())?;
     }
     if job.model.is_none() {
         job.model = run_db(load_job(
@@ -3822,6 +3507,7 @@ fn continue_job_launch_locked_inner(
     job.execution_id = run_db_borrowed(ensure_host_agent_snapshot(
         orch,
         &job,
+        project_path.as_deref(),
         SnapshotFreshness::for_job(&job),
     ))?;
     emit_resume_step(
@@ -3832,7 +3518,8 @@ fn continue_job_launch_locked_inner(
     );
 
     let step_started = std::time::Instant::now();
-    let agent_config = super::config_loading::load_launch_agent_config(orch, &mut job)?;
+    let agent_config =
+        super::config_loading::load_launch_agent_config(orch, &mut job, project_path.as_deref())?;
     emit_resume_step("resume_step_agent_config", step_started, resume_id, job_id);
     crate::scratch::ensure_job_scratch_dir(job_id, None);
 
@@ -3864,14 +3551,8 @@ fn continue_job_launch_locked_inner(
     // arm below and threaded into prompt assembly + seed-event storage.
     let mut reseed_outcome: Option<ReseedOutcome> = None;
     let mut resumes_provider_change = false;
-    // Set when this launch starts the exact run a held Claude rewind was opened
-    // for: the backend decides at the actual start whether it adopts that
-    // process or falls back, and records the boundary and any seed itself.
-    let mut held_start = false;
     // Set when the rotation itself committed this continuation's boundary.
     let mut boundary_in_rotation = false;
-    // Set when the rotation itself moved the launching turn onto its successor.
-    let mut turn_adopted_in_rotation = false;
     let (forced_reseed, operator_compact, reseed_reason) = match &continuation_intent {
         ContinuationIntent::Normal => (false, None, None),
         ContinuationIntent::ForceDigestReseed { reason } => (true, None, reason.as_deref()),
@@ -3886,160 +3567,6 @@ fn continue_job_launch_locked_inner(
         owning_db.clone(),
         current_session_id.clone(),
     ))? {
-        // A correction no launch is known to have reached the model with: the
-        // conversation of this session may hold it unanswered (and Claude has
-        // claimed its id), so it is never resumed. Rotate onto a successor and
-        // start fresh from the safe prefix recorded while reserved, which ends
-        // before the corrected message; the message itself rides once as input.
-        Some(session) if recovered_replacement && session.status == SessionStatus::Open => {
-            let Some(continuation) = replacement_continuation.take() else {
-                unreachable!("a recovered replacement carries its continuation");
-            };
-            let (_, seed) = continuation.launch_start(&session.id, false);
-            let seed = seed.ok_or("a recovered replacement has no recorded safe prefix")?;
-            let recovery_turn = precreated_turn_id
-                .as_deref()
-                .ok_or("a recovered replacement has no recovery turn")?;
-            let new_id = rotate_job_onto_successor_adopting(
-                orch,
-                &owning_db,
-                &job,
-                &session,
-                Rotation {
-                    reason: RotationReason::MessageReplacement,
-                    target_backend: None,
-                    boundary: None,
-                },
-                seed.len(),
-                Some(recovery_turn),
-            )?;
-            turn_adopted_in_rotation = true;
-            session_boundary = Some(
-                SessionBoundary::digest_reseed(session.backend.clone(), seed.len())
-                    .with_reason(REPLACEMENT_BOUNDARY_REASON),
-            );
-            reseed_outcome = Some(ReseedOutcome {
-                new_session_id: new_id.clone(),
-                seed_content: seed,
-            });
-            let session_start = crate::backends::SessionStart::New {
-                session_id: new_id.clone(),
-            };
-            let run_start_mode = run_start_mode(&session_start).to_string();
-            (new_id, session_start, run_start_mode)
-        }
-        // The successor an installed replacement minted, before its first
-        // provider start confirmed a handle: start it as prepared.
-        Some(session)
-            if replacement_continuation.is_some()
-                && session.status == SessionStatus::Open
-                && session.backend_id.is_none() =>
-        {
-            let Some(continuation) = replacement_continuation.take() else {
-                unreachable!("guarded by is_some");
-            };
-            // A held Claude rewind is shaped as its fallback here; the backend
-            // adopts the held process instead if it is still there when the
-            // start actually runs.
-            let prepared_run = replacement
-                .as_ref()
-                .and_then(|launch| launch.run_id.as_deref());
-            held_start = match &continuation {
-                super::replacement::ReplacementContinuation::Held { run_id, .. } => {
-                    prepared_run == Some(run_id.as_str())
-                }
-                // The Codex backend claims the one native start, or falls
-                // back to the recorded seed, and records which.
-                super::replacement::ReplacementContinuation::Native { .. } => {
-                    prepared_run.is_some()
-                }
-                super::replacement::ReplacementContinuation::Cold { .. } => false,
-            };
-            let (session_start, seed) = continuation.launch_start(&session.id, held_start);
-            if let Some(seed) = seed {
-                session_boundary = Some(
-                    SessionBoundary::digest_reseed(session.backend.clone(), seed.len())
-                        .with_reason(REPLACEMENT_BOUNDARY_REASON),
-                );
-                reseed_outcome = Some(ReseedOutcome {
-                    new_session_id: session.id.clone(),
-                    seed_content: seed,
-                });
-            }
-            let run_start_mode = run_start_mode(&session_start).to_string();
-            (session.id.clone(), session_start, run_start_mode)
-        }
-        // This session's context was built for the job's newest correction and
-        // no model is known to have received it (its start may have died with
-        // the host), so resuming it could continue a conversation holding
-        // neither the safe prefix nor the correction. Rebuild from one complete
-        // read of active history, which carries both and what followed; the
-        // caller's own input stays the only trigger. Any failure fails the
-        // launch rather than resuming. A forced digest reseed takes this same
-        // rebuild: the generic seed reads live thread state, not this history.
-        // An operator compaction commits its own boundary, which this rebuild
-        // cannot honour, so it is refused until a model has answered here.
-        Some(session)
-            if replacement.is_none()
-                && operator_compact.is_some()
-                && session.status == SessionStatus::Open
-                && unproven_context
-                    .as_ref()
-                    .is_some_and(|context| context.session_id == session.id) =>
-        {
-            return Err(super::replacement::UNPROVEN_COMPACT_REFUSAL.to_string());
-        }
-        Some(session)
-            if replacement.is_none()
-                && operator_compact.is_none()
-                && session.status == SessionStatus::Open
-                && unproven_context
-                    .as_ref()
-                    .is_some_and(|context| context.session_id == session.id) =>
-        {
-            let revision = unproven_context
-                .as_ref()
-                .map_or(0, |context| context.revision);
-            let seed = compose_replacement_seed_at(
-                orch,
-                &owning_db,
-                job_id,
-                &session,
-                crate::resource_support::values::ReplacementBoundary::ActiveTip { revision },
-            )?;
-            let launching_turn = precreated_turn_id
-                .as_deref()
-                .or(preclaimed_successor_turn_id.as_deref())
-                .or(preclaimed_retry_turn_id.as_deref())
-                .ok_or("a rebuilt replacement context has no launching turn")?;
-            let new_id = rotate_job_onto_successor_adopting(
-                orch,
-                &owning_db,
-                &job,
-                &session,
-                Rotation {
-                    reason: RotationReason::MessageReplacement,
-                    target_backend: None,
-                    boundary: None,
-                },
-                seed.len(),
-                Some(launching_turn),
-            )?;
-            turn_adopted_in_rotation = true;
-            session_boundary = Some(
-                SessionBoundary::digest_reseed(session.backend.clone(), seed.len())
-                    .with_reason(REPLACEMENT_BOUNDARY_REASON),
-            );
-            reseed_outcome = Some(ReseedOutcome {
-                new_session_id: new_id.clone(),
-                seed_content: seed,
-            });
-            let session_start = crate::backends::SessionStart::New {
-                session_id: new_id.clone(),
-            };
-            let run_start_mode = run_start_mode(&session_start).to_string();
-            (new_id, session_start, run_start_mode)
-        }
         Some(session) => match session.status {
             SessionStatus::Open => {
                 if forced_reseed {
@@ -4441,7 +3968,7 @@ fn continue_job_launch_locked_inner(
             )
         }
     };
-    if session_id.as_str() != current_session_id.as_str() && !turn_adopted_in_rotation {
+    if session_id.as_str() != current_session_id.as_str() {
         let turn_id = precreated_turn_id
             .as_deref()
             .or(preclaimed_successor_turn_id.as_deref())
@@ -4572,14 +4099,6 @@ fn continue_job_launch_locked_inner(
             &existing_id[..existing_id.len().min(8)]
         );
         (existing_id, true)
-    } else if let Some(adopted) = replacement
-        .as_ref()
-        .and_then(|launch| launch.run_id.clone())
-    {
-        // Installation pre-allocated this run and wrote the corrected event on
-        // it; adopting it keeps that event on the run that delivers it.
-        pending_launch_turn.inserted_run(&adopted);
-        (adopted, false)
     } else {
         let new_run_id = ids::mint_child(job_id);
         let status_str = RunStatus::Starting.to_string();
@@ -4624,12 +4143,10 @@ fn continue_job_launch_locked_inner(
         && !is_process_reuse
         && !resumes_provider_change
         && !boundary_in_rotation
-        && !held_start
     {
         session_boundary = Some(
             match &session_start {
                 crate::backends::SessionStart::Resume { .. }
-                | crate::backends::SessionStart::Rewind { .. }
                 | crate::backends::SessionStart::Fork { .. } => {
                     SessionBoundary::native_resume(job.model.as_deref(), desired_backend.as_deref())
                 }
@@ -4671,13 +4188,7 @@ fn continue_job_launch_locked_inner(
         turn_id.to_string()
     } else {
         let step_started = std::time::Instant::now();
-        let turn_id = create_followup_turn(
-            orch,
-            &session_id,
-            job_id,
-            supersede_pending_retry,
-            TurnStartReason::FollowUp,
-        )?;
+        let turn_id = create_followup_turn(orch, &session_id, job_id, supersede_pending_retry)?;
         let mut event = crate::resume_timing::ResumeTimingEvent::new("resume_step_turn_created");
         event.step_us = Some(step_started.elapsed().as_micros());
         event.resume_id = Some(resume_id);
@@ -4718,7 +4229,7 @@ fn continue_job_launch_locked_inner(
     // that is already happening; each is lazy-resolved so a push whose referent
     // already resolved is skipped. They are stamped delivered atomically with
     // their carrying event, persisted below once the prompt is assembled.
-    let (drained_pushes, push_prompt, push_items) = {
+    let (drained_pushes, push_prompt) = {
         let db = owning_db.clone();
         crate::storage::run_db_blocking(move || async move {
             Ok::<_, String>(drain_resume_pushes(orch, &db, job_id).await)
@@ -4777,7 +4288,7 @@ fn continue_job_launch_locked_inner(
         .iter()
         .any(|notice| notice.origin.is_owed_result());
     let trigger = resolve_resume_trigger(message, has_queued || carries_batch_result, has_pushes);
-    let base_prompt = resolve_skill_slash_command(orch, &trigger.message, &job.project_id)?;
+    let base_prompt = resolve_skill_slash_command(orch, &trigger.message, project_path.as_deref());
     if !side_channel_notices.is_empty() {
         crate::messages::transcript::insert_side_channel_events_sync(
             orch,
@@ -4816,13 +4327,10 @@ fn continue_job_launch_locked_inner(
     // lead the forwarded prompt with a short note that names the pause as
     // deliberate. The note rides only in the live prompt, never a stored event,
     // so it frames this turn without cluttering the transcript.
-    // A replacement's corrected `user` event was written when it installed;
-    // input the caller brought alongside it still gets its own event below.
-    let suppress_user_event = (replacement.is_some() && own_message.is_none())
-        || prompt_resume
-            .as_ref()
-            .map(|ctx| ctx.suppress_user_event)
-            .unwrap_or(false);
+    let suppress_user_event = prompt_resume
+        .as_ref()
+        .map(|ctx| ctx.suppress_user_event)
+        .unwrap_or(false);
     let suppress_self_suspend_note = prompt_resume
         .as_ref()
         .is_some_and(|ctx| ctx.suppress_self_suspend_note);
@@ -4877,24 +4385,13 @@ fn continue_job_launch_locked_inner(
         Some(block) => format!("{base_prompt}\n\n{block}"),
         None => base_prompt,
     };
-    // A replacement's corrected message was authored before anything queued
-    // behind it, so it leads them; otherwise queued notes precede the trigger.
-    let prompt = match (replacement.is_some(), queued_block) {
-        (true, Some(queued)) => assemble_resume_prompt(
-            resume_note.as_deref(),
-            Some(base_prompt),
-            &queued,
-            side_channel_block,
-            push_prompt.as_deref(),
-        ),
-        (_, queued_block) => assemble_resume_prompt(
-            resume_note.as_deref(),
-            queued_block,
-            &base_prompt,
-            side_channel_block,
-            push_prompt.as_deref(),
-        ),
-    };
+    let prompt = assemble_resume_prompt(
+        resume_note.as_deref(),
+        queued_block,
+        &base_prompt,
+        side_channel_block,
+        push_prompt.as_deref(),
+    );
     // Reseed: the seed (header + prior-session digest) leads the reconstructed
     // context; the normal trigger tail follows. The seed is also stored as a
     // collapsible `user:seed` event below, while the trigger keeps its own
@@ -4977,13 +4474,7 @@ fn continue_job_launch_locked_inner(
                 orch,
                 &run_id,
                 &session_id,
-                crate::execution::jobs::snapshots::AttentionDelivery {
-                    content: text,
-                    items: &crate::messages::transcript::push_delivery_items(
-                        &drained_pushes,
-                        &push_items,
-                    ),
-                },
+                text,
                 &receipts,
                 now,
                 Some(&turn_id),
@@ -5023,41 +4514,22 @@ fn continue_job_launch_locked_inner(
     }
     let store_default_user_event = !suppress_user_event && !trigger.message.is_empty();
     if store_default_user_event {
-        let display_message = match (replacement.is_some(), own_message) {
-            (true, Some(own)) => own.to_string(),
-            _ => trigger.message.clone(),
-        };
+        let display_message = trigger.message.clone();
         // A synthesized continuation is stored under its own namespaced type so
         // no surface can render it as something the operator said (CAIRN-3175).
-        let carried_thread_message = prompt_resume
-            .as_ref()
-            .and_then(|context| context.carried_thread_message_id.as_deref())
-            .filter(|_| !trigger.synthetic && replacement.is_none());
-        if let Some(message_id) = carried_thread_message {
-            snapshots::store_thread_input_event_with_turn(
-                orch,
-                &run_id,
-                &session_id,
-                &display_message,
-                now,
-                Some(&turn_id),
-                message_id,
-            )?;
+        let store = if trigger.synthetic {
+            store_continuation_event_with_turn
         } else {
-            let store = if trigger.synthetic {
-                store_continuation_event_with_turn
-            } else {
-                store_user_event_with_turn
-            };
-            store(
-                orch,
-                &run_id,
-                &session_id,
-                &display_message,
-                now,
-                Some(&turn_id),
-            )?;
-        }
+            store_user_event_with_turn
+        };
+        store(
+            orch,
+            &run_id,
+            &session_id,
+            &display_message,
+            now,
+            Some(&turn_id),
+        )?;
         if !trigger.synthetic {
             let mut event = crate::resume_timing::ResumeTimingEvent::new("user_message_persisted")
                 .elapsed(resume_started);
@@ -5195,12 +4667,6 @@ fn continue_job_launch_locked_inner(
                 (!trigger.synthetic).then_some(trigger.message.as_str()),
             ),
         )?;
-        crate::backends::rewind_checkpoint::bind_delivered_turn(
-            &owning_db,
-            &run_id,
-            Some(&turn_id),
-            crate::backends::stdin::delivery_receipt(&orch.process_state, &run_id),
-        );
         pending_launch_turn.adopted();
         let mut stdin_event = crate::resume_timing::ResumeTimingEvent::new("warm_stdin_written");
         stdin_event.step_us = Some(stdin_started.elapsed().as_micros());
@@ -5363,75 +4829,27 @@ pub(crate) const ORPHANED_PENDING_RESUME_NOTE: &str = "Cairn restarted before yo
 /// The note frames a prompt and never gates one, so a failed read is logged and
 /// reads as no note.
 fn restart_resume_note(owning_db: &Arc<LocalDb>, job_id: &str) -> Option<String> {
-    let head = restart_head_turn(owning_db, job_id).unwrap_or_else(|error| {
-        log::warn!("Could not capture restart notice target: {error}");
-        None
-    });
-    restart_resume_note_for_turn(
-        owning_db,
-        job_id,
-        restart_note_turn_id(owning_db, job_id, head.as_ref()),
-    )
+    restart_resume_note_for_turn(owning_db, job_id, restart_resume_turn_id(owning_db, job_id))
 }
 
-/// The job's canonical head turn (its own head pointer), the authority a
-/// restart hint is checked against. Never inferred from turn timestamps or
-/// session-local sequences, which tie across a session rotation.
-fn restart_head_turn(
-    owning_db: &Arc<LocalDb>,
-    job_id: &str,
-) -> Result<Option<crate::models::Turn>, String> {
+// Only identity is captured under admission; it never decides whether to launch.
+fn restart_resume_turn_id(owning_db: &Arc<LocalDb>, job_id: &str) -> Option<String> {
     let db = owning_db.clone();
     let job_id = job_id.to_string();
     run_db(async move {
-        crate::jobs::queries::get_head_turn_for_job(&db, &job_id)
-            .await
-            .map_err(|error| error.to_string())
+        db.query_opt_text(
+            "SELECT id FROM turns WHERE job_id = ?1
+                AND COALESCE(end_reason, '') != 'launch_refused'
+              ORDER BY created_at DESC, sequence DESC LIMIT 1",
+            (job_id,),
+        )
+        .await
+        .map_err(|error| error.to_string())
     })
-}
-
-/// How many launches refused before they ran the restart notice looks past.
-const RESTART_NOTE_REFUSED_LINKS: usize = 16;
-
-/// The turn a restart notice describes: `head`, or, while that is a launch
-/// the funnel refused before it ran, its explicit predecessor, at most
-/// [`RESTART_NOTE_REFUSED_LINKS`] back. It only frames the prompt and never
-/// authorizes anything, so a failed read or a longer chain omits the note.
-fn restart_note_turn_id(
-    owning_db: &Arc<LocalDb>,
-    job_id: &str,
-    head: Option<&crate::models::Turn>,
-) -> Option<String> {
-    let refused = |reason: &Option<String>| reason.as_deref() == Some("launch_refused");
-    let head = head?;
-    if !refused(&head.end_reason.as_ref().map(ToString::to_string)) {
-        return Some(head.id.clone());
-    }
-    let mut predecessor = head.predecessor_id.clone();
-    for _ in 0..RESTART_NOTE_REFUSED_LINKS {
-        let turn_id = predecessor?;
-        let db = owning_db.clone();
-        let (job, turn) = (job_id.to_string(), turn_id.clone());
-        let row = run_db(async move {
-            db.query_opt(
-                "SELECT end_reason, predecessor_id FROM turns WHERE id = ?1 AND job_id = ?2",
-                (turn, job),
-                |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
-            )
-            .await
-            .map_err(|error| error.to_string())
-        });
-        match row {
-            Ok(Some((reason, _))) if !refused(&reason) => return Some(turn_id),
-            Ok(Some((_, next))) => predecessor = next,
-            Ok(None) => return None,
-            Err(error) => {
-                log::warn!("Could not read the turn a restart notice describes: {error}");
-                return None;
-            }
-        }
-    }
-    None
+    .unwrap_or_else(|error| {
+        log::warn!("Could not capture restart notice target: {error}");
+        None
+    })
 }
 
 fn restart_resume_note_for_turn(
@@ -6607,20 +6025,6 @@ fn rotate_job_onto_successor(
     rotation: Rotation<'_>,
     seed_bytes: usize,
 ) -> Result<String, String> {
-    rotate_job_onto_successor_adopting(orch, owning_db, job, session, rotation, seed_bytes, None)
-}
-
-/// [`rotate_job_onto_successor`], moving the job's pending head turn
-/// `adopt_pending_turn` onto the successor in the rotation's own transaction.
-fn rotate_job_onto_successor_adopting(
-    orch: &Orchestrator,
-    owning_db: &Arc<LocalDb>,
-    job: &DbJob,
-    session: &Session,
-    rotation: Rotation<'_>,
-    seed_bytes: usize,
-    adopt_pending_turn: Option<&str>,
-) -> Result<String, String> {
     // The caller holds the job launch lock through rotation. Admission owns a
     // prepared launch after its in-memory claim drops, until registration.
     if let Some(run_id) = orch.claimed_launch_run(&job.id) {
@@ -6669,19 +6073,15 @@ fn rotate_job_onto_successor_adopting(
         target_backend,
         boundary,
     } = rotation;
-    let boundary_commit = boundary.map(|anchor| crate::sessions::queries::BoundaryCommit {
-        run_id: anchor.run_id.clone(),
-        turn_id: anchor.turn_id.clone(),
-        payload: SessionBoundary::digest_reseed(session.backend.clone(), seed_bytes)
-            .initiated_by_operator()
-            .raw(),
-    });
-    let commit = (boundary_commit.is_some() || adopt_pending_turn.is_some()).then(|| {
-        crate::sessions::queries::RotationCommit {
-            model: None,
-            boundary: boundary_commit,
-            adopt_pending_turn: adopt_pending_turn.map(str::to_string),
-        }
+    let commit = boundary.map(|anchor| crate::sessions::queries::RotationCommit {
+        model: None,
+        boundary: Some(crate::sessions::queries::BoundaryCommit {
+            run_id: anchor.run_id.clone(),
+            turn_id: anchor.turn_id.clone(),
+            payload: SessionBoundary::digest_reseed(session.backend.clone(), seed_bytes)
+                .initiated_by_operator()
+                .raw(),
+        }),
     });
     if let Some(old_run) = orch.process_state.find_process_by_session(&session.id) {
         // Rotation ends the old physical process even though the logical job
@@ -6811,16 +6211,7 @@ fn compose_thread_seed_blocking(
     let now = orch.services.clock.now();
     let policy = seed_policy_for_job(orch, owning_db, job);
     let orch = orch.clone();
-    let owner = crate::execution::placement::projection::Owner {
-        project_id: job.project_id.clone(),
-        thread_id: job.thread_id.clone(),
-    };
     run_db(async move {
-        if let Err(error) =
-            crate::execution::placement::passive::publish_summary_for_owner(&orch, &owner).await
-        {
-            log::warn!("queue placement summary deferred during seed rebuild: {error}");
-        }
         let observer = crate::execution::jobs::liveness::WorkObserver::read(&orch).await?;
         orch.resources()
             .compose_thread_seed_with_policy(&db, &job_id, now, policy, &observer)
@@ -7053,7 +6444,6 @@ fn apply_thread_compaction(
         record_sections: seed.record_sections,
         prefix_bytes,
         eras_through_seq: seed.eras_through_seq,
-        history_revision: seed.history_revision,
     };
     let now = orch.services.clock.now();
     run_db({
@@ -7220,7 +6610,7 @@ fn load_active_turn_for_continue(
                          FROM turns
                          WHERE job_id = ?1
                            AND state IN ('pending', 'running')
-                         ORDER BY created_at DESC, sequence DESC
+                         ORDER BY sequence DESC
                          LIMIT 1",
                         (job_id.as_str(),),
                     )
@@ -7803,23 +7193,11 @@ mod tests {
     fn held_context_preserves_forced_recovery_and_retry_supersession() {
         let context = super::ResumeContext {
             supersede_pending_retry: true,
-            carried_thread_message_id: Some("opening".into()),
             ..Default::default()
         };
         let intent = super::ContinuationIntent::ForceDigestReseed {
             reason: Some("session_unresolvable".into()),
         };
-        // A thread opening's message survives the hold; a person nobody
-        // verified brings no operator goal, and a hold without one stays the
-        // payload it always was.
-        let unattributed = serde_json::to_value(super::HeldContinuation::capture(
-            Some("hello"),
-            Some(&super::ResumeContext::default()),
-            &super::ContinuationIntent::Normal,
-            super::WakeCause::System,
-        ))
-        .unwrap();
-        assert!(unattributed.get("carried_thread_message_id").is_none());
         let held = super::HeldContinuation::capture(
             Some("reseed"),
             Some(&context),
@@ -7835,11 +7213,6 @@ mod tests {
             Some("session_unresolvable")
         );
         assert_eq!(decoded.message.as_deref(), Some("reseed"));
-        assert_eq!(
-            decoded.carried_thread_message_id.as_deref(),
-            Some("opening")
-        );
-        assert!(decoded.operator_goal.is_none());
     }
     use super::{
         apply_reseed_seed, assemble_resume_prompt, build_reseed_seed_content,
@@ -7924,8 +7297,7 @@ mod tests {
                 }
                 Ok::<_, String>(())
             }).unwrap();
-            let head = super::restart_head_turn(&db, "j").unwrap();
-            let target = super::restart_note_turn_id(&db, "j", head.as_ref());
+            let target = super::restart_resume_turn_id(&db, "j");
             assert_eq!(target.as_deref(), Some("t"));
             let setup_db = db.clone();
             super::run_db(async move {
@@ -8023,14 +7395,7 @@ mod tests {
         .await
         .unwrap();
 
-        let successor = super::create_followup_turn(
-            &orch,
-            "s",
-            "j",
-            false,
-            crate::models::TurnStartReason::FollowUp,
-        )
-        .unwrap();
+        let successor = super::create_followup_turn(&orch, "s", "j", false).unwrap();
         assert!(crate::messages::delivery::head_turn_active_sync(&db, "j"));
         let head = crate::turns::queries::get_head_turn(&db, "j")
             .await
@@ -8449,14 +7814,7 @@ mod tests {
         // be created from: a non-terminal head is refused by `create_turn_conn`,
         // so a `running` t1 here would abort the test before it reached the
         // rotation it exists to check.
-        let successor = super::create_followup_turn(
-            &orch,
-            "s1",
-            "j",
-            false,
-            crate::models::TurnStartReason::FollowUp,
-        )
-        .unwrap();
+        let successor = super::create_followup_turn(&orch, "s1", "j", false).unwrap();
         crate::orchestrator::lifecycle::finalize_run(&orch, "r1", crate::models::RunStatus::Exited);
         assert_eq!(
             db.query_opt_text("SELECT state FROM turns WHERE id=?1", (successor.clone(),))

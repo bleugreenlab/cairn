@@ -113,7 +113,6 @@ pub async fn complete_action_run(
         if let Some(issue_id) = pr_action_run.issue_id.as_deref() {
             orch.wake_for_issue(issue_id).await;
         }
-        action_run_stopped(orch, action_run_id).await;
         return Ok(result);
     }
 
@@ -122,32 +121,8 @@ pub async fn complete_action_run(
 
     let change = crate::notify::action_run_db_change_for_id(&db, action_run_id, "update").await;
     let _ = orch.services.emitter.emit("db-change", change);
-    action_run_stopped(orch, action_run_id).await;
 
     Ok(result)
-}
-
-/// The review-readiness edge of an action run that has stopped running: its
-/// status, now committed, left `pending`/`running` for `blocked` (a `pr` node
-/// at its open-PR gate), `complete` or `failed`.
-///
-/// A transient action run holds its issue unsettled, so when it is the last
-/// thing to stop, no other edge evaluates the review. The PR-open edge runs
-/// inside the action while its own run is still `running`, and the turn-end
-/// check wave may already have completed: a builder that took its verdicts on
-/// the head before handing off makes that wave settle in seconds, before the
-/// PR has finished opening (rs/2263).
-pub(crate) async fn action_run_stopped(orch: &Orchestrator, action_run_id: &str) {
-    let issue_id = match get_action_run_for_orchestrator(orch, action_run_id).await {
-        Ok(action_run) => action_run.issue_id,
-        Err(error) => {
-            log::warn!("review readiness for stopped action run {action_run_id}: {error}");
-            return;
-        }
-    };
-    if let Some(issue_id) = issue_id {
-        crate::orchestrator::lifecycle::evaluate_review_readiness(orch, &issue_id).await;
-    }
 }
 
 /// Execute an action node inline during DAG advancement.
@@ -175,17 +150,7 @@ pub async fn execute_action_node(
     // ActionConfig lookup. It opens the PR and holds the DAG open (the action_run
     // is set to `Blocked` by `complete_action_run`). See CAIRN-1220.
     if node.node_type == crate::models::RecipeNodeType::Pr {
-        let pr_url = handle_pr_node(orch, &action_run, inputs)
-            .await
-            .inspect_err(|error| {
-                // A publication that could not reach GitHub retries by itself;
-                // the forge settlement starts its backoff.
-                if crate::github::reachability::ForgeUnreachable::from_command_failure(error)
-                    .is_some()
-                {
-                    crate::pr_data::actions::forge_wait::arm();
-                }
-            })?;
+        let pr_url = handle_pr_node(orch, &action_run, inputs).await?;
         return Ok(Some(serde_json::json!({ "pr_url": pr_url })));
     }
 
@@ -612,12 +577,8 @@ struct EffectivePrBase {
     substituted: bool,
 }
 
-async fn project_default_branch(
-    db: &LocalDb,
-    home: &std::path::Path,
-    project_id: &str,
-) -> Result<String, String> {
-    crate::orchestrator::base_advance::load_project_default_branch(db, home, project_id)
+async fn project_default_branch(db: &LocalDb, project_id: &str) -> Result<String, String> {
+    crate::orchestrator::base_advance::load_project_default_branch(db, project_id)
         .await?
         .ok_or_else(|| format!("Project {project_id} has no integration default"))
 }
@@ -630,7 +591,7 @@ async fn resolve_effective_pr_base(
     has_remote: bool,
     recorded_base: Option<&str>,
 ) -> Result<EffectivePrBase, String> {
-    let default_branch = project_default_branch(db, &vcs.config_dir, project_id).await?;
+    let default_branch = project_default_branch(db, project_id).await?;
     let Some(recorded_base) = recorded_base.map(str::trim).filter(|base| !base.is_empty()) else {
         return Ok(EffectivePrBase {
             branch: default_branch,
@@ -2284,47 +2245,6 @@ mod tests {
             crate::resource_support::testing::port(),
         )
         .build()
-    }
-
-    #[tokio::test]
-    async fn recipe_close_releases_endorsements() {
-        let orch = lock_orchestrator().await;
-        let db = &orch.db.local;
-        db.execute_script(
-            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
-             VALUES('release-project','default','Release','release','/tmp/release',1,1);
-             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
-             VALUES('release-issue','release-project',1,'Release','backlog',1,1);
-             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
-             VALUES('release-exec','recipe','release-issue','release-project','complete',1,1);",
-        )
-        .await
-        .unwrap();
-        crate::issues::crud::endorsement_lifecycle_tests::seed(db, "release-issue").await;
-        let action = ActionRun {
-            id: "release-action".into(),
-            execution_id: "release-exec".into(),
-            recipe_node_id: "close".into(),
-            action_config_id: "builtin:close_issue".into(),
-            issue_id: Some("release-issue".into()),
-            project_id: "release-project".into(),
-            status: "running".parse().unwrap(),
-            inputs: None,
-            output: None,
-            error_message: None,
-            started_at: Some(1),
-            completed_at: None,
-            created_at: 1,
-            parent_job_id: None,
-            uri_segment: Some("close".into()),
-        };
-        handle_close_issue(&orch, &action).await.unwrap();
-        crate::issues::crud::endorsement_lifecycle_tests::assert_released(
-            db,
-            "release-issue",
-            "closed",
-        )
-        .await;
     }
 
     fn mr_record<'a>(

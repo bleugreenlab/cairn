@@ -2,13 +2,10 @@
 //! registered consumers and content scrubbing; this module owns atomic state.
 //! Every mutable decision reads and writes through the same exclusive transaction.
 use super::authority;
-use super::security_key_ceremonies::KeyProof;
-use super::security_keys::SecurityKeyScope;
 use super::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::params;
 use cairn_common::identity::{
-    AppearanceSnapshot, AppearanceTransport, PrincipalRef, ProofAlgorithm, VerificationMethod,
-    VerificationStatus,
+    AppearanceSnapshot, AppearanceTransport, PrincipalRef, VerificationStatus,
 };
 use cairn_common::requests::*;
 use serde::{de::DeserializeOwned, Serialize};
@@ -68,7 +65,7 @@ async fn contributions(
     conn: &TrackedConnection,
     request: &str,
 ) -> DbResult<Vec<RequestContribution>> {
-    let mut rows=conn.query("SELECT id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,active,satisfied_by_attempt,created_at,owner_uri,answered_by_call FROM request_requesters WHERE request_id=?1 ORDER BY created_at,id",params![request]).await?;
+    let mut rows=conn.query("SELECT id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,active,satisfied_by_attempt,created_at FROM request_requesters WHERE request_id=?1 ORDER BY created_at,id",params![request]).await?;
     let mut out = vec![];
     while let Some(r) = rows.next().await? {
         out.push(RequestContribution {
@@ -85,8 +82,6 @@ async fn contributions(
             active: r.i64(10)? != 0,
             satisfied_by_attempt: r.opt_text(11)?,
             created_at: r.i64(12)?,
-            owner_uri: r.text(13)?,
-            answered_by_call: r.i64(14)? != 0,
             waiting: vec![],
         });
     }
@@ -196,7 +191,20 @@ async fn get_conn(conn: &TrackedConnection, request: &str) -> DbResult<Option<Op
             out.member_request_ids.push(row.text(0)?);
         }
     }
-    out.facts = facts_conn(conn, &out.cohort_id, None).await?;
+    let mut rows=conn.query("SELECT version,schema_version,revision,observed_at,document_json FROM request_facts WHERE cohort_id=?1 ORDER BY version DESC LIMIT 1",params![out.cohort_id.clone()]).await?;
+    if let Some(r) = rows.next().await? {
+        out.facts = Some(RequestFacts {
+            version: r.i64(0)?,
+            schema_version: r
+                .i64(1)?
+                .try_into()
+                .map_err(|_| error("invalid facts schema"))?,
+            revision: r.i64(2)?,
+            observed_at: r.i64(3)?,
+            document: decode(&r.text(4)?)?,
+        });
+    }
+    drop(rows);
     let mut rows=conn.query(format!("SELECT DISTINCT {ATTEMPT_COLUMNS} FROM request_attempts a JOIN request_attempt_members m ON m.attempt_id=a.id WHERE m.request_id IN (SELECT request_id FROM request_cohort_members WHERE cohort_id=?1) ORDER BY a.updated_at,a.id"),params![out.cohort_id.clone()]).await?;
     while let Some(r) = rows.next().await? {
         out.attempts.push(attempt_row(&r)?);
@@ -222,58 +230,6 @@ async fn get_conn(conn: &TrackedConnection, request: &str) -> DbResult<Option<Op
     }
     Ok(Some(out))
 }
-/// A cohort's facts at `version`, or its latest when `version` is `None`.
-async fn facts_conn(
-    conn: &TrackedConnection,
-    cohort: &str,
-    version: Option<i64>,
-) -> DbResult<Option<RequestFacts>> {
-    const COLUMNS: &str =
-        "version,schema_version,revision,observed_at,document_json,unavailable_reason";
-    let mut rows = match version {
-        None => conn.query(format!("SELECT {COLUMNS} FROM request_facts WHERE cohort_id=?1 ORDER BY version DESC LIMIT 1"), params![cohort.to_string()]).await?,
-        Some(version) => conn.query(format!("SELECT {COLUMNS} FROM request_facts WHERE cohort_id=?1 AND version=?2"), params![cohort.to_string(), version]).await?,
-    };
-    let Some(r) = rows.next().await? else {
-        return Ok(None);
-    };
-    Ok(Some(RequestFacts {
-        version: r.i64(0)?,
-        schema_version: r
-            .i64(1)?
-            .try_into()
-            .map_err(|_| error("invalid facts schema"))?,
-        revision: r.i64(2)?,
-        observed_at: r.i64(3)?,
-        document: decode(&r.text(4)?)?,
-        unavailable: r.opt_text(5)?,
-    }))
-}
-
-/// The facts `request`'s cohort published as `version`, if that version is
-/// still kept: what a card showing that version showed.
-pub async fn get_facts_version(
-    db: &LocalDb,
-    request: &str,
-    version: i64,
-) -> DbResult<Option<RequestFacts>> {
-    let request = request.to_string();
-    db.read(move |conn| {
-        let request = request.clone();
-        Box::pin(async move {
-            let cohort = text(
-                conn,
-                "SELECT cohort_id FROM requests WHERE id=?1",
-                params![request],
-            )
-            .await?
-            .ok_or_else(|| error("request not found"))?;
-            facts_conn(conn, &cohort, Some(version)).await
-        })
-    })
-    .await
-}
-
 pub async fn get_request(db: &LocalDb, request: &str) -> DbResult<Option<OperatorRequest>> {
     let request_owned = request.to_string();
 
@@ -320,86 +276,15 @@ async fn enqueue(
     conn.execute("INSERT INTO request_outbox(id,request_id,kind,destination,payload_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",params![id(),request,kind,destination,encode(&payload)?,now]).await?;
     Ok(())
 }
-/// Whose outcome a transition is. Only an outcome is delivered to anyone:
-/// filing, refreshed facts, an acceptance and a claim are `changed` intents
-/// alone, which a waiting call and the app read, and wake nobody.
-#[derive(Clone, Copy)]
-enum Told<'a> {
-    Nobody,
-    /// Every active contribution of the named requests reached an outcome:
-    /// done, declined, a reported attempt, a supplied slot, a settled chain.
-    Settled,
-    /// These contributions were withdrawn by the filer whose home is `by`,
-    /// which needs no word of its own withdrawal.
-    Withdrawn {
-        contributions: &'a [String],
-        by: &'a str,
-    },
-    /// These contributions' filers had a call holding the outcome, and the
-    /// call ended after the outcome landed without resuming with it: each
-    /// filer is woken now. Its owner already had its line at settlement.
-    HandedBack {
-        contributions: &'a [String],
-    },
-}
-
-/// Whether `r` has reached an outcome a call that filed with `baseline`
-/// (the attempts already reported when it filed) answers with. A settled
-/// pre-effect failure reopens the request and an inconclusive attempt leaves
-/// it failed, so any newly reported attempt counts, whatever state it left.
-pub fn outcome_reached(r: &OperatorRequest, baseline: &[String]) -> bool {
-    matches!(
-        r.state,
-        RequestState::Done
-            | RequestState::Failed
-            | RequestState::Declined
-            | RequestState::Withdrawn
-    ) || r
-        .attempts
-        .iter()
-        .any(|a| a.outcome.is_some() && !baseline.contains(&a.id) && !superseded_by_carry(r, a))
-}
-
-/// Whether a runner restart's carry superseded `a`: another of the request's
-/// attempts names it as its carried parent. Its `cancelled` outcome is the
-/// carry's bookkeeping, never the request's outcome; the carried attempt's is.
-pub fn superseded_by_carry(r: &OperatorRequest, a: &RequestAttempt) -> bool {
-    r.attempts.iter().any(|other| {
-        other
-            .acceptance
-            .carried_from
-            .as_ref()
-            .is_some_and(|from| from.parent_attempt_id == a.id)
-    })
-}
-
-/// The newest reported outcome among a request's attempts, if any.
-fn latest_outcome(r: &OperatorRequest) -> Option<&RequestAttemptOutcome> {
-    r.attempts
-        .iter()
-        .rev()
-        .filter(|a| !superseded_by_carry(r, a))
-        .find_map(|a| a.outcome.as_ref())
-}
-
-async fn changed(
-    conn: &TrackedConnection,
-    request: &str,
-    told: Told<'_>,
-    now: i64,
-) -> DbResult<()> {
-    changed_many(conn, &[request.to_string()], told, now).await
+async fn changed(conn: &TrackedConnection, request: &str, wake: bool, now: i64) -> DbResult<()> {
+    changed_many(conn, &[request.to_string()], wake, now).await
 }
 /// One logical transition can touch several identities and cohorts. Changes
-/// remain identity-addressed. An outcome is delivered once per filer home that
-/// is not answered by its own call (`wake`), and once per owner as a passive
-/// line naming the request, its filers and its outcome (`reference` with
-/// phase `settled`). An owner that is itself woken here gets no line beside
-/// its wake, and a filer that is its own owner is not named in one.
+/// remain identity-addressed, but a routed destination receives one durable wake.
 async fn changed_many(
     conn: &TrackedConnection,
     requests: &[String],
-    told: Told<'_>,
+    wake: bool,
     now: i64,
 ) -> DbResult<()> {
     use std::collections::{BTreeMap, BTreeSet};
@@ -434,159 +319,54 @@ async fn changed_many(
         )
         .await?;
     }
-    let owners: Vec<String> = records
+    let destinations: Vec<String> = records
         .values()
         .flat_map(|r| r.requesters.iter())
-        .map(|c| c.owner_uri.clone())
+        .map(|c| c.wake_destination.clone())
         .collect();
-    announce_thread_destinations(conn, &owners).await?;
-    let (settled, by): (Vec<(&OperatorRequest, &RequestContribution)>, Option<&str>) = match told {
-        Told::Nobody => return Ok(()),
-        Told::Settled => (
-            requests
+    announce_thread_destinations(conn, &destinations).await?;
+    if wake {
+        let mut destinations: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
+            BTreeMap::new();
+        for r in records.values() {
+            for c in &r.requesters {
+                let (origins, members) =
+                    destinations.entry(c.wake_destination.clone()).or_default();
+                origins.insert(c.origin_uri.clone());
+                members.insert(r.id.clone());
+            }
+        }
+        for (destination, (origins, members)) in destinations {
+            let primary = requests
                 .iter()
-                .filter_map(|id| records.get(id))
-                .flat_map(|r| {
-                    r.requesters
-                        .iter()
-                        .filter(|c| c.active)
-                        .map(move |c| (r, c))
+                .find(|id| members.contains(*id))
+                .or_else(|| members.first())
+                .ok_or_else(|| error("wake destination has no request identity"))?;
+            let r = records
+                .get(primary)
+                .ok_or_else(|| error("wake request is missing"))?;
+            let snapshots: Vec<_> = members
+                .iter()
+                .map(|id| {
+                    let member = &records[id];
+                    json!({"request_id":id,"request_uri":member.uri,"state":member.state})
                 })
-                .collect(),
-            None,
-        ),
-        Told::Withdrawn { contributions, by } => (
-            records
-                .values()
-                .flat_map(|r| {
-                    r.requesters
-                        .iter()
-                        .filter(|c| contributions.contains(&c.id))
-                        .map(move |c| (r, c))
-                })
-                .collect(),
-            Some(by),
-        ),
-        Told::HandedBack { contributions } => (
-            records
-                .values()
-                .flat_map(|r| {
-                    r.requesters
-                        .iter()
-                        .filter(|c| contributions.contains(&c.id))
-                        .map(move |c| (r, c))
-                })
-                .collect(),
-            None,
-        ),
-    };
-    let lines = !matches!(told, Told::HandedBack { .. });
-    let snapshot = |id: &String| {
-        let member = &records[id];
-        json!({
-            "request_id":id,"request_uri":member.uri,"kind":member.kind,
-            "state":member.state,"outcome":latest_outcome(member),
-        })
-    };
-    let primary = |members: &BTreeSet<String>| -> DbResult<String> {
-        requests
-            .iter()
-            .find(|id| members.contains(*id))
-            .or_else(|| members.first())
-            .cloned()
-            .ok_or_else(|| error("an outcome delivery has no request identity"))
-    };
-    #[derive(Default)]
-    struct Filer {
-        origins: BTreeSet<String>,
-        members: BTreeSet<String>,
-        run_id: String,
-        owner_uri: String,
-    }
-    let mut filers: BTreeMap<String, Filer> = BTreeMap::new();
-    for (r, c) in &settled {
-        if c.answered_by_call
-            || !nonblank(&c.wake_destination)
-            || by == Some(c.wake_destination.as_str())
-        {
-            continue;
-        }
-        let filer = filers.entry(c.wake_destination.clone()).or_default();
-        filer.origins.insert(c.origin_uri.clone());
-        filer.members.insert(r.id.clone());
-        if filer.run_id.is_empty() {
-            filer.run_id = c.run_id.clone();
-            filer.owner_uri = c.owner_uri.clone();
-        }
-    }
-    #[derive(Default)]
-    struct Owner {
-        filers: BTreeMap<String, Value>,
-        members: BTreeSet<String>,
-    }
-    let mut owners: BTreeMap<String, Owner> = BTreeMap::new();
-    for (r, c) in settled.iter().filter(|_| lines) {
-        if !nonblank(&c.owner_uri)
-            || c.owner_uri == c.wake_destination
-            || filers.contains_key(&c.owner_uri)
-        {
-            continue;
-        }
-        let owner = owners.entry(c.owner_uri.clone()).or_default();
-        owner.members.insert(r.id.clone());
-        owner
-            .filers
-            .entry(c.wake_destination.clone())
-            .or_insert_with(|| {
+                .collect();
+            let uris: Vec<_> = members.iter().map(|id| records[id].uri.clone()).collect();
+            enqueue(
+                conn,
+                &r.id,
+                "wake",
+                Some(&destination),
                 json!({
-                    "home":c.wake_destination,"origin_uri":c.origin_uri,"run_id":c.run_id,
-                    "by_call":c.answered_by_call,
-                    "withdrew":by == Some(c.wake_destination.as_str()),
-                })
-            });
-    }
-    for (destination, filer) in &filers {
-        let primary = primary(&filer.members)?;
-        let r = &records[&primary];
-        let uris: Vec<_> = filer
-            .members
-            .iter()
-            .map(|id| records[id].uri.clone())
-            .collect();
-        enqueue(
-            conn,
-            &r.id,
-            "wake",
-            Some(destination),
-            json!({
-                "request_id":r.id,"state":r.state,"request_uri":r.uri,
-                "request_ids":filer.members,"request_uris":uris,"origin_uris":filer.origins,
-                "requests":filer.members.iter().map(snapshot).collect::<Vec<_>>(),
-                "run_id":filer.run_id,"owner_uri":filer.owner_uri,
-                // The owner's settlement line names this filer and carries
-                // the outcome to the owner if the filer is gone by delivery.
-                "owner_told":owners.contains_key(&filer.owner_uri),
-            }),
-            now,
-        )
-        .await?;
-    }
-    for (destination, owner) in owners {
-        let primary = primary(&owner.members)?;
-        let r = &records[&primary];
-        enqueue(
-            conn,
-            &r.id,
-            "reference",
-            Some(&destination),
-            json!({
-                "phase":"settled","request_id":r.id,"request_uri":r.uri,
-                "requests":owner.members.iter().map(snapshot).collect::<Vec<_>>(),
-                "filers":owner.filers.into_values().collect::<Vec<_>>(),
-            }),
-            now,
-        )
-        .await?;
+                    "request_id":r.id,"state":r.state,"request_uri":r.uri,
+                    "request_ids":members,"request_uris":uris,"origin_uris":origins,
+                    "requests":snapshots
+                }),
+                now,
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -701,7 +481,6 @@ pub async fn file_request(
         || !nonblank(&input.contribution.origin_uri)
         || !nonblank(&input.contribution.run_id)
         || !nonblank(&input.contribution.wake_destination)
-        || !nonblank(&input.contribution.owner_uri)
         || !nonblank(&input.contribution.rationale)
     {
         return Err(error(
@@ -753,34 +532,17 @@ async fn file_conn(
     let c = &input.contribution;
     let requirements = encode(&c.requirements)?;
     let normalized = encode(&c.normalized_target)?;
-    // What was asked, and which home asked it: each home that files gets a
-    // contribution of its own, so the one it is promised in its reply is the
-    // one the outcome wakes, with its own `answered_by_call`.
-    let filing_key = encode(&json!({
-        "filing": c.normalized_target.get("filing").cloned().unwrap_or_else(
-            || json!({"requirements":c.requirements,"normalized_target":c.normalized_target}),
-        ),
-        "home": c.wake_destination,
-    }))?;
+    let filing_key = encode(&c.normalized_target.get("filing").cloned().unwrap_or_else(
+        || json!({"requirements":c.requirements,"normalized_target":c.normalized_target}),
+    ))?;
     let duplicate=text(conn,"SELECT id FROM request_requesters WHERE request_id=?1 AND origin_uri=?2 AND rationale=?3 AND filing_key=?4",params![request.clone(),c.origin_uri.clone(),c.rationale.clone(),filing_key.clone()]).await?;
     let contribution = duplicate.clone().unwrap_or_else(id);
     let mut modified = duplicate.is_none();
     if duplicate.is_none() {
-        conn.execute("INSERT INTO request_requesters(id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,filing_key,active,created_at,owner_uri,answered_by_call) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14)",
-                params![contribution.clone(),request.clone(),c.origin_uri.clone(),c.run_id.clone(),encode(&c.principal)?,c.wake_destination.clone(),c.rationale.clone(),requirements,c.minimum_target.clone(),normalized,filing_key,now,c.owner_uri.clone(),i64::from(c.answered_by_call)]).await?;
-        // The owner sees what its children ask the operator for as a card,
-        // passively; the filer already holds the filing's reply.
-        enqueue(conn,&request,"reference",Some(&c.owner_uri),json!({"request_id":request,"request_uri":request_uri_conn(conn,&request).await?,"run_id":c.run_id,"origin_uri":c.origin_uri}),now).await?;
+        conn.execute("INSERT INTO request_requesters(id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,filing_key,active,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12)",
+                params![contribution.clone(),request.clone(),c.origin_uri.clone(),c.run_id.clone(),encode(&c.principal)?,c.wake_destination.clone(),c.rationale.clone(),requirements,c.minimum_target.clone(),normalized,filing_key,now]).await?;
+        enqueue(conn,&request,"reference",Some(&c.wake_destination),json!({"request_id":request,"request_uri":request_uri_conn(conn,&request).await?,"run_id":c.run_id,"origin_uri":c.origin_uri}),now).await?;
     } else {
-        // A redelivered filing whose call holds for the outcome is answered
-        // by that call; an earlier one's held call still is.
-        if c.answered_by_call {
-            conn.execute(
-                "UPDATE request_requesters SET answered_by_call=1 WHERE id=?1",
-                params![contribution.clone()],
-            )
-            .await?;
-        }
         let active = text(
             conn,
             "SELECT CAST(active AS TEXT) FROM request_requesters WHERE id=?1",
@@ -807,72 +569,53 @@ async fn file_conn(
     }
     if modified {
         recompute(conn, &cohort, now).await?;
-        changed(conn, &request, Told::Nobody, now).await?;
+        changed(conn, &request, false, now).await?;
     }
     Ok(FiledOperatorRequest {
         request: get_conn(conn, &request)
             .await?
             .ok_or_else(|| error("missing filed request"))?,
         created,
-        origin_uri: input.contribution.origin_uri.clone(),
-        wake_destination: input.contribution.wake_destination.clone(),
     })
 }
-/// Withdraws every active contribution `origin` holds on `request`. `by` is
-/// the withdrawing run's home: any other filer of that origin whose
-/// contribution this withdraws is told, and `by` itself is not.
 pub async fn withdraw_request(
     db: &LocalDb,
     request: &str,
     origin: &str,
-    by: &str,
     now: i64,
 ) -> DbResult<OperatorRequest> {
     let request_owned = request.to_string();
     let origin_owned = origin.to_string();
-    let by_owned = by.to_string();
 
-    db.exclusive(move |conn| { let request=request_owned.clone(); let origin=origin_owned.clone(); let by=by_owned.clone(); Box::pin(async move {let request=request.as_str(); let origin=origin.as_str();
+    db.exclusive(move |conn| { let request=request_owned.clone(); let origin=origin_owned.clone(); Box::pin(async move {let request=request.as_str(); let origin=origin.as_str();
         let r=get_conn(conn,request).await?.ok_or_else(||error("request not found"))?;
         if r.state!=RequestState::Open {return Err(error("withdrawal cannot revoke an accepted or terminal act"));}
-        let withdrawn: Vec<String> = r.requesters.iter().filter(|c| c.active && c.origin_uri == origin).map(|c| c.id.clone()).collect();
         let n=conn.execute("UPDATE request_requesters SET active=0 WHERE request_id=?1 AND origin_uri=?2 AND active=1",params![request,origin]).await?;
         if n==0 {return Err(error("no active contribution belongs to this origin"));}
-        recompute(conn,&r.cohort_id,now).await?;
-        changed(conn,request,Told::Withdrawn{contributions:&withdrawn,by:&by},now).await?;
+        recompute(conn,&r.cohort_id,now).await?;changed(conn,request,true,now).await?;
         get_conn(conn,request).await?.ok_or_else(||error("request missing"))
     }) }).await
 }
-/// Publish a facts version for an open request at `revision`. A version equal
-/// to the latest in document, unavailability, revision and schema is not
-/// written, and neither is its change event: the core decides materiality,
-/// and this is the last guard against byte-identical writes. Returns the
-/// latest version either way.
 pub async fn refresh_facts(
     db: &LocalDb,
     request: &str,
     revision: i64,
     schema_version: u32,
     document: Value,
-    unavailable: Option<String>,
     now: i64,
 ) -> DbResult<RequestFacts> {
     let request_owned = request.to_string();
 
     db.exclusive(move |conn| {
         let document=document.clone();
-        let unavailable=unavailable.clone();
         let request=request_owned.clone(); Box::pin(async move {let request=request.as_str();
             let r=get_conn(conn,request).await?.ok_or_else(||error("request not found"))?;
             if r.state!=RequestState::Open||r.revision!=revision {return Err(error("stale request card revision"));}
-            if let Some(latest)=r.facts.as_ref().filter(|f| f.document==document && f.unavailable==unavailable && f.revision==revision && f.schema_version==schema_version) {
-                return Ok(latest.clone());
-            }
             let version=r.facts.map_or(1,|f|f.version+1);
-            let f=RequestFacts {version,schema_version,revision,observed_at:now,document,unavailable};
-            conn.execute("INSERT INTO request_facts(cohort_id,version,revision,schema_version,observed_at,document_json,unavailable_reason) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![r.cohort_id,version,revision,i64::from(schema_version),now,encode(&f.document)?,f.unavailable.clone()]).await?;
-            changed(conn,request,Told::Nobody,now).await?;
+            let f=RequestFacts {version,schema_version,revision,observed_at:now,document};
+            conn.execute("INSERT INTO request_facts(cohort_id,version,revision,schema_version,observed_at,document_json) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![r.cohort_id,version,revision,i64::from(schema_version),now,encode(&f.document)?]).await?;
+            changed(conn,request,false,now).await?;
             Ok(f)
         })
     }).await
@@ -936,11 +679,6 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
             ));
         }
     }
-    if (a.kind == RequestKind::SecretSlot) != a.secret_slot.is_some() {
-        return Err(error(
-            "a secret_slot acceptance, and only one, carries its stored slot and binding",
-        ));
-    }
     if (a.kind == RequestKind::FencedCommand) != a.fenced_command.is_some() {
         return Err(error(
             "a fenced_command acceptance, and only one, carries its frozen act",
@@ -991,25 +729,6 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
                 ));
             }
         }
-        RequestKind::SecretSlot => {
-            let s = a
-                .secret_slot
-                .as_ref()
-                .ok_or_else(|| error("missing secret slot"))?;
-            if a.target.as_deref() != Some(s.name.as_str())
-                || !cairn_common::secret_slot::valid_slot_ref(&s.slot_ref)
-                || s.fields.is_empty()
-                || s.generation == 0
-                || !nonblank(&s.grant_id)
-                || a.drain.is_some()
-                || a.candidate_commit.is_some()
-                || a.fenced_command.is_some()
-            {
-                return Err(error(
-                    "secret_slot acceptance requires its slot, scope, fields, generation and grant",
-                ));
-            }
-        }
         RequestKind::LiftDrain => {
             let d = a
                 .drain
@@ -1039,446 +758,11 @@ pub async fn accept_request(db: &LocalDb, a: &RequestAcceptance) -> DbResult<Req
             "a chained acceptance is written only from its parent's verified report",
         ));
     }
-    if a.kind == RequestKind::SecretSlot {
-        return Err(error(
-            "a secret_slot request is answered only by its supply, never the generic accept",
-        ));
-    }
-    refuse_unsettled_key_verification(&a.appearance)?;
     db.exclusive(move |conn| {
         let a = a_owned.clone();
         Box::pin(async move { accept_conn(conn, &a).await })
     })
     .await
-}
-
-fn key_verified(appearance: &AppearanceSnapshot) -> bool {
-    appearance.evidence().verification.method() == VerificationMethod::Fido2SecurityKeyUserPresence
-}
-
-/// A security-key appearance is evidence only beside the proof its ceremony
-/// settled, so no path but [`accept_request_with_key_proof`] writes one.
-fn refuse_unsettled_key_verification(appearance: &AppearanceSnapshot) -> DbResult<()> {
-    if key_verified(appearance) {
-        return Err(error(
-            "a security-key acceptance is written only with its verified ceremony's proof",
-        ));
-    }
-    Ok(())
-}
-
-/// Whether `appearance` claims exactly the verification `proof` records: the
-/// same ceremony, key, algorithm and signed projection, proven undelegated over
-/// the authenticated desktop.
-fn key_proof_matches(appearance: &AppearanceSnapshot, proof: &KeyProof) -> bool {
-    use cairn_common::security_key::KeyAlgorithm;
-    let evidence = appearance.evidence();
-    let verification = &evidence.verification;
-    let algorithm = match proof.algorithm {
-        KeyAlgorithm::Es256 => ProofAlgorithm::P256EcdsaSha256,
-        KeyAlgorithm::Ed25519 => ProofAlgorithm::Ed25519,
-    };
-    key_verified(appearance)
-        && verification.status() == VerificationStatus::Verified
-        && evidence.transport == AppearanceTransport::AuthenticatedDesktop
-        && appearance.delegation().is_empty()
-        && verification.session() == Some(proof.ceremony_id.as_str())
-        && verification.credential_ref().map(|r| r.as_str()) == Some(proof.key_id.as_str())
-        && verification.algorithms() == [algorithm]
-        && verification.signed().is_some_and(|signed| {
-            *signed.coverage() == proof.coverage
-                && signed.digest_sha256()
-                    == super::security_key_ceremonies::lower_hex(&proof.client_data_hash)
-        })
-}
-
-/// A key-verified acceptance: the proof the runner checked and the scope its
-/// ceremony and key belong to. Expiry and the key's last use are judged by
-/// the clock read inside the settling transaction, never a caller's time, so
-/// waiting for the database cannot stretch a ceremony past its deadline.
-#[derive(Debug, Clone)]
-pub struct KeyProofSettlement {
-    pub scope: SecurityKeyScope,
-    pub proof: KeyProof,
-}
-
-fn settlement_now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
-}
-
-/// Accept a request on a verified security-key tap, in one exclusive
-/// transaction: consume the ceremony the card's challenge was issued under,
-/// recheck that it names this request and the facts version shown, recheck the
-/// key is active and apply its counter, write the acceptance exactly as the
-/// generic accept does, and record the proof. Any refusal rolls back all of
-/// it, so a ceremony is consumed only by the acceptance it authorizes, and a
-/// concurrent or replayed completion finds it already consumed.
-pub async fn accept_request_with_key_proof(
-    db: &LocalDb,
-    a: &RequestAcceptance,
-    settlement: &KeyProofSettlement,
-) -> DbResult<RequestAttempt> {
-    validate_acceptance(a)?;
-    if a.chained_from.is_some() || a.kind == RequestKind::SecretSlot {
-        return Err(error(
-            "a security-key proof settles only an operator's own acceptance of a card",
-        ));
-    }
-    if !key_proof_matches(&a.appearance, &settlement.proof)
-        || a.install_id != settlement.scope.installation_id()
-    {
-        return Err(error(
-            "the acceptance's security-key verification is not the proof it settles",
-        ));
-    }
-    let (a, settlement) = (a.clone(), settlement.clone());
-    db.exclusive(move |conn| {
-        let (a, settlement) = (a.clone(), settlement.clone());
-        Box::pin(async move { settle_key_proof_conn(conn, &a, &settlement).await })
-    })
-    .await
-}
-
-async fn settle_key_proof_conn(
-    conn: &TrackedConnection,
-    a: &RequestAcceptance,
-    settlement: &KeyProofSettlement,
-) -> DbResult<RequestAttempt> {
-    use super::security_key_ceremonies::{
-        consume_for_proof_conn, insert_proof_conn, CeremonyContext, CeremonyPurpose,
-    };
-    let (scope, proof) = (&settlement.scope, &settlement.proof);
-    let now_ms = settlement_now_ms();
-    let ceremony =
-        consume_for_proof_conn(conn, scope, proof, CeremonyPurpose::OperatorRequest, now_ms)
-            .await?;
-    let CeremonyContext::OperatorRequest(issued) = &ceremony.context else {
-        return Err(error(
-            "the security-key ceremony was issued for another purpose",
-        ));
-    };
-    if issued.workspace_id != a.workspace_id
-        || issued.cohort_id != a.cohort_id
-        || issued.kind != a.kind
-        || issued.target_identity != a.target_identity
-        || !a.request_ids.contains(&issued.request_id)
-        || a.shown_facts_version.unwrap_or(a.facts_version) != issued.facts_version
-        || issued.coverage != proof.coverage
-    {
-        return Err(error(
-            "the security-key ceremony was issued for another card or facts version",
-        ));
-    }
-    let attempt = accept_conn(conn, a).await?;
-    insert_proof_conn(conn, proof, &a.attempt_id, &attempt.authorization_event_id).await?;
-    Ok(attempt)
-}
-
-/// Everything one `secret_slot` supply commits, after the runner has written
-/// the values to the sealed secret store.
-#[derive(Debug, Clone)]
-pub struct SecretSlotSupply {
-    /// The frozen acceptance: the card's revision and facts, the operator and
-    /// the stored slot and binding. Never a value.
-    pub acceptance: RequestAcceptance,
-    /// The slot's row as it stands after this supply.
-    pub slot: super::secret_slots::SecretSlotRow,
-    /// The standing grant that binds the slot to its consumer.
-    pub grant: cairn_common::authorization::AuthorityGrant,
-    /// The presence report the request settles with.
-    pub evidence: Value,
-}
-
-/// Settle a `secret_slot` request in one transaction: the slot's row, the
-/// revocation of its previous grant, the new grant, the acceptance journal
-/// event and a settled `done` attempt carrying the presence report.
-///
-/// The previous binding and the new one are never both live: the old grant is
-/// revoked in the same transaction the new one is minted in. The store assigns
-/// the generation, so a supply whose generation is not past the one the
-/// previous grant binds is refused: two concurrent supplies cannot both settle,
-/// and a stale one cannot replace a newer binding.
-pub async fn supply_secret_slot(
-    db: &LocalDb,
-    supply: &SecretSlotSupply,
-) -> DbResult<OperatorRequest> {
-    refuse_unsettled_key_verification(&supply.acceptance.appearance)?;
-    check_supply(supply)?;
-    let supply = supply.clone();
-    db.exclusive(move |conn| {
-        let supply = supply.clone();
-        Box::pin(async move { supply_conn(conn, &supply).await })
-    })
-    .await
-}
-
-/// The checks every supply passes before its transaction: one standing grant
-/// binding exactly the stored slot.
-fn check_supply(supply: &SecretSlotSupply) -> DbResult<()> {
-    use cairn_common::authorization::{AuthorityConstraint, AuthorityLifetime, AuthorityPlace};
-    let a = &supply.acceptance;
-    validate_acceptance(a)?;
-    let stored = a
-        .secret_slot
-        .as_ref()
-        .ok_or_else(|| error("secret_slot supply without its slot"))?;
-    let slot = &supply.slot;
-    let grant = &supply.grant;
-    let place_matches = matches!(
-        &grant.scope.place,
-        AuthorityPlace::SecretSlot { workspace_id, slot_ref, scope, name }
-            if *workspace_id == slot.workspace_id
-                && *slot_ref == slot.slot_ref
-                && *scope == slot.scope.key()
-                && *name == slot.name
-    );
-    let bound = grant.constraints.constraints.iter().any(|constraint| {
-        matches!(
-            constraint,
-            AuthorityConstraint::SlotBinding { consumer, audience, generation }
-                if *consumer == stored.consumer
-                    && *audience == stored.audience
-                    && *generation == stored.generation
-        )
-    });
-    if a.kind != RequestKind::SecretSlot
-        || a.chained_from.is_some()
-        || !place_matches
-        || !bound
-        || grant.lifetime != AuthorityLifetime::Standing
-        || grant.principal.actor.is_some()
-        || grant.id != slot.grant_id
-        || stored.grant_id != grant.id
-        || stored.slot_ref != slot.slot_ref
-        || stored.scope != slot.scope
-        || stored.name != slot.name
-        || a.request_ids.first() != Some(&slot.request_id)
-    {
-        return Err(error(
-            "secret_slot supply must bind one standing grant to exactly the stored slot",
-        ));
-    }
-    Ok(())
-}
-
-/// Settle a `secret_slot` supply a security-key tap authorized: everything
-/// [`supply_secret_slot`] commits, plus, in the same transaction, the
-/// ceremony's consumption, the key's counter and the proof. The ceremony must
-/// have been issued for this card's request, facts version, destination,
-/// source and fields; the values themselves were bound by the issued hash,
-/// which the runner checked before writing the store.
-pub async fn supply_secret_slot_with_key_proof(
-    db: &LocalDb,
-    supply: &SecretSlotSupply,
-    settlement: &KeyProofSettlement,
-) -> DbResult<OperatorRequest> {
-    let a = &supply.acceptance;
-    if !key_proof_matches(&a.appearance, &settlement.proof)
-        || a.install_id != settlement.scope.installation_id()
-    {
-        return Err(error(
-            "the supply's security-key verification is not the proof it settles",
-        ));
-    }
-    check_supply(supply)?;
-    let (supply, settlement) = (supply.clone(), settlement.clone());
-    db.exclusive(move |conn| {
-        let (supply, settlement) = (supply.clone(), settlement.clone());
-        Box::pin(async move {
-            use super::security_key_ceremonies::{
-                get_conn as ceremony_conn, insert_proof_conn, CeremonyContext, CeremonyState,
-            };
-            use super::security_key_effect_claims::{self as claims, ClaimOutcome};
-            let (a, proof, scope) = (&supply.acceptance, &settlement.proof, &settlement.scope);
-            // The ceremony was consumed, the key checked and its counter
-            // applied by the claim taken before the sealed store was written;
-            // this settles that claim and consumes or advances nothing again.
-            let unclaimed = || error("the supply has no open security-key claim to settle");
-            let ceremony = ceremony_conn(conn, scope, &proof.ceremony_id)
-                .await?
-                .filter(|c| {
-                    c.state == CeremonyState::Consumed
-                        && c.client_data_hash == proof.client_data_hash
-                })
-                .ok_or_else(unclaimed)?;
-            claims::get_conn(conn, scope, &proof.ceremony_id)
-                .await?
-                .filter(|claim| {
-                    claim.outcome == ClaimOutcome::Claimed
-                        && claim.act == "secret_slot_supply"
-                        && claim.key_id == proof.key_id
-                        && claim.coverage == proof.coverage
-                        && claim.client_data_hash == proof.client_data_hash
-                })
-                .ok_or_else(unclaimed)?;
-            let stored = a
-                .secret_slot
-                .as_ref()
-                .ok_or_else(|| error("secret_slot supply without its slot"))?;
-            let CeremonyContext::SecretSlotSupply(issued) = &ceremony.context else {
-                return Err(error(
-                    "the security-key ceremony was issued for another purpose",
-                ));
-            };
-            let source = serde_json::to_value(stored.source)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string));
-            if issued.request.workspace_id != a.workspace_id
-                || issued.request.cohort_id != a.cohort_id
-                || issued.request.kind != RequestKind::SecretSlot
-                || issued.request.target_identity != a.target_identity
-                || !a.request_ids.contains(&issued.request.request_id)
-                || a.shown_facts_version.unwrap_or(a.facts_version) != issued.request.facts_version
-                || issued.request.coverage != proof.coverage
-                || issued.scope != stored.scope.key()
-                || issued.name != stored.name
-                || source.as_deref() != Some(issued.source.as_str())
-                || issued.field_names != stored.fields
-            {
-                return Err(error(
-                    "the security-key ceremony was issued for another card, slot or source",
-                ));
-            }
-            let request = supply_conn(conn, &supply).await?;
-            let event = text(
-                conn,
-                "SELECT authorization_event_id FROM request_attempts WHERE id=?1",
-                params![a.attempt_id.clone()],
-            )
-            .await?
-            .ok_or_else(|| error("supplied attempt missing"))?;
-            insert_proof_conn(conn, proof, &a.attempt_id, &event).await?;
-            if !claims::settle_conn(
-                conn,
-                &proof.ceremony_id,
-                ClaimOutcome::Done,
-                settlement_now_ms(),
-            )
-            .await?
-            {
-                return Err(unclaimed());
-            }
-            Ok(request)
-        })
-    })
-    .await
-}
-
-async fn supply_conn(
-    conn: &TrackedConnection,
-    supply: &SecretSlotSupply,
-) -> DbResult<OperatorRequest> {
-    let a = &supply.acceptance;
-    let slot = &supply.slot;
-    let first = a
-        .request_ids
-        .first()
-        .ok_or_else(|| error("empty acceptance membership"))?;
-    let r = get_conn(conn, first)
-        .await?
-        .ok_or_else(|| error("request not found"))?;
-    let mut expected = a.request_ids.clone();
-    expected.sort();
-    expected.dedup();
-    if expected.len() != a.request_ids.len()
-        || r.member_request_ids != expected
-        || r.state != RequestState::Open
-        || r.cohort_id != a.cohort_id
-        || r.revision != a.revision
-        || r.kind != a.kind
-        || r.target != a.target
-        || r.target_identity != a.target_identity
-        || r.workspace_id != a.workspace_id
-    {
-        return Err(error(
-            "stale or mismatched supply membership, kind, target or revision",
-        ));
-    }
-    let f = r.facts.as_ref().ok_or_else(|| error("facts unavailable"))?;
-    if f.version != a.facts_version || f.revision != a.revision {
-        return Err(error("stale displayed facts"));
-    }
-    let previous =
-        super::secret_slots::slot_conn(conn, &slot.workspace_id, &slot.scope, &slot.name).await?;
-    if let Some(previous) = &previous {
-        let bound = super::authority::get_grant_conn(conn, &previous.grant_id)
-            .await?
-            .and_then(|grant| {
-                grant
-                    .constraints
-                    .constraints
-                    .iter()
-                    .find_map(|constraint| match constraint {
-                        cairn_common::authorization::AuthorityConstraint::SlotBinding {
-                            generation,
-                            ..
-                        } => Some(*generation),
-                        _ => None,
-                    })
-            });
-        let stored = a
-            .secret_slot
-            .as_ref()
-            .ok_or_else(|| error("secret_slot supply without its slot"))?;
-        if previous.slot_ref != slot.slot_ref
-            || previous.created_at != slot.created_at
-            || bound.is_some_and(|bound| bound >= stored.generation)
-        {
-            return Err(error(
-                "the secret slot changed since this supply began; supply it again",
-            ));
-        }
-        super::authority::revoke_grant_conn(
-            conn,
-            &previous.grant_id,
-            "secret_slot supply",
-            a.accepted_at,
-        )
-        .await?;
-    }
-    super::authority::insert_grant_conn(conn, &supply.grant).await?;
-    super::secret_slots::upsert_conn(conn, slot).await?;
-    let event = authority::append_request_acceptance_conn(conn, a).await?;
-    let report = json!({"evidence": supply.evidence});
-    conn.execute(
-        "INSERT INTO request_attempts(id,cohort_id,authorization_event_id,acceptance_json,state,outcome,report_json,settled,updated_at) VALUES(?1,?2,?3,?4,'done','done',?5,1,?6)",
-        params![
-            a.attempt_id.clone(),
-            a.cohort_id.clone(),
-            event.clone(),
-            encode(a)?,
-            encode(&report)?,
-            a.accepted_at
-        ],
-    )
-    .await?;
-    for m in &a.request_ids {
-        let snapshot = contributions(conn, m).await?;
-        let open: Vec<String> = snapshot
-            .iter()
-            .filter(|c| c.active && c.satisfied_by_attempt.is_none())
-            .map(|c| c.id.clone())
-            .collect();
-        if open.is_empty() {
-            return Err(error("supply includes a closed member"));
-        }
-        conn.execute("INSERT INTO request_attempt_members(attempt_id,request_id,contributions_json) VALUES(?1,?2,?3)",params![a.attempt_id.clone(),m.clone(),encode(&snapshot)?]).await?;
-        conn.execute(
-            "UPDATE requests SET state='done',current_attempt=?2,report_json=?3,updated_at=?4 WHERE id=?1 AND state='open'",
-            params![m.clone(), a.attempt_id.clone(), encode(&report)?, a.accepted_at],
-        )
-        .await?;
-        record_fulfillment(conn, &a.attempt_id, m, &open).await?;
-    }
-    conn.execute(
-        "UPDATE request_cohorts SET state='done',updated_at=?2 WHERE id=?1",
-        params![a.cohort_id.clone(), a.accepted_at],
-    )
-    .await?;
-    changed_many(conn, &a.request_ids, Told::Settled, a.accepted_at).await?;
-    get_conn(conn, first)
-        .await?
-        .ok_or_else(|| error("supplied request missing"))
 }
 /// The acceptance write an operator's decision and a chain share: membership,
 /// revision and facts pinned to the card, the journal event, the attempt, its
@@ -1543,22 +827,15 @@ async fn accept_conn(conn: &TrackedConnection, a: &RequestAcceptance) -> DbResul
         a.accepted_at,
     )
     .await?;
-    // An acceptance is not an outcome: the request is merely under way.
-    changed_many(conn, &a.request_ids, Told::Nobody, a.accepted_at).await?;
+    changed_many(conn, &a.request_ids, true, a.accepted_at).await?;
     attempt_conn(conn, &event)
         .await?
         .ok_or_else(|| error("attempt missing"))
 }
-/// Decline an open request at `revision`. With `expected_facts_version`, also
-/// only while its published facts are still that version: refreshing facts
-/// does not advance the request revision, so a decline justified by what the
-/// facts said must compare them in the same transaction.
-#[allow(clippy::too_many_arguments)]
 pub async fn decline_request(
     db: &LocalDb,
     request: &str,
     revision: i64,
-    expected_facts_version: Option<i64>,
     reason: &str,
     actor: &PrincipalRef,
     appearance: &AppearanceSnapshot,
@@ -1576,13 +853,12 @@ pub async fn decline_request(
     db.exclusive(move |conn| { let request=request_owned.clone(); let reason=reason_owned.clone(); let actor=actor_owned.clone(); let appearance=appearance_owned.clone(); Box::pin(async move {let request=request.as_str(); let reason=reason.as_str(); let actor=&actor; let appearance=&appearance;
         let r=get_conn(conn,request).await?.ok_or_else(||error("request not found"))?;
         if r.state!=RequestState::Open||r.revision!=revision {return Err(error("stale or non-open request"));}
-        if expected_facts_version.is_some_and(|v| r.facts.as_ref().map(|f| f.version)!=Some(v)) {return Err(error("request facts changed since they were read"));}
         let report=encode(&json!({"decision":"declined","reason":reason,"operator":actor,"appearance":appearance,"decided_at":now}))?;
         for m in &r.member_request_ids {
             conn.execute("UPDATE requests SET state='declined',report_json=?2,updated_at=?3 WHERE id=?1",params![m.clone(),report.clone(),now]).await?;
         }
         conn.execute("UPDATE request_cohorts SET state='declined',updated_at=?2 WHERE id=?1",params![r.cohort_id,now]).await?;
-        changed_many(conn,&r.member_request_ids,Told::Settled,now).await?;
+        changed_many(conn,&r.member_request_ids,true,now).await?;
         get_conn(conn,request).await?.ok_or_else(||error("request missing"))
     }) }).await
 }
@@ -1618,91 +894,6 @@ async fn checked_record(
     if a.acceptance != *expected {
         return Err(error("frozen acceptance fields differ from intended act"));
     }
-    journal_row_matches(conn, event, expected).await?;
-    // A chained acceptance's authority is its parent, so the parent is proven
-    // again on every checked read: claim, recheck, report and recovery alike.
-    chained_provenance(conn, expected).await?;
-    // A carried acceptance's authority is its root operator acceptance, proven
-    // the same way, together with the parent it continues.
-    let root = match &expected.carried_from {
-        Some(from) => Some(carried_provenance(conn, expected, from).await?),
-        None => None,
-    };
-    key_proof_provenance(conn, event, expected, root.as_ref()).await?;
-    checked_membership(conn, a, expected, current).await
-}
-
-/// A key-verified appearance is authority only beside its settled proof,
-/// proven again on every checked read. A chained or carried acceptance
-/// inherits its origin's appearance unchanged (its provenance, checked before
-/// this, proves that), so its proof is the origin's and never its own:
-/// inheritance is not a new touch. The origin is the acceptance whose tap
-/// consumed the ceremony: an operator acceptance itself, a chained child's
-/// parent, or a carried attempt's journal-verified `root` (that root's parent
-/// when the root is chained). Chains are one deep, since a chained
-/// acceptance's parent is always an operator acceptance. The stored proof must
-/// name that origin's attempt and journal event exactly.
-async fn key_proof_provenance(
-    conn: &TrackedConnection,
-    event: &str,
-    expected: &RequestAcceptance,
-    root: Option<&RequestAcceptance>,
-) -> DbResult<()> {
-    if !key_verified(&expected.appearance) {
-        return Ok(());
-    }
-    let session = expected
-        .appearance
-        .evidence()
-        .verification
-        .session()
-        .unwrap_or_default();
-    let Some(stored) =
-        super::security_key_ceremonies::proof_for_ceremony_conn(conn, session).await?
-    else {
-        return Err(error(
-            "a security-key acceptance has no settled proof for its ceremony",
-        ));
-    };
-    let origin = match (&expected.carried_from, &expected.chained_from, root) {
-        (None, None, _) => Some((expected.attempt_id.as_str(), event)),
-        (None, Some(parent), _) => Some((
-            parent.parent_attempt_id.as_str(),
-            parent.parent_authorization_event_id.as_str(),
-        )),
-        (Some(from), _, Some(root)) => Some(match &root.chained_from {
-            Some(parent) => (
-                parent.parent_attempt_id.as_str(),
-                parent.parent_authorization_event_id.as_str(),
-            ),
-            None => (
-                root.attempt_id.as_str(),
-                from.root_authorization_event_id.as_str(),
-            ),
-        }),
-        (Some(_), _, None) => None,
-    };
-    let attributed = origin.is_some_and(|(attempt, origin_event)| {
-        stored.attempt_id == attempt && stored.authorization_event_id == origin_event
-    });
-    if !key_proof_matches(&expected.appearance, &stored.proof) || !attributed {
-        return Err(error(
-            "a security-key acceptance has no settled proof for its ceremony",
-        ));
-    }
-    Ok(())
-}
-
-/// Whether the journal row `event` records exactly `expected`, as the
-/// transaction that wrote it would have: the frozen acceptance, its operator
-/// and appearance, the principal and reason its kind of acceptance records,
-/// and the request's scope, audience and moment. Run for every checked
-/// attempt's own event and for a carried attempt's root.
-async fn journal_row_matches(
-    conn: &TrackedConnection,
-    event: &str,
-    expected: &RequestAcceptance,
-) -> DbResult<()> {
     let mut rows=conn.query("SELECT outcome,request_acceptance_json,actor_principal_json,appearance_snapshot_json,workspace_id,grant_id,request_uri,scope_json,reason,principal_json,audience_json,mutation,decided_at FROM authorization_events WHERE id=?1",params![event]).await?;
     let row = rows
         .next()
@@ -1725,7 +916,10 @@ async fn journal_row_matches(
             )
         || row.text(8)? != authority::acceptance_reason(expected)
         || decode::<cairn_common::authorization::AuthorityPrincipal>(&row.text(9)?)?
-            != authority::acceptance_principal(expected)
+            != (cairn_common::authorization::AuthorityPrincipal {
+                actor: Some(expected.operator.clone()),
+                ..Default::default()
+            })
         || decode::<cairn_common::authorization::AuthorityAudience>(&row.text(10)?)?
             != cairn_common::authorization::AuthorityAudience::workspace(&expected.workspace_id)
         || row.text(11)? != "update"
@@ -1733,17 +927,23 @@ async fn journal_row_matches(
     {
         return Err(error("acceptance journal provenance mismatch"));
     }
-    Ok(())
-}
-
-/// Whether `a`'s immutable membership is `expected`'s, and with `current`,
-/// whether the attempt still owns every member.
-async fn checked_membership(
-    conn: &TrackedConnection,
-    a: RequestAttempt,
-    expected: &RequestAcceptance,
-    current: bool,
-) -> DbResult<RequestAttempt> {
+    drop(rows);
+    // A chained acceptance's authority is its parent, so the parent is proven
+    // again on every checked read: claim, recheck, report and recovery alike.
+    if let Some(from) = &expected.chained_from {
+        parent_provenance(conn, expected, from).await?;
+        let chain = chain_conn(conn, &from.parent_attempt_id).await?;
+        if chain.as_ref().is_none_or(|chain| {
+            chain.state != ChainState::Accepted
+                || chain.child_attempt_id.as_deref() != Some(expected.attempt_id.as_str())
+                || chain.kind != expected.kind
+                || expected.candidate_commit.as_deref() != Some(chain.commit.as_str())
+        }) {
+            return Err(error(
+                "chained acceptance refused: its chain row does not name this child attempt",
+            ));
+        }
+    }
     let mut ids = vec![];
     let mut rows=conn.query("SELECT m.request_id,r.current_attempt,r.state FROM request_attempt_members m JOIN requests r ON r.id=m.request_id WHERE m.attempt_id=?1 ORDER BY m.request_id",params![a.id.clone()]).await?;
     while let Some(r) = rows.next().await? {
@@ -1762,348 +962,6 @@ async fn checked_membership(
     }
     Ok(a)
 }
-async fn chained_provenance(conn: &TrackedConnection, a: &RequestAcceptance) -> DbResult<()> {
-    let Some(from) = &a.chained_from else {
-        return Ok(());
-    };
-    parent_provenance(conn, a, from).await?;
-    let chain = chain_conn(conn, &from.parent_attempt_id).await?;
-    if chain.as_ref().is_none_or(|chain| {
-        chain.state != ChainState::Accepted
-            || chain.child_attempt_id.as_deref() != Some(a.attempt_id.as_str())
-            || chain.kind != a.kind
-            || a.candidate_commit.as_deref() != Some(chain.commit.as_str())
-    }) {
-        return Err(error(
-            "chained acceptance refused: its chain row does not name this child attempt",
-        ));
-    }
-    Ok(())
-}
-
-/// A carried acceptance stands only while its carry row names it, its parent
-/// is the attempt it superseded with the binding it names, and its root is a
-/// verified operator (or chained) acceptance of the same frozen act, by the
-/// same operator, accepted at the moment this acceptance says. Returns that
-/// root as its journal row froze it.
-async fn carried_provenance(
-    conn: &TrackedConnection,
-    a: &RequestAcceptance,
-    from: &CarriedFrom,
-) -> DbResult<RequestAcceptance> {
-    let refuse = |why: &str| error(format!("carried acceptance refused: {why}"));
-    let mut rows = conn
-        .query(
-            "SELECT child_attempt_id,root_event_id FROM request_attempt_carries WHERE parent_attempt_id=?1",
-            params![from.parent_attempt_id.clone()],
-        )
-        .await?;
-    let Some(row) = rows.next().await? else {
-        return Err(refuse("no carry row names its parent"));
-    };
-    if row.text(0)? != a.attempt_id || row.text(1)? != from.root_authorization_event_id {
-        return Err(refuse(
-            "its parent's carry row names another attempt or root",
-        ));
-    }
-    drop(rows);
-    let parent = attempt_conn(conn, &from.parent_authorization_event_id)
-        .await?
-        .ok_or_else(|| refuse("the parent attempt is missing"))?;
-    let parent_root = parent
-        .acceptance
-        .carried_from
-        .as_ref()
-        .map_or(parent.authorization_event_id.as_str(), |carried| {
-            carried.root_authorization_event_id.as_str()
-        });
-    if parent.id != from.parent_attempt_id
-        || parent.acceptance.binding.digest != from.parent_binding_digest
-        || parent.state != RequestState::Failed
-        || parent.outcome != Some(RequestAttemptOutcome::Cancelled)
-        || parent_root != from.root_authorization_event_id
-    {
-        return Err(refuse("its parent is not the superseded attempt it names"));
-    }
-    let mut rows = conn
-        .query(
-            "SELECT outcome,reason,request_acceptance_json FROM authorization_events WHERE id=?1",
-            params![from.root_authorization_event_id.clone()],
-        )
-        .await?;
-    let Some(row) = rows.next().await? else {
-        return Err(refuse("the root acceptance's journal event is missing"));
-    };
-    let reason = row.text(1)?;
-    if row.text(0)? != "request_accepted"
-        || (reason != authority::REQUEST_ACCEPTANCE_REASON
-            && reason != authority::CHAINED_ACCEPTANCE_REASON)
-    {
-        return Err(refuse(
-            "the root journal event is not an operator acceptance",
-        ));
-    }
-    let root: RequestAcceptance = decode(
-        &row.opt_text(2)?
-            .ok_or_else(|| refuse("the root journal event froze no acceptance"))?,
-    )?;
-    drop(rows);
-    // The root's whole journal row, not only the acceptance it froze: its
-    // operator, appearance, principal (with no instrument: an operator's own
-    // act), scope, audience and moment, exactly as the root's own checked
-    // read verifies them.
-    journal_row_matches(conn, &from.root_authorization_event_id, &root)
-        .await
-        .map_err(|_| {
-            refuse("the root acceptance's journal row is not the one its transaction wrote")
-        })?;
-    if root.carried_from.is_some()
-        || root.actor_id != a.actor_id
-        || root.kind != a.kind
-        || root.target != a.target
-        || root.target_identity != a.target_identity
-        || root.cohort_id != a.cohort_id
-        || root.request_ids != a.request_ids
-        || root.operator != a.operator
-        || root.appearance != a.appearance
-        || root.install_id != a.install_id
-        || root.workspace_id != a.workspace_id
-        || root.accepted_at != a.accepted_at
-    {
-        return Err(refuse(
-            "it does not continue the root acceptance's act, operator and moment",
-        ));
-    }
-    chained_provenance(conn, &root).await?;
-    Ok(root)
-}
-
-/// Record that `attempt`'s act is about to be sent to a machine, under the
-/// claim that holds it. Written before the send, so `granted_at IS NULL`
-/// proves no machine was ever sent the act.
-pub async fn mark_attempt_granted(
-    db: &LocalDb,
-    attempt: &str,
-    claim: &str,
-    now: i64,
-) -> DbResult<()> {
-    let (attempt, claim) = (attempt.to_string(), claim.to_string());
-    db.write(move |conn| {
-        let (attempt, claim) = (attempt.clone(), claim.clone());
-        Box::pin(async move {
-            let n = conn
-                .execute(
-                    "UPDATE request_attempts SET granted_at=?3 WHERE id=?1 AND claim_id=?2 AND state='acting' AND granted_at IS NULL",
-                    params![attempt, claim, now],
-                )
-                .await?;
-            if n != 1 {
-                return Err(error(
-                    "the attempt is not acting under this claim, or was already sent",
-                ));
-            }
-            Ok(())
-        })
-    })
-    .await
-}
-
-/// Take back a mark whose send never happened. Only the mark written at
-/// `granted_at` under this claim is cleared.
-pub async fn clear_attempt_granted(
-    db: &LocalDb,
-    attempt: &str,
-    claim: &str,
-    granted_at: i64,
-) -> DbResult<()> {
-    let (attempt, claim) = (attempt.to_string(), claim.to_string());
-    db.write(move |conn| {
-        let (attempt, claim) = (attempt.clone(), claim.clone());
-        Box::pin(async move {
-            conn.execute(
-                "UPDATE request_attempts SET granted_at=NULL WHERE id=?1 AND claim_id=?2 AND granted_at=?3",
-                params![attempt, claim, granted_at],
-            )
-            .await?;
-            Ok(())
-        })
-    })
-    .await
-}
-
-/// Whether any machine may have been sent `attempt`'s act.
-pub async fn attempt_granted(db: &LocalDb, attempt: &str) -> DbResult<bool> {
-    let attempt = attempt.to_string();
-    db.read(move |conn| {
-        let attempt = attempt.clone();
-        Box::pin(async move {
-            Ok(text(
-                conn,
-                "SELECT id FROM request_attempts WHERE id=?1 AND granted_at IS NOT NULL",
-                params![attempt],
-            )
-            .await?
-            .is_some())
-        })
-    })
-    .await
-}
-
-/// `fenced_command` attempts written before `before` (seconds: accepted, or
-/// carried, before this boot), unsettled, and never sent to a machine: the
-/// acceptances a runner restart may carry.
-pub async fn carry_candidates(db: &LocalDb, before: i64) -> DbResult<Vec<RequestAttempt>> {
-    db.read(move |conn| {
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    format!("SELECT {ATTEMPT_COLUMNS} FROM request_attempts a WHERE a.state IN ('accepted','acting') AND a.settled=0 AND a.granted_at IS NULL AND json_extract(a.acceptance_json,'$.kind')='fenced_command' AND COALESCE(json_extract(a.acceptance_json,'$.carried_from.carried_at'),json_extract(a.acceptance_json,'$.accepted_at'))<?1 ORDER BY a.updated_at,a.id"),
-                    params![before],
-                )
-                .await?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next().await? {
-                out.push(attempt_row(&row)?);
-            }
-            Ok(out)
-        })
-    })
-    .await
-}
-
-/// Supersede `parent`, which a runner restart interrupted before any machine
-/// was sent its act, with `child`: the runner's acceptance of the same act
-/// bound to the facts measured now (`child.carried_from` names the parent and
-/// the root). One transaction settles the parent as cancelled without
-/// reopening its requests, journals the child, records the carry (at most one
-/// per parent), and queues the child's dispatch. `claim` is the parent's
-/// consumer claim, or `None` for a parent never claimed.
-pub async fn carry_attempt(
-    db: &LocalDb,
-    claim: Option<&str>,
-    child: &RequestAcceptance,
-    now: i64,
-) -> DbResult<RequestAttempt> {
-    validate_acceptance(child)?;
-    let from = child
-        .carried_from
-        .clone()
-        .ok_or_else(|| error("a carried acceptance names its parent"))?;
-    if child.chained_from.is_some() {
-        return Err(error(
-            "a carried acceptance's authority is its root, never a chain",
-        ));
-    }
-    let (claim, child) = (claim.map(str::to_string), child.clone());
-    db.exclusive(move |conn| {
-        let (claim, child, from) = (claim.clone(), child.clone(), from.clone());
-        Box::pin(async move {
-            let parent = checked(conn, &from.parent_authorization_event_id, &{
-                attempt_conn(conn, &from.parent_authorization_event_id)
-                    .await?
-                    .ok_or_else(|| error("the carried parent is missing"))?
-                    .acceptance
-            })
-            .await?;
-            let granted = text(
-                conn,
-                "SELECT id FROM request_attempts WHERE id=?1 AND granted_at IS NOT NULL",
-                params![parent.id.clone()],
-            )
-            .await?;
-            let expected_state = match claim.as_deref() {
-                None => RequestState::Accepted,
-                Some(_) => RequestState::Acting,
-            };
-            if parent.id != from.parent_attempt_id
-                || parent.state != expected_state
-                || parent.claim_id != claim
-                || granted.is_some()
-            {
-                return Err(error(
-                    "only an unsettled attempt no machine was sent can be carried",
-                ));
-            }
-            let root = parent
-                .acceptance
-                .carried_from
-                .as_ref()
-                .map_or(parent.authorization_event_id.clone(), |carried| {
-                    carried.root_authorization_event_id.clone()
-                });
-            let p = &parent.acceptance;
-            if p.binding.digest != from.parent_binding_digest
-                || root != from.root_authorization_event_id
-                || p.install_id != child.install_id
-                || p.workspace_id != child.workspace_id
-                || p.cohort_id != child.cohort_id
-                || p.request_ids != child.request_ids
-                || p.actor_id != child.actor_id
-                || p.kind != child.kind
-                || p.target != child.target
-                || p.target_identity != child.target_identity
-                || p.operator != child.operator
-                || p.appearance != child.appearance
-                || p.accepted_at != child.accepted_at
-            {
-                return Err(error(
-                    "a carry continues its parent's act, members, operator and moment",
-                ));
-            }
-            let report = json!({
-                "phase": "carry",
-                "reason": "runner_restart",
-                "carriedTo": child.attempt_id,
-            });
-            let n = conn
-                .execute(
-                    "UPDATE request_attempts SET state='failed',outcome='cancelled',settled=1,report_json=?2,updated_at=?3 WHERE id=?1 AND state IN ('accepted','acting') AND settled=0 AND granted_at IS NULL",
-                    params![parent.id.clone(), encode(&report)?, now],
-                )
-                .await?;
-            if n != 1 {
-                return Err(error("the carried parent lost its compare-and-swap"));
-            }
-            let event = authority::append_request_acceptance_conn(conn, &child).await?;
-            conn.execute(
-                "INSERT INTO request_attempts(id,cohort_id,authorization_event_id,acceptance_json,state,updated_at) VALUES(?1,?2,?3,?4,'accepted',?5)",
-                params![child.attempt_id.clone(), child.cohort_id.clone(), event.clone(), encode(&child)?, now],
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO request_attempt_carries(parent_attempt_id,child_attempt_id,root_event_id,created_at) VALUES(?1,?2,?3,?4)",
-                params![parent.id.clone(), child.attempt_id.clone(), root, now],
-            )
-            .await?;
-            for m in &child.request_ids {
-                let snapshot = contributions(conn, m).await?;
-                conn.execute("INSERT INTO request_attempt_members(attempt_id,request_id,contributions_json) VALUES(?1,?2,?3)",params![child.attempt_id.clone(),m.clone(),encode(&snapshot)?]).await?;
-                conn.execute("UPDATE requests SET state='accepted',current_attempt=?2,updated_at=?3 WHERE id=?1",params![m.clone(),child.attempt_id.clone(),now]).await?;
-            }
-            conn.execute(
-                "UPDATE request_cohorts SET state='accepted',updated_at=?2 WHERE id=?1",
-                params![child.cohort_id.clone(), now],
-            )
-            .await?;
-            enqueue(
-                conn,
-                &child.request_ids[0],
-                "dispatch",
-                None,
-                json!({"attempt_id":child.attempt_id,"authorization_event_id":event}),
-                now,
-            )
-            .await?;
-            // A carry is not an outcome: the request is still under way.
-            changed_many(conn, &child.request_ids, Told::Nobody, now).await?;
-            attempt_conn(conn, &event)
-                .await?
-                .ok_or_else(|| error("carried attempt missing"))
-        })
-    })
-    .await
-}
-
 pub async fn claim_request(
     db: &LocalDb,
     event: &str,
@@ -2127,7 +985,7 @@ pub async fn claim_request(
         for m in &a.acceptance.request_ids {
             conn.execute("UPDATE requests SET state='acting',updated_at=?2 WHERE id=?1",params![m.clone(),now]).await?;
         }
-        changed_many(conn,&a.acceptance.request_ids,Told::Nobody,now).await?;
+        changed_many(conn,&a.acceptance.request_ids,false,now).await?;
         attempt_conn(conn,event).await?.ok_or_else(||error("missing attempt"))
     }) }).await
 }
@@ -2243,10 +1101,7 @@ pub async fn report_request(
             else {conn.execute("UPDATE request_cohorts SET state=?2,updated_at=?3 WHERE id=?1",params![a.acceptance.cohort_id.clone(),state,now]).await?;}
             if outcome==RequestAttemptOutcome::Done {record_chain(conn,&a,&report,now).await?;}
             if settled {wake_pending_chains(conn,a.acceptance.kind,now).await?;}
-            // An attempt's outcome is told once: settling an unsettled
-            // failure later is the same outcome, not another.
-            let told = if a.outcome.is_some() {Told::Nobody} else {Told::Settled};
-            changed_many(conn,&a.acceptance.request_ids,told,now).await?;
+            changed_many(conn,&a.acceptance.request_ids,true,now).await?;
             attempt_conn(conn,&event).await?.ok_or_else(||error("missing attempt"))
         })
     }).await
@@ -2281,68 +1136,6 @@ pub async fn request_gate_state(db: &LocalDb, request: &str) -> DbResult<Option<
         let mut rows=conn.query("SELECT state,EXISTS(SELECT 1 FROM request_attempt_members WHERE request_id=requests.id) FROM requests WHERE id=?1",params![request]).await?;
         rows.next().await?.map(|r|Ok(RequestGateState {state:word(&r.text(0)?)?,accepted:r.i64(1)?!=0})).transpose()
     }) }).await
-}
-/// A call that held for `request`'s outcome on behalf of `home` will not carry
-/// it: it could not park, or its wait was abandoned. Its contribution goes
-/// back to being woken. If the outcome has already landed (past `baseline`,
-/// the attempts reported when the call filed), the wake is written now, since
-/// no settlement is left to write it. Serialized with settlement, so the
-/// outcome is woken exactly once whichever commits first, and a replay finds
-/// nothing left to hand back. Returns whether anything was handed back.
-pub async fn hand_back_to_wake(
-    db: &LocalDb,
-    request: &str,
-    home: &str,
-    baseline: &[String],
-    now: i64,
-) -> DbResult<bool> {
-    let (request, home, baseline) = (request.to_string(), home.to_string(), baseline.to_vec());
-    db.exclusive(move |conn| {
-        let (request, home, baseline) = (request.clone(), home.clone(), baseline.clone());
-        Box::pin(async move { hand_back_to_wake_conn(conn, &request, &home, &baseline, now).await })
-    })
-    .await
-}
-/// [`hand_back_to_wake`] inside the caller's write transaction, for a caller
-/// that ends the holding call in the same write (a Stop cancelling its waits).
-pub async fn hand_back_to_wake_conn(
-    conn: &TrackedConnection,
-    request: &str,
-    home: &str,
-    baseline: &[String],
-    now: i64,
-) -> DbResult<bool> {
-    let Some(r) = get_conn(conn, request).await? else {
-        return Ok(false);
-    };
-    let held: Vec<String> = r
-        .requesters
-        .iter()
-        .filter(|c| c.answered_by_call && c.wake_destination == home)
-        .map(|c| c.id.clone())
-        .collect();
-    if held.is_empty() {
-        return Ok(false);
-    }
-    for id in &held {
-        conn.execute(
-            "UPDATE request_requesters SET answered_by_call=0 WHERE id=?1",
-            params![id.clone()],
-        )
-        .await?;
-    }
-    if outcome_reached(&r, baseline) {
-        changed(
-            conn,
-            request,
-            Told::HandedBack {
-                contributions: &held,
-            },
-            now,
-        )
-        .await?;
-    }
-    Ok(true)
 }
 pub async fn pending_outbox(db: &LocalDb, limit: i64) -> DbResult<Vec<RequestOutbox>> {
     db.query_all("SELECT id,request_id,kind,destination,payload_json,created_at FROM request_outbox WHERE delivered_at IS NULL ORDER BY COALESCE(last_attempt_at,0),created_at,id LIMIT ?1".to_string(),(limit.clamp(1,200),),|r|Ok(RequestOutbox {id:r.text(0)?,request_id:r.text(1)?,kind:r.text(2)?,destination:r.opt_text(3)?,payload:decode(&r.text(4)?)?,created_at:r.i64(5)?})).await
@@ -2417,7 +1210,7 @@ pub async fn fail_unclaimed_request(
             }
             reopen(conn,&a,now).await?;
             wake_pending_chains(conn,a.acceptance.kind,now).await?;
-            changed_many(conn,&a.acceptance.request_ids,Told::Settled,now).await?;
+            changed_many(conn,&a.acceptance.request_ids,true,now).await?;
             attempt_conn(conn,event).await?.ok_or_else(||error("attempt missing"))
         })
     }).await
@@ -2913,10 +1706,6 @@ pub async fn file_chained_request(
                 let c = &mut filing.contribution;
                 c.origin_uri = origin.clone();
                 c.wake_destination = destination.clone();
-                c.owner_uri = asker.owner_uri.clone();
-                // The parent's outcome answered any held call; the chained
-                // request's own outcome is news the filer is woken with.
-                c.answered_by_call = false;
                 c.run_id = asker.run_id.clone();
                 c.principal = asker.principal.clone();
                 c.waiting = vec![];
@@ -3050,7 +1839,7 @@ pub async fn settle_chain(
                 }
             }
             let woken = chain.child_request_id.clone().unwrap_or(parent_request);
-            changed(conn, &woken, Told::Settled, now).await?;
+            changed(conn, &woken, true, now).await?;
             chain_conn(conn, &parent)
                 .await?
                 .ok_or_else(|| error("the chain disappeared"))
@@ -3177,8 +1966,6 @@ mod tests {
                     run_id: Some("run".into()),
                 },
                 wake_destination: "cairn://p/cairn/devops".into(),
-                owner_uri: "cairn://p/cairn/devops".into(),
-                answered_by_call: false,
                 rationale: format!("please {origin}"),
                 waiting: vec!["cairn://p/cairn/1".into()],
                 requirements: RequestRequirements {
@@ -3207,7 +1994,6 @@ mod tests {
             None,
             VerificationStrength::new("strong").unwrap(),
             1,
-            vec![cairn_common::identity::ProofAlgorithm::Ed25519],
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(
@@ -3231,7 +2017,6 @@ mod tests {
             r.revision,
             1,
             json!({"candidate":"a".repeat(40)}),
-            None,
             2,
         )
         .await
@@ -3250,8 +2035,6 @@ mod tests {
             target_identity: r.target_identity,
             binding: ActBinding::fresh(&ActDigest::of("request", |e| e.field("id", request))),
             facts_version: f.version,
-            shown_facts_version: None,
-            rebound: vec![],
             revision: r.revision,
             candidate_commit: Some("a".repeat(40)),
             base_commit: Some("b".repeat(40)),
@@ -3259,8 +2042,6 @@ mod tests {
             drain: None,
             fenced_command: None,
             chained_from: None,
-            carried_from: None,
-            secret_slot: None,
             operator,
             appearance,
             accepted_at: 3,
@@ -3357,7 +2138,6 @@ mod tests {
             fresh.revision,
             1,
             json!({"new":true}),
-            None,
             5,
         )
         .await
@@ -3365,42 +2145,6 @@ mod tests {
         assert!(accept_request(&db, &fresh).await.is_err());
         fresh.facts_version += 1;
         assert!(accept_request(&db, &fresh).await.is_ok());
-    }
-    #[tokio::test]
-    async fn an_identical_refresh_writes_no_version_and_no_change_event() {
-        let db = db().await;
-        let filed = file_request(&db, &input(RequestKind::Rebuild, "a", None), 1)
-            .await
-            .unwrap();
-        let id = &filed.request.id;
-        let revision = filed.request.revision;
-        let publish = |unavailable: Option<&str>, now: i64| {
-            refresh_facts(
-                &db,
-                id,
-                revision,
-                1,
-                json!({"n":1}),
-                unavailable.map(str::to_string),
-                now,
-            )
-        };
-        let first = publish(None, 2).await.unwrap();
-        let outbox = pending_outbox(&db, 1000).await.unwrap().len();
-        let again = publish(None, 3).await.unwrap();
-        assert_eq!(again, first, "the latest version is returned unwritten");
-        assert_eq!(pending_outbox(&db, 1000).await.unwrap().len(), outbox);
-        let gone = publish(Some("offline"), 4).await.unwrap();
-        assert_eq!(gone.version, first.version + 1);
-        assert_eq!(gone.unavailable.as_deref(), Some("offline"));
-        assert_eq!(
-            get_facts_version(&db, id, first.version).await.unwrap(),
-            Some(first)
-        );
-        assert_eq!(
-            get_request(&db, id).await.unwrap().unwrap().facts,
-            Some(gone)
-        );
     }
     #[tokio::test]
     async fn claim_compares_every_frozen_field_and_rejects_duplicate_and_replay() {
@@ -3682,22 +2426,13 @@ mod tests {
             .unwrap();
         let (p, s) = proof();
         assert!(
-            decline_request(&db, &r.request.id, r.request.revision, None, " ", &p, &s, 2)
+            decline_request(&db, &r.request.id, r.request.revision, " ", &p, &s, 2)
                 .await
                 .is_err()
         );
-        let d = decline_request(
-            &db,
-            &r.request.id,
-            r.request.revision,
-            None,
-            "not now",
-            &p,
-            &s,
-            2,
-        )
-        .await
-        .unwrap();
+        let d = decline_request(&db, &r.request.id, r.request.revision, "not now", &p, &s, 2)
+            .await
+            .unwrap();
         assert_eq!(d.state, RequestState::Declined);
         assert!(db
             .write(|conn| Box::pin(async move {
@@ -3751,7 +2486,6 @@ mod tests {
                 unaccepted.request.revision,
                 1,
                 json!({"n":n}),
-                None,
                 n,
             )
             .await
@@ -3780,9 +2514,7 @@ mod tests {
             .await
             .unwrap();
         let a = envelope(&db, &r.request.id).await;
-        withdraw_request(&db, &r.request.id, "a", "cairn://p/cairn/devops", 4)
-            .await
-            .unwrap();
+        withdraw_request(&db, &r.request.id, "a", 4).await.unwrap();
         let before = count(&db, "request_outbox").await;
         assert!(accept_request(&db, &a).await.is_err());
         assert_eq!(count(&db, "request_outbox").await, before);
@@ -4112,7 +2844,7 @@ mod tests {
         )
         .await
         .unwrap();
-        withdraw_request(&db, &old.request.id, "a", "cairn://p/cairn/devops", 7)
+        withdraw_request(&db, &old.request.id, "a", 7)
             .await
             .unwrap();
         let cards = list_requests(
@@ -4230,7 +2962,7 @@ mod tests {
         card
     }
     #[tokio::test]
-    async fn multi_member_outcomes_wake_each_filer_once_and_acceptance_wakes_nobody() {
+    async fn multi_member_lifecycle_wakes_are_deduplicated_per_transition_not_per_identity() {
         for transition in [
             "accepted",
             "declined",
@@ -4248,7 +2980,6 @@ mod tests {
                     &db,
                     &card.id,
                     card.revision,
-                    None,
                     "not now",
                     &operator,
                     &appearance,
@@ -4263,7 +2994,7 @@ mod tests {
             a.accepted_at = 10;
             let before = wake_ids(&db).await;
             let accepted = accept_request(&db, &a).await.unwrap();
-            assert_new_wakes(&db, &before, 0, &members, &["a", "b"]).await;
+            assert_new_wakes(&db, &before, 1, &members, &["a", "b"]).await;
             if transition == "accepted" {
                 continue;
             }
@@ -4353,23 +3084,11 @@ mod tests {
         let card = two_member_cohort(&db).await;
         let mut third = input(RequestKind::Rebuild, "c", None);
         third.contribution.wake_destination = "cairn://p/cairn/execution".into();
-        third.contribution.owner_uri = "cairn://p/cairn/execution".into();
         file_request(&db, &third, 7).await.unwrap();
-        let card = get_request(&db, &card.id).await.unwrap().unwrap();
+        let mut a = envelope(&db, &card.id).await;
+        a.accepted_at = 10;
         let before = wake_ids(&db).await;
-        let (operator, appearance) = proof();
-        decline_request(
-            &db,
-            &card.id,
-            card.revision,
-            None,
-            "not now",
-            &operator,
-            &appearance,
-            10,
-        )
-        .await
-        .unwrap();
+        accept_request(&db, &a).await.unwrap();
         let wakes: Vec<_> = pending_outbox(&db, 200)
             .await
             .unwrap()
@@ -4819,7 +3538,6 @@ mod tests {
                 command: "bun run bumpver --files-only 1.2.4".into(),
                 timeout_ms: 60_000,
                 node: "cairn://p/cairn/1/1/builder".into(),
-                sandbox: None,
                 declaration: Some(DeclaredAct {
                     name: "bump".into(),
                     label: "Bump the version".into(),
@@ -4843,19 +3561,6 @@ mod tests {
             origin: &str,
             then: Option<RequestKind>,
             commit: &str,
-        ) -> RequestAcceptance {
-            let a = declared_parent(db, origin, then).await;
-            let attempt = accept_request(db, &a).await.unwrap();
-            land(db, &a, &attempt, commit).await;
-            a
-        }
-
-        /// The acceptance of a declared fenced act filed by `origin`, as the
-        /// operator would accept it.
-        pub(super) async fn declared_parent(
-            db: &LocalDb,
-            origin: &str,
-            then: Option<RequestKind>,
         ) -> RequestAcceptance {
             let act = declared(then);
             let encoded = serde_json::to_string(&act).unwrap();
@@ -4882,18 +3587,8 @@ mod tests {
                 },
                 scratch_head: None,
             });
-            a
-        }
-
-        /// `a`, accepted as `attempt`, claimed and reported `Done` on
-        /// `commit` at time 5.
-        pub(super) async fn land(
-            db: &LocalDb,
-            a: &RequestAcceptance,
-            attempt: &RequestAttempt,
-            commit: &str,
-        ) {
-            claim_request(db, &attempt.authorization_event_id, a, "claim", 4)
+            let attempt = accept_request(db, &a).await.unwrap();
+            claim_request(db, &attempt.authorization_event_id, &a, "claim", 4)
                 .await
                 .unwrap();
             report_request(
@@ -4908,6 +3603,7 @@ mod tests {
             )
             .await
             .unwrap();
+            a
         }
 
         pub(super) fn rebuild_input() -> NormalizedRequest {
@@ -5135,11 +3831,11 @@ mod tests {
             assert!(outbox
                 .iter()
                 .any(|o| o.kind == "dispatch" && o.request_id == child));
-            // The chained contribution routes the child's outcome to the
-            // parent's requester, and an acceptance is not an outcome.
-            assert!(!outbox
-                .iter()
-                .any(|o| o.kind == "wake" && o.request_id == child));
+            // The chained contribution routes the child's wakes to the
+            // parent's requester.
+            assert!(outbox.iter().any(|o| o.kind == "wake"
+                && o.request_id == child
+                && o.destination.as_deref() == Some(DESTINATION)));
             assert!(accept_chained_request(&db, &good).await.is_err(), "spent");
 
             let event = attempt.authorization_event_id.clone();
@@ -5286,16 +3982,9 @@ mod tests {
             .iter()
             .find(|m| m.name() == "drop_bump_version_requests")
             .unwrap();
-        // The store this drives reads the columns later migrations added to
-        // request_requesters and request_facts; 0511 only deletes rows, so
-        // they survive it.
         let prior = TURSO_MIGRATIONS
             .iter()
-            .filter(|m| {
-                m.version() < migration.version()
-                    || m.name() == "request_outcome_reaches_its_filer"
-                    || m.name() == "request_facts_unavailable"
-            })
+            .filter(|m| m.version() < migration.version())
             .copied()
             .collect::<Vec<_>>();
         MigrationRunner::new(prior).run(&db).await.unwrap();
@@ -5484,627 +4173,5 @@ mod tests {
             }))
             .await
             .is_err());
-    }
-
-    /// Settling an acceptance on a security-key tap. Storage verifies no
-    /// cryptography (the runner's verifier does), so the proofs here are
-    /// shaped, not signed; what is under test is that the ceremony, the key's
-    /// counter, the acceptance and the proof commit together or not at all.
-    mod key_proof {
-        use super::*;
-        use crate::storage::security_key_ceremonies::{
-            self as ceremonies, CeremonyContext, CeremonyId, CeremonyState, KeyProof, NewCeremony,
-            RequestCeremony, CEREMONY_LIFETIME_MS,
-        };
-        use crate::storage::security_keys::{
-            self as keys, CredentialMaterial, NewSecurityKey, PendingInsert, SecurityKeyId,
-            SecurityKeyLabel, UnverifiedAttestation,
-        };
-        use cairn_common::identity::{
-            CredentialRef, SignedCoverage, SignedDigest, DEVICE_OWNER_AUTHENTICATION_ISSUER,
-        };
-        use cairn_common::security_key::{KeyAlgorithm, PublicKey};
-
-        const INSTALL: &str = "test-install";
-        const DESKTOP: &str = "desktop_operator_credential";
-        const PROJECTION: SignedCoverage = SignedCoverage::MaterialProjection { version: 1 };
-
-        fn scope() -> SecurityKeyScope {
-            SecurityKeyScope::new(INSTALL, DESKTOP).unwrap()
-        }
-
-        fn now_ms() -> i64 {
-            chrono::Utc::now().timestamp_millis()
-        }
-
-        fn desktop(verification: VerificationRecord) -> (PrincipalRef, AppearanceSnapshot) {
-            let principal = PrincipalRef::Machine {
-                device_id: INSTALL.into(),
-            };
-            let evidence = AppearanceEvidence::new(
-                AppearanceTransport::AuthenticatedDesktop,
-                Address::Desktop {
-                    device_id: INSTALL.into(),
-                },
-                verification,
-                5,
-                None,
-            )
-            .unwrap();
-            (
-                principal.clone(),
-                AppearanceSnapshot::new(principal, evidence, vec![], None).unwrap(),
-            )
-        }
-
-        /// The desktop operator after a fresh device-owner check, as key
-        /// enrollment and removal require.
-        fn device_owner() -> (PrincipalRef, AppearanceSnapshot) {
-            desktop(
-                VerificationRecord::new(
-                    VerificationMethod::DeviceOwnerAuthentication,
-                    VerificationStatus::Verified,
-                    Some(DEVICE_OWNER_AUTHENTICATION_ISSUER.into()),
-                    None,
-                    None,
-                    Some(CredentialRef::new(DESKTOP).unwrap()),
-                    VerificationStrength::new("device").unwrap(),
-                    5,
-                    vec![],
-                )
-                .unwrap(),
-            )
-        }
-
-        async fn revoke(db: &LocalDb, key: &SecurityKeyId) {
-            let id = key.clone();
-            let revoked = db
-                .write(move |c| {
-                    let id = id.clone();
-                    let (principal, appearance) = device_owner();
-                    Box::pin(async move {
-                        keys::revoke_conn(c, &scope(), &id, &principal, &appearance, 3_000).await
-                    })
-                })
-                .await
-                .unwrap();
-            assert!(matches!(revoked, keys::Revocation::Revoked(_)));
-        }
-
-        /// An active key whose counter high-water mark is `counter`.
-        async fn enrolled(db: &LocalDb, counter: u32) -> SecurityKeyId {
-            let key = NewSecurityKey {
-                scope: scope(),
-                label: SecurityKeyLabel::new("Desk key").unwrap(),
-                material: CredentialMaterial::new(
-                    vec![0x55; 32],
-                    &PublicKey::Ed25519 { x: [7; 32] }.to_cose(),
-                    KeyAlgorithm::Ed25519,
-                )
-                .unwrap(),
-                registration_counter: 0,
-                attestation: UnverifiedAttestation::new("packed", [0xab; 16], None).unwrap(),
-                created_at_ms: 1_000,
-            };
-            let PendingInsert::Inserted(id) = keys::insert_pending(db, &key).await.unwrap() else {
-                panic!("key not inserted");
-            };
-            let (principal, appearance) = device_owner();
-            let activated = id.clone();
-            db.write(move |c| {
-                let (id, principal, appearance) =
-                    (activated.clone(), principal.clone(), appearance.clone());
-                Box::pin(async move {
-                    keys::activate_conn(c, &scope(), &id, counter, &principal, &appearance, 2_000)
-                        .await
-                })
-            })
-            .await
-            .unwrap();
-            id
-        }
-
-        /// A ceremony issued for the card `a` shows, created at `created_at_ms`.
-        async fn issued(
-            db: &LocalDb,
-            a: &RequestAcceptance,
-            hash: [u8; 32],
-            created_at_ms: i64,
-        ) -> CeremonyId {
-            let id = CeremonyId::mint();
-            ceremonies::prepare(
-                db,
-                &NewCeremony {
-                    id: id.clone(),
-                    scope: scope(),
-                    context: CeremonyContext::OperatorRequest(RequestCeremony {
-                        workspace_id: a.workspace_id.clone(),
-                        cohort_id: a.cohort_id.clone(),
-                        request_id: a.request_ids[0].clone(),
-                        kind: a.kind,
-                        target_identity: a.target_identity.clone(),
-                        revision: a.revision,
-                        facts_version: a.facts_version,
-                        coverage: PROJECTION,
-                    }),
-                    client_data_hash: hash,
-                    created_at_ms,
-                    expires_at_ms: created_at_ms + CEREMONY_LIFETIME_MS,
-                },
-            )
-            .await
-            .unwrap();
-            id
-        }
-
-        /// `a` accepted on `key`'s tap over `ceremony`, and its settlement.
-        fn tapped(
-            mut a: RequestAcceptance,
-            ceremony: &CeremonyId,
-            key: &SecurityKeyId,
-            hash: [u8; 32],
-            counter: u32,
-        ) -> (RequestAcceptance, KeyProofSettlement) {
-            let (operator, appearance) = desktop(
-                VerificationRecord::security_key_user_presence(
-                    ceremony.as_str().into(),
-                    CredentialRef::new(key.as_str()).unwrap(),
-                    ProofAlgorithm::Ed25519,
-                    SignedDigest::new(PROJECTION, hash).unwrap(),
-                    now_ms(),
-                )
-                .unwrap(),
-            );
-            a.install_id = INSTALL.into();
-            a.operator = operator;
-            a.appearance = appearance;
-            a.attempt_id = id();
-            let proof = KeyProof {
-                ceremony_id: ceremony.clone(),
-                key_id: key.clone(),
-                algorithm: KeyAlgorithm::Ed25519,
-                user_verified: false,
-                sign_count: counter,
-                coverage: PROJECTION,
-                client_data_hash: hash,
-                authenticator_data: vec![0; 37],
-                signature: vec![1; 64],
-                verified_at_ms: now_ms(),
-            };
-            (
-                a,
-                KeyProofSettlement {
-                    scope: scope(),
-                    proof,
-                },
-            )
-        }
-
-        async fn state(db: &LocalDb, ceremony: &CeremonyId) -> CeremonyState {
-            ceremonies::get(db, &scope(), ceremony)
-                .await
-                .unwrap()
-                .unwrap()
-                .state
-        }
-
-        async fn high_water(db: &LocalDb, key: &SecurityKeyId) -> u32 {
-            keys::active_keys(db, &scope())
-                .await
-                .unwrap()
-                .into_iter()
-                .find(|k| &k.id == key)
-                .unwrap()
-                .sign_count
-        }
-
-        async fn nothing_accepted(db: &LocalDb, request: &str) {
-            assert_eq!(count(db, "request_attempts").await, 0);
-            assert_eq!(count(db, "authorization_events").await, 0);
-            assert_eq!(count(db, "security_key_proofs").await, 0);
-            assert_eq!(
-                get_request(db, request).await.unwrap().unwrap().state,
-                RequestState::Open
-            );
-        }
-
-        /// The appearance alone authorizes nothing; with its proof it settles
-        /// once, and a second completion of the same ceremony, racing or late,
-        /// accepts nothing more.
-        #[tokio::test]
-        async fn a_tap_settles_one_acceptance_and_a_duplicate_settles_nothing() {
-            let db = db().await;
-            let filed = file_request(&db, &input(RequestKind::Rebuild, "a", None), 1)
-                .await
-                .unwrap();
-            let key = enrolled(&db, 3).await;
-            let shown = envelope(&db, &filed.request.id).await;
-            let hash = [0x42; 32];
-            let ceremony = issued(&db, &shown, hash, now_ms()).await;
-            let (a, settlement) = tapped(shown.clone(), &ceremony, &key, hash, 9);
-            let (b, duplicate) = tapped(shown.clone(), &ceremony, &key, hash, 9);
-
-            assert!(accept_request(&db, &a).await.is_err());
-            nothing_accepted(&db, &filed.request.id).await;
-
-            let (first, second) = tokio::join!(
-                accept_request_with_key_proof(&db, &a, &settlement),
-                accept_request_with_key_proof(&db, &b, &duplicate),
-            );
-            assert!(first.is_ok() != second.is_ok(), "exactly one settles");
-            let (winner, attempt) = match (first, second) {
-                (Ok(attempt), _) => (&a, attempt),
-                (_, Ok(attempt)) => (&b, attempt),
-                _ => unreachable!(),
-            };
-            assert_eq!(state(&db, &ceremony).await, CeremonyState::Consumed);
-            assert_eq!(high_water(&db, &key).await, 9);
-            assert_eq!(count(&db, "request_attempts").await, 1);
-            assert_eq!(count(&db, "security_key_proofs").await, 1);
-            let stored = ceremonies::proof_for_attempt(&db, &winner.attempt_id)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                stored.authorization_event_id,
-                attempt.authorization_event_id
-            );
-            assert_eq!(stored.proof.ceremony_id, ceremony);
-
-            // The proof is checked again at the claim.
-            claim_request(&db, &attempt.authorization_event_id, winner, "claim", 4)
-                .await
-                .unwrap();
-        }
-
-        /// A refusal anywhere in settlement, before or after the ceremony is
-        /// consumed, leaves the ceremony open and the counter where it was.
-        #[tokio::test]
-        async fn a_refused_settlement_rolls_back_the_ceremony_and_the_counter() {
-            let db = db().await;
-            let filed = file_request(&db, &input(RequestKind::Rebuild, "a", None), 1)
-                .await
-                .unwrap();
-            let key = enrolled(&db, 10).await;
-            let shown = envelope(&db, &filed.request.id).await;
-            let hash = [0x24; 32];
-            let ceremony = issued(&db, &shown, hash, now_ms()).await;
-
-            for rolled_back in [5, 10] {
-                let (a, settlement) = tapped(shown.clone(), &ceremony, &key, hash, rolled_back);
-                assert!(accept_request_with_key_proof(&db, &a, &settlement)
-                    .await
-                    .is_err());
-            }
-            assert_eq!(state(&db, &ceremony).await, CeremonyState::Open);
-            assert_eq!(high_water(&db, &key).await, 10);
-            nothing_accepted(&db, &filed.request.id).await;
-
-            // Fails after the ceremony and counter were written: all of it
-            // rolls back.
-            db.exclusive(|c| Box::pin(async move {
-                c.execute_batch("CREATE TRIGGER reject_dispatch BEFORE INSERT ON request_outbox WHEN NEW.kind='dispatch' BEGIN SELECT RAISE(ABORT,'injected dispatch failure'); END;").await?;
-                Ok(())
-            }))
-            .await
-            .unwrap();
-            let (a, settlement) = tapped(shown.clone(), &ceremony, &key, hash, 11);
-            assert!(accept_request_with_key_proof(&db, &a, &settlement)
-                .await
-                .is_err());
-            assert_eq!(state(&db, &ceremony).await, CeremonyState::Open);
-            assert_eq!(high_water(&db, &key).await, 10);
-            nothing_accepted(&db, &filed.request.id).await;
-            db.exclusive(|c| {
-                Box::pin(async move {
-                    c.execute_batch("DROP TRIGGER reject_dispatch;").await?;
-                    Ok(())
-                })
-            })
-            .await
-            .unwrap();
-
-            accept_request_with_key_proof(&db, &a, &settlement)
-                .await
-                .unwrap();
-            assert_eq!(high_water(&db, &key).await, 11);
-
-            // An expired ceremony never settles, even unused.
-            let other = file_request(
-                &db,
-                &NormalizedRequest {
-                    workspace_id: "other".into(),
-                    coalescing_key: Some("other".into()),
-                    ..input(RequestKind::Rebuild, "b", None)
-                },
-                5,
-            )
-            .await
-            .unwrap();
-            let shown = envelope(&db, &other.request.id).await;
-            let stale = issued(&db, &shown, hash, now_ms() - CEREMONY_LIFETIME_MS - 1).await;
-            let (a, settlement) = tapped(shown, &stale, &key, hash, 0);
-            assert!(accept_request_with_key_proof(&db, &a, &settlement)
-                .await
-                .is_err());
-            assert_eq!(count(&db, "security_key_proofs").await, 1);
-        }
-
-        /// A consumed tap never authorizes another card: neither by naming its
-        /// spent ceremony, nor by carrying its signed hash under a fresh one.
-        /// Holds for a key that keeps no counter, where only the single-use
-        /// ceremony stands between a recorded assertion and a replay.
-        #[tokio::test]
-        async fn a_consumed_tap_never_settles_another_card() {
-            let db = db().await;
-            let first = file_request(&db, &input(RequestKind::Rebuild, "a", None), 1)
-                .await
-                .unwrap();
-            let second = file_request(
-                &db,
-                &NormalizedRequest {
-                    workspace_id: "other".into(),
-                    coalescing_key: Some("other".into()),
-                    ..input(RequestKind::Rebuild, "b", None)
-                },
-                2,
-            )
-            .await
-            .unwrap();
-            let key = enrolled(&db, 0).await;
-            let shown = envelope(&db, &first.request.id).await;
-            let hash = [0x77; 32];
-            let spent = issued(&db, &shown, hash, now_ms()).await;
-            let (a, settlement) = tapped(shown, &spent, &key, hash, 0);
-            accept_request_with_key_proof(&db, &a, &settlement)
-                .await
-                .unwrap();
-            assert_eq!(high_water(&db, &key).await, 0);
-
-            let target = envelope(&db, &second.request.id).await;
-            let (b, replay) = tapped(target.clone(), &spent, &key, hash, 0);
-            assert!(accept_request_with_key_proof(&db, &b, &replay)
-                .await
-                .is_err());
-
-            let fresh = issued(&db, &target, [0x78; 32], now_ms()).await;
-            let (c, moved) = tapped(target, &fresh, &key, hash, 0);
-            assert!(accept_request_with_key_proof(&db, &c, &moved)
-                .await
-                .is_err());
-            assert_eq!(state(&db, &fresh).await, CeremonyState::Open);
-            assert_eq!(count(&db, "security_key_proofs").await, 1);
-            assert_eq!(
-                get_request(&db, &second.request.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .state,
-                RequestState::Open
-            );
-        }
-
-        /// A key revoked after its tap was verified but before settlement
-        /// commits settles nothing: the ceremony stays open, the card stays
-        /// open, and no proof is recorded.
-        #[tokio::test]
-        async fn a_key_revoked_before_settlement_settles_nothing() {
-            let db = db().await;
-            let filed = file_request(&db, &input(RequestKind::Rebuild, "a", None), 1)
-                .await
-                .unwrap();
-            let key = enrolled(&db, 0).await;
-            let shown = envelope(&db, &filed.request.id).await;
-            let hash = [0x31; 32];
-            let ceremony = issued(&db, &shown, hash, now_ms()).await;
-            let (a, settlement) = tapped(shown, &ceremony, &key, hash, 4);
-            revoke(&db, &key).await;
-            assert!(accept_request_with_key_proof(&db, &a, &settlement)
-                .await
-                .is_err());
-            assert_eq!(state(&db, &ceremony).await, CeremonyState::Open);
-            nothing_accepted(&db, &filed.request.id).await;
-        }
-
-        /// A declared fenced act accepted on `key`'s tap, with its attempt.
-        async fn tapped_parent(
-            db: &LocalDb,
-            key: &SecurityKeyId,
-            then: Option<RequestKind>,
-            hash: [u8; 32],
-        ) -> (RequestAcceptance, RequestAttempt, CeremonyId) {
-            let shown = chain::declared_parent(db, "a", then).await;
-            let ceremony = issued(db, &shown, hash, now_ms()).await;
-            let (parent, settlement) = tapped(shown, &ceremony, key, hash, 0);
-            let attempt = accept_request_with_key_proof(db, &parent, &settlement)
-                .await
-                .unwrap();
-            (parent, attempt, ceremony)
-        }
-
-        /// The chained rebuild a tapped, landed parent files, accepted.
-        async fn chained_child(
-            db: &LocalDb,
-            parent: &RequestAcceptance,
-        ) -> (RequestAcceptance, RequestAttempt) {
-            let child = file_chained_request(db, &parent.attempt_id, &chain::rebuild_input(), 6)
-                .await
-                .unwrap();
-            let mut good = chain::chained(db, parent, &child).await;
-            good.install_id = parent.install_id.clone();
-            let attempt = accept_chained_request(db, &good).await.unwrap();
-            (good, attempt)
-        }
-
-        /// `parent` carried across a runner restart with nothing changed, as
-        /// `carry::evaluate` builds the carry, naming `root` as its root.
-        fn carried(parent: &RequestAttempt, root: &str) -> RequestAcceptance {
-            let accepted = &parent.acceptance;
-            RequestAcceptance {
-                attempt_id: id(),
-                binding: ActBinding::fresh(&ActDigest::of("request", |e| {
-                    e.field("id", &accepted.attempt_id)
-                })),
-                shown_facts_version: Some(accepted.facts_version),
-                rebound: vec![],
-                chained_from: None,
-                carried_from: Some(CarriedFrom {
-                    parent_attempt_id: accepted.attempt_id.clone(),
-                    parent_authorization_event_id: parent.authorization_event_id.clone(),
-                    parent_binding_digest: accepted.binding.digest.clone(),
-                    root_authorization_event_id: root.into(),
-                    reason: CarryReason::RunnerRestart,
-                    carried_at: 9,
-                }),
-                ..accepted.clone()
-            }
-        }
-
-        /// The proof row of `ceremony` re-pointed at an acceptance it never
-        /// authorized, as a corrupted store would hold it.
-        async fn misattribute(db: &LocalDb, ceremony: &CeremonyId) {
-            let sql = format!(
-                "DROP TRIGGER security_key_proofs_no_update; UPDATE security_key_proofs SET attempt_id='unrelated-attempt',authorization_event_id='unrelated-event' WHERE ceremony_id='{}';",
-                ceremony.as_str()
-            );
-            db.exclusive(move |c| {
-                let sql = sql.clone();
-                Box::pin(async move {
-                    c.execute_batch(&sql).await?;
-                    Ok(())
-                })
-            })
-            .await
-            .unwrap();
-        }
-
-        fn unproven(result: DbResult<()>) {
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains("no settled proof"), "{error}");
-        }
-
-        /// A chained child inherits its parent's tap, so its proof is the
-        /// parent's: the child is claimed and rechecked on the ancestor's
-        /// settled proof, no proof is minted for it, and the settlement path
-        /// never writes a chained acceptance. A proof that names any other
-        /// acceptance than the parent proves nothing.
-        #[tokio::test]
-        async fn a_chained_child_is_proven_by_its_ancestors_tap() {
-            let db = db().await;
-            let key = enrolled(&db, 0).await;
-            let (parent, attempt, ceremony) =
-                tapped_parent(&db, &key, Some(RequestKind::Rebuild), [0x51; 32]).await;
-            chain::land(&db, &parent, &attempt, &chain::landed()).await;
-            let child = file_chained_request(&db, &parent.attempt_id, &chain::rebuild_input(), 6)
-                .await
-                .unwrap();
-            let mut good = chain::chained(&db, &parent, &child).await;
-            good.install_id = parent.install_id.clone();
-            let (_, settlement) = tapped(good.clone(), &ceremony, &key, [0x51; 32], 0);
-            assert!(accept_request_with_key_proof(&db, &good, &settlement)
-                .await
-                .is_err());
-
-            let child_attempt = accept_chained_request(&db, &good).await.unwrap();
-            let event = child_attempt.authorization_event_id.clone();
-            claim_request(&db, &event, &good, "child-claim", 8)
-                .await
-                .unwrap();
-            recheck_request(&db, &event, &good, "child-claim")
-                .await
-                .unwrap();
-            assert_eq!(count(&db, "security_key_proofs").await, 1);
-            assert!(ceremonies::proof_for_attempt(&db, &good.attempt_id)
-                .await
-                .unwrap()
-                .is_none());
-            let stored = ceremonies::proof_for_attempt(&db, &parent.attempt_id)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(stored.proof.ceremony_id, ceremony);
-            assert_eq!(state(&db, &ceremony).await, CeremonyState::Consumed);
-
-            misattribute(&db, &ceremony).await;
-            unproven(
-                recheck_request(&db, &event, &good, "child-claim")
-                    .await
-                    .map(|_| ()),
-            );
-        }
-
-        /// A carry of a key-tapped acceptance mints no proof: the carried
-        /// attempt is proven by its root's tap, bound to the root's attempt
-        /// and journal event. When the root is itself a chained child, its tap
-        /// is the root's own parent's, and that proves the carry. A proof that
-        /// names any other acceptance proves nothing.
-        #[tokio::test]
-        async fn a_carried_acceptance_is_proven_by_its_roots_tap() {
-            // The root is the operator's own tapped acceptance.
-            let db = db().await;
-            let key = enrolled(&db, 0).await;
-            let (_, root, ceremony) = tapped_parent(&db, &key, None, [0x61; 32]).await;
-            let child = carried(&root, &root.authorization_event_id);
-            let attempt = carry_attempt(&db, None, &child, 9).await.unwrap();
-            claim_request(
-                &db,
-                &attempt.authorization_event_id,
-                &child,
-                "carry-claim",
-                10,
-            )
-            .await
-            .unwrap();
-            assert_eq!(count(&db, "security_key_proofs").await, 1);
-            assert!(ceremonies::proof_for_attempt(&db, &child.attempt_id)
-                .await
-                .unwrap()
-                .is_none());
-            assert_eq!(
-                ceremonies::proof_for_attempt(&db, &root.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .proof
-                    .ceremony_id,
-                ceremony
-            );
-            misattribute(&db, &ceremony).await;
-            unproven(
-                recheck_request(&db, &attempt.authorization_event_id, &child, "carry-claim")
-                    .await
-                    .map(|_| ()),
-            );
-
-            // The root is a chained child of a tapped parent: the proof is
-            // the parent's, under neither the root's attempt nor its event.
-            let db = super::db().await;
-            let key = enrolled(&db, 0).await;
-            let (parent, landed, ceremony) =
-                tapped_parent(&db, &key, Some(RequestKind::Rebuild), [0x62; 32]).await;
-            chain::land(&db, &parent, &landed, &chain::landed()).await;
-            let (_, root) = chained_child(&db, &parent).await;
-            let child = carried(&root, &root.authorization_event_id);
-            let attempt = carry_attempt(&db, None, &child, 9).await.unwrap();
-            claim_request(
-                &db,
-                &attempt.authorization_event_id,
-                &child,
-                "carry-claim",
-                10,
-            )
-            .await
-            .unwrap();
-            recheck_request(&db, &attempt.authorization_event_id, &child, "carry-claim")
-                .await
-                .unwrap();
-            assert_eq!(count(&db, "security_key_proofs").await, 1);
-            misattribute(&db, &ceremony).await;
-            unproven(
-                recheck_request(&db, &attempt.authorization_event_id, &child, "carry-claim")
-                    .await
-                    .map(|_| ()),
-            );
-        }
     }
 }

@@ -139,9 +139,6 @@ pub enum SessionCloseReason {
     IssueMerged,
     /// The job's issue was closed.
     IssueClosed,
-    /// The job's issue was resolved done: its work succeeded without landing
-    /// code.
-    IssueDone,
     /// The job's node was removed from its snapshot, or the job was a prior
     /// attempt archived by a restart.
     NodeRemoved,
@@ -157,7 +154,6 @@ impl SessionCloseReason {
         match self {
             Self::IssueMerged => "issue_merged",
             Self::IssueClosed => "issue_closed",
-            Self::IssueDone => "issue_done",
             Self::NodeRemoved => "node_removed",
             Self::Superseded => "superseded",
             Self::JobCancelled => "job_cancelled",
@@ -169,7 +165,6 @@ impl SessionCloseReason {
         Some(match value {
             "issue_merged" => Self::IssueMerged,
             "issue_closed" => Self::IssueClosed,
-            "issue_done" => Self::IssueDone,
             "node_removed" => Self::NodeRemoved,
             "superseded" => Self::Superseded,
             "job_cancelled" => Self::JobCancelled,
@@ -183,7 +178,6 @@ impl SessionCloseReason {
         match issue_status {
             Some("merged") => Self::IssueMerged,
             Some("closed") => Self::IssueClosed,
-            Some("done") => Self::IssueDone,
             _ => Self::JobCancelled,
         }
     }
@@ -194,7 +188,6 @@ impl From<crate::transitions::status::Resolution> for SessionCloseReason {
         match resolution {
             crate::transitions::status::Resolution::Merged => Self::IssueMerged,
             crate::transitions::status::Resolution::Closed => Self::IssueClosed,
-            crate::transitions::status::Resolution::Done => Self::IssueDone,
         }
     }
 }

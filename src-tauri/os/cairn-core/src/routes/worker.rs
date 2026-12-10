@@ -33,8 +33,8 @@
 //! delivered again, into the same message if its receipts were already bound
 //! to one.
 
-use crate::config::project_source_context::ProjectSourceContext;
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -328,19 +328,18 @@ pub async fn project_key(orch: &Orchestrator, row: &FactRow) -> Option<String> {
         })
 }
 
-/// The config source a fact's project selects (`None` for a project-less
-/// fact). A project whose source cannot be resolved is an error: its rows
-/// must not be matched against the workspace's routes alone.
-pub(super) async fn project_source(
-    orch: &Orchestrator,
-    project_id: Option<&str>,
-) -> Result<Option<ProjectSourceContext>, String> {
-    let Some(project_id) = project_id else {
-        return Ok(None);
-    };
-    ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, project_id)
+pub(super) async fn project_path(orch: &Orchestrator, project_id: Option<&str>) -> Option<PathBuf> {
+    let project_id = project_id?.to_owned();
+    orch.db
+        .local
+        .query_opt_text(
+            "SELECT repo_path FROM projects WHERE id = ?1",
+            (project_id,),
+        )
         .await
-        .map(Some)
+        .ok()
+        .flatten()
+        .map(PathBuf::from)
 }
 
 async fn index_row(
@@ -361,11 +360,11 @@ async fn index_row(
         .map_err(|error| error.to_string())?;
         return Ok(());
     };
-    let source = project_source(orch, row.project_id.as_deref()).await?;
+    let path = project_path(orch, row.project_id.as_deref()).await;
     let routes =
         orch.fact_log
             .index
-            .routes(&orch.config_dir, source.as_ref(), orch.services.clock.now())?;
+            .routes(&orch.config_dir, path.as_deref(), orch.services.clock.now())?;
     let consumers = orch.fact_log.index.threads(&orch.db.local).await?;
     let presence = super::log::presence_from_str(&row.presence);
     let stored = stored_fact(&row)?;
@@ -1726,18 +1725,10 @@ async fn run_route_row(
         Ok(hydrated) => hydrated,
         Err(error) => return (route_state::FAILED, Some(format!("hydrate: {error}"))),
     };
-    let source = match project_source(orch, row.project_id.as_deref()).await {
-        Ok(source) => source,
-        Err(error) => {
-            return (
-                route_state::FAILED,
-                Some(format!("project config: {error}")),
-            )
-        }
-    };
+    let path = project_path(orch, row.project_id.as_deref()).await;
     let routes = match orch.fact_log.index.routes(
         &orch.config_dir,
-        source.as_ref(),
+        path.as_deref(),
         orch.services.clock.now(),
     ) {
         Ok(routes) => routes,
@@ -1755,7 +1746,7 @@ async fn run_route_row(
             hydrated.presence,
             RouteContext {
                 project_id: row.project_id.as_deref(),
-                project_path: source.as_ref().map(|source| source.checkout.as_path()),
+                project_path: path.as_deref(),
                 event: Some(super::LoggedEvent {
                     id: row.id,
                     uri: &event,
@@ -2060,7 +2051,6 @@ pub mod posts_testing {
             None,
             VerificationStrength::new("session-bound").unwrap(),
             900,
-            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(
@@ -2092,7 +2082,6 @@ pub mod posts_testing {
             None,
             VerificationStrength::new("strong").unwrap(),
             900,
-            vec![cairn_common::identity::ProofAlgorithm::Ed25519],
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(

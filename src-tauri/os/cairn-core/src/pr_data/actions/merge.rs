@@ -71,33 +71,6 @@ pub(super) fn enforce_human_base_merge_policy(
     }
 }
 
-/// The project's stored provably-human base-merge policy, as landing reads it.
-/// A project row without one refuses the merge.
-pub(super) async fn load_stored_base_merge_policy(
-    db: &LocalDb,
-    project_id: &str,
-) -> Result<String, String> {
-    db.query_opt_text(
-        "SELECT human_base_merge_policy FROM projects WHERE id = ?1",
-        (project_id.to_string(),),
-    )
-    .await
-    .map_err(|error| format!("Failed to load base-merge policy: {error}"))?
-    .ok_or_else(|| {
-        "Refusing to merge: the project's provably-human merge policy is unavailable.".to_string()
-    })
-}
-
-/// Why an approval-gated merge is refused while an earlier approved merge of
-/// the same pull request (`previous`) is still being reconciled.
-pub(super) fn unsettled_approval_refusal(previous: &str) -> String {
-    format!(
-        "Refusing to merge: the outcome of the previous approved merge of this pull \
-         request ({previous}) is still being reconciled. Check the pull request, then \
-         merge again once that settles."
-    )
-}
-
 pub(super) async fn journal_policy_gate_event(
     db: &LocalDb,
     subject: &super::context::LandingSubject,
@@ -529,13 +502,11 @@ pub async fn reconcile_after_merge(
     //    stretched behind a GitHub round-trip.
     reconcile_project_checkout(
         &orch,
-        &ctx.project_id,
         &repo_path,
         &default_branch,
         &target_branch,
         checkout_reconciliation,
-    )
-    .await;
+    );
 
     let file_change_job_id = match resolve_file_change_job_id(&db, &owner_id).await {
         Ok(job_id) => job_id,
@@ -655,22 +626,14 @@ pub async fn reconcile_after_merge(
 /// moves the main checkout; a child→integration merge never does, and
 /// resetting there only races unrelated work. Shared by every landing on the
 /// default branch, a pull request's or an operator request's.
-pub(super) async fn reconcile_project_checkout(
+pub(super) fn reconcile_project_checkout(
     orch: &Orchestrator,
-    project_id: &str,
     repo_path: &str,
     stored_default: &str,
     target_branch: &str,
     checkout_reconciliation: CheckoutReconciliation,
 ) {
-    let resolved_default_branch =
-        match resolve_project_default_branch(orch, project_id, stored_default).await {
-            Ok(branch) => branch,
-            Err(error) => {
-                log::warn!("Skipping main checkout reconcile after merge: {error}");
-                return;
-            }
-        };
+    let resolved_default_branch = resolve_project_default_branch(repo_path, stored_default);
     if should_reconcile_main_checkout_after_merge(target_branch, &resolved_default_branch) {
         let git = &*orch.services.git;
         let pull = checkout_reconciliation.pulls_remote();
@@ -736,29 +699,12 @@ fn default_landing_method(
 /// value. Mirrors how worktree creation resolves the default, so the merge
 /// routing and the post-merge checkout reconcile can never disagree with where
 /// worktrees were based — stopping short of trusting the raw DB column the merge
-/// used to read directly. The config is the project's selected source; one
-/// that cannot be selected is an error, never the checkout's tree in its place.
-pub(super) async fn resolve_project_default_branch(
-    orch: &Orchestrator,
-    project_id: &str,
-    stored_default: &str,
-) -> Result<String, String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let config = crate::config::project_source_context::ProjectSourceContext::load_in(
-        &db,
-        &orch.config_dir,
-        project_id,
-    )
-    .await
-    .map_err(|error| {
-        format!("the project's config source, which may name its default branch, could not be selected: {error}")
-    })?;
-    Ok(crate::config::project_settings::effective_default_branch(
-        Some(&config.source()),
+/// used to read directly.
+pub(super) fn resolve_project_default_branch(repo_path: &str, stored_default: &str) -> String {
+    crate::config::project_settings::effective_default_branch(
+        Some(Path::new(repo_path)),
         Some(stored_default),
-    ))
+    )
 }
 
 /// Whether this merge is a remote pull request's landing on the default branch,
@@ -923,15 +869,9 @@ pub async fn merge_pr_for_job(
 ) -> Result<String, String> {
     // One measured record per call, refusals included (`merge_metrics`).
     let attempt = super::merge_metrics::MergeAttempt::begin(job_id);
-    // Built off-frame: `measured`, `preserve_merge_response` and the resource
-    // dispatcher each hold this future by value, and inline it doubled at every
-    // layer, which kept the PR-action merge path from fitting `stack_headroom`'s
-    // budget.
     let result = super::merge_metrics::measured(
         Arc::clone(&attempt),
-        cairn_platform::stack::off_frame(|| {
-            merge_pr_for_job_measured(orch, job_id, merge_method, attribution, precondition)
-        }),
+        merge_pr_for_job_measured(orch, job_id, merge_method, attribution, precondition),
     )
     .await;
     attempt.finish(&result);
@@ -1066,13 +1006,19 @@ async fn merge_pr_for_job_past_barrier(
     // cleanly-rebased sibling is pushed immediately, so origin's PR head tracks
     // the local rebased tip rather than lagging a stale pre-rebase commit.
     let gate_started = std::time::Instant::now();
-    let resolved_default = resolve_project_default_branch(
-        orch,
-        &merge_context.project_id,
-        &merge_context.default_branch,
-    )
-    .await?;
-    let stored_policy = load_stored_base_merge_policy(&db, &merge_context.project_id).await?;
+    let resolved_default =
+        resolve_project_default_branch(&repo_path, &merge_context.default_branch);
+    let stored_policy = db
+        .query_opt_text(
+            "SELECT human_base_merge_policy FROM projects WHERE id = ?1",
+            (merge_context.project_id.clone(),),
+        )
+        .await
+        .map_err(|error| format!("Failed to load base-merge policy: {error}"))?
+        .ok_or_else(|| {
+            "Refusing to merge: the project's provably-human merge policy is unavailable."
+                .to_string()
+        })?;
     let policy = HumanBaseMergePolicyReadState::from_stored(&stored_policy);
     let crosses_base = merge_context.target_branch == resolved_default;
     let gate = enforce_human_base_merge_policy(&policy, crosses_base);
@@ -1162,7 +1108,11 @@ async fn merge_pr_for_job_past_barrier(
         if let Some(previous) =
             super::human_approval::unsettled_attempt_for(&db, &merge_context.mr.mr_id).await?
         {
-            let refusal = unsettled_approval_refusal(&previous);
+            let refusal = format!(
+                "Refusing to merge: the outcome of the previous approved merge of this pull \
+                 request ({previous}) is still being reconciled. Check the pull request, then \
+                 merge again once that settles."
+            );
             journal_merge_attempt_terminal(
                 &db,
                 MergeAttemptJournal {
@@ -1227,33 +1177,29 @@ async fn merge_pr_for_job_past_barrier(
         // by a leased fast-forward of the target alone.
         let method =
             default_landing_method(&merge_context, &resolved_default, merge_method.clone())?;
-        // Each landing is built off-frame: held inline, the larger of the two
-        // made this block's poll frame the deepest on the merge path.
         let landed = match approval_enrollment.as_deref() {
             Some(enrollment_id) => {
                 ceremony_started = true;
-                let (landed, notice) = cairn_platform::stack::off_frame(|| {
-                    super::default_landing::land_on_default_with_approval(
-                        orch,
-                        job_id,
-                        &merge_context,
-                        &method,
-                        super::default_landing::ApprovalGate {
-                            db: &db,
-                            enrollment_id,
-                            description: mr_description.clone(),
-                            attempt: MergeAttemptJournal {
-                                attempt_id: &attempt_id,
-                                project_id: &journal_project_id,
-                                merge_request_id: Some(&journal_merge_request_id),
-                                job_id,
-                                target_ref: &journal_target_ref,
-                                source_ref: &journal_source_ref,
-                                policy_json: &stored_policy,
-                            },
+                let (landed, notice) = super::default_landing::land_on_default_with_approval(
+                    orch,
+                    job_id,
+                    &merge_context,
+                    &method,
+                    super::default_landing::ApprovalGate {
+                        db: &db,
+                        enrollment_id,
+                        description: mr_description.clone(),
+                        attempt: MergeAttemptJournal {
+                            attempt_id: &attempt_id,
+                            project_id: &journal_project_id,
+                            merge_request_id: Some(&journal_merge_request_id),
+                            job_id,
+                            target_ref: &journal_target_ref,
+                            source_ref: &journal_source_ref,
+                            policy_json: &stored_policy,
                         },
-                    )
-                })
+                    },
+                )
                 .await?;
                 if let Some(notice) = notice {
                     config_notice = merge_journal_detail(&[config_notice.as_deref(), Some(&notice)]);
@@ -1261,26 +1207,22 @@ async fn merge_pr_for_job_past_barrier(
                 landed
             }
             None => {
-                let subject = super::context::LandingSubject::from(&merge_context);
-                let journal = MergeAttemptJournal {
-                    attempt_id: &attempt_id,
-                    project_id: &journal_project_id,
-                    merge_request_id: Some(&journal_merge_request_id),
+                super::default_landing::land_on_default(
+                    orch,
                     job_id,
-                    target_ref: &journal_target_ref,
-                    source_ref: &journal_source_ref,
-                    policy_json: &stored_policy,
-                };
-                cairn_platform::stack::off_frame(|| {
-                    super::default_landing::land_on_default(
-                        orch,
+                    &super::context::LandingSubject::from(&merge_context),
+                    &method,
+                    verified_head.as_deref(),
+                    &MergeAttemptJournal {
+                        attempt_id: &attempt_id,
+                        project_id: &journal_project_id,
+                        merge_request_id: Some(&journal_merge_request_id),
                         job_id,
-                        &subject,
-                        &method,
-                        verified_head.as_deref(),
-                        &journal,
-                    )
-                })
+                        target_ref: &journal_target_ref,
+                        source_ref: &journal_source_ref,
+                        policy_json: &stored_policy,
+                    },
+                )
                 .await?
             }
         };
@@ -1330,12 +1272,7 @@ async fn merge_pr_for_job_past_barrier(
             .ok_or_else(|| "the child landing reported no landed commit".to_string())?;
         (commit, landed)
     };
-    if let Some(reservation) = landed.reservation.as_deref() {
-        reservation.landed(&merged_commit);
-        reservation.step("recording the landing");
-    }
-    // Carries the landing's reservation until it is handed to the resolution,
-    // which releases it once the merge request is claimed.
+    // Held until the merge is recorded: it carries the landing's reservation.
     let mut landing = Some(landed);
     log::info!(
         "merge_pr_for_job[{job_id}]: the landing (preparation, validation and publication) took \
@@ -1388,12 +1325,6 @@ async fn merge_pr_for_job_past_barrier(
     ).await;
     let resolve_started = std::time::Instant::now();
     let settlement_uri = crate::issues::status::settlement_uri_for_job(&db, job_id).await;
-    // The resolution releases the reservation as soon as the merge request is
-    // claimed: from then the MR record (or, if the claim failed, the
-    // still-executing durable publication intent, which lifecycle maintenance
-    // recovers) denies surviving writers, and the issue's cleanup after it may
-    // take as long as it takes without holding the target for everyone else.
-    let reservation = landing.as_mut().and_then(|landed| landed.reservation.take());
     let settlement = resolve_pinned_landing(
         orch,
         job_id,
@@ -1403,12 +1334,17 @@ async fn merge_pr_for_job_past_barrier(
             .as_ref()
             .map(landing_resolution)
             .unwrap_or_default(),
-        reservation,
     )
     .await
     .unwrap_or_else(|error| crate::issues::status::SettlementReport::pending(
         settlement_uri, crate::transitions::Resolution::Merged, error,
     ));
+    // The MR record or the still-executing durable publication intent now
+    // denies surviving writers. The latter is recovered by lifecycle maintenance
+    // if the MR claim failed; no in-memory reservation must outlive this call.
+    if let Some(landed) = landing.as_mut() {
+        landed.reservation = None;
+    }
     log::info!(
         "merge_pr_for_job[{job_id}]: resolve_pr_node took {:?}",
         resolve_started.elapsed()
@@ -1740,7 +1676,6 @@ mod tests {
             db,
             &attempt_journal(&publication_id),
             &publication,
-            false,
         )
         .await
         .unwrap();

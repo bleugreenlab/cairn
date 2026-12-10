@@ -497,11 +497,7 @@ mod tests {
 
     fn config() -> BrokeredMcpConfig {
         let authored: McpServerConfig = serde_json::from_value(serde_json::json!({})).unwrap();
-        use futures_util::FutureExt;
-        crate::security::broker::mcp_server("test", &authored, &HashMap::new(), "test")
-            .now_or_never()
-            .expect("expansion without a slot completes at once")
-            .unwrap()
+        crate::security::broker::mcp_server("test", &authored, &HashMap::new(), "test").unwrap()
     }
 
     /// A server that puts the credential it was given into every field the

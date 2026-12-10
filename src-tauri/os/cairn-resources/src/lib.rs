@@ -89,7 +89,6 @@ mod camps;
 pub(crate) mod channels;
 mod check_requests;
 mod check_results;
-mod child_threads;
 mod codemap;
 mod common;
 pub(crate) mod db_rows;
@@ -111,9 +110,7 @@ mod inference_run;
 pub(crate) use inference_run::stage_said as inference_run_stage_said;
 mod issue;
 mod labels;
-mod library_scope;
 mod messages;
-mod metrics;
 pub(crate) mod models;
 pub mod mutations;
 pub mod navigation;
@@ -124,7 +121,6 @@ pub(crate) mod operator;
 mod pack_items;
 pub mod packs;
 pub(crate) mod posts;
-mod previews;
 mod progress;
 mod project;
 mod project_map;
@@ -163,12 +159,8 @@ pub(crate) use read::{produce_cairn_resource, read_cairn_resource};
 #[cfg(test)]
 pub(crate) use rebase::read_node_rebase;
 pub(crate) use rebase::{node_base_branch, NodeRebaseRows};
-pub(crate) use thread_seed::{
-    compose_node_seed, compose_replacement_node_seed, compose_replacement_thread_seed,
-    compose_thread_seed_with_policy,
-};
+pub(crate) use thread_seed::{compose_node_seed, compose_thread_seed_with_policy};
 pub(crate) use transcript::{era_source_digest, navigation_passage_event_id};
-pub use transcript::{transcript_prefix_before, EventItemBoundary};
 
 /// One job's transcript exactly as `.../chat/raw?format=json` serves it: every
 /// event reconstructed and passed through the quarantine gate. For offline
@@ -177,6 +169,6 @@ pub use transcript::{transcript_prefix_before, EventItemBoundary};
 pub async fn render_job_chat_raw_json(
     db: &cairn_core::internal::storage::LocalDb,
     job_id: &str,
-) -> Result<String, String> {
+) -> String {
     node::render_job_chat_raw(db, job_id, transcript::RawTranscriptFormat::Json).await
 }

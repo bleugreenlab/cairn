@@ -17,7 +17,6 @@ use cairn_config::library::{
 use cairn_uri::build_pack_uri;
 
 use super::packs::{pack_catalog, PackCatalog, PackCatalogEntry, PackItemState};
-use crate::library_scope::LibraryScope;
 use cairn_core::config::machine_services::MachineServiceSnapshot;
 use cairn_core::config::pack;
 use cairn_core::config::recipes::FileRecipe;
@@ -25,7 +24,9 @@ use cairn_core::config::{
     agents as config_agents, recipes as config_recipes, responses as config_responses,
     routes as config_routes, skills as config_skills, workflows as config_workflows,
 };
-use cairn_core::internal::mcp::handlers::skills_resources::{render_skill, SkillScopeUri};
+use cairn_core::internal::mcp::handlers::skills_resources::{
+    current_run_project, render_skill, SkillScopeUri,
+};
 use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::{DecisionDiagnostic, Orchestrator};
 use cairn_core::internal::resource_support::library_listing::{item_link, links, origin_lines};
@@ -36,18 +37,22 @@ pub(crate) async fn read_pack_item(
     pack_id: &str,
     kind: LibraryKind,
     name: &str,
-) -> Result<String, String> {
-    let scope = LibraryScope::resolve(orch, request, None).await?;
+) -> String {
+    let (project_key, project_path) = match current_run_project(orch, request).await {
+        Some((key, path)) => (Some(key), path),
+        None => (None, None),
+    };
     let catalog = pack_catalog(
         &orch.config_dir,
         &orch.library,
         &MachineServiceSnapshot::capture(orch),
     );
+    let roots = LibraryRoots::at(&orch.config_dir, project_path.as_deref());
     let read = PackItemRead {
-        roots: &scope.roots,
+        roots: &roots,
         catalog: &catalog,
         shipped_root: shipped_root(&orch.config_dir, pack_id),
-        project_key: scope.project_key(),
+        project_key: project_key.as_deref(),
         pack_id,
         kind,
         name,
@@ -81,16 +86,16 @@ struct PackItemRead<'a> {
 
 type Diagnose<'a> = dyn Fn(&FileRecipe) -> Vec<DecisionDiagnostic> + 'a;
 
-fn render_pack_item(read: &PackItemRead, diagnose: &Diagnose) -> Result<String, String> {
+fn render_pack_item(read: &PackItemRead, diagnose: &Diagnose) -> String {
     let Some(entry) = read.catalog.find(read.pack_id) else {
-        return Err(pack_not_found(read.catalog, read.pack_id));
+        return pack_not_found(read.catalog, read.pack_id);
     };
     let installed = read.roots.pack(read.pack_id).is_some();
     let pinned_roots = if installed {
         read.roots.clone()
     } else {
         let Some(root) = &read.shipped_root else {
-            return Err(not_on_this_machine(entry, read));
+            return not_on_this_machine(entry, read);
         };
         let mut roots = read.roots.clone();
         roots.packs.push(PackLayer {
@@ -109,7 +114,7 @@ fn render_pack_item(read: &PackItemRead, diagnose: &Diagnose) -> Result<String, 
             installed,
             config_agents::resolve_agent(&pinned_roots, &address),
             || config_agents::resolve_agent(bare, name),
-            |resolved, _| Ok(super::agents::render_agent(resolved)),
+            |resolved, _| super::agents::render_agent(resolved),
         ),
         LibraryKind::Recipe => compose(
             read,
@@ -118,12 +123,12 @@ fn render_pack_item(read: &PackItemRead, diagnose: &Diagnose) -> Result<String, 
             config_recipes::resolve_recipe(&pinned_roots, &address),
             || config_recipes::resolve_recipe(bare, name),
             |resolved, _| match std::fs::read_to_string(&resolved.item.file_path) {
-                Ok(source) => Ok(super::recipes::render_recipe_full_source(
+                Ok(source) => super::recipes::render_recipe_full_source(
                     resolved,
                     &source,
                     &diagnose(&resolved.item),
-                )),
-                Err(error) => Err(format!("Error reading recipe source: {error}")),
+                ),
+                Err(error) => format!("Error reading recipe source: {error}"),
             },
         ),
         LibraryKind::Skill => compose(
@@ -135,10 +140,10 @@ fn render_pack_item(read: &PackItemRead, diagnose: &Diagnose) -> Result<String, 
             // In force, this version is what `cairn://skills/<id>` reads, so
             // it renders exactly as that address does, package links included.
             |resolved, in_force| {
-                Ok(render_skill(
+                render_skill(
                     &resolved.item,
                     in_force.then_some(&SkillScopeUri::Contextual),
-                ))
+                )
             },
         ),
         LibraryKind::Response => compose(
@@ -200,20 +205,20 @@ fn compose<T>(
     installed: bool,
     pinned: Result<Resolved<T>, ResolveError>,
     bare: impl FnOnce() -> Result<Resolved<T>, ResolveError>,
-    render: impl FnOnce(&Resolved<T>, bool) -> Result<String, String>,
-) -> Result<String, String> {
+    render: impl FnOnce(&Resolved<T>, bool) -> String,
+) -> String {
     let resolved = match pinned {
         Ok(resolved) => resolved,
-        Err(ResolveError::NotFound { .. }) => return Err(item_not_found(entry, read)),
+        Err(ResolveError::NotFound { .. }) => return item_not_found(entry, read),
         Err(error @ ResolveError::Removed { .. }) => {
-            return Err(format!("{error}\n\n{}", item_list(entry)))
+            return format!("{error}\n\n{}", item_list(entry))
         }
-        Err(error) => return Err(format!("{error}\n")),
+        Err(error) => return format!("{error}\n"),
     };
     let bare = bare().map(|resolved| resolved.origin);
     let in_force = installed && matches!(&bare, Ok(Origin::Pack { id }) if id == read.pack_id);
     let line = resolution_line(read, installed, &bare);
-    Ok(insert_after_heading(&render(&resolved, in_force)?, &line))
+    insert_after_heading(&render(&resolved, in_force), &line)
 }
 
 fn resolution_line(
@@ -271,22 +276,17 @@ fn render_source<T>(
     title: &str,
     resolved: &Resolved<T>,
     path: &Path,
-) -> Result<String, String> {
+) -> String {
     let source = match std::fs::read_to_string(path) {
         Ok(source) => source,
-        Err(error) => {
-            return Err(format!(
-                "Error reading {kind} source at {}: {error}",
-                path.display()
-            ))
-        }
+        Err(error) => return format!("Error reading {kind} source at {}: {error}", path.display()),
     };
-    Ok(format!(
+    format!(
         "# {} `{id}` — {title}\n\n{}\n## source\n\n{}\n",
         capitalized(kind.as_str()),
         origin_lines(kind, id, &resolved.origin, &resolved.shadows),
         source.trim_end()
-    ))
+    )
 }
 
 fn capitalized(word: &str) -> String {

@@ -17,10 +17,9 @@ use std::collections::{BTreeSet, HashMap};
 
 use cairn_uri::{
     build_db_row_uri, build_issue_comment_uri, build_issue_messages_uri, build_issue_uri,
-    build_message_uri, build_node_artifact_uri, build_node_chat_turn_uri, build_node_chat_uri,
-    build_node_uri, build_post_comment_uri, build_project_messages_uri, build_project_tenet_uri,
-    build_project_uri, build_task_artifact_uri, build_task_chat_turn_uri, build_task_chat_uri,
-    build_thread_uri,
+    build_node_artifact_uri, build_node_chat_turn_uri, build_node_chat_uri, build_post_comment_uri,
+    build_project_messages_uri, build_project_tenet_uri, build_project_uri,
+    build_task_artifact_uri, build_task_chat_turn_uri, build_task_chat_uri, build_thread_uri,
 };
 use turso::Value;
 
@@ -37,18 +36,11 @@ pub const SEARCH_SCHEMA_VERSION: &str = "1";
 pub(super) const REBUILDING: &str = "rebuilding";
 
 /// The metadata file's own migration lineage.
-pub const SEARCH_MIGRATIONS: &[Migration] = &[
-    Migration::new(
-        "0001",
-        "search_documents",
-        include_str!("../../../../../search_migrations/0001_search_documents.sql"),
-    ),
-    Migration::new(
-        "0002",
-        "search_document_parties",
-        include_str!("../../../../../search_migrations/0002_search_document_parties.sql"),
-    ),
-];
+pub const SEARCH_MIGRATIONS: &[Migration] = &[Migration::new(
+    "0001",
+    "search_documents",
+    include_str!("../../../../../search_migrations/0001_search_documents.sql"),
+)];
 
 /// Rows per write transaction when a rebuild rewrites the file. Turso keeps a
 /// transaction's row versions in memory, so a rebuild never writes millions
@@ -108,42 +100,6 @@ pub struct SearchDocumentMeta {
     /// The URI after its base's prefix; the whole URI for `absolute`.
     pub uri_tail: String,
     pub created_at: i64,
-    /// The threads and issues the document is filed under besides its own (a
-    /// message's parties). Written with the row; not read back with it.
-    pub parties: Vec<MetaParty>,
-}
-
-/// Which artifact a metadata row is a version of. A stored URI is relative to
-/// its base, so two projects' issue 7 store the same tail, as do two threads'
-/// artifacts: the project, and for a thread-relative URI the thread, complete
-/// the identity.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ArtifactAddress {
-    pub project_id: String,
-    pub thread_id: Option<String>,
-    pub uri_base: String,
-    pub uri_tail: String,
-}
-
-impl ArtifactAddress {
-    pub fn of(row: &SearchDocumentMeta) -> Self {
-        Self {
-            project_id: row.project_id.clone(),
-            thread_id: (row.uri_base == "thread")
-                .then(|| row.thread_id.clone())
-                .flatten(),
-            uri_base: row.uri_base.clone(),
-            uri_tail: row.uri_tail.clone(),
-        }
-    }
-}
-
-/// One `search_document_parties` row: a thread, or an issue of a project.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MetaParty {
-    pub thread_id: Option<String>,
-    pub issue: Option<i64>,
-    pub project_id: String,
 }
 
 const META_COLUMNS: &str = "key, kind, project_id, issue, thread_id, job_id, node, turn, role, title, uri_base, uri_tail, created_at";
@@ -164,7 +120,6 @@ impl SearchDocumentMeta {
             uri_base: row.text(10)?,
             uri_tail: row.text(11)?,
             created_at: row.i64(12)?,
-            parties: Vec::new(),
         })
     }
 
@@ -206,33 +161,6 @@ pub(super) enum MetaChange {
 
 const UPSERT_SQL: &str = "INSERT OR REPLACE INTO search_documents (key, kind, project_id, issue, thread_id, job_id, node, turn, role, title, uri_base, uri_tail, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)";
 
-const DELETE_PARTIES_SQL: &str = "DELETE FROM search_document_parties WHERE key = ?1";
-
-const INSERT_PARTY_SQL: &str = "INSERT INTO search_document_parties (key, thread_id, issue, project_id) VALUES (?1, ?2, ?3, ?4)";
-
-/// Write one row and replace its party rows.
-async fn upsert_row(
-    conn: &crate::storage::TrackedConnection,
-    meta: &SearchDocumentMeta,
-) -> DbResult<()> {
-    conn.execute(UPSERT_SQL, meta.params()).await?;
-    conn.execute(DELETE_PARTIES_SQL, (meta.key.clone(),))
-        .await?;
-    for party in &meta.parties {
-        conn.execute(
-            INSERT_PARTY_SQL,
-            turso::params![
-                meta.key.clone(),
-                party.thread_id.clone(),
-                party.issue,
-                party.project_id.clone()
-            ],
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 /// Apply one batch's changes in one transaction. Idempotent: an upsert
 /// replaces by key and a delete of an absent key changes nothing.
 pub(super) async fn apply_changes(db: &LocalDb, changes: Vec<MetaChange>) -> DbResult<()> {
@@ -244,9 +172,10 @@ pub(super) async fn apply_changes(db: &LocalDb, changes: Vec<MetaChange>) -> DbR
         Box::pin(async move {
             for change in changes {
                 match change {
-                    MetaChange::Upsert(meta) => upsert_row(conn, &meta).await?,
+                    MetaChange::Upsert(meta) => {
+                        conn.execute(UPSERT_SQL, meta.params()).await?;
+                    }
                     MetaChange::Delete(key) => {
-                        conn.execute(DELETE_PARTIES_SQL, (key.clone(),)).await?;
                         conn.execute("DELETE FROM search_documents WHERE key = ?1", (key,))
                             .await?;
                     }
@@ -322,21 +251,19 @@ async fn set_schema_version(db: &LocalDb, version: &str) -> DbResult<()> {
 /// rather than in a log every later open replays.
 pub(super) async fn rewrite_all(db: &LocalDb, rows: Vec<SearchDocumentMeta>) -> DbResult<()> {
     set_schema_version(db, REBUILDING).await?;
-    for table in ["search_documents", "search_document_parties"] {
-        loop {
-            let deleted = db
-                .execute(
-                    format!(
-                        "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} LIMIT {REBUILD_CHUNK})"
-                    ),
-                    (),
-                )
-                .await?;
-            if deleted == 0 {
-                break;
-            }
-            fold_if_past_threshold(db).await;
+    loop {
+        let deleted = db
+            .execute(
+                format!(
+                    "DELETE FROM search_documents WHERE key IN (SELECT key FROM search_documents LIMIT {REBUILD_CHUNK})"
+                ),
+                (),
+            )
+            .await?;
+        if deleted == 0 {
+            break;
         }
+        fold_if_past_threshold(db).await;
     }
     let mut rows = rows.into_iter().peekable();
     while rows.peek().is_some() {
@@ -345,7 +272,7 @@ pub(super) async fn rewrite_all(db: &LocalDb, rows: Vec<SearchDocumentMeta>) -> 
             let chunk = chunk.clone();
             Box::pin(async move {
                 for meta in chunk {
-                    upsert_row(conn, &meta).await?;
+                    conn.execute(UPSERT_SQL, meta.params()).await?;
                 }
                 Ok(())
             })
@@ -379,46 +306,6 @@ pub(super) async fn rows_by_key(
         }
     }
     Ok(out)
-}
-
-/// The newest version's time of each artifact, one seek of
-/// `search_documents_uri` per artifact.
-pub(super) async fn newest_artifact_versions(
-    db: &LocalDb,
-    artifacts: &[ArtifactAddress],
-) -> DbResult<HashMap<ArtifactAddress, i64>> {
-    let artifacts: BTreeSet<ArtifactAddress> = artifacts.iter().cloned().collect();
-    db.read(|conn| {
-        let artifacts = artifacts.clone();
-        Box::pin(async move {
-            let mut newest = HashMap::with_capacity(artifacts.len());
-            for artifact in artifacts {
-                let mut rows = conn
-                    .query(
-                        "SELECT max(created_at) FROM search_documents
-                          WHERE project_id = ?1 AND uri_base = ?2 AND uri_tail = ?3
-                            AND kind = 'artifact' AND (?4 IS NULL OR thread_id = ?4)",
-                        turso::params![
-                            artifact.project_id.as_str(),
-                            artifact.uri_base.as_str(),
-                            artifact.uri_tail.as_str(),
-                            artifact.thread_id.as_deref()
-                        ],
-                    )
-                    .await?;
-                let time = match rows.next().await? {
-                    Some(row) => row.opt_i64(0)?,
-                    None => None,
-                };
-                drop(rows);
-                if let Some(time) = time {
-                    newest.insert(artifact, time);
-                }
-            }
-            Ok(newest)
-        })
-    })
-    .await
 }
 
 /// The thread-row keys indexed for one thread, optionally one table of it.
@@ -473,24 +360,18 @@ struct JobNav {
     exec_seq: Option<i64>,
     /// The job's first session: the only one `chat/turn/{n}` resolves.
     primary_session_id: Option<String>,
-    /// The issue the job (or its parent) works.
-    issue_id: Option<String>,
 }
 
 /// The coordinates a batch of documents resolves against.
 #[derive(Debug, Default)]
 pub(super) struct Locator {
     project_keys: HashMap<String, String>,
-    /// Thread id to (name, project id).
-    /// Thread id to its home and its project's id.
-    threads: HashMap<String, (cairn_uri::ThreadHome, String)>,
-    /// Issue id to (number, project id).
-    issues: HashMap<String, (i64, String)>,
+    thread_names: HashMap<String, String>,
+    issue_numbers: HashMap<String, i64>,
     jobs: HashMap<String, JobNav>,
     comment_seqs: HashMap<String, i64>,
     post_comment_parents: HashMap<String, i64>,
     tenet_numbers: HashMap<String, i64>,
-    message_numbers: HashMap<String, i64>,
     /// Turn id to (session, sequence).
     turns: HashMap<String, (Option<String>, i64)>,
 }
@@ -506,15 +387,12 @@ impl Locator {
         let mut comments = BTreeSet::new();
         let mut post_comments = BTreeSet::new();
         let mut tenets = BTreeSet::new();
-        let mut messages = BTreeSet::new();
         let mut turns = BTreeSet::new();
         let mut any = false;
         for document in documents {
             any = true;
             issues.extend(document.issue_id.clone());
-            issues.extend(document.party_issues.iter().cloned());
             jobs.extend(document.job_id.clone());
-            jobs.extend(document.recipient_jobs.iter().cloned());
             turns.extend(document.turn_id.clone());
             let id = document.source_id.clone();
             match document.content_type {
@@ -527,9 +405,6 @@ impl Locator {
                 SearchContentType::Tenet => {
                     tenets.insert(id);
                 }
-                SearchContentType::Message => {
-                    messages.insert(id);
-                }
                 _ => {}
             }
         }
@@ -538,51 +413,25 @@ impl Locator {
         }
         let pair_text = |row: &turso::Row| Ok((row.text(0)?, row.text(1)?));
         let pair_int = |row: &turso::Row| Ok((row.text(0)?, row.i64(1)?));
-        let jobs = by_ids(db, jobs, job_nav_sql, job_nav_row).await?;
-        // A recipient job's issue addresses it, so it is looked up too.
-        issues.extend(jobs.values().filter_map(|nav| nav.issue_id.clone()));
         Ok(Self {
             project_keys: db
                 .query_all("SELECT id, key FROM projects", (), pair_text)
                 .await?
                 .into_iter()
                 .collect(),
-            threads: db
-                .query_all(
-                    "SELECT t.id, t.name, t.project_id, (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id) FROM threads t",
-                    (),
-                    |row| {
-                        Ok((
-                            row.text(0)?,
-                            (
-                                crate::lineage::thread_home(row.text(1)?, row.opt_text(3)?),
-                                row.text(2)?,
-                            ),
-                        ))
-                    },
-                )
+            thread_names: db
+                .query_all("SELECT id, name FROM threads", (), pair_text)
                 .await?
                 .into_iter()
                 .collect(),
-            issues: by_ids(
+            issue_numbers: by_ids(
                 db,
                 issues,
-                |p| format!("SELECT id, number, project_id FROM issues WHERE id IN ({p})"),
-                |row| Ok((row.text(0)?, (row.i64(1)?, row.text(2)?))),
-            )
-            .await?,
-            jobs,
-            message_numbers: by_ids(
-                db,
-                messages,
-                |p| {
-                    format!(
-                        "SELECT id, number FROM messages WHERE id IN ({p}) AND number IS NOT NULL"
-                    )
-                },
+                |p| format!("SELECT id, number FROM issues WHERE id IN ({p})"),
                 pair_int,
             )
             .await?,
+            jobs: by_ids(db, jobs, job_nav_sql, job_nav_row).await?,
             comment_seqs: by_ids(
                 db,
                 comments,
@@ -627,12 +476,8 @@ impl Locator {
         let issue = document
             .issue_id
             .as_ref()
-            .and_then(|id| self.issues.get(id))
-            .map(|(number, _)| *number);
-        if document.content_type == SearchContentType::Message {
-            document.title = self.message_title(document, issue);
-        }
-        let parties = self.parties(document);
+            .and_then(|id| self.issue_numbers.get(id))
+            .copied();
         let mut node = None;
         let mut turn = None;
         let (base, tail) = match document.content_type {
@@ -646,9 +491,9 @@ impl Locator {
             }
             SearchContentType::ThreadRow => {
                 let project = self.project_keys.get(&document.project_id)?;
-                let home = self.thread_home(document.thread_id.as_ref()?)?;
+                let name = self.thread_names.get(document.thread_id.as_ref()?)?;
                 let (_, table, pk) = split_thread_row_id(&document.source_id)?;
-                let prefix = build_thread_uri(project, home);
+                let prefix = build_thread_uri(project, name);
                 let uri = build_db_row_uri(&format!("{prefix}/db"), table, pk);
                 ("thread", strip(&uri, &prefix)?)
             }
@@ -657,7 +502,7 @@ impl Locator {
                 let nav = document.job_id.as_ref().and_then(|id| self.jobs.get(id));
                 let thread = nav
                     .and_then(|nav| nav.thread_id.as_ref())
-                    .and_then(|id| Some((id, self.thread_home(id)?)));
+                    .and_then(|id| Some((id, self.thread_names.get(id)?)));
                 if matches!(
                     document.content_type,
                     SearchContentType::Event | SearchContentType::Artifact
@@ -671,12 +516,11 @@ impl Locator {
                     (
                         content_type @ (SearchContentType::Event | SearchContentType::Artifact),
                         Some(nav),
-                        Some((thread_id, home)),
+                        Some((thread_id, name)),
                     ) => {
-                        let coordinate = home.session_coordinate();
-                        let uri = node_uri(&content_type, project, 0, &coordinate, 0, nav, turn32);
+                        let uri = node_uri(&content_type, project, 0, name, 0, nav, turn32);
                         document.thread_id = Some(thread_id.clone());
-                        ("thread", strip(&uri, &build_thread_uri(project, home))?)
+                        ("thread", strip(&uri, &build_thread_uri(project, name))?)
                     }
                     (
                         content_type @ (SearchContentType::Event | SearchContentType::Artifact),
@@ -712,18 +556,11 @@ impl Locator {
                                     None => build_issue_uri(project, number as i32),
                                 }
                             }
-                            // A message's own address; a row the number
-                            // trigger has not stamped falls back to its board.
-                            (SearchContentType::Message, _) => {
-                                match self.message_numbers.get(&document.source_id) {
-                                    Some(number) => build_message_uri(project, *number as u64),
-                                    None => match issue {
-                                        Some(number) => {
-                                            build_issue_messages_uri(project, number as i32)
-                                        }
-                                        None => build_project_messages_uri(project),
-                                    },
-                                }
+                            (SearchContentType::Message, Some(number)) => {
+                                build_issue_messages_uri(project, number as i32)
+                            }
+                            (SearchContentType::Message, None) => {
+                                build_project_messages_uri(project)
                             }
                             (SearchContentType::Tenet, _) => {
                                 let number = self.tenet_numbers.get(&document.source_id)?;
@@ -751,87 +588,7 @@ impl Locator {
             uri_base: base.to_string(),
             uri_tail: tail,
             created_at: document.created_at,
-            parties,
         })
-    }
-
-    fn thread_home(&self, thread_id: &str) -> Option<&cairn_uri::ThreadHome> {
-        self.threads.get(thread_id).map(|(home, _)| home)
-    }
-
-    /// A message's title: its sender, then whom it went to. A direct names
-    /// each recipient's address in position order; a channel message names
-    /// its channel. The title field is searchable, so `in=title` finds a
-    /// message by either side.
-    fn message_title(&self, document: &SearchDocument, issue: Option<i64>) -> String {
-        let sender = &document.title;
-        let recipients: Vec<String> = if document.recipient_jobs.is_empty() {
-            let project = self.project_keys.get(&document.project_id);
-            let channel = match (project, issue, &document.thread_id) {
-                (Some(project), Some(number), _) => Some(build_issue_uri(project, number as i32)),
-                (Some(project), None, Some(thread_id)) => self
-                    .thread_home(thread_id)
-                    .map(|home| build_thread_uri(project, home)),
-                (Some(project), None, None) => Some(build_project_uri(project)),
-                (None, _, _) => None,
-            };
-            channel.into_iter().collect()
-        } else {
-            document
-                .recipient_jobs
-                .iter()
-                .filter_map(|job_id| self.job_address(job_id))
-                .collect()
-        };
-        if recipients.is_empty() {
-            format!("from {sender}")
-        } else {
-            format!("from {sender} to {}", recipients.join(", "))
-        }
-    }
-
-    /// A job's home address: its thread's, or its issue node's, with a task's
-    /// segment after its parent's.
-    fn job_address(&self, job_id: &str) -> Option<String> {
-        let nav = self.jobs.get(job_id)?;
-        let home = match &nav.thread_id {
-            Some(thread_id) => {
-                let (home, project_id) = self.threads.get(thread_id)?;
-                build_thread_uri(self.project_keys.get(project_id)?, home)
-            }
-            None => {
-                let (number, project_id) = self.issues.get(nav.issue_id.as_ref()?)?;
-                build_node_uri(
-                    self.project_keys.get(project_id)?,
-                    *number as i32,
-                    nav.exec_seq? as i32,
-                    nav.node_segment.as_ref()?,
-                )
-            }
-        };
-        Some(match &nav.task_segment {
-            Some(task) => format!("{home}/task/{task}"),
-            None => home,
-        })
-    }
-
-    /// The party rows of a document: each party thread under the document's
-    /// project, each party issue under its own.
-    fn parties(&self, document: &SearchDocument) -> Vec<MetaParty> {
-        let threads = document.party_threads.iter().map(|thread_id| MetaParty {
-            thread_id: Some(thread_id.clone()),
-            issue: None,
-            project_id: document.project_id.clone(),
-        });
-        let issues = document.party_issues.iter().filter_map(|issue_id| {
-            let (number, project_id) = self.issues.get(issue_id)?;
-            Some(MetaParty {
-                thread_id: None,
-                issue: Some(*number),
-                project_id: project_id.clone(),
-            })
-        });
-        threads.chain(issues).collect()
     }
 
     /// The event's `turns.sequence` when it is addressable: the turn exists
@@ -897,8 +654,7 @@ fn job_nav_sql(placeholders: &str) -> String {
                   WHERE run.job_id = job.id
                   ORDER BY run.created_at ASC
                   LIMIT 1),
-                COALESCE(job.thread_id, parent.thread_id),
-                COALESCE(job.issue_id, parent.issue_id)
+                COALESCE(job.thread_id, parent.thread_id)
            FROM jobs job
            LEFT JOIN jobs parent ON parent.id = job.parent_job_id
            LEFT JOIN executions exec ON exec.id = job.execution_id
@@ -916,7 +672,6 @@ fn job_nav_row(row: &turso::Row) -> DbResult<(String, JobNav)> {
             exec_seq: row.opt_i64(3)?,
             primary_session_id: row.opt_text(4)?,
             thread_id: row.opt_text(5)?,
-            issue_id: row.opt_text(6)?,
         },
     ))
 }

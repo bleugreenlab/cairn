@@ -47,10 +47,6 @@ pub struct RenderedResource {
     /// The read failed and `content` is its error: the read batch renders it
     /// as an `[error]` segment rather than a body.
     pub failed: bool,
-    /// What the producer changed in the request to carry it out, one rendered
-    /// `Adjusted:` line each (`cairn_common::adjustment`); the read batch shows
-    /// them under the segment's header.
-    pub adjustments: Vec<String>,
 }
 
 impl RenderedResource {
@@ -77,28 +73,14 @@ impl RenderedResource {
             affordance,
             images: Vec::new(),
             failed: false,
-            adjustments: Vec::new(),
         }
     }
 
-    /// A read that failed, carrying its error and, when the resource resolved,
-    /// its affordance block: a refusal is where the reader most needs the
-    /// filters the resource takes.
-    pub fn failed(error: String, affordance: Option<Affordance>) -> Self {
+    /// A read that failed, carrying its error.
+    pub fn failed(error: String) -> Self {
         Self {
             failed: true,
-            ..Self::line(error, affordance, None, None)
-        }
-    }
-
-    /// The body, or the failure the read reported. A renderer that composes a
-    /// produced resource into a larger body passes its failure on rather than
-    /// taking the error text for content.
-    pub fn into_body(self) -> Result<String, String> {
-        if self.failed {
-            Err(self.content)
-        } else {
-            Ok(self.content)
+            ..Self::line(error, None, None, None)
         }
     }
 
@@ -126,7 +108,6 @@ impl RenderedResource {
             affordance,
             images: Vec::new(),
             failed: false,
-            adjustments: Vec::new(),
         }
     }
 
@@ -149,7 +130,6 @@ impl RenderedResource {
             affordance,
             images: Vec::new(),
             failed: false,
-            adjustments: Vec::new(),
         }
     }
 
@@ -178,7 +158,6 @@ impl RenderedResource {
             affordance,
             images: Vec::new(),
             failed: false,
-            adjustments: Vec::new(),
         }
     }
 }
@@ -262,30 +241,6 @@ pub fn seed_tokens(text: &str) -> usize {
     count(text, Family::V5) as usize
 }
 
-/// Where a replacement seed's source ends. `thread` selects the thread seed
-/// shape, decided by the same capability a forced reseed uses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplacementCut {
-    pub boundary: ReplacementBoundary,
-    pub thread: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReplacementBoundary {
-    /// Strictly before item `item_ordinal` of event `event_id`, created at
-    /// `cut_at` (epoch seconds): the history a correction replaces from.
-    Before {
-        event_id: String,
-        item_ordinal: i64,
-        cut_at: i64,
-    },
-    /// Every row of one complete read of active history, which must be at
-    /// installed `revision`: the retained prefix, each correction and its
-    /// generated effects notice, and what followed. A launch composing it
-    /// writes its own input afterwards, so that input is never part of it.
-    ActiveTip { revision: i64 },
-}
-
 /// A composed thread seed, and the two measurements that price it.
 pub struct ThreadSeed {
     /// The seed body: record, table of contents, verbatim window.
@@ -311,8 +266,6 @@ pub struct ThreadSeed {
     /// What each of the record's sections weighed, summing to `record_bytes`.
     pub record_sections: RecordSections,
     pub eras_through_seq: Option<i64>,
-    /// The installed replacement revision of the active history this seed read.
-    pub history_revision: i64,
 }
 
 /// What one pack mutation did, in the terms the catalog itself uses.
@@ -352,160 +305,4 @@ pub struct ProjectCrossing {
     /// caller already owns and writes where it says, so it may; creating a
     /// project or running git on one still needs an authenticated run.
     pub ambient_allowed: bool,
-}
-
-/// A resource batch lowered to ordinary logical file mutations at one immutable head.
-pub struct ResourceFilePlan {
-    /// One file carrier per original caller item. Carriers enumerate the paths
-    /// for authorization and hashing; mutations below carry the prepared bytes.
-    pub changes: Vec<crate::mcp::types::ChangeItem>,
-    /// The checkout head the in-tree effects were planned against; empty when
-    /// the plan carries only store effects.
-    pub commit_id: String,
-    /// In-tree checkout effects, keyed by original item index.
-    pub mutations: std::collections::BTreeMap<usize, Vec<ResourceFileMutation>>,
-    /// Effects bound for a Workspace project's configuration store. Its indices
-    /// keep their original resource items in `changes`: they are published as
-    /// one store transaction, never as checkout files.
-    pub workspace: Option<ResourceStorePlan>,
-}
-
-/// Library effects planned against one immutable configuration-store commit.
-/// Paths are store-relative (`skills/x/SKILL.md`, never under `.cairn/`).
-pub struct ResourceStorePlan {
-    pub project_id: String,
-    /// The store commit the effects were planned against; publication is
-    /// refused if the store has moved since.
-    pub sha: String,
-    pub mutations: std::collections::BTreeMap<usize, Vec<ResourceFileMutation>>,
-}
-
-impl ResourceStorePlan {
-    /// Bind a preview to the planned store commit and every synthesized byte, so
-    /// an apply after any store change, or with different effects, is stale.
-    pub fn effects_hash(&self) -> ResourceTargetHash {
-        use sha2::{Digest, Sha256};
-        // Hash under tree-relative names so provenance timestamps are treated
-        // as volatile exactly as they are for in-tree effects.
-        let tree_relative = self
-            .mutations
-            .iter()
-            .map(|(index, files)| {
-                let files = files
-                    .iter()
-                    .map(|file| ResourceFileMutation {
-                        path: cairn_config::project_source::tree_rel(&file.path),
-                        before: None,
-                        after: file.after.clone(),
-                    })
-                    .collect();
-                (*index, files)
-            })
-            .collect();
-        let effects = resource_file_effects_hash(&tree_relative);
-        let mut hash = Sha256::new();
-        for part in [
-            "workspace-effects",
-            self.project_id.as_str(),
-            self.sha.as_str(),
-            effects.hash.as_str(),
-        ] {
-            hash.update((part.len() as u64).to_le_bytes());
-            hash.update(part.as_bytes());
-        }
-        ResourceTargetHash {
-            target: format!("workspace-effects:{}", self.project_id),
-            kind: WORKSPACE_EFFECTS_KIND.into(),
-            exists: true,
-            hash: format!("{:x}", hash.finalize()),
-        }
-    }
-
-    /// Every planned effect in item order, as one store transaction applies it:
-    /// a later item's bytes for a path supersede an earlier one's.
-    pub fn store_effects(&self) -> Vec<crate::config::project_config_store::StoreEffect> {
-        use crate::config::project_config_store::StoreEffect;
-        self.mutations
-            .values()
-            .flatten()
-            .map(|file| match &file.after {
-                Some(bytes) => StoreEffect::Write {
-                    path: file.path.clone(),
-                    bytes: bytes.clone(),
-                },
-                None => StoreEffect::Delete {
-                    path: file.path.clone(),
-                },
-            })
-            .collect()
-    }
-}
-
-/// The preview hash kind that binds a Workspace library plan.
-pub const WORKSPACE_EFFECTS_KIND: &str = "workspace-effects";
-
-/// One file effect synthesized by a resource authoring operation. Its expected
-/// bytes belong to the in-flight logical view immediately before this item.
-#[derive(Clone)]
-pub struct ResourceFileMutation {
-    pub path: String,
-    pub before: Option<Vec<u8>>,
-    pub after: Option<Vec<u8>>,
-}
-
-impl ResourceFilePlan {
-    /// Bind a preview to all synthesized after-bytes, including inherited host
-    /// definitions and binary assets. Only clock-generated provenance timestamps
-    /// are volatile; every other metadata field remains part of the digest.
-    pub fn effects_hash(&self) -> ResourceTargetHash {
-        resource_file_effects_hash(&self.mutations)
-    }
-}
-
-pub fn resource_file_effects_hash(
-    mutations: &std::collections::BTreeMap<usize, Vec<ResourceFileMutation>>,
-) -> ResourceTargetHash {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    for (index, files) in mutations {
-        hash.update((*index as u64).to_le_bytes());
-        let mut files = files.iter().collect::<Vec<_>>();
-        files.sort_by(|left, right| left.path.cmp(&right.path));
-        for file in files {
-            hash.update((file.path.len() as u64).to_le_bytes());
-            hash.update(file.path.as_bytes());
-            match &file.after {
-                None => hash.update([0]),
-                Some(content) => {
-                    hash.update([1]);
-                    let mut canonical = None;
-                    let provenance = file
-                        .path
-                        .strip_prefix(&cairn_config::project_source::tree_rel("skills/"))
-                        .and_then(|relative| relative.split_once('/'))
-                        .is_some_and(|(id, tail)| !id.is_empty() && tail == ".meta.json");
-                    if provenance {
-                        if let Ok(mut metadata) =
-                            serde_json::from_slice::<serde_json::Value>(content)
-                        {
-                            if let Some(object) = metadata.as_object_mut() {
-                                object.remove("created_at");
-                                object.remove("updated_at");
-                                canonical = serde_json::to_vec(&metadata).ok();
-                            }
-                        }
-                    }
-                    let bytes = canonical.as_deref().unwrap_or(content);
-                    hash.update((bytes.len() as u64).to_le_bytes());
-                    hash.update(bytes);
-                }
-            }
-        }
-    }
-    ResourceTargetHash {
-        target: "resource-effects".into(),
-        kind: "resource-effects".into(),
-        exists: true,
-        hash: format!("{:x}", hash.finalize()),
-    }
 }

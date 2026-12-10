@@ -21,9 +21,8 @@ use super::common::{
 use super::transcript::{
     finish_turn_rows, format_raw_transcript, format_transcript_digest_with, gather_single_event,
     gather_turn_rows, get_nth_run_id, grep_transcript_content, load_job_events_ordered,
-    load_job_events_with_mode, parse_raw_transcript_format, render_single_event,
-    transcript_from_rows, DigestCoordinate, DigestMeta, EventRow, RawTranscriptFormat,
-    FIRST_JOB_SESSION,
+    parse_raw_transcript_format, render_single_event, transcript_from_rows, DigestCoordinate,
+    DigestMeta, EventRow, RawTranscriptFormat, FIRST_JOB_SESSION,
 };
 use cairn_core::internal::mcp::handlers::search::{GrepPayload, GrepWindow};
 use cairn_core::internal::resource_support::query::find_query_value;
@@ -487,29 +486,22 @@ fn activity_preview(text: &str) -> String {
 /// rows. Archived assistant events store their body at git coordinates, not in
 /// `data`, so they are excluded rather than reconstructed — a summary read must
 /// stay cheap, and a completed/archived node has its artifact to read instead.
-/// After an operator replaced a message, only runs launched since the newest
-/// replacement are quoted, so an abandoned answer never becomes the preview.
 async fn latest_assistant_preview(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
 ) -> Option<String> {
-    let current =
-        cairn_db::storage::message_replacements::run_after_installed_replacements_sql("r", "?1");
     let mut rows = conn
         .query(
-            &format!(
-                "
+            "
             SELECT e.data
             FROM events e
             JOIN runs r ON e.run_id = r.id
             WHERE r.job_id = ?1
               AND e.event_type = 'assistant'
               AND (e.storage_mode IS NULL OR e.storage_mode = 'full')
-              AND {current}
             ORDER BY e.created_at DESC, e.rowid DESC
             LIMIT 30
-            "
-            ),
+            ",
             (job_id,),
         )
         .await
@@ -691,57 +683,6 @@ fn format_job_todos(
     output
 }
 
-/// A known thread's unstarted session is an empty collection state, not a
-/// failed lookup. Determine it from the owner and optional session, never from
-/// the resolver's diagnostic text, and never mint a job while reading.
-async fn dormant_thread_collection(
-    db: &LocalDb,
-    project_key: &str,
-    number: i32,
-    exec_seq: i32,
-    node_name: &str,
-    task_name: Option<&str>,
-) -> Result<Option<String>, String> {
-    if task_name.is_some()
-        || !matches!(
-            cairn_uri::NodeAddress::new(number, exec_seq, node_name),
-            cairn_uri::NodeAddress::Thread { .. }
-        )
-    {
-        return Ok(None);
-    }
-    let cairn_uri::NodeAddress::Thread { home } =
-        cairn_uri::NodeAddress::new(number, exec_seq, node_name)
-    else {
-        return Ok(None);
-    };
-    if cairn_core::threads::thread_id_by_home(db, project_key, &home)
-        .await
-        .map_err(|error| error.to_string())?
-        .is_none()
-    {
-        return Ok(None);
-    }
-    let session = cairn_core::jobs::queries::job_id_for_node_coordinate(
-        db,
-        project_key,
-        number,
-        exec_seq,
-        node_name,
-        None,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    Ok(session.is_none().then(|| {
-        cairn_core::internal::resource_support::node_owner::node_job_not_found_message(
-            project_key,
-            number,
-            exec_seq,
-            node_name,
-        )
-    }))
-}
-
 pub(super) async fn read_job_todos(
     db: &LocalDb,
     project_key: &str,
@@ -749,13 +690,7 @@ pub(super) async fn read_job_todos(
     exec_seq: i32,
     node_name: &str,
     task_name: Option<&str>,
-) -> Result<String, String> {
-    if let Some(body) =
-        dormant_thread_collection(db, project_key, number, exec_seq, node_name, task_name).await?
-    {
-        return Ok(body);
-    }
-
+) -> String {
     let job_id = match resolve_node_or_task_job_id_for_read(
         db,
         project_key,
@@ -767,22 +702,15 @@ pub(super) async fn read_job_todos(
     .await
     {
         Ok(job_id) => job_id,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
 
     let todos = match cairn_core::todos::get_todos_for_job(db, &job_id).await {
         Ok(todos) => todos,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
 
-    Ok(format_job_todos(
-        project_key,
-        number,
-        exec_seq,
-        node_name,
-        task_name,
-        &todos,
-    ))
+    format_job_todos(project_key, number, exec_seq, node_name, task_name, &todos)
 }
 
 pub(super) async fn read_node_wakes(
@@ -791,13 +719,7 @@ pub(super) async fn read_node_wakes(
     number: i32,
     exec_seq: i32,
     node_name: &str,
-) -> Result<String, String> {
-    if let Some(body) =
-        dormant_thread_collection(db, project_key, number, exec_seq, node_name, None).await?
-    {
-        return Ok(body);
-    }
-
+) -> String {
     let job_id = match resolve_node_or_task_job_id_for_read(
         db,
         project_key,
@@ -809,7 +731,7 @@ pub(super) async fn read_node_wakes(
     .await
     {
         Ok(job_id) => job_id,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     render_job_wakes(
         db,
@@ -834,7 +756,7 @@ pub(super) async fn read_node_batches(
     node_name: &str,
     task_name: Option<&str>,
     request_id: Option<&str>,
-) -> Result<String, String> {
+) -> String {
     use cairn_core::internal::mcp::handlers::run::detached;
     let job_id = match resolve_node_or_task_job_id_for_read(
         db,
@@ -847,28 +769,24 @@ pub(super) async fn read_node_batches(
     .await
     {
         Ok(job_id) => job_id,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let label = task_name.unwrap_or(node_name);
     let home = match cairn_core::jobs::queries::home_uri_for_job(db, &job_id).await {
         Ok(Some(home)) => home,
-        Ok(None) => return Err("Could not resolve this job's batch home.".to_string()),
-        Err(error) => return Err(format!("Could not resolve this job's batch home: {error}")),
+        Ok(None) => return "Could not resolve this job's batch home.".to_string(),
+        Err(error) => return format!("Could not resolve this job's batch home: {error}"),
     };
     let now_ms = chrono::Utc::now().timestamp_millis();
     let in_flight = match open_batch_waits(db, &job_id).await {
         Ok(waits) => waits,
-        Err(error) => {
-            return Err(format!(
-                "Could not read this job's in-flight batches: {error}"
-            ))
-        }
+        Err(error) => return format!("Could not read this job's in-flight batches: {error}"),
     };
     if let Some(segment) = request_id {
         use cairn_db::storage::address_numbers::{legacy_adjustment, resolve, Numbered};
         let resolved = match resolve(db, Numbered::RunBatch, Some(&job_id), segment).await {
             Ok(resolved) => resolved,
-            Err(error) => return Err(format!("Could not read run batch {segment}: {error}")),
+            Err(error) => return format!("Could not read run batch {segment}: {error}"),
         };
         // A batch received before the ledger numbered batches is still
         // addressed by its request id.
@@ -886,8 +804,8 @@ pub(super) async fn read_node_batches(
             resolved.is_some(),
             &in_flight,
         )
-        .await?;
-        return Ok(match resolved.filter(|resolved| resolved.legacy) {
+        .await;
+        return match resolved.filter(|resolved| resolved.legacy) {
             Some(resolved) => format!(
                 "{}\n\n{page}",
                 legacy_adjustment(
@@ -896,9 +814,9 @@ pub(super) async fn read_node_batches(
                 )
             ),
             None => page,
-        });
+        };
     }
-    Ok(match detached::for_job(db, &job_id).await {
+    match detached::for_job(db, &job_id).await {
         Ok(batches) if batches.is_empty() && in_flight.is_empty() => format!(
             "# Batches ({label})\n\nNo run batch owned by this job is in flight or has kept running past its call. Tasks' batches live under each task's own `batches` collection.\n"
         ),
@@ -931,8 +849,8 @@ pub(super) async fn read_node_batches(
             out.push_str("\nCancel one in flight with an `action:\"cancel\"` patch on its own `batches/<n>`.\n");
             out
         }
-        Err(error) => return Err(format!("Could not read this job's batches: {error}")),
-    })
+        Err(error) => format!("Could not read this job's batches: {error}"),
+    }
 }
 
 /// One batch's page under its owning job: its lifecycle, and its cancel while
@@ -947,7 +865,7 @@ async fn batch_page(
     (request_id, shown): (&str, &str),
     in_ledger: bool,
     in_flight: &[OpenBatchWait],
-) -> Result<String, String> {
+) -> String {
     use cairn_core::internal::mcp::handlers::run::detached;
     match detached::load(db, request_id).await {
         Ok(Some(batch)) if batch.job_id == job_id => {
@@ -975,17 +893,17 @@ async fn batch_page(
         Ok(None) if in_ledger => {
             render_batch(orch, project_key, home, (request_id, shown), false).await
         }
-        Ok(Some(batch)) => Err(match cairn_core::jobs::queries::home_uri_for_job(db, &batch.job_id).await {
+        Ok(Some(batch)) => match cairn_core::jobs::queries::home_uri_for_job(db, &batch.job_id).await {
             Ok(Some(owner)) => format!(
                 "Run batch {shown} belongs to a different job. Read `{owner}/batches/{}`. This collection lists only batches owned by `{home}`, not its tasks.",
                 detached::batch_segment(batch.number, &batch.request_id)
             ),
             _ => format!("Run batch {shown} exists but belongs to a different job, not `{home}`."),
-        }),
-        Ok(None) => Err(format!(
+        },
+        Ok(None) => format!(
             "No run batch {shown} was found. This collection lists only batches owned by `{home}`, not its tasks."
-        )),
-        Err(error) => Err(format!("Could not read run batch {shown}: {error}")),
+        ),
+        Err(error) => format!("Could not read run batch {shown}: {error}"),
     }
 }
 
@@ -1037,12 +955,12 @@ async fn render_batch(
     home: &str,
     (request_id, shown): (&str, &str),
     cancellable: bool,
-) -> Result<String, String> {
-    let mut out = super::request_lifecycle::read_request(orch, project, request_id, false).await?;
+) -> String {
+    let mut out = super::request_lifecycle::read_request(orch, project, request_id, false).await;
     if cancellable {
         out.push_str(&cancel_line(home, shown));
     }
-    Ok(out)
+    out
 }
 
 /// Deliveries owed to this node's recipient that have waited past their bound:
@@ -1117,18 +1035,13 @@ async fn render_held_receipts(db: &LocalDb, job_id: &str) -> String {
     out
 }
 
-pub(super) async fn render_job_wakes(
-    db: &LocalDb,
-    label: &str,
-    uri: &str,
-    job_id: &str,
-) -> Result<String, String> {
+pub(super) async fn render_job_wakes(db: &LocalDb, label: &str, uri: &str, job_id: &str) -> String {
     let subscriptions =
         match cairn_core::internal::orchestrator::wakes::list_subscriptions_for_job(db, job_id)
             .await
         {
             Ok(subscriptions) => subscriptions,
-            Err(error) => return Err(error),
+            Err(error) => return error,
         };
     let pending = match cairn_core::internal::orchestrator::wakes::peek_pending_suppressed_for_job(
         db, job_id,
@@ -1136,17 +1049,19 @@ pub(super) async fn render_job_wakes(
     .await
     {
         Ok(pending) => pending,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     // The child issues this node coordinates carry no subscription row: their
     // attention is routed by deriving the parent issue's current driver at wake
     // time (CAIRN-3293), so this section is the only place the watch is visible.
     let coordinated =
-        match cairn_core::internal::orchestrator::wakes::coordinated_children_for_job(db, job_id)
-            .await
+        match cairn_core::internal::orchestrator::wakes::coordinated_child_issue_uris_for_job(
+            db, job_id,
+        )
+        .await
         {
             Ok(coordinated) => coordinated,
-            Err(error) => return Err(error),
+            Err(error) => return error,
         };
     let mut out = format!("# Wakes — {label}\n\n`{uri}`\n\n");
     out.push_str(&render_held_receipts(db, job_id).await);
@@ -1190,7 +1105,7 @@ pub(super) async fn render_job_wakes(
                 out.push('\n');
             }
             Ok(_) => {}
-            Err(error) => return Err(error),
+            Err(error) => return error,
         }
         match cairn_core::internal::orchestrator::wakes::measures::list_wake_measures(
             db, &thread_id,
@@ -1222,19 +1137,13 @@ pub(super) async fn render_job_wakes(
                         .unwrap_or_default();
                     out.push_str(&format!(
                         "- `{}` {} {when} source={}{issue} reason={} sql=`{}`\n",
-                        measure.id,
-                        cairn_core::internal::orchestrator::wakes::measures::describe_measure_state(
-                            &measure
-                        ),
-                        measure.source,
-                        measure.reason,
-                        sql
+                        measure.id, measure.state, measure.source, measure.reason, sql
                     ));
                 }
                 out.push('\n');
             }
             Ok(_) => {}
-            Err(error) => return Err(error),
+            Err(error) => return error,
         }
         match cairn_core::internal::orchestrator::wakes::conditions::list_wake_conditions(
             db, &thread_id,
@@ -1265,7 +1174,7 @@ pub(super) async fn render_job_wakes(
                 out.push('\n');
             }
             Ok(_) => {}
-            Err(error) => return Err(error),
+            Err(error) => return error,
         }
     }
     if subscriptions.is_empty() {
@@ -1296,6 +1205,14 @@ pub(super) async fn render_job_wakes(
             ));
         }
     }
+    if !coordinated.is_empty() {
+        out.push_str(
+            "\n## Coordinated child issues\n\nYou drive these children's parent issue, so their question, permission, review, resolved, and message facts wake you. Derived from the parent edge — no subscription needed, and it moves to the next coordinator execution on its own.\n\n",
+        );
+        for child_uri in &coordinated {
+            out.push_str(&format!("- `{child_uri}`\n"));
+        }
+    }
     out.push_str("\n## Pending digest\n\n");
     if pending.is_empty() {
         out.push_str("No suppressed wakes pending delivery.\n");
@@ -1305,51 +1222,7 @@ pub(super) async fn render_job_wakes(
         );
         out.push('\n');
     }
-    out.push_str("\n## Mutations\n\n- append `{subscribe:{kind,ref?,factKinds?}}`\n- append `{schedule:{every:\"6h\",reason:\"…\"}}` (thread homes only)\n- append `{condition:{sql:\"SELECT …\",reason:\"…\",once?:true}}` (thread homes only; evaluated after committed `cairn:~/db` writes)\n- append `{measure:{in:\"14d\" | at:\"2026-12-18T17:00:00-08:00\", sql:\"SELECT …\", source:\"cairn://db\" | \"cairn:@/search\", reason:\"…\", issue?:\"cairn://p/<project>/<n>\"}}` (thread homes only) — one-shot, for a question that is not a single number (when a capability's effect is one number, file a success criterion on its issue instead: `success:[{metric, comparison, threshold, within}]`): the SQL is validated now (a query naming a table or column that the merged `issue` adds, before the running build contains it, is accepted pending and validated at the first boot that does, waking you once if it still fails), run at the due time as your own read, and delivered to you with its rows or error (and as a comment on `issue`); the way to schedule an adoption check on a change; cancel with delete `{unsubscribe:{kind:\"measure\",ref:ID}}`\n- append `{subscribe:{kind:\"terminal\", ref:\"cairn:~/terminal/<slug>\", on:\"exit\"}}` — end your turn and resume when the terminal exits (fires immediately if it already exited)\n- append `{subscribe:{kind:\"terminal\", ref:\"cairn:~/terminal/<slug>\", on:\"output\", phrase:\"ready\"}}` — resume when a literal phrase appears in the running terminal's output (case-sensitive, one-shot; also wakes if the terminal exits first; survives terminal restarts)\n- append `{subscribe:{kind:\"rebuild\", contains:\"<40-hex commit> | cairn://p/<project>/<issue>\"}}` — one-shot: resume when the runner boots with a build whose source commit contains the target by store ancestry (an issue resolves to its merge commit, waiting for it to merge); fires at once if the current boot already contains it; a build with no recorded source commit never satisfies it\n- append `{mute:{kind,ref?,factKinds?}, until?:{kind,ref?}}`\n- append `{mute:{kind:\"checks\",ref?}}` — mute this node's checks by default, or the referenced node's checks; verdicts become passive ride-alongs rather than being discarded\n- patch `{unmute:{kind,ref?}}` (including `kind:\"checks\"`)\n- delete `{unsubscribe:{kind,ref?}}` (including `kind:\"checks\"` — cancel a pending checks wake or remove a checks mute; this node's checks by default)\n");
-    // Last on the page: the only section whose length grows with the home's
-    // history, so nothing an agent acts on can sit below it.
-    out.push_str(&render_coordinated_children(&coordinated));
-    Ok(out)
-}
-
-fn render_coordinated_children(
-    coordinated: &cairn_attention::wakes::CoordinatedChildren,
-) -> String {
-    use cairn_attention::wakes::ChildParent;
-    let Some(parent) = coordinated.parent.as_ref() else {
-        return String::new();
-    };
-    if coordinated.open.is_empty() && coordinated.resolved == 0 {
-        return String::new();
-    }
-    let lead = match parent {
-        ChildParent::Thread(_) => "This thread parents these children, so their question, permission, review, resolved, and message facts wake it. Derived from the parent edge — no subscription needed.",
-        ChildParent::Issue(_) => "You drive these children's parent issue, so their question, permission, review, resolved, and message facts wake you. Derived from the parent edge — no subscription needed, and it moves to the next coordinator execution on its own.",
-    };
-    let mut out = format!("\n## Coordinated child issues\n\n{lead}\n\n");
-    if coordinated.open.is_empty() {
-        out.push_str("No unresolved children.\n");
-    }
-    for child in &coordinated.open {
-        out.push_str(&format!("- `{}` {}\n", child.uri, child.status));
-    }
-    if coordinated.resolved > 0 {
-        let count = coordinated.resolved;
-        let noun = if count == 1 {
-            "child is"
-        } else {
-            "children are"
-        };
-        // A thread's root lists only live children by default; its resolved
-        // ones are behind the `children` key.
-        let all_of_them = match parent {
-            ChildParent::Thread(uri) => format!("`{uri}?children=resolved`"),
-            ChildParent::Issue(uri) => format!("`{uri}` (its children list)"),
-        };
-        out.push_str(&format!(
-            "\n{count} resolved {noun} not listed; they no longer wake you. All of them: {all_of_them}\n"
-        ));
-    }
+    out.push_str("\n## Mutations\n\n- append `{subscribe:{kind,ref?,factKinds?}}`\n- append `{schedule:{every:\"6h\",reason:\"…\"}}` (thread homes only)\n- append `{condition:{sql:\"SELECT …\",reason:\"…\",once?:true}}` (thread homes only; evaluated after committed `cairn:~/db` writes)\n- append `{measure:{in:\"14d\" | at:\"2026-12-18T17:00:00-08:00\", sql:\"SELECT …\", source:\"cairn://db\" | \"cairn:@/search\", reason:\"…\", issue?:\"cairn://p/<project>/<n>\"}}` (thread homes only) — one-shot: the SQL is validated now, run at the due time as your own read, and delivered to you with its rows or error (and as a comment on `issue`); the way to schedule an adoption check on a change; cancel with delete `{unsubscribe:{kind:\"measure\",ref:ID}}`\n- append `{subscribe:{kind:\"terminal\", ref:\"cairn:~/terminal/<slug>\", on:\"exit\"}}` — end your turn and resume when the terminal exits (fires immediately if it already exited)\n- append `{subscribe:{kind:\"terminal\", ref:\"cairn:~/terminal/<slug>\", on:\"output\", phrase:\"ready\"}}` — resume when a literal phrase appears in the running terminal's output (case-sensitive, one-shot; also wakes if the terminal exits first; survives terminal restarts)\n- append `{subscribe:{kind:\"rebuild\", contains:\"<40-hex commit> | cairn://p/<project>/<issue>\"}}` — one-shot: resume when the runner boots with a build whose source commit contains the target by store ancestry (an issue resolves to its merge commit, waiting for it to merge); fires at once if the current boot already contains it; a build with no recorded source commit never satisfies it\n- append `{mute:{kind,ref?,factKinds?}, until?:{kind,ref?}}`\n- append `{mute:{kind:\"checks\",ref?}}` — mute this node's checks by default, or the referenced node's checks; verdicts become passive ride-alongs rather than being discarded\n- patch `{unmute:{kind,ref?}}` (including `kind:\"checks\"`)\n- delete `{unsubscribe:{kind,ref?}}` (including `kind:\"checks\"` — cancel a pending checks wake or remove a checks mute; this node's checks by default)\n");
     out
 }
 
@@ -1364,18 +1237,18 @@ pub(super) async fn read_node_checks(
     number: i32,
     exec_seq: i32,
     node_name: &str,
-) -> Result<String, String> {
+) -> String {
     let job = match load_node_job(&orch.db.local, project_key, number, exec_seq, node_name).await {
         Ok(job) => job,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let uri = build_node_checks_uri(project_key, number, exec_seq, node_name);
     let mut out = format!("# Checks \u{2014} {node_name}\n\n`{uri}`\n");
-    if let cairn_uri::NodeAddress::Thread { home } =
+    if let cairn_uri::NodeAddress::Thread { name } =
         cairn_uri::NodeAddress::new(number, exec_seq, node_name)
     {
-        out.push_str(&thread_checks_body(orch, project_key, &home.path(), &job.id).await);
-        return Ok(out);
+        out.push_str(&thread_checks_body(orch, project_key, name, &job.id).await);
+        return out;
     }
     match cairn_core::internal::execution::checks_turn_end::render_turn_end_checks_section(
         orch,
@@ -1401,7 +1274,7 @@ pub(super) async fn read_node_checks(
     {
         out.push_str(&requested);
     }
-    Ok(out)
+    out
 }
 
 /// A thread session's checks: only the requests it filed. A thread has no
@@ -1439,7 +1312,7 @@ pub(super) async fn read_task_checks(
     exec_seq: i32,
     node_name: &str,
     task_name: &str,
-) -> Result<String, String> {
+) -> String {
     let (_parent_job, task_job) = match load_task_job(
         &orch.db.local,
         project_key,
@@ -1451,7 +1324,7 @@ pub(super) async fn read_task_checks(
     .await
     {
         Ok(resolved) => resolved,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let uri = build_task_checks_uri(project_key, number, exec_seq, node_name, task_name);
     let mut out = format!("# Checks — {task_name}\n\n{uri}\n");
@@ -1480,7 +1353,7 @@ pub(super) async fn read_task_checks(
     {
         out.push_str(&requested);
     }
-    Ok(out)
+    out
 }
 
 /// Render a node's ephemeral calls (CAIRN-2481): the caller's child jobs that
@@ -1493,7 +1366,7 @@ pub(super) async fn read_node_calls(
     exec_seq: i32,
     node_name: &str,
     live_resolvers: &HashSet<String>,
-) -> Result<String, String> {
+) -> String {
     let read = read_node_rows(db, project_key, number, exec_seq, node_name, |conn, job| {
         Box::pin(async move {
             let mut calls: Vec<CallListItem> = Vec::new();
@@ -1533,7 +1406,7 @@ pub(super) async fn read_node_calls(
     });
     let calls = match read.await {
         Ok((_, calls)) => calls,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
 
     let mut output = format!("# Calls — {}\n\n", node_name);
@@ -1572,7 +1445,7 @@ pub(super) async fn read_node_calls(
         }
         output.push('\n');
     }
-    Ok(output)
+    output
 }
 
 struct CallListItem {
@@ -1602,13 +1475,7 @@ pub(super) async fn read_node_tasks(
     node_name: &str,
     task_name: Option<&str>,
     live_resolvers: &HashSet<String>,
-) -> Result<String, String> {
-    if let Some(body) =
-        dormant_thread_collection(db, project_key, number, exec_seq, node_name, task_name).await?
-    {
-        return Ok(body);
-    }
-
+) -> String {
     let read = match task_name {
         None => read_node_rows(db, project_key, number, exec_seq, node_name, |conn, job| {
             list_delegated_tasks(conn, &job.id)
@@ -1629,7 +1496,7 @@ pub(super) async fn read_node_tasks(
     };
     let tasks = match read {
         Ok(tasks) => tasks,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let child_path = |segment: &str| match task_name {
         Some(owner) => cairn_uri::join_task_path(owner, segment),
@@ -1697,7 +1564,7 @@ pub(super) async fn read_node_tasks(
         }
         output.push('\n');
     }
-    Ok(output)
+    output
 }
 
 /// The delegated children of `owner_job_id`, in spawn order.
@@ -2175,17 +2042,17 @@ pub(super) async fn read_questions(
     node_name: &str,
     task_name: Option<&str>,
     params: &[QueryParam],
-) -> Result<String, String> {
+) -> String {
     let state = match question_state_filter(params) {
         Ok(state) => state,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let mut questions =
         match load_addressed_questions(db, project_key, number, exec_seq, node_name, task_name)
             .await
         {
             Ok(questions) => questions,
-            Err(error) => return Err(error),
+            Err(error) => return error,
         };
     let total = questions.len();
     questions.retain(|question| {
@@ -2249,7 +2116,7 @@ pub(super) async fn read_questions(
         }
         output.push('\n');
     }
-    Ok(output)
+    output
 }
 
 pub(super) async fn read_question(
@@ -2260,20 +2127,20 @@ pub(super) async fn read_question(
     node_name: &str,
     task_name: Option<&str>,
     segment: &str,
-) -> Result<String, String> {
+) -> String {
     let questions =
         match load_addressed_questions(db, project_key, number, exec_seq, node_name, task_name)
             .await
         {
             Ok(questions) => questions,
-            Err(error) => return Err(error),
+            Err(error) => return error,
         };
     let asker = asker_label(node_name, task_name);
     let Some(question) = questions.into_iter().find(|q| q.segment == segment) else {
-        return Err(format!(
+        return format!(
             "Question '{}' not found for '{}' in issue {}/{}",
             segment, asker, project_key, number
-        ));
+        );
     };
     let now = chrono::Utc::now().timestamp();
 
@@ -2378,7 +2245,7 @@ pub(super) async fn read_question(
         output.push_str(&format!("## Resume\n\n{line}\n\n"));
     }
 
-    Ok(output)
+    output
 }
 
 /// Block until a question is resolved or withdrawn, then return where it
@@ -2401,7 +2268,7 @@ pub(super) async fn wait_for_question(
     task_name: Option<&str>,
     segment: &str,
     reader_run_id: Option<&str>,
-) -> Result<String, String> {
+) -> String {
     // Resolutions are broadcast; a withdrawal is not, so the wait also re-reads
     // on a short tick.
     const TICK: std::time::Duration = std::time::Duration::from_secs(5);
@@ -2412,22 +2279,28 @@ pub(super) async fn wait_for_question(
             load_addressed_questions(db, project_key, number, exec_seq, node_name, task_name);
         let question = match read.await {
             Ok(questions) => questions.into_iter().find(|q| q.segment == segment),
-            Err(error) => return Err(error),
+            Err(error) => {
+                return serde_json::json!({ "state": "error", "error": error }).to_string()
+            }
         };
         let Some(question) = question else {
-            return Err(format!(
-                "question {segment} not found for {}",
-                asker_label(node_name, task_name)
-            ));
+            return serde_json::json!({
+                "state": "error",
+                "error": format!(
+                    "question {segment} not found for {}",
+                    asker_label(node_name, task_name)
+                ),
+            })
+            .to_string();
         };
         match question.state() {
             "open" | "lapsed" => {}
             "withdrawn" => {
-                return Ok(serde_json::json!({
+                return serde_json::json!({
                     "state": "withdrawn",
                     "cause": question.withdrawn.flatten(),
                 })
-                .to_string())
+                .to_string()
             }
             state => {
                 if let Some(run_id) = reader_run_id {
@@ -2444,10 +2317,10 @@ pub(super) async fn wait_for_question(
                 }
                 let questions = question.questions();
                 let Some(stored) = question.stored() else {
-                    return Ok(serde_json::json!({ "state": state, "text": "" }).to_string());
+                    return serde_json::json!({ "state": state, "text": "" }).to_string();
                 };
                 let text = stored.render(&questions);
-                return Ok(match stored {
+                return match stored {
                     cairn_core::models::question::StoredAnswer::Closed(closure) => {
                         let mut body = serde_json::json!({ "state": state, "text": text });
                         if let Some(note) = closure.note() {
@@ -2466,12 +2339,12 @@ pub(super) async fn wait_for_question(
                         serde_json::json!({ "state": state, "answers": answers, "text": text })
                             .to_string()
                     }
-                });
+                };
             }
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Ok(serde_json::json!({ "state": "pending" }).to_string());
+            return serde_json::json!({ "state": "pending" }).to_string();
         }
         if let Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) =
             tokio::time::timeout(remaining.min(TICK), rx.recv()).await
@@ -2591,13 +2464,13 @@ pub(super) async fn read_node_permissions(
     number: i32,
     exec_seq: i32,
     node_name: &str,
-) -> Result<String, String> {
+) -> String {
     let read = read_node_rows(db, project_key, number, exec_seq, node_name, |conn, job| {
         Box::pin(async move { load_node_permissions(conn, &job.id).await })
     });
     let requests = match read.await {
         Ok((_, requests)) => requests,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
 
     let mut output = format!("# Permissions — {}\n\n", node_name);
@@ -2639,7 +2512,7 @@ pub(super) async fn read_node_permissions(
         }
         output.push('\n');
     }
-    Ok(output)
+    output
 }
 
 pub(super) async fn read_node_permission(
@@ -2649,19 +2522,19 @@ pub(super) async fn read_node_permission(
     exec_seq: i32,
     node_name: &str,
     segment: &str,
-) -> Result<String, String> {
+) -> String {
     let read = read_node_rows(db, project_key, number, exec_seq, node_name, |conn, job| {
         Box::pin(async move { load_node_permissions(conn, &job.id).await })
     });
     let requests = match read.await {
         Ok((_, requests)) => requests,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let Some(request) = requests.into_iter().find(|r| r.segment == segment) else {
-        return Err(format!(
+        return format!(
             "Permission '{}' not found for node '{}' in issue {}/{}",
             segment, node_name, project_key, number
-        ));
+        );
     };
 
     let mut output = format!("# Permission {} — {}\n\n", segment, node_name);
@@ -2672,7 +2545,7 @@ pub(super) async fn read_node_permission(
         output.push_str(&format!("## Resume\n\n{line}\n\n"));
     }
 
-    Ok(output)
+    output
 }
 
 /// A permission's status as a reader should see it: a withdrawn request says
@@ -2714,7 +2587,7 @@ pub(super) async fn read_task_permissions(
     exec_seq: i32,
     node_name: &str,
     task_name: &str,
-) -> Result<String, String> {
+) -> String {
     let read = read_task_rows(
         db,
         project_key,
@@ -2728,7 +2601,7 @@ pub(super) async fn read_task_permissions(
     );
     let requests = match read.await {
         Ok((_, _, requests)) => requests,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
 
     let mut output = format!("# Permissions — {}/{}\n\n", node_name, task_name);
@@ -2768,7 +2641,7 @@ pub(super) async fn read_task_permissions(
         }
         output.push('\n');
     }
-    Ok(output)
+    output
 }
 
 pub(super) async fn read_task_permission(
@@ -2779,7 +2652,7 @@ pub(super) async fn read_task_permission(
     node_name: &str,
     task_name: &str,
     segment: &str,
-) -> Result<String, String> {
+) -> String {
     let read = read_task_rows(
         db,
         project_key,
@@ -2793,13 +2666,13 @@ pub(super) async fn read_task_permission(
     );
     let requests = match read.await {
         Ok((_, _, requests)) => requests,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let Some(request) = requests.into_iter().find(|r| r.segment == segment) else {
-        return Err(format!(
+        return format!(
             "Permission '{}' not found for task '{}' in node '{}' of issue {}/{}",
             segment, task_name, node_name, project_key, number
-        ));
+        );
     };
 
     let mut output = format!("# Permission {} — {}/{}\n\n", segment, node_name, task_name);
@@ -2810,7 +2683,7 @@ pub(super) async fn read_task_permission(
         output.push_str(&format!("## Resume\n\n{line}\n\n"));
     }
 
-    Ok(output)
+    output
 }
 
 /// Everything a node summary reads from the database, owned, so the network,
@@ -2897,14 +2770,14 @@ pub(super) async fn read_node(
     exec_seq: i32,
     node_name: &str,
     diff_full: bool,
-) -> Result<String, String> {
+) -> String {
     let routed_db = orch.db.for_project(project_key).await;
     let db = &*routed_db;
     let (key, segment) = (project_key.to_owned(), node_name.to_owned());
     let observer =
         match cairn_core::internal::execution::jobs::liveness::WorkObserver::read(orch).await {
             Ok(observer) => observer,
-            Err(error) => return Err(format!("Failed to read node '{node_name}': {error}")),
+            Err(error) => return format!("Failed to read node '{node_name}': {error}"),
         };
     let archived = cairn_core::internal::storage::events::history::archived_run_sql(db, "r.id");
     let read = read_resource(db, move |conn| {
@@ -2960,7 +2833,7 @@ pub(super) async fn read_node(
     } = match read.await {
         Ok(NodeSummaryRows::Job(rows)) => *rows,
         Ok(NodeSummaryRows::Action(action_run)) => {
-            return Ok(render_action_node(
+            return render_action_node(
                 orch,
                 project_key,
                 number,
@@ -2969,15 +2842,15 @@ pub(super) async fn read_node(
                 &action_run,
                 diff_full,
             )
-            .await);
+            .await;
         }
         Ok(NodeSummaryRows::NotFound) => {
-            return Err(format!(
+            return format!(
                 "Node '{}' not found for issue {}/{}",
                 node_name, project_key, number
-            ));
+            );
         }
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
 
     let hold = cairn_core::messages::delivery::describe_hold(db, &job.id).await;
@@ -3249,7 +3122,7 @@ pub(super) async fn read_node(
         }
     }
 
-    Ok(output)
+    output
 }
 
 /// Render an action node (an `action_run`, e.g. a `pr` node) at its bare node
@@ -3385,11 +3258,7 @@ async fn render_pr_publish_history(
             .max_by_key(|attempt| (attempt.cycle, attempt.attempt));
         let last_revision = last.and_then(|attempt| attempt.input_revision.as_deref());
         let count = last.map_or(0, |attempt| attempt.attempt);
-        let forge_retry = cairn_core::pr_data::actions::forge_wait::forge_retry_for(&attempts)
-            .map(|retry| retry.line());
-        let reason = if let Some(line) = forge_retry.as_deref() {
-            line
-        } else if attempts.is_empty() {
+        let reason = if attempts.is_empty() {
             "Automatic retry has no attempt history from before publication journaling. Use action:\"retry\" once to establish a baseline."
         } else if count >= PR_PUBLISH_MAX_ATTEMPTS {
             "The automatic retry limit has been reached."
@@ -3601,14 +3470,14 @@ pub(super) async fn read_node_chat(
     exec_seq: i32,
     node_name: &str,
     params: &[QueryParam],
-) -> Result<String, String> {
+) -> String {
     let opts = match chat_digest_options("node chat", params) {
         Ok(opts) => opts,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let chat = match load_node_chat(db, project_key, number, exec_seq, node_name).await {
         Ok(chat) => chat,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let meta = DigestMeta {
         label: node_name,
@@ -3616,14 +3485,14 @@ pub(super) async fn read_node_chat(
         coordinate: DigestCoordinate::Issue { number, exec_seq },
         status: &chat.status,
     };
-    Ok(format_transcript_digest_with(
+    format_transcript_digest_with(
         &chat.rows,
         &chat.base_uri,
         &meta,
         &chat.turn_sequences,
         cairn_core::internal::clock::host(),
         &opts,
-    ))
+    )
 }
 
 /// `grep` on a node's `/chat`: matches over the transcript's full content (see
@@ -3706,14 +3575,14 @@ pub(super) async fn read_node_chat_raw(
     exec_seq: i32,
     node_name: &str,
     params: &[QueryParam],
-) -> Result<String, String> {
+) -> String {
     let format = match parse_raw_transcript_format(params) {
         Ok(format) => format,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let job = match load_node_job(db, project_key, number, exec_seq, node_name).await {
         Ok(job) => job,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
 
     render_job_chat_raw(db, &job.id, format).await
@@ -3724,25 +3593,19 @@ pub(super) async fn render_job_chat_raw(
     db: &LocalDb,
     job_id: &str,
     format: RawTranscriptFormat,
-) -> Result<String, String> {
-    let event_rows = match load_job_events_with_mode(
-        db,
-        job_id,
-        cairn_core::transcripts::history::HistoryMode::Audit,
-    )
-    .await
-    {
+) -> String {
+    let event_rows = match load_job_events_ordered(db, job_id).await {
         Ok(rows) => rows,
-        Err(error) => return Err(format!("Failed to read this node's transcript: {error}")),
+        Err(error) => return format!("Failed to read this node's transcript: {error}"),
     };
     if event_rows.is_empty() {
-        return Ok(match format {
+        return match format {
             RawTranscriptFormat::Markdown => "No runs found for this node.".to_string(),
             RawTranscriptFormat::Json => String::new(),
-        });
+        };
     }
 
-    Ok(format_raw_transcript(&event_rows, format))
+    format_raw_transcript(&event_rows, format)
 }
 
 /// Read a turn-scoped transcript slice.
@@ -3758,16 +3621,16 @@ pub(super) async fn read_node_chat_turn(
     exec_seq: i32,
     node_name: &str,
     turn_seq: i32,
-) -> Result<String, String> {
+) -> String {
     match load_node_chat_turn(db, project_key, number, exec_seq, node_name, turn_seq).await {
         // The full transcript projection: a focused turn slice is not truncated.
-        Ok(rows) => Ok(cairn_core::transcripts::format_transcript_full(
+        Ok(rows) => cairn_core::transcripts::format_transcript_full(
             &rows
                 .iter()
                 .map(EventRow::to_transcript_row)
                 .collect::<Vec<_>>(),
-        )),
-        Err(error) => Err(error),
+        ),
+        Err(error) => error,
     }
 }
 
@@ -3812,14 +3675,13 @@ pub(super) async fn load_node_chat_turn(
         move |conn, job| {
             Box::pin(async move {
                 let turn_id = job_turn_id(conn, &job.id, &label, turn_seq).await?;
-                let gathered = gather_turn_rows(conn, &job.id, &turn_id, hot_only).await?;
-                Ok::<_, String>((turn_id, gathered))
+                let hot = gather_turn_rows(conn, &turn_id, hot_only).await?;
+                Ok::<_, String>((turn_id, hot))
             })
         },
     );
-    let (job, turn) = read.await?;
-    let (turn_id, gathered) = turn?;
-    let event_rows = finish_turn_rows(db, &job.id, &turn_id, gathered).await?;
+    let (turn_id, hot) = read.await?.1?;
+    let event_rows = finish_turn_rows(db, &turn_id, hot).await?;
 
     if event_rows.is_empty() {
         return Err(format!(
@@ -4165,7 +4027,7 @@ fn render_gated_artifact_actions(
     let facts =
         cairn_core::internal::execution::gates::ask_conditions::deferrable_facts().join(", ");
     format!(
-        "{body}\n\n## actions\n- [confirm]({artifact_uri}): patch with confirmed:true to approve the version you last read and advance the DAG, or add version:N to name it; if the artifact has moved on, nothing is confirmed and the reply shows what changed. e.g. write({{changes:[{{target:\"{artifact_uri}\",mode:\"patch\",payload:{{confirmed:true}}}}]}})\n- [defer]({artifact_uri}): patch with defer:{{until:[...]}} to set it aside until a cause comes true, in the `after:` gate vocabulary ({facts}); you are woken once when every clause holds or one can never hold, and deferring again replaces the last deferral. e.g. write({{changes:[{{target:\"{artifact_uri}\",mode:\"patch\",payload:{{defer:{{until:[{{fact:\"issue_resolution\",issue:\"cairn://p/PROJECT/N\",resolution:\"merged\"}}]}}}}}}]}})\n- [continue]({messages_uri}): append a message to the producing node; it resumes with your feedback and revises (re-blocking on a new version). e.g. write({{changes:[{{target:\"{messages_uri}\",mode:\"append\",payload:{{content:\"...\"}}}}]}})"
+        "{body}\n\n## actions\n- [confirm]({artifact_uri}): patch with confirmed:true to approve this gated artifact and advance the DAG. e.g. write({{changes:[{{target:\"{artifact_uri}\",mode:\"patch\",payload:{{confirmed:true}}}}]}})\n- [defer]({artifact_uri}): patch with defer:{{until:[...]}} to set it aside until a cause comes true, in the `after:` gate vocabulary ({facts}); you are woken once when every clause holds or one can never hold, and deferring again replaces the last deferral. e.g. write({{changes:[{{target:\"{artifact_uri}\",mode:\"patch\",payload:{{defer:{{until:[{{fact:\"issue_resolution\",issue:\"cairn://p/PROJECT/N\",resolution:\"merged\"}}]}}}}}}]}})\n- [continue]({messages_uri}): append a message to the producing node; it resumes with your feedback and revises (re-blocking on a new version). e.g. write({{changes:[{{target:\"{messages_uri}\",mode:\"append\",payload:{{content:\"...\"}}}}]}})"
     )
 }
 
@@ -4176,17 +4038,13 @@ pub(super) struct ArtifactCoordinates<'a> {
     pub node_name: &'a str,
 }
 
-/// `reader` is the agent run reading, whose read of the artifact's version is
-/// recorded (`artifact_reads`) so a later confirmation applies to the version
-/// it read.
 pub(super) async fn read_node_artifact(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     coordinates: ArtifactCoordinates<'_>,
     artifact_name: Option<&str>,
     format: ArtifactFormat,
     diff_full: bool,
-    reader: Option<&str>,
-) -> Result<String, String> {
+) -> String {
     let ArtifactCoordinates {
         project_key,
         number,
@@ -4221,7 +4079,7 @@ pub(super) async fn read_node_artifact(
     );
     let (job, (artifact, written)) = match read.await {
         Ok(read) => read,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     // A thread keeps no artifacts. Its session's addresses still resolve, to
     // the refusal that says where its record lives and then, as history, the
@@ -4234,26 +4092,13 @@ pub(super) async fn read_node_artifact(
         )
     {
         let refusal = cairn_core::threads::thread_artifact_refusal(artifact_name);
-        return Ok(match &artifact {
+        return match &artifact {
             Some(a) => format!(
                 "{refusal}\n\n## History: the last version stored here (read-only)\n\n{}",
                 render_artifact_markdown(&a.data)
             ),
             None => refusal,
-        });
-    }
-    if let (Some(run_id), Some(shown)) = (reader, artifact.as_ref()) {
-        if let Err(error) = cairn_core::internal::execution::artifact_reads::record_read(
-            orch,
-            run_id,
-            &job.id,
-            shown.output_name.as_deref(),
-            shown.version,
-        )
-        .await
-        {
-            log::debug!("artifact read not recorded for run {run_id}: {error}");
-        }
+        };
     }
     let body = match &artifact {
         Some(a) if format == ArtifactFormat::Json => a.data.clone(),
@@ -4277,7 +4122,7 @@ pub(super) async fn read_node_artifact(
     };
 
     if format == ArtifactFormat::Json {
-        return Ok(body);
+        return body;
     }
 
     // Address the artifact at its canonical, schema-named URI (e.g. `/plan`,
@@ -4314,15 +4159,6 @@ pub(super) async fn read_node_artifact(
         Some(state) => with_review_line(&body, &state.line()),
         None => body,
     };
-    // A create-pr version saved while GitHub could not be reached says that
-    // the pull request does not show it yet, and since when.
-    if resolved_name == Some("create-pr") {
-        if let Some(line) =
-            cairn_core::pr_data::actions::forge_wait::prose_hold_line(orch, &job.id).await
-        {
-            output = with_review_line(&output, &line);
-        }
-    }
 
     // If this artifact's job owns a PR (merge_requests row), append the live PR
     // section: body/state/review/mergeable/CI + per-file stats, plus a
@@ -4348,7 +4184,7 @@ pub(super) async fn read_node_artifact(
         output.push_str(&section);
     }
 
-    Ok(output)
+    output
 }
 
 /// Read a sub-agent task job's base summary — the task analogue of `read_node`.
@@ -4365,7 +4201,7 @@ pub(super) async fn read_task(
     exec_seq: i32,
     node_name: &str,
     task_name: &str,
-) -> Result<String, String> {
+) -> String {
     let observer = observer.clone();
     let read = read_task_rows(
         db,
@@ -4403,7 +4239,10 @@ pub(super) async fn read_task(
             })
         },
     );
-    let (_, task_job, (parent_segment, artifact, work, failure_reason)) = read.await?;
+    let (_, task_job, (parent_segment, artifact, work, failure_reason)) = match read.await {
+        Ok(read) => read,
+        Err(error) => return error,
+    };
 
     let hold = cairn_core::messages::delivery::describe_hold(db, &task_job.id).await;
     let admission_wait = admission_waits.get(&task_job.id);
@@ -4424,16 +4263,6 @@ pub(super) async fn read_task(
     );
     if let Some(reason) = failure_reason {
         output.push_str(&format!("Failure: {reason}\n\n"));
-    }
-    if task_job.status == "cancelled" {
-        if let Some(stop) =
-            cairn_core::internal::execution::delegation::task_stop_record(db, &task_job.id).await
-        {
-            output.push_str(&format!(
-                "Stopped {} before it finished; it did not return a result.\n\n",
-                stop.describe()
-            ));
-        }
     }
     push_placement_default(&mut output, db, &task_job.id).await;
     if let Some(wait) = admission_wait.as_ref() {
@@ -4478,7 +4307,7 @@ pub(super) async fn read_task(
         ));
     }
 
-    Ok(output)
+    output
 }
 
 pub(super) async fn read_task_chat(
@@ -4489,14 +4318,14 @@ pub(super) async fn read_task_chat(
     node_name: &str,
     task_name: &str,
     params: &[QueryParam],
-) -> Result<String, String> {
+) -> String {
     let opts = match chat_digest_options("task chat", params) {
         Ok(opts) => opts,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let chat = match load_task_chat(db, project_key, number, exec_seq, node_name, task_name).await {
         Ok(chat) => chat,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let meta = DigestMeta {
         label: task_name,
@@ -4504,14 +4333,14 @@ pub(super) async fn read_task_chat(
         coordinate: DigestCoordinate::Issue { number, exec_seq },
         status: &chat.status,
     };
-    Ok(format_transcript_digest_with(
+    format_transcript_digest_with(
         &chat.rows,
         &chat.base_uri,
         &meta,
         &chat.turn_sequences,
         cairn_core::internal::clock::host(),
         &opts,
-    ))
+    )
 }
 
 /// `grep` on a task's `/chat`; see [`grep_node_chat`].
@@ -4586,35 +4415,29 @@ pub(super) async fn read_task_chat_raw(
     node_name: &str,
     task_name: &str,
     params: &[QueryParam],
-) -> Result<String, String> {
+) -> String {
     let format = match parse_raw_transcript_format(params) {
         Ok(format) => format,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let (_parent_job, task_job) =
         match load_task_job(db, project_key, number, exec_seq, node_name, task_name).await {
             Ok(resolved) => resolved,
-            Err(error) => return Err(error),
+            Err(error) => return error,
         };
 
-    let event_rows = match load_job_events_with_mode(
-        db,
-        &task_job.id,
-        cairn_core::transcripts::history::HistoryMode::Audit,
-    )
-    .await
-    {
+    let event_rows = match load_job_events_ordered(db, &task_job.id).await {
         Ok(rows) => rows,
-        Err(error) => return Err(format!("Failed to read this task's transcript: {error}")),
+        Err(error) => return format!("Failed to read this task's transcript: {error}"),
     };
     if event_rows.is_empty() {
-        return Ok(match format {
+        return match format {
             RawTranscriptFormat::Markdown => "No runs found for this task.".to_string(),
             RawTranscriptFormat::Json => String::new(),
-        });
+        };
     }
 
-    Ok(format_raw_transcript(&event_rows, format))
+    format_raw_transcript(&event_rows, format)
 }
 
 pub(super) async fn read_task_chat_turn(
@@ -4625,7 +4448,7 @@ pub(super) async fn read_task_chat_turn(
     node_name: &str,
     task_name: &str,
     turn_seq: i32,
-) -> Result<String, String> {
+) -> String {
     match load_task_chat_turn(
         db,
         project_key,
@@ -4637,13 +4460,13 @@ pub(super) async fn read_task_chat_turn(
     )
     .await
     {
-        Ok(rows) => Ok(cairn_core::transcripts::format_transcript_full(
+        Ok(rows) => cairn_core::transcripts::format_transcript_full(
             &rows
                 .iter()
                 .map(EventRow::to_transcript_row)
                 .collect::<Vec<_>>(),
-        )),
-        Err(error) => Err(error),
+        ),
+        Err(error) => error,
     }
 }
 
@@ -4699,17 +4522,15 @@ pub(super) async fn load_task_chat_turn(
         move |conn, _parent_job, task_job| {
             Box::pin(async move {
                 let turn = task_turn_id(conn, &task_job.id, turn_seq).await;
-                let gathered = match &turn {
-                    TaskTurn::Found(id) => gather_turn_rows(conn, &task_job.id, id, hot_only)
-                        .await
-                        .map(Some),
+                let hot = match &turn {
+                    TaskTurn::Found(id) => gather_turn_rows(conn, id, hot_only).await,
                     _ => Ok(None),
                 };
-                (turn, gathered)
+                (turn, hot)
             })
         },
     );
-    let (_, task_job, (turn, gathered)) = read.await?;
+    let (turn, hot) = read.await?.2;
     let turn_id = match turn {
         TaskTurn::Found(turn_id) => turn_id,
         TaskTurn::NoSession => return Err("No session found for this task.".to_string()),
@@ -4727,10 +4548,7 @@ pub(super) async fn load_task_chat_turn(
         }
     };
 
-    let Some(gathered) = gathered? else {
-        return Err("Task turn resolved without its rows".to_string());
-    };
-    let event_rows = finish_turn_rows(db, &task_job.id, &turn_id, gathered).await?;
+    let event_rows = finish_turn_rows(db, &turn_id, hot?).await?;
 
     if event_rows.is_empty() {
         return Err(format!(
@@ -4773,7 +4591,7 @@ pub(super) async fn read_task_artifact(
     task_name: &str,
     artifact_name: Option<&str>,
     format: ArtifactFormat,
-) -> Result<String, String> {
+) -> String {
     let ArtifactCoordinates {
         project_key,
         number,
@@ -4806,9 +4624,9 @@ pub(super) async fn read_task_artifact(
     );
     let (task_job, artifact, written) = match read.await {
         Ok((_, task_job, (artifact, written))) => (task_job, artifact, written),
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
-    Ok(match artifact {
+    match artifact {
         Some(artifact) if format == ArtifactFormat::Json => artifact.data,
         Some(artifact) => render_artifact_markdown(&artifact.data),
         None => {
@@ -4829,7 +4647,7 @@ pub(super) async fn read_task_artifact(
                 &written,
             )
         }
-    })
+    }
 }
 
 /// Sentinel body a `?wait` read returns when the call is still running past the
@@ -4858,7 +4676,7 @@ pub(super) async fn wait_for_task_artifact(
     exec_seq: i32,
     node_name: &str,
     task_name: &str,
-) -> Result<String, String> {
+) -> String {
     // Resolve the call job once in its own short read. The loop below holds no
     // connection: a read pins a snapshot, so re-reading status through one would
     // never observe the call's completion. Each terminal check opens a fresh
@@ -4866,7 +4684,7 @@ pub(super) async fn wait_for_task_artifact(
     let job_id = match load_task_job(db, project_key, number, exec_seq, node_name, task_name).await
     {
         Ok((_parent_job, task_job)) => task_job.id,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
 
     // Subscribe BEFORE the first status read so a completion that fires between
@@ -4876,11 +4694,11 @@ pub(super) async fn wait_for_task_artifact(
 
     loop {
         if let Some(body) = terminal_call_body(db, &job_id).await {
-            return Ok(body);
+            return body;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Ok(CALL_WAIT_PENDING.to_string());
+            return CALL_WAIT_PENDING.to_string();
         }
         match tokio::time::timeout(remaining, rx.recv()).await {
             // A run finished (this call's or another's); re-check our job status.
@@ -4889,7 +4707,7 @@ pub(super) async fn wait_for_task_artifact(
             Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
             // The broadcast closed (host shutting down) or the budget expired.
             Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => {
-                return Ok(CALL_WAIT_PENDING.to_string())
+                return CALL_WAIT_PENDING.to_string()
             }
         }
     }
@@ -4958,7 +4776,7 @@ pub(super) async fn read_node_chat_event(
     node_name: &str,
     run_seq: i32,
     event_seq: i32,
-) -> Result<String, String> {
+) -> String {
     let hot_only =
         cairn_core::internal::storage::events::history::HistoryReader::new(db).is_hot_only();
     let read = read_node_rows(
@@ -4980,13 +4798,8 @@ pub(super) async fn read_node_chat_event(
     );
     let (run_id, hot) = match read.await {
         Ok((_, (Some(run_id), hot))) => (run_id, hot),
-        Ok((_, (None, _))) => {
-            return Err(format!(
-                "Run {} not found for node '{}'",
-                run_seq, node_name
-            ))
-        }
-        Err(error) => return Err(error),
+        Ok((_, (None, _))) => return format!("Run {} not found for node '{}'", run_seq, node_name),
+        Err(error) => return error,
     };
 
     render_single_event(db, &run_id, event_seq, hot).await
@@ -5030,9 +4843,7 @@ mod task_permission_tests {
         let db = test_db().await;
         seed(&db).await;
 
-        let resolved = read_task_permission(&db, "prj", 2, 1, "builder", "review", "perm-1")
-            .await
-            .unwrap();
+        let resolved = read_task_permission(&db, "prj", 2, 1, "builder", "review", "perm-1").await;
         assert!(
             resolved.contains("Permission perm-1") && resolved.contains("cross the fence"),
             "task permission should resolve: {resolved}"
@@ -5054,13 +4865,9 @@ mod task_permission_tests {
         .unwrap();
         let nested = "cairn://p/prj/2/1/builder/task/review/questions/q-1";
 
-        let single = read_question(&db, "prj", 2, 1, "builder", Some("review"), "q-1")
-            .await
-            .unwrap();
+        let single = read_question(&db, "prj", 2, 1, "builder", Some("review"), "q-1").await;
         assert!(single.contains(&format!("URI: {nested}")), "{single}");
-        let list = read_questions(&db, "prj", 2, 1, "builder", Some("review"), &[])
-            .await
-            .unwrap();
+        let list = read_questions(&db, "prj", 2, 1, "builder", Some("review"), &[]).await;
         assert!(list.contains(&format!("[q-1]({nested})")), "{list}");
     }
 
@@ -5077,16 +4884,12 @@ mod task_permission_tests {
         .await
         .unwrap();
 
-        let list = read_task_permissions(&db, "prj", 2, 1, "builder", "review")
-            .await
-            .unwrap();
+        let list = read_task_permissions(&db, "prj", 2, 1, "builder", "review").await;
         assert!(
             list.contains("answered, but the resume was refused: session closed"),
             "{list}"
         );
-        let single = read_task_permission(&db, "prj", 2, 1, "builder", "review", "perm-1")
-            .await
-            .unwrap();
+        let single = read_task_permission(&db, "prj", 2, 1, "builder", "review", "perm-1").await;
         assert!(
             single.contains("## Resume") && single.contains("session closed"),
             "{single}"
@@ -5105,16 +4908,12 @@ mod task_permission_tests {
             db.execute(sql, ()).await.unwrap();
         }
 
-        let list = read_questions(&db, "prj", 2, 1, "builder", None, &[])
-            .await
-            .unwrap();
+        let list = read_questions(&db, "prj", 2, 1, "builder", None, &[]).await;
         assert!(
             list.contains("answered, but the resume was refused: session closed"),
             "{list}"
         );
-        let single = read_question(&db, "prj", 2, 1, "builder", None, "q-1")
-            .await
-            .unwrap();
+        let single = read_question(&db, "prj", 2, 1, "builder", None, "q-1").await;
         assert!(
             single.contains("Status: answered")
                 && single.contains("## Resume")
@@ -5159,95 +4958,11 @@ mod coordinated_child_wakes_tests {
         let db = test_db().await;
         seed(&db).await;
 
-        let rendered = read_node_wakes(&db, "prj", 1, 1, "coordinator")
-            .await
-            .unwrap();
+        let rendered = read_node_wakes(&db, "prj", 1, 1, "coordinator").await;
 
         assert!(
-            rendered.contains("- `cairn://p/prj/2` active"),
-            "the coordinated child must be named with its status: {rendered}"
-        );
-        assert!(
-            rendered.contains("next coordinator execution"),
-            "an issue-parent coordinator keeps the coordinator wording: {rendered}"
-        );
-        assert!(
-            !rendered.contains("resolved children are not listed")
-                && !rendered.contains("resolved child is not listed"),
-            "no resolved children, no count line: {rendered}"
-        );
-    }
-
-    /// Resolved children raise no facts, so they are counted, not listed, and
-    /// the list sits below everything an agent acts on.
-    #[tokio::test]
-    async fn wakes_lists_open_children_with_status_and_counts_resolved_ones() {
-        let db = test_db().await;
-        seed(&db).await;
-        for (id, number, status) in [
-            ("waiting-child", 3, "waiting"),
-            ("merged-child", 4, "merged"),
-            ("closed-child", 5, "closed"),
-            ("done-child", 6, "done"),
-        ] {
-            db.execute(
-                "INSERT INTO issues (id, project_id, number, title, status, parent_issue_id, created_at, updated_at) VALUES (?1,'p',?2,'Child',?3,'parent',2,2)",
-                (id, number, status),
-            )
-            .await
-            .unwrap();
-        }
-
-        let rendered = read_node_wakes(&db, "prj", 1, 1, "coordinator")
-            .await
-            .unwrap();
-
-        assert!(
-            rendered.contains("- `cairn://p/prj/2` active\n"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("- `cairn://p/prj/3` waiting\n"),
-            "{rendered}"
-        );
-        for resolved in ["cairn://p/prj/4", "cairn://p/prj/5", "cairn://p/prj/6"] {
-            assert!(
-                !rendered.contains(resolved),
-                "a resolved child gets no line: {rendered}"
-            );
-        }
-        assert_eq!(
-            rendered.matches("resolved children are not listed").count(),
-            1,
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("3 resolved children are not listed; they no longer wake you. All of them: `cairn://p/prj/1`"),
-            "{rendered}"
-        );
-        let mutations = rendered.find("## Mutations").unwrap();
-        let children = rendered.find("## Coordinated child issues").unwrap();
-        assert!(
-            mutations < children,
-            "the unbounded child list comes after the mutation grammar: {rendered}"
-        );
-    }
-
-    #[tokio::test]
-    async fn wakes_prints_no_child_block_for_a_home_without_children() {
-        let db = test_db().await;
-        seed(&db).await;
-        db.execute("DELETE FROM issues WHERE id = 'child'", ())
-            .await
-            .unwrap();
-
-        let rendered = read_node_wakes(&db, "prj", 1, 1, "coordinator")
-            .await
-            .unwrap();
-
-        assert!(
-            !rendered.contains("## Coordinated child issues"),
-            "{rendered}"
+            rendered.contains("`cairn://p/prj/2`"),
+            "the coordinated child must be named: {rendered}"
         );
     }
 }
@@ -5412,9 +5127,7 @@ mod wait_artifact_tests {
         // the artifact — the exact loss that made fan-out's Blue return `null`.
         let (orch, db) = orch_with_db().await;
         seed_call(&db, "crashed", Some(r#"{"answer":"blue"}"#)).await;
-        let body = wait_for_task_artifact(&orch, &db, "prj", 3, 1, "flow", "c1")
-            .await
-            .unwrap();
+        let body = wait_for_task_artifact(&orch, &db, "prj", 3, 1, "flow", "c1").await;
         assert_eq!(body, r#"{"answer":"blue"}"#);
     }
 
@@ -5424,9 +5137,7 @@ mod wait_artifact_tests {
         // the failure sentinel — the fix only changes the artifact-present case.
         let (orch, db) = orch_with_db().await;
         seed_call(&db, "crashed", None).await;
-        let body = wait_for_task_artifact(&orch, &db, "prj", 3, 1, "flow", "c1")
-            .await
-            .unwrap();
+        let body = wait_for_task_artifact(&orch, &db, "prj", 3, 1, "flow", "c1").await;
         assert_eq!(body, CALL_WAIT_FAILED);
     }
 
@@ -5455,9 +5166,7 @@ mod wait_artifact_tests {
         )
         .await
         .unwrap();
-        let body = wait_for_task_artifact(&orch, &db, "prj", 3, 1, "flow", "c1")
-            .await
-            .unwrap();
+        let body = wait_for_task_artifact(&orch, &db, "prj", 3, 1, "flow", "c1").await;
         assert_eq!(body, CALL_WAIT_FAILED);
     }
 
@@ -5506,9 +5215,7 @@ mod wait_artifact_tests {
         ] {
             db.execute(sql, ()).await.unwrap();
         }
-        let body = wait_for_task_artifact(&orch, &db, "prj", 4, 1, "wf", "c1")
-            .await
-            .unwrap();
+        let body = wait_for_task_artifact(&orch, &db, "prj", 4, 1, "wf", "c1").await;
         assert_eq!(body, r#"{"v":1}"#);
     }
 }
@@ -5536,7 +5243,7 @@ pub(super) async fn read_task_chat_event(
     task_name: &str,
     run_seq: i32,
     event_seq: i32,
-) -> Result<String, String> {
+) -> String {
     let hot_only =
         cairn_core::internal::storage::events::history::HistoryReader::new(db).is_hot_only();
     let read = read_task_rows(
@@ -5560,12 +5267,12 @@ pub(super) async fn read_task_chat_event(
     let (run_id, hot) = match read.await {
         Ok((_, _, (Some(run_id), hot))) => (run_id, hot),
         Ok((_, _, (None, _))) => {
-            return Err(format!(
+            return format!(
                 "Run {} not found for task '{}' in node '{}'",
                 run_seq, task_name, node_name
-            ))
+            )
         }
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
 
     render_single_event(db, &run_id, event_seq, hot).await
@@ -5754,13 +5461,9 @@ mod history_parity_tests {
                 let statements = db.read_statement_count();
                 let before = db.read_checkout_count();
                 let turn = if task {
-                    read_task_chat_turn(&db, "proj", 7, 1, "builder", "review", 1)
-                        .await
-                        .unwrap()
+                    read_task_chat_turn(&db, "proj", 7, 1, "builder", "review", 1).await
                 } else {
-                    read_node_chat_turn(&db, "proj", 7, 1, "builder", 1)
-                        .await
-                        .unwrap()
+                    read_node_chat_turn(&db, "proj", 7, 1, "builder", 1).await
                 };
                 assert!(
                     turn.contains(if task {
@@ -5777,19 +5480,15 @@ mod history_parity_tests {
                 );
                 assert_eq!(
                     db.read_statement_count() - statements,
-                    if task { 9 } else { 8 },
-                    "metadata + session + turn + edit journal + events"
+                    if task { 8 } else { 7 },
+                    "metadata + session + turn + events, unchanged main shape"
                 );
                 let statements = db.read_statement_count();
                 let before = db.read_checkout_count();
                 let detail = if task {
-                    read_task_chat_event(&db, "proj", 7, 1, "builder", "review", 1, 2)
-                        .await
-                        .unwrap()
+                    read_task_chat_event(&db, "proj", 7, 1, "builder", "review", 1, 2).await
                 } else {
-                    read_node_chat_event(&db, "proj", 7, 1, "builder", 1, 2)
-                        .await
-                        .unwrap()
+                    read_node_chat_event(&db, "proj", 7, 1, "builder", 1, 2).await
                 };
                 assert!(
                     detail.contains(if task {
@@ -5833,14 +5532,7 @@ mod history_parity_tests {
 
         // The reads are about something: the archived body restored, the tool
         // name resolved, the task's own transcript.
-        let body = |name: &str| {
-            hot.iter()
-                .find(|(label, _)| *label == name)
-                .unwrap()
-                .1
-                .as_ref()
-                .unwrap()
-        };
+        let body = |name: &str| &hot.iter().find(|(label, _)| *label == name).unwrap().1;
         assert!(
             body("chat/raw").contains("the restored body"),
             "{}",
@@ -5848,19 +5540,7 @@ mod history_parity_tests {
         );
         assert!(body("chat/1/2 assistant").contains("the restored body"));
         assert!(body("chat/1/2 assistant").contains("- Status: `applied`"));
-        assert!(hot
-            .iter()
-            .find(|(label, _)| *label == "chat/1/99 missing")
-            .unwrap()
-            .1
-            .as_ref()
-            .unwrap_err()
-            .contains("not found"));
         for (name, rendered) in &hot {
-            if *name == "chat/1/99 missing" {
-                continue;
-            }
-            let rendered = rendered.as_ref().unwrap();
             assert!(
                 !rendered.contains("- Applied:") && !rendered.contains(" ago"),
                 "{name} must not compare a wall-clock age: {rendered}"
@@ -5881,7 +5561,7 @@ mod history_parity_tests {
     }
 
     /// Every transcript resource of the fixture node and its task, rendered.
-    async fn every_resource(db: &LocalDb) -> Vec<(&'static str, Result<String, String>)> {
+    async fn every_resource(db: &LocalDb) -> Vec<(&'static str, String)> {
         let (key, number, exec) = ("proj", 7, 1);
         let json = json_format();
         vec![
@@ -5988,13 +5668,13 @@ mod stopped_work_tests {
             .await
             .unwrap();
         let before = durable(&env).await;
-        page().await.unwrap();
+        page().await;
 
         env.db
             .execute_script("UPDATE turns SET state = 'running', end_reason = NULL, ended_at = NULL WHERE id = 't-coord';")
             .await
             .unwrap();
-        page().await.unwrap();
+        page().await;
 
         env.db
             .execute_script(
@@ -6002,7 +5682,7 @@ mod stopped_work_tests {
             )
             .await
             .unwrap();
-        page().await.unwrap();
+        page().await;
 
         env.orch
             .process_state
@@ -6014,7 +5694,7 @@ mod stopped_work_tests {
                 ),
             )
             .unwrap();
-        page().await.unwrap();
+        page().await;
 
         let (status, turns) = durable(&env).await;
         assert_eq!(status, before.0, "no read relabelled the job");
@@ -6062,7 +5742,6 @@ mod stopped_work_tests {
                 "scout",
             )
             .await
-            .unwrap()
         };
         read().await;
 
@@ -6127,9 +5806,7 @@ mod failed_projection_tests {
             .await
             .unwrap();
         let before = emitted_work(&env.db).await;
-        let page = super::read_node(&env.orch, "prj", 9, 1, "coordinator", false)
-            .await
-            .unwrap();
+        let page = super::read_node(&env.orch, "prj", 9, 1, "coordinator", false).await;
         assert!(page.contains("Backend launch refused"), "{page}");
         assert_eq!(
             emitted_work(&env.db).await,

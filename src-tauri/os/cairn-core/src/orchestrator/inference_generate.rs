@@ -1,7 +1,7 @@
 //! Generating a profile is an ordinary, messageable issue session (tenet 1364).
 //!
 //! The issue owns conversation and execution status. The private generation
-//! ledger owns its exact launch binding, submission count, draft revision,
+//! ledger owns its exact launch binding, candidate budget, draft revision,
 //! profile binding and cleanup. A candidate advances inventory and authority
 //! together. Its own agent verifies each revision in a trial; Cairn renders
 //! the profile from a passing trial, and only the operator's confirmation of
@@ -38,6 +38,7 @@ use crate::storage::{LocalDb, RowExt};
 mod answers;
 pub use answers::stamp_operator_answers;
 pub use answers::Answerer;
+pub(crate) use lifecycle::LAST_ATTEMPT;
 
 /// The profile artifact a generation ends in, which the operator confirms.
 pub mod profile;
@@ -52,8 +53,6 @@ pub(crate) mod replacement;
 pub(crate) mod settlement;
 /// The plain summary of a draft as written, which its profile opens with.
 pub mod summary;
-/// The trial engine behind an unconfirmed profile card, and its playground.
-pub mod trial;
 
 /// A generation still being worked on.
 pub const RUNNING: &str = "running";
@@ -853,12 +852,12 @@ pub use launch::{
     issue_uri, launch, reconcile_starting, LaunchedGeneration, LAUNCH_FAILED, RECIPE, STARTING,
 };
 pub use lifecycle::{
-    after_job_ended, after_operator_stop, ended_here, finalize_generation, issue_resolved,
+    after_job_ended, after_operator_stop, finalize_generation, issue_resolved,
     verification_settled, withdraw_questions, RETIRED_WORKFLOW,
 };
 pub use lifecycle::{
     cancel, reconcile_generations_on_startup, reconcile_on_startup, record_outcome, CANCELLED,
-    FAILED, VERIFIED,
+    EXHAUSTED, FAILED, VERIFIED,
 };
 
 /// What the bound agent appends to `cairn://inference/profiles` as `generated`.
@@ -916,19 +915,15 @@ pub async fn write_generated(
             );
         }
     }
-    // Every submission is counted, accepted or refused, but none is capped: a
-    // generation ends when its agent ends it, its profile is confirmed, or the
-    // operator cancels it. The count is the compare-and-set token that keeps
-    // two concurrent submissions from both landing as one revision.
     let id = generation.id.clone();
-    let counted = db
+    let reserved = db
         .write(move |conn| {
             let id = id.clone();
             Box::pin(async move {
                 let mut rows = conn
                     .query(
                         "UPDATE inference_generations SET attempts = attempts + 1
-                 WHERE id = ?1 AND state = 'running' RETURNING attempts",
+                 WHERE id = ?1 AND state = 'running' AND attempts < 3 RETURNING attempts",
                         (id.as_str(),),
                     )
                     .await?;
@@ -936,10 +931,25 @@ pub async fn write_generated(
             })
         })
         .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("generation {} has ended", generation.id))?;
-    generation.attempts = counted;
-    write_generated_held(db, caller_home, &generation, payload, &held).await
+        .map_err(|error| error.to_string())?;
+    let result = match reserved {
+        Some(attempt) => {
+            generation.attempts = attempt;
+            write_generated_held(db, caller_home, &generation, payload, &held).await
+        }
+        None => Err(
+            "this generation has used its three candidate submissions; start a new generation"
+                .into(),
+        ),
+    };
+    // The final accepted candidate still gets its verification and profile.
+    // Only a failed submission (or a request beyond the budget) exhausts it.
+    if result.is_err() && (generation.attempts == 3 || reserved.is_none()) {
+        // The finalizer takes the inventory lock itself.
+        drop(held);
+        finalize_generation(db, &generation.id, EXHAUSTED, None).await?;
+    }
+    result
 }
 
 async fn write_generated_held(
@@ -1998,7 +2008,7 @@ requirements:
     }
 
     #[tokio::test]
-    async fn legacy_workflows_cannot_submit_candidates_or_count_submissions() {
+    async fn legacy_workflows_cannot_submit_candidates_or_spend_attempts() {
         let db = crate::storage::migrated_test_db("generation-legacy-write-refused").await;
         let mut legacy = generation("legacy", "old-workflow");
         legacy.mode = "workflow".into();
@@ -2020,12 +2030,12 @@ requirements:
     }
 
     #[tokio::test]
-    async fn refused_submissions_are_counted_and_never_end_the_generation() {
-        let db = crate::storage::migrated_test_db("generation-refused-counted").await;
+    async fn invalid_candidates_spend_the_budget_even_when_they_write_nothing() {
+        let db = crate::storage::migrated_test_db("generation-invalid-budget").await;
         insert_generation(&db, &generation("g", "job"))
             .await
             .unwrap();
-        for attempt in 1..=5 {
+        for attempt in 1..=3 {
             assert!(write_generated(
                 &db,
                 "cairn://p/prj/9/1/wf",
@@ -2037,14 +2047,23 @@ requirements:
             let row = get_generation(&db, "g").await.unwrap().unwrap();
             assert_eq!(row.attempts, attempt);
             assert_eq!(row.draft_revision, 0);
-            assert_eq!(row.state, RUNNING, "no number of submissions ends it");
+            assert_eq!(row.state, if attempt == 3 { "exhausted" } else { RUNNING });
             assert!(load_inventory(&db).await.unwrap().profiles.is_empty());
         }
+        assert!(write_generated(
+            &db,
+            "cairn://p/prj/9/1/wf",
+            "job",
+            &serde_json::json!({"profile": {}})
+        )
+        .await
+        .is_err());
+        assert_eq!(get_generation(&db, "g").await.unwrap().unwrap().attempts, 3);
     }
 
     #[tokio::test]
-    async fn concurrent_submissions_are_each_counted_once() {
-        let db = crate::storage::migrated_test_db("generation-concurrent-count").await;
+    async fn concurrent_candidate_failures_cannot_overspend_three_attempts() {
+        let db = crate::storage::migrated_test_db("generation-concurrent-budget").await;
         insert_generation(&db, &generation("g", "job"))
             .await
             .unwrap();
@@ -2055,13 +2074,13 @@ requirements:
         .await;
         assert!(results.iter().all(Result::is_err));
         let row = get_generation(&db, "g").await.unwrap().unwrap();
-        assert_eq!(row.attempts, 8);
-        assert_eq!(row.state, RUNNING);
+        assert_eq!(row.attempts, 3);
+        assert_eq!(row.state, "exhausted");
     }
 
     #[tokio::test]
-    async fn a_fourth_and_fifth_accepted_candidate_are_each_a_new_revision() {
-        let db = crate::storage::migrated_test_db("generation-fifth-candidate").await;
+    async fn the_third_accepted_candidate_keeps_its_verification_opportunity() {
+        let db = crate::storage::migrated_test_db("generation-third-candidate").await;
         registered(&db).await;
         let mut row = generation("g", "job");
         row.mode = "agent".into();
@@ -2073,7 +2092,7 @@ requirements:
             .unwrap_err();
         assert!(refusal.contains("bound node"), "{refusal}");
         assert_eq!(get_generation(&db, "g").await.unwrap().unwrap().attempts, 0);
-        for attempt in 1..=5 {
+        for attempt in 1..=3 {
             let (_, data) = write_generated(&db, &home, "job", &write("a"))
                 .await
                 .unwrap();
@@ -2100,6 +2119,15 @@ requirements:
                 .unwrap();
             assert_eq!(receipt, (attempt, row.draft_digest.unwrap(), 1, None));
         }
+        let refusal = write_generated(&db, &home, "job", &write("a"))
+            .await
+            .unwrap_err();
+        assert!(refusal.contains("three candidate submissions"), "{refusal}");
+        assert_eq!(
+            get_generation(&db, "g").await.unwrap().unwrap().state,
+            "exhausted"
+        );
+        assert!(load_inventory(&db).await.unwrap().profiles.is_empty());
     }
 
     #[tokio::test]

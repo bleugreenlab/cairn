@@ -282,35 +282,6 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(|error| build_failure(index, item, error))?
             } else {
-                // A child thread's question is asked of its parent (tenet
-                // 1510): from this agent-facing path only the parent thread
-                // (its session or a task it spawned) answers it. The operator
-                // answers in the app as for any question.
-                if let cairn_uri::NodeAddress::Thread { home } =
-                    cairn_uri::NodeAddress::new(number, exec_seq, node_id)
-                {
-                    if let Some(parent) = home.parent_home() {
-                        let db = orch.db.for_project(project).await;
-                        let parent_id =
-                            cairn_core::threads::thread_id_by_home(&db, project, &parent)
-                                .await
-                                .map_err(|error| build_failure(index, item, error.to_string()))?;
-                        let acting = super::threads::acting_thread(orch, request, project)
-                            .await
-                            .map(|(id, _)| id);
-                        if parent_id.is_none() || acting != parent_id {
-                            return Err(build_failure(
-                                index,
-                                item,
-                                format!(
-                                    "{} is a child thread, and its questions are asked of its parent: only {} answers them (the operator answers in the app)",
-                                    cairn_uri::build_thread_uri(project, &home),
-                                    cairn_uri::build_thread_uri(project, &parent)
-                                ),
-                            ));
-                        }
-                    }
-                }
                 let actor = cairn_core::internal::mcp::handlers::run_context::authenticated_agent(
                     &orch.db, request,
                 )

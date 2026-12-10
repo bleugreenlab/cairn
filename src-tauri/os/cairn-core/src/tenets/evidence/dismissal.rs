@@ -7,11 +7,10 @@
 //! re-signed, because the dismissal and its reason are, with supersessions,
 //! the only production labels the judge gets.
 //!
-//! A dismissed contradiction no longer counts toward the contradiction wake,
-//! and a dismissed retirement no longer wakes anyone. One a wake already
-//! counted stays counted: dismissing is not retracting a message already
-//! sent. Any sign may be dismissed; a dismissed `supports` row changes no
-//! weight and still records that the judge misread.
+//! A dismissed contradiction no longer counts toward the contradiction wake.
+//! One a wake already counted stays counted: dismissing is not retracting a
+//! message already sent. Either sign may be dismissed; a dismissed `supports`
+//! row changes no weight and still records that the judge misread.
 //!
 //! The judgment is the proposing thread's, as a withdrawal is, and it is made
 //! once: a second dismissal of the same row is refused with the first quoted.
@@ -37,10 +36,10 @@ pub struct Dismissed {
     pub number: i64,
     /// The row's source URI as stored.
     pub source_uri: String,
-    /// `supports`, `contradicts`, or `retires`.
+    /// `supports` or `contradicts`.
     pub sign: String,
-    /// A contradiction or retirement a wake already counted, which
-    /// dismissing does not retract.
+    /// A contradiction a wake already counted, which dismissing does not
+    /// retract.
     pub already_counted: bool,
 }
 
@@ -199,7 +198,7 @@ pub async fn dismiss(
                     number,
                     source_uri: row.source_uri.clone(),
                     sign: row.sign.clone(),
-                    already_counted: row.sign != "supports" && row.consumed,
+                    already_counted: row.sign == "contradicts" && row.consumed,
                 }))
             })
         })

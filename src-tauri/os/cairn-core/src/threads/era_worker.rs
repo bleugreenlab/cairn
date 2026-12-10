@@ -103,19 +103,6 @@ async fn upgrade(orch: &Orchestrator, job: &EraSummaryJob) -> Result<(), String>
     if era.summary_status != "fallback" {
         return Ok(());
     }
-    // The era's block span indexes the history it was folded from. Once a
-    // replacement has been installed since, those positions may name moved or
-    // superseded turns, so the mechanical fallback stays rather than a
-    // generated summary of whatever now occupies the span.
-    let current_revision =
-        crate::storage::message_replacements::installed_history(&db, &job.job_id)
-            .await
-            .map_err(|error| error.to_string())?
-            .last()
-            .map_or(0, |change| change.revision);
-    if era.history_revision < current_revision {
-        return Ok(());
-    }
     let source = orch
         .resources()
         .era_source_digest(&db, &job.job_id, era.start_block, era.end_block)

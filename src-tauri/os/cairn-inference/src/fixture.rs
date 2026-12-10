@@ -53,7 +53,6 @@ pub(crate) fn deployment(id: &str, machines: &[&str]) -> Deployment {
         api_port: 8000,
         api_path: "/v1".into(),
         health_path: "/v1/models".into(),
-        standby: false,
     }
 }
 
@@ -81,12 +80,6 @@ pub(crate) fn test_inventory() -> Inventory {
         insert_command_profile(&mut inventory, id, nodes.len() as u32);
         inventory.insert_deployment(deployment(id, nodes));
     }
-    // Beside dsv4f-tp2 on sp1, so on a port of its own.
-    inventory
-        .deployments
-        .get_mut(&"qwen36-fast".into())
-        .expect("inserted above")
-        .api_port = 8001;
     inventory.insert_machine(machine("sp1", "10.20.20.40"));
     inventory.insert_machine(machine("halo", "10.20.20.43"));
     inventory

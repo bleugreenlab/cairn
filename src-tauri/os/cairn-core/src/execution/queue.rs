@@ -48,15 +48,6 @@
 //! Every change to the list ends in [`settle`], which reads the list, decides,
 //! and acts. The same pass runs at startup and on the gate sweep's cadence, so
 //! a restart reproduces the seats from the stored list alone.
-//!
-//! A settle pass also derives demand and exact endorsement support ([`demand`]).
-//! Each entry records both facts, and movable waiting entries go by descending
-//! (demand, support) before the pass decides. Seats, parks and pins never move for it.
-
-pub mod demand;
-
-/// Derived facts are not value-placement reasons.
-pub const FACT_SCORERS: [&str; 2] = ["demand", "endorsement"];
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -73,15 +64,6 @@ use crate::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 /// while the list is read and rewritten, never while acting on a decision.
 static QUEUE_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// Runs a fixture's hand-written list state under [`QUEUE_LOCK`], so a pass
-/// spawned elsewhere (a cap change settles) sees all of it or none of it
-/// rather than reading the list before the writes and the facts after.
-#[cfg(test)]
-pub(crate) async fn seeded_under_lock<T>(seed: impl std::future::Future<Output = T>) -> T {
-    let _guard = QUEUE_LOCK.lock().await;
-    seed.await
-}
-
 /// One stored row of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredRow {
@@ -89,17 +71,11 @@ pub struct StoredRow {
     pub issue_id: String,
     pub rank: i64,
     pub parked: bool,
-    /// Distinct other threads whose held work waits on this entry's issue, as
-    /// the last settle derived it: its fact tier.
-    pub demand: u32,
-    pub support: super::placement::endorsement::Support,
-    pub endorsed_by: Vec<String>,
 }
 
 /// What the owning database says about one execution on this runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionFact {
-    pub project_id: String,
     pub issue_id: String,
     pub thread_id: Option<String>,
     /// Runnable and not yet in the list: it joins at the end.
@@ -236,8 +212,6 @@ pub struct Membership {
     /// Unparked rows in list order, then parked rows.
     pub rows: Vec<StoredRow>,
     pub dropped: Vec<String>,
-    /// New execution to the sibling whose list position it inherits.
-    pub inherited: HashMap<String, String>,
     pub changed: bool,
 }
 
@@ -275,19 +249,12 @@ pub fn plan_membership(
             issue_id: fact.issue_id.clone(),
             rank: 0,
             parked: false,
-            demand: 0,
-            support: Default::default(),
-            endorsed_by: Vec::new(),
         };
         match kept
             .iter()
             .rposition(|other| other.issue_id == fact.issue_id && !other.parked)
         {
-            Some(at) => {
-                out.inherited
-                    .insert(id.clone(), kept[at].execution_id.clone());
-                kept.insert(at + 1, row);
-            }
+            Some(at) => kept.insert(at + 1, row),
             None => kept.push(row),
         }
         out.changed = true;
@@ -389,45 +356,6 @@ pub fn plan_move(rows: &mut Vec<StoredRow>, execution_id: &str, position: usize)
     true
 }
 
-/// Permute owned slots without displacing another owner's entry. A position
-/// outside those slots takes the earliest owned slot while approval is pending.
-fn plan_slice_move(
-    rows: &mut [StoredRow],
-    facts: &HashMap<String, ExecutionFact>,
-    actor: &super::placement::protection::Actor,
-    execution_id: &str,
-    position: usize,
-) -> Result<usize, String> {
-    let slots: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(index, row)| {
-            (!row.parked
-                && facts.get(&row.execution_id).is_some_and(|fact| {
-                    actor.project_id.as_ref() == Some(&fact.project_id)
-                        && actor.thread_id == fact.thread_id
-                }))
-            .then_some(index)
-        })
-        .collect();
-    let from = slots
-        .iter()
-        .position(|index| rows[*index].execution_id == execution_id)
-        .ok_or("Execution is absent or parked; unpark it before moving it.")?;
-    let to = slots
-        .iter()
-        .position(|index| *index + 1 == position)
-        .unwrap_or(0);
-    let mut owned: Vec<StoredRow> = slots.iter().map(|index| rows[*index].clone()).collect();
-    let moved = owned.remove(from);
-    owned.insert(to, moved);
-    for (index, row) in slots.iter().zip(owned) {
-        rows[*index] = row;
-    }
-    renumber(rows);
-    Ok(slots[to] + 1)
-}
-
 /// Park or unpark one row. Unparking returns it to the end of the list.
 pub fn plan_park(rows: &mut Vec<StoredRow>, execution_id: &str, parked: bool) -> bool {
     let Some(from) = rows.iter().position(|row| row.execution_id == execution_id) else {
@@ -460,7 +388,7 @@ pub fn cap(orch: &Orchestrator) -> usize {
 // ---------------------------------------------------------------------------
 
 const STORED_ROWS_SQL: &str =
-    "SELECT execution_id, issue_id, rank, parked_at IS NOT NULL, project_id, owner_key, membership_id, demand, support, endorsed_by FROM run_queue ORDER BY rank, execution_id";
+    "SELECT execution_id, issue_id, rank, parked_at IS NOT NULL FROM run_queue ORDER BY rank, execution_id";
 
 /// The live executions on this runner (`?1`) in one database that `$source`
 /// names: each one's issue, its thread, and whether it is runnable now. A held
@@ -477,7 +405,7 @@ macro_rules! live_executions_sql {
                     CASE WHEN ",
             cairn_db::runnable_execution_status_sql!(),
             " THEN 1 ELSE 0 END,
-                    COALESCE(e.released_at, e.started_at), e.queue_state, i.project_id
+                    COALESCE(e.released_at, e.started_at), e.queue_state
                FROM executions e ",
             $index,
             " CROSS JOIN issues i ON i.id = e.issue_id
@@ -526,181 +454,62 @@ pub fn listed_ids(count: usize) -> String {
     format!("({})", markers.join(", "))
 }
 
-#[derive(Debug, Clone)]
-struct StoredMembership {
-    project_id: String,
-    owner_key: String,
-    membership_id: String,
-}
-
-impl StoredMembership {
-    fn needs_refresh(&self, fact: &ExecutionFact) -> bool {
-        let owner = super::placement::projection::Owner {
-            project_id: fact.project_id.clone(),
-            thread_id: fact.thread_id.clone(),
-        };
-        self.membership_id.is_empty()
-            || self.project_id != fact.project_id
-            || self.owner_key != owner.key()
-    }
-}
-
-async fn stored_state_conn(
-    conn: &TrackedConnection,
-) -> DbResult<(Vec<StoredRow>, HashMap<String, StoredMembership>)> {
+async fn stored_rows_conn(conn: &TrackedConnection) -> DbResult<Vec<StoredRow>> {
     let mut rows = conn.query(STORED_ROWS_SQL, ()).await?;
     let mut out = Vec::new();
-    let mut memberships = HashMap::new();
     while let Some(row) = rows.next().await? {
-        let execution_id = row.text(0)?;
-        memberships.insert(
-            execution_id.clone(),
-            StoredMembership {
-                project_id: row.text(4)?,
-                owner_key: row.text(5)?,
-                membership_id: row.text(6)?,
-            },
-        );
         out.push(StoredRow {
-            execution_id,
+            execution_id: row.text(0)?,
             issue_id: row.text(1)?,
             rank: row.i64(2)?,
             parked: row.i64(3)? != 0,
-            demand: u32::try_from(row.i64(7)?).unwrap_or(0),
-            support: row.text(8)?.parse().unwrap_or_default(),
-            endorsed_by: serde_json::from_str(&row.text(9)?).unwrap_or_default(),
         });
     }
-    Ok((out, memberships))
-}
-
-async fn stored_state(
-    db: &LocalDb,
-) -> DbResult<(Vec<StoredRow>, HashMap<String, StoredMembership>)> {
-    db.read(|conn| Box::pin(async move { stored_state_conn(conn).await }))
-        .await
+    Ok(out)
 }
 
 pub async fn stored_rows(db: &LocalDb) -> DbResult<Vec<StoredRow>> {
-    Ok(stored_state(db).await?.0)
+    db.read(|conn| Box::pin(async move { stored_rows_conn(conn).await }))
+        .await
 }
 
 async fn write_rows(
     db: &LocalDb,
     rows: Vec<StoredRow>,
     dropped: Vec<String>,
-    inherited: HashMap<String, String>,
-    facts: HashMap<String, ExecutionFact>,
-    demand: super::placement::demand::Effects,
     now: i64,
 ) -> DbResult<()> {
     db.write(move |conn| {
-        let (rows, dropped, inherited, facts, demand) = (
-            rows.clone(),
-            dropped.clone(),
-            inherited.clone(),
-            facts.clone(),
-            demand.clone(),
-        );
+        let (rows, dropped) = (rows.clone(), dropped.clone());
         Box::pin(async move {
-            write_rows_conn(conn, &rows, &dropped, &inherited, &facts, now).await?;
-            super::placement::demand::record_conn(conn, &demand, now).await?;
+            for id in &dropped {
+                conn.execute(
+                    "DELETE FROM run_queue WHERE execution_id = ?1",
+                    params![id.as_str()],
+                )
+                .await?;
+            }
+            for row in &rows {
+                conn.execute(
+                    "INSERT INTO run_queue(execution_id, issue_id, rank, parked_at, added_at)
+                     VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN ?5 END, ?5)
+                     ON CONFLICT(execution_id) DO UPDATE SET
+                       rank = excluded.rank,
+                       parked_at = CASE WHEN ?4 THEN COALESCE(run_queue.parked_at, ?5) END",
+                    params![
+                        row.execution_id.as_str(),
+                        row.issue_id.as_str(),
+                        row.rank,
+                        i64::from(row.parked),
+                        now
+                    ],
+                )
+                .await?;
+            }
             Ok(())
         })
     })
     .await
-}
-
-/// Persists the canonical list inside the caller's private transaction.
-pub(super) async fn write_rows_conn(
-    conn: &TrackedConnection,
-    rows: &[StoredRow],
-    dropped: &[String],
-    inherited: &HashMap<String, String>,
-    facts: &HashMap<String, ExecutionFact>,
-    now: i64,
-) -> DbResult<()> {
-    let (previous, memberships) = stored_state_conn(conn).await?;
-    let previous: HashMap<_, _> = previous
-        .into_iter()
-        .map(|row| (row.execution_id.clone(), row))
-        .collect();
-    for id in dropped {
-        let mut memberships = conn
-            .query(
-                "SELECT membership_id FROM run_queue WHERE execution_id=?1",
-                params![id.as_str()],
-            )
-            .await?;
-        let membership = memberships
-            .next()
-            .await?
-            .map(|row| row.text(0))
-            .transpose()?;
-        drop(memberships);
-        if let Some(membership) = membership {
-            cairn_db::storage::queue_evidence::retire_membership_conn(conn, id, &membership, now)
-                .await?;
-        }
-        conn.execute(
-            "DELETE FROM run_queue WHERE execution_id = ?1",
-            params![id.as_str()],
-        )
-        .await?;
-    }
-    for row in rows {
-        if previous.get(&row.execution_id) == Some(row) {
-            continue;
-        }
-        // A fact change bumps the version like a move: it changes the
-        // entry's tier, so an in-flight placement must retry.
-        conn.execute(
-            "INSERT INTO run_queue(execution_id, issue_id, rank, parked_at, added_at, demand, support, endorsed_by)
-                     VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN ?5 END, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(execution_id) DO UPDATE SET
-                       version = run_queue.version + CASE WHEN run_queue.rank<>excluded.rank OR (run_queue.parked_at IS NULL)<> (?4=0) OR run_queue.demand<>excluded.demand OR run_queue.support<>excluded.support OR run_queue.endorsed_by<>excluded.endorsed_by THEN 1 ELSE 0 END,
-                       rank = excluded.rank,
-                       demand = excluded.demand,
-                       support = excluded.support,
-                       endorsed_by = excluded.endorsed_by,
-                       parked_at = CASE WHEN ?4 THEN COALESCE(run_queue.parked_at, ?5) END",
-            params![
-                row.execution_id.as_str(),
-                row.issue_id.as_str(),
-                row.rank,
-                i64::from(row.parked),
-                now,
-                i64::from(row.demand),
-                if row.support == Default::default() { String::new() } else { row.support.to_string() },
-                serde_json::to_string(&row.endorsed_by).expect("thread ids serialize")
-            ],
-        )
-        .await?;
-    }
-    for row in rows {
-        if let Some(fact) = facts.get(&row.execution_id) {
-            if memberships
-                .get(&row.execution_id)
-                .is_some_and(|membership| !membership.needs_refresh(fact))
-            {
-                continue;
-            }
-            super::placement::store::join_conn(
-                conn,
-                &row.execution_id,
-                &row.issue_id,
-                &super::placement::projection::Owner {
-                    project_id: fact.project_id.clone(),
-                    thread_id: fact.thread_id.clone(),
-                },
-                now,
-                !previous.contains_key(&row.execution_id),
-                inherited.get(&row.execution_id).map(String::as_str),
-            )
-            .await?;
-        }
-    }
-    Ok(())
 }
 
 /// Where each live execution lives, and the queue state its row last
@@ -725,7 +534,6 @@ async fn read_live(
             (
                 ExecutionFact {
                     issue_id: row.text(1)?,
-                    project_id: row.text(6)?,
                     thread_id: row.opt_text(2)?,
                     joinable: row.i64(3)? != 0,
                     since: row.opt_i64(4)?.unwrap_or(0),
@@ -874,7 +682,7 @@ pub struct SettleTimings {
     pub facts_ms: u64,
     /// Acting on the decision, after the lock is released.
     pub act_ms: u64,
-    /// Queue states projected during the locked pass.
+    /// Queue states recorded by the act.
     pub act_records: usize,
     /// Seated executions whose held work the act resumed.
     pub act_resumes: usize,
@@ -895,15 +703,13 @@ struct Pass {
     timings: SettleTimings,
 }
 
-/// Read the list, bring its membership up to date, apply `change` to it,
-/// derive demand when `derive_demand` (settle passes only), store it, and
-/// decide it. `change` returns false when its subject is not in the list,
-/// which fails the call without writing. `caller` names the pass in its DEBUG
-/// timing line.
+/// Read the list, bring its membership up to date, apply `change` to it, store
+/// it, and decide it. `change` returns false when its subject is not in the
+/// list, which fails the call without writing. `caller` names the pass in its
+/// DEBUG timing line.
 async fn under_lock(
     orch: &Orchestrator,
     caller: &'static str,
-    derive_demand: bool,
     change: impl FnOnce(&mut Vec<StoredRow>) -> Result<(), String>,
 ) -> Result<Pass, String> {
     let waited = std::time::Instant::now();
@@ -911,7 +717,7 @@ async fn under_lock(
     let wait_ms = elapsed_ms(waited);
     let locked = std::time::Instant::now();
     let local = orch.db.local.clone();
-    let (stored, memberships) = stored_state(&local)
+    let stored = stored_rows(&local)
         .await
         .map_err(|error| format!("failed to read the run queue: {error}"))?;
     let before = stored.clone();
@@ -919,52 +725,15 @@ async fn under_lock(
     let (facts, known, located) = execution_facts(orch, &stored).await?;
     let facts_ms = elapsed_ms(facts_started);
     let Membership {
-        mut rows,
-        dropped,
-        inherited,
-        ..
+        mut rows, dropped, ..
     } = plan_membership(stored, &facts, &known);
     change(&mut rows)?;
-    let fleet_cap = cap(orch);
-    let mut demand = super::placement::demand::Effects::default();
-    if derive_demand {
-        // A failed read leaves the order and the counts as they stand; the
-        // next settle derives them again.
-        match super::placement::demand::derive(
-            orch, &before, &mut rows, &facts, &known, &inherited, &located, fleet_cap,
-        )
-        .await
-        {
-            Ok(effects) => demand = effects,
-            Err(error) => log::warn!("run queue could not derive demand: {error}"),
-        }
+    if rows != before || !dropped.is_empty() {
+        write_rows(&local, rows.clone(), dropped, orch.services.clock.now())
+            .await
+            .map_err(|error| format!("failed to store the run queue: {error}"))?;
     }
-    let metadata_changed = rows.iter().any(|row| {
-        facts.get(&row.execution_id).is_some_and(|fact| {
-            memberships
-                .get(&row.execution_id)
-                .is_none_or(|membership| membership.needs_refresh(fact))
-        })
-    });
-    if rows != before || !dropped.is_empty() || metadata_changed || !demand.is_empty() {
-        // Inline under the lock: a caller under a deadline runs this whole
-        // pass on its own task instead (`cairn_common::task::to_completion`).
-        write_rows(
-            &local,
-            rows.clone(),
-            dropped,
-            inherited,
-            facts.clone(),
-            demand,
-            orch.services.clock.now(),
-        )
-        .await
-        .map_err(|error| format!("failed to store the run queue: {error}"))?;
-    }
-    let state = decide(&rows, &facts, fleet_cap);
-    // Readers of the reconciled list must not observe an older waiting-state
-    // projection until a later settle happens to act on this same decision.
-    let records = Box::pin(record_states(&state, &located)).await;
+    let state = decide(&rows, &facts, cap(orch));
     let lock_ms = elapsed_ms(locked);
     log::debug!(
         "run queue pass caller={caller} wait_ms={wait_ms} lock_ms={lock_ms} facts_ms={facts_ms} live={}",
@@ -977,7 +746,6 @@ async fn under_lock(
             wait_ms,
             lock_ms,
             facts_ms,
-            act_records: records,
             ..SettleTimings::default()
         },
     })
@@ -987,205 +755,57 @@ async fn under_lock(
 /// decision a launch asks ([`crate::orchestrator::wakes::queue_job_refusal`]):
 /// the same one the settle that displaces work reads, and since it does not
 /// depend on what any execution is doing, no settle between a launch's answer
-/// and its first turn can read the seat differently. It derives no demand: it
-/// reads the order the last settle stored.
+/// and its first turn can read the seat differently.
 pub async fn read(orch: &Orchestrator) -> Result<QueueState, String> {
-    Ok(under_lock(orch, "read", false, |_| Ok(())).await?.state)
+    Ok(under_lock(orch, "read", |_| Ok(())).await?.state)
 }
 
-/// A premise effect revalidates the seated set under the same authority as
-/// placement. Keep this guard only through recording local obligations, never
-/// through model work or an announcement.
-pub(in crate::execution) async fn placement_boundary(
-    orch: &Orchestrator,
-) -> Result<(tokio::sync::MutexGuard<'static, ()>, QueueState), String> {
-    let guard = QUEUE_LOCK.lock().await;
-    let stored = stored_rows(&orch.db.local)
-        .await
-        .map_err(|error| error.to_string())?;
-    let (facts, _, _) = execution_facts(orch, &stored).await?;
-    let state = decide(&stored, &facts, cap(orch));
-    Ok((guard, state))
+fn missing(execution_id: &str) -> String {
+    format!("Execution {execution_id} is not in this runner's queue.")
 }
 
-/// Apply an authenticated explicit queue act and its protection under queue authority.
-pub async fn apply_override(
-    orch: &Orchestrator,
-    actor: super::placement::protection::Actor,
-    mutation: super::placement::protection::Mutation,
-) -> Result<QueueState, String> {
-    apply_override_scoped(orch, actor, mutation, None)
-        .await?
-        .ok_or_else(|| "Queue override was not applied.".into())
-}
-
-/// Reorder only the authenticated owner's unparked slots. Foreign entries keep
-/// their absolute positions. Without fallback, a cross-owner target returns
-/// `None` without writing. With fallback, the entry takes the first own slot;
-/// its returned rank differs from the target that still needs approval.
-pub async fn move_within_slice(
-    orch: &Orchestrator,
-    actor: super::placement::protection::Actor,
-    execution_id: String,
-    position: usize,
-    allow_fallback: bool,
-) -> Result<Option<QueueState>, String> {
-    if actor.project_id.is_none() || actor.thread_id.is_none() {
-        return Err("An own-slice move requires a project and thread.".into());
-    }
-    apply_override_scoped(
-        orch,
-        actor,
-        super::placement::protection::Mutation::Move {
-            execution_id,
-            position,
-        },
-        Some(allow_fallback),
-    )
-    .await
-}
-
-async fn apply_override_scoped(
-    orch: &Orchestrator,
-    actor: super::placement::protection::Actor,
-    mut mutation: super::placement::protection::Mutation,
-    own_slice: Option<bool>,
-) -> Result<Option<QueueState>, String> {
-    use super::placement::protection;
-    let guard = QUEUE_LOCK.lock().await;
-    let stored = stored_rows(&orch.db.local)
-        .await
-        .map_err(|e| e.to_string())?;
-    let (facts, known, located) = execution_facts(orch, &stored).await?;
-    protection::validate(&actor, &mutation, &facts)?;
-    let Membership {
-        mut rows,
-        dropped,
-        inherited,
-        ..
-    } = plan_membership(stored, &facts, &known);
-
-    if let protection::Mutation::Unpin {
-        execution_ids,
-        membership_ids,
-    } = &mutation
-    {
-        for (index, id) in execution_ids.iter().enumerate() {
-            let expected = membership_ids.as_ref().and_then(|v| v.get(index)).cloned();
-            let id_owned = id.clone();
-            let current = orch.db.local.read(move |conn| {
-                let id = id_owned.clone();
-                Box::pin(async move {
-                    let mut rows = conn.query(
-                        "SELECT q.membership_id,q.issue_id FROM queue_position_locks l JOIN run_queue q ON q.execution_id=l.execution_id AND q.membership_id=l.membership_id WHERE l.execution_id=?1",
-                        [id.as_str()]).await?;
-                    let Some(row) = rows.next().await? else { return Ok(None); };
-                    let membership = row.text(0)?;
-                    let issue = row.text(1)?;
-                    drop(rows);
-                    if expected.is_some() {
-                        let mut peers = conn.query(
-                            "SELECT q.execution_id FROM run_queue q JOIN queue_position_locks l ON l.execution_id=q.execution_id AND l.membership_id=q.membership_id WHERE q.issue_id=?1",
-                            [issue.as_str()]).await?;
-                        let mut count = 0;
-                        while peers.next().await?.is_some() { count += 1; }
-                        if count != 1 { return Ok(None); }
-                    }
-                    Ok(Some(membership))
-                })
-            }).await.map_err(|e| e.to_string())?;
-            if current.is_none()
-                || membership_ids
-                    .as_ref()
-                    .is_some_and(|v| current.as_ref() != v.get(index))
-            {
-                return Err(format!("Execution {id}'s protection changed or is ambiguous; read the queue and name it again."));
-            }
-        }
-    }
-    let before = decide(&rows, &facts, cap(orch));
-    if let Some(allow_fallback) = own_slice {
-        let protection::Mutation::Move {
-            execution_id,
-            position,
-        } = &mut mutation
-        else {
-            return Err("Only a move can reorder an own slice.".into());
-        };
-        let actual = plan_slice_move(&mut rows, &facts, &actor, execution_id, *position)?;
-        if !allow_fallback && actual != *position {
-            return Ok(None);
-        }
-        *position = actual;
-    } else {
-        protection::apply(&mut rows, &mutation)?;
-    }
-    let state = decide(&rows, &facts, cap(orch));
-    let after = state.clone();
-    let now = orch.services.clock.now();
-    orch.db
-        .local
-        .write(move |conn| {
-            let (rows, dropped, actor, mutation, before, after) = (
-                rows.clone(),
-                dropped.clone(),
-                actor.clone(),
-                mutation.clone(),
-                before.clone(),
-                after.clone(),
-            );
-            let facts = facts.clone();
-            let inherited = inherited.clone();
-            Box::pin(async move {
-                write_rows_conn(conn, &rows, &dropped, &inherited, &facts, now).await?;
-                protection::record_conn(conn, &actor, &mutation, &before, &after, &facts, now).await
-            })
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    drop(guard);
-    act(orch, &state, &located).await;
-    Ok(Some(state))
-}
-
+/// Move an entry to one-based `position`, then act on what that changes: an
+/// entry moved above the line starts, and whatever that pushes below it is
+/// displaced.
 pub async fn move_to(
     orch: &Orchestrator,
     execution_id: &str,
     position: usize,
 ) -> Result<QueueState, String> {
-    apply_override(
-        orch,
-        super::placement::protection::Actor {
-            provenance: serde_json::json!({"source":"runner"}),
-            project_id: None,
-            thread_id: None,
-        },
-        super::placement::protection::Mutation::Move {
-            execution_id: execution_id.into(),
-            position,
-        },
-    )
-    .await
+    let Pass { state, located, .. } = under_lock(orch, "move", |rows| {
+        if rows
+            .iter()
+            .any(|row| row.execution_id == execution_id && row.parked)
+        {
+            return Err(format!(
+                "Execution {execution_id} is parked; unpark it to put it back in the queue."
+            ));
+        }
+        plan_move(rows, execution_id, position)
+            .then_some(())
+            .ok_or_else(|| missing(execution_id))
+    })
+    .await?;
+    act(orch, &state, &located).await;
+    Ok(state)
 }
 
+/// Park (`true`) or unpark an entry, then act on what that changes. A parked
+/// entry has no seat, so its running work is displaced like any other entry
+/// without one, and the entry below the line it frees a seat for starts.
 pub async fn set_parked(
     orch: &Orchestrator,
     execution_id: &str,
     parked: bool,
 ) -> Result<QueueState, String> {
-    apply_override(
-        orch,
-        super::placement::protection::Actor {
-            provenance: serde_json::json!({"source":"runner"}),
-            project_id: None,
-            thread_id: None,
-        },
-        super::placement::protection::Mutation::Park {
-            execution_id: execution_id.into(),
-            parked,
-        },
-    )
-    .await
+    let Pass { state, located, .. } = under_lock(orch, "park", |rows| {
+        plan_park(rows, execution_id, parked)
+            .then_some(())
+            .ok_or_else(|| missing(execution_id))
+    })
+    .await?;
+    act(orch, &state, &located).await;
+    Ok(state)
 }
 
 /// Read and decide the list and act on it: the pass every change ends in,
@@ -1200,10 +820,11 @@ pub async fn settle_timed(orch: &Orchestrator) -> Result<(QueueState, SettleTimi
         state,
         located,
         mut timings,
-    } = under_lock(orch, "settle", true, |_| Ok(())).await?;
+    } = under_lock(orch, "settle", |_| Ok(())).await?;
     let acted = std::time::Instant::now();
     let acts = act(orch, &state, &located).await;
     timings.act_ms = elapsed_ms(acted);
+    timings.act_records = acts.records;
     timings.act_resumes = acts.resumes;
     timings.act_resume_ms = acts.resume_ms;
     timings.act_displacements = acts.displacements;
@@ -1212,6 +833,7 @@ pub async fn settle_timed(orch: &Orchestrator) -> Result<(QueueState, SettleTimi
 
 /// What one act did.
 struct Acts {
+    records: usize,
     resumes: usize,
     resume_ms: u64,
     displacements: usize,
@@ -1223,6 +845,7 @@ struct Acts {
 /// nothing held, an unchanged state, and an unseated job already holding its
 /// displacement are no-ops, so a repeated settle stops nothing twice.
 async fn act(orch: &Orchestrator, state: &QueueState, located: &Located) -> Acts {
+    let records = record_states(state, located).await;
     let resuming = std::time::Instant::now();
     let mut resumes = 0;
     for item in state.items.iter().filter(|item| item.runs) {
@@ -1255,6 +878,7 @@ async fn act(orch: &Orchestrator, state: &QueueState, located: &Located) -> Acts
         }
     }
     Acts {
+        records,
         resumes,
         resume_ms,
         displacements,
@@ -1264,524 +888,6 @@ async fn act(orch: &Orchestrator, state: &QueueState, located: &Located) -> Acts
 #[cfg(test)]
 #[path = "queue_tests.rs"]
 pub(crate) mod tests;
-
-/// Immutable inputs for a proposal; only apply_placement may commit it.
-#[derive(Debug, Clone)]
-pub struct PlacementSnapshot {
-    pub owner: super::placement::projection::Owner,
-    pub projection: super::placement::projection::Projection,
-    pub texts: HashMap<String, super::placement::scorer::IssueText>,
-    pub context: super::placement::context::ContextSnapshot,
-    pub queue_version: String,
-}
-
-pub async fn placement_snapshot(
-    orch: &Orchestrator,
-    owner: &super::placement::projection::Owner,
-) -> Result<PlacementSnapshot, String> {
-    let _guard = QUEUE_LOCK.lock().await;
-    placement_snapshot_locked(orch, owner).await
-}
-
-/// A missing owner is terminal, unlike an unavailable owning database.
-pub(crate) async fn placement_job_snapshot(
-    orch: &Orchestrator,
-    owner: &super::placement::projection::Owner,
-    lease: &super::placement::store::Lease,
-) -> Result<Option<PlacementSnapshot>, String> {
-    let _guard = QUEUE_LOCK.lock().await;
-    if lease.kind == "rescore"
-        && !orch
-            .db
-            .local
-            .query_opt(
-                PLACEMENT_OWNER_EXISTS_SQL,
-                params![lease.owner_key.as_str()],
-                |r| r.i64(0),
-            )
-            .await
-            .map_err(|e| e.to_string())?
-            .is_some()
-    {
-        orch.db.local.execute(
-            "UPDATE queue_placement_jobs SET state='cancelled',generation=generation+1,
-             lease_owner=NULL,lease_expires_at=NULL,progress='{}',completed_at=?5,updated_at=?5
-             WHERE id=?1 AND state='leased' AND lease_owner=?2 AND lease_generation=?3 AND generation=?4",
-            params![lease.id.as_str(),lease.holder.as_str(),lease.lease_generation,
-                lease.generation,orch.services.clock.now()],
-        ).await.map_err(|e| e.to_string())?;
-        return Ok(None);
-    }
-    placement_snapshot_locked(orch, owner).await.map(Some)
-}
-
-pub(crate) const PLACEMENT_OWNER_EXISTS_SQL: &str =
-    "SELECT 1 FROM run_queue WHERE owner_key=?1 LIMIT 1";
-
-/// One fleet census selects owners; direction reads never need issue prose.
-pub(crate) const PLACEMENT_CONTEXT_OWNERS_SQL: &str =
-    "SELECT q.owner_key,q.execution_id FROM run_queue q INDEXED BY idx_run_queue_owner
-     WHERE q.owner_key>'' AND q.parked_at IS NULL AND NOT EXISTS
-       (SELECT 1 FROM queue_position_locks l WHERE l.execution_id=q.execution_id AND l.membership_id=q.membership_id)";
-
-pub(crate) async fn placement_context_owners(
-    orch: &Orchestrator,
-) -> Result<Vec<(super::placement::projection::Owner, Arc<LocalDb>)>, String> {
-    use super::placement::projection::Owner;
-    let _guard = QUEUE_LOCK.lock().await;
-    let rows = stored_rows(&orch.db.local)
-        .await
-        .map_err(|e| e.to_string())?;
-    let (facts, _, located) = execution_facts(orch, &rows).await?;
-    let state = decide(&rows, &facts, cap(orch));
-    let candidates = orch
-        .db
-        .local
-        .query_all(PLACEMENT_CONTEXT_OWNERS_SQL, (), |r| {
-            Ok((r.text(0)?, r.text(1)?))
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut seen = HashSet::new();
-    let mut owners = Vec::new();
-    for (key, id) in candidates {
-        let Some(fact) = facts.get(&id) else {
-            continue;
-        };
-        let owner = Owner {
-            project_id: fact.project_id.clone(),
-            thread_id: fact.thread_id.clone(),
-        };
-        if state.runs(&id) || owner.key() != key || !seen.insert(key) {
-            continue;
-        }
-        if let Some((db, _)) = located.get(&id) {
-            owners.push((owner, db.clone()));
-        }
-    }
-    Ok(owners)
-}
-
-async fn placement_snapshot_locked(
-    orch: &Orchestrator,
-    owner: &super::placement::projection::Owner,
-) -> Result<PlacementSnapshot, String> {
-    use super::placement::{
-        context::{hash, ContextSnapshot},
-        projection::{Entry, FactTier, Owner, Projection},
-        scorer::IssueText,
-    };
-    let rows = stored_rows(&orch.db.local)
-        .await
-        .map_err(|e| e.to_string())?;
-    let (facts, _, located) = execution_facts(orch, &rows).await?;
-    let fleet_cap = cap(orch);
-    let state = decide(&rows, &facts, fleet_cap);
-    let metadata = orch.db.local.read(|conn| Box::pin(async move {
-        let mut rows = conn.query(
-            "SELECT q.execution_id,q.membership_id,q.owner_key,q.version,
-             EXISTS(SELECT 1 FROM queue_position_locks l WHERE l.execution_id=q.execution_id AND l.membership_id=q.membership_id)
-             FROM run_queue q ORDER BY q.rank,q.execution_id", ()).await?;
-        let mut out = HashMap::new();
-        while let Some(row) = rows.next().await? {
-            out.insert(row.text(0)?, (row.text(1)?, row.text(2)?, row.i64(3)?,row.i64(4)?!=0));
-        }
-        Ok(out)
-    })).await.map_err(|e|e.to_string())?;
-    let mut texts = HashMap::new();
-    let mut entries = Vec::new();
-    let mut versions = Vec::new();
-    let mut context_db = None;
-    let mut project_key = owner.project_id.clone();
-    for row in &rows {
-        let Some((membership_id, owner_key, version, pinned)) = metadata.get(&row.execution_id)
-        else {
-            continue;
-        };
-        let fact = facts.get(&row.execution_id);
-        let entry_owner = fact
-            .map(|f| Owner {
-                project_id: f.project_id.clone(),
-                thread_id: f.thread_id.clone(),
-            })
-            .or_else(|| serde_json::from_str(owner_key).ok())
-            .unwrap_or_else(|| Owner {
-                project_id: String::new(),
-                thread_id: None,
-            });
-        let mut text_version = String::new();
-        if &entry_owner == owner {
-            if let Some((db, _)) = located.get(&row.execution_id) {
-                let issue_id = row.issue_id.clone();
-                let text = db.query_opt(
-                    "SELECT i.title,COALESCE(i.description,''),p.key FROM issues i JOIN projects p ON p.id=i.project_id WHERE i.id=?1",
-                    params![issue_id.as_str()],
-                    |r| Ok((r.text(0)?,r.text(1)?,r.text(2)?)),
-                ).await.map_err(|e|e.to_string())?;
-                if let Some((title, description, key)) = text {
-                    let text = IssueText::new(row.issue_id.clone(), title, description);
-                    text_version = text.text_hash.clone();
-                    texts.insert(row.execution_id.clone(), text);
-                    context_db = Some(db.clone());
-                    project_key = key;
-                }
-            }
-        }
-        versions.push((&row.execution_id, membership_id, version, owner_key, pinned));
-        entries.push(Entry {
-            execution_id: row.execution_id.clone(),
-            membership_id: membership_id.clone(),
-            owner: entry_owner,
-            tier: FactTier {
-                demand: row.demand,
-                support: row.support.clone(),
-            },
-            known: fact.is_some(),
-            seated: state.runs(&row.execution_id),
-            parked: row.parked,
-            pinned: *pinned,
-            text_version,
-        });
-    }
-    let db =
-        context_db.ok_or_else(|| "Placement owner has no available issue database.".to_owned())?;
-    let context = ContextSnapshot::load(
-        &db,
-        &owner.project_id,
-        &project_key,
-        owner.thread_id.as_deref(),
-    )
-    .await?;
-    let queue_version =
-        hash(&serde_json::to_string(&(fleet_cap, versions)).map_err(|e| e.to_string())?);
-    Ok(PlacementSnapshot {
-        owner: owner.clone(),
-        projection: Projection {
-            entries,
-            cap: fleet_cap,
-        },
-        texts,
-        context,
-        queue_version,
-    })
-}
-
-/// Revalidate the full bracket and context before touching any rank. The lease,
-/// permutation, evidence receipt and passive summary commit in one private write.
-pub async fn apply_placement(
-    orch: &Orchestrator,
-    snapshot: &PlacementSnapshot,
-    lease: &super::placement::store::Lease,
-    ordered: &[String],
-    reason: &str,
-) -> Result<bool, String> {
-    apply_placement_at_boundary(
-        orch,
-        snapshot,
-        lease,
-        ordered,
-        reason,
-        std::future::ready(()),
-    )
-    .await
-}
-
-#[cfg(test)]
-pub(crate) async fn apply_placement_with_precommit(
-    orch: &Orchestrator,
-    snapshot: &PlacementSnapshot,
-    lease: &super::placement::store::Lease,
-    ordered: &[String],
-    before_commit: impl std::future::Future<Output = ()>,
-) -> Result<bool, String> {
-    apply_placement_at_boundary(orch, snapshot, lease, ordered, "", before_commit).await
-}
-
-async fn apply_placement_at_boundary(
-    orch: &Orchestrator,
-    snapshot: &PlacementSnapshot,
-    lease: &super::placement::store::Lease,
-    ordered: &[String],
-    reason: &str,
-    before_commit: impl std::future::Future<Output = ()>,
-) -> Result<bool, String> {
-    let _guard = QUEUE_LOCK.lock().await;
-    let current = placement_snapshot_locked(orch, &snapshot.owner).await?;
-    if current.queue_version != snapshot.queue_version
-        || current.projection != snapshot.projection
-        || current.context.version != snapshot.context.version
-    {
-        return Ok(false);
-    }
-    if lease.owner_key != current.owner.key() || lease.project_id != current.owner.project_id {
-        return Ok(false);
-    }
-    if lease.kind == "insertion" {
-        let subject = current
-            .projection
-            .entries
-            .iter()
-            .find(|entry| Some(entry.execution_id.as_str()) == lease.execution_id.as_deref());
-        if !subject.is_some_and(|entry| {
-            entry.known
-                && entry.owner == current.owner
-                && Some(entry.membership_id.as_str()) == lease.membership_id.as_deref()
-        }) {
-            return Ok(false);
-        }
-    }
-    let projected = if lease.kind == "rescore" {
-        current.projection.permute_bands(&snapshot.owner, ordered)?
-    } else {
-        current.projection.permute(
-            &snapshot.owner,
-            current.projection.lease_tier(lease.execution_id.as_deref()),
-            ordered,
-        )?
-    };
-    let rows = stored_rows(&orch.db.local)
-        .await
-        .map_err(|e| e.to_string())?;
-    let (facts, _, _) = execution_facts(orch, &rows).await?;
-    let fleet_cap = current.projection.cap;
-    for entry in &current.projection.entries {
-        let fact = facts.get(&entry.execution_id);
-        if entry.known != fact.is_some()
-            || fact.is_some_and(|fact| {
-                fact.project_id != entry.owner.project_id || fact.thread_id != entry.owner.thread_id
-            })
-        {
-            return Ok(false);
-        }
-    }
-    let before = decide(&rows, &facts, fleet_cap);
-    let by_id: HashMap<&str, &StoredRow> =
-        rows.iter().map(|r| (r.execution_id.as_str(), r)).collect();
-    let mut next = Vec::with_capacity(rows.len());
-    for (at, entry) in projected.iter().enumerate() {
-        let mut row = (*by_id
-            .get(entry.execution_id.as_str())
-            .ok_or_else(|| "Placement membership disappeared.".to_owned())?)
-        .clone();
-        row.rank = rows[at].rank;
-        next.push(row);
-    }
-    let after = decide(&next, &facts, fleet_cap);
-    let seated = |state: &QueueState| {
-        state
-            .items
-            .iter()
-            .filter(|item| item.runs)
-            .map(|item| item.execution_id.clone())
-            .collect::<HashSet<_>>()
-    };
-    if seated(&before) != seated(&after) || cap(orch) != fleet_cap {
-        return Ok(false);
-    }
-    let mut references = HashMap::new();
-    for db in orch.db.all_dbs().await {
-        for item in &after.items {
-            if let Some(reference) = db.query_opt_text(
-                "SELECT p.key || '/' || i.number FROM issues i JOIN projects p ON p.id=i.project_id WHERE i.id=?1",
-                params![item.issue_id.as_str()],
-            ).await.map_err(|e| e.to_string())? {
-                references.insert(item.execution_id.clone(), reference);
-            }
-        }
-    }
-    before_commit.await;
-    let changed = next != rows;
-    let now = orch.services.clock.now();
-    let ordered = ordered.to_vec();
-    let (snapshot, lease, reason) = (snapshot.clone(), lease.clone(), reason.to_owned());
-    orch.db.local.write(move |conn| {
-        let (snapshot,lease,reason,next,before,after,projected)=(snapshot.clone(),lease.clone(),reason.clone(),next.clone(),before.clone(),after.clone(),projected.clone());
-        let ordered = ordered.clone();
-        let references = references.clone();
-        Box::pin(async move {
-            let mut leased=conn.query(
-                "SELECT 1 FROM queue_placement_jobs WHERE id=?1 AND state='leased'
-                 AND lease_owner=?2 AND lease_generation=?3 AND generation=?4 AND lease_expires_at>?5",
-                params![lease.id.as_str(),lease.holder.as_str(),lease.lease_generation,lease.generation,now],
-            ).await?;
-            if leased.next().await?.is_none() {return Ok(false);}
-            drop(leased);
-            let key=format!("{}:{}:{}",lease.id,lease.generation,lease.lease_generation);
-            let owner_key=snapshot.owner.key();
-            for row in &next {
-                conn.execute("UPDATE run_queue SET rank=?2,version=version+CASE WHEN rank<>?2 THEN 1 ELSE 0 END WHERE execution_id=?1",
-                    params![row.execution_id.as_str(),row.rank]).await?;
-            }
-            #[cfg(test)]
-            mid_apply::reached(&lease.id).await;
-            let mut totals=conn.query(
-                "SELECT decide_calls,input_tokens,output_tokens,payload FROM queue_placement_jobs WHERE id=?1",
-                params![lease.id.as_str()],
-            ).await?;
-            let totals_row=totals.next().await?.expect("validated placement lease exists");
-            let accounting=serde_json::json!({"decide_calls":totals_row.i64(0)?,
-                "known_input_tokens":totals_row.i64(1)?,"known_output_tokens":totals_row.i64(2)?,
-                "detail":serde_json::from_str::<serde_json::Value>(&totals_row.text(3)?).unwrap_or_default()});
-            drop(totals);
-            // Every affected membership owns its receipt, including a full
-            // rescore; private retention cannot follow a blank execution id.
-            for entry in &snapshot.projection.entries {
-                if entry.owner != snapshot.owner || !entry.known { continue; }
-                if lease.kind == "insertion" && lease.execution_id.as_deref() != Some(entry.execution_id.as_str()) { continue; }
-                let application_key = format!("{key}:{}",entry.execution_id);
-                let mut previous = conn.query(
-                    "SELECT json_extract(payload,'$.forecast') FROM queue_placements
-                     WHERE execution_id=?1 AND membership_id=?2
-                     AND json_type(payload,'$.forecast') IS NOT NULL
-                     ORDER BY sequence DESC LIMIT 1",
-                    params![entry.execution_id.as_str(),entry.membership_id.as_str()],
-                ).await?;
-                let forecast = previous.next().await?.map(|row|row.opt_text(0)).transpose()?.flatten();
-                drop(previous);
-                let payload=serde_json::json!({"before":before,"after":after,"context":snapshot.context,
-                    "raw_before":snapshot.projection,"raw_after":projected,"cause":lease.kind,
-                    "ranking_pending":false,"accounting":accounting,
-                    "forecast":forecast.and_then(|v|serde_json::from_str::<serde_json::Value>(&v).ok())}).to_string();
-                conn.execute(
-                    "INSERT OR IGNORE INTO queue_placements
-                     (id,project_id,owner_key,execution_id,membership_id,job_id,generation,status,
-                      context_version,reason,application_key,applied_at,created_at,payload)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,'applied',?8,?9,?1,?10,?10,?11)",
-                    params![application_key.as_str(),snapshot.owner.project_id.as_str(),owner_key.as_str(),
-                        entry.execution_id.as_str(),entry.membership_id.as_str(),lease.id.as_str(),lease.generation,
-                        snapshot.context.version.as_str(),
-                        if ordered.contains(&entry.execution_id) { reason.as_str() } else { "" },now,payload],
-                ).await?;
-            }
-            conn.execute(
-                "UPDATE queue_placement_jobs SET state='completed',completed_at=?2,updated_at=?2,
-                 lease_owner=NULL,lease_expires_at=NULL,progress='{}',context_version=?3,
-                 payload=json_set(payload,'$.application_key',?4)
-                 WHERE id=?1",
-                params![lease.id.as_str(),now,snapshot.context.version.as_str(),key.as_str()],
-            ).await?;
-            if changed {
-                let carrier=format!("rescore:{owner_key}");
-                let mut pending = conn.query(
-                    "SELECT json_extract(payload,'$.queue_summary') FROM queue_placement_jobs
-                     WHERE id=?1",
-                    params![carrier.as_str()],
-                ).await?;
-                let previous = pending.next().await?.map(|row| row.opt_text(0)).transpose()?.flatten()
-                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-                drop(pending);
-                let mut items = previous.as_ref().and_then(|value| value.get("items"))
-                    .and_then(|value| value.as_object()).cloned().unwrap_or_default();
-                items.retain(|id, _| after.items.iter().any(|item| &item.execution_id == id && item.in_line().is_some()));
-                for item in &after.items {
-                    let moved = before.item(&item.execution_id)
-                        .is_some_and(|old| old.in_line() != item.in_line());
-                    if !(moved || items.contains_key(&item.execution_id)) { continue; }
-                    let Some(position) = item.in_line() else { continue; };
-                    let Some(reference) = references.get(&item.execution_id) else { continue; };
-                    // Keep the exact historic sentence until its position changes:
-                    // legacy carrying receipts have no execution identity of their own.
-                    if items.get(&item.execution_id).and_then(|value| value.as_str())
-                        .and_then(|text| text.rsplit_once(": queued "))
-                        .and_then(|(_, n)| n.trim_end_matches('.').parse::<usize>().ok()) == Some(position) {
-                        continue;
-                    }
-                    items.insert(item.execution_id.clone(), serde_json::json!({
-                        "reference": reference, "position": position
-                    }));
-                }
-                let mut notes_rows = conn.query("SELECT json_extract(payload,'$.queue_notes') FROM queue_placement_jobs WHERE id=?1", params![carrier.as_str()]).await?;
-                let notes: Vec<serde_json::Value> = notes_rows.next().await?.map(|row| row.opt_text(0)).transpose()?.flatten()
-                    .and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-                drop(notes_rows);
-                let mut summary=serde_json::json!({"items":items});
-                summary["text"] = serde_json::Value::String(super::placement::passive::summary_text(&summary, &notes));
-                let summary = summary.to_string();
-                conn.execute(
-                    "INSERT INTO queue_placement_jobs
-                     (id,project_id,owner_key,kind,state,context_version,summary_generation,created_at,updated_at,payload)
-                     VALUES(?1,?2,?3,'rescore','completed',?4,1,?5,?5,json_object('queue_summary',json(?6)))
-                     ON CONFLICT(id) DO UPDATE SET summary_generation=summary_generation+1,updated_at=?5,
-                     payload=json_set(payload,'$.queue_summary',json(?6))",
-                    params![carrier.as_str(),snapshot.owner.project_id.as_str(),owner_key.as_str(),
-                        if lease.kind == "rescore" { snapshot.context.version.as_str() } else { "" },now,summary.as_str()],
-                ).await?;
-            }
-            Ok(true)
-        })
-    }).await.map_err(|e|e.to_string())
-}
-
-#[derive(Debug, Clone)]
-pub struct FilingPlacement {
-    pub id: String,
-    pub membership_id: String,
-    pub status: String,
-    pub reason: String,
-}
-
-/// The response and its evidence identity describe one locked queue decision.
-/// External model/context work happens before this boundary, never under it.
-pub async fn filing_snapshot(
-    orch: &Orchestrator,
-    execution_id: &str,
-) -> Result<(QueueState, Option<FilingPlacement>), String> {
-    read(orch).await?;
-    let _guard = QUEUE_LOCK.lock().await;
-    let stored = stored_rows(&orch.db.local)
-        .await
-        .map_err(|e| e.to_string())?;
-    let (facts, _, _) = execution_facts(orch, &stored).await?;
-    let state = decide(&stored, &facts, cap(orch));
-    let placement = orch
-        .db
-        .local
-        .query_opt(
-            "SELECT p.id,p.membership_id,p.status,p.reason FROM queue_placements p
-         WHERE p.execution_id=?1 AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1)
-         AND p.scorer NOT IN (?2, ?3) ORDER BY p.sequence DESC LIMIT 1",
-            params![execution_id, FACT_SCORERS[0], FACT_SCORERS[1]],
-            |r| {
-                Ok(FilingPlacement {
-                    id: r.text(0)?,
-                    membership_id: r.text(1)?,
-                    status: r.text(2)?,
-                    reason: r.text(3)?,
-                })
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok((state, placement))
-}
-
-/// Holds a placement's apply inside its write transaction, after `BEGIN` and
-/// its rank updates, so a test can let the job's slice run out mid-write.
-#[cfg(test)]
-pub(crate) mod mid_apply {
-    use std::{future::Future, pin::Pin, sync::Mutex};
-
-    type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
-    static PAUSES: Mutex<Vec<(String, Pause)>> = Mutex::new(Vec::new());
-
-    /// The next apply of job `job` waits on `pause` mid-transaction.
-    pub(crate) fn pause(job: &str, pause: Pause) {
-        PAUSES.lock().unwrap().push((job.to_owned(), pause));
-    }
-
-    pub(super) async fn reached(job: &str) {
-        let pause = {
-            let mut pauses = PAUSES.lock().unwrap();
-            pauses
-                .iter()
-                .position(|(held, _)| held == job)
-                .map(|at| pauses.remove(at).1)
-        };
-        if let Some(pause) = pause {
-            pause.await;
-        }
-    }
-}
 
 /// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
@@ -1794,7 +900,6 @@ pub mod testing {
     pub fn fact(issue: &str, thread: Option<&str>, joinable: bool, since: i64) -> ExecutionFact {
         ExecutionFact {
             issue_id: issue.into(),
-            project_id: "project".into(),
             thread_id: thread.map(str::to_owned),
             joinable,
             since,

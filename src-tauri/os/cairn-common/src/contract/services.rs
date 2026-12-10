@@ -185,13 +185,6 @@ pub(crate) const THREAD_SERVICE_CONTRACT: ResourceContract = ResourceContract {
             label: "call the service",
             example: "write({changes:[{target:\"cairn:~/services/tutor\",mode:\"append\",payload:{method:\"hello\",params:{hi:1}}}]})",
         },
-        MutationSpec {
-            mode: ChangeMode::Delete,
-            required: &[],
-            optional: &[],
-            label: "delete the service (stops it after its in-flight calls drain, cancels its schedule, and removes its versions and log; the name can be written again from version 1; owning thread or operator only)",
-            example: "write({changes:[{target:\"cairn:~/services/tutor\",mode:\"delete\"}]})",
-        },
     ],
 };
 

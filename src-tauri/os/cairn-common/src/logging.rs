@@ -38,16 +38,10 @@ pub enum ProcessTag {
     Runner,
 }
 
-/// A file housekeeping owns: a daily `cairn-*.jsonl` log, or a
-/// `cairn-orch-sample.*.txt` stack sample the runner took of a stuck database
-/// write path. Both age out under the same retention.
-fn is_housekept_log(path: &Path) -> bool {
+fn is_cairn_jsonl(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            (name.starts_with("cairn-") && name.ends_with(".jsonl"))
-                || (name.starts_with("cairn-orch-sample.") && name.ends_with(".txt"))
-        })
+        .is_some_and(|name| name.starts_with("cairn-") && name.ends_with(".jsonl"))
 }
 
 fn maintain_log_dir(
@@ -67,7 +61,7 @@ fn maintain_log_dir(
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if !is_housekept_log(&path) {
+        if !is_cairn_jsonl(&path) {
             continue;
         }
         let Ok(metadata) = entry.metadata() else {
@@ -1048,40 +1042,25 @@ mod tests {
     fn housekeeping_prunes_each_expired_log_by_age_and_leaves_other_files() {
         let dir = tempfile::tempdir().unwrap();
         let old_log = dir.path().join("cairn-orch.2026-07-01.jsonl");
-        let old_sample = dir.path().join("cairn-orch-sample.20260701T092037.txt");
         let fresh_log = dir.path().join("cairn-app.2026-08-05.jsonl");
-        let fresh_sample = dir.path().join("cairn-orch-sample.20260805T092037.txt");
         let unrelated = dir.path().join("notes.jsonl");
-        let old_unrelated = dir.path().join("cairn-notes.txt");
-        for file in [
-            &old_log,
-            &old_sample,
-            &fresh_log,
-            &fresh_sample,
-            &unrelated,
-            &old_unrelated,
-        ] {
-            std::fs::write(file, "contents").unwrap();
-        }
+        std::fs::write(&old_log, "old").unwrap();
+        std::fs::write(&fresh_log, "fresh").unwrap();
+        std::fs::write(&unrelated, "keep").unwrap();
         let now = SystemTime::now();
         let old_time = now - Duration::from_secs(8 * 24 * 60 * 60);
-        for old in [&old_log, &old_sample, &old_unrelated] {
-            std::fs::File::options()
-                .write(true)
-                .open(old)
-                .unwrap()
-                .set_times(FileTimes::new().set_modified(old_time))
-                .unwrap();
-        }
+        std::fs::File::options()
+            .write(true)
+            .open(&old_log)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(old_time))
+            .unwrap();
 
         maintain_log_dir(dir.path(), 7, now, &mut HashSet::new());
 
         assert!(!old_log.exists());
-        assert!(!old_sample.exists());
         assert!(fresh_log.exists());
-        assert!(fresh_sample.exists());
         assert!(unrelated.exists());
-        assert!(old_unrelated.exists());
     }
 
     #[test]

@@ -2,10 +2,9 @@
 //! settled in structurally (see [`structural_merge`]), and which sequential
 //! identifiers a landing on the default branch binds (see [`bind`]).
 //!
-//! The rules come from the project config's `landing` section. For an in-tree
-//! project that is `.cairn/config.yaml` AT THE COMMIT BEING LANDED ONTO; for a
-//! workspace-held project it is the config store's current HEAD. Never the
-//! branch being landed, so no branch can change the rules it lands by.
+//! The rules come from `.cairn/config.yaml`'s `landing` section AT THE COMMIT
+//! BEING LANDED ONTO, never at the branch being landed, so no branch can change
+//! the rules it lands by.
 
 pub(crate) mod bind;
 pub(crate) mod structural_merge;
@@ -19,8 +18,7 @@ use crate::config::project_settings::{
     LandingSettings,
 };
 
-use crate::config::project_source::{resolve, ProjectConfigSource, Revision, CONFIG_REL_PATH};
-use crate::config::tree_readers::JjStoreTree;
+const CONFIG_PATH: &str = ".cairn/config.yaml";
 
 /// One declared structural merge, compiled for matching.
 struct CompiledRule {
@@ -185,49 +183,27 @@ pub(crate) fn path_matches(globs: &[String], path: &str) -> bool {
         .any(|glob| glob.is_match(path))
 }
 
-/// The `landing` section `config` governs at `rev` in the store: the tree at
-/// `rev` for an in-tree project, the config store's HEAD for a workspace-held
-/// one. A missing, unreadable, or invalid config declares nothing: every path
-/// keeps the line merge and no identifier is bound.
-pub fn landing_settings_at(
-    config: &ProjectConfigSource<'_>,
-    jj: &crate::jj::JjEnv,
-    store: &Path,
-    rev: &str,
-) -> LandingSettings {
-    let content = resolve(
-        config,
-        Revision::At {
-            commit: rev,
-            reader: &JjStoreTree { jj, store },
-        },
-    )
-    .map_err(|error| error.to_string())
-    .and_then(|resolved| {
-        resolved
-            .bytes
-            .map(String::from_utf8)
-            .transpose()
-            .map_err(|error| error.to_string())
-    });
+/// The `landing` section at `rev` in the store. A missing, unreadable, or
+/// invalid config declares nothing: every path keeps the line merge and no
+/// identifier is bound.
+pub fn landing_settings_at(jj: &crate::jj::JjEnv, store: &Path, rev: &str) -> LandingSettings {
+    let path = [CONFIG_PATH.to_string()];
+    let content = crate::jj::paths_present_at(jj, store, rev, &path)
+        .and_then(|present| crate::jj::file_at_revision(jj, store, rev, CONFIG_PATH, &present));
     match content {
-        Ok(Some(text)) => match parse_project_settings(&text) {
-            Ok((settings, _needs_migration)) => landing_from(&settings),
-            Err(error) => {
-                log::warn!("landing: `{CONFIG_REL_PATH}` at `{rev}` does not parse; no landing rules: {error}");
-                LandingSettings::default()
+        Ok(crate::jj::FileContent::Text(text)) => {
+            match parse_project_settings(&text) {
+                Ok((settings, _needs_migration)) => landing_from(&settings),
+                Err(error) => {
+                    log::warn!("landing: `{CONFIG_PATH}` at `{rev}` does not parse; no landing rules: {error}");
+                    LandingSettings::default()
+                }
             }
-        },
-        Ok(_) => LandingSettings::default(),
-        // Non-text landing config has always declared no rules without a warning.
-        Err(error)
-            if error == format!("`{CONFIG_REL_PATH}` is not UTF-8 text at revision `{rev}`") =>
-        {
-            LandingSettings::default()
         }
+        Ok(_) => LandingSettings::default(),
         Err(error) => {
             log::warn!(
-                "landing: could not read `{CONFIG_REL_PATH}` at `{rev}`; no landing rules: {error}"
+                "landing: could not read `{CONFIG_PATH}` at `{rev}`; no landing rules: {error}"
             );
             LandingSettings::default()
         }
@@ -235,13 +211,8 @@ pub fn landing_settings_at(
 }
 
 /// The structural merges declared at `rev`.
-pub(crate) fn merge_rules_at(
-    config: &ProjectConfigSource<'_>,
-    jj: &crate::jj::JjEnv,
-    store: &Path,
-    rev: &str,
-) -> MergeRules {
-    MergeRules::from_settings(&landing_settings_at(config, jj, store, rev))
+pub(crate) fn merge_rules_at(jj: &crate::jj::JjEnv, store: &Path, rev: &str) -> MergeRules {
+    MergeRules::from_settings(&landing_settings_at(jj, store, rev))
 }
 
 /// The identifier rules a settings section declares, by name, in a stable

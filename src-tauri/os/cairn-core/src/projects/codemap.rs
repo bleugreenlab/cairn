@@ -274,29 +274,15 @@ async fn load_churn(
 /// then served again whenever the base returned to that SHA. A detached
 /// worktree is the cheap way to get the real tree -- tracked files only, at
 /// exactly this commit, with nothing of the working copy leaking in.
-///
-/// Registering and removing the worktree hold the repository's fetch lock (see
-/// [`crate::orchestrator::base_branch_sync::repository_lock`]): a base advance
-/// arms this refresh and then fetches into the same repository, and a fetch
-/// that sees the new worktree's placeholder `HEAD` fails. The walk itself runs
-/// unlocked.
 struct CommitCheckout {
     git: Arc<dyn GitClient>,
     repo: PathBuf,
     path: PathBuf,
-    repository_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CommitCheckout {
-    /// Blocking: call from a blocking thread, never from async context.
-    fn create(
-        git: Arc<dyn GitClient>,
-        repo: &Path,
-        commit: &str,
-        repository_lock: Arc<tokio::sync::Mutex<()>>,
-    ) -> Result<Self, String> {
+    fn create(git: Arc<dyn GitClient>, repo: &Path, commit: &str) -> Result<Self, String> {
         let path = std::env::temp_dir().join(format!("cairn-codemap-{}", uuid::Uuid::new_v4()));
-        let _repository = repository_lock.blocking_lock();
         let output = git.run(
             repo,
             vec![
@@ -313,12 +299,10 @@ impl CommitCheckout {
                 output.stderr.trim()
             ));
         }
-        drop(_repository);
         Ok(Self {
             git,
             repo: repo.to_path_buf(),
             path,
-            repository_lock,
         })
     }
 }
@@ -326,7 +310,6 @@ impl CommitCheckout {
 impl Drop for CommitCheckout {
     fn drop(&mut self) {
         let path = self.path.display().to_string();
-        let _repository = self.repository_lock.blocking_lock();
         let _ = self.git.run(
             &self.repo,
             vec![
@@ -336,7 +319,6 @@ impl Drop for CommitCheckout {
                 path,
             ],
         );
-        drop(_repository);
         // The registry entry is what actually matters to leave clean; the
         // directory is removed defensively in case the worktree command failed
         // partway and left it behind.
@@ -357,11 +339,10 @@ async fn compute_tree(
     base_commit_sha: &str,
 ) -> Result<TreeProjection, String> {
     let git = orch.services.git.clone();
-    let repository_lock = crate::orchestrator::base_branch_sync::repository_lock(orch, repo_root);
     let repo = repo_root.to_path_buf();
     let commit = base_commit_sha.to_string();
     tokio::task::spawn_blocking(move || {
-        let checkout = CommitCheckout::create(git, &repo, &commit, repository_lock)?;
+        let checkout = CommitCheckout::create(git, &repo, &commit)?;
         let graph = import_graph(&checkout.path);
         Ok(TreeProjection {
             base_commit_sha: commit,

@@ -75,7 +75,7 @@ impl BlockedOnOutput {
 /// `CROSS JOIN`s keep `jobs` the driving table, so the status seek drives the
 /// statement rather than a walk of `issues`. Exposed to the tests that pin its
 /// plan.
-const CANDIDATES_SQL: &str = concat!(
+const CANDIDATES_SQL: &str =
     "SELECT j.id, j.issue_id, COALESCE(j.node_name, j.uri_segment), j.uri_segment,
         e.seq, i.number, p.key, j.execution_id, j.recipe_node_id, j.updated_at,
         j.handoff_followup_turn_id IS NOT NULL, j.handoff_unwritten_at
@@ -87,10 +87,7 @@ const CANDIDATES_SQL: &str = concat!(
     AND j.parent_job_id IS NULL
     AND j.execution_id IS NOT NULL
     AND j.recipe_node_id IS NOT NULL
-    AND i.status NOT IN (",
-    cairn_db::resolved_issue_statuses_sql!(),
-    ")"
-);
+    AND i.status NOT IN ('merged', 'closed')";
 
 fn scoped_statements(scope: &ApprovalScope) -> Vec<(String, Vec<SqlValue>)> {
     let listed = |column: &str, ids: &[String]| {

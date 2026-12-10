@@ -215,31 +215,15 @@ fn decision_from_entry(entry: &Value, route: &str, question: &str) -> Option<Thr
     })
 }
 
-/// Whether `uri` names a thread itself, top-level or a child, rather than
-/// something beneath one.
-fn names_thread(uri: &str) -> bool {
-    parse_uri(uri)
-        .as_ref()
-        .and_then(cairn_uri::thread_root)
-        .is_some()
-}
-
 fn routing_question(question: &Value) -> bool {
     if question.get("source").and_then(Value::as_str) == Some("chartered_threads") {
         return true;
     }
     // Resolved charter options replace the source declaration in the journal.
-    question
-        .get("options")
-        .and_then(Value::as_array)
-        .is_some_and(|options| {
-            options.iter().any(|option| {
-                option
-                    .get("address")
-                    .and_then(Value::as_str)
-                    .is_some_and(names_thread)
-            })
-        })
+    question.get("options").and_then(Value::as_array).is_some_and(|options| {
+        options.iter().any(|option| option.get("address").and_then(Value::as_str)
+            .is_some_and(|uri| matches!(parse_uri(uri), Some(CairnResource::Thread { path, .. }) if path.is_empty())))
+    })
 }
 
 /// The thread decision any of `firings` journaled; every firing of one fact
@@ -290,7 +274,8 @@ pub(crate) fn delivered_threads(firings: &[RouteFiringRecord]) -> Vec<String> {
             continue;
         }
         if let Some(sink) = firing.sink_ref.as_deref() {
-            if !names_thread(sink) {
+            if !matches!(parse_uri(sink), Some(CairnResource::Thread { path, .. }) if path.is_empty())
+            {
                 continue;
             }
             let thread = cairn_uri::canonicalize_uri_identity(sink);
@@ -581,14 +566,12 @@ fn rows_for(
 }
 
 fn has_thread_sink(definition: &super::RouteDefinition) -> bool {
-    definition.nodes.iter().any(|node| {
-        matches!(&node.config,
+    definition.nodes.iter().any(|node| matches!(&node.config,
         super::RouteNodeConfig::Sink { sink: super::RouteSink::Message { target, .. } }
         if match target {
-            super::Bindable::Fixed(uri) => names_thread(uri),
+            super::Bindable::Fixed(uri) => matches!(parse_uri(uri), Some(CairnResource::Thread { path, .. }) if path.is_empty()),
             super::Bindable::Bound(_) => true,
-        })
-    })
+        }))
 }
 
 pub async fn current_routes(
@@ -596,10 +579,10 @@ pub async fn current_routes(
     fact: &FactRow,
     now: i64,
 ) -> Result<std::sync::Arc<super::index::RouteSet>, String> {
-    let source = super::worker::project_source(orch, fact.project_id.as_deref()).await?;
+    let path = super::worker::project_path(orch, fact.project_id.as_deref()).await;
     orch.fact_log
         .index
-        .routes(&orch.config_dir, source.as_ref(), now)
+        .routes(&orch.config_dir, path.as_deref(), now)
 }
 
 fn feedback_firings(
@@ -916,11 +899,18 @@ pub(crate) async fn thread_id_for_uri(
     project_key: &str,
     uri: &str,
 ) -> Option<String> {
-    let (project, home) = cairn_uri::thread_root(&parse_uri(uri)?)?;
-    if !project.eq_ignore_ascii_case(project_key) {
+    let Some(CairnResource::Thread {
+        project,
+        name,
+        path,
+    }) = parse_uri(uri)
+    else {
+        return None;
+    };
+    if !path.is_empty() || !project.eq_ignore_ascii_case(project_key) {
         return None;
     }
-    crate::threads::crud::by_home(db, project_id, &home)
+    crate::threads::crud::by_name(db, project_id, &name)
         .await
         .ok()
         .map(|thread| thread.id)
@@ -1008,12 +998,7 @@ async fn check_engagement(orch: &Orchestrator, now: i64) -> Result<u64, String> 
                             let by = crate::threads::crud::get(&db, thread_id)
                                 .await
                                 .map_err(|error| error.to_string())?
-                                .map(|thread| {
-                                    build_thread_uri(
-                                        &row.project_key,
-                                        &crate::threads::crud::home_of(&thread),
-                                    )
-                                });
+                                .map(|thread| build_thread_uri(&row.project_key, &thread.name));
                             (true, by)
                         }
                         None => (false, None),
@@ -1088,15 +1073,14 @@ pub async fn labeller(
         .map_err(|error| {
             format!("Only a chartered thread or the operator can label a decision routing, and this write's run could not be resolved: {error}")
         })?;
-    match parse_uri(&agent.home)
-        .as_ref()
-        .and_then(cairn_uri::thread_root)
-    {
-        Some((project, _)) => Ok(Labeller::Thread {
-            uri: cairn_uri::canonicalize_uri_identity(&agent.home),
-            project_key: project,
-        }),
-        None => Err(format!(
+    match parse_uri(&agent.home) {
+        Some(CairnResource::Thread { project, path, .. }) if path.is_empty() => {
+            Ok(Labeller::Thread {
+                uri: cairn_uri::canonicalize_uri_identity(&agent.home),
+                project_key: project,
+            })
+        }
+        _ => Err(format!(
             "Only a chartered thread can label a decision routing; this write came from {}, which is a task or node, not a thread.",
             agent.home
         )),
@@ -1243,34 +1227,33 @@ async fn reroute_target(
     to: &str,
     labeller: &Labeller,
 ) -> Result<(String, String), String> {
-    let parsed = parse_uri(to);
-    let Some((project, home)) = parsed.as_ref().and_then(cairn_uri::thread_root) else {
-        return Err(
-            if parsed
-                .as_ref()
-                .and_then(cairn_uri::thread_home_path)
-                .is_some()
-            {
-                format!("payload.to must name a thread itself, not one of its tasks; got {to}.")
-            } else {
-                format!(
-                    "payload.to must be a thread URI such as cairn://p/{project_key}/THREAD; got {to}."
-                )
-            },
-        );
+    let Some(CairnResource::Thread {
+        project,
+        name,
+        path,
+    }) = parse_uri(to)
+    else {
+        return Err(format!(
+            "payload.to must be a thread URI such as cairn://p/{project_key}/THREAD; got {to}."
+        ));
     };
+    if !path.is_empty() {
+        return Err(format!(
+            "payload.to must name a thread itself, not one of its tasks; got {to}."
+        ));
+    }
     if !project.eq_ignore_ascii_case(project_key) {
         return Err(format!(
             "payload.to names a thread of project {project}, but the event belongs to project {project_key}."
         ));
     }
-    let uri = build_thread_uri(project_key, &home);
+    let uri = build_thread_uri(project_key, &name);
     if labeller.thread_uri() == Some(uri.as_str()) {
         return Err(format!(
             "A thread cannot re-route a message to itself; {uri} is the labelling thread."
         ));
     }
-    let thread = crate::threads::crud::by_home(db, project_id, &home)
+    let thread = crate::threads::crud::by_name(db, project_id, &name)
         .await
         .map_err(|_| format!("{uri} is not a thread of project {project_key}."))?;
     if let Some(reason) = crate::routes::decision::unroutable_reason(&thread) {

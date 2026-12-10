@@ -56,10 +56,6 @@ pub enum RotationReason {
     /// leaves it alone and this reason is never the one written; like
     /// [`RotationReason::RecoveryReplacement`], it names the call site.
     Reopened,
-    /// The operator replaced the latest delivered message. The successor carries
-    /// the corrected message and its response; the predecessor keeps the
-    /// abandoned suffix as audit history.
-    MessageReplacement,
 }
 
 impl RotationReason {
@@ -75,7 +71,6 @@ impl RotationReason {
             RotationReason::OperatorCompact => "operator_compact",
             RotationReason::UnconfirmedStart => "rotated_unconfirmed_start",
             RotationReason::Reopened => "rotated_reopened",
-            RotationReason::MessageReplacement => "rotated_message_replacement",
         }
     }
 }
@@ -207,11 +202,6 @@ pub(crate) struct RotationCommit {
     /// The transcript marker for this replacement. `None` for a job that has
     /// never run, which has no transcript to mark.
     pub boundary: Option<BoundaryCommit>,
-    /// The job's pending head turn, moved onto the successor in the same
-    /// transaction, so no state exists with the job on the successor and its
-    /// head still on the predecessor. A turn that is no longer the job's
-    /// pending head rolls the whole rotation back.
-    pub adopt_pending_turn: Option<String>,
 }
 
 /// A `system:session_boundary` event written on the predecessor session.
@@ -246,7 +236,6 @@ impl RotationCommit {
                     "model": model,
                 }),
             }),
-            adopt_pending_turn: None,
         }
     }
 }
@@ -346,38 +335,6 @@ async fn rotate_session(
 /// write: mint the successor on `backend`, hand the job to it, and close the
 /// predecessor. The caller owns the emit [`rotate_session`] makes after its
 /// write commits.
-/// Move the job's pending head turn `turn_id` onto `session_id`, at that
-/// session's next sequence. False, changing nothing, when the turn is no
-/// longer pending or no longer the job's head.
-pub(crate) async fn adopt_pending_turn_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    job_id: &str,
-    turn_id: &str,
-    session_id: &str,
-) -> Result<bool, DbError> {
-    let changed = conn
-        .execute(
-            "UPDATE turns
-                SET session_id = ?1,
-                    sequence = (SELECT COALESCE(MAX(sequence), 0) + 1 FROM turns WHERE session_id = ?1),
-                    updated_at = ?2
-              WHERE id = ?3 AND job_id = ?4 AND state = 'pending'
-                AND id = (SELECT current_turn_id FROM jobs WHERE id = ?4)",
-            params![session_id, chrono::Utc::now().timestamp(), turn_id, job_id],
-        )
-        .await?;
-    if changed != 1 {
-        return Ok(false);
-    }
-    let _ = cairn_db::stored_status::notifications::turn_state_written(
-        conn,
-        turn_id,
-        cairn_db::stored_status::notifications::FailureOwner::Operator,
-    )
-    .await?;
-    Ok(true)
-}
-
 // Callers own teardown: lifecycle rotations stop first; provider changes stop after commit.
 pub(crate) async fn rotate_session_conn(
     conn: &cairn_db::storage::TrackedConnection,
@@ -465,13 +422,6 @@ pub(crate) async fn rotate_session_conn(
                 boundary.payload.clone(),
             )
             .await?;
-        }
-        if let Some(turn_id) = commit.adopt_pending_turn.as_deref() {
-            if !adopt_pending_turn_conn(conn, job_id, turn_id, &new_id).await? {
-                return Err(DbError::internal(format!(
-                    "turn {turn_id} is no longer job {job_id}'s pending head; rotation rolled back"
-                )));
-            }
         }
     }
 
@@ -646,7 +596,6 @@ mod tests {
                     "initiatedBy": "operator",
                 }),
             }),
-            adopt_pending_turn: None,
         })
     }
 

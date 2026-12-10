@@ -224,10 +224,6 @@ pub(super) struct PreparedExecution {
     /// ([`resource_profiles::source_committed_at`]). `None` for scratch work,
     /// which runs no project source.
     pub(super) source_store: Option<PathBuf>,
-    /// The memory class of each of an agent batch's items, index-aligned,
-    /// that its submitter proved from the commit it runs at
-    /// (`narrow_compile`); empty, so every item heavy, for any other work.
-    pub(super) batch_memory_classes: Vec<crate::execution::selection::MemoryClass>,
 }
 
 #[derive(Clone)]
@@ -442,9 +438,6 @@ impl Drop for EntryDropGuard {
             ),
         };
         self.pool.queue.withdraw(&identity, cause, unix_time_ms());
-        if self.granted_to.is_some() && self.pool.owns_operator_act(&identity) {
-            return;
-        }
         if let Some(stopped_at) = stopped_at {
             if self.granted_to.is_some() && self.pool.check_shutdown(&identity, stopped_at) {
                 return;
@@ -496,23 +489,6 @@ impl Fleet {
                     return false;
                 }
                 let key = (request_id, attempt_id);
-                if self.operator_act_executor(&key).as_deref() == Some(executor_id) {
-                    scrub_cell_outcome(&mut outcome);
-                    if let CellOutcome::Completed { metadata, .. } = &mut outcome {
-                        let connections = self.lock_connections();
-                        let Some(connection) = connections.get(executor_id) else {
-                            return false;
-                        };
-                        metadata.executor_id = connection.identity.executor_id.clone();
-                        metadata.executor_device_id = connection.identity.device_id.clone();
-                        metadata.executor_connection_generation = connection.generation;
-                        metadata.executor_protocol_version = self.queue.placed_protocol_of(&key);
-                    }
-                    self.hold_operator_act_result(&key, executor_id, &outcome);
-                    if self.queue.binding_of(&key).is_none() {
-                        return false;
-                    }
-                }
                 if self.queue.binding_of(&key).is_none()
                     && self.is_direct_check_result(&key, executor_id)
                     && self
@@ -620,7 +596,6 @@ impl Fleet {
                     metadata.executor_connection_generation = bound_generation;
                     metadata.executor_protocol_version = self.queue.placed_protocol_of(&key);
                 }
-                self.shared_attempt_ended(&key, executor_id, bound_generation);
                 let direct = self.is_direct_check_result(&key, executor_id);
                 if direct {
                     self.receive_direct_check_result(&key, executor_id);
@@ -660,12 +635,9 @@ impl Fleet {
             // A machine takes responsibility for an entry it was offered. This
             // is the moment work binds; the placement pass waiting on the entry
             // sees the transition and sends the grant.
-            // The local room forgets a released hold immediately, but a shared
-            // lifetime charge waits for the matching release acknowledgment.
-            ExecutorMessage::HeadroomReleased { entry_id } => {
-                self.shared_headroom_released(&entry_id, executor_id, generation);
-                false
-            }
+            // The dispatcher forgets a hold when it sends the release, so the
+            // acknowledgement has nothing left to finish.
+            ExecutorMessage::HeadroomReleased { .. } => false,
             ExecutorMessage::Claim { entry_id } => {
                 match self
                     .queue
@@ -715,10 +687,6 @@ impl Fleet {
                 // lasts. The first answer of a kind is the news;
                 // its repeats are folded into the entry's recorded decline and
                 // logged quietly.
-                // A refusal after a grant is not proof that nothing ran.
-                let was_offered = matches!(self.queue.state_of(&entry_id),
-                    Some(queue::EntryState::Offered { executor_id: ref on, generation: link, .. })
-                        if on == executor_id && link == generation);
                 let recorded = self.queue.decline(
                     &entry_id,
                     executor_id,
@@ -736,9 +704,6 @@ impl Fleet {
                     }
                 }
                 if matches!(recorded, queue::DeclineRecord::Recorded { .. }) {
-                    if was_offered {
-                        self.shared_offer_refused(&entry_id, executor_id, generation);
-                    }
                     let room_seq = self
                         .lock_connections()
                         .get(executor_id)
@@ -940,31 +905,6 @@ impl Fleet {
                 self.deliver_deployment_report(executor_id, command_id, deployment, phase);
                 false
             }
-            ExecutorMessage::WeightHoldings {
-                files,
-                refs,
-                local,
-                roots,
-            } => {
-                self.record_weight_holdings(executor_id, files, refs, local, roots);
-                false
-            }
-            ExecutorMessage::BlobGrantsAck {
-                correlation_id,
-                accepted,
-                serving,
-            } => {
-                self.deliver_blob_ack(&correlation_id, accepted, serving);
-                false
-            }
-            ExecutorMessage::PeerSourceFailed {
-                holder,
-                file,
-                reason,
-            } => {
-                self.note_peer_source_failed(executor_id, holder, file, reason);
-                false
-            }
             _ => false,
         }
     }
@@ -977,19 +917,9 @@ impl Fleet {
     /// subscriber is still holding on. Residency acquisitions use the same
     /// queue ownership; a response correlation is not a second liveness source.
     /// The complete set is scoped to the bound executor and generation.
-    ///
-    /// A queued request this link was asked to hold headroom for is named too,
-    /// though no offer binds it: the machine keeps a hold only while the report
-    /// names its request. It stops being named when the request leaves the
-    /// dispatcher, holds its room elsewhere, or the link ends.
     pub(super) fn waiting_request_ids(&self, executor_id: &str, generation: u64) -> Vec<String> {
-        // The placing lock is released before the queue's is taken.
-        let reserved = self.reserved_on_link(executor_id, generation);
-        let mut ids = self
-            .queue
-            .waiting_request_ids(executor_id, generation, &reserved);
+        let mut ids = self.queue.waiting_request_ids(executor_id, generation);
         ids.extend(self.adopting.lock().unwrap().iter().cloned());
-        ids.extend(self.operator_act_request_ids(executor_id));
         ids.extend(
             self.check_claims_for_machine(executor_id)
                 .into_iter()
@@ -1011,11 +941,7 @@ impl Fleet {
         let _ = self.send_to(
             executor_id,
             generation,
-            ExecutorMessage::WaitingRequests {
-                request_ids,
-                shared_memory_ack: self.shared_memory_settlement_ack(executor_id, generation),
-                shared_memory_tracking: Some(self.shared_memory_tracking(executor_id)),
-            },
+            ExecutorMessage::WaitingRequests { request_ids },
         );
     }
 
@@ -1676,58 +1602,25 @@ impl Fleet {
         self.cancel_request_with_cause(request_id, CancelCause::OperatorRetracted)
     }
 
-    /// Withdraw one request's own consumer, and the work behind it only when
-    /// nobody else is waiting on that work.
-    ///
-    /// A request is found by its consumer first. A check request waits under
-    /// its check subscriber ([`Self::check_subscriber`]) rather than under the
-    /// identity it leads with, so both names are looked up: missing it would
-    /// fall through to retiring the queue item, and with it every other
-    /// request that coalesced onto that item.
     pub(crate) fn cancel_request_with_cause(
         &self,
         request_id: &str,
         cause: CancelCause,
     ) -> CancelOutcome {
-        let check_subscriber = format!("{request_id}{CHECK_SUBSCRIBER_SUFFIX}");
-        let (subscriber, remaining_after) = {
-            let registry = self.in_flight.lock().unwrap();
-            let subscriber = registry
-                .subscriber_keys
-                .keys()
-                .find(|(id, _)| id == request_id || *id == check_subscriber)
-                .cloned();
-            let remaining_after = subscriber
-                .as_ref()
-                .and_then(|identity| registry.subscriber_keys.get(identity))
-                .and_then(|key| registry.by_key.get(key))
-                .map_or(0, |execution| execution.subscribers.len().saturating_sub(1));
-            (subscriber, remaining_after)
-        };
+        let subscriber = self
+            .in_flight
+            .lock()
+            .unwrap()
+            .subscriber_keys
+            .keys()
+            .find(|(id, _)| id == request_id)
+            .cloned();
         // A request whose result upload this runner has seen is past its
         // commands: nothing is left to stop, and its result settles it.
         if self.request_is_publishing(request_id) {
             return CancelOutcome::Unknown;
         }
         if let Some(identity) = subscriber {
-            // A purpose item that only joined another leader's execution ends
-            // through its own retirement, which releases its subscriptions and
-            // its cadence consumers and leaves the question owing the joined
-            // execution if this was its last subscriber.
-            let joiner = self
-                .purpose_joiners
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(_, (_, subscribers))| subscribers.contains(&identity))
-                .map(|(item, _)| item.clone());
-            if let Some(item) = joiner {
-                self.retire_item(&item, cause);
-                return match remaining_after {
-                    0 => CancelOutcome::Stopping,
-                    remaining => CancelOutcome::Released { remaining },
-                };
-            }
             return match self.detach_coalesced_subscriber(&identity, Some(cause.clone())) {
                 Detachment::Retired { leader } => {
                     // Retiring, not retired: the key stays owed until this
@@ -1747,23 +1640,6 @@ impl Fleet {
         let Some(identity) = self.queue.attempt_identity_of(request_id) else {
             return CancelOutcome::Unknown;
         };
-        // The item leads an execution other requests still wait on, and this
-        // request's own consumer is already gone: retiring the item would end
-        // their answers for a cancel none of them asked for.
-        let others_waiting = self
-            .in_flight
-            .lock()
-            .unwrap()
-            .by_key
-            .iter()
-            .filter(|(key, _)| key.leader == identity)
-            .map(|(_, execution)| execution.subscribers.len())
-            .sum::<usize>();
-        if others_waiting > 0 {
-            return CancelOutcome::Released {
-                remaining: others_waiting,
-            };
-        }
         self.purposes
             .lock()
             .unwrap()
@@ -2088,7 +1964,6 @@ impl Fleet {
                     waiter: tx,
                     priority: request.priority,
                     requesting_job_id: request.requesting_job_id.clone(),
-                    seat: super::seat::Seat::Ordinary,
                 },
             );
             if opened {
@@ -2186,7 +2061,7 @@ impl Fleet {
                 }
                 let leader = (request.request_id.clone(), request.attempt_id.clone());
                 let executed = pool
-                    .execute_prepared_accounted(&orch, request, None, prepared, None, None)
+                    .execute_prepared_accounted(&orch, request, None, prepared, None)
                     .await;
                 pool.cancelled_leaders.lock().unwrap().remove(&leader);
                 pool.coalesced_leaders.lock().unwrap().remove(&leader);
@@ -2321,7 +2196,6 @@ impl Fleet {
             }
         }
         ProcessBatch {
-            preview: None,
             files,
             runtime_packages: Vec::new(),
             sequential: true,
@@ -2357,9 +2231,8 @@ impl Fleet {
         item: PureVerdictBatchItem,
         run_context: Option<crate::mcp::handlers::RunContext>,
         check_status_board: Option<crate::execution::checks::CheckStatusBoard>,
-        seat: super::seat::CheckSeat,
+        purpose: Option<purpose::PurposeKey>,
     ) -> CoalescedDelivery {
-        let purpose = seat.purpose().cloned();
         if request.mutation_policy != MutationPolicy::PureVerdict {
             return Err(CoalescedWaitError::refused(executor_unavailable(
                 "a check verdict requires the pure-verdict mutation policy".into(),
@@ -2381,12 +2254,11 @@ impl Fleet {
             // admitting first could dispatch beside one this process has not
             // read yet.
             self.await_purpose_debts_loaded().await;
-            let armed_at = unix_time_ms();
             let admission =
                 self.purposes
                     .lock()
                     .unwrap()
-                    .admit(key.clone(), leader.clone(), armed_at);
+                    .admit(key.clone(), leader.clone(), unix_time_ms());
             match admission {
                 purpose::Admission::Admitted => {}
                 purpose::Admission::Replaced { retire, phase } => {
@@ -2476,7 +2348,6 @@ impl Fleet {
                     waiter: tx,
                     priority: request.priority,
                     requesting_job_id: request.requesting_job_id.clone(),
-                    seat: seat.seat(),
                 },
             );
             if let Some(handle) = &manual_handle {
@@ -2499,13 +2370,6 @@ impl Fleet {
                 (physical, None)
             }
         };
-        // A joined execution now answers this request too, so it waits in
-        // the seat of all its requests together: a review lifts a one-off or
-        // a fresh main-cadence run out of yielding, and a main-cadence lane
-        // brings its ceiling.
-        if newly_claimed.is_none() {
-            self.reseat_leader(&physical);
-        }
         let admission_subscriber = CoalescedSubscriberDropGuard {
             pool: self.clone(),
             identity: subscriber.clone(),
@@ -2697,28 +2561,23 @@ impl Fleet {
             self.spawn_leader(async move {
                 let mut completion_guard = completion_guard;
                 let mut request = request;
-                let (outcome, account, abandoned_grant) =
-                    match pool.prepare_execution(&orch, &mut request).await {
-                        Ok(prepared) => {
-                            if let Some(preparing) =
-                                pool.preparing_leaders.lock().unwrap().get_mut(&leader)
-                            {
-                                preparing.last_progress_unix_ms = unix_time_ms();
-                            }
-                            let executed = pool
-                                .execute_prepared_accounted(
-                                    &orch,
-                                    request,
-                                    Some(batch),
-                                    prepared,
-                                    None,
-                                    None,
-                                )
-                                .await;
-                            (executed.outcome, executed.account, executed.abandoned_grant)
+                let (outcome, account, abandoned_grant) = match pool
+                    .prepare_execution(&orch, &mut request)
+                    .await
+                {
+                    Ok(prepared) => {
+                        if let Some(preparing) =
+                            pool.preparing_leaders.lock().unwrap().get_mut(&leader)
+                        {
+                            preparing.last_progress_unix_ms = unix_time_ms();
                         }
-                        Err(outcome) => (outcome, CellAccount::default(), None),
-                    };
+                        let executed = pool
+                            .execute_prepared_accounted(&orch, request, Some(batch), prepared, None)
+                            .await;
+                        (executed.outcome, executed.account, executed.abandoned_grant)
+                    }
+                    Err(outcome) => (outcome, CellAccount::default(), None),
+                };
                 let settled = |outcome: CellOutcome| LeaderSettlement::Settled {
                     outcome,
                     account: account.clone(),
@@ -2855,13 +2714,20 @@ impl Fleet {
         }
     }
 
+    /// What every agent batch relies on of the executor that runs it, whatever
+    /// its items ask besides. The batch's request carries it from the start, so
+    /// the home acquired for the batch, and the check that a kept home can still
+    /// run it, hold that machine to what dispatch does.
+    pub(crate) const AGENT_BATCH_PEER_FEATURES:
+        &'static [cairn_common::executor_protocol::PeerFeature] =
+        &[cairn_common::executor_protocol::PeerFeature::BoundedBatchPreparation];
+
     pub(crate) async fn submit_run_batch(
         &self,
         orch: &Orchestrator,
         mut request: CellRequest,
         batch: ResolvedRunBatch,
         stop: &PlacementStop,
-        binding: Option<GrantBinding>,
     ) -> ExecutedRequest {
         let identity = (request.request_id.clone(), request.attempt_id.clone());
         let cancelled = || CellOutcome::Cancelled {
@@ -2938,13 +2804,6 @@ impl Fleet {
             ),
             _ => None,
         };
-        // An ad hoc compile is narrow only by the project's own declaration
-        // of what makes its checks heavy. A batch in the live checkout
-        // compiles what is on disk there, not its commit, so it is never
-        // proved narrow.
-        let narrow_declaration = declared_checks
-            .as_ref()
-            .and_then(crate::mcp::handlers::run::DeclaredChecks::narrow_memory_class);
         let node_scratch = batch.node_scratch.clone();
         let mut batch = match serialize_process_batch(
             batch,
@@ -2967,33 +2826,17 @@ impl Fleet {
             }
         };
         batch.node_scratch = node_scratch;
-        request.fenced_spawn = batch.spawns_fenced();
         request.required_peer_features = batch.required_peer_features();
+        request
+            .required_peer_features
+            .extend_from_slice(Self::AGENT_BATCH_PEER_FEATURES);
         // An agent's batch is the one submission whose requester reads the
         // outcome as a statement about whether its commands ran, so it is the
         // one that keeps the account of a grant without a result.
         let executed = match stop.until(self.prepare_execution(orch, &mut request)).await {
-            Some(Ok(mut prepared)) => {
-                if let Some(declaration) = narrow_declaration.as_ref() {
-                    prepared.batch_memory_classes =
-                        Box::pin(super::narrow_compile::batch_memory_classes(
-                            crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
-                            prepared.source_store.as_deref(),
-                            &request.base_commit,
-                            &batch.items,
-                            declaration,
-                        ))
-                        .await;
-                }
-                self.execute_prepared_accounted(
-                    orch,
-                    request,
-                    Some(batch),
-                    prepared,
-                    Some(stop),
-                    binding,
-                )
-                .await
+            Some(Ok(prepared)) => {
+                self.execute_prepared_accounted(orch, request, Some(batch), prepared, Some(stop))
+                    .await
             }
             Some(Err(outcome)) => outcome.into(),
             None => cancelled().into(),
@@ -3055,14 +2898,7 @@ impl Fleet {
         let executed = match off_frame(move || self.prepare_execution(orch, preparing)).await {
             Ok(prepared) => {
                 off_frame(|| {
-                    self.execute_prepared_accounted(
-                        orch,
-                        request,
-                        Some(batch),
-                        prepared,
-                        None,
-                        None,
-                    )
+                    self.execute_prepared_accounted(orch, request, Some(batch), prepared, None)
                 })
                 .await
             }
@@ -3116,7 +2952,6 @@ impl Fleet {
             .lock()
             .unwrap()
             .settle_text(stream_id, &payload);
-        self.note_operator_output(stream_id, &payload);
         if !payload.is_empty() {
             if let Some(board) = &context.check_status_board {
                 board.note_output(&payload);
@@ -3359,10 +3194,6 @@ impl Fleet {
         self.execute_prepared(orch, request, batch, prepared).await
     }
 
-    /// Why dispatch refuses a Workspace check-class cell that carries no seal.
-    pub(crate) const UNSEALED_WORKSPACE_CHECK: &'static str =
-        "a Workspace check reached dispatch without its sealed configuration";
-
     /// Resolve what running `request` needs from this runner, and stamp the
     /// project's placement requirements onto it so every placement of it (and
     /// of every copy made from it) asks the same eligibility question.
@@ -3397,7 +3228,6 @@ impl Fleet {
                 object_plane: orch.object_plane.clone(),
                 db: orch.db.local.clone(),
                 source_store: None,
-                batch_memory_classes: Vec::new(),
             });
         }
         let (local_repo_path, project_key) =
@@ -3423,61 +3253,16 @@ impl Fleet {
         // Owned, so it no longer borrows the request it may have come from.
         let project_path = project_path.to_string();
         let project_path = project_path.as_str();
-        // Policy identity is independent of the code population root. Relative populate
-        // inputs still belong to the checkout, never to the local configuration store.
-        let project_policy = if let Some(sealed) = &request.sealed_workspace_check {
-            if sealed.project_id != request.project_id || sealed.sha.is_empty() {
-                return Err(CellOutcome::Unavailable {
-                    reason: CellUnavailableReason::Preparation,
-                    diagnostic: "invalid sealed Workspace check configuration coordinates".into(),
-                });
-            }
-            // The same payload reached selectors and placement before queueing.
-            // Never reload HEAD after a check's configuration has been sealed.
-            request.env.retain(|(key, _)| {
-                key != crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV
-            });
-            request.env.push((
-                crate::execution::check_identity::CHECK_RUNNER_INPUTS_ENV.into(),
-                sealed.runner_inputs.clone(),
-            ));
-            crate::config::project_settings::ExecutionProjectPolicy {
-                setup_commands: sealed.setup_commands.clone(),
-                populate: sealed.populate.clone(),
-                requires: sealed.requires.clone(),
-            }
-        } else {
-            let context = crate::config::project_source_context::ProjectSourceContext::load_in(
-                &orch.db.local,
-                &orch.config_dir,
-                &request.project_id,
-            )
-            .await
-            .map_err(|error| CellOutcome::Unavailable {
-                reason: CellUnavailableReason::Preparation,
-                diagnostic: project_config_refusal(&error),
-            })?;
-            // Check-class cells are verdicts. A Workspace verdict runs under
-            // the snapshot sealed when it was planned, so one arriving without
-            // a seal is refused rather than prepared from today's HEAD with
-            // runners free to read the checkout's declarations.
-            if context.is_workspace()
-                && matches!(
-                    request.placement_work_class,
-                    PlacementWorkClass::ReviewChecks | PlacementWorkClass::WriteChecks
-                )
-            {
-                return Err(CellOutcome::Unavailable {
-                    reason: CellUnavailableReason::Preparation,
-                    diagnostic: Self::UNSEALED_WORKSPACE_CHECK.into(),
-                });
-            }
-            crate::config::project_settings::load_execution_project_policy(&context.source())
+        // Resolve setup from the primary checkout, from the canonical project configuration;
+        // the requested commit may contain an older project configuration. This hot path is
+        // deliberately fallible and side-effect free: it must neither migrate config nor run
+        // a command after invalid setup policy was defaulted away.
+        let project_policy =
+            crate::config::project_settings::load_execution_project_policy(Path::new(project_path))
                 .map_err(|error| CellOutcome::Unavailable {
                     reason: CellUnavailableReason::Preparation,
                     diagnostic: project_config_refusal(&error),
-                })?
-        };
+                })?;
         self.stamp_project_requirements(
             request,
             &project_policy.setup_commands,
@@ -3505,7 +3290,6 @@ impl Fleet {
                 &orch.config_dir,
                 Path::new(project_path),
             )),
-            batch_memory_classes: Vec::new(),
         })
     }
 
@@ -3562,7 +3346,7 @@ impl Fleet {
         batch: Option<ProcessBatch>,
         prepared: PreparedExecution,
     ) -> CellOutcome {
-        self.execute_prepared_accounted(orch, request, batch, prepared, None, None)
+        self.execute_prepared_accounted(orch, request, batch, prepared, None)
             .await
             .outcome
     }
@@ -3626,11 +3410,9 @@ impl Fleet {
         batch: Option<ProcessBatch>,
         prepared: PreparedExecution,
         stop: Option<&PlacementStop>,
-        binding: Option<GrantBinding>,
     ) -> ExecutedRequest {
         let key = (request.request_id.clone(), request.attempt_id.clone());
-        let mut executed =
-            off_frame(|| self.execute_entry(orch, request, batch, prepared, stop, binding)).await;
+        let mut executed = off_frame(|| self.execute_entry(request, batch, prepared, stop)).await;
         if stop.is_some() {
             self.cancelled_leaders.lock().unwrap().remove(&key);
         }
@@ -3646,22 +3428,6 @@ impl Fleet {
         executed
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) async fn submit_bound_for_test(
-        &self,
-        orch: &Orchestrator,
-        mut request: CellRequest,
-        batch: ProcessBatch,
-        binding: GrantBinding,
-    ) -> ExecutedRequest {
-        let prepared = match self.prepare_execution(orch, &mut request).await {
-            Ok(prepared) => prepared,
-            Err(outcome) => return outcome.into(),
-        };
-        self.execute_prepared_accounted(orch, request, Some(batch), prepared, None, Some(binding))
-            .await
-    }
-
     /// Queue, place, grant, and await one request. Every path that returns
     /// before the grant converts its outcome with `into()`, which states that
     /// nothing was granted.
@@ -3675,12 +3441,10 @@ impl Fleet {
     /// of the grant, because the batch may already have run.
     pub(super) async fn execute_entry(
         &self,
-        orch: &Orchestrator,
         request: CellRequest,
         batch: Option<ProcessBatch>,
         prepared: PreparedExecution,
         stop: Option<&PlacementStop>,
-        binding: Option<GrantBinding>,
     ) -> ExecutedRequest {
         let PreparedExecution {
             executor_config,
@@ -3689,7 +3453,6 @@ impl Fleet {
             cell_client_env,
             placement_policy,
             source_store,
-            batch_memory_classes,
         } = prepared;
         let mut request = request;
         if let Err(diagnostic) = require_colocated_population(&mut request, &executor_config) {
@@ -3701,12 +3464,7 @@ impl Fleet {
             }
             .into();
         }
-        let plan = ReservationPlan::with_memory_classes(
-            db.clone(),
-            &request,
-            batch.as_ref(),
-            &batch_memory_classes,
-        );
+        let plan = ReservationPlan::new(db.clone(), &request, batch.as_ref());
         let key = (request.request_id.clone(), request.attempt_id.clone());
         // Nothing queued after the stop could be waited on by anyone.
         if let Some(stopped_at) = self.runner_stop.at() {
@@ -3738,7 +3496,7 @@ impl Fleet {
             .collect();
         let batch_items_share_the_machine = plan.parallel_width > 1;
         let profile_identity = request.command_resource_identity.clone();
-        let seat = self.seat_of(&key);
+        let standing = self.purposes.lock().unwrap().live_key_of(&key).is_some();
         // One entry stands for this work from here until it settles. Placement
         // may offer it to several machines in turn; the entry, the waiter behind
         // it, and its binding chain outlive every one of those attempts.
@@ -3750,7 +3508,7 @@ impl Fleet {
                 execution_residency: batch
                     .as_ref()
                     .and_then(|batch| batch.execution_residency.clone()),
-                seat,
+                standing,
             },
             unix_time_ms(),
         ) else {
@@ -3772,20 +3530,14 @@ impl Fleet {
             entry_id: entry_id.clone(),
         };
         let mut deliveries = None;
-        if let Some(control) = binding.as_ref() {
-            control
-                .set_waiting("waiting for a machine in the fleet queue".into())
-                .await;
-        }
         // Offer, and let the machine answer from its own live facts. A decline
         // is routing information rather than a failure: the entry comes back
         // around this loop to the next candidate, having never been parked.
         // The loop also yields whether the placement a machine claimed went
         // above that machine's memory ceiling, which the caller is owed
         // whatever the outcome.
-        let (selected, request, batch, profile_context, claimed_above_ceiling, mut shared_grant) = loop {
+        let (selected, request, batch, profile_context, claimed_above_ceiling) = loop {
             let Placement {
-                shared_charge_id,
                 selected,
                 reservation,
                 mut decision,
@@ -3829,7 +3581,6 @@ impl Fleet {
                     return outcome.into();
                 }
             };
-            let shared_grant = assignments::PendingSharedGrant::new(self, shared_charge_id);
             // Only now is the machine known. The compile daemon is this
             // machine's, reachable on loopback and named by its paths, so a
             // batch placed on a remote executor keeps whatever cache that host
@@ -3894,76 +3645,16 @@ impl Fleet {
                     &selected,
                     &mut decision,
                     headroom,
-                    shared_charge_id,
                 ) => answer,
             };
             match answer {
                 OfferAnswer::Claimed => {
-                    if let Some(control) = binding.as_ref() {
-                        // A claim reserves the machine's resources, but confers no
-                        // permission to execute until the branch is bound.
-                        let horizon = std::time::Duration::from_millis(
-                            request.wait_horizon_unix_ms.saturating_sub(unix_time_ms()),
-                        );
-                        let mut binding_finished = false;
-                        let mut bind = Box::pin(control.bind_at_grant(orch, &mut attempt_request));
-                        let bound = tokio::select! {
-                            biased;
-                            stopped_at = self.runner_stop.stopped() => {
-                                Err(self.stopped_outcome(stopped_at, &key, None).into())
-                            }
-                            () = self.retired_or_stopped(&key, stop) => {
-                                Err(CellOutcome::Cancelled {
-                                    request_id: key.0.clone(),
-                                    attempt_id: key.1.clone(),
-                                }.into())
-                            }
-                            () = tokio::time::sleep(horizon) => {
-                                Err(self.refuse_at_horizon(
-                                    &request, &placement_policy, Some(&entry_id), Vec::new(),
-                                ).into())
-                            }
-                            () = control.grant_binding_budget() => {
-                                Err(grant_binding_failure(GrantBindingError::Retry(format!(
-                                    "binding the branch at grant exceeded {} seconds",
-                                    crate::mcp::handlers::run::GRANT_BINDING_BUDGET.as_secs(),
-                                ))))
-                            }
-                            result = &mut bind => {
-                                binding_finished = true;
-                                result.map_err(grant_binding_failure)
-                            },
-                        };
-                        if let Err(executed) = bound {
-                            // dispatcher_claimed already removed the placement;
-                            // this attempt must leave the queue, not be requeued.
-                            withdraw_claim(&selected, &entry_id);
-                            self.queue
-                                .take(&key, queue::TerminalState::Cancelled, unix_time_ms());
-                            guard.disarm();
-                            drop(shared_grant);
-                            // A dropped COMMIT can still commit. Release the
-                            // machine promptly, but fence that write and remove
-                            // unaccepted authority before retry or settlement.
-                            if !binding_finished {
-                                let _ = bind.await;
-                            } else {
-                                drop(bind);
-                            }
-                            if let Err(error) = control.discard_ungranted(orch).await {
-                                return grant_binding_failure(GrantBindingError::Permanent(error));
-                            }
-                            return executed;
-                        }
-                        drop(bind);
-                    }
                     break (
                         selected,
                         attempt_request,
                         attempt_batch,
                         profile_context,
                         above_ceiling,
-                        shared_grant,
                     );
                 }
                 OfferAnswer::Requeued => continue,
@@ -3972,7 +3663,7 @@ impl Fleet {
                         &request,
                         &placement_policy,
                         Some(&entry_id),
-                        vec![self.unanswered_offer_rejection(&selected.executor_id)],
+                        Vec::new(),
                     );
                     self.queue
                         .take(&key, queue::TerminalState::Expired, unix_time_ms());
@@ -4015,11 +3706,6 @@ impl Fleet {
             self.queue
                 .take(&key, queue::TerminalState::Cancelled, unix_time_ms());
             guard.disarm();
-            if let Some(control) = binding.as_ref() {
-                if let Err(error) = control.discard_ungranted(orch).await {
-                    return grant_binding_failure(GrantBindingError::Permanent(error));
-                }
-            }
             return CellOutcome::Unavailable {
                 reason: CellUnavailableReason::AdmissionRejected {
                     reason:
@@ -4033,9 +3719,10 @@ impl Fleet {
             ExecutorMessage::Granted { request, batch, .. } => (request, batch),
             _ => unreachable!("the preflighted grant is immutable"),
         };
-        // Prepare runner correlation while the machine claim is held. Durable
-        // grant authority and the purpose registry's dispatched record are
-        // accepted only after the immutable grant is successfully sent.
+        // The claim is the binding, so it is the moment every grant is issued:
+        // the runner context and the purpose registry's record that this item
+        // has actually been dispatched. An offer conferred neither, which is
+        // what let it be declined for free.
         if let Err(diagnostic) = self.bind_runner_context(
             batch.as_ref(),
             request,
@@ -4046,11 +3733,6 @@ impl Fleet {
                 .take(&key, queue::TerminalState::Cancelled, unix_time_ms());
             guard.disarm();
             withdraw_claim(&selected, &entry_id);
-            if let Some(control) = binding.as_ref() {
-                if let Err(error) = control.discard_ungranted(orch).await {
-                    return grant_binding_failure(GrantBindingError::Permanent(error));
-                }
-            }
             return executor_unavailable(diagnostic).into();
         }
         let project_id = request.project_id.clone();
@@ -4077,119 +3759,11 @@ impl Fleet {
                 .take(&key, queue::TerminalState::Cancelled, unix_time_ms());
             guard.disarm();
             withdraw_claim(&selected, &entry_id);
-            if let Some(control) = binding.as_ref() {
-                if let Err(error) = control.discard_ungranted(orch).await {
-                    return grant_binding_failure(GrantBindingError::Permanent(error));
-                }
-            }
             return CellOutcome::Cancelled {
                 request_id: key.0,
                 attempt_id: key.1,
             }
             .into();
-        }
-        // An operator act's grant is recorded against its request attempt
-        // before it is sent, as late as possible, so `granted_at IS NULL`
-        // proves no machine was ever sent the act: what lets a runner restart
-        // carry its acceptance (tenet 1512). The write holds only this
-        // machine's claim, never a fleet-wide lock, and is bounded as
-        // `bind_at_grant` is; on losing, the machine is released first.
-        let mut grant_mark = None;
-        let grant_record = self.operator_grant_record(&key);
-        // Fail closed: a `fenced_command` cell with no grant-record policy
-        // could be sent with nothing recording it, and a restart would then
-        // carry, and run again, an act a machine already took.
-        if grant_record.is_none() && key.0.starts_with("fenced_command:") {
-            withdraw_claim(&selected, &entry_id);
-            self.queue
-                .take(&key, queue::TerminalState::Cancelled, unix_time_ms());
-            guard.disarm();
-            if let Some(control) = binding.as_ref() {
-                if let Err(error) = control.discard_ungranted(orch).await {
-                    return grant_binding_failure(GrantBindingError::Permanent(error));
-                }
-            }
-            return executor_unavailable(
-                "a fenced_command cell reached its grant with no grant-record policy; it was refused, not sent unrecorded".into(),
-            )
-            .into();
-        }
-        if let Some(crate::operator_requests::fenced_command::GrantRecord::RecordBeforeSend(
-            marker,
-        )) = grant_record
-        {
-            let marked_at = chrono::Utc::now().timestamp_millis();
-            let horizon = std::time::Duration::from_millis(
-                request.wait_horizon_unix_ms.saturating_sub(unix_time_ms()),
-            );
-            let mut write_finished = false;
-            let gate = self.grant_mark_gate();
-            let (write_db, write_marker) = (db.clone(), marker.clone());
-            let mut write = Box::pin(async move {
-                if let Some(gate) = gate {
-                    let _ = gate.acquire().await;
-                }
-                cairn_db::storage::requests::mark_attempt_granted(
-                    &write_db,
-                    &write_marker.attempt_id,
-                    &write_marker.claim_id,
-                    marked_at,
-                )
-                .await
-            });
-            let marked: Result<(), ExecutedRequest> = tokio::select! {
-                biased;
-                stopped_at = self.runner_stop.stopped() => {
-                    Err(self.stopped_outcome(stopped_at, &key, None).into())
-                }
-                () = self.retired_or_stopped(&key, stop) => {
-                    Err(CellOutcome::Cancelled {
-                        request_id: key.0.clone(),
-                        attempt_id: key.1.clone(),
-                    }.into())
-                }
-                () = tokio::time::sleep(horizon) => {
-                    Err(self.refuse_at_horizon(
-                        request, &placement_policy, Some(&entry_id), Vec::new(),
-                    ).into())
-                }
-                () = tokio::time::sleep(self.grant_mark_budget()) => {
-                    Err(executor_unavailable(format!(
-                        "recording request attempt {}'s grant exceeded {} seconds; nothing was sent",
-                        marker.attempt_id,
-                        self.grant_mark_budget().as_secs(),
-                    )).into())
-                }
-                result = &mut write => {
-                    write_finished = true;
-                    result.map_err(|error| executor_unavailable(format!(
-                        "request attempt {}'s grant could not be recorded, so nothing was sent: {error}",
-                        marker.attempt_id,
-                    )).into())
-                }
-            };
-            if let Err(executed) = marked {
-                withdraw_claim(&selected, &entry_id);
-                self.queue
-                    .take(&key, queue::TerminalState::Cancelled, unix_time_ms());
-                guard.disarm();
-                drop(shared_grant);
-                self.take_back_operator_grant(
-                    &db,
-                    &marker,
-                    marked_at,
-                    (!write_finished).then_some(write),
-                )
-                .await;
-                if let Some(control) = binding.as_ref() {
-                    if let Err(error) = control.discard_ungranted(orch).await {
-                        return grant_binding_failure(GrantBindingError::Permanent(error));
-                    }
-                }
-                return executed;
-            }
-            drop(write);
-            grant_mark = Some((marker, marked_at));
         }
         // The object plane opens last, in the same step as the grant and after
         // every fallible thing before it has succeeded. A machine that never
@@ -4210,17 +3784,6 @@ impl Fleet {
                 &grant.scratch_id,
             );
         }
-        // Read before the grant message is handed off, which `batch` borrows.
-        let home_job = match batch
-            .as_ref()
-            .and_then(|batch| batch.execution_residency.as_ref())
-            .map(|fence| &fence.holder)
-        {
-            Some(cairn_common::executor_protocol::ResidencyHolder::Job { job_id }) => {
-                Some(job_id.clone())
-            }
-            _ => None,
-        };
         let admission = self.send_new_admission(
             &selected,
             &admission_request,
@@ -4229,13 +3792,6 @@ impl Fleet {
         );
         let sent = admission.is_ok();
         if sent {
-            if let Some(control) = binding.as_ref() {
-                control.accept_grant();
-            }
-            if let Some(job_id) = &home_job {
-                self.note_home_granted(job_id, &key.0);
-            }
-            shared_grant.delivered();
             guard.granted_to = Some(selected.executor_id.clone());
             self.purposes.lock().unwrap().dispatched(
                 &key,
@@ -4259,15 +3815,6 @@ impl Fleet {
             );
         }
         if !sent {
-            if let Some((marker, marked_at)) = &grant_mark {
-                self.take_back_operator_grant(
-                    &db,
-                    marker,
-                    *marked_at,
-                    None::<std::future::Ready<()>>,
-                )
-                .await;
-            }
             let refusal = admission.expect_err("an unsent grant has an admission error");
             self.settle_check_claim(
                 &key,
@@ -4287,11 +3834,6 @@ impl Fleet {
                 );
             }
             guard.disarm();
-            if let Some(control) = binding.as_ref() {
-                if let Err(error) = control.discard_ungranted(orch).await {
-                    return grant_binding_failure(GrantBindingError::Permanent(error));
-                }
-            }
             let outcome = if refusal.invalid_launch {
                 CellOutcome::Unavailable {
                     reason: CellUnavailableReason::AdmissionRejected {
@@ -4307,7 +3849,6 @@ impl Fleet {
             executed.account.placement = Some(placement);
             return executed;
         }
-        self.operator_act_granted(&key, selected.generation);
         let waited = tokio::select! {
             biased;
             waited = self.await_claimed_result(&key, granted_at_unix_ms, rx) => Ok(waited),
@@ -4386,7 +3927,7 @@ impl Fleet {
         // An answered wait is not publication: the batch's durable settlement
         // owns ResultAck, which retires the object grant. Only a wait ending
         // without an answer has lost the attempt here.
-        if abandoned_grant.is_some() && !self.owns_operator_act(&key) {
+        if abandoned_grant.is_some() {
             // A retry runs its commands again under a new attempt; this one's
             // upload no longer names the request's phase.
             self.retire_attempt_publication(&key.0, &key.1);
@@ -4437,7 +3978,6 @@ impl Fleet {
             return ExecutedRequest {
                 outcome,
                 grant_without_result,
-                grant_binding_retry: None,
                 abandoned_grant,
                 above_ceiling: claimed_above_ceiling,
                 account: CellAccount {
@@ -4492,8 +4032,6 @@ impl Fleet {
                     )
                     .await;
                 }
-                // A kill leaves no result to read, so it stays on the
-                // identity the run was placed under.
                 resource_profiles::observe_memory_kill(
                     db.clone(),
                     profile_identity.as_ref(),
@@ -4505,16 +4043,9 @@ impl Fleet {
                     *exit_code == Some(0) && !*timed_out,
                     output,
                 );
-                let (learned_identity, learned_suite) = resource_profiles::learned_as(
-                    &admission_request.project_id,
-                    profile_identity.as_ref(),
-                    request_suite.as_deref(),
-                    admission_request.command_class,
-                    output,
-                );
                 resource_profiles::observe_suite(
                     db.clone(),
-                    learned_suite.as_deref(),
+                    request_suite.as_deref(),
                     admission_request.command_class,
                     &profile_context,
                     metadata,
@@ -4525,8 +4056,7 @@ impl Fleet {
                 .await;
                 resource_profiles::observe_completed(
                     db,
-                    learned_identity.as_ref(),
-                    admission_request.command_class,
+                    profile_identity.as_ref(),
                     &profile_context,
                     metadata,
                     kind,
@@ -4575,28 +4105,13 @@ impl Fleet {
                 // began on the cell its warmth describes; any other began on
                 // what the items before or beside it built.
                 let began_on_the_cell = |index: usize| index == 0 && !batch_items_share_the_machine;
-                // Each item teaches the class its runner declared compiling,
-                // which may not be the class it was placed under.
-                let learned: Vec<_> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(index, item)| {
-                        resource_profiles::learned_as(
-                            &admission_request.project_id,
-                            batch_profile_identities.get(index).and_then(Option::as_ref),
-                            batch_suites.get(index).and_then(|suite| suite.as_deref()),
-                            batch_classes[index],
-                            &item.body,
-                        )
-                    })
-                    .collect();
                 for (index, item) in items.iter().enumerate() {
                     if item.suspended {
                         continue;
                     }
                     resource_profiles::observe_suite(
                         db.clone(),
-                        learned[index].1.as_deref(),
+                        batch_suites.get(index).and_then(|suite| suite.as_deref()),
                         batch_classes[index],
                         &profile_context,
                         &metadata.for_batch_item(item),
@@ -4652,8 +4167,7 @@ impl Fleet {
                     .await;
                     resource_profiles::observe_completed(
                         db.clone(),
-                        learned[index].0.as_ref(),
-                        batch_classes[index],
+                        Some(identity),
                         &profile_context,
                         &item_meta,
                         kind,
@@ -4667,7 +4181,6 @@ impl Fleet {
         ExecutedRequest {
             outcome,
             grant_without_result,
-            grant_binding_retry: None,
             abandoned_grant,
             above_ceiling: claimed_above_ceiling,
             account: CellAccount {
@@ -4734,12 +4247,6 @@ impl Fleet {
         granted_at_unix_ms: u64,
         mut rx: oneshot::Receiver<CellOutcome>,
     ) -> ClaimedWait {
-        if self.owns_operator_act(key) {
-            return match rx.await {
-                Ok(outcome) => ClaimedWait::Answered(Box::new(outcome)),
-                Err(_) => ClaimedWait::ChannelClosed,
-            };
-        }
         let mut watch = ClaimedAttemptWatch::granted_at(granted_at_unix_ms);
         loop {
             let bound_ms = self.claimed_attempt_silence.get();
@@ -4888,9 +4395,6 @@ impl Fleet {
     /// A result settled into its waiter in this process: acknowledge it now,
     /// unless it belongs to a run batch whose settlement acknowledges it.
     pub(super) fn acknowledge_settled_result(&self, executor_id: &str, key: &RequestIdentity) {
-        if self.owns_operator_act(key) {
-            return;
-        }
         {
             // Keep the exact claim and its ACK fence atomic with cancellation's
             // partition of request-scoped deferrals.
@@ -5093,9 +4597,7 @@ impl Fleet {
         }
         let protected = self.protected_check_claims(executor_id);
         for key in &absent {
-            self.operator_witnessed_absence(executor_id, key);
             self.account_witnessed_check_absence(executor_id, generation, key);
-            self.shared_attempt_ended(key, executor_id, generation);
             self.queue.settle(
                 key,
                 Some((executor_id, generation)),
@@ -5216,7 +4718,6 @@ impl Fleet {
                 now,
             );
             if settled {
-                self.shared_attempt_ended(key, executor_id, generation);
                 log::warn!(
                     "executor_id={executor_id} reattached at generation {generation} without request {} attempt {} (running at generation {})",
                     key.0,
@@ -5563,7 +5064,6 @@ pub(super) fn serialize_process_batch(
         Vec::new()
     };
     Ok(ProcessBatch {
-        preview: None,
         files: Vec::new(),
         runtime_packages,
         sequential: batch.originally_sequential,
@@ -5796,35 +5296,9 @@ pub(crate) struct GrantWithoutResult {
     pub(crate) connection_drops: Option<usize>,
 }
 
-/// Runner-side authority that binds a run batch's base before execution.
-pub(crate) type GrantBinding = Arc<crate::mcp::handlers::run::BatchControl>;
-
-#[derive(Debug)]
-pub(crate) enum GrantBindingError {
-    Retry(String),
-    Permanent(String),
-}
-
-fn grant_binding_failure(error: GrantBindingError) -> ExecutedRequest {
-    let (diagnostic, retry) = match error {
-        GrantBindingError::Retry(reason) => (reason, true),
-        GrantBindingError::Permanent(reason) => (reason, false),
-    };
-    let mut executed: ExecutedRequest = CellOutcome::Unavailable {
-        reason: CellUnavailableReason::Preparation,
-        diagnostic: diagnostic.clone(),
-    }
-    .into();
-    executed.grant_binding_retry = retry.then_some(diagnostic);
-    executed
-}
-
 /// A request's outcome, and whether the runner rather than the executor
 /// answered a grant it had delivered.
 pub(crate) struct ExecutedRequest {
-    /// Nothing was granted; retry placement under the original wait horizon
-    /// and seniority rather than classifying this as a machine failure.
-    pub(crate) grant_binding_retry: Option<String>,
     pub(crate) outcome: CellOutcome,
     pub(crate) grant_without_result: Option<GrantWithoutResult>,
     /// Why the runner stopped waiting on a grant it had delivered without the
@@ -5864,7 +5338,6 @@ impl From<CellOutcome> for ExecutedRequest {
         Self {
             outcome,
             grant_without_result: None,
-            grant_binding_retry: None,
             abandoned_grant: None,
             above_ceiling: None,
             account: CellAccount::default(),
@@ -5887,22 +5360,11 @@ impl From<CellOutcome> for ExecutedRequest {
 /// all of them carry the grant. For a refusal that really was pre-spawn, that
 /// costs the requester a needless look at its tree; the reverse would cost it a
 /// false "nothing ran".
-///
-/// The one exception is a refusal whose reason the executor reserves for a
-/// pre-lease check: `ResidencySuperseded` is answered only when the batch's
-/// residency fence no longer names a live residency, before any cell is leased,
-/// so it does say nothing ran.
-pub(crate) fn grant_left_without_result(outcome: &CellOutcome) -> bool {
-    match outcome {
-        CellOutcome::Unavailable {
-            reason: CellUnavailableReason::ResidencySuperseded,
-            ..
-        } => false,
-        CellOutcome::Unavailable { .. } | CellOutcome::StorageFailure { .. } => true,
-        CellOutcome::Completed { .. }
-        | CellOutcome::FailedAfterExecution { .. }
-        | CellOutcome::Cancelled { .. } => false,
-    }
+pub(super) fn grant_left_without_result(outcome: &CellOutcome) -> bool {
+    matches!(
+        outcome,
+        CellOutcome::Unavailable { .. } | CellOutcome::StorageFailure { .. }
+    )
 }
 
 pub(super) fn executor_unavailable(diagnostic: String) -> CellOutcome {
@@ -6035,35 +5497,5 @@ pub(super) fn name_placement_in_object_refusal(
             diagnostic: format!("on executor {executor_id} generation {generation}: {diagnostic}"),
         },
         other => other,
-    }
-}
-
-#[cfg(test)]
-mod grant_binding_tests {
-    use super::*;
-
-    #[test]
-    fn grant_binding_failure_retries_only_transient_failures_without_a_grant() {
-        for (error, expected_retry) in [
-            (
-                GrantBindingError::Retry("branch busy".into()),
-                Some("branch busy"),
-            ),
-            (GrantBindingError::Permanent("branch gone".into()), None),
-        ] {
-            let executed = grant_binding_failure(error);
-            assert_eq!(executed.grant_binding_retry.as_deref(), expected_retry);
-            assert!(matches!(
-                executed.outcome,
-                CellOutcome::Unavailable {
-                    reason: CellUnavailableReason::Preparation,
-                    ..
-                }
-            ));
-            assert!(executed.grant_without_result.is_none());
-            assert!(executed.abandoned_grant.is_none());
-            assert!(executed.account.placement.is_none());
-            assert!(executed.account.left_running.is_none());
-        }
     }
 }

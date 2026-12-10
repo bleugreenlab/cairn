@@ -5,9 +5,7 @@ use cairn_core::internal::mcp::handlers::run::detached::*;
 use cairn_core::internal::orchestrator::Orchestrator;
 
 async fn page(orch: &Orchestrator, request_id: &str) -> String {
-    cairn_resources::testing::request_lifecycle::read_request(orch, "p", request_id, false)
-        .await
-        .unwrap()
+    cairn_resources::testing::request_lifecycle::read_request(orch, "p", request_id, false).await
 }
 
 #[tokio::test]

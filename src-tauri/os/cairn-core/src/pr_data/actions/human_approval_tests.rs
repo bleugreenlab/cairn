@@ -41,8 +41,7 @@ impl Recorder {
     }
 }
 
-type Fut<'a> =
-    Pin<Box<dyn Future<Output = Result<HttpResponse, crate::services::HttpError>> + Send + 'a>>;
+type Fut<'a> = Pin<Box<dyn Future<Output = Result<HttpResponse, String>> + Send + 'a>>;
 
 impl HttpClient for Recorder {
     fn get(&self, url: &str, headers: reqwest::header::HeaderMap) -> Fut<'_> {
@@ -645,7 +644,6 @@ fn lane(
 ) -> NodeCheckStatus {
     NodeCheckStatus {
         observation_id: None,
-        citation: None,
         job_id: "job".into(),
         request_id: None,
         name: name.into(),

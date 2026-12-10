@@ -27,7 +27,7 @@
 //!    URL at all.
 //! 3. **A revocation.** Every handle to a lease shares one state, so revoking it
 //!    reaches holders that already have it. That is why [`CredentialLease`] may
-//!    be cloned where [`super::BrokeredSecret`] may not:
+//!    be cloned where [`super::broker::BrokeredSecret`] may not:
 //!    `BrokeredSecret` forbids `Clone` because a copy is an un-zeroized
 //!    duplicate nobody can reach, while a lease handle points at one revocable
 //!    cell, so a copy is exactly as revocable as the original.
@@ -192,7 +192,7 @@ struct LeaseState {
 /// where it was sending it.
 ///
 /// `Clone` is deliberately present, and it is the one impl this type has that
-/// [`super::BrokeredSecret`] refuses. See the module docs: a clone here
+/// [`super::broker::BrokeredSecret`] refuses. See the module docs: a clone here
 /// duplicates a pointer to one revocable cell, not the material.
 #[derive(Clone)]
 pub struct CredentialLease(Arc<LeaseState>);
@@ -391,8 +391,7 @@ impl LeaseBook {
             super::broker::Declared::Secret,
             terms.purpose,
             material.clone(),
-        )
-        .unwrap_or_else(super::broker::Unregistered::logged);
+        );
         // Advisory on the registry, load-bearing on the lease: the registry
         // keeps scrubbing a stale value because output can outlive it, while
         // presentation stops at the deadline.

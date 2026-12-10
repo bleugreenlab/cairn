@@ -284,7 +284,6 @@ fn endpoint(url: String) -> DecisionsEndpoint {
         ],
         context_limits: None,
         extras: Default::default(),
-        withdrawal: None,
     }
 }
 

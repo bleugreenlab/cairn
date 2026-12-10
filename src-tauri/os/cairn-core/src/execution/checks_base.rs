@@ -1069,18 +1069,7 @@ async fn attribute_failing(
     let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
     for lane in failing {
         let check = lane.check.to_string();
-        match attribute_lane(
-            db,
-            &orch.config_dir,
-            coords,
-            job_id,
-            base,
-            &chain,
-            lane,
-            &names,
-        )
-        .await
-        {
+        match attribute_lane(db, coords, job_id, base, &chain, lane, &names).await {
             Ok(Some(attribution)) => {
                 attributions.insert(check, attribution);
             }
@@ -1091,10 +1080,8 @@ async fn attribute_failing(
     attributions
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn attribute_lane(
     db: &LocalDb,
-    home: &Path,
     coords: &JobCoords,
     job_id: &str,
     base: &str,
@@ -1139,9 +1126,6 @@ async fn attribute_lane(
     let unanswered = attribution.unanswered_at_base();
     if !unanswered.is_empty() {
         let platforms = crate::execution::checks::load_checks_contract_at_commit_detailed(
-            db,
-            home,
-            &coords.project_id,
             Path::new(&coords.repository_path),
             base,
         )
@@ -1676,8 +1660,6 @@ pub(crate) mod tests {
             id: "obs-main".to_string(),
             reference: "cairn://p/cairn/check-observations/e884003b".to_string(),
             commit: commit.to_string(),
-            governing_revision: None,
-            input_hash: "input".into(),
             cadence: "main".to_string(),
             platform: "linux".to_string(),
             executor_id: None,
@@ -2130,7 +2112,6 @@ pub(crate) mod tests {
             executor_finished_at_unix_ms: None,
             toolchain_fingerprint: None,
             defined_by_commit_sha: None,
-            governing_revision: None,
         };
         assert_eq!(
             failing_tests(&row("nextest", false, None)),

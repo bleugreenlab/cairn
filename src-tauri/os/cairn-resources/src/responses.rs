@@ -1,9 +1,12 @@
-use crate::library_scope::LibraryScope;
+use cairn_config::library::LibraryRoots;
 use cairn_core::config::{responses as cfg, ConfigResult};
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::mcp::{
+    handlers::skills_resources::{current_run_project, project_path_by_key},
+    types::McpCallbackRequest,
+};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_uri::*;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 async fn history_scope(o: &Orchestrator, project: Option<&str>) -> Result<String, String> {
     let Some(project) = project else {
         return Ok("workspace".into());
@@ -19,16 +22,35 @@ async fn history_scope(o: &Orchestrator, project: Option<&str>) -> Result<String
             .ok_or_else(|| format!("Project not found: {project}"))?;
     Ok(format!("project:{id}"))
 }
+async fn scope(
+    o: &Orchestrator,
+    r: &McpCallbackRequest,
+    p: Option<&str>,
+) -> Result<(Option<String>, Option<PathBuf>), String> {
+    if let Some(k) = p {
+        Ok((
+            Some(cairn_uri::canonical_project(k)),
+            Some(project_path_by_key(o, k).await?),
+        ))
+    } else {
+        Ok(match current_run_project(o, r).await {
+            Some((k, p)) => (Some(k), p),
+            None => (None, None),
+        })
+    }
+}
 pub(crate) async fn collection(
     o: &Orchestrator,
     r: &McpCallbackRequest,
     p: Option<&str>,
-) -> Result<String, String> {
-    let scope = LibraryScope::resolve(o, r, p).await?;
-    let k = scope.project_key().map(str::to_owned);
-    let list = match cfg::list_responses(&scope.roots) {
+) -> String {
+    let (k, path) = match scope(o, r, p).await {
         Ok(x) => x,
-        Err(e) => return Err(e),
+        Err(e) => return e,
+    };
+    let list = match cfg::list_responses(&LibraryRoots::at(&o.config_dir, path.as_deref())) {
+        Ok(x) => x,
+        Err(e) => return e,
     };
     let mut map = BTreeMap::new();
     let mut bad = vec![];
@@ -96,7 +118,7 @@ pub(crate) async fn collection(
     for (p, e) in bad {
         out.push_str(&format!("- invalid {} — {}\n", p.display(), e));
     }
-    Ok(out)
+    out
 }
 /// A response's allotment as one line.
 fn allotment_text(models: Option<&[cairn_config::allotment::AllotmentEntry]>) -> String {
@@ -118,13 +140,15 @@ pub(crate) async fn member(
     r: &McpCallbackRequest,
     id: &str,
     p: Option<&str>,
-) -> Result<String, String> {
-    let scope = LibraryScope::resolve(o, r, p).await?;
-    let k = scope.project_key().map(str::to_owned);
-    let x = match cfg::get_response(&scope.roots, id) {
+) -> String {
+    let (k, path) = match scope(o, r, p).await {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let x = match cfg::get_response(&LibraryRoots::at(&o.config_dir, path.as_deref()), id) {
         Ok(Some(x)) if p.is_none() || x.is_project_scoped() => x,
-        Ok(_) => return Err(format!("Response not found: {id}")),
-        Err(e) => return Err(e),
+        Ok(_) => return format!("Response not found: {id}"),
+        Err(e) => return e,
     };
     let d = &x.definition;
     let h = if x.is_project_scoped() {
@@ -178,16 +202,12 @@ pub(crate) async fn member(
         }
         Err(e) => out.push_str(&e.to_string()),
     };
-    Ok(out)
+    out
 }
-pub(crate) async fn history(
-    o: &Orchestrator,
-    id: &str,
-    project: Option<&str>,
-) -> Result<String, String> {
+pub(crate) async fn history(o: &Orchestrator, id: &str, project: Option<&str>) -> String {
     let scope_key = match history_scope(o, project).await {
         Ok(value) => value,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     match cairn_db::storage::list_response_invocations(&o.db.local, &scope_key, id, 200).await {
         Ok(v) => {
@@ -205,20 +225,15 @@ pub(crate) async fn history(
                 }
                 s.push('\n');
             }
-            Ok(s)
+            s
         }
-        Err(e) => Err(e.to_string()),
+        Err(e) => e.to_string(),
     }
 }
-pub(crate) async fn entry(
-    o: &Orchestrator,
-    id: &str,
-    seq: i64,
-    project: Option<&str>,
-) -> Result<String, String> {
+pub(crate) async fn entry(o: &Orchestrator, id: &str, seq: i64, project: Option<&str>) -> String {
     let scope_key = match history_scope(o, project).await {
         Ok(value) => value,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     match cairn_db::storage::get_response_invocation(&o.db.local, &scope_key, id, seq).await {
         Ok(Some(q)) => {
@@ -243,10 +258,10 @@ pub(crate) async fn entry(
                 q.rendered_prompt,
                 q.output_text.unwrap_or_default()
             ));
-            Ok(out)
+            out
         }
-        Ok(None) => Err(format!("Response history entry not found: {id}/{seq}")),
-        Err(e) => Err(e.to_string()),
+        Ok(None) => format!("Response history entry not found: {id}/{seq}"),
+        Err(e) => e.to_string(),
     }
 }
 
@@ -300,16 +315,12 @@ mod tests {
         .await
         .unwrap();
 
-        let rendered = entry(&orch, "builtin:workflow-condition", record.seq, None)
-            .await
-            .unwrap();
+        let rendered = entry(&orch, "builtin:workflow-condition", record.seq, None).await;
         assert!(
             rendered.contains(&format!("## error\n\n{error}")),
             "{rendered}"
         );
-        let listed = history(&orch, "builtin:workflow-condition", None)
-            .await
-            .unwrap();
+        let listed = history(&orch, "builtin:workflow-condition", None).await;
         assert!(
             listed.contains(&format!("· failed · 1 · {error}")),
             "{listed}"

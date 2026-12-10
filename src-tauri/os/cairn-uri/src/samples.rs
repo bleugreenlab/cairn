@@ -13,7 +13,7 @@
 //! sample here fails to compile, naming the variant it is missing. What each
 //! sample asserts is [`RoundTrip`].
 
-use super::types::{AttachmentRef, AttachmentScopeRef, CairnResource, ThreadHome};
+use super::types::{AttachmentRef, AttachmentScopeRef, CairnResource};
 
 /// Who reads a variant's canonical URI back into the variant.
 ///
@@ -119,8 +119,8 @@ fn project() -> String {
     "cairn".to_string()
 }
 
-fn thread() -> ThreadHome {
-    ThreadHome::top("design-review")
+fn thread() -> String {
+    "design-review".to_string()
 }
 
 fn node() -> String {
@@ -175,9 +175,6 @@ resource_samples! {
         slug: "default".to_string(),
         request_id: "req-1".to_string(),
     } => Parser,
-    ProjectPreviews { project: project() } => Parser,
-    ProjectMetrics { project: project() } => Parser,
-    ProjectMetric { project: project(), name: "execution.queue-wait-p95".to_string() } => Parser,
     ProjectSymbols { project: project(), symbol: Some("build_widget".to_string()) } => Parser,
     ProjectReferences { project: project() } => Parser,
     ProjectReference { project: project(), name: "ast-grep".to_string() } => Parser,
@@ -199,29 +196,26 @@ resource_samples! {
     IssueExecutions { project: project(), number: 42 } => Parser,
     IssueExecution { project: project(), number: 42, exec_seq: 2 } => Parser,
     Changed { project: project(), number: 42 } => Parser,
-    IssuePreview { project: project(), number: 42 } => Parser,
 
     // ---- Threads ----
     // The thread itself is the parser's; everything beneath it is the thread
     // resolver's, and `Thread { path }` is the handoff both agree on.
-    Thread { project: project(), home: thread(), path: Vec::new() } => Parser,
-    ThreadChildren { project: project(), home: thread() } => ThreadResolver,
-    ThreadQueue { project: project(), home: thread() } => ThreadResolver,
-    ThreadDb { project: project(), home: thread() } => ThreadResolver,
-    ThreadDbSchema { project: project(), home: thread() } => ThreadResolver,
-    ThreadDbTable { project: project(), home: thread(), table: "attempt log".to_string() } => ThreadResolver,
+    Thread { project: project(), name: thread(), path: Vec::new() } => Parser,
+    ThreadQueue { project: project(), thread: thread() } => ThreadResolver,
+    ThreadDb { project: project(), name: thread() } => ThreadResolver,
+    ThreadDbSchema { project: project(), name: thread() } => ThreadResolver,
+    ThreadDbTable { project: project(), name: thread(), table: "attempt log".to_string() } => ThreadResolver,
     // A pk that needs encoding: a space and a `/` must survive the trip.
     ThreadDbRow {
         project: project(),
-        home: thread(),
+        name: thread(),
         table: "attempts".to_string(),
         pk: "a b/c".to_string(),
     } => ThreadResolver,
-    ThreadServices { project: project(), home: thread() } => ThreadResolver,
-    ThreadMetrics { project: project(), home: thread() } => ThreadResolver,
-    ThreadService { project: project(), home: thread(), service: "tutor".to_string() } => ThreadResolver,
-    ThreadServiceStatus { project: project(), home: thread(), service: "tutor".to_string() } => ThreadResolver,
-    ThreadServiceLog { project: project(), home: thread(), service: "tutor".to_string() } => ThreadResolver,
+    ThreadServices { project: project(), name: thread() } => ThreadResolver,
+    ThreadService { project: project(), name: thread(), service: "tutor".to_string() } => ThreadResolver,
+    ThreadServiceStatus { project: project(), name: thread(), service: "tutor".to_string() } => ThreadResolver,
+    ThreadServiceLog { project: project(), name: thread(), service: "tutor".to_string() } => ThreadResolver,
 
     // ---- Node jobs ----
     Node { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
@@ -251,8 +245,6 @@ resource_samples! {
     } => Parser,
     NodeDiff { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeRebase { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
-    NodePreview { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
-    NodeMetrics { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeMessages { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeProgress { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeTasks {

@@ -25,7 +25,7 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
@@ -292,8 +292,8 @@ pub trait SourceProvider: Send + Sync {
     }
 }
 
-/// The production sources: the project's selected committed configuration
-/// source, a thread's own store, or an installed pack.
+/// The production sources: a project's default-branch tip, and a thread's
+/// own store.
 pub(crate) struct OwnerSources;
 
 #[async_trait]
@@ -306,29 +306,8 @@ impl SourceProvider for OwnerSources {
     ) -> Result<Arc<dyn ServiceSource>, String> {
         match owner {
             ServiceOwner::Project => {
-                let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let context = crate::config::project_source_context::ProjectSourceContext::load_in(
-                    &db,
-                    &orch.config_dir,
-                    project_id,
-                )
-                .await?;
-                if let Some(snapshot) = context.workspace {
-                    let repo = snapshot.repo_path().to_path_buf();
-                    let sha = snapshot.sha().to_string();
-                    let source = tokio::task::spawn_blocking(move || {
-                        super::declaration::WorkspaceSource::at_commit(repo, sha)
-                    })
-                    .await
-                    .map_err(|error| error.to_string())??;
-                    Ok(Arc::new(source))
-                } else {
-                    let source =
-                        super::declaration::BaseTipSource::resolve(orch, project_id).await?;
-                    Ok(Arc::new(source))
-                }
+                let source = super::declaration::BaseTipSource::resolve(orch, project_id).await?;
+                Ok(Arc::new(source))
             }
             ServiceOwner::Thread { .. } => {
                 let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
@@ -487,11 +466,6 @@ struct Cell {
     /// Scheduled occurrences the placement substrate refused, by entry key:
     /// each is left due and tried again rather than recorded as failed.
     placement_retries: StdMutex<BTreeMap<String, PlacementRetry>>,
-    /// The newest generation of a service deleted under this name. Its log
-    /// went with it, so a row a draining process of that generation or an
-    /// earlier one writes afterwards is dropped rather than starting the log
-    /// again; a service written again later boots a higher generation.
-    deleted_through: AtomicU64,
     /// Sends a call's first attempt to this incarnation, standing in for the
     /// race where a replacement lands between choosing one and sending.
     #[cfg(test)]
@@ -564,16 +538,10 @@ fn cell_key(project_id: &str, owner: &ServiceOwner, service: &str) -> CellKey {
     )
 }
 
-/// One reconciliation lock per `(project, owner)`.
-type SourceApplyLocks = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
-
 pub struct ServiceSupervisor {
     host: RwLock<Arc<dyn ServiceHost>>,
     sources: RwLock<Arc<dyn SourceProvider>>,
     cells: StdMutex<HashMap<CellKey, Arc<Cell>>>,
-    /// Lock before pinning a source so overlapping notifications cannot publish
-    /// an older snapshot after a newer reconciliation for the same owner.
-    source_apply: StdMutex<SourceApplyLocks>,
     /// Set when the project pass of runner start begins, after the startup
     /// catch-up has brought every base tip current. Until then a project
     /// service's scheduled occurrence is deferred, not run from a stale tip.
@@ -588,7 +556,6 @@ impl Default for ServiceSupervisor {
             host: RwLock::new(Arc::new(super::host::LeaseHost::default())),
             sources: RwLock::new(Arc::new(OwnerSources)),
             cells: StdMutex::default(),
-            source_apply: StdMutex::default(),
             projects_current: AtomicBool::new(false),
             machine_apply: tokio::sync::Mutex::new(()),
         }
@@ -635,7 +602,6 @@ impl ServiceSupervisor {
                     schedule_changed: Notify::new(),
                     deferral_noted: AtomicBool::new(false),
                     placement_retries: StdMutex::default(),
-                    deleted_through: AtomicU64::new(0),
                     #[cfg(test)]
                     force_first_pick: StdMutex::default(),
                     machine: machine::MachineCell::for_owner(owner, service),
@@ -721,9 +687,6 @@ async fn log(
     text: &str,
     detail: Value,
 ) {
-    if generation != 0 && generation <= cell.deleted_through.load(Ordering::Acquire) {
-        return;
-    }
     let Ok(db) = cell_db(orch, &cell.project_id).await else {
         return;
     };
@@ -836,16 +799,12 @@ async fn end_run(orch: &Orchestrator, project_id: &str, run_id: &str, reason: &s
 
 async fn default_branch(orch: &Orchestrator, project_id: &str) -> String {
     match crate::execution::routing::owning_db_for_project(&orch.db, project_id).await {
-        Ok(db) => crate::orchestrator::base_advance::load_project_default_branch(
-            &db,
-            &orch.config_dir,
-            project_id,
-        )
-        .await
-        .ok()
-        .flatten()
-        .filter(|branch| !branch.is_empty())
-        .unwrap_or_else(|| "main".to_string()),
+        Ok(db) => crate::orchestrator::base_advance::load_project_default_branch(&db, project_id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|branch| !branch.is_empty())
+            .unwrap_or_else(|| "main".to_string()),
         Err(_) => "main".to_string(),
     }
 }
@@ -867,9 +826,8 @@ async fn read_package(orch: &Orchestrator, cell: &Cell) -> Result<ServicePackage
                 "project {} declares no service `{}` at its base tip",
                 cell.project_key, cell.service
             ),
-            ServiceOwner::Thread { home, .. } => format!(
-                "thread {} has written no service `{}` ({})",
-                home.path(),
+            ServiceOwner::Thread { name, .. } => format!(
+                "thread {name} has written no service `{}` ({})",
                 cell.service,
                 cell.home()
             ),
@@ -1967,101 +1925,6 @@ async fn restart_attached(
     replace(orch, &cell, &package, actor).await
 }
 
-/// What deleting a thread's service did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Deleted {
-    /// The generation that was serving and was drained and stopped, if any.
-    pub stopped_generation: Option<u64>,
-    pub rows: super::thread_store::DeletedRows,
-}
-
-/// Delete a thread's service: stop it, draining an in-flight call as a
-/// redeploy does, cancel its schedule, and remove its versions and log, so
-/// nothing is left under its name and the name can be written again. Refused
-/// with `unknown_service` when the thread has written no such service.
-///
-/// The cell is kept, reset, rather than dropped: a write or call that arrives
-/// while the old generation drains waits on the cell's lock and then finds the
-/// name empty, where a fresh cell would race the drain.
-pub async fn delete(
-    orch: &Orchestrator,
-    target: &ServiceRef,
-    actor: &str,
-) -> Result<Deleted, CallError> {
-    let (orch, target, actor) = (orch.clone(), target.clone(), actor.to_string());
-    detached(async move { delete_attached(&orch, &target, &actor).await }).await
-}
-
-async fn delete_attached(
-    orch: &Orchestrator,
-    target: &ServiceRef,
-    actor: &str,
-) -> Result<Deleted, CallError> {
-    let ServiceOwner::Thread {
-        id: thread_id,
-        home,
-    } = &target.owner
-    else {
-        return Err(CallError::new(
-            "not_deletable",
-            "only a thread's service is deleted here; a project's is removed by a commit that \
-             deletes its directory under .cairn/services/",
-        ));
-    };
-    let db = cell_db(orch, &target.project_id)
-        .await
-        .map_err(|error| CallError::new("service_unavailable", error))?;
-    let cell = target.cell(orch);
-    let _ops = cell.ops.lock().await;
-    let rows = super::thread_store::delete(&db, &target.project_id, thread_id, &target.service)
-        .await
-        .map_err(|error| CallError::new("service_unavailable", error))?;
-    if rows.versions == 0 {
-        return Err(CallError::new(
-            "unknown_service",
-            format!(
-                "thread {} has written no service `{}` ({})",
-                home.path(),
-                target.service,
-                cell.home()
-            ),
-        ));
-    }
-    let current = {
-        let mut state = cell.state.lock().unwrap();
-        cell.deleted_through
-            .store(state.generation, Ordering::Release);
-        state.sticky_stop = true;
-        state.status = ServiceState::Stopped;
-        state.backoff_until = None;
-        state.current.take()
-    };
-    // Its schedule rows are gone, so the schedule task finds none and ends.
-    wake_schedule(orch, &cell);
-    let stopped_generation = current.as_ref().map(|current| current.generation);
-    if let Some(current) = current {
-        retire(current).await;
-    }
-    supervisor(orch)
-        .host()
-        .release(orch, &target.project_id, &target.owner, &target.service)
-        .await;
-    cell.placement_retries.lock().unwrap().clear();
-    {
-        let mut state = cell.state.lock().unwrap();
-        let generation = state.generation;
-        *state = CellState {
-            generation,
-            ..CellState::default()
-        };
-    }
-    tracing::info!(service = %target.service, actor, "deleted a thread's service");
-    Ok(Deleted {
-        stopped_generation,
-        rows,
-    })
-}
-
 /// The owner explicitly started, stopped, or restarted the service, so its
 /// schedule's next failure streak is news whatever its kind. The supervisor's
 /// own restarts after a crash do not come through here and end nothing.
@@ -2092,14 +1955,6 @@ pub(crate) async fn apply_source(
     reason: &str,
     deploy: Option<&str>,
 ) {
-    let apply_lock = supervisor(orch)
-        .source_apply
-        .lock()
-        .unwrap()
-        .entry((project_id.to_string(), owner.key().to_string()))
-        .or_default()
-        .clone();
-    let _apply = apply_lock.lock().await;
     let source = match supervisor(orch)
         .sources()
         .open(orch, project_id, owner)
@@ -2626,21 +2481,6 @@ pub async fn declarations(
     .map_err(|error| error.to_string())?
 }
 
-/// A Workspace store commit was published; reconcile without waiting for a code merge.
-pub fn note_config_commit(orch: &Orchestrator, project_id: &str) {
-    let (orch, project_id) = (orch.clone(), project_id.to_string());
-    cairn_common::task::spawn(async move {
-        apply_source(
-            &orch,
-            &project_id,
-            &ServiceOwner::Project,
-            "config commit",
-            None,
-        )
-        .await;
-    });
-}
-
 /// The project's base branch advanced; apply its new tip.
 pub(crate) fn note_base_advance(orch: &Orchestrator, project_id: &str) {
     let (orch, project_id) = (orch.clone(), project_id.to_string());
@@ -2700,10 +2540,9 @@ pub(crate) async fn start_at_boot(orch: &Orchestrator) {
 /// long it took, so a slow boot names the owner that held it.
 async fn apply_owner_at_boot(orch: &Orchestrator, project_id: &str, owner: &ServiceOwner) {
     let thread = match owner {
-        ServiceOwner::Thread { home, .. } => home.path(),
-        ServiceOwner::Project | ServiceOwner::Pack { .. } => String::new(),
+        ServiceOwner::Thread { name, .. } => name.as_str(),
+        ServiceOwner::Project | ServiceOwner::Pack { .. } => "",
     };
-    let thread = thread.as_str();
     tracing::info!(project_id, thread, "boot: applying a thread's services");
     let began = Instant::now();
     apply_source(orch, project_id, owner, "runner start", None).await;
@@ -2761,27 +2600,9 @@ pub(crate) async fn start_project_launch_services(orch: &Orchestrator) {
         return;
     }
     for (project_id, repo_path) in project_repositories(orch).await {
-        let context =
-            match crate::execution::routing::owning_db_for_project(&orch.db, &project_id).await {
-                Ok(db) => {
-                    crate::config::project_source_context::ProjectSourceContext::load_in(
-                        &db,
-                        &orch.config_dir,
-                        &project_id,
-                    )
-                    .await
-                }
-                Err(error) => Err(error.to_string()),
-            };
-        let context = match context {
-            Ok(context) => context,
-            Err(error) => {
-                tracing::warn!(%error, project_id, "could not resolve project service source at boot");
-                continue;
-            }
-        };
-        // Only InTree services need the registered checkout's object store.
-        if !context.is_workspace() && !tokio::fs::try_exists(&repo_path).await.unwrap_or(false) {
+        // A project whose checkout was moved or deleted is an ordinary state,
+        // not a fault to report on every boot; its services wait for it.
+        if !tokio::fs::try_exists(&repo_path).await.unwrap_or(false) {
             tracing::debug!(
                 project_id,
                 repo_path,

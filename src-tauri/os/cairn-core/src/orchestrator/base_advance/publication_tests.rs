@@ -86,7 +86,6 @@ impl Fixture {
             root.to_path_buf(),
             crate::resource_support::testing::port(),
         )
-        .fixture_compute_budgets()
         .jj_binary_path(bin)
         .build()
     }
@@ -157,94 +156,6 @@ macro_rules! fixture_or_skip {
 async fn an_owed_install_refuses_the_publication() {
     let f = fixture_or_skip!("publish-owed");
     let first = f.commit("first.rs");
-    let original = crate::jj::bookmark_commit(&f.jj, &f.store, "main").unwrap();
-    // Reuse the publication fixture: a foreign default tip must not escape by
-    // either demand preparation or an explicit replay before publication.
-    let prepare = |explicit_replay| {
-        let mut request = preparation::PreparationRequest::new(
-            "proj-1",
-            BRANCH,
-            Some("job-1".to_string()),
-            preparation::PreparationPurpose::OwnerCommit,
-        );
-        request.explicit_replay = explicit_replay;
-        preparation::prepare_branch(&f.orch, request)
-    };
-    prepare(false).await.unwrap();
-    f.jj.run(
-        &f.store,
-        &[
-            "bookmark",
-            "set",
-            "main",
-            "-r",
-            &first,
-            "--ignore-working-copy",
-        ],
-        "introduce unpublished default tip",
-    )
-    .unwrap();
-    for explicit in [false, true] {
-        let prepared = prepare(explicit).await.unwrap();
-        assert!(
-            !prepared.advanced,
-            "an existing ancestor needs no base carry"
-        );
-        assert_eq!(f.tip(), first);
-    }
-    let foreign = f.commit("foreign.rs");
-    f.jj.run(
-        &f.store,
-        &[
-            "bookmark",
-            "set",
-            "main",
-            "-r",
-            &foreign,
-            "--ignore-working-copy",
-        ],
-        "advance default beyond the branch without publication",
-    )
-    .unwrap();
-    f.jj.run(
-        &f.store,
-        &[
-            "bookmark",
-            "set",
-            BRANCH,
-            "-r",
-            &first,
-            "--allow-backwards",
-            "--ignore-working-copy",
-        ],
-        "leave foreign default work absent from the branch",
-    )
-    .unwrap();
-    for explicit in [false, true] {
-        let refusal = prepare(explicit).await.unwrap_err();
-        assert!(matches!(
-            refusal,
-            preparation::PreparationRefusal::Repository(_)
-        ));
-        assert!(refusal.to_string().contains("base carry"));
-        assert_eq!(f.tip(), first, "refusal must not move the branch");
-        assert_eq!(git_stdout(&f.origin, &["rev-parse", "main"]), original);
-    }
-    f.jj.run(
-        &f.store,
-        &[
-            "bookmark",
-            "set",
-            "main",
-            "-r",
-            &original,
-            "--allow-backwards",
-            "--ignore-working-copy",
-        ],
-        "restore published default tip",
-    )
-    .unwrap();
-    prepare(false).await.unwrap();
     let store_key = preparation::journal_store_key(&f.store).unwrap();
     f.db.execute(
         "INSERT INTO branch_advance_acceptances

@@ -242,8 +242,8 @@ pub async fn render_for(orch: &Orchestrator, resource: &str) -> String {
 }
 
 /// List live project and installation-global notices without counting a display.
-pub async fn render_project(orch: &Orchestrator, project: &str) -> Result<String, String> {
-    render(orch, Some(project), None).await
+pub async fn render_project(orch: &Orchestrator, project: &str) -> String {
+    display(render(orch, Some(project), None).await)
 }
 
 pub(crate) async fn render_for_job(orch: &Orchestrator, db: &LocalDb, job_id: &str) -> String {
@@ -314,7 +314,7 @@ mod tests {
         set(orch, "prj", &pattern, "alice", &value, true)
             .await
             .unwrap();
-        assert!(render_project(orch, "prj").await.unwrap().is_empty());
+        assert!(render_project(orch, "prj").await.is_empty());
         set(orch, "prj", &pattern, "alice", &value, false)
             .await
             .unwrap();
@@ -339,19 +339,19 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(load(&orch.db.local, None).await.unwrap().len(), 2);
-        let listing = render_project(orch, "prj").await.unwrap();
+        let listing = render_project(orch, "prj").await;
         assert!(listing.contains("Wait for the fix"));
         let rendered = render_for(orch, target).await;
         assert!(rendered.contains("Wait for the fix"));
         assert!(rendered.contains("Updated author"));
         resolve_issue(&env, 1, "merged").await;
-        let listing = render_project(orch, "prj").await.unwrap();
+        let listing = render_project(orch, "prj").await;
         assert!(!listing.contains("Wait for the fix"));
         assert!(listing.contains("Updated author"));
         set(orch, "prj", &pattern, "bob", &json!({"text":null}), false)
             .await
             .unwrap();
-        assert!(render_project(orch, "prj").await.unwrap().is_empty());
+        assert!(render_project(orch, "prj").await.is_empty());
         assert!(set(
             orch,
             "prj",
@@ -393,7 +393,6 @@ mod tests {
             .contains("Fleet maintenance"));
         assert!(render_project(&env.orch, "prj")
             .await
-            .unwrap()
             .contains("Fleet maintenance"));
     }
 }

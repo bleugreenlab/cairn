@@ -40,7 +40,6 @@ mod macos;
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod other;
 pub mod sd_notify;
-pub mod supervision;
 #[cfg(target_os = "windows")]
 mod windows;
 pub mod windows_task;
@@ -486,8 +485,7 @@ fn data_dir_argument(args: &[String]) -> Option<PathBuf> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Supervision {
     /// Restart even after a clean (status 0) exit. launchd expresses this as
-    /// `KeepAlive: true` versus `KeepAlive: {SuccessfulExit: false}`, systemd
-    /// as `Restart=always` versus `Restart=on-failure`.
+    /// `KeepAlive: true` versus `KeepAlive: {SuccessfulExit: false}`.
     pub restart_after_clean_exit: bool,
     /// Seconds the manager waits before restarting a failed process
     /// (systemd `RestartSec`).
@@ -721,9 +719,8 @@ pub fn plist_contents(spec: &ServiceSpec) -> String {
 /// - `WatchdogSec=` with `NotifyAccess=main`. The daemon tells systemd it is
 ///   alive from a task on its runtime, so a wedged runtime stops telling it,
 ///   and systemd ends the process (`SIGABRT`, so a core is left where
-///   `LimitCORE` permits) and the unit's `Restart=` policy restarts it: a
-///   watchdog timeout is a failure in systemd's restart table, so both
-///   `always` and `on-failure` cover it. `Type=simple` stays:
+///   `LimitCORE` permits) and `Restart=on-failure` restarts it: a watchdog
+///   timeout is a failure in systemd's restart table. `Type=simple` stays:
 ///   the watchdog arms at start, and no readiness protocol is needed.
 ///
 /// And deliberately not:
@@ -745,11 +742,6 @@ pub fn systemd_unit_contents(spec: &ServiceSpec) -> String {
     for (k, v) in &spec.env {
         env_lines.push_str(&format!("Environment=\"{k}={v}\"\n"));
     }
-    let restart = if spec.supervision.restart_after_clean_exit {
-        "always"
-    } else {
-        "on-failure"
-    };
     let stop_timeout = match spec.supervision.stop_timeout_secs {
         Some(secs) => format!("TimeoutStopSec={secs}\n"),
         None => String::new(),
@@ -774,7 +766,7 @@ Type=simple\n\
 ExecStart={command}\n\
 {env_lines}\
 LimitNOFILE={file_descriptor_limit}\n\
-Restart={restart}\n\
+Restart=on-failure\n\
 RestartSec={restart_delay}\n\
 {stop_timeout}\
 OOMPolicy=continue\n\
@@ -786,7 +778,6 @@ WantedBy=default.target\n",
         command = spec.command_line(),
         env_lines = env_lines,
         file_descriptor_limit = spec.file_descriptor_limit,
-        restart = restart,
         restart_delay = spec.supervision.restart_delay_secs,
         stop_timeout = stop_timeout,
         bounds = bounds,

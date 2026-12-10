@@ -23,7 +23,6 @@ fn commit_owned_policy_selects_new_paths_falls_back_and_fails_closed() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
     let jj = crate::jj::environment(&bin, home.path());
     let missing = git_stdout(repo, &["rev-parse", "HEAD"]);
     let changes = [
@@ -106,7 +105,6 @@ fn executor_bundle_ignores_replaced_base_blobs() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
     let jj = crate::jj::environment(&bin, home.path());
     let base = commit(
         repo,
@@ -176,7 +174,6 @@ async fn explicit_revision_is_measured_from_its_fork_point_not_the_advanced_targ
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
     commit(
         repo,
         &[
@@ -247,7 +244,6 @@ async fn stacked_child_is_measured_against_its_parent_branch() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
     git(repo, &["checkout", "-q", "-b", "agent/parent"]);
     commit(repo, &[("parent.rs", "parent work\n")], "parent");
     git(repo, &["checkout", "-q", "-b", "agent/child"]);
@@ -288,7 +284,6 @@ async fn a_branch_lint_lane_carries_its_fork_points_recorded_findings() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
     let base = commit(
         repo,
         &[
@@ -374,7 +369,6 @@ async fn a_lint_run_of_the_base_itself_carries_no_baseline() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
     let head = commit(repo, &[(".cairn/config.yaml", LINT_CONFIG)], "main");
     let db = Arc::new(crate::storage::migrated_test_db("lint-baseline-self.db").await);
 
@@ -417,7 +411,6 @@ async fn lint_lane(
         target,
         "lint",
         Some((db, "project-a".to_string())),
-        crate::execution::lint_baseline::BaselineGoverning::InTree,
     )
     .await
     .unwrap();
@@ -480,7 +473,6 @@ async fn a_lint_lanes_key_moves_with_the_base_findings_it_carries() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
     commit(
         repo,
         &[
@@ -560,7 +552,6 @@ async fn unresolvable_integration_target_refuses() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
     init_project(repo);
-    crate::config::trust_for_test(repo, "PA");
     let head = git_stdout(repo, &["rev-parse", "HEAD"]);
 
     base_relative_transport(

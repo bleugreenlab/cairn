@@ -1,4 +1,5 @@
 use super::*;
+use cairn_config::library::LibraryRoots;
 
 // ============================================================================
 // create_child_task
@@ -11,33 +12,6 @@ use super::*;
 pub fn create_child_task(
     orch: &Orchestrator,
     input: CreateChildTaskInput,
-) -> Result<CreateChildTaskResult, String> {
-    create_child_task_inner(orch, input, None)
-}
-
-/// The invoke transport has already established the creating operator's identity.
-pub fn create_child_task_attributed(
-    orch: &Orchestrator,
-    mut input: CreateChildTaskInput,
-    actor: &cairn_common::identity::PrincipalRef,
-    source: Option<&cairn_db::operator_deliveries::OperatorSource>,
-) -> Result<CreateChildTaskResult, String> {
-    if let Some(source) = source {
-        source.validate_content(&input.prompt)?;
-        // Titles are reused in system goals and parent censuses. Editable
-        // instructions must have one home, not a second immutable text copy.
-        input.description = "Operator task".to_string();
-    }
-    create_child_task_inner(orch, input, Some((actor, source)))
-}
-
-fn create_child_task_inner(
-    orch: &Orchestrator,
-    input: CreateChildTaskInput,
-    operator: Option<(
-        &cairn_common::identity::PrincipalRef,
-        Option<&cairn_db::operator_deliveries::OperatorSource>,
-    )>,
 ) -> Result<CreateChildTaskResult, String> {
     // Resolve the parent job's owning database (a team run lives in its replica).
     let db = run_db({
@@ -60,15 +34,24 @@ fn create_child_task_inner(
     let thread_id = parent_job.thread_id.clone();
     let execution_id = parent_job.execution_id.clone();
 
+    let project_path = run_db(load_project_path(orch.db.clone(), project_id.clone()))?;
+
     // ---- Load agent config from files -----------------------------------
-    // The same source the child's snapshot entry is resolved from below.
-    let roots = orch.library_roots(Some(&project_id))?;
+    // The same root the child's snapshot entry is resolved from below.
+    let config_dir = orch.config_dir.clone();
     let mut agent_config: AgentConfig = {
-        let file_agent = match config_agents::get_agent(&roots, &input.subagent_type) {
+        let file_agent = match config_agents::get_agent(
+            &LibraryRoots::at(&config_dir, project_path.as_deref()),
+            &input.subagent_type,
+        ) {
             Ok(Some(agent)) => agent,
             Ok(None) => {
                 // Fall back to searching by name
-                let agents = config_agents::list_agents(&roots).unwrap_or_default();
+                let agents = config_agents::list_agents(&LibraryRoots::at(
+                    &config_dir,
+                    project_path.as_deref(),
+                ))
+                .unwrap_or_default();
                 let mut found = None;
                 for result in agents {
                     if let ConfigResult::Ok(agent) = result {
@@ -149,6 +132,7 @@ fn create_child_task_inner(
             task_index: None,
             now,
         },
+        project_path.as_deref(),
     ))?;
 
     orch.store_job_selection(&job_id, &record)?;
@@ -181,40 +165,16 @@ fn create_child_task_inner(
     );
 
     // ---- Store the launch prompt ----------------------------------------
-    if let Some((actor, source)) = operator {
-        let queue_id = ids::mint_child(&job_id);
-        let message = crate::messages::queued::enqueue_idempotent_attributed(
-            &db,
-            &job_id,
-            &input.prompt,
-            crate::messages::queued::DeliveryUrgency::Queue,
-            &queue_id,
-            actor,
-            source,
-        )?;
-        run_db_borrowed(crate::messages::queued::claim_all_for_job_async(
-            &db, &job_id,
-        ))?;
-        snapshots::store_transcript_event_with_turn(
-            orch,
-            &run_id,
-            &session_id,
-            now,
-            Some(&turn_id),
-            snapshots::queued_transcript_event(&session_id, &message),
-            snapshots::Carries::Nothing,
-        )?;
-    } else {
-        // Agent delegation is launch context, never operator-authored input.
-        store_launch_event_with_turn(
-            orch,
-            &run_id,
-            &session_id,
-            &input.prompt,
-            now,
-            Some(&turn_id),
-        )?;
-    }
+    // A sub-task's prompt is written by the agent that spawned it, which is the
+    // clearest case of all for keeping it out of the `user` role (CAIRN-3408).
+    store_launch_event_with_turn(
+        orch,
+        &run_id,
+        &session_id,
+        &input.prompt,
+        now,
+        Some(&turn_id),
+    )?;
 
     // ---- Output schema --------------------------------------------------
     let output_schema = OutputSchemaInfo {

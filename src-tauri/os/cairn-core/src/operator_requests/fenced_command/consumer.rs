@@ -3,12 +3,10 @@
 //! one intent at a time and a command may run for hours. The attempt settles
 //! once, from the cell outcome, through the primitive's checked report.
 //!
-//! Raw acts retain executor custody across runner restarts. Reconciliation
-//! consumes the existing cell's outcome, waits while its executor is away, and
-//! reports an inconclusive result only on evidence that the cell is gone. It
-//! never relaunches the command: another run needs another acceptance. An
-//! attempt no machine was ever sent (`granted_at` empty) has no cell: it is
-//! handed to [`operator_requests::carry`], and a runner stopping settles none.
+//! An attempt this process is not running has no live observer: a runner that
+//! restarted mid-act cannot learn what the command did. Reconciliation settles
+//! such a claim `Inconclusive` and never relaunches it, because the command may
+//! have run, so running it again needs another acceptance.
 //!
 //! A project-declared `lands` act ([`super::declared`]) goes further, in
 //! [`perform_lands`]: adopt the act's commit if the default branch already has
@@ -21,13 +19,6 @@
 //! commit as `built_commit`. Its recovery adopts a commit that landed, waits
 //! while landing recovery still owns an unsettled publication, and otherwise
 //! discards the sealed branch.
-//!
-//! Every other act runs through [`perform_raw`]: once under the confinement it
-//! was filed with, and, when it was floored and its output shows a refusal of
-//! a tool that will not run inside any sandbox profile, once more from the
-//! start with no sandbox ([`ActRunner`]). The attempt reports once, after the
-//! last run, which is what keeps a waiting filer's call parked through the
-//! first outcome.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -37,17 +28,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cairn_common::executor_protocol::{
     CellOutcome, CellRequest, MutationPolicy, NodeScratchGrant, OperatorEnvironment,
-    ProcessBatchItemOutcome, ProcessSandboxMode, ProfileRefusal, ScratchWriteBackOutcome,
+    ProcessBatchItemOutcome,
 };
 use cairn_common::requests::{
-    FencedCommandAcceptance, FencedCommandAct, FencedCommandExecutorReport,
-    FencedCommandRefusedAttempt, FencedCommandReport, RequestAcceptance, RequestAttemptOutcome,
-    RequestKind,
+    FencedCommandAcceptance, FencedCommandAct, FencedCommandExecutorReport, FencedCommandReport,
+    RequestAcceptance, RequestAttemptOutcome, RequestKind,
 };
 use cairn_db::storage::requests as store;
 
 use super::declared::{self, Standing};
-use super::{filed_sandbox, GrantMarker, GrantRecord, OperatorAct, ACTOR, KIND};
+use super::{OperatorAct, ACTOR, KIND};
 use crate::node_scratch::NodeScratch;
 use crate::operator_requests::registry::{
     ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer,
@@ -133,9 +123,6 @@ pub(crate) enum Observed {
         device_id: String,
         connection_generation: u64,
         environment: Option<OperatorEnvironment>,
-        /// The sandbox refusal the executor recognised in the output, when
-        /// the spawn carried a profile.
-        profile_refusal: Option<ProfileRefusal>,
     },
     /// Positive knowledge that no process started.
     NotRun(String),
@@ -143,39 +130,26 @@ pub(crate) enum Observed {
     Unknown(String),
 }
 
-/// The act's one item as the batch reported it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ActItem {
-    exit_code: Option<i32>,
-    timed_out: bool,
-    output: String,
-    environment: Option<OperatorEnvironment>,
-    profile_refusal: Option<ProfileRefusal>,
-}
-
 /// The act's one item as the batch reported it: a batch's `Completed` output
 /// is its items' outcomes as JSON, and its exit code only says whether every
-/// item succeeded. The item's own exit code, body, environment and refusal are
-/// the command's. Output that is not one item outcome is kept as it came.
-fn act_item(exit_code: Option<i32>, timed_out: bool, output: &str) -> ActItem {
+/// item succeeded. The item's own exit code, body and environment are the
+/// command's. Output that is not one item outcome is kept as it came.
+fn act_item(
+    exit_code: Option<i32>,
+    timed_out: bool,
+    output: &str,
+) -> (Option<i32>, bool, String, Option<OperatorEnvironment>) {
     match serde_json::from_str::<Vec<ProcessBatchItemOutcome>>(output) {
         Ok(items) if items.len() == 1 => {
             let item = items.into_iter().next().expect("one item");
-            ActItem {
-                exit_code: item.exit_code,
-                timed_out: item.timed_out,
-                output: item.body,
-                environment: item.operator_environment,
-                profile_refusal: item.profile_refusal,
-            }
+            (
+                item.exit_code,
+                item.timed_out,
+                item.body,
+                item.operator_environment,
+            )
         }
-        _ => ActItem {
-            exit_code,
-            timed_out,
-            output: output.to_string(),
-            environment: None,
-            profile_refusal: None,
-        },
+        _ => (exit_code, timed_out, output.to_string(), None),
     }
 }
 
@@ -188,26 +162,18 @@ fn observe(outcome: &CellOutcome) -> Observed {
             metadata,
             ..
         } => {
-            let item = act_item(*exit_code, *timed_out, output);
+            let (exit_code, timed_out, output, environment) =
+                act_item(*exit_code, *timed_out, output);
             Observed::Ran {
-                exit_code: item.exit_code,
-                timed_out: item.timed_out,
-                output: item.output,
+                exit_code,
+                timed_out,
+                output,
                 duration_ms: metadata.duration_ms,
                 device_id: metadata.executor_device_id.clone(),
                 connection_generation: metadata.executor_connection_generation,
-                environment: item.environment,
-                profile_refusal: item.profile_refusal,
+                environment,
             }
         }
-        // A runner stopping says nothing about the machine, which may be
-        // running the command: whether it ran is established after restart.
-        CellOutcome::Unavailable {
-            reason: cairn_common::executor_protocol::CellUnavailableReason::RunnerStopping { .. },
-            diagnostic,
-        } => Observed::Unknown(format!(
-            "the runner stopped while the act was in flight ({diagnostic}); whether the command ran is established when it restarts"
-        )),
         CellOutcome::Unavailable { reason, diagnostic } => {
             Observed::NotRun(format!("{reason:?}: {diagnostic}"))
         }
@@ -233,29 +199,18 @@ pub(crate) const STORED_OUTPUT_BYTES: usize = 256 * 1024;
 /// first often says what it was doing.
 const STORED_OUTPUT_HEAD_BYTES: usize = 16 * 1024;
 
-/// How much of a refused first attempt's output a rerun's report keeps: the
-/// refusal and what led to it, beside the second run's whole output.
-const REFUSED_OUTPUT_BYTES: usize = 16 * 1024;
-const REFUSED_OUTPUT_HEAD_BYTES: usize = 4 * 1024;
-
 /// The output as the request stores it: whole up to [`STORED_OUTPUT_BYTES`],
 /// otherwise its head and tail on line boundaries with the omission marked.
 fn stored_output(output: &str) -> String {
-    head_and_tail(output, STORED_OUTPUT_BYTES, STORED_OUTPUT_HEAD_BYTES)
-}
-
-/// `output` whole up to `cap` bytes, otherwise its first `head` bytes and its
-/// tail, on line boundaries, with the omission marked.
-fn head_and_tail(output: &str, cap: usize, head: usize) -> String {
-    if output.len() <= cap {
+    if output.len() <= STORED_OUTPUT_BYTES {
         return output.to_string();
     }
-    let mut head_end = head;
+    let mut head_end = STORED_OUTPUT_HEAD_BYTES;
     while !output.is_char_boundary(head_end) {
         head_end -= 1;
     }
     let head_end = output[..head_end].rfind('\n').map_or(head_end, |i| i + 1);
-    let mut tail_start = output.len() - (cap - head);
+    let mut tail_start = output.len() - (STORED_OUTPUT_BYTES - STORED_OUTPUT_HEAD_BYTES);
     while !output.is_char_boundary(tail_start) {
         tail_start += 1;
     }
@@ -287,19 +242,16 @@ fn empty_report(attempt_id: &str) -> FencedCommandReport {
         landed_commit: None,
         sealed_commit: None,
         base: None,
-        sandbox_refusal: None,
     }
 }
 
 /// Record what the cell outcome says in `report`, adding its notes, and
-/// return the outcome a raw act reports for it. `sandbox` is what that run
-/// ran under.
+/// return the outcome a raw act reports for it.
 fn apply_observed(
     report: &mut FencedCommandReport,
     observed: Observed,
     accepted: &FencedCommandAcceptance,
     name: &str,
-    sandbox: ProcessSandboxMode,
     notes: &mut Vec<String>,
 ) -> RequestAttemptOutcome {
     match observed {
@@ -311,7 +263,6 @@ fn apply_observed(
             device_id,
             connection_generation,
             environment,
-            profile_refusal: _,
         } => {
             // A pinned request cannot land on another machine id, but a
             // re-enrolled machine keeps its id; a different device is not the
@@ -336,7 +287,7 @@ fn apply_observed(
             report.output = stored_output(&output);
             report.output_bytes = Some(output.len() as u64);
             report.environment = environment;
-            report.sandbox = Some(sandbox);
+            report.sandbox = Some(crate::fleet::operator_act::OPERATOR_ACT_SANDBOX);
             report.executor = Some(FencedCommandExecutorReport {
                 executor_id: accepted.act.executor_id.clone(),
                 device_id: if device_id.is_empty() {
@@ -383,8 +334,7 @@ fn report_for(
 ) -> ConsumerReport {
     let mut report = empty_report(attempt_id);
     let mut notes = Vec::new();
-    let sandbox = filed_sandbox(&accepted.act);
-    let outcome = apply_observed(&mut report, observed, accepted, name, sandbox, &mut notes);
+    let outcome = apply_observed(&mut report, observed, accepted, name, &mut notes);
     notes.extend(scratch_note);
     ConsumerReport {
         outcome,
@@ -404,53 +354,6 @@ fn lost_report(accepted: &FencedCommandAcceptance, attempt_id: &str) -> Consumer
         attempt_id,
         None,
     )
-}
-
-fn inconclusive_report(
-    accepted: &FencedCommandAcceptance,
-    name: &str,
-    attempt_id: &str,
-    detail: String,
-    output: String,
-) -> ConsumerReport {
-    let mut report = report_for(Observed::Unknown(detail), accepted, name, attempt_id, None);
-    let output = act_item(None, false, &output).output;
-    report.document["output"] = serde_json::Value::String(stored_output(&output));
-    report.document["outputBytes"] = serde_json::json!(output.len());
-    report
-}
-
-/// A retained outcome still carries the scratch replica's account. Project it
-/// before acknowledging the result, without reopening permission to run.
-async fn recovered_run(
-    orch: &Orchestrator,
-    accepted: &FencedCommandAcceptance,
-    outcome: &CellOutcome,
-) -> ActRun {
-    let scratch_note = match outcome {
-        CellOutcome::Completed {
-            node_scratch: Some(report),
-            metadata,
-            ..
-        } => match super::node_scratch_now(orch, &accepted.act).await {
-            Ok(Some(scratch)) => {
-                crate::node_scratch::report::settle(orch, &scratch, report, &metadata.executor_id)
-                    .await
-            }
-            Ok(None) => {
-                Some("the recovered scratch report has no remaining node scratch owner".into())
-            }
-            Err(error) => Some(format!(
-                "the recovered scratch report could not be reconciled: {error}"
-            )),
-        },
-        _ => None,
-    };
-    ActRun {
-        observed: observe(outcome),
-        scratch_note,
-        scratch_after: Ok(None),
-    }
 }
 
 /// The requesting node's scratch, exactly as accepted, and the grant that
@@ -782,14 +685,7 @@ fn lands_report(
     let mut report = empty_report(attempt_id);
     let mut notes = Vec::new();
     if let Some(observed) = &outcome.observed {
-        apply_observed(
-            &mut report,
-            observed.clone(),
-            accepted,
-            name,
-            filed_sandbox(&accepted.act),
-            &mut notes,
-        );
+        apply_observed(&mut report, observed.clone(), accepted, name, &mut notes);
     }
     if outcome.runs > 1 {
         notes.push(format!(
@@ -856,16 +752,6 @@ impl LandsRunner for FleetLands {
             node_scratch: None,
             base_commit: base.to_string(),
             mutation_policy: MutationPolicy::AllowDelta,
-            // A lands act is never rerun: its output is sealed into a commit.
-            sandbox: filed_sandbox(&self.act),
-            grant_record: if run == 1 {
-                GrantRecord::RecordBeforeSend(GrantMarker {
-                    attempt_id: self.attempt_id.clone(),
-                    claim_id: self.context.claim_id().to_string(),
-                })
-            } else {
-                GrantRecord::AlreadyGranted
-            },
         };
         let (request, outcome) = orch.fleet.submit_operator_act(orch, &act).await;
         CommandRun::from_cell(request, &outcome)
@@ -873,382 +759,6 @@ impl LandsRunner for FleetLands {
 
     async fn recheck(&self, orch: &Orchestrator) -> Result<(), String> {
         self.context.recheck(orch).await
-    }
-}
-
-// ─── Every other act, and its one rerun with no sandbox ──────────────────────────────────────────
-
-/// One run of an act's command, its scratch write-back settled.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ActRun {
-    pub(crate) observed: Observed,
-    /// What the scratch write-back said, for the report.
-    pub(crate) scratch_note: Option<String>,
-    /// The node scratch head this run left: the head its write-back applied,
-    /// or the one it started from when it wrote nothing back. `Err` when the
-    /// write-back did not apply, so the head no longer says what the run left.
-    pub(crate) scratch_after: Result<Option<String>, String>,
-}
-
-/// What [`perform_raw`] needs from outside: one run of the accepted command,
-/// the live recheck before a rerun, and the one report.
-#[async_trait]
-pub(crate) trait ActRunner: Send + Sync {
-    /// Run the command once under `sandbox` as cell attempt `cell_attempt_id`,
-    /// carrying the node scratch as it last stood.
-    async fn run(&self, sandbox: ProcessSandboxMode, cell_attempt_id: &str) -> ActRun;
-    /// Whether the acceptance still holds and its machine is the one
-    /// accepted, and the node scratch stands at `scratch_head` (what the
-    /// first run left), reopened for the rerun to carry.
-    async fn recheck_for_rerun(&self, scratch_head: Option<&str>) -> Result<(), String>;
-    async fn report(&self, report: ConsumerReport);
-}
-
-/// How [`perform_raw`] ran an act.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RawOutcome {
-    pub(crate) first: ActRun,
-    /// The rerun with no sandbox, when there was one.
-    pub(crate) rerun: Option<ActRun>,
-    pub(crate) notes: Vec<String>,
-}
-
-/// The cell attempt a rerun with no sandbox runs as, in the first run's cell
-/// request.
-pub(crate) fn rerun_cell_attempt_id(attempt_id: &str) -> String {
-    format!("{attempt_id}-unsandboxed")
-}
-
-/// Why a refused first run is not run again, or `None` when it is. Only a
-/// floored run that exited non-zero on its own, with a refusal the executor
-/// recognised, is: a zero exit, a timeout, no exit code, no refusal, a run that
-/// never started or whose end is unknown, and a run already without a sandbox
-/// are all reported as they are.
-fn rerun_refusal(
-    sandbox: ProcessSandboxMode,
-    observed: &Observed,
-) -> Result<ProfileRefusal, Option<String>> {
-    let Observed::Ran {
-        exit_code,
-        timed_out,
-        profile_refusal: Some(refusal),
-        ..
-    } = observed
-    else {
-        return Err(None);
-    };
-    if sandbox != ProcessSandboxMode::CredentialFloor {
-        return Err(None);
-    }
-    let line = &refusal.line;
-    match (exit_code, timed_out) {
-        (_, true) => Err(Some(format!(
-            "the output contains a sandbox refusal (`{line}`) but the command timed out, so it was not rerun; file it again with `sandbox:\"none\"` to run it with no sandbox"
-        ))),
-        (Some(0), false) => Err(Some(format!(
-            "the output contains a sandbox refusal (`{line}`) but the command exited 0, so it was not rerun; file it again with `sandbox:\"none\"` if that part mattered"
-        ))),
-        (Some(_), false) => Ok(refusal.clone()),
-        (None, false) => Err(None),
-    }
-}
-
-/// Run an act that does not land (see the module doc), then report it once.
-/// At most one rerun, from the start, with the act's whole timeout again.
-pub(crate) async fn perform_raw(
-    accepted: &FencedCommandAcceptance,
-    name: &str,
-    attempt_id: &str,
-    runner: &dyn ActRunner,
-) {
-    let filed = filed_sandbox(&accepted.act);
-    let first = runner.run(filed, attempt_id).await;
-    let mut outcome = RawOutcome {
-        first,
-        rerun: None,
-        notes: Vec::new(),
-    };
-    match rerun_refusal(filed, &outcome.first.observed) {
-        Err(note) => outcome.notes.extend(note),
-        Ok(refusal) => {
-            let not_rerun = |why: String| {
-                format!(
-                    "the sandbox refused the first run (`{}`), and Cairn did not run it again with no sandbox: {why}",
-                    refusal.line
-                )
-            };
-            let standing = match &outcome.first.scratch_after {
-                Ok(head) => runner.recheck_for_rerun(head.as_deref()).await,
-                Err(why) => Err(why.clone()),
-            };
-            match standing {
-                Ok(()) => {
-                    let rerun = runner
-                        .run(
-                            ProcessSandboxMode::OperatorUnsandboxed,
-                            &rerun_cell_attempt_id(attempt_id),
-                        )
-                        .await;
-                    outcome.rerun = Some(rerun);
-                }
-                Err(why) => outcome.notes.push(not_rerun(why)),
-            }
-        }
-    }
-    runner
-        .report(raw_report(outcome, accepted, name, attempt_id))
-        .await;
-}
-
-/// The refused first run as a rerun's report keeps it.
-fn refused_attempt(first: &ActRun, attempt_id: &str) -> Option<FencedCommandRefusedAttempt> {
-    let Observed::Ran {
-        exit_code,
-        timed_out,
-        output,
-        duration_ms,
-        profile_refusal: Some(refusal),
-        ..
-    } = &first.observed
-    else {
-        return None;
-    };
-    Some(FencedCommandRefusedAttempt {
-        sandbox: ProcessSandboxMode::CredentialFloor,
-        exit_code: *exit_code,
-        timed_out: *timed_out,
-        refusal: refusal.clone(),
-        duration_ms: *duration_ms,
-        output: head_and_tail(output, REFUSED_OUTPUT_BYTES, REFUSED_OUTPUT_HEAD_BYTES),
-        output_bytes: Some(output.len() as u64),
-        cell_attempt_id: attempt_id.to_string(),
-    })
-}
-
-/// The report an act that does not land settles with. The top-level fields
-/// are the run that counts: the rerun when it ran, the first run otherwise.
-fn raw_report(
-    outcome: RawOutcome,
-    accepted: &FencedCommandAcceptance,
-    name: &str,
-    attempt_id: &str,
-) -> ConsumerReport {
-    let filed = filed_sandbox(&accepted.act);
-    let mut report = empty_report(attempt_id);
-    let mut notes = Vec::new();
-    let RawOutcome {
-        first,
-        rerun,
-        notes: sequence_notes,
-    } = outcome;
-    let refused = refused_attempt(&first, attempt_id);
-    let result = match rerun {
-        None => {
-            let result = apply_observed(
-                &mut report,
-                first.observed,
-                accepted,
-                name,
-                filed,
-                &mut notes,
-            );
-            notes.extend(first.scratch_note);
-            result
-        }
-        Some(rerun) => match rerun.observed {
-            ran @ Observed::Ran { .. } => {
-                let result = apply_observed(
-                    &mut report,
-                    ran,
-                    accepted,
-                    name,
-                    ProcessSandboxMode::OperatorUnsandboxed,
-                    &mut notes,
-                );
-                // The cell whose result this is; the refused first run keeps
-                // the attempt's own cell name in `sandbox_refusal`.
-                report.cell_attempt_id = rerun_cell_attempt_id(attempt_id);
-                report.sandbox_refusal = refused;
-                notes.extend(first.scratch_note);
-                notes.extend(rerun.scratch_note);
-                result
-            }
-            // The first run ran, so the act was performed whatever became of
-            // the rerun: its report is the first run's.
-            Observed::NotRun(detail) => {
-                let result = apply_observed(
-                    &mut report,
-                    first.observed,
-                    accepted,
-                    name,
-                    filed,
-                    &mut notes,
-                );
-                notes.extend(first.scratch_note);
-                notes.push(format!(
-                    "the sandbox refused it, and Cairn's rerun with no sandbox did not start: {detail}"
-                ));
-                result
-            }
-            Observed::Unknown(detail) => {
-                apply_observed(
-                    &mut report,
-                    first.observed,
-                    accepted,
-                    name,
-                    filed,
-                    &mut notes,
-                );
-                notes.extend(first.scratch_note);
-                notes.push(format!(
-                    "the sandbox refused it, and Cairn ran it again with no sandbox, but {detail}"
-                ));
-                RequestAttemptOutcome::Inconclusive
-            }
-        },
-    };
-    notes.extend(sequence_notes);
-    ConsumerReport {
-        outcome: result,
-        document: document(&report, notes),
-        settled: true,
-        built_commit: None,
-    }
-}
-
-/// The fleet's operator-act path as an [`ActRunner`]: each run a cell on the
-/// accepted machine at the frozen commit, discarding tracked changes, with the
-/// node scratch brought current before and written back after.
-struct FleetAct {
-    orch: Orchestrator,
-    accepted: FencedCommandAcceptance,
-    repository: String,
-    attempt_id: String,
-    context: AcceptedRequestContext,
-    /// The node scratch the next run carries: the accepted one, then the one
-    /// reopened for the rerun.
-    scratch: tokio::sync::Mutex<Option<(NodeScratch, NodeScratchGrant)>>,
-}
-
-#[async_trait]
-impl ActRunner for FleetAct {
-    async fn run(&self, sandbox: ProcessSandboxMode, cell_attempt_id: &str) -> ActRun {
-        let orch = &self.orch;
-        let scratch = self.scratch.lock().await.clone();
-        let act = OperatorAct {
-            act: self.accepted.act.clone(),
-            repository: self.repository.clone(),
-            cell_request_id: receipt_id(&self.attempt_id),
-            cell_attempt_id: cell_attempt_id.to_string(),
-            node_scratch: scratch.as_ref().map(|(_, grant)| grant.clone()),
-            base_commit: self.accepted.act.commit.clone(),
-            mutation_policy: MutationPolicy::PureVerdict,
-            sandbox,
-            grant_record: if cell_attempt_id == self.attempt_id {
-                GrantRecord::RecordBeforeSend(GrantMarker {
-                    attempt_id: self.attempt_id.clone(),
-                    claim_id: self.context.claim_id().to_string(),
-                })
-            } else {
-                GrantRecord::AlreadyGranted
-            },
-        };
-        let (_, outcome) = orch.fleet.submit_operator_act(orch, &act).await;
-        let (scratch_note, scratch_after) = match (&scratch, &outcome) {
-            (
-                Some((scratch, _)),
-                CellOutcome::Completed {
-                    node_scratch: Some(report),
-                    metadata,
-                    ..
-                },
-            ) => {
-                let note = crate::node_scratch::report::settle(
-                    orch,
-                    scratch,
-                    report,
-                    &metadata.executor_id,
-                )
-                .await;
-                let after = match report.write_back.as_ref().map(|write| &write.outcome) {
-                    None => Ok(scratch.head_commit.clone()),
-                    Some(ScratchWriteBackOutcome::Applied { head, .. }) => Ok(Some(head.clone())),
-                    Some(_) => Err("the first run's $TMPDIR write-back did not apply".to_string()),
-                };
-                (note, after)
-            }
-            (Some((scratch, _)), _) => (None, Ok(scratch.head_commit.clone())),
-            (None, _) => (None, Ok(None)),
-        };
-        ActRun {
-            observed: observe(&outcome),
-            scratch_note,
-            scratch_after,
-        }
-    }
-
-    /// The claim and the machine as at acceptance; a declared act's
-    /// declaration unchanged; and the node scratch where the first run left
-    /// it, which the acceptance's own snapshot no longer describes once that
-    /// run wrote to it.
-    async fn recheck_for_rerun(&self, scratch_head: Option<&str>) -> Result<(), String> {
-        let orch = &self.orch;
-        let act = &self.accepted.act;
-        self.context.recheck_claim(orch).await?;
-        let floor = super::executor_floor(orch, &act.executor_id)?;
-        super::check_machine(&self.accepted, &floor)?;
-        if let Some(declared) = &act.declaration {
-            declared::recheck(orch, act, declared).await?;
-        }
-        let reopened = super::node_scratch_now(orch, act).await?;
-        if reopened
-            .as_ref()
-            .and_then(|scratch| scratch.head_commit.as_deref())
-            != scratch_head
-        {
-            return Err(
-                "the requesting node's $TMPDIR changed after the first run (another batch of that node wrote to it)"
-                    .into(),
-            );
-        }
-        let reopened = match reopened {
-            Some(scratch) => {
-                let ceiling =
-                    crate::node_scratch::owner::ceiling_bytes(orch, &scratch.project_id).await;
-                let grant = scratch.grant(ceiling);
-                Some((scratch, grant))
-            }
-            None => None,
-        };
-        *self.scratch.lock().await = reopened;
-        Ok(())
-    }
-
-    async fn report(&self, mut report: ConsumerReport) {
-        // A runner stopping is not evidence that its executor stopped. Leave
-        // custody with the executor and let the next runner recover its result.
-        if self.orch.fleet.runner_stopping_since().is_some() {
-            return;
-        }
-        if let crate::fleet::OperatorActRecovery::Gone { detail, output } = self
-            .orch
-            .fleet
-            .operator_act_recovery(&self.attempt_id, &self.accepted.act.executor_id)
-        {
-            let name =
-                crate::fleet::management::public_name(&self.orch, &self.accepted.act.executor_id);
-            report = inconclusive_report(&self.accepted, &name, &self.attempt_id, detail, output);
-        }
-        match self
-            .context
-            .report(&self.orch, &receipt_id(&self.attempt_id), report)
-            .await
-        {
-            Ok(()) => self.orch.fleet.finish_operator_act(&self.attempt_id),
-            Err(error) => {
-                tracing::warn!(attempt = %self.attempt_id, %error, "fenced_command outcome could not be reported; reconciliation retains executor custody");
-            }
-        }
     }
 }
 
@@ -1324,10 +834,8 @@ impl FencedCommandConsumer {
         })
     }
 
-    /// Follow existing claims without submitting another command. An absent
-    /// observer or an executor that has not reconnected is not a lost cell.
+    /// Settle every claim whose act this process is not awaiting.
     pub(crate) async fn recover(&self, orch: &Orchestrator) -> Result<(), String> {
-        orch.fleet.await_restart_adoptions_loaded().await;
         let _gate = self.gate.lock().await;
         let attempts = store::unresolved_claims(&orch.db.local, RequestKind::FencedCommand)
             .await
@@ -1338,25 +846,7 @@ impl FencedCommandConsumer {
             if self.running.lock().unwrap().contains(&attempt_id) {
                 continue;
             }
-            // An attempt no machine was ever sent has no cell to follow and
-            // no account to wait for: it is carried or reopened, never made
-            // inconclusive by an account that does not list it.
-            match store::attempt_granted(&orch.db.local, &attempt_id).await {
-                Ok(false) => {
-                    if let Err(error) =
-                        operator_requests::carry::evaluate_gated(orch, &attempt).await
-                    {
-                        tracing::debug!(attempt = %attempt_id, %error, "unsent fenced_command attempt not carried");
-                    }
-                    continue;
-                }
-                Ok(true) => {}
-                Err(error) => {
-                    first_error.get_or_insert(format!("attempt {attempt_id}: {error}"));
-                    continue;
-                }
-            }
-            let result: Result<(), String> = async {
+            let result = async {
                 let adapter = orch.operator_requests.consumer(KIND)?;
                 let context = operator_requests::recover_claimed_request(
                     orch,
@@ -1372,48 +862,9 @@ impl FencedCommandConsumer {
                         None => return Ok(()),
                     }
                 } else {
-                    use crate::fleet::OperatorActRecovery;
-                    let name = crate::fleet::management::public_name(orch, &accepted.act.executor_id);
-                    match orch.fleet.operator_act_recovery(&attempt_id, &accepted.act.executor_id) {
-                        OperatorActRecovery::Pending | OperatorActRecovery::RunnerStopping => return Ok(()),
-                        OperatorActRecovery::Finished { first, rerun } => {
-                            let mut notes = vec!["recovered the existing executor cell; no command was relaunched".into()];
-                            let first = match first {
-                                Some(outcome) => recovered_run(orch, accepted, &outcome).await,
-                                None => {
-                                    notes.push("the executor no longer retains the first run's outcome; reporting the existing rerun's outcome".into());
-                                    ActRun {
-                                        observed: Observed::Unknown("the first run's outcome is no longer retained".into()),
-                                        scratch_note: None,
-                                        scratch_after: Ok(None),
-                                    }
-                                }
-                            };
-                            let rerun = match rerun {
-                                Some(outcome) => Some(recovered_run(orch, accepted, &outcome).await),
-                                None => None,
-                            };
-                            raw_report(
-                                RawOutcome {
-                                    first,
-                                    rerun,
-                                    notes,
-                                },
-                                accepted,
-                                &name,
-                                &attempt_id,
-                            )
-                        }
-                        OperatorActRecovery::Gone { detail, output } => {
-                            inconclusive_report(accepted, &name, &attempt_id, detail, output)
-                        }
-                    }
+                    lost_report(accepted, &attempt_id)
                 };
-                context.report(orch, &receipt_id(&attempt_id), report).await?;
-                if !lands(&accepted.act) {
-                    orch.fleet.finish_operator_act(&attempt_id);
-                }
-                Ok(())
+                context.report(orch, &receipt_id(&attempt_id), report).await
             }
             .await;
             if let Err(error) = result {
@@ -1500,24 +951,9 @@ impl RequestConsumer for FencedCommandConsumer {
         let act = &accepted(acceptance)?.act;
         let parsed: FencedCommandReport = serde_json::from_value(report.document.clone())
             .map_err(|error| format!("fenced_command report is unreadable: {error}"))?;
-        // A rerun's report names the rerun's cell, and only beside the refused
-        // first run, which names the attempt's own.
-        let cell_attempt_named = match &parsed.sandbox_refusal {
-            None => {
-                parsed.cell_attempt_id == acceptance.attempt_id
-                    || (parsed.cell_attempt_id == rerun_cell_attempt_id(&acceptance.attempt_id)
-                        && matches!(
-                            orch.fleet
-                                .operator_act_recovery(&acceptance.attempt_id, &act.executor_id),
-                            crate::fleet::OperatorActRecovery::Finished { rerun: Some(_), .. }
-                        ))
-            }
-            Some(first) => {
-                first.cell_attempt_id == acceptance.attempt_id
-                    && parsed.cell_attempt_id == rerun_cell_attempt_id(&acceptance.attempt_id)
-            }
-        };
-        if !cell_attempt_named || parsed.cell_request_id != receipt_id(&acceptance.attempt_id) {
+        if parsed.cell_attempt_id != acceptance.attempt_id
+            || parsed.cell_request_id != receipt_id(&acceptance.attempt_id)
+        {
             return Err("fenced_command report describes another attempt's cell".into());
         }
         if !report.settled {
@@ -1604,11 +1040,6 @@ impl RequestConsumer for FencedCommandConsumer {
                 };
                 let outcome = perform_lands(&orch, &attempt_id, &accepted.act, &runner).await;
                 match lands_report(&outcome, &accepted, &name, &attempt_id) {
-                    // As for a raw act: a runner stopping is not evidence
-                    // about the act. The next runner recovers or carries it.
-                    Some(_) if orch.fleet.runner_stopping_since().is_some() => {
-                        tracing::info!(attempt = %attempt_id, "fenced_command lands attempt left claimed: the runner is stopping");
-                    }
                     Some(report) => {
                         if let Err(error) = context
                             .report(&orch, &receipt_id(&attempt_id), report)
@@ -1625,16 +1056,49 @@ impl RequestConsumer for FencedCommandConsumer {
             });
             return Ok(());
         }
+        let act = OperatorAct {
+            act: accepted.act.clone(),
+            repository,
+            cell_request_id: receipt_id(&attempt_id),
+            cell_attempt_id: attempt_id.clone(),
+            node_scratch: scratch.as_ref().map(|(_, grant)| grant.clone()),
+            base_commit: accepted.act.commit.clone(),
+            mutation_policy: MutationPolicy::PureVerdict,
+        };
         cairn_common::task::spawn(async move {
-            let runner = FleetAct {
-                orch: orch.clone(),
-                accepted: accepted.clone(),
-                repository,
-                attempt_id: attempt_id.clone(),
-                context,
-                scratch: tokio::sync::Mutex::new(scratch),
+            let (_, outcome) = orch.fleet.submit_operator_act(&orch, &act).await;
+            let scratch_note = match (&scratch, &outcome) {
+                (
+                    Some((scratch, _)),
+                    CellOutcome::Completed {
+                        node_scratch: Some(report),
+                        metadata,
+                        ..
+                    },
+                ) => {
+                    crate::node_scratch::report::settle(
+                        &orch,
+                        scratch,
+                        report,
+                        &metadata.executor_id,
+                    )
+                    .await
+                }
+                _ => None,
             };
-            perform_raw(&accepted, &name, &attempt_id, &runner).await;
+            let report = report_for(
+                observe(&outcome),
+                &accepted,
+                &name,
+                &attempt_id,
+                scratch_note,
+            );
+            if let Err(error) = context
+                .report(&orch, &receipt_id(&attempt_id), report)
+                .await
+            {
+                tracing::warn!(attempt = %attempt_id, %error, "fenced_command outcome could not be reported; reconciliation will settle it inconclusive");
+            }
             running.lock().unwrap().remove(&attempt_id);
         });
         Ok(())
@@ -1659,7 +1123,6 @@ mod tests {
                 command: "make install".into(),
                 timeout_ms: 60_000,
                 node: "cairn://p/p/1/1/builder".into(),
-                sandbox: None,
                 declaration: None,
             },
             witness: ExecutorFloorWitness {
@@ -1682,252 +1145,11 @@ mod tests {
             device_id: device.into(),
             connection_generation: generation,
             environment: None,
-            profile_refusal: None,
         }
     }
 
     fn read(report: &ConsumerReport) -> FencedCommandReport {
         serde_json::from_value(report.document.clone()).unwrap()
-    }
-
-    const LOG_REFUSAL: &str = "log: Cannot run while sandboxed";
-
-    /// A run whose output shows `log` refusing its sandbox profile.
-    fn refused(exit_code: i32, timed_out: bool) -> Observed {
-        Observed::Ran {
-            exit_code: Some(exit_code),
-            timed_out,
-            output: format!("before\n{LOG_REFUSAL}\n"),
-            duration_ms: Some(400),
-            device_id: "device-1".into(),
-            connection_generation: 4,
-            environment: None,
-            profile_refusal: Some(ProfileRefusal {
-                signature:
-                    cairn_common::executor_protocol::ProfileRefusalSignature::CannotRunWhileSandboxed,
-                line: LOG_REFUSAL.into(),
-                tool: None,
-            }),
-        }
-    }
-
-    fn act_run(observed: Observed) -> ActRun {
-        ActRun {
-            observed,
-            scratch_note: None,
-            scratch_after: Ok(None),
-        }
-    }
-
-    /// An [`ActRunner`] that hands out scripted runs and records, in order,
-    /// every run, recheck and report it was asked for.
-    struct FakeRunner {
-        runs: Mutex<std::collections::VecDeque<ActRun>>,
-        recheck: Result<(), String>,
-        events: Mutex<Vec<String>>,
-        reports: Mutex<Vec<ConsumerReport>>,
-    }
-
-    #[async_trait]
-    impl ActRunner for FakeRunner {
-        async fn run(&self, sandbox: ProcessSandboxMode, cell_attempt_id: &str) -> ActRun {
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("run {sandbox:?} {cell_attempt_id}"));
-            self.runs
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("no further run was expected")
-        }
-
-        async fn recheck_for_rerun(&self, scratch_head: Option<&str>) -> Result<(), String> {
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("recheck {scratch_head:?}"));
-            self.recheck.clone()
-        }
-
-        async fn report(&self, report: ConsumerReport) {
-            self.events.lock().unwrap().push("report".into());
-            self.reports.lock().unwrap().push(report);
-        }
-    }
-
-    /// Perform `accepted` against scripted runs: the events in order, and the
-    /// one report.
-    async fn perform(
-        accepted: &FencedCommandAcceptance,
-        runs: Vec<ActRun>,
-        recheck: Result<(), String>,
-    ) -> (Vec<String>, ConsumerReport) {
-        let runner = FakeRunner {
-            runs: Mutex::new(runs.into()),
-            recheck,
-            events: Mutex::new(Vec::new()),
-            reports: Mutex::new(Vec::new()),
-        };
-        perform_raw(accepted, "mac", "att", &runner).await;
-        let events = runner.events.into_inner().unwrap();
-        let mut reports = runner.reports.into_inner().unwrap();
-        // The parked-wait property: one report, after the last run.
-        assert_eq!(reports.len(), 1, "{events:?}");
-        assert_eq!(events.last().map(String::as_str), Some("report"));
-        (events, reports.remove(0))
-    }
-
-    const FIRST: &str = "run CredentialFloor att";
-    const RERUN: &str = "run OperatorUnsandboxed att-unsandboxed";
-
-    #[tokio::test]
-    async fn a_refused_run_is_run_again_with_no_sandbox_and_reported_once_with_both() {
-        let (events, report) = perform(
-            &accepted(),
-            vec![act_run(refused(64, false)), act_run(ran(0, "device-1", 4))],
-            Ok(()),
-        )
-        .await;
-        assert_eq!(events, [FIRST, "recheck None", RERUN, "report"]);
-        assert_eq!(report.outcome, RequestAttemptOutcome::Done);
-        let body = read(&report);
-        assert_eq!(body.exit_code, Some(0));
-        assert_eq!(body.sandbox, Some(ProcessSandboxMode::OperatorUnsandboxed));
-        // The result shown is the rerun's cell; the refused run keeps the
-        // attempt's own.
-        assert_eq!(body.cell_attempt_id, "att-unsandboxed");
-        let first = body.sandbox_refusal.unwrap();
-        assert_eq!(first.sandbox, ProcessSandboxMode::CredentialFloor);
-        assert_eq!(first.exit_code, Some(64));
-        assert_eq!(first.refusal.line, LOG_REFUSAL);
-        assert_eq!(first.duration_ms, Some(400));
-        assert!(first.output.contains(LOG_REFUSAL));
-        assert_eq!(first.cell_attempt_id, "att");
-    }
-
-    #[tokio::test]
-    async fn a_rerun_that_is_refused_again_is_not_run_a_third_time() {
-        let (events, report) = perform(
-            &accepted(),
-            vec![act_run(refused(64, false)), act_run(refused(64, false))],
-            Ok(()),
-        )
-        .await;
-        assert_eq!(events, [FIRST, "recheck None", RERUN, "report"]);
-        let body = read(&report);
-        assert_eq!(body.exit_code, Some(64));
-        assert!(body.sandbox_refusal.is_some());
-    }
-
-    /// A failure with no signature, a zero exit and a timeout are each reported
-    /// as they are, after one run; a refusal the run outlived says so.
-    #[tokio::test]
-    async fn only_a_refused_nonzero_exit_is_run_again() {
-        let mut no_exit_code = refused(64, false);
-        if let Observed::Ran { exit_code, .. } = &mut no_exit_code {
-            *exit_code = None;
-        }
-        for (observed, note) in [
-            (ran(2, "device-1", 4), None),
-            (refused(0, false), Some("exited 0, so it was not rerun")),
-            (refused(124, true), Some("timed out, so it was not rerun")),
-            (no_exit_code, None),
-            (Observed::NotRun("no executor".into()), None),
-            (Observed::Unknown("lost".into()), None),
-        ] {
-            let (events, report) = perform(&accepted(), vec![act_run(observed)], Ok(())).await;
-            assert_eq!(events, [FIRST, "report"]);
-            let body = read(&report);
-            assert!(body.sandbox_refusal.is_none());
-            match note {
-                Some(note) => {
-                    let detail = body.detail.unwrap();
-                    assert!(detail.contains(note), "{detail}");
-                    assert!(detail.contains("sandbox:\"none\""), "{detail}");
-                }
-                None => assert!(!body.detail.unwrap_or_default().contains("rerun")),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn an_act_filed_with_no_sandbox_runs_once_with_none() {
-        let mut unsandboxed = accepted();
-        unsandboxed.act.sandbox = Some(cairn_common::requests::FencedCommandSandbox::Unsandboxed);
-        let (events, report) =
-            perform(&unsandboxed, vec![act_run(refused(64, false))], Ok(())).await;
-        assert_eq!(events, ["run OperatorUnsandboxed att", "report"]);
-        let body = read(&report);
-        assert_eq!(body.sandbox, Some(ProcessSandboxMode::OperatorUnsandboxed));
-        assert!(body.sandbox_refusal.is_none());
-    }
-
-    /// The rerun waits on the claim, the machine and the node scratch standing
-    /// where the first run left it; any of them moved, it does not run.
-    #[tokio::test]
-    async fn a_failed_recheck_or_a_moved_scratch_leaves_one_run_and_says_why() {
-        let mut wrote = act_run(refused(64, false));
-        wrote.scratch_after = Ok(Some("h2".into()));
-        let (events, report) = perform(
-            &accepted(),
-            vec![wrote],
-            Err("the requesting node's $TMPDIR changed after the first run".into()),
-        )
-        .await;
-        assert_eq!(events, [FIRST, "recheck Some(\"h2\")", "report"]);
-        let detail = read(&report).detail.unwrap();
-        assert!(
-            detail.contains(
-                "did not run it again with no sandbox: the requesting node's $TMPDIR changed"
-            ),
-            "{detail}"
-        );
-        assert_eq!(report.outcome, RequestAttemptOutcome::Done);
-
-        let mut unapplied = act_run(refused(64, false));
-        unapplied.scratch_after = Err("the first run's $TMPDIR write-back did not apply".into());
-        let (events, report) = perform(&accepted(), vec![unapplied], Ok(())).await;
-        assert_eq!(events, [FIRST, "report"]);
-        assert!(read(&report)
-            .detail
-            .unwrap()
-            .contains("write-back did not apply"));
-    }
-
-    /// The first run ran, so the act was performed whatever became of the
-    /// rerun: one that never started leaves the first run's report, and one
-    /// whose end is unknown makes the attempt inconclusive.
-    #[tokio::test]
-    async fn a_rerun_that_did_not_start_or_was_lost_reports_the_first_run() {
-        let (_, report) = perform(
-            &accepted(),
-            vec![
-                act_run(refused(64, false)),
-                act_run(Observed::NotRun("executor offline".into())),
-            ],
-            Ok(()),
-        )
-        .await;
-        assert_eq!(report.outcome, RequestAttemptOutcome::Done);
-        let body = read(&report);
-        assert_eq!(body.exit_code, Some(64));
-        assert_eq!(body.sandbox, Some(ProcessSandboxMode::CredentialFloor));
-        assert!(body
-            .detail
-            .unwrap()
-            .contains("did not start: executor offline"));
-
-        let (_, report) = perform(
-            &accepted(),
-            vec![
-                act_run(refused(64, false)),
-                act_run(Observed::Unknown("the cell was cancelled".into())),
-            ],
-            Ok(()),
-        )
-        .await;
-        assert_eq!(report.outcome, RequestAttemptOutcome::Inconclusive);
     }
 
     #[test]
@@ -1978,16 +1200,6 @@ mod tests {
         let lost = lost_report(&accepted(), "att");
         assert_eq!(lost.outcome, RequestAttemptOutcome::Inconclusive);
         assert!(lost.settled);
-        let partial = inconclusive_report(
-            &accepted(),
-            "mac",
-            "att",
-            "executor mac's ordered account omits the cell".into(),
-            "iteration 4 finished\n".into(),
-        );
-        assert_eq!(partial.outcome, RequestAttemptOutcome::Inconclusive);
-        assert_eq!(read(&partial).output, "iteration 4 finished\n");
-        assert!(read(&partial).detail.unwrap().contains("ordered account"));
     }
 
     /// A lands act lands nothing unless its command ran cleanly on the
@@ -2087,36 +1299,14 @@ mod tests {
             "operatorEnvironment": {"source": "login shell /bin/zsh", "names": ["PATH", "SHELL"]}
         }])
         .to_string();
-        let read = act_item(Some(1), false, &item);
-        assert_eq!(read.exit_code, Some(3));
-        assert!(!read.timed_out);
-        assert!(read.output.starts_with("stdout line"), "{}", read.output);
-        assert_eq!(read.environment.unwrap().names, ["PATH", "SHELL"]);
-        // An executor older than the refusal field reports none.
-        assert_eq!(read.profile_refusal, None);
+        let (exit_code, timed_out, output, environment) = act_item(Some(1), false, &item);
+        assert_eq!(exit_code, Some(3));
+        assert!(!timed_out);
+        assert!(output.starts_with("stdout line"), "{output}");
+        assert_eq!(environment.unwrap().names, ["PATH", "SHELL"]);
         assert_eq!(
             act_item(Some(0), false, "plain"),
-            ActItem {
-                exit_code: Some(0),
-                timed_out: false,
-                output: "plain".into(),
-                environment: None,
-                profile_refusal: None,
-            }
-        );
-        let refusing = json!([{
-            "header": "fenced_command", "body": "log: Cannot run while sandboxed",
-            "succeeded": false, "suspended": false, "exitCode": 64, "timedOut": false,
-            "startedAtUnixMs": 1, "finishedAtUnixMs": 2, "durationMs": 1,
-            "profileRefusal": {"signature": "cannotRunWhileSandboxed", "line": "log: Cannot run while sandboxed"}
-        }])
-        .to_string();
-        assert_eq!(
-            act_item(Some(1), false, &refusing)
-                .profile_refusal
-                .unwrap()
-                .signature,
-            cairn_common::executor_protocol::ProfileRefusalSignature::CannotRunWhileSandboxed
+            (Some(0), false, "plain".to_string(), None)
         );
     }
 
@@ -2131,8 +1321,6 @@ mod tests {
             root.join("operator_requests/fenced_command/mod.rs"),
             root.join("operator_requests/fenced_command/consumer.rs"),
         ];
-        // Nor does any other source name the mode that spawns with no sandbox.
-        let unsandboxed = concat!("ProcessSandboxMode::", "OperatorUnsandboxed");
         let mut stack = vec![root.clone()];
         let mut offenders = Vec::new();
         while let Some(dir) = stack.pop() {
@@ -2144,10 +1332,7 @@ mod tests {
                     && !allowed.contains(&path)
                 {
                     let source = std::fs::read_to_string(&path).unwrap();
-                    if source.contains("submit_operator_act")
-                        || source.contains("OperatorAct {")
-                        || source.contains(unsandboxed)
-                    {
+                    if source.contains("submit_operator_act") || source.contains("OperatorAct {") {
                         offenders.push(path);
                     }
                 }

@@ -250,18 +250,10 @@ pub fn parse_incoming_message(line: &str) -> Result<IncomingMessage, String> {
     }
 }
 
-/// The signed-in subscription tier reported by the official ACP runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgyTier {
-    pub id: String,
-    pub name: String,
-}
-
 /// The `result` of `session/new`, `session/resume`, or `session/fork`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionOpenResult {
     pub session_id: String,
-    pub tier: Option<AgyTier>,
     pub raw: Value,
 }
 
@@ -273,24 +265,7 @@ pub fn parse_session_open_result(raw: Value) -> Result<SessionOpenResult, String
         .filter(|id| !id.is_empty())
         .ok_or_else(|| format!("agy acp session open result lacked `sessionId`: {raw}"))?
         .to_string();
-    let tier = raw.pointer("/_meta/antigravity/tier").and_then(|tier| {
-        let text = |key| {
-            tier.get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        };
-        Some(AgyTier {
-            id: text("id")?,
-            name: text("name")?,
-        })
-    });
-    Ok(SessionOpenResult {
-        session_id,
-        tier,
-        raw,
-    })
+    Ok(SessionOpenResult { session_id, raw })
 }
 
 /// Typed `session/update` notification payload (`params.update`).

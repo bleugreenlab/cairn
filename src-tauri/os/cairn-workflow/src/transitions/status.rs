@@ -12,27 +12,12 @@ use cairn_platform::services::emitter::EventEmitter;
 /// `transitions::ExecutionStatus` callers keep resolving.
 pub use crate::models::ExecutionStatus;
 
-/// How an issue resolved: its code landed (`Merged`), it was abandoned
-/// (`Closed`), or its work succeeded without landing code (`Done`). The artifact
-/// a `Done` resolution records is read in the resolving write itself, so this
-/// stays a plain tag.
+/// Resolution type for issue merge/close.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Resolution {
     Merged,
     Closed,
-    Done,
-}
-
-impl Resolution {
-    /// The issue status this resolution writes.
-    pub fn status(self) -> &'static str {
-        match self {
-            Resolution::Merged => "merged",
-            Resolution::Closed => "closed",
-            Resolution::Done => "done",
-        }
-    }
 }
 
 pub async fn recompute_execution_status(db: &LocalDb, execution_id: &str) -> ExecutionStatus {

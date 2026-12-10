@@ -2,19 +2,13 @@
 //!
 //! Runtime attribution and session binding are assembled by the host.
 
-mod account_secrets;
 pub mod crypto;
 mod handle;
+pub mod lease;
 mod plan;
 pub mod sign_in;
 pub mod store;
 
-/// The machine-wide lease, which serializes this crate's store writers and the
-/// spenders of single-use refresh credentials. It lives with the secret store,
-/// whose writers take it too.
-pub use cairn_secret_store::lease;
-
-pub use account_secrets::{account_secrets, install_account_secrets, AccountSecrets};
 pub use cairn_models_types::usage::{AccountHold, AccountHoldKind};
 pub use cairn_models_types::ApiProvider;
 pub use handle::{ChangeListener, CredentialStoreHandle};

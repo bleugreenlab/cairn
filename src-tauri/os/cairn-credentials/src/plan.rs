@@ -222,13 +222,13 @@ mod tests {
         let plan = max.account_plan().expect("a subscription");
         assert_eq!(
             (plan.label.as_str(), plan.monthly_usd),
-            ("Max 20x", Some(200.0))
+            ("Max 20x", Some(200))
         );
 
         // The sign-in's recorded plan stands in for a credential without one.
         let mut recorded = claude(Some(r#"{"accessToken":"at"}"#));
         recorded.plan = Some("pro".to_string());
-        assert_eq!(recorded.account_plan().unwrap().monthly_usd, Some(20.0));
+        assert_eq!(recorded.account_plan().unwrap().monthly_usd, Some(20));
 
         // A row whose sign-in never completed is not a subscription yet.
         assert_eq!(claude(None).account_plan(), None);
@@ -265,7 +265,7 @@ mod tests {
             .set_plan_choice("acc_1", Some("pro_500".to_string()))
             .unwrap();
         let shown = serde_json::to_value(&info).unwrap();
-        assert_eq!(shown["subscription"]["monthlyUsd"], 500.0);
+        assert_eq!(shown["subscription"]["monthlyUsd"], 500);
         assert!(!store.clear_stale_plan_choices());
 
         // The account moved to Plus: the Pro choice no longer applies.
@@ -274,7 +274,7 @@ mod tests {
         store.accounts[0] = moved;
         assert_eq!(
             store.accounts[0].account_plan().unwrap().monthly_usd,
-            Some(20.0)
+            Some(20)
         );
         assert!(store.clear_stale_plan_choices());
         assert_eq!(store.accounts[0].plan_choice, None);

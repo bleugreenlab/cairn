@@ -36,9 +36,8 @@ pub mod macos;
 mod nested;
 pub mod operator_credential;
 pub mod page_call;
-mod preview;
-mod profile_refusal;
 pub mod scratch_refusal;
+mod setuid_refusal;
 mod write_refusal;
 
 pub use approved_crossing::{
@@ -54,8 +53,7 @@ pub use operator_credential::{
     credential_denial, detect_credential_floor_denial, Confinement, MacosProfile,
     OperatorCredentialFloor, OPERATOR_CREDENTIAL_REFUSAL,
 };
-pub use preview::{preview_toolchain_reads, PreviewScope};
-pub use profile_refusal::{explained_profile_refusal, profile_refusal, profile_refusal_note};
+pub use setuid_refusal::setuid_refusal_note;
 pub use write_refusal::out_of_bounds_write_note;
 
 use std::path::{Path, PathBuf};
@@ -181,22 +179,10 @@ pub enum ReadScope {
     /// stat), and the root directory node itself is readable (bun opens `/` at
     /// startup); nothing beneath an unlisted directory is.
     Allowlist { roots: Vec<PathBuf> },
-    /// Everything but the contents of the `withheld` subtrees. Beneath them
-    /// only `carved` (for reads) and the writable set are readable, and the
-    /// directories leading down to those inside a `listable` root can be
-    /// listed. Metadata stays visible everywhere, so a path can always be
-    /// resolved and a missing file reads as missing. The branch-preview scope
-    /// ([`SandboxPolicy::for_preview`]); macOS only, since Landlock cannot
-    /// withhold a subtree of a readable tree.
-    Withholding {
-        withheld: Vec<PathBuf>,
-        carved: Vec<PathBuf>,
-        listable: Vec<PathBuf>,
-    },
 }
 
 /// Which sockets a fenced spawn may reach.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NetworkScope {
     /// Whatever the host allows.
     #[default]
@@ -207,11 +193,6 @@ pub enum NetworkScope {
     /// on Linux, TCP connect and bind are confined from Landlock ABI 4 and the
     /// rest of the network is not.
     RelayOnly { port: u16 },
-    /// Loopback on these ports and nothing else: bind, accept and connect.
-    /// Every other socket, unix ones included, and every Mach service lookup
-    /// is refused, which keeps the keychain and every host daemon out of
-    /// reach. The branch-preview scope; macOS only.
-    Loopback { ports: Vec<u16> },
 }
 
 /// A marker the macOS profile attaches to each fence deny rule with SBPL's
@@ -431,8 +412,8 @@ impl SandboxPolicy {
     /// Like [`for_run`](Self::for_run) but the checkout itself is **read-only**:
     /// it stays in the readable set (the agent reads the project source) but is
     /// dropped from the writable set, so any write into the live checkout is
-    /// kernel-denied. Only the spawn's `$TMPDIR`, default process caches
-    /// (including the exact macOS Metal leaf), and session grants stay writable. This makes "a non-worktree agent cannot leave a file behind in
+    /// kernel-denied. Only the spawn's `$TMPDIR`, toolchain caches, and session
+    /// grants stay writable. This makes "a non-worktree agent cannot leave a file behind in
     /// the live checkout" true at the kernel, complementing the read-only
     /// dirt-detection warning. See `docs/worktree-fence.md`.
     pub fn for_readonly_checkout(
@@ -477,8 +458,8 @@ impl SandboxPolicy {
     ///
     /// A service is shared across every worktree it serves, so it cannot be
     /// confined to a single worktree like `for_run`. Instead it is allowed to
-    /// write only its own `state_dir` (its cache/state home), the default
-    /// process extras (including the exact macOS Metal leaf), and configured `writable_globs` (the explicit
+    /// write only its own `state_dir` (its cache/state home), the standard
+    /// toolchain dirs, and the configured `writable_globs` (the explicit
     /// cross-worktree grant, e.g. `{worktrees}/**/target/**`). Reads stay broad
     /// minus `deny_read`, so the daemon still cannot read external secret
     /// stores, and it notably cannot write worktree source, `$HOME`, or secrets.
@@ -796,66 +777,6 @@ pub fn is_available() -> bool {
     }
 }
 
-/// Why this host cannot apply a fence profile to a spawn, or `None` when it
-/// can.
-///
-/// Linux: the running kernel must offer Landlock at the write floor (ABI 2);
-/// the answer is read once per process, since a kernel's Landlock support is
-/// fixed at boot. macOS always can (`sandbox-exec`). Other platforms answer
-/// `None`: Windows confines a fenced batch on its own path, not through this
-/// crate's policy, and is not judged here.
-///
-/// An executor advertises this so placement never offers it fenced work, and
-/// [`install_pre_exec`] refuses a fenced spawn with it in the parent, where
-/// the words survive. A refusal raised inside a `pre_exec` hook reaches the
-/// parent only as an errno (EINVAL when the error carries none), which is how
-/// a machine with no Landlock reported every fenced spawn as
-/// `Invalid argument (os error 22)`.
-pub fn fence_unavailable() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::fence_unavailable()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
-/// Why a Linux kernel at Landlock `abi` (`None`: not implemented or not
-/// enabled) cannot apply the fence's write floor, or `None` when it can.
-/// `floor_ruleset_created` is whether a write-floor ruleset could actually be
-/// created there, which a kernel reporting a sufficient ABI can still refuse.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn landlock_floor_shortfall(
-    abi: Option<i32>,
-    floor_ruleset_created: bool,
-) -> Option<String> {
-    const FLOOR: i32 = 2;
-    match abi {
-        None => Some(
-            "its kernel has no Landlock (ABI none): Landlock is not built into this kernel or not enabled in its lsm= list"
-                .to_string(),
-        ),
-        Some(abi) if abi < FLOOR => Some(format!(
-            "its kernel's Landlock is ABI {abi}, below the ABI {FLOOR} write floor every fenced spawn requires"
-        )),
-        Some(abi) if !floor_ruleset_created => Some(format!(
-            "its kernel reports Landlock ABI {abi} but refused to create the ABI {FLOOR} write-floor ruleset"
-        )),
-        Some(_) => None,
-    }
-}
-
-/// The error a fenced spawn is refused with on a host that cannot fence, for
-/// [`fence_unavailable`]'s reason.
-pub fn fence_unavailable_error(reason: &str) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        format!("this machine can't run fenced processes: {reason}"),
-    )
-}
-
 /// Rewrite a spawn's `(program, args)` to apply the sandbox.
 ///
 /// On macOS this returns the `sandbox-exec`-wrapped invocation. On Linux and
@@ -876,23 +797,14 @@ pub fn wrap_argv(program: &str, args: &[String], policy: &SandboxPolicy) -> (Str
 /// Install the sandbox on a `std::process::Command` for platforms that confine
 /// in-process (Linux landlock via `pre_exec`). No-op on macOS (argv-wrapped)
 /// and unsupported platforms.
-///
-/// An `Err` is a refusal to spawn under `policy` at all, stated in the parent
-/// so its reason reaches the caller: the host cannot fence
-/// ([`fence_unavailable`]), or the policy asks for a boundary this platform's
-/// mechanism cannot enforce. The command must not be spawned after one.
-pub fn install_pre_exec(
-    cmd: &mut std::process::Command,
-    policy: &SandboxPolicy,
-) -> std::io::Result<()> {
+pub fn install_pre_exec(cmd: &mut std::process::Command, policy: &SandboxPolicy) {
     #[cfg(target_os = "linux")]
     {
-        linux::install_pre_exec(cmd, policy)
+        linux::install_pre_exec(cmd, policy);
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (cmd, policy);
-        Ok(())
     }
 }
 
@@ -1153,14 +1065,13 @@ fn is_selinux_creation_context_warning(line: &str) -> bool {
     line.contains("failed to set default file creation context")
 }
 
-/// Static writable carve-outs for spawned processes. Includes the process-only
-/// [`account_metal_cache_grant`]; direct `write` uses [`default_direct_write_extra`].
-/// The common extras are: toolchain cache/state dirs (cargo registry + package-cache
+/// The static writable carve-outs shared by the OS sandbox **and** the `write`
+/// verb's fence: toolchain cache/state dirs (cargo registry + package-cache
 /// lock, npm cache, …) and the executor's shared caches. `$HOME` is otherwise
 /// read-only, so without these a cold-cache or dependency-adding `cargo
 /// build`/`npm ci` would be kernel-denied. Excludes session grants (those flow
-/// through the fence's grant check) and the worktree. Process-only grants do
-/// not authorize direct file writes.
+/// through the fence's grant check) and the worktree. The `write` verb treats a
+/// write here as in-sandbox (no prompt), matching a shell write under `run`.
 ///
 /// The host's temp roots ([`host_temp_roots`]) are deliberately absent. A
 /// fenced spawn writes temp through the one `$TMPDIR` its seam grants
@@ -1170,14 +1081,6 @@ fn is_selinux_creation_context_warning(line: &str) -> bool {
 /// and per-user tmpfs quotas (cairn/7383, cairn/8039). The one exception is
 /// [`account_temp_grant`].
 pub fn default_writable_extra() -> Vec<PathBuf> {
-    let mut dirs = default_direct_write_extra();
-    dirs.extend(account_metal_cache_grant());
-    dirs
-}
-
-/// Common static carve-outs available to direct `write` targets and processes.
-/// Excludes the process-only Metal cache, session grants and the worktree.
-pub fn default_direct_write_extra() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = account_temp_grant().into_iter().collect();
     dirs.extend(toolchain_writable_dirs());
     // Cairn-managed shared uv package cache (`<cairn_home>/uv-cache`), pointed at
@@ -1508,29 +1411,12 @@ pub fn host_temp_roots() -> Vec<PathBuf> {
 /// every fenced Mac. Bytes written there are not node-owned: they sit on the
 /// home volume the storage guard already watches, and macOS itself purges the
 /// directory's stale entries. The sibling caches directory (`…/C`) stays
-/// denied except for the process-only [`account_metal_cache_grant`] leaf.
-/// Clang's module cache is pointed at the spawn's own cache instead
-/// (`cairn_common::executor_paths::spawn_cache_env`).
+/// denied; clang's module cache, its main writer, is pointed at the spawn's
+/// own cache instead (`cairn_common::executor_paths::spawn_cache_env`).
 pub fn account_temp_grant() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         macos::darwin_user_temp_dir()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
-}
-
-/// The exact system-account Metal cache leaf, for spawned processes only.
-/// Resolved through confstr, with its existing parent canonicalized before the
-/// leaf is appended. It need not exist. No cache environment override is used.
-/// This shared persistent cache may affect later same-account unfenced Metal
-/// consumers; this accepted exposure is not an isolation guarantee (tenet 1488).
-pub fn account_metal_cache_grant() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::darwin_user_metal_cache_dir()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1593,32 +1479,6 @@ pub fn glob_to_regex(glob: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Every kernel that cannot apply the write floor gets a reason naming
-    /// Landlock and what it lacks, and the spawn refusal carries it verbatim.
-    #[test]
-    fn a_kernel_that_cannot_fence_is_refused_with_a_reason_naming_landlock() {
-        assert_eq!(landlock_floor_shortfall(Some(2), true), None);
-        assert_eq!(landlock_floor_shortfall(Some(9), true), None);
-        for (abi, created, says) in [
-            (None, false, "has no Landlock (ABI none)"),
-            (
-                Some(1),
-                true,
-                "Landlock is ABI 1, below the ABI 2 write floor",
-            ),
-            (Some(6), false, "reports Landlock ABI 6 but refused"),
-        ] {
-            let reason = landlock_floor_shortfall(abi, created).expect("cannot fence");
-            assert!(reason.contains(says), "{reason}");
-            let refused = fence_unavailable_error(&reason).to_string();
-            assert!(
-                refused.starts_with("this machine can't run fenced processes: its kernel"),
-                "{refused}"
-            );
-            assert!(refused.contains(says), "{refused}");
-        }
-    }
 
     /// The sudoers rule the Mac setup script installs and the runner-isolation
     /// gate allows, as committed. Read at compile time, so the public mirror
@@ -1825,46 +1685,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn metal_cache_is_an_exact_process_only_grant() {
-        let direct = default_direct_write_extra();
-        let spawn = default_writable_extra();
-        let Some(leaf) = account_metal_cache_grant() else {
-            assert_eq!(spawn, direct);
-            if cfg!(target_os = "macos") {
-                panic!("macOS system cache must resolve");
-            }
-            return;
-        };
-        assert!(!direct.contains(&leaf));
-        assert_eq!(spawn.iter().filter(|p| **p == leaf).count(), 1);
-        let parent = leaf.parent().unwrap();
-        let covered = |target: &Path| spawn.iter().any(|p| target.starts_with(p));
-        assert!(covered(&leaf.join("archive/file.data")));
-        for outside in [
-            parent.to_path_buf(),
-            parent.join("Other"),
-            parent.join("com.apple.metalfe"),
-            parent.join("org.example.app/com.apple.metal"),
-            PathBuf::from("/var/folders"),
-            PathBuf::from("/private/var/folders/other-account/C/com.apple.metal"),
-        ] {
-            assert!(!covered(&outside), "outside leaf: {}", outside.display());
-        }
-        let wt = Path::new("/project/wt");
-        for policy in [
-            SandboxPolicy::for_run(wt, &[], vec![]),
-            SandboxPolicy::for_readonly_checkout(wt, &[], vec![]),
-            SandboxPolicy::for_service(Path::new("/svc/state"), &[], vec![]),
-        ] {
-            assert!(policy.writable_paths().contains(&leaf));
-        }
-        let readonly = SandboxPolicy::for_readonly_checkout(&leaf, &[], vec![]);
-        assert!(!readonly.writable_paths().contains(&leaf));
-        let page = SandboxPolicy::for_page_call(wt, &[], 4321);
-        assert!(!page.writable_paths().contains(&leaf));
-    }
-
     /// Cairn's scratch root holds every job's bookkeeping directory. Granted
     /// whole, it let an agent make a sibling workspace beside its own that
     /// nothing owned; a spawn is granted only its own `$TMPDIR` there.
@@ -1980,7 +1800,7 @@ mod tests {
     /// binary inside it, so a grant meant to let the CLI keep its log would hand
     /// arbitrary branch code the ability to truncate, delete, or fabricate the
     /// durable logs of the desktop app, the runner, and every concurrent job.
-    /// `default_direct_write_extra` is what the `write` verb classifies
+    /// `default_writable_extra` is also what the `write` verb classifies
     /// absolute targets against, and that check is ancestor-based, so every file
     /// beneath the directory would become writable with no prompt on that
     /// surface too. Logs are the evidence trail bug reports are built from;

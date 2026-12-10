@@ -14,9 +14,8 @@ mod host {
     use super::pool;
     use cairn_core::internal::fleet::models::requests::RequestState;
     use cairn_core::internal::fleet::models::{
-        by_hand, deployment_use_with, pass, pin_inner, pin_with, preference_with, release_with,
-        request_with, status_with, store, unload_with, view_with, DeploymentUse, Host,
-        ModelPlacement, PinTarget,
+        by_hand, pass, pin_inner, pin_with, preference_with, release_with, request_with,
+        status_with, store, unload_with, view_with, Host, ModelPlacement, PinTarget,
     };
     use cairn_core::internal::fleet::pools::Pool;
     use cairn_core::internal::orchestrator::inference_control::testing::{
@@ -136,7 +135,6 @@ mod host {
                 &orch,
                 &parse_query_params(query).unwrap(),
             )
-            .unwrap()
         };
         let read = || {
             Models::catalog(&orch, &ModelScope::workspace())
@@ -479,101 +477,6 @@ mod host {
         assert_eq!(phase(&db, DSV4F).await.label(), "starting");
     }
 
-    async fn settled_footprint(db: &LocalDb, deployment: &str, machines: &[&str], gib: u64) {
-        let footprint: BTreeMap<&str, u64> = machines.iter().map(|m| (*m, gib * GIB)).collect();
-        db.execute(
-            "INSERT INTO inference_deployment_loads
-               (deployment_id, profile_id, requested_at, finished_at, outcome, load_ms, footprint_json)
-             VALUES (?1, ?1, 0, 1, 'healthy', 240000, ?2)",
-            params![deployment, serde_json::to_string(&footprint).unwrap()],
-        )
-        .await
-        .unwrap();
-    }
-
-    /// dsv4f-tp2 (60 GiB a Spark) and qwen36-fast (40 GiB on sp1), each
-    /// started by hand, on Sparks whose models may take `usable` GiB and
-    /// which read 95 GiB free.
-    async fn side_by_side(name: &str, usable: u64) -> (LocalDb, FakeHost) {
-        let db = sparks_db(name).await;
-        settled_footprint(&db, DSV4F, &[SP1, SP2], 60).await;
-        settled_footprint(&db, QWEN, &[SP1], 40).await;
-        let host = sparks();
-        for machine in [SP1, SP2] {
-            host.heads.attach(machine, 95, 0);
-            host.heads.usable(machine, usable);
-        }
-        by_hand(&db, &host, DSV4F, "operator", true, 1_000)
-            .await
-            .unwrap();
-        assert_eq!(host.heads.starts(), [DSV4F]);
-        (db, host)
-    }
-
-    /// Two models that fit in sp1's memory together are both resident there.
-    /// The second's start waits for the room the first, still loading, has
-    /// yet to take from what sp1 reads free, and goes once the first is in.
-    #[tokio::test]
-    async fn two_models_that_fit_together_run_on_one_machine() {
-        let (db, host) = side_by_side("models-host-side-by-side", 110).await;
-        let said = by_hand(&db, &host, QWEN, "operator", true, 2_000)
-            .await
-            .unwrap();
-        assert!(said.contains("started by operator"), "{said}");
-        let residents: Vec<String> = host
-            .models
-            .book
-            .lock()
-            .await
-            .state
-            .residents
-            .keys()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(residents, [DSV4F, QWEN]);
-        assert_eq!(
-            host.heads.starts(),
-            [DSV4F],
-            "95 GiB free, 60 of it still to go to the loading dsv4f-tp2"
-        );
-        assert_eq!(phase(&db, QWEN).await.label(), "reserving");
-
-        let healthy = Phase::Healthy {
-            since_ms: 2_500,
-            load_ms: None,
-        };
-        db.execute(
-            "INSERT OR REPLACE INTO inference_deployment_state
-               (deployment_id, phase_json, command_id, updated_at)
-             VALUES (?1, ?2, NULL, 2500)",
-            params![DSV4F, serde_json::to_string(&healthy).unwrap()],
-        )
-        .await
-        .unwrap();
-        host.heads.attach(SP1, 45, 0);
-        host.heads.usable(SP1, 110);
-        pass(&db, &host, 3_000).await.unwrap();
-        assert_eq!(host.heads.starts(), [DSV4F, QWEN]);
-        assert_eq!(phase(&db, DSV4F).await, healthy, "left as it is");
-    }
-
-    #[tokio::test]
-    async fn a_start_by_hand_that_does_not_fit_beside_the_residents_is_refused_naming_why() {
-        let (db, host) = side_by_side("models-host-no-room", 90).await;
-        let refused = by_hand(&db, &host, QWEN, "operator", true, 2_000)
-            .await
-            .unwrap_err();
-        assert!(
-            refused.starts_with("Cairn cannot start qwen36-fast: it does not fit beside dsv4f-tp2 (deployment dsv4f-tp2), resident on its machines: on bginf-sp1 qwen36-fast needs 40.0 GiB beside dsv4f-tp2 holding 60.0 GiB, more than the 90.0 GiB models may take there"),
-            "{refused}"
-        );
-        assert_eq!(
-            host.models.book.lock().await.state.residents.len(),
-            1,
-            "nothing displaced"
-        );
-    }
-
     /// The operator's pin revokes another holder's pin in its way rather than
     /// being refused, and unloading takes a model down whoever pinned it and
     /// whatever waits for it.
@@ -643,7 +546,6 @@ mod host {
             at_ms: 2_000,
             reason: "the start command exited 1".into(),
             was_healthy: false,
-            cause: cairn_inference::control::FailureCause::Profile,
         };
         db.execute(
             "INSERT OR REPLACE INTO inference_deployment_state
@@ -772,88 +674,6 @@ mod host {
         assert!(!host.published.lock().unwrap()[SP1][0].pinned);
     }
 
-    /// A running verification's pin is ended only by cancelling the
-    /// verification: a stop, a release, a revocation and another holder's pin
-    /// are each refused naming the verification and its cancel action, never
-    /// advising a release or revocation that cannot free the pool.
-    #[tokio::test]
-    async fn a_verification_s_pin_is_refused_naming_its_cancel_action() {
-        let db = sparks_db("models-host-verification-pin").await;
-        let host = sparks();
-        host.heads.attach(SP1, 110, 0);
-        host.heads.attach(SP2, 110, 0);
-        pin_with(
-            &db,
-            &host,
-            PinTarget::Deployment(DSV4F.into()),
-            "verify:v1",
-            1_000,
-        )
-        .await
-        .unwrap();
-        let cancel = r#"write({changes:[{target:"cairn://inference/verifications/v1",mode:"patch",payload:{action:"cancel"}}]})"#;
-
-        let stop = by_hand(&db, &host, DSV4F, "operator", false, 2_000)
-            .await
-            .unwrap_err();
-        assert!(
-            stop.starts_with(&format!(
-                "Cairn did not stop {DSV4F}: {DSV4F} is held by verification v1 while it runs"
-            )),
-            "{stop}"
-        );
-        assert!(stop.ends_with(cancel), "{stop}");
-        assert!(!stop.contains("release or revoke the pin first"), "{stop}");
-
-        for (target, revoke) in [
-            (
-                PinTarget::Model {
-                    name: DSV4F.into(),
-                    pool: Some(SPARKS.into()),
-                },
-                true,
-            ),
-            (PinTarget::Pool(SPARKS.into()), true),
-            (PinTarget::Deployment(DSV4F.into()), false),
-        ] {
-            let refused = release_with(&db, &host, target.clone(), "operator", revoke, 3_000)
-                .await
-                .unwrap_err();
-            assert!(refused.ends_with(cancel), "{target:?}: {refused}");
-        }
-        let pinned = pin_with(
-            &db,
-            &host,
-            PinTarget::Model {
-                name: QWEN.into(),
-                pool: None,
-            },
-            "operator",
-            4_000,
-        )
-        .await
-        .unwrap_err();
-        assert!(pinned.ends_with(cancel), "{pinned}");
-        assert_eq!(
-            store::load_pins(&db).await.unwrap()[&DeploymentId::from(DSV4F)]
-                .pin
-                .holder,
-            "verify:v1",
-            "nothing took it"
-        );
-        // The verification releases its own pin.
-        release_with(
-            &db,
-            &host,
-            PinTarget::Deployment(DSV4F.into()),
-            "verify:v1",
-            false,
-            5_000,
-        )
-        .await
-        .unwrap();
-    }
-
     #[tokio::test]
     async fn a_pool_s_warm_model_must_run_there_and_the_idle_window_reports_its_origin() {
         let db = sparks_db("models-host-preferences").await;
@@ -897,10 +717,7 @@ mod host {
     }
 
     /// A model left running is adopted on the first pass, a request for it is
-    /// ready at once, and nothing is started or stopped for it. It reads as
-    /// loaded, and each answered request moves its last use, which is what the
-    /// served API's `/v1/models` reports: a served-API request is one of these
-    /// requests (`inference_route::ask`).
+    /// ready at once, and nothing is started or stopped for it.
     #[tokio::test]
     async fn a_running_model_is_adopted_and_answers_at_once() {
         let db = sparks_db("models-host-adopt").await;
@@ -926,17 +743,6 @@ mod host {
             .iter()
             .all(|(_, _, _, op)| matches!(op, DeploymentOperation::Probe { .. })));
         assert!(matches!(phase(&db, DSV4F).await, Phase::Healthy { .. }));
-        let used = |at| DeploymentUse {
-            loaded: true,
-            last_used_at: Some(at),
-        };
-        let uses = deployment_use_with(&db, &host).await.unwrap();
-        assert_eq!(uses[&DeploymentId::from(DSV4F)], used(1_000));
-        request_with(&db, &host, DSV4F, None, "agent-2", None, 5_000)
-            .await
-            .unwrap();
-        let uses = deployment_use_with(&db, &host).await.unwrap();
-        assert_eq!(uses[&DeploymentId::from(DSV4F)], used(5_000));
     }
 
     /// The fixture's profiles state no memory and only their description

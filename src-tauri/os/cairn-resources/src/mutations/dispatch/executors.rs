@@ -54,11 +54,6 @@ struct ConfigureRequest {
     build_root: Option<Option<String>>,
     #[serde(default, deserialize_with = "present_diagnostic")]
     memory_diagnostic: Option<Option<management::MemoryDiagnosticSelection>>,
-    /// Extra read-only directories this machine's inference starts look in
-    /// for pinned model files to reuse, replacing the earlier list; `[]`
-    /// removes them.
-    #[serde(alias = "weight_roots")]
-    weight_roots: Option<Vec<String>>,
 }
 
 impl ConfigureRequest {
@@ -75,7 +70,6 @@ impl ConfigureRequest {
             || self.repaired.is_some()
             || self.build_root.is_some()
             || self.memory_diagnostic.is_some()
-            || self.weight_roots.is_some()
     }
 
     fn diagnostic_generation(&self) -> Result<u64, &'static str> {
@@ -88,7 +82,6 @@ impl ConfigureRequest {
             || self.machine_services.is_some()
             || self.repaired.is_some()
             || self.build_root.is_some()
-            || self.weight_roots.is_some()
         {
             return Err("memoryDiagnostic cannot be combined with configuration changes");
         }
@@ -284,43 +277,6 @@ pub(super) async fn dispatch(
             }
         }
         (CairnResource::Executors, ChangeMode::Patch) => {
-            if let Some(groups) = item
-                .payload
-                .as_ref()
-                .and_then(|p| p.get("hostMemoryGroups"))
-            {
-                if item
-                    .payload
-                    .as_ref()
-                    .and_then(|p| p.as_object())
-                    .is_none_or(|p| p.len() != 1)
-                {
-                    return Err(build_failure(
-                        index,
-                        item,
-                        "hostMemoryGroups must be supplied alone",
-                    ));
-                }
-                let groups = serde_json::from_value::<
-                    std::collections::BTreeMap<String, cairn_config::fleet::HostMemoryGroup>,
-                >(groups.clone())
-                .map_err(|error| {
-                    build_failure(index, item, format!("invalid hostMemoryGroups: {error}"))
-                })?;
-                if dry_run {
-                    let mut config =
-                        cairn_core::config::settings::read_fleet_strict(&orch.config_dir)
-                            .map_err(|error| build_failure(index, item, error))?;
-                    config.host_memory_groups = groups;
-                    config
-                        .validate()
-                        .map_err(|error| build_failure(index, item, error))?;
-                    return Ok(Some("Would replace explicit host-memory groups; changed membership requires reconciliation warm-up".into()));
-                }
-                management::set_host_memory_groups(orch, groups)
-                    .map_err(|error| build_failure(index, item, error))?;
-                return Ok(Some("Replaced explicit host-memory groups; changed membership requires reconciliation warm-up".into()));
-            }
             let request: ListenerRotationRequest = serde_json::from_value(
                 item.payload
                     .clone()
@@ -406,7 +362,7 @@ pub(super) async fn dispatch(
                         index,
                         item,
                         format!(
-                            "invalid executor configuration: {error}. A patch accepts newName, runtimePolicy, draining, reason, refs, or notice alone; role ({}), machineServices ({{\"<pack>/<service>\": {{}} | {{override:{{command}}}} | null}}), repaired, buildRoot, weightRoots ([absolute paths]), memoryDiagnostic ({{runId,durationMs}} or null), and expectedGeneration.",
+                            "invalid executor configuration: {error}. A patch accepts newName, runtimePolicy, draining, reason, refs, or notice alone; role ({}), machineServices ({{\"<pack>/<service>\": {{}} | {{override:{{command}}}} | null}}), repaired, buildRoot, memoryDiagnostic ({{runId,durationMs}} or null), and expectedGeneration.",
                             cairn_common::executor_protocol::MachineRole::ALL
                                 .map(cairn_common::executor_protocol::MachineRole::as_str)
                                 .join(", ")
@@ -461,12 +417,11 @@ pub(super) async fn dispatch(
                 && request.machine_services.is_none()
                 && request.repaired.is_none()
                 && request.build_root.is_none()
-                && request.weight_roots.is_none()
             {
                 return Err(build_failure(
                     index,
                     item,
-                    "a patch changes newName, runtimePolicy, draining, role, machineServices, repaired, buildRoot, or weightRoots; none was supplied",
+                    "a patch changes newName, runtimePolicy, draining, role, machineServices, repaired, or buildRoot; none was supplied",
                 ));
             }
             // Resolve first, so an unknown machine is refused identically whether
@@ -538,16 +493,6 @@ pub(super) async fn dispatch(
                         ),
                     });
                 }
-                if let Some(roots) = &request.weight_roots {
-                    planned.push(if roots.is_empty() {
-                        format!("remove {name}'s extra weight roots")
-                    } else {
-                        format!(
-                            "make {name} also look for model files in {}",
-                            roots.join(", ")
-                        )
-                    });
-                }
                 format!("Would {}", planned.join(", "))
             } else {
                 let mut applied = Vec::new();
@@ -595,12 +540,6 @@ pub(super) async fn dispatch(
                         management::set_colocated_build_root(orch, name, build_root.as_deref())
                             .map_err(|error| build_failure(index, item, error))?;
                     applied.push(outcome.summary());
-                }
-                if let Some(roots) = &request.weight_roots {
-                    applied.push(
-                        management::set_weight_roots(orch, name, roots.clone())
-                            .map_err(|error| build_failure(index, item, error))?,
-                    );
                 }
                 if request.repaired == Some(true) {
                     let epoch = cairn_core::internal::fleet::repair::mark_repaired(
@@ -1032,61 +971,5 @@ mod machine_service_door_tests {
         }
         write(&orch, &run_id, &item).await.unwrap_err();
         assert!(held(&orch).is_none());
-    }
-}
-
-#[cfg(test)]
-mod host_memory_group_tests {
-    use super::super::issue_mutation_tests::change_item;
-    use super::*;
-    use serde_json::json;
-
-    #[tokio::test]
-    async fn host_memory_group_collection_patch_validates_before_writing() {
-        let orch = crate::test_support::seeded_orchestrator().await;
-        let callback: McpCallbackRequest = serde_json::from_value(json!({
-            "cwd":"/tmp", "tool":"change", "payload":{}
-        }))
-        .unwrap();
-        let path = cairn_core::config::settings::get_settings_path(&orch.config_dir);
-        let before = std::fs::read(&path).ok();
-        for payload in [
-            json!({"hostMemoryGroups":null}),
-            json!({"hostMemoryGroups":{}, "confirm":true}),
-            json!({"hostMemoryGroups":{"shared":{"memberExecutorIds":["missing-a","missing-b"],"thisRunnerIsAdmissionAuthority":true}}}),
-        ] {
-            let item = change_item("cairn://executors", ChangeMode::Patch, Some(payload));
-            assert!(
-                dispatch(&orch, &callback, 0, &item, true, &CairnResource::Executors)
-                    .await
-                    .is_err()
-            );
-            assert_eq!(std::fs::read(&path).ok(), before);
-        }
-        let item = change_item(
-            "cairn://executors",
-            ChangeMode::Patch,
-            Some(json!({"hostMemoryGroups":{}})),
-        );
-        assert!(
-            dispatch(&orch, &callback, 0, &item, true, &CairnResource::Executors)
-                .await
-                .unwrap()
-                .is_some()
-        );
-        assert_eq!(
-            std::fs::read(&path).ok(),
-            before,
-            "preview must not initialize or rewrite settings"
-        );
-        dispatch(&orch, &callback, 0, &item, false, &CairnResource::Executors)
-            .await
-            .unwrap();
-        assert!(
-            cairn_core::config::settings::read_fleet_strict(&orch.config_dir)
-                .unwrap()
-                .host_memory_groups
-                .is_empty()
-        );
     }
 }

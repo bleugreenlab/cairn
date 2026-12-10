@@ -78,13 +78,10 @@ fn parse_query(params: &[QueryParam]) -> Result<SpendQuery, String> {
     })
 }
 
-pub(crate) async fn read_spend(
-    orch: &Orchestrator,
-    params: &[QueryParam],
-) -> Result<String, String> {
+pub(crate) async fn read_spend(orch: &Orchestrator, params: &[QueryParam]) -> String {
     let query = match parse_query(params) {
         Ok(query) => query,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let project_id = match &query.project {
         None => None,
@@ -98,8 +95,8 @@ pub(crate) async fn read_spend(
             .await
         {
             Ok(Some(id)) => Some(id),
-            Ok(None) => return Err(format!("Project not found: {key}")),
-            Err(error) => return Err(format!("Spend is unavailable: {error}")),
+            Ok(None) => return format!("Project not found: {key}"),
+            Err(error) => return format!("Spend is unavailable: {error}"),
         },
     };
     let (range, bucket) = query.window.scope_at(chrono::Utc::now().timestamp());
@@ -107,7 +104,7 @@ pub(crate) async fn read_spend(
         .await
     {
         Ok(spend) => render(&query, range, bucket, &spend),
-        Err(error) => Err(format!("Spend is unavailable: {error}")),
+        Err(error) => format!("Spend is unavailable: {error}"),
     }
 }
 
@@ -231,22 +228,20 @@ fn header(query: &SpendQuery, range: TimeRange, bucket: Bucket, spend: &SpendByT
     )
 }
 
-fn render(
-    query: &SpendQuery,
-    range: TimeRange,
-    bucket: Bucket,
-    spend: &SpendByThread,
-) -> Result<String, String> {
+fn render(query: &SpendQuery, range: TimeRange, bucket: Bucket, spend: &SpendByThread) -> String {
     let root = match &query.thread {
         None => None,
-        Some(wanted) => Some(find_root(spend, wanted)?),
+        Some(wanted) => match find_root(spend, wanted) {
+            Ok(root) => Some(root),
+            Err(error) => return error,
+        },
     };
     if query.format == Format::Json {
         let value = match root {
             Some(root) => serde_json::to_string_pretty(root),
             None => serde_json::to_string_pretty(spend),
         };
-        return value.map_err(|error| format!("Spend could not be serialized: {error}"));
+        return value.unwrap_or_else(|error| format!("Spend could not be serialized: {error}"));
     }
     let mut out = match root {
         Some(root) => format!("# Spend by thread: {}\n\n", root.label),
@@ -257,7 +252,7 @@ fn render(
         None => {
             if spend.roots.is_empty() {
                 out.push_str("\nNo spend in this window.\n");
-                return Ok(out);
+                return out;
             }
             out.push_str("\n| Thread | Cost | Tokens | Share |\n|---|---|---|---|\n");
             for node in &spend.roots {
@@ -291,7 +286,7 @@ fn render(
             }
         }
     }
-    Ok(out)
+    out
 }
 
 fn models_suffix(node: &SpendNode) -> String {
@@ -437,7 +432,7 @@ mod tests {
         }
     }
 
-    fn rendered(raw: &[(&str, &str)]) -> Result<String, String> {
+    fn rendered(raw: &[(&str, &str)]) -> String {
         let query = parse_query(&params(raw)).expect("parses");
         let (range, bucket) = query.window.scope_at(1_700_000_000);
         render(&query, range, bucket, &spend())
@@ -446,17 +441,17 @@ mod tests {
     #[test]
     fn one_thread_renders_its_nested_tree() {
         // A qualified name picks one of a repeated name.
-        let two = rendered(&[("thread", "two/general")]).unwrap();
+        let two = rendered(&[("thread", "two/general")]);
         assert!(two.starts_with("# Spend by thread: TWO/general\n"), "{two}");
     }
 
     #[test]
     fn json_serves_the_tree_or_one_root() {
         let all: SpendByThread =
-            serde_json::from_str(&rendered(&[("format", "json")]).unwrap()).expect("json tree");
+            serde_json::from_str(&rendered(&[("format", "json")])).expect("json tree");
         assert_eq!(all, spend());
         let one: SpendNode =
-            serde_json::from_str(&rendered(&[("format", "json"), ("thread", "models")]).unwrap())
+            serde_json::from_str(&rendered(&[("format", "json"), ("thread", "models")]))
                 .expect("json node");
         assert_eq!(one.id, "cairn://p/PRJ/models");
         assert_eq!(one.children[0].children[0].label, "#2 Grandchild");
@@ -464,12 +459,12 @@ mod tests {
 
     #[test]
     fn an_ambiguous_or_unknown_thread_is_refused_with_names() {
-        let out = rendered(&[("thread", "general")]).unwrap_err();
+        let out = rendered(&[("thread", "general")]);
         assert!(
             out.contains("PRJ/general") && out.contains("TWO/general"),
             "{out}"
         );
-        let out = rendered(&[("thread", "nope")]).unwrap_err();
+        let out = rendered(&[("thread", "nope")]);
         assert!(out.contains("PRJ/models"), "{out}");
     }
 

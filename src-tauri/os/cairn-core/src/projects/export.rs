@@ -4,18 +4,15 @@
 //! # What "owns" means
 //!
 //! The table list is the project ownership manifest in [`super::migrate`] — the
-//! same `COPY_ORDER` entries project deletion sweeps — read as SELECTs instead of DELETEs. Deletion can leave tables to `ON DELETE
+//! same `COPY_ORDER` entries project deletion sweeps and move-to-team copies —
+//! read as SELECTs instead of DELETEs. Deletion can leave tables to `ON DELETE
 //! CASCADE` and to foreign-key-free ledgers that die with the runner; an export
 //! cannot, so [`EXPORT_ONLY`] names the project-owned tables the sweep does not
 //! need, [`CHANNEL_KEY_ADDRESSED`] and [`EXPORT_KEYED`] the ones addressed by
 //! project key, and [`EXPORT_EXCLUDED`] what is deliberately left out and why.
-//! The `export_plan_covers_every_project_owned_table` test (a cairn-core unit
-//! test in this file, run by the default nextest profile) derives the
-//! project-owned set from the migrated schema: every table with an owner-id
-//! column, and every table a foreign-key chain ties to `projects` or to such a
-//! table. A migration that adds a project-owned table fails it until the table
-//! is planned here or excluded with a reason, rather than silently shrinking
-//! the export.
+//! The `export_plan_covers_every_project_owned_table` test derives the
+//! project-owned set from both lineages' schemas, so a migration that adds a
+//! project-owned table fails it rather than silently shrinking the export.
 //!
 //! # Consistency against a live project
 //!
@@ -27,7 +24,7 @@
 //!
 //! 1. **Membership.** Before any row is fetched, every planned table's
 //!    selection runs as `SELECT rowid FROM <table> WHERE <term>`, one short
-//!    statement per term. That fixes which rows each table
+//!    statement per term, in both databases. That fixes which rows each table
 //!    will contain, all as close to one instant as the selections allow;
 //!    `tables[].selected_at_ms` records when each was taken.
 //! 2. **Pages.** Rows are then fetched in rowid order, a bounded number of
@@ -94,7 +91,7 @@ use serde_json::{json, Map, Value as Json};
 use futures_util::future::BoxFuture;
 
 use super::migrate::{
-    owned, owner, spec, OwnerSet, TableCopySpec, CHANNEL_KEY_ADDRESSED, COPY_ORDER,
+    delete_only, direct, owned, owner, OwnerSet, TableCopySpec, CHANNEL_KEY_ADDRESSED, COPY_ORDER,
 };
 use crate::models::Event;
 use crate::storage::content_store::content_hash;
@@ -119,11 +116,8 @@ const FORMAT_VERSION: u32 = 2;
 /// Bytes buffered per table file before a blocking write is handed off.
 const WRITE_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
-/// The database every table is read from, as the manifest names it.
-const DATABASE_LABEL: &str = "private";
-
 const fn export_only(table: &'static str, predicate: &'static str) -> TableCopySpec {
-    spec(table, predicate)
+    delete_only(table, predicate)
 }
 
 /// The workspace label vocabulary is not project-owned, so the sweep never
@@ -136,27 +130,51 @@ const EXPORT_LABELS: TableCopySpec = export_only(
 /// Project-owned tables the ownership manifest does not list, because deletion
 /// reaches them through `ON DELETE CASCADE` or does not need them (runner-local
 /// ledgers keyed by job, run, or session id with no foreign key). Same
-/// predicate grammar as the manifest: an entry either subqueries its owning
-/// table directly or reaches it through an [`OwnerSet`], which reuses that
-/// table's own `COPY_ORDER` predicate.
+/// predicate grammar as the manifest, and the same lineage resolution through
+/// `TABLE_SCOPES`: a private entry that reaches a shared id goes through an
+/// [`OwnerSet`] so it is correct for a team project too.
 const EXPORT_ONLY: &[TableCopySpec] = &[
-    export_only("issue_endorsements", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
-    export_only("issue_endorsement_events", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
-    // Subquerying the owning table directly.
+    // Shared lineage: predicates may subquery the shared tables directly.
     export_only("execution_gates", "execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))"),
+    export_only("execution_supersessions", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
     export_only("ask_conditions", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     export_only("placement_defaults", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR thread_id IN (SELECT id FROM threads WHERE project_id = ?1)"),
+    export_only("job_file_activity", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
+    export_only("job_presence", "project_id = ?1 OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     export_only("pr_resolution_attributions", "merge_request_id IN (SELECT id FROM merge_requests WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
-    export_only("write_check_waves", "project_id = ?1"),
-    export_only("branch_conflict_episodes", "project_id = ?1"),
-    // Reached through an owner's ids.
+    export_only("tool_analytics_hourly", "project_id = ?1 OR run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
+    export_only("run_activity_minutes", "run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
+    // Private lineage, naming the project directly.
+    export_only("resource_notices", "project_id = ?1"),
+    export_only("config_disables", "project_id = ?1"),
+    export_only("execution_queue", "project_id = ?1"),
+    export_only("executor_preparation_refusals", "project_id = ?1"),
+    export_only("held_publications", "project_id = ?1"),
+    export_only("ingress_endpoints", "project_id = ?1"),
+    export_only("ingress_events", "project_id = ?1"),
+    export_only("project_learned_requirements", "project_id = ?1"),
+    export_only("ref_store_maintenance", "project_id = ?1"),
+    export_only("ref_store_samples", "project_id = ?1"),
+    export_only("route_firings", "project_id = ?1"),
+    // Private lineage, reached through shared ids.
     owned("authorization_events", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
+    owned("fact_log", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "actor_job_id IN {ids}")]),
+    owned("fact_log_wakes", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "job_id IN {ids}")]),
+    owned("pending_injections", &[owner(OwnerSet::Sessions, "session_id IN {ids}")]),
+    owned("prepared_ordinary_launches", &[owner(OwnerSet::Jobs, "job_id IN {ids}"), owner(OwnerSet::Runs, "run_id IN {ids}")]),
+    owned("prepared_runtime_calls", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
+    owned("response_invocations", &[direct("project_id = ?1"), owner(OwnerSet::Runs, "caller_run_id IN {ids}")]),
     owned("runtime_admission_requests", &[owner(OwnerSet::Jobs, "request_id IN (SELECT request_id FROM prepared_ordinary_launches WHERE job_id IN {ids})"), owner(OwnerSet::Runs, "request_id IN (SELECT request_id FROM prepared_runtime_calls WHERE run_id IN {ids})")]),
+    owned("session_positions", &[owner(OwnerSet::Sessions, "session_id IN {ids}")]),
     owned("thread_compaction_entries", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("thread_compaction_marks", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("thread_compactions", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("thread_era_children", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("thread_eras", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
+    owned("turn_embeddings", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "job_id IN {ids}")]),
+    owned("workflow_call", &[owner(OwnerSet::Runs, "run_id IN {ids}"), owner(OwnerSet::Runs, "workflow_run_id IN {ids}")]),
+    owned("workflow_journal", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
+    owned("workflow_run", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "job_id IN {ids}"), owner(OwnerSet::Runs, "run_id IN {ids}")]),
     owned("write_replay_ledger", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
 ];
 
@@ -168,29 +186,20 @@ const EXPORT_KEYED: &[(&str, &str)] = &[];
 /// A manifest entry named here is dropped from the plan, so the sweep keeps it
 /// while the export does not.
 const EXPORT_EXCLUDED: &[(&str, &str)] = &[
-    ("previews", "this runner's branch previews: processes, ports and paths on its own colocated executor, stopped at its next boot"),
-    ("preview_events", "the transition history of this runner's branch previews, which do not travel"),
-    ("preview_captures", "this runner's record of which UI-tree hash its preview screenshots were taken at; the images travel as issue images"),
-    ("run_queue", "runner-local membership and rank keys, not portable queue authority"),
-    ("host_offline_relaunches", "this runner's recovery debt for starts its own network outage cut off; the successor runs and turns travel"),
-    ("queue_placement_jobs", "runner-local leases and throttle state; durable results are in placements"),
-    ("queue_position_locks", "runner-local membership protection, not portable ordering authority"),
     ("session_skyline_cache", "derived skyline data stamped with the source database clock; rebuild from imported events and vibes"),
-    ("session_skyline_cache_chunks", "derived skyline data stamped with the source database clock; rebuild from imported events and vibes"),
     ("session_skyline_watermarks", "database-local event/vibe summaries and ABA tombstones; destination inserts maintain their own summaries"),
     ("skyline_vibe_mutations", "database-local vibe mutation journal including deletion tombstones; destination vibe inserts maintain their own journal"),
-    ("requests", "install-local operator authorization/runtime evidence; must not export or delete with project"),
-    ("request_requesters", "install-local operator authorization/runtime evidence; must not export or delete with project"),
-    ("request_waiting", "install-local operator authorization/runtime evidence; must not export or delete with project"),
-    ("request_cohorts", "install-local operator authorization/runtime evidence; must not export or delete with project"),
-    ("request_cohort_members", "install-local operator authorization/runtime evidence; must not export or delete with project"),
-    ("request_attempts", "install-local operator authorization/runtime evidence; must not export or delete with project"),
-    ("request_attempt_members", "install-local operator authorization/runtime evidence; must not export or delete with project"),
-    ("request_facts", "install-local operator authorization/runtime evidence; must not export or delete with project"),
-    ("request_outbox", "install-local operator authorization/runtime evidence; must not export or delete with project"),
-    ("request_report_receipts", "install-local operator authorization/runtime evidence; must not export or delete with project"),
-    ("request_chains", "install-local operator authorization/runtime evidence; must not export or delete with project"),
-    ("request_attempt_carries", "install-local operator authorization/runtime evidence; must not export or delete with project"),
+    ("requests", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
+    ("request_requesters", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
+    ("request_waiting", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
+    ("request_cohorts", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
+    ("request_cohort_members", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
+    ("request_attempts", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
+    ("request_attempt_members", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
+    ("request_facts", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
+    ("request_outbox", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
+    ("request_report_receipts", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
+    ("request_chains", "install-local operator authorization/runtime evidence; must not export, delete with project, or move to team"),
     (
         "ci_logs_cache",
         "its run_id is a GitHub Actions run id, not a Cairn run; a refetchable cache of CI logs",
@@ -210,14 +219,6 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     (
         "check_lane_adoption_waiters",
         "the consumers waiting on one of this runner's adoption claims, deleted with the claim; like the claim, meaningless to a destination runner",
-    ),
-    (
-        "workspace_config_cadence",
-        "this install's main-cadence cursor over the project's Workspace configuration store, which an export does not carry; a destination reconciles its own cursor from the store it holds",
-    ),
-    (
-        "workspace_config_cadence_passes",
-        "which code and Workspace store revisions this install's main passes covered; the rows name store revisions of a configuration store an export does not carry, so a destination could not replay them",
     ),
     (
         "node_scratches",
@@ -271,54 +272,6 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
         "search_outbox",
         "the search indexer's work queue: each row is (source_table, source_id, op, status), no content, naming a row exported in its own table; selecting it costs hours, because source_id is unindexed and checked against every event id the project has",
     ),
-    (
-        "pr_conflict_probes",
-        "a cache of conflict-probe results keyed by source and base heads, recomputed on demand",
-    ),
-    (
-        "branch_conflict_clock",
-        "this runner's per-branch sequencing counter for conflict delivery: coordination state, not history",
-    ),
-    (
-        "branch_regenerations",
-        "names this runner's jj store path and install group and carries its own dispatch state; a destination regenerates against its own store",
-    ),
-    (
-        "inference_runs",
-        "a run of this install's inference machines and deployments, which an export does not carry",
-    ),
-    (
-        "inference_verifications",
-        "its run_id names an inference_runs row, not a Cairn run; the row records this install's inference hardware",
-    ),
-    (
-        "machine_service_launches",
-        "this runner's own record of which program ran on which of its machines, never synced",
-    ),
-    (
-        "operator_notifications",
-        "this install's notification-center projection of open causes, displayed by joins at read; a destination's operator gets their own",
-    ),
-    (
-        "parent_wakes",
-        "this install's outbox of wakes owed to a child thread's parent, delivered or fallen back here; a destination owes its own",
-    ),
-    (
-        "pipe_floor_releases",
-        "this host's fresh-pipe floor experiment; its parent engagement describes install hardware and is not exported",
-    ),
-    (
-        "publications",
-        "this install's own record of what it built and where, never synced",
-    ),
-    (
-        "publication_legs",
-        "the per-target legs of an install-local publication, never synced",
-    ),
-    (
-        "token_forecast_spend",
-        "this install's daily spend-cap ledger for backfill model calls",
-    ),
 ];
 
 /// Where a planned table's rows are selected from and how.
@@ -366,9 +319,6 @@ fn export_plan() -> Result<Vec<PlannedTable>, DbError> {
         }
     }
     for (table, predicates) in keyed {
-        if excluded(table) {
-            continue;
-        }
         plan.push(PlannedTable {
             table,
             selection: Selection::Keyed(predicates),
@@ -486,7 +436,11 @@ impl EventTally {
 
 /// Describe what an export of `project_key` would write, without reading any
 /// rows or touching `destination`.
-pub async fn plan_summary(project_key: &str, destination: &Path) -> Result<String, String> {
+pub async fn plan_summary(
+    _owning_db: &LocalDb,
+    project_key: &str,
+    destination: &Path,
+) -> Result<String, String> {
     validate_destination(destination)?;
     let plan = export_plan().map_err(|error| error.to_string())?;
     Ok(format!(
@@ -545,9 +499,9 @@ fn short_read<'s, T: Send + 'static>(
     async move { read.await.map_err(err)? }
 }
 
-/// The start-of-export description of the database: its schema version and
+/// The start-of-export description of one database: its schema version and
 /// how far its `events` rowids had reached.
-async fn describe(db: &LocalDb) -> Result<Json, String> {
+async fn describe(db: &LocalDb, label: &'static str) -> Result<Json, String> {
     let described_at_ms = now_ms();
     let ((schema, events_max_rowid), _) = short_read(db, |conn| {
         Box::pin(async move {
@@ -584,7 +538,7 @@ async fn describe(db: &LocalDb) -> Result<Json, String> {
     })
     .await?;
     Ok(json!({
-        "database": DATABASE_LABEL,
+        "database": label,
         "described_at_ms": described_at_ms,
         "schema": schema,
         "events_max_rowid": events_max_rowid,
@@ -736,7 +690,7 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// The project's identity, read from its row.
+/// The project's identity, read from the database that owns its row.
 struct ProjectRow {
     id: String,
     key: String,
@@ -775,15 +729,19 @@ type PageHookFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Export every row `project_key` owns into `destination`.
 ///
-/// Takes an owned handle so the caller can run it on a detached task that
-/// outlives a dropped request.
+/// `owning_db` is the database that holds the project row (the team replica for
+/// a team project, the private database otherwise); `private_db` is always the
+/// per-install database. Takes owned handles so the caller can run it on a
+/// detached task that outlives a dropped request.
 pub async fn export_project(
-    db: Arc<LocalDb>,
+    private_db: Arc<LocalDb>,
+    owning_db: Arc<LocalDb>,
     project_key: String,
     destination: PathBuf,
 ) -> Result<ExportReport, String> {
     export_project_paged(
-        db,
+        private_db,
+        owning_db,
         project_key,
         destination,
         RECONSTRUCT_BATCH_ROWS,
@@ -793,7 +751,8 @@ pub async fn export_project(
 }
 
 async fn export_project_paged(
-    db: Arc<LocalDb>,
+    private_db: Arc<LocalDb>,
+    owning_db: Arc<LocalDb>,
     project_key: String,
     destination: PathBuf,
     page_rows: usize,
@@ -807,11 +766,11 @@ async fn export_project_paged(
     std::fs::create_dir_all(&tables_dir)
         .map_err(|error| format!("cannot create {}: {error}", tables_dir.display()))?;
 
-    let db: &LocalDb = db.as_ref();
+    let (db, label): (&LocalDb, &'static str) = (private_db.as_ref(), "private");
     let project = load_project(db, &project_key).await?;
     let canonical_key = cairn_uri::canonical_project(&project.key);
 
-    let databases = vec![describe(db).await?];
+    let databases = vec![describe(&private_db, "private").await?];
 
     // Phase 1: every table's membership, before any row is fetched.
     let mut resolved = Vec::with_capacity(plan.len());
@@ -820,7 +779,7 @@ async fn export_project_paged(
         let columns = read_columns(db, planned.table).await?;
         if columns.is_empty() {
             return Err(format!(
-                "{} has no columns in the {DATABASE_LABEL} database",
+                "{} has no columns in the {label} database",
                 planned.table
             ));
         }
@@ -839,6 +798,7 @@ async fn export_project_paged(
         );
         resolved.push(ResolvedTable {
             planned,
+            label,
             columns,
             queries,
             membership,
@@ -859,7 +819,7 @@ async fn export_project_paged(
     };
     for table in &resolved {
         let name = table.planned.table;
-        let written = export_table(db, table, &tables_dir, &mut events, &mut paging)
+        let written = export_table(db, &owning_db, table, &tables_dir, &mut events, &mut paging)
             .await
             .map_err(|error| format!("exporting {name}: {error}"))?;
         if written.vanished > 0 {
@@ -883,7 +843,7 @@ async fn export_project_paged(
         tables.push(json!({
             "table": name,
             "file": format!("tables/{name}.jsonl"),
-            "database": DATABASE_LABEL,
+            "database": table.label,
             "selected": table.membership.rows.len(),
             "rows": written.rows,
             "from_history_packs": written.archived,
@@ -907,12 +867,12 @@ async fn export_project_paged(
             "key": project.key,
             "id": project.id,
             "name": project.name,
-            "lineage": DATABASE_LABEL,
+            "lineage": "private",
         },
         "instance": {
             "hostname": hostname::get().ok().map(|name| name.to_string_lossy().into_owned()),
             "cairn_version": env!("CARGO_PKG_VERSION"),
-            "private_database": db.path().display().to_string(),
+            "private_database": private_db.path().display().to_string(),
         },
         "exported_at_ms": exported_at_ms,
         "finished_at_ms": finished_ms,
@@ -972,9 +932,10 @@ fn table_predicates(
     canonical_key: &str,
 ) -> Result<Vec<(String, Vec<Value>)>, String> {
     Ok(match &planned.selection {
-        Selection::Owned(spec) => {
-            vec![(spec.where_sql(), vec![Value::Text(project_id.to_string())])]
-        }
+        Selection::Owned(spec) => vec![(
+            spec.local_where_sql(),
+            vec![Value::Text(project_id.to_string())],
+        )],
         Selection::Keyed(predicates) => vec![(
             predicates
                 .iter()
@@ -1008,9 +969,9 @@ fn page_select(table: &str, columns: &[Column]) -> (String, usize) {
 /// One page's statement for one term: the page's rowids, re-checked against
 /// the term that selected them.
 ///
-/// The rowid list must be the access path. When the term has an index of its
-/// own (on the pinned Turso, a unique one), Turso plans
-/// `rowid IN (<list>) AND (<term>)` from that index and checks the list per row, whether the list is literals or a
+/// The rowid list must be the access path. Whenever the term has an index of
+/// its own, the pinned Turso plans `rowid IN (<list>) AND (<term>)` from that
+/// index and checks the list per row, whether the list is literals or a
 /// `VALUES` subquery, so every page walked all of the project's rows in the
 /// table (about a second a page at 100k project events, growing with the
 /// project, which makes the export quadratic). So the page's rows are fetched
@@ -1046,6 +1007,7 @@ struct Membership {
 /// A planned table resolved against this project.
 struct ResolvedTable<'p> {
     planned: &'p PlannedTable,
+    label: &'static str,
     columns: Vec<Column>,
     queries: Vec<(String, Vec<Value>)>,
     membership: Membership,
@@ -1088,7 +1050,7 @@ fn archived_selection(
     let spec = COPY_ORDER.iter().find(|spec| spec.table == "events")?;
     Some(ArchivedSelection {
         section,
-        runs_term: spec.where_sql(),
+        runs_term: spec.local_where_sql(),
         params: vec![Value::Text(project_id.to_string())],
     })
 }
@@ -1354,6 +1316,7 @@ enum PageRow {
 /// transaction has ended, and `events` rows are reconstructed only then.
 async fn export_table(
     db: &LocalDb,
+    owning_db: &LocalDb,
     table: &ResolvedTable<'_>,
     tables_dir: &Path,
     events: &mut EventTally,
@@ -1440,22 +1403,12 @@ async fn export_table(
                 (PageRow::Event(event), Some(writer)) => {
                     writer.push(*event);
                     if writer.is_full() {
-                        written.rows += writer.drain(db, &mut sink, events).await?;
+                        written.rows += writer.drain(owning_db, &mut sink, events).await?;
                     }
                 }
                 (PageRow::Plain(mut object), _) => {
                     if name == "executions" {
                         inline_snapshot(db, &mut object).await?;
-                    }
-                    if matches!(name, "queue_placements" | "queue_comparisons") {
-                        let hash = object.get("archive_hash").and_then(Json::as_str);
-                        let payload = object.get("payload").and_then(Json::as_str).unwrap_or("{}");
-                        let replay =
-                            cairn_db::storage::queue_evidence::replay_payload(db, payload, hash)
-                                .await
-                                .map_err(err)?;
-                        object["payload"] = Json::String(replay);
-                        object["archive_hash"] = Json::Null;
                     }
                     sink.push(&object).await?;
                     written.rows += 1;
@@ -1464,7 +1417,7 @@ async fn export_table(
             }
         }
         if let Some(writer) = writer.as_mut() {
-            written.rows += writer.drain(db, &mut sink, events).await?;
+            written.rows += writer.drain(owning_db, &mut sink, events).await?;
         }
         (paging.after_page)().await;
     }
@@ -1645,7 +1598,7 @@ impl EventWriter {
 
     async fn drain(
         &mut self,
-        db: &LocalDb,
+        owning_db: &LocalDb,
         sink: &mut JsonlSink,
         tally: &mut EventTally,
     ) -> Result<u64, String> {
@@ -1655,7 +1608,7 @@ impl EventWriter {
         let batch = std::mem::take(&mut self.batch);
         self.batch_bytes = 0;
         let (objects, stored): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
-        let reconstructed = reconstruct_events_reporting(db, stored.clone()).await;
+        let reconstructed = reconstruct_events_reporting(owning_db, stored.clone()).await;
         let count = objects.len() as u64;
         for ((mut object, stored), (event, outcome)) in
             objects.into_iter().zip(stored).zip(reconstructed)
@@ -1670,109 +1623,11 @@ impl EventWriter {
 
 #[cfg(all(test, feature = "test-utils"))]
 mod tests {
-    use std::collections::{BTreeSet, HashSet};
 
     use super::*;
-    use crate::projects::migrate::tests::{project_owned_tables, schema_tables};
 
     fn no_op_hook() -> impl FnMut() -> PageHookFuture + Send {
         || -> PageHookFuture { Box::pin(async {}) }
-    }
-
-    /// One EXPLAIN QUERY PLAN node: its id, its parent's id, and its detail.
-    type PlanNode = (i64, i64, String);
-
-    async fn query_plan(db: &LocalDb, sql: &str, binds: Vec<Value>) -> Vec<PlanNode> {
-        let sql = format!("EXPLAIN QUERY PLAN {sql}");
-        db.read(move |conn| {
-            Box::pin(async move {
-                let mut rows = conn.query(&sql, binds).await?;
-                let mut plan = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    plan.push((row.i64(0)?, row.i64(1)?, row.text(3)?));
-                }
-                Ok(plan)
-            })
-        })
-        .await
-        .unwrap()
-    }
-
-    fn render_plan(plan: &[PlanNode]) -> String {
-        plan.iter()
-            .map(|(id, parent, detail)| format!("{id} <- {parent}: {detail}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// Whether one page's plan fetches its rows of `table` by rowid and never
-    /// walks the table. The page's derived table carries the table's name, so
-    /// its walk over the fetched rows reads `SCAN <table>` too; that walk is
-    /// the parent of the rowid seek, where a walk of the table itself has no
-    /// seek beneath it.
-    fn seeks_the_rowid(plan: &[PlanNode], table: &str) -> bool {
-        let seek = format!("SEARCH {table} USING INTEGER PRIMARY KEY");
-        let scan = format!("SCAN {table}");
-        let seeks: Vec<i64> = plan
-            .iter()
-            .filter(|(_, _, detail)| detail.starts_with(&seek))
-            .map(|(_, parent, _)| *parent)
-            .collect();
-        !seeks.is_empty()
-            && plan
-                .iter()
-                .filter(|(_, _, detail)| *detail == scan || detail.starts_with(&format!("{scan} ")))
-                .all(|(id, _, _)| seeks.contains(id))
-    }
-
-    /// Every page statement the export can issue seeks its rows on the rowid
-    /// primary key, for every planned table and every term.
-    ///
-    /// Behavior cannot catch the regression this guards (cairn/5382): a page
-    /// planned from the term's index returns the same rows, only by walking
-    /// every project row in the table each page. The plan is the only witness,
-    /// and the plan needs no rows.
-    #[tokio::test]
-    async fn every_page_statement_seeks_the_rowid_primary_key() {
-        let db = crate::storage::migrated_test_db("export-page-plans.db").await;
-        let mut checked = 0;
-        let mut failures = Vec::new();
-        for planned in export_plan().unwrap() {
-            let columns = read_columns(&db, planned.table).await.unwrap();
-            let (select_list, _) = page_select(planned.table, &columns);
-            let predicates = table_predicates(&planned, "project-p", "prj").unwrap();
-            for (term, params) in query_terms(&predicates) {
-                let sql = page_sql(planned.table, &select_list, &term, &[1, 2, 3]);
-                let plan = query_plan(&db, &sql, params).await;
-                checked += 1;
-                if !seeks_the_rowid(&plan, planned.table) {
-                    failures.push(format!("{}: {term}\n{}", planned.table, render_plan(&plan)));
-                }
-            }
-        }
-        assert!(checked > 50, "only {checked} page statements were checked");
-        assert!(
-            failures.is_empty(),
-            "{} page statements do not seek the rowid:\n\n{}",
-            failures.len(),
-            failures.join("\n\n")
-        );
-
-        // Negative controls: the page as it was before cairn/5382, the rowid
-        // list beside a term a unique index serves, plans from that index; and
-        // a term no index serves walks the whole table.
-        let project = || vec![Value::Text("project-p".into())];
-        let naive =
-            "SELECT rowid FROM main_incidents WHERE rowid IN (1, 2, 3) AND (project_id = ?1)";
-        let plan = query_plan(&db, naive, project()).await;
-        assert!(
-            !seeks_the_rowid(&plan, "main_incidents"),
-            "{}",
-            render_plan(&plan)
-        );
-        let walk = "SELECT rowid FROM issues WHERE title = ?1";
-        let plan = query_plan(&db, walk, project()).await;
-        assert!(!seeks_the_rowid(&plan, "issues"), "{}", render_plan(&plan));
     }
 
     /// An `events` row is encoded by one function, so a pack's row is the
@@ -1831,6 +1686,7 @@ mod tests {
         let planned = plan.iter().find(|entry| entry.table == "events").unwrap();
         let table = ResolvedTable {
             planned,
+            label: "private",
             columns: read_columns(&db, "events").await.unwrap(),
             queries: vec![(
                 "run_id IN (SELECT id FROM runs WHERE project_id = ?1)".to_string(),
@@ -1850,7 +1706,7 @@ mod tests {
             after_page: &mut hook,
         };
         let mut tally = EventTally::default();
-        export_table(&db, &table, out.path(), &mut tally, &mut paging)
+        export_table(&db, &db, &table, out.path(), &mut tally, &mut paging)
             .await
             .unwrap();
         assert_eq!(tally.rows, 9);
@@ -1940,13 +1796,10 @@ mod tests {
         use crate::storage::quarantine::{quarantine, QuarantineSet, TRANSCRIPT_EVENT_SINK};
 
         let (db, out) = archived_fixture("export-archived").await;
-        let replay = r#"{"input":"sanitized pair","result":"b first"}"#;
-        db.execute("INSERT INTO queue_comparisons(id,project_id,execution_id,membership_id,payload,terminal_at) VALUES ('replay','p','exec-1','membership',?1,1)", (replay,)).await.unwrap();
-        db.execute("INSERT INTO queue_overrides(id,project_id,execution_id,membership_id,actor_json,operation,comparison_ids_json,created_at) VALUES ('override','p','exec-1','membership','{}','move','[\"replay\"]',1)", ()).await.unwrap();
         let export = |dir: &'static str| {
             let (db, destination) = (db.clone(), out.path().join(dir));
             async move {
-                let report = export_project(db, "proj".into(), destination.clone())
+                let report = export_project(db.clone(), db, "proj".into(), destination.clone())
                     .await
                     .unwrap();
                 let manifest: Json = serde_json::from_str(
@@ -1965,18 +1818,6 @@ mod tests {
         }
 
         archive_for_test(&db).await;
-        let hash = content_hash(replay.as_bytes());
-        db.content_store()
-            .unwrap()
-            .put(&hash, replay.as_bytes())
-            .await
-            .unwrap();
-        db.execute(
-            "UPDATE queue_comparisons SET payload='{}',archive_hash=?1 WHERE id='replay'",
-            (hash,),
-        )
-        .await
-        .unwrap();
         for table in hot_tables.keys() {
             let left = db
                 .query_opt_i64(format!("SELECT COUNT(*) FROM {table}"), ())
@@ -1990,22 +1831,6 @@ mod tests {
         }
         let (archived, manifest, archived_tables) = export("archived").await;
         assert_eq!(archived_tables, hot_tables);
-        for table in ["queue_comparisons", "queue_overrides"] {
-            let hot = read_jsonl(&out.path().join("hot/tables").join(format!("{table}.jsonl")));
-            let cold = read_jsonl(
-                &out.path()
-                    .join("archived/tables")
-                    .join(format!("{table}.jsonl")),
-            );
-            assert_eq!(
-                hot, cold,
-                "queue replay export must be independent of hot/cold storage"
-            );
-            assert_eq!(cold.len(), 1);
-        }
-        let exported = read_jsonl(&out.path().join("archived/tables/queue_comparisons.jsonl"));
-        assert_eq!(exported[0]["payload"], replay);
-        assert_eq!(exported[0]["archive_hash"], Json::Null);
         assert_eq!(archived.events.rows, hot.events.rows);
         assert_eq!(archived.events.packed, 8);
         assert_eq!(
@@ -2076,7 +1901,7 @@ mod tests {
         .await
         .unwrap();
         let destination = out.path().join("export");
-        let error = export_project(db, "proj".into(), destination.clone())
+        let error = export_project(db.clone(), db, "proj".into(), destination.clone())
             .await
             .expect_err("an unreadable pack fails the export");
         assert!(error.contains("history pack not-a-stored-pack"), "{error}");
@@ -2114,7 +1939,7 @@ mod tests {
     /// is never written.
     #[tokio::test]
     async fn a_row_gone_by_its_page_is_vanished_and_a_reused_rowid_is_not_written() {
-        let db = migrated_test_db("export-vanished.db").await;
+        let db = migrated_db("export-vanished.db", TURSO_MIGRATIONS.to_vec()).await;
         seed_complete_project_graph(&db).await;
         insert_other_project(&db).await;
         let rowid_of = |id: &'static str| {
@@ -2136,6 +1961,7 @@ mod tests {
         rows.sort_unstable();
         let table = ResolvedTable {
             planned,
+            label: "private",
             columns: read_columns(&db, "issues").await.unwrap(),
             queries: vec![(
                 "project_id = ?1".to_string(),
@@ -2156,6 +1982,7 @@ mod tests {
         };
         let written = export_table(
             &db,
+            &db,
             &table,
             out.path(),
             &mut EventTally::default(),
@@ -2173,135 +2000,7 @@ mod tests {
         assert_eq!(issues[0]["id"], "issue-delete");
     }
 
-    /// The project-owned tables the export neither plans nor excludes.
-    fn unclassified(owned: &BTreeSet<String>) -> Vec<String> {
-        let plan: HashSet<&str> = export_plan()
-            .unwrap()
-            .iter()
-            .map(|entry| entry.table)
-            .collect();
-        let excluded: HashSet<&str> = EXPORT_EXCLUDED.iter().map(|(table, _)| *table).collect();
-        owned
-            .iter()
-            .filter(|table| !plan.contains(table.as_str()) && !excluded.contains(table.as_str()))
-            .cloned()
-            .collect()
-    }
-
-    /// Every table the migrations tie to a project is either exported or
-    /// excluded with a reason, so a migration that adds a project-owned table
-    /// fails here instead of silently shrinking the export. The plan and the
-    /// exclusions name real tables, once each, and never the same one; and a
-    /// table added in neither list is caught, by column and by foreign key.
-    #[tokio::test]
-    async fn export_plan_covers_every_project_owned_table() {
-        let db = migrated_test_db("export-coverage.db").await;
-        let tables: HashSet<String> = schema_tables(&db).await.into_iter().collect();
-        let owned = project_owned_tables(&db).await;
-        for anchor in ["issues", "events", "workflow_run", "turns"] {
-            assert!(
-                owned.contains(anchor),
-                "{anchor} is not found project-owned"
-            );
-        }
-
-        let missing = unclassified(&owned);
-        assert!(
-            missing.is_empty(),
-            "project-owned tables neither exported nor excluded: {missing:?}. Add each to the \
-             ownership manifest (projects/migrate.rs COPY_ORDER), to EXPORT_ONLY, or to \
-             EXPORT_EXCLUDED in projects/export.rs with a one-line reason"
-        );
-
-        let mut planned = HashSet::new();
-        for entry in export_plan().unwrap() {
-            assert!(
-                planned.insert(entry.table),
-                "{} is planned twice",
-                entry.table
-            );
-            assert!(
-                tables.contains(entry.table),
-                "planned {} is not a table",
-                entry.table
-            );
-        }
-        let mut excluded = HashSet::new();
-        for (table, reason) in EXPORT_EXCLUDED {
-            assert!(excluded.insert(*table), "{table} is excluded twice");
-            assert!(tables.contains(*table), "excluded {table} is not a table");
-            assert!(
-                !planned.contains(table),
-                "{table} is both exported and excluded"
-            );
-            assert!(
-                !reason.trim().is_empty(),
-                "{table} is excluded without a reason"
-            );
-        }
-
-        // Negative control: one table owned by an owner-id column and one
-        // owned only through a foreign key to `issues`, in neither list.
-        db.execute_batch(
-            "CREATE TABLE coverage_canary_column(id TEXT PRIMARY KEY, project_id TEXT NOT NULL);
-             CREATE TABLE coverage_canary_chain(id TEXT PRIMARY KEY, parent TEXT REFERENCES issues(id));",
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            unclassified(&project_owned_tables(&db).await),
-            ["coverage_canary_chain", "coverage_canary_column"]
-        );
-    }
-
-    /// The tables first planned by the coverage audit export the project's row
-    /// and never another project's.
-    #[tokio::test]
-    async fn audit_classified_tables_export_only_the_projects_rows() {
-        let db = Arc::new(migrated_test_db("export-audit-tables.db").await);
-        seed_complete_project_graph(&db).await;
-        insert_other_project(&db).await;
-        db.execute_batch(
-            "INSERT INTO jobs(id, project_id, status, created_at, updated_at)
-               VALUES ('job-other', 'project-other', 'complete', 1, 1);
-             INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
-               VALUES ('run-other', 'project-other', 'job-other', 'completed', 1, 1);
-             INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms)
-               VALUES ('ours', 'job-delete', 'run-delete', 'project-delete', 1),
-                      ('theirs', 'job-other', 'run-other', 'project-other', 1);
-             INSERT INTO write_check_waves(id, project_id, job_id, run_id, tool_use_id, driven_by, snapshot_json, created_at_ms)
-               VALUES ('ours', 'project-delete', 'job-delete', 'run-delete', 't', 'r', '{}', 1),
-                      ('theirs', 'project-other', 'job-other', 'run-other', 't', 'r', '{}', 1);
-             INSERT INTO branch_conflict_episodes(id, project_id, branch, source_head, base_head, paths_json, created_at)
-               VALUES ('ours', 'project-delete', 'b', 's', 'm', '[]', 1),
-                      ('theirs', 'project-other', 'b', 's', 'm', '[]', 1);
-             INSERT INTO token_forecast_labels(issue_id, answerer_version, question_version, status, source, labeled_at)
-               VALUES ('issue-delete', 'a', 'q', 'labelled', 'filing', 1),
-                      ('issue-other', 'a', 'q', 'labelled', 'filing', 1);",
-        )
-        .await
-        .unwrap();
-
-        let out = tempfile::tempdir().unwrap();
-        let destination = out.path().join("export");
-        export_project(db.clone(), "delete".to_string(), destination.clone())
-            .await
-            .unwrap();
-
-        let ids = |table: &str, key: &str| -> Vec<Json> {
-            read_jsonl(&destination.join(format!("tables/{table}.jsonl")))
-                .into_iter()
-                .map(|row| row[key].clone())
-                .collect()
-        };
-        assert_eq!(ids("run_batch_requests", "request_id"), [json!("ours")]);
-        assert_eq!(ids("write_check_waves", "id"), [json!("ours")]);
-        assert_eq!(ids("branch_conflict_episodes", "id"), [json!("ours")]);
-        assert_eq!(
-            ids("token_forecast_labels", "issue_id"),
-            [json!("issue-delete")]
-        );
-    }
+    use crate::storage::TURSO_MIGRATIONS;
 
     async fn insert_other_project(db: &LocalDb) {
         db.execute_batch(
@@ -2322,6 +2021,5 @@ mod tests {
             .collect()
     }
 
-    use crate::projects::migrate::tests::seed_complete_project_graph;
-    use crate::storage::migrated_test_db;
+    use crate::projects::migrate::tests::{migrated_db, seed_complete_project_graph};
 }

@@ -145,16 +145,14 @@ pub(super) async fn read_collection(
     project: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> Result<String, String> {
-    list_page(orch, project, params, limits)
-        .await
-        .map(|page| page.body)
-        .map_err(|error| {
-            format!(
-                "Unable to read {}: {error}",
-                build_project_publish_uri(project)
-            )
-        })
+) -> String {
+    match list_page(orch, project, params, limits).await {
+        Ok(page) => page.body,
+        Err(error) => format!(
+            "Unable to read {}: {error}",
+            build_project_publish_uri(project)
+        ),
+    }
 }
 
 fn asset_cell(leg: &PublicationLeg) -> String {
@@ -175,15 +173,14 @@ fn asset_cell(leg: &PublicationLeg) -> String {
 }
 
 /// One publication: its identity, then a row per (target, leg) with every
-/// ledger column. Its forced targets include any carried from publications it
-/// replaced, each of which names this one in its summary.
+/// ledger column.
 pub(crate) fn render_publication(
     project: &str,
     row: &Publication,
     legs: &[PublicationLeg],
 ) -> String {
     let mut out = format!(
-        "# Publication {}\n\n{NOTICE}\n\n- kind: {}\n- mode: {}\n- live targets: {}\n- trigger: {}\n- requested by: {}\n- state: {}\n- commit: {}\n- protocol: {}\n- forced targets (its own and any carried from a publication it replaced): {}\n- started: {}\n- ended: {}\n- summary: {}\n\n",
+        "# Publication {}\n\n{NOTICE}\n\n- kind: {}\n- mode: {}\n- live targets: {}\n- trigger: {}\n- requested by: {}\n- state: {}\n- commit: {}\n- protocol: {}\n- forced targets: {}\n- started: {}\n- ended: {}\n- summary: {}\n\n",
         row.id,
         row.kind,
         row.mode,
@@ -243,27 +240,27 @@ pub(super) async fn read_publication(
     project: &str,
     id: &str,
     params: &[QueryParam],
-) -> Result<String, String> {
+) -> String {
     if let Some(param) = params.first() {
-        return Err(format!(
+        return format!(
             "Query parameter `{}` is not supported on a publication",
             param.key
-        ));
+        );
     }
     let uri = build_project_publication_uri(project, id);
     let project_id = match project_id(orch, project).await {
         Ok(id) => id,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     match orch.db.local.get_publication(id).await {
         Ok(Some(row)) if row.project_id == project_id => {
             match orch.db.local.publication_legs(id).await {
-                Ok(legs) => Ok(render_publication(project, &row, &legs)),
-                Err(error) => Err(format!("Unable to read {uri}: {error}")),
+                Ok(legs) => render_publication(project, &row, &legs),
+                Err(error) => format!("Unable to read {uri}: {error}"),
             }
         }
-        Ok(_) => Err(format!("No publication is recorded at {uri}.")),
-        Err(error) => Err(format!("Unable to read {uri}: {error}")),
+        Ok(_) => format!("No publication is recorded at {uri}."),
+        Err(error) => format!("Unable to read {uri}: {error}"),
     }
 }
 
@@ -290,7 +287,7 @@ pub(super) async fn read_leg_log(
     leg: &str,
     params: &[QueryParam],
     limits: cairn_core::internal::resource_support::paging::ReadLimits,
-) -> Result<String, String> {
+) -> String {
     let mut since = 0usize;
     let mut limit = None;
     for param in params {
@@ -299,15 +296,13 @@ pub(super) async fn read_leg_log(
             ("since", Ok(value)) => since = value,
             ("limit", Ok(value)) if value > 0 => limit = Some(value),
             ("since" | "limit", _) => {
-                return Err(format!(
+                return format!(
                     "`{}` must be a positive integer, not `{}`",
                     param.key, param.value
-                ))
+                )
             }
             (other, _) => {
-                return Err(format!(
-                    "Query parameter `{other}` is not supported on a leg log"
-                ))
+                return format!("Query parameter `{other}` is not supported on a leg log")
             }
         }
     }
@@ -315,27 +310,25 @@ pub(super) async fn read_leg_log(
     let uri = build_project_publication_leg_log_uri(project, id, target, leg);
     let project_id = match project_id(orch, project).await {
         Ok(id) => id,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     match orch.db.local.get_publication(id).await {
         Ok(Some(row)) if row.project_id == project_id => {}
         Ok(_) => {
-            return Err(format!(
+            return format!(
                 "No publication is recorded at {}.",
                 build_project_publication_uri(project, id)
-            ))
+            )
         }
-        Err(error) => return Err(format!("Unable to read {uri}: {error}")),
+        Err(error) => return format!("Unable to read {uri}: {error}"),
     }
     let path = leg_log_path(&orch.config_dir, id, target, leg);
     let text = match tokio::fs::read_to_string(&path).await {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(format!(
-                "{uri} has no log yet: the leg has not been placed, or never ran."
-            ))
+            return format!("{uri} has no log yet: the leg has not been placed, or never ran.")
         }
-        Err(error) => return Err(format!("Unable to read {uri}: {error}")),
+        Err(error) => return format!("Unable to read {uri}: {error}"),
     };
     let (lines, more) = window(&text, since, limit);
     let mut out = format!("# {target} {leg} log of publication {id}\n\n```text\n");
@@ -348,7 +341,7 @@ pub(super) async fn read_leg_log(
         let next = lines.last().map_or(since, |(number, _)| *number);
         out.push_str(&format!("\ncontinue: {uri}?since={next}&limit={limit}\n"));
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -402,10 +395,7 @@ mod tests {
             protocol: Some(171),
             trigger: "manual".into(),
             requested_by: Some("operator".into()),
-            force_targets: vec![
-                "x86_64-unknown-linux-gnu".into(),
-                "aarch64-unknown-linux-gnu".into(),
-            ],
+            force_targets: vec![],
             tool: None,
             plan: Some(json!({"protocolVersion": 171})),
             mode: "shadow".into(),
@@ -440,10 +430,6 @@ mod tests {
             request_id: None,
         };
         let rendered = render_publication("cairn", &row, &[leg]);
-        assert!(
-            rendered.contains(": x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu\n"),
-            "{rendered}"
-        );
         let table_row = rendered
             .lines()
             .find(|line| line.starts_with("| x86_64-unknown-linux-gnu"))

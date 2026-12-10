@@ -62,7 +62,7 @@ pub(crate) fn read_change<'a>(change: &'a Value, noun: &str) -> Result<Change<'a
 pub(crate) struct RowTarget {
     /// The project segment, as the URI spelled it.
     pub project: String,
-    pub home: cairn_uri::ThreadHome,
+    pub thread: String,
     pub table: String,
     /// One row (`.../<table>/<pk>`) rather than the table.
     pub row: bool,
@@ -88,7 +88,7 @@ impl RowTarget {
         cairn_uri::build_db_table_uri(
             &format!(
                 "{}/db",
-                cairn_uri::build_thread_uri(&self.project, &self.home)
+                cairn_uri::build_thread_uri(&self.project, &self.thread)
             ),
             &self.table,
         )
@@ -121,23 +121,23 @@ pub(crate) fn row_target(resolved: &str, target: &str) -> Result<Option<RowTarge
     Ok(match resource {
         Some(CairnResource::ThreadDbTable {
             project,
-            home,
+            name,
             table,
         }) => Some(RowTarget {
             project,
-            home,
+            thread: name,
             table,
             row: false,
             scoped,
         }),
         Some(CairnResource::ThreadDbRow {
             project,
-            home,
+            name,
             table,
             ..
         }) => Some(RowTarget {
             project,
-            home,
+            thread: name,
             table,
             row: true,
             scoped,

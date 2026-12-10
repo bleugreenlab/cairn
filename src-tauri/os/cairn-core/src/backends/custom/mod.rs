@@ -233,7 +233,6 @@ impl CustomProviderConfig {
                 headers,
                 context_limits: None,
                 extras: Default::default(),
-                withdrawal: None,
             })),
             CustomProtocol::OpenAiImages => Err(format!(
                 "{} speaks the OpenAI Images protocol, which cannot answer a decision",
@@ -502,17 +501,6 @@ impl AgentBackend for CustomBackend {
 
     fn supports_warm_processes(&self) -> bool {
         false
-    }
-
-    fn launch_needs_host_network(
-        &self,
-        orch: &Orchestrator,
-        project_id: Option<&str>,
-        _model: Option<&str>,
-    ) -> bool {
-        self.config(orch, project_id).map_or(true, |config| {
-            crate::backends::endpoint_needs_host_network(&config.base_url)
-        })
     }
 
     fn runtime_launch_capability(

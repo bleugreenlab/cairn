@@ -25,7 +25,6 @@ pub mod agy;
 mod anthropic_messages;
 use cairn_models::types::catalog;
 pub mod claude;
-pub(crate) mod claude_held;
 mod claude_transcript;
 pub mod codex;
 pub mod custom;
@@ -41,18 +40,8 @@ pub mod opencode;
 pub mod openrouter;
 pub mod relay;
 pub(crate) mod retention;
-pub(crate) mod rewind_checkpoint;
 mod run_state;
 pub(crate) use run_state::is_task_spawned_run;
-pub(crate) mod start_attempt;
-
-#[cfg(any(test, feature = "test-utils"))]
-pub(crate) fn transition_recording_run_to_live(
-    orch: &crate::orchestrator::Orchestrator,
-    run_id: &str,
-) -> Result<(), String> {
-    run_state::transition_run_to_live("Recording", orch, &orch.db.local, run_id)
-}
 pub mod stdin;
 pub mod typesafe;
 pub(crate) mod workflow;
@@ -438,22 +427,6 @@ pub trait AgentBackend: Send + Sync {
         false
     }
 
-    /// Whether a launch of `model` for `project_id` reaches its model over
-    /// this machine's network, so it waits while the host has no usable route
-    /// (`services::host_network`). A hosted provider does; a configured
-    /// endpoint does unless it is on this machine. A private-network address is
-    /// still a network hop: a model on another LAN machine needs the route
-    /// as much as a cloud one. Unknown means needed: an endpoint that cannot be
-    /// resolved is not assumed local.
-    fn launch_needs_host_network(
-        &self,
-        _orch: &Orchestrator,
-        _project_id: Option<&str>,
-        _model: Option<&str>,
-    ) -> bool {
-        true
-    }
-
     /// Resolve provider-cost admission metadata for a concrete launch.
     /// Backends with multiple launch shapes must override this method.
     fn runtime_launch_capability(
@@ -495,42 +468,6 @@ pub trait AgentBackend: Send + Sync {
     /// session keeps the default, the smallest any backend declares.
     fn tool_result_delivery_bytes(&self, _context_window_tokens: Option<i64>) -> usize {
         cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES
-    }
-}
-
-/// Whether reaching `url` leaves this machine: anything but a loopback host.
-/// An unparseable URL counts as leaving it.
-pub(crate) fn endpoint_needs_host_network(url: &str) -> bool {
-    let Some(host) = url::Url::parse(url)
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(str::to_string))
-    else {
-        return true;
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    !loopback
-}
-
-#[cfg(test)]
-mod endpoint_network_tests {
-    use super::endpoint_needs_host_network as needs;
-
-    #[test]
-    fn only_loopback_endpoints_skip_the_host_network() {
-        assert!(!needs("http://localhost:11434"));
-        assert!(!needs("http://127.0.0.1:8080/v1"));
-        assert!(!needs("http://[::1]:8080/v1"));
-        assert!(
-            needs("http://192.168.1.20:11434"),
-            "a LAN machine needs the route"
-        );
-        assert!(needs("http://10.0.0.5:8080"));
-        assert!(needs("https://api.example.com/v1"));
-        assert!(needs("not a url"));
     }
 }
 

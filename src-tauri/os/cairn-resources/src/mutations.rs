@@ -7,7 +7,6 @@ mod browsers;
 pub(super) mod dispatch;
 mod hash;
 mod labels;
-pub(crate) mod library_plan;
 mod mcp;
 mod models_accounts;
 pub(crate) mod models_clients;
@@ -134,18 +133,26 @@ pub(super) fn library_write_ack<T: cairn_config::library::LibraryItem>(
     }
 }
 
-/// The library roots a write addresses: the explicit project's selected source,
-/// else the calling run's project, else the workspace alone.
-async fn scope_roots(
+async fn scope_project_path(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     explicit_project: Option<&str>,
-) -> Result<cairn_config::library::LibraryRoots, String> {
-    Ok(
-        crate::library_scope::LibraryScope::resolve(orch, request, explicit_project)
-            .await?
-            .roots,
-    )
+) -> Result<Option<std::path::PathBuf>, String> {
+    match explicit_project {
+        Some(project) => Ok(Some(
+            cairn_core::internal::mcp::handlers::skills_resources::project_path_by_key(
+                orch, project,
+            )
+            .await?,
+        )),
+        None => Ok(
+            cairn_core::internal::mcp::handlers::skills_resources::current_run_project(
+                orch, request,
+            )
+            .await
+            .and_then(|(_, path)| path),
+        ),
+    }
 }
 
 /// The layer a library write lands in: the project for a

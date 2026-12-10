@@ -214,7 +214,6 @@ impl Fixture {
             .unwrap()
     }
 
-    #[cfg(test)]
     async fn rebuild_node(
         &self,
         node_id: &str,
@@ -234,7 +233,7 @@ impl Fixture {
             payload: serde_json::Value::Null,
             tool_use_id: None,
             answer_bound_ms: None,
-            origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
+            origin: None,
         };
         let resource = CairnResource::NodeRebase {
             project: "proj".into(),

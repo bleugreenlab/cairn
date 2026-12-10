@@ -506,11 +506,6 @@ mod tests {
             // (never-matching) validator so both reach the same authorization.
             "src-tauri/cairn-orch/src/main.rs",
             "src-tauri/cairn-server/src/main.rs",
-            // A branch preview's runner hands the shared runtime a store it
-            // never materializes, so nobody is the operator in a preview. It
-            // runs as its own process under the preview confinement, never in
-            // an agent's tree.
-            "src-tauri/cairn-orch/src/preview.rs",
             // Transport: validates a presented header into a request extension.
             "src-tauri/cairn-transport/src/auth.rs",
             "src-tauri/cairn-transport/src/runtime.rs",
@@ -573,23 +568,6 @@ mod tests {
             // module returns only the runner's payload. Its test names the
             // header only to assert it is sent.
             "src-tauri/src/commands/headlines.rs",
-            // Issue resolutions: a `done` that confirms a pending report is the
-            // operator's confirmation, so `update_issue_status` is a
-            // main-webview-only proxy shaped like the tenet one, forwarding its
-            // arguments unchanged through `runner_client::invoke_as_operator`.
-            // Its test names the header only to assert it is sent.
-            "src-tauri/src/commands/issues.rs",
-            // Operator messages (chat sends, task and thread openings, and
-            // editing the latest delivered message): each command refuses
-            // every webview but main before anything else, then forwards its
-            // arguments unchanged through `invoke_as_operator_with_timeout`,
-            // which reaches only the local runner, never a peer. The module
-            // never reads the credential: `runner_client` keeps it in the
-            // loopback request header, the runner-call events carry only the
-            // command name, and the module returns only the runner's payload
-            // with no logging. Desktop process only. Its test names the header
-            // only to assert it is sent.
-            "src-tauri/src/commands/operator_messages.rs",
             // Phone-approval enrollment and the human base-merge policy: both
             // commands route through `operator_target` before anything else,
             // so only the main webview reaches the local runner or a
@@ -628,48 +606,12 @@ mod tests {
             // the token in the loopback request header. Its test names the
             // header only to assert it is sent.
             "src-tauri/src/commands/grants.rs",
-            // Preview waivers are main-webview-only native proxies. They forward
-            // only the PR action id through invoke_as_operator; runner_client
-            // retains the credential in the loopback header, and the proxy
-            // returns only the runner payload. The agent process cannot reach
-            // this native site or receive the credential from it.
-            "src-tauri/src/commands/preview_waiver.rs",
             // Request acceptance and decline: main-webview-only native proxies
             // forward decision arguments unchanged through the privileged
             // runner client. The credential stays in the request header, never
             // in JavaScript arguments or the returned runner payload. Tests use
             // throwaway credentials to verify that header and exact payload.
             "src-tauri/src/commands/requests.rs",
-            // The one verification chooser for acts that need the operator
-            // present (request acceptance, secret slot supply, the secret
-            // store's acts): Touch ID or the Mac password, then
-            // `invoke_as_operator`, or a hand-off to the security key
-            // workflow. The runner command and its prepare step are
-            // `&'static str` literals each caller names after
-            // `require_operator_webview`, so no webview string chooses what is
-            // forwarded, and the credential stays in the request header.
-            // `secret_slot.rs` forwards only through here.
-            "src-tauri/src/commands/local_auth.rs",
-            // The security key workflows, run natively in the desktop process:
-            // `api.rs` reads the scope's redacted key summaries (label, state,
-            // claimed model, timestamps; no credential id or key material) and
-            // forwards a removal after Touch ID; `approval.rs` prepares, taps
-            // and submits one act under the physical lease, then cancels or
-            // reads its own ceremony; `enrollment.rs` drives prepare, stage
-            // and finish of an enrollment. Each names only `invoke_as_operator`
-            // with literal command names; registration and assertion bodies
-            // never cross IPC, and only the runner's redacted answer returns
-            // to the webview.
-            "src-tauri/src/commands/security_keys/api.rs",
-            "src-tauri/src/commands/security_keys/approval.rs",
-            "src-tauri/src/commands/security_keys/enrollment.rs",
-            // The secret store's escrow and restore acts (Settings -> Secret
-            // store): the same shape as `secret_slot.rs`. Each forwards through
-            // `invoke_as_operator` after Touch ID, so the credential is only in
-            // the operator header, never in the webview's arguments, the
-            // returned payload (a recovery code, a status, a restore report),
-            // a log line or a spawn environment. Desktop process only.
-            "src-tauri/src/commands/secret_store.rs",
             // Served-API client revocation (Settings -> Served API): the same
             // shape as `grants.rs`. Routed through `operator_target` with no
             // peer, it names only `invoke_as_operator`, forwards the client id

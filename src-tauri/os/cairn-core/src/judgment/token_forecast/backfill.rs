@@ -82,9 +82,8 @@ const RESULT_SCAN: i64 = 400;
 
 static CREATE_TARGET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^cairn:(?://p/([^/]+)|@)/issues/?$").expect("valid regex"));
-static CREATED_SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:Created issue|Filed) ([A-Za-z0-9_.-]+)/(\d+)").expect("valid regex")
-});
+static CREATED_SUMMARY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"Created issue ([A-Za-z0-9_.-]+)/(\d+)").expect("valid regex"));
 static ISSUE_URI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^cairn://p/([^/]+)/(\d+)$").expect("valid regex"));
 
@@ -103,14 +102,10 @@ pub struct Candidate {
 /// first.
 pub async fn resolved_issue_ids(db: &LocalDb, floor: i64) -> DbResult<Vec<String>> {
     db.query_all(
-        concat!(
-            "SELECT i.id FROM issues i
-         WHERE i.created_at >= ?1 AND i.status IN (",
-            cairn_db::resolved_issue_statuses_sql!(),
-            ")
+        "SELECT i.id FROM issues i
+         WHERE i.created_at >= ?1 AND i.status IN ('merged', 'closed')
            AND EXISTS (SELECT 1 FROM executions e WHERE e.issue_id = i.id)
-         ORDER BY i.created_at, i.id"
-        ),
+         ORDER BY i.created_at, i.id",
         params![floor],
         |row| row.text(0),
     )

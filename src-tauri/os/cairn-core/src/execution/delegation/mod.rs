@@ -12,10 +12,6 @@ pub use runtime::{
     resume_suspended_parent_after_task_completion, settle_missing_return, spawn_call_packets,
     spawn_task_packets, spawn_workflow_packets, MissingReturn, TaskSpawnOutcome,
 };
-pub use runtime::{
-    is_spawner_lineage, stop_task, task_stop_record, TaskStopOutcome, TaskStopRecord,
-    TaskStopReport, TaskStopRequest,
-};
 pub(crate) use runtime::{latest_work_turn, system_direct_seen_by};
 
 use cairn_common::ids;

@@ -38,7 +38,7 @@ const SESSION_RESUME_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 fn channel_token_error(
     channel: &str,
-    token: &Result<Option<crate::security::BrokeredSecret>, String>,
+    token: &Result<Option<crate::security::broker::BrokeredSecret>, String>,
 ) -> Option<String> {
     match token {
         Err(error) => Some(error.clone()),
@@ -358,8 +358,7 @@ pub async fn ensure_discord_thread_surface(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Project not found after thread creation: {project_id}"))?;
-    let target =
-        cairn_uri::build_thread_uri(&project.key, &cairn_uri::ThreadHome::top(thread_name));
+    let target = cairn_uri::build_thread_uri(&project.key, thread_name);
     let now = chrono::Utc::now().timestamp();
     discord_surfaces::ensure_thread_surface(db, guild_id, &project.key, &target, now).await?;
     discord_surfaces::ensure_ambient_surface(db, guild_id, &project.key, now).await?;
@@ -1209,31 +1208,22 @@ pub(crate) async fn ambient_consuming_routes(
     conversation: &str,
     project: &str,
 ) -> Result<Vec<String>, String> {
-    let project_id = orch
+    let project_path = orch
         .db
         .for_project(project)
         .await
         .query_opt_text(
-            "SELECT id FROM projects WHERE lower(key) = ?1",
+            "SELECT repo_path FROM projects WHERE lower(key) = ?1",
             (cairn_uri::canonical_project(project),),
         )
         .await
-        .map_err(|error| error.to_string())?;
-    let source = match project_id {
-        Some(id) => Some(
-            crate::config::project_source_context::ProjectSourceContext::load_in(
-                &orch.db.local,
-                &orch.config_dir,
-                &id,
-            )
-            .await?,
-        ),
-        None => None,
-    };
-    let routes =
-        orch.fact_log
-            .index
-            .routes(&orch.config_dir, source.as_ref(), orch.services.clock.now())?;
+        .map_err(|error| error.to_string())?
+        .map(std::path::PathBuf::from);
+    let routes = orch.fact_log.index.routes(
+        &orch.config_dir,
+        project_path.as_deref(),
+        orch.services.clock.now(),
+    )?;
     let fields = std::collections::BTreeMap::from([
         (
             "project".to_string(),
@@ -1481,7 +1471,7 @@ pub fn telegram_identity_error(
 pub(crate) fn telegram_identity_error_for_brokered_token(
     chat_id: &str,
     allow_from: &[String],
-    token: &crate::security::BrokeredSecret,
+    token: &crate::security::broker::BrokeredSecret,
 ) -> Option<String> {
     telegram_identity_error(chat_id, allow_from, token.expose())
 }

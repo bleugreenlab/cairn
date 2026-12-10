@@ -70,8 +70,7 @@ async fn approve(db: &LocalDb, number: i64, thread: &str, statement: &str) -> St
              proposer_principal_json, created_at, updated_at)
          VALUES (?1, 'p', ?2, ?3, ?4, 'approved', 'yes', 'device', ?5, 'standing',
              '{\"kind\":\"agent\",\"node\":\"cairn://p/prj/design\",\"run_id\":null}', 1, 1)",
-        // Approved before any test event (created at 1 or later).
-        cairn_db::turso::params![id.as_str(), number, thread, statement, number - 1_000],
+        cairn_db::turso::params![id.as_str(), number, thread, statement, 100 + number],
     )
     .await
     .unwrap();
@@ -79,23 +78,15 @@ async fn approve(db: &LocalDb, number: i64, thread: &str, statement: &str) -> St
 }
 
 async fn add_event(db: &LocalDb, key: &str, owner: &str, text: &str) -> PendingEvent {
-    insert_event(
-        db,
-        NewEvent {
-            project_id: "p".into(),
-            source_uri: format!("cairn://p/prj/{key}"),
-            source_kind: events::KIND_ISSUE,
-            dedupe_key: format!("test:{key}"),
-            issue_id: None,
-            owner_device_id: owner.into(),
-            text: text.into(),
-            created_at: 1,
-        },
-    )
-    .await
-}
-
-async fn insert_event(db: &LocalDb, event: NewEvent) -> PendingEvent {
+    let event = NewEvent {
+        project_id: "p".into(),
+        source_uri: format!("cairn://p/prj/{key}"),
+        source_kind: events::KIND_ISSUE,
+        dedupe_key: format!("test:{key}"),
+        owner_device_id: owner.into(),
+        text: text.into(),
+        created_at: 1,
+    };
     let inserted = event.clone();
     db.write(move |conn| {
         let event = inserted.clone();
@@ -107,11 +98,8 @@ async fn insert_event(db: &LocalDb, event: NewEvent) -> PendingEvent {
         id: event.id(),
         project_id: event.project_id,
         source_uri: event.source_uri,
-        source_kind: event.source_kind.to_string(),
-        issue_id: event.issue_id,
         owner_device_id: event.owner_device_id,
         text: event.text,
-        created_at: event.created_at,
         attempts: 0,
         first_attempted_at: None,
     }
@@ -187,9 +175,6 @@ struct Fake {
     during_judge: Mutex<Option<Arc<Fake>>>,
     /// What the decision model setting and the catalog read as now.
     inputs: Mutex<String>,
-    /// What `merge_digest` answers, and the commits it was asked about.
-    digest: Mutex<Result<Option<digest::MergeDigest>, String>>,
-    digest_calls: Mutex<Vec<String>>,
 }
 
 impl Fake {
@@ -209,13 +194,7 @@ impl Fake {
             judge_advance: AtomicI64::new(0),
             during_judge: Mutex::new(None),
             inputs: Mutex::new("decisionModel=None; decide=".into()),
-            digest: Mutex::new(Ok(None)),
-            digest_calls: Mutex::new(Vec::new()),
         }
-    }
-
-    fn set_digest(&self, digest: Result<Option<digest::MergeDigest>, String>) {
-        *self.digest.lock().unwrap() = digest;
     }
 
     fn set_inputs(&self, inputs: &str) {
@@ -335,15 +314,6 @@ impl EvidenceDeps for Fake {
     }
     async fn decision_inputs(&self, _project_id: &str) -> Result<String, String> {
         Ok(self.inputs.lock().unwrap().clone())
-    }
-    async fn merge_digest(
-        &self,
-        _project_id: &str,
-        commit: &str,
-        _anchors: &std::collections::HashSet<String>,
-    ) -> Result<Option<digest::MergeDigest>, String> {
-        self.digest_calls.lock().unwrap().push(commit.into());
-        self.digest.lock().unwrap().clone()
     }
     fn nudge(&self, job_id: &str) {
         self.nudges.lock().unwrap().push(job_id.into());
@@ -1422,7 +1392,7 @@ async fn the_wake_fires_once_from_the_owner_of_the_newest_contradiction_after_it
 }
 
 /// The contradictions the next wake would count for `tenet`.
-async fn counted(db: &LocalDb, tenet: &str) -> Vec<wake::OwedRow> {
+async fn counted(db: &LocalDb, tenet: &str) -> Vec<wake::Contradiction> {
     let tenet = tenet.to_string();
     db.read(move |conn| {
         let tenet = tenet.clone();
@@ -1740,14 +1710,8 @@ async fn the_decision_asks_valid_questions_and_parses_by_name() {
     .await
     .unwrap();
     let candidates: Vec<_> = views.iter().collect();
-    let decision = judge::decision(&candidates, false, &[]);
+    let decision = judge::decision(&candidates);
     assert!(decision.problems().is_empty(), "{:?}", decision.problems());
-    let with_retires = judge::decision(&candidates, true, &[]);
-    assert!(
-        with_retires.problems().is_empty(),
-        "{:?}",
-        with_retires.problems()
-    );
     assert_eq!(decision.models, None, "the first decision-capable offer");
     assert!(
         cairn_models::decide::unmeasurable(
@@ -1833,522 +1797,4 @@ fn nothing_in_tenets_reaches_the_responses_layer() {
             );
         }
     }
-}
-
-// ── Retirement at merge ──────────────────────────────────────────────────────
-
-const ROTATION_PATCH: &str = "\
-diff --git a/src/execution/gates/rotation.rs b/src/execution/gates/rotation.rs
-deleted file mode 100644
-index 1111111..0000000
---- a/src/execution/gates/rotation.rs
-+++ /dev/null
-@@ -1,2 +0,0 @@
--pub struct RotationCursor;
--pub fn release_in_turn() {}
-";
-
-fn rotation_digest() -> digest::MergeDigest {
-    digest::MergeDigest::from_patch(ROTATION_PATCH)
-}
-
-/// A merged issue parented to `thread`, with a merged merge request whose
-/// commit is `commit`, and its resolution event created at `created_at`.
-async fn merged_issue(
-    db: &LocalDb,
-    number: i64,
-    thread: &str,
-    commit: Option<&str>,
-    created_at: i64,
-    text: &str,
-) -> PendingEvent {
-    let issue = format!("mi-{number}");
-    db.execute(
-        "INSERT INTO issues (id, project_id, number, title, status, parent_thread_id, created_at, updated_at)
-         VALUES (?1, 'p', ?2, 'Retire rotation', 'merged', ?3, 1, 1)",
-        cairn_db::turso::params![issue.as_str(), number, thread],
-    )
-    .await
-    .unwrap();
-    db.execute(
-        "INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch,
-             target_branch, status, opened_at, updated_at, merged_at, merged_commit, github_pr_url,
-             issue_resolution_generation)
-         VALUES (?1, ?5, 'p', ?2, 'Retire rotation', 'a', 'main', 'merged', 5, 5, 6, ?3,
-             ?4, 0)",
-        cairn_db::turso::params![
-            format!("mr-{number}"),
-            issue.as_str(),
-            commit,
-            format!("https://github.com/o/r/pull/{number}"),
-            format!("j-mi-{number}")
-        ],
-    )
-    .await
-    .unwrap();
-    insert_event(
-        db,
-        NewEvent {
-            project_id: "p".into(),
-            source_uri: format!("cairn://p/prj/{number}"),
-            source_kind: events::KIND_ISSUE,
-            dedupe_key: format!("issue:{issue}:merged:0"),
-            issue_id: Some(issue),
-            owner_device_id: A.into(),
-            text: text.into(),
-            created_at,
-        },
-    )
-    .await
-}
-
-fn option_values(question: &DecisionQuestion) -> Vec<String> {
-    let QuestionKind::Choice { options, .. } = &question.kind else {
-        panic!("a choice question: {question:?}");
-    };
-    options.iter().map(|option| option.value.clone()).collect()
-}
-
-#[tokio::test]
-async fn a_tenet_naming_a_deleted_file_is_judged_across_threads_whatever_its_similarity() {
-    let db = fixture("evidence-retire-cross-thread.db").await;
-    approve(
-        &db,
-        1,
-        "t-design",
-        "FARRULE: the fleet queue releases threads in rotation",
-    )
-    .await;
-    let event = merged_issue(&db, 40, "t-other", Some("c0ffee"), 1, "WORK merged").await;
-    let fake = Fake::new(A, 1_000, &db)
-        .needle("WORK", &[1.0, 0.0, 0.0, 0.0])
-        .needle("FARRULE", &at_similarity(KNN_FLOOR - 0.2));
-    fake.set_digest(Ok(Some(rotation_digest())));
-    assert_eq!(
-        worker::process(&fake, &db, &event).await,
-        Processed::Done(0)
-    );
-    assert_eq!(*fake.digest_calls.lock().unwrap(), ["c0ffee".to_string()]);
-    let [call] = fake.judges().try_into().unwrap();
-    let [question] = call.questions.try_into().unwrap();
-    assert_eq!(question.name, "tenet-1", "reached through the deleted name");
-    assert_eq!(
-        option_values(&question),
-        ["supports", "contradicts", "neither", "retires"]
-    );
-}
-
-#[tokio::test]
-async fn a_merge_is_judged_on_its_diff_first_and_a_retirement_is_stored_not_a_support() {
-    let db = fixture("evidence-retire-diff-first.db").await;
-    let tenet = approve(
-        &db,
-        1,
-        "t-design",
-        "The fleet queue releases threads in rotation",
-    )
-    .await;
-    let prose = "Kept the rotation between threads (tenet 1).";
-    let event = merged_issue(&db, 41, "t-other", Some("c0ffee"), 1, prose).await;
-    let fake = Fake::new(A, 1_000, &db).needle("", &[1.0, 0.0, 0.0, 0.0]);
-    fake.set_digest(Ok(Some(rotation_digest())));
-    fake.set_verdicts(json!([{"tenet": 1, "verdict": "retires", "probability": 0.93}]));
-    assert_eq!(
-        worker::process(&fake, &db, &event).await,
-        Processed::Done(1)
-    );
-
-    let [call] = fake.judges().try_into().unwrap();
-    assert!(
-        call.input.starts_with(judge::DIGEST_HEADING),
-        "{}",
-        call.input
-    );
-    let prose_at = call
-        .input
-        .find(judge::PROSE_HEADING)
-        .expect("prose section");
-    assert!(call.input[..prose_at].contains("src/execution/gates/rotation.rs (\u{2212}2 lines)"));
-    assert!(call.input[prose_at..].contains(prose), "{}", call.input);
-    assert!(call.questions[0].instructions.contains("the diff wins"));
-
-    let [row] = stored_evidence(&db).await.try_into().unwrap();
-    assert_eq!(
-        (row.0.as_str(), row.1.as_str()),
-        (tenet.as_str(), "retires")
-    );
-    let detail: Value = serde_json::from_str(
-        &db.query_one("SELECT detail FROM tenet_evidence", (), |row| row.text(0))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(detail["merge_commit"], "c0ffee");
-    assert_eq!(detail["pr_url"], "https://github.com/o/r/pull/41");
-    assert_eq!(detail["matched_terms"], json!(["rotation"]));
-    assert_eq!(
-        detail["deleted_files"],
-        json!([{"path": "src/execution/gates/rotation.rs", "removed_lines": 2}])
-    );
-    let view = crate::tenets::get(&db, "p", 1).await.unwrap().unwrap();
-    assert_eq!(view.evidence[0].matched_terms, ["rotation"]);
-}
-
-#[tokio::test]
-async fn retires_is_floored_and_offered_only_beside_a_merged_commit() {
-    let db = fixture("evidence-retire-scope.db").await;
-    approve(&db, 1, "t-design", "Threads rotate").await;
-    let fake = Fake::new(A, 1_000, &db).needle("", &[1.0, 0.0, 0.0, 0.0]);
-    fake.set_digest(Ok(Some(rotation_digest())));
-
-    // Below the retirement floor, nothing is stored.
-    let low = merged_issue(&db, 50, "t-other", Some("c1"), 1, "work").await;
-    fake.set_verdicts(
-        json!([{"tenet": 1, "verdict": "retires", "probability": RETIRE_FLOOR - 0.01}]),
-    );
-    assert_eq!(worker::process(&fake, &db, &low).await, Processed::Done(0));
-
-    // A closed issue and an era offer three options and read as prose.
-    let closed = add_event(&db, "51", A, "closed work").await;
-    let era = insert_event(
-        &db,
-        NewEvent {
-            project_id: "p".into(),
-            source_uri: "cairn://p/prj/design/eras/1".into(),
-            source_kind: events::KIND_ERA,
-            dedupe_key: "era:j-design:1".into(),
-            issue_id: None,
-            owner_device_id: A.into(),
-            text: "era work".into(),
-            created_at: 1,
-        },
-    )
-    .await;
-    for event in [&closed, &era] {
-        worker::process(&fake, &db, event).await;
-        let call = fake.judges().pop().unwrap();
-        assert_eq!(
-            option_values(&call.questions[0]),
-            ["supports", "contradicts", "neither"]
-        );
-        assert_eq!(call.input, event.text);
-    }
-
-    // A merge whose commit is not recorded waits, untouched, then is judged
-    // on its prose once the wait is over.
-    let pending = merged_issue(&db, 52, "t-other", None, 1_000, "prose only").await;
-    let judged = fake.judges().len();
-    assert!(matches!(
-        worker::process(&fake, &db, &pending).await,
-        Processed::Deferred(_)
-    ));
-    assert_eq!(event_row(&db, &pending.id).await.0, "pending");
-    assert_eq!(fake.judges().len(), judged, "no judgement while waiting");
-    fake.now.store(1_000 + DIGEST_WAIT_SECS, Ordering::SeqCst);
-    worker::process(&fake, &db, &pending).await;
-    let call = fake.judges().pop().unwrap();
-    assert_eq!(
-        option_values(&call.questions[0]),
-        ["supports", "contradicts", "neither"]
-    );
-    assert_eq!(call.input, "prose only");
-}
-
-/// A `retires` row on `tenet` from merged issue `issue` (its event records
-/// the issue), as the worker stores one.
-async fn retirement(db: &LocalDb, tenet: &str, issue: &str, number: i64, at: i64, owner: &str) {
-    let source = format!("cairn://p/prj/{number}");
-    let event = insert_event(
-        db,
-        NewEvent {
-            project_id: "p".into(),
-            source_uri: source.clone(),
-            source_kind: events::KIND_ISSUE,
-            dedupe_key: format!("issue:{issue}:merged:0"),
-            issue_id: Some(issue.into()),
-            owner_device_id: owner.into(),
-            text: "work".into(),
-            created_at: at,
-        },
-    )
-    .await;
-    let detail = json!({
-        "merge_commit": "c0ffee1234567890",
-        "pr_url": "https://github.com/o/r/pull/9",
-        "matched_terms": ["rotation"],
-        "deleted_files": [{"path": "src/execution/gates/rotation.rs", "removed_lines": 484}],
-        "removed_symbols": ["RotationCursor"],
-    });
-    db.execute(
-        "INSERT INTO tenet_evidence (id, project_id, tenet_id, event_id, source_uri, sign,
-             confidence, model, owner_device_id, evaluated_at, detail)
-         VALUES (?1, 'p', ?2, ?3, ?4, 'retires', 0.93, 'm', ?5, ?6, ?7)",
-        cairn_db::turso::params![
-            stable_id("tenet-evidence", &format!("{tenet}:{source}")),
-            tenet,
-            event.id.as_str(),
-            source.as_str(),
-            owner,
-            at,
-            detail.to_string()
-        ],
-    )
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn a_tenet_approved_after_the_work_concluded_is_never_asked() {
-    let db = fixture("evidence-approved-after.db").await;
-    approve(&db, 1, "t-design", "Threads rotate").await;
-    db.execute("UPDATE tenets SET answered_at = 5000", ())
-        .await
-        .unwrap();
-    let fake = Fake::new(A, 10_000, &db).needle("", &[1.0, 0.0, 0.0, 0.0]);
-    let event = add_event(&db, "70", A, "Threads rotate.").await;
-    worker::process(&fake, &db, &event).await;
-    assert!(fake.judges().is_empty(), "approved at 5000, the work at 1");
-}
-
-#[tokio::test]
-async fn a_tenet_whose_retirement_stands_is_not_judged_until_it_is_dismissed() {
-    let db = fixture("evidence-retired-standing.db").await;
-    let tenet = approve(
-        &db,
-        1,
-        "t-design",
-        "The fleet queue releases threads in rotation",
-    )
-    .await;
-    approve(&db, 2, "t-design", "Threads have no cap on children").await;
-    db.execute(
-        "INSERT INTO issues (id, project_id, number, title, status, parent_thread_id, created_at, updated_at)
-         VALUES ('mi', 'p', 60, 'Retire rotation', 'merged', 't-other', 1, 1)",
-        (),
-    )
-    .await
-    .unwrap();
-    retirement(&db, &tenet, "mi", 60, 1, A).await;
-    let fake = Fake::new(A, 1_000, &db).needle("", &[1.0, 0.0, 0.0, 0.0]);
-    let judged = |fake: &Fake| -> Vec<String> {
-        let call = fake.judges().pop().expect("a judgement");
-        call.questions.iter().map(|q| q.name.clone()).collect()
-    };
-
-    // Prose written from the stale tenet is not judged against it.
-    let stale = add_event(&db, "61", A, "Kept the rotation between threads (tenet 1).").await;
-    worker::process(&fake, &db, &stale).await;
-    assert_eq!(judged(&fake), ["tenet-2"]);
-
-    db.execute(
-        "UPDATE tenet_evidence SET dismissed_at = 2, dismissed_by_thread_id = 't-design',
-             dismissed_reason = 'still holds'",
-        (),
-    )
-    .await
-    .unwrap();
-    let after = add_event(&db, "62", A, "Threads take turns.").await;
-    worker::process(&fake, &db, &after).await;
-    assert_eq!(
-        judged(&fake),
-        ["tenet-1", "tenet-2"],
-        "a dismissal restores it"
-    );
-}
-
-#[tokio::test]
-async fn a_historical_judgement_sees_only_retirements_standing_before_it() {
-    let db = fixture("evidence-retired-as-of.db").await;
-    let tenet = approve(&db, 1, "t-design", "Threads rotate").await;
-    db.execute(
-        "INSERT INTO issues (id, project_id, number, title, status, parent_thread_id, created_at, updated_at)
-         VALUES ('mi', 'p', 60, 'Retire rotation', 'merged', 't-other', 1, 1)",
-        (),
-    )
-    .await
-    .unwrap();
-    retirement(&db, &tenet, "mi", 60, 100, A).await;
-    let as_of = |at: i64, source: &'static str| {
-        let db = db.clone();
-        async move {
-            worker::standing_retirements(&db, "p", Some((at, source)))
-                .await
-                .unwrap()
-        }
-    };
-    assert!(
-        as_of(100, "cairn://p/prj/60").await.is_empty(),
-        "a merge's own retirement does not hide it"
-    );
-    assert!(
-        as_of(50, "cairn://p/prj/40").await.is_empty(),
-        "nor an earlier merge's"
-    );
-    assert!(as_of(200, "cairn://p/prj/70").await.contains(&tenet));
-    db.execute("UPDATE tenet_evidence SET dismissed_at = 150", ())
-        .await
-        .unwrap();
-    assert!(
-        as_of(200, "cairn://p/prj/70").await.is_empty(),
-        "dismissed by then"
-    );
-    assert!(
-        as_of(120, "cairn://p/prj/70").await.contains(&tenet),
-        "not yet dismissed"
-    );
-}
-
-#[tokio::test]
-async fn one_retirement_wakes_the_proposing_thread_once_after_it_settles() {
-    let db = fixture("evidence-retire-wake.db").await;
-    let tenet = approve(
-        &db,
-        1,
-        "t-design",
-        "The fleet queue releases threads in rotation",
-    )
-    .await;
-    db.execute(
-        "INSERT INTO issues (id, project_id, number, title, status, parent_thread_id, created_at, updated_at)
-         VALUES ('mi', 'p', 60, 'Retire rotation', 'merged', 't-other', 1, 1)",
-        (),
-    )
-    .await
-    .unwrap();
-    retirement(&db, &tenet, "mi", 60, T0, A).await;
-
-    let fake = Fake::new(A, T0 + WAKE_SETTLE_SECS - 1, &db);
-    assert_eq!(wake::recheck_contradictions(&fake).await, 0, "not settled");
-    fake.now.store(T0 + WAKE_SETTLE_SECS, Ordering::SeqCst);
-    assert_eq!(wake::recheck_contradictions(&fake).await, 1);
-    assert_eq!(wake::recheck_contradictions(&fake).await, 0, "consumed");
-
-    let [sent] = messages(&db).await.try_into().unwrap();
-    assert!(
-        sent.starts_with("The merge of cairn://p/prj/60 (https://github.com/o/r/pull/9, commit c0ffee123456) deleted what tenet #1 describes: deleted src/execution/gates/rotation.rs (\u{2212}484 lines); removed RotationCursor; which its text names as rotation."),
-        "{sent}"
-    );
-    assert!(sent.contains("supersedes:[1]"), "{sent}");
-    assert!(sent.contains("dismiss:{source, reason}"), "{sent}");
-    assert!(consumed_by(&db, "cairn://p/prj/60").await.is_some());
-    assert_eq!(*fake.nudges.lock().unwrap(), ["j-design".to_string()]);
-}
-
-#[tokio::test]
-async fn a_closed_proposers_retirement_reaches_the_merging_issues_thread() {
-    let db = fixture("evidence-retire-closed.db").await;
-    let tenet = approve(&db, 1, "t-design", "Threads rotate").await;
-    db.execute_script(
-        "UPDATE threads SET status = 'closed' WHERE id = 't-design';
-         INSERT INTO jobs (id, thread_id, project_id, node_name, agent_config_id, status, created_at, updated_at, uri_segment)
-           VALUES ('j-other', 't-other', 'p', 'thread', 'thread', 'idle', 1, 1, 'thread');
-         INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at)
-           VALUES ('run-other', 'p', 'j-other', 'live', 1, 1);
-         INSERT INTO issues (id, project_id, number, title, status, parent_thread_id, created_at, updated_at)
-           VALUES ('mi', 'p', 61, 'Retire rotation', 'merged', 't-other', 1, 1);
-         INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
-           VALUES ('orphan', 'p', 62, 'No thread', 'merged', 1, 1);",
-    )
-    .await
-    .unwrap();
-    let fake = Fake::new(A, T0 + DAY, &db);
-
-    // Neither a contradiction nor a retirement from an issue with no thread
-    // has anywhere to go: both stay owed.
-    let orphaned = approve(&db, 2, "t-design", "Other rule").await;
-    retirement(&db, &orphaned, "orphan", 62, T0, A).await;
-    contradiction(&db, &tenet, "cairn://p/prj/1", 0.9, T0, A).await;
-    contradiction(&db, &tenet, "cairn://p/prj/2", 0.9, T0, A).await;
-    assert_eq!(wake::recheck_contradictions(&fake).await, 0);
-    assert_eq!(consumed_by(&db, "cairn://p/prj/62").await, None);
-
-    retirement(&db, &tenet, "mi", 61, T0, A).await;
-    assert_eq!(wake::recheck_contradictions(&fake).await, 1);
-    let sent = db
-        .query_all(
-            "SELECT content FROM messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = 'run-other')",
-            (),
-            |row| row.text(0),
-        )
-        .await
-        .unwrap();
-    let [sent] = sent.try_into().unwrap();
-    assert!(
-        sent.starts_with("Tenet #1 was proposed by prj/design, which is closed, so this reaches the thread that owns the merging issue."),
-        "{sent}"
-    );
-    assert!(
-        sent.contains("only the proposing thread can dismiss"),
-        "{sent}"
-    );
-    assert!(
-        consumed_by(&db, "cairn://p/prj/1").await.is_some(),
-        "the wake lists the contradictions too"
-    );
-    assert_eq!(*fake.nudges.lock().unwrap(), ["j-other".to_string()]);
-}
-
-#[tokio::test]
-async fn a_dismissed_retirement_never_wakes() {
-    let db = fixture("evidence-retire-dismissed.db").await;
-    let tenet = approve(&db, 1, "t-design", "Threads rotate").await;
-    db.execute(
-        "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
-         VALUES ('mi', 'p', 63, 'Retire rotation', 'merged', 1, 1)",
-        (),
-    )
-    .await
-    .unwrap();
-    retirement(&db, &tenet, "mi", 63, T0, A).await;
-    let dismissed = dismiss_as_proposer(&db, 1, "cairn://p/prj/63").await;
-    assert_eq!(dismissed.sign, "retires");
-    assert!(!dismissed.already_counted);
-    let fake = Fake::new(A, T0 + DAY, &db);
-    assert_eq!(wake::recheck_contradictions(&fake).await, 0);
-    assert!(messages(&db).await.is_empty());
-}
-
-#[tokio::test]
-async fn the_evidence_table_takes_retires_with_detail_and_keeps_its_constraints() {
-    let db = fixture("evidence-retire-schema.db").await;
-    let tenet = approve(&db, 1, "t-design", "Rule").await;
-    db.execute(
-        "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
-         VALUES ('mi', 'p', 64, 'x', 'merged', 1, 1)",
-        (),
-    )
-    .await
-    .unwrap();
-    retirement(&db, &tenet, "mi", 64, T0, A).await;
-    let duplicate = db
-        .execute(
-            "INSERT INTO tenet_evidence (id, project_id, tenet_id, event_id, source_uri, sign,
-                 confidence, model, owner_device_id, evaluated_at)
-             SELECT 'other-id', project_id, tenet_id, event_id, source_uri, 'supports', 0.9, 'm',
-                    owner_device_id, evaluated_at FROM tenet_evidence",
-            (),
-        )
-        .await;
-    assert!(duplicate.is_err(), "UNIQUE (tenet_id, source_uri) holds");
-    let unknown = db
-        .execute("UPDATE tenet_evidence SET sign = 'refutes'", ())
-        .await;
-    assert!(unknown.is_err(), "the sign CHECK holds");
-    let index = db
-        .query_one(
-            "SELECT sql FROM sqlite_schema WHERE name = 'tenet_evidence_unconsumed'",
-            (),
-            |row| row.text(0),
-        )
-        .await
-        .unwrap();
-    assert!(index.contains("'retires'"), "{index}");
-    assert_eq!(
-        count(
-            &db,
-            "SELECT COUNT(*) FROM tenet_evidence_events WHERE issue_id = 'mi'"
-        )
-        .await,
-        1
-    );
 }

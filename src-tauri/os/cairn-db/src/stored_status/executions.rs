@@ -48,7 +48,7 @@ pub struct GateReason {
     /// A later launch on its issue fenced it.
     #[serde(default)]
     pub superseded: Option<Superseded>,
-    /// Its issue was merged, closed or resolved done.
+    /// Its issue was merged or closed.
     #[serde(default)]
     pub issue: Option<IssueResolved>,
     /// Someone withdrew it.
@@ -71,8 +71,6 @@ pub struct IssueResolved {
     pub merged: bool,
     #[serde(default)]
     pub closed: bool,
-    #[serde(default)]
-    pub done: bool,
 }
 
 /// Who withdrew it and when, from the withdrawal's audit row.
@@ -95,9 +93,7 @@ impl GateReason {
 
     fn ends_it(&self) -> bool {
         self.superseded.is_some()
-            || self
-                .issue
-                .is_some_and(|issue| issue.merged || issue.closed || issue.done)
+            || self.issue.is_some_and(|issue| issue.merged || issue.closed)
             || self.withdrawn.is_some()
     }
 
@@ -117,7 +113,6 @@ impl GateReason {
 pub enum IssueResolution {
     Merged,
     Closed,
-    Done,
 }
 
 /// Write both columns, only on change, and announce the project's issue list
@@ -214,7 +209,7 @@ async fn standing_on_issue(
     Ok(out)
 }
 
-/// The issue was merged, closed or resolved done: none of its gated, unreleased executions
+/// The issue was merged or closed: none of its gated, unreleased executions
 /// will ever start.
 pub async fn set_issue_resolved(
     conn: &TrackedConnection,
@@ -228,7 +223,6 @@ pub async fn set_issue_resolved(
         match resolution {
             IssueResolution::Merged => issue.merged = true,
             IssueResolution::Closed => issue.closed = true,
-            IssueResolution::Done => issue.done = true,
         }
         reason.issue = Some(issue);
         let (standing, json) = reason.stored();
@@ -432,40 +426,6 @@ pub async fn job_artifacts_removing(
                        AND newer.version > a.version)
               GROUP BY j.execution_id",
             params![job_id, CREATE_PR_TYPE],
-        )
-        .await?;
-    let counted = match rows.next().await? {
-        Some(row) => match row.opt_text(0)? {
-            Some(execution_id) => Some((execution_id, row.i64(1)?)),
-            None => None,
-        },
-        None => None,
-    };
-    drop(rows);
-    match counted {
-        Some((execution_id, count)) => add_awaiting(conn, &execution_id, -count).await,
-        None => Ok(StatusWritten::UNCHANGED),
-    }
-}
-
-/// Every version of job `job_id`'s chain `output_name` is about to be deleted
-/// (a deleted page): a chain head that was waiting stops counting. Call before
-/// the delete, in its transaction.
-pub async fn artifact_chain_removing(
-    conn: &TrackedConnection,
-    job_id: &str,
-    output_name: &str,
-) -> DbResult<StatusWritten> {
-    let mut rows = conn
-        .query(
-            "SELECT j.execution_id, COUNT(a.id) FROM jobs j JOIN artifacts a ON a.job_id = j.id
-              WHERE j.id = ?1 AND a.output_name = ?2 AND a.confirmed = 0 AND a.artifact_type <> ?3
-                AND NOT EXISTS (
-                    SELECT 1 FROM artifacts newer
-                     WHERE newer.job_id = a.job_id AND newer.output_name IS a.output_name
-                       AND newer.version > a.version)
-              GROUP BY j.execution_id",
-            params![job_id, output_name, CREATE_PR_TYPE],
         )
         .await?;
     let counted = match rows.next().await? {

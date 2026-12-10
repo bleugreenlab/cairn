@@ -18,7 +18,6 @@ pub mod build_services;
 pub mod catch_up;
 mod claude_credentials;
 pub mod config_resource;
-mod config_store_write;
 pub mod conflict_session;
 pub(crate) mod conflict_wake;
 pub mod custom_providers;
@@ -26,10 +25,7 @@ pub mod decide;
 mod subscription_periods;
 #[cfg(any(test, feature = "test-utils"))]
 pub use decide::testing as decide_fixtures;
-pub(crate) use decide::{
-    DecideOutcome, DecideRequest, DecisionAccounting, DecisionBudget, DecisionFailure,
-    NamedDecision,
-};
+pub(crate) use decide::{DecideRequest, DecisionFailure, NamedDecision};
 pub mod base_branch_sync;
 pub mod complete;
 pub mod embed;
@@ -73,9 +69,7 @@ pub mod served_api;
 pub mod session;
 mod settings;
 mod sign_in_notices;
-pub(crate) mod weight_peers;
 pub use sign_in_notices::time_left as sign_in_time_left;
-pub mod host_network;
 pub mod skills;
 pub mod speak;
 pub mod startup_readiness;
@@ -201,10 +195,9 @@ pub struct OrchestratorBuilder {
     context_token_snapshots: Arc<RwLock<HashMap<String, ContextTokenState>>>,
     recent_turn_end_check_requests: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     artifact_revision_quiet: std::time::Duration,
-    automatic_compute_budget: std::time::Duration,
+    landing_preparation_budget: std::time::Duration,
     boot_at: i64,
     startup_readiness: startup_readiness::StartupReadiness,
-    host_network: Arc<crate::services::host_network::HostNetwork>,
     library: crate::library::LibraryContext,
 }
 
@@ -263,11 +256,6 @@ const NOT_CANCELLED: u8 = u8::MAX;
 fn runner_gone() -> String {
     "the runner is shutting down".to_string()
 }
-
-/// The automatic compute budget of a fixture that drives real jj, set by
-/// [`OrchestratorBuilder::fixture_compute_budgets`].
-#[cfg(any(test, feature = "test-utils"))]
-pub(crate) const FIXTURE_COMPUTE_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
 fn default_jj_binary_path() -> String {
     #[cfg(any(test, feature = "test-utils"))]
@@ -440,22 +428,12 @@ impl OrchestratorBuilder {
             context_token_snapshots: Arc::new(RwLock::new(HashMap::new())),
             recent_turn_end_check_requests,
             artifact_revision_quiet: crate::execution::artifact_revisions::DEFAULT_QUIET_PERIOD,
-            automatic_compute_budget: crate::jj::BACKGROUND_RECONCILE_BUDGET,
+            landing_preparation_budget:
+                crate::orchestrator::base_advance::preparation::DEFAULT_COMPUTE_BUDGET,
             boot_at: chrono::Utc::now().timestamp(),
             startup_readiness: startup_readiness::StartupReadiness::ready(),
-            host_network: Arc::default(),
             library: crate::library::LibraryContext::configured(),
         }
-    }
-
-    /// Replace this host's network authority, so a test can drive the route
-    /// it reports. Nothing samples it unless the host starts its workers.
-    pub fn host_network(
-        mut self,
-        host_network: Arc<crate::services::host_network::HostNetwork>,
-    ) -> Self {
-        self.host_network = host_network;
-        self
     }
 
     /// Build for a host that runs startup recovery: agent launches hold in
@@ -476,17 +454,12 @@ impl OrchestratorBuilder {
         self
     }
 
-    /// Run every automatic jj computation (preparation that does not size its
-    /// own budget, and each reconcile phase under the store lock) under
-    /// [`FIXTURE_COMPUTE_BUDGET`] instead of the production bound. For fixtures
-    /// that drive real jj: their subject is what is installed and carried, and
-    /// a loaded shared host slows a tiny repository past 10 s. A fixture that
-    /// tests a timeout injects it (`ReplayBudget::expire_at`) rather than
-    /// relying on the bound, and an orchestrator that never calls this keeps
-    /// production's.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn fixture_compute_budgets(mut self) -> Self {
-        self.automatic_compute_budget = FIXTURE_COMPUTE_BUDGET;
+    /// Override the compute budget a landing's preparation of its source gets.
+    /// Without it a landing keeps the automatic preparation bound; fixtures that
+    /// drive real jj on a shared host widen it so host load slows them rather
+    /// than failing them.
+    pub fn landing_preparation_budget(mut self, budget: std::time::Duration) -> Self {
+        self.landing_preparation_budget = budget;
         self
     }
 
@@ -742,8 +715,6 @@ impl OrchestratorBuilder {
         // the incarnation's first: that row is where this process's connection
         // generations begin, which is what makes them joinable at all.
         let runner_incarnation = format!("runner-{}", crate::fleet::unix_time_ms());
-        // Its writer also pairs any previous incarnation's unclosed database
-        // write stall before processing this process's queued transitions.
         fleet.attach_runner_event_journal(self.db.local.clone(), runner_incarnation.clone());
         // The execution queue explains its own bindings durably, keyed by this
         // process. Entries a previous incarnation left open are closed rather
@@ -821,8 +792,6 @@ impl OrchestratorBuilder {
             provider_admission_cache,
             agent_memory: Arc::default(),
             startup_readiness: self.startup_readiness,
-            host_network: self.host_network,
-            start_attempts: Arc::default(),
             restart_resume_pass_over: Arc::default(),
             fleet,
             object_plane: Arc::new(crate::orchestrator::object_plane::ObjectPlaneState::default()),
@@ -848,7 +817,7 @@ impl OrchestratorBuilder {
             mcp_binary_path: self.mcp_binary_path,
             jj_binary_path: self.jj_binary_path,
             config_dir: self.config_dir,
-            automatic_compute_budget: self.automatic_compute_budget,
+            landing_preparation_budget: self.landing_preparation_budget,
             schema_dir: self.schema_dir,
             mcp_callback_port: self.mcp_callback_port,
             boot_at: self.boot_at,
@@ -982,11 +951,6 @@ const FLEET_STARTUP_GRACE_SECS: i64 = 90;
 /// warm trim). A recovery that sweep owes is due within one interval of
 /// becoming eligible.
 pub(crate) const PROCESS_SWEEP_INTERVAL_SECS: u64 = 30;
-// A progressing watchdog lease keeps its durable deadline one sweep ahead.
-const _: () = assert!(
-    PROCESS_SWEEP_INTERVAL_SECS as i64
-        <= crate::runs::watchdog_ledger::WATCHDOG_PROGRESS_DEADLINE_MARGIN_SECS
-);
 
 fn fleet_is_warming(executor_count: usize, boot_at: i64, captured_at_unix_ms: u64) -> bool {
     executor_count == 0
@@ -1562,14 +1526,6 @@ pub struct Orchestrator {
     /// callback gateway's 503 hold and the admission promoters read. See
     /// [`startup_readiness`].
     pub startup_readiness: startup_readiness::StartupReadiness,
-    /// Whether this machine has a usable network route: the one authority
-    /// admission holds network-dependent launches on. See
-    /// [`crate::services::host_network`].
-    pub host_network: Arc<crate::services::host_network::HostNetwork>,
-    /// How far each start through ordinary admission got: its handshake, and
-    /// whether its input reached the provider. See
-    /// [`crate::backends::start_attempt`].
-    pub(crate) start_attempts: Arc<crate::backends::start_attempt::StartAttempts>,
     /// Whether this process's boot resume pass has finished, however it
     /// finished. It never reopens. A host that runs no pass never sets it, so it
     /// never reports a resume as having not taken.
@@ -1668,12 +1624,10 @@ pub struct Orchestrator {
     pub jj_binary_path: String,
     /// Directory for writing MCP config files
     pub config_dir: PathBuf,
-    /// The bound of every automatic jj computation: a preparation whose request
-    /// sizes no budget of its own (a commit, check, run or landing), and each
-    /// reconcile phase under the store lock (a default-branch advance's import
-    /// and bookmark reconcile, an origin fast-forward, the startup catch-up).
-    /// Always `BACKGROUND_RECONCILE_BUDGET` outside tests.
-    pub(crate) automatic_compute_budget: std::time::Duration,
+    /// The compute budget every landing's preparation request carries
+    /// (`store_merge::prepare_landing_source`); the automatic preparation
+    /// bound unless the builder overrode it.
+    pub(crate) landing_preparation_budget: std::time::Duration,
     /// Job ids with an in-flight turn-end (`when:idle`/`when:review`) check run,
     /// each mapped to its cancellation handle. Single-flight guard so a rapid
     /// re-idle does not stack suites; the signal the PR-node / `/checks` render
@@ -1786,7 +1740,7 @@ pub struct Orchestrator {
     /// Vibe state for embedding-based color assignment (None if centroids unavailable)
     vibe_state: Option<Arc<VibeState>>,
     /// Sender into the async event-embed worker. None until the worker is started.
-    embed_tx: Arc<std::sync::Mutex<Option<crate::embeddings::worker::EmbedSender>>>,
+    embed_tx: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<EmbedJob>>>>,
     /// Bounded ingress for fallback-era summary upgrades. None only before startup wiring.
     era_summary_tx: crate::threads::era_worker::EraSummarySender,
     /// Wakes the tenet evidence worker after a conclusion commits. Pending
@@ -1876,8 +1830,8 @@ pub struct Orchestrator {
     /// The workspace settings, until `settings.yaml` changes. See
     /// [`Self::get_settings`].
     settings_memo: Arc<cairn_config::file_memo::FileMemo<(), crate::models::Settings>>,
-    /// The pools and ladder each project config file selects within (`None`:
-    /// the workspace's), until a file they derive from changes. See
+    /// The pools and ladder each project checkout selects within (`None`: the
+    /// workspace's), until a file they derive from changes. See
     /// [`Self::effective_models`].
     pub models_memo: Arc<
         cairn_config::file_memo::FileMemo<Option<PathBuf>, cairn_config::allotment::ModelsConfig>,
@@ -2129,21 +2083,6 @@ impl Orchestrator {
     /// Reclaim and promote durable ordinary session requests after host restart.
     pub async fn recover_ordinary_admissions_on_startup(&self) {
         crate::execution::jobs::recover_ordinary_admissions_on_startup(self).await;
-    }
-
-    /// Wait for this machine's route to be reconciled with the outage a
-    /// previous process left recorded, so the launches readiness releases are
-    /// held if the machine is still offline. Bounded: the reconciliation is
-    /// two local system calls and a database read, and a sampler that never
-    /// answers must not hold recovery.
-    pub async fn await_host_network_reconciled(&self) {
-        if !self
-            .host_network
-            .wait_reconciled(std::time::Duration::from_secs(10))
-            .await
-        {
-            log::warn!("host network not reconciled before startup readiness");
-        }
     }
 
     /// Open the startup-readiness latch, then drain every admission queue once.
@@ -2494,13 +2433,6 @@ impl Orchestrator {
     /// The resource surface this orchestrator reaches through its port.
     pub fn resources(&self) -> &Arc<dyn crate::resource_support::port::ResourcePort> {
         &self.resources
-    }
-
-    /// The config directory, so a test can read what a workspace-scope write
-    /// stored there.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn config_dir_for_test(&self) -> &std::path::Path {
-        &self.config_dir
     }
 
     pub fn set_executor(
@@ -2882,17 +2814,12 @@ impl Orchestrator {
         if let Err(error) = crate::operator_requests::fenced_command::consumer::install(self) {
             tracing::error!(%error, "fenced_command adapter registration failed");
         }
-        if let Err(error) = crate::operator_requests::secret_slot::install(self) {
-            tracing::error!(%error, "secret_slot component registration failed");
-        }
         #[cfg(target_os = "macos")]
         if let Err(error) = crate::rebuilds::consumer::install(self) {
             tracing::error!(%error, "rebuild adapter registration failed");
         }
         crate::operator_requests::delivery::spawn(self.clone());
-        crate::operator_requests::republish::spawn(self.clone());
         crate::orchestrator::wakes::conditions::install_evaluator(self.clone());
-        crate::orchestrator::host_network::spawn(self);
         crate::orchestrator::inference_control::spawn_deployment_control(self.clone());
         crate::fleet::models::spawn(self.clone());
         crate::judgment::token_forecast::worker::spawn(self.clone());
@@ -2919,35 +2846,12 @@ impl Orchestrator {
             })
             .await;
         });
-        // Workspace config views are derived copies: retire stale ones, and
-        // the `preparing-*` directories a crash left, now and daily.
-        let config_dir = self.config_dir.clone();
-        self.spawn_detached(async move {
-            let mut ticks = tokio::time::interval(std::time::Duration::from_secs(24 * 60 * 60));
-            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                ticks.tick().await;
-                let home = config_dir.clone();
-                match tokio::task::spawn_blocking(move || {
-                    crate::config::project_config_store::sweep_views(&home, Default::default())
-                })
-                .await
-                {
-                    Ok(Ok(swept)) if swept != Default::default() => {
-                        log::info!("project config views retired: {swept:?}");
-                    }
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => log::warn!("project config view retention: {error}"),
-                    Err(error) => log::warn!("project config view retention task: {error}"),
-                }
-            }
-        });
         self.agent_memory
             .start(self.process_state.clone(), self.services.emitter.clone());
     }
 
     pub fn start_embed_worker(&self) {
-        let (tx, rx) = crate::embeddings::worker::EmbedSender::channel();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         spawn_embed_worker(
             rx,
             self.embedder(),
@@ -3893,10 +3797,6 @@ impl Orchestrator {
     /// being driven in this process is left to its own call.
     pub fn spawn_approved_merge_reconcile(&self) {
         const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
-        // What waits on GitHub settles beside what waits on a landing: held
-        // create-pr versions, nodes told when GitHub answers, and `pr` nodes
-        // whose publication could not reach it.
-        crate::pr_data::actions::forge_wait::spawn_forge_settlement(self.clone());
         let orch = self.clone();
         cairn_common::task::spawn(async move {
             let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
@@ -3978,9 +3878,6 @@ impl Orchestrator {
             // from and the ancestry read can answer. Last, and paced, because
             // each delivery can launch a thread's turn.
             crate::orchestrator::wakes::evaluate_pending_rebuild_wakes(&orch).await;
-            crate::orchestrator::wakes::measures::validate_pending_measures_at_boot(&orch).await;
-            crate::orchestrator::wakes::metrics::validate_pending_metrics_at_boot(&orch).await;
-            crate::issues::criteria::start_awaiting_boot_at_boot(&orch).await;
         });
     }
 
@@ -4208,9 +4105,6 @@ impl Orchestrator {
         ));
         self.register_hold_source(sign_in_notices.clone());
         self.register_hold_source(crate::config::keychain_read::health_source(
-            self.services.emitter.clone(),
-        ));
-        self.register_hold_source(crate::security::secret_store::start(
             self.services.emitter.clone(),
         ));
         self.spawn_pipe_floor();
@@ -5055,9 +4949,7 @@ mod tests {
                     machine_services: Vec::new(),
                     credential_floor_service_residents: false,
                     resident_output_end: false,
-                    terminal_command_hold: false,
                     service_bounds: None,
-                    fence_unavailable: None,
                 },
                 current_load: 0,
                 observed_at_unix_ms: 0,

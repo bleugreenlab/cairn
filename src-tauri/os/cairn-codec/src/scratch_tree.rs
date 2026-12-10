@@ -11,11 +11,9 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::process::{Command, Stdio};
 
 /// The empty tree's object id, which every Git repository can name.
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -90,90 +88,6 @@ pub struct TreeChange {
     pub new: Option<(u32, String)>,
 }
 
-/// One Git child this process is running against an index file.
-struct Registration {
-    token: u64,
-    index: PathBuf,
-    pid: Option<u32>,
-}
-
-/// Every Git child this process is running against an index of its own.
-///
-/// Git guards an index with `<index>.lock` and removes it on every exit it
-/// handles, but not on a signal it does not catch (`SIGBUS`, `SIGKILL`). So a
-/// lock found while no child of this process is registered against its index
-/// cannot belong to one of them: it is residue, or belongs to some other
-/// process (cairn/8542).
-static LIVE_CHILDREN: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
-static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(0);
-
-fn live_registry() -> MutexGuard<'static, Vec<Registration>> {
-    LIVE_CHILDREN.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The Git children this process is running against `index`, each with its
-/// pid once spawned.
-pub fn live_children(index: &Path) -> Vec<Option<u32>> {
-    live_registry()
-        .iter()
-        .filter(|registration| registration.index == index)
-        .map(|registration| registration.pid)
-        .collect()
-}
-
-/// A Git child registered against the index it writes, for as long as this
-/// lives. Registered before the spawn, so no window exists in which the child
-/// can hold the index lock while the registry says nothing runs there.
-pub struct LiveChild {
-    token: u64,
-}
-
-impl LiveChild {
-    pub fn register(index: &Path) -> Self {
-        let token = NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed);
-        live_registry().push(Registration {
-            token,
-            index: index.to_path_buf(),
-            pid: None,
-        });
-        Self { token }
-    }
-
-    fn spawned(&self, pid: u32) {
-        if let Some(registration) = live_registry()
-            .iter_mut()
-            .find(|registration| registration.token == self.token)
-        {
-            registration.pid = Some(pid);
-        }
-    }
-}
-
-impl Drop for LiveChild {
-    fn drop(&mut self) {
-        live_registry().retain(|registration| registration.token != self.token);
-    }
-}
-
-/// A spawned Git child that is killed and reaped if it is let go before it is
-/// waited on, so no early return or unwind leaves one running against its
-/// index beside the next writer. Its registration ends only once it is reaped:
-/// `drop` runs before the fields drop.
-struct Running {
-    child: Child,
-    reaped: bool,
-    _live: Option<LiveChild>,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        if !self.reaped {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
 /// A scratch repository: a bare object store, optionally paired with a work
 /// tree and an index of its own.
 #[derive(Clone, Debug)]
@@ -208,11 +122,6 @@ impl ScratchRepo {
 
     pub fn git_dir(&self) -> &Path {
         &self.git_dir
-    }
-
-    /// The index file of a store paired with a work tree.
-    pub fn index(&self) -> Option<&Path> {
-        self.index.as_deref()
     }
 
     pub fn objects_dir(&self) -> PathBuf {
@@ -329,66 +238,37 @@ impl ScratchRepo {
             .into_iter()
             .map(|arg| arg.as_ref().to_owned())
             .collect();
-        command
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        command.args(&args);
         if stdin.is_some() {
             command.stdin(Stdio::piped());
         }
-        let live = self.index.as_deref().map(LiveChild::register);
-        let child = command
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| format!("spawn git: {error}"))?;
-        let pid = child.id();
-        if let Some(live) = &live {
-            live.spawned(pid);
-        }
-        let mut running = Running {
-            child,
-            reaped: false,
-            _live: live,
-        };
-        // Written and read from their own threads, so a large input cannot
-        // deadlock against Git filling its stdout or stderr.
-        let writer = stdin.map(|input| {
-            let mut pipe = running.child.stdin.take().expect("stdin is piped");
+        if let Some(input) = stdin {
+            let mut pipe = child.stdin.take().expect("stdin is piped");
             let input = input.to_vec();
-            std::thread::spawn(move || pipe.write_all(&input))
-        });
-        let mut stderr_pipe = running.child.stderr.take().expect("stderr is piped");
-        let stderr = std::thread::spawn(move || {
-            let mut stderr = Vec::new();
-            stderr_pipe.read_to_end(&mut stderr).map(|_| stderr)
-        });
-        let mut stdout = Vec::new();
-        running
-            .child
-            .stdout
-            .take()
-            .expect("stdout is piped")
-            .read_to_end(&mut stdout)
-            .map_err(|error| format!("read git stdout: {error}"))?;
-        let status = running
-            .child
-            .wait()
-            .map_err(|error| format!("wait for git: {error}"))?;
-        running.reaped = true;
-        drop(running);
-        let stderr = stderr
-            .join()
-            .map_err(|_| "git stderr reader panicked".to_string())?
-            .map_err(|error| format!("read git stderr: {error}"))?;
-        // Git that dies before reading its input (an index.lock it cannot
-        // take) breaks the pipe; its own error is the one that explains.
-        let stdout = finish(&args, pid, status, stdout, &stderr)?;
-        if let Some(writer) = writer {
-            writer
+            // Written from its own thread, so a large input cannot deadlock
+            // against Git filling its stdout.
+            let writer = std::thread::spawn(move || pipe.write_all(&input));
+            let output = child
+                .wait_with_output()
+                .map_err(|error| format!("wait for git: {error}"))?;
+            let written = writer
                 .join()
-                .map_err(|_| "git stdin writer panicked".to_string())?
-                .map_err(|error| format!("write git stdin: {error}"))?;
+                .map_err(|_| "git stdin writer panicked".to_string())?;
+            // Git that dies before reading its input (an index.lock it cannot
+            // take) breaks the pipe; its own error is the one that explains.
+            let stdout = finish(&args, output)?;
+            written.map_err(|error| format!("write git stdin: {error}"))?;
+            return Ok(stdout);
         }
-        Ok(stdout)
+        let output = child
+            .wait_with_output()
+            .map_err(|error| format!("wait for git: {error}"))?;
+        finish(&args, output)
     }
 
     /// Whether `commit` names a commit this store holds.
@@ -751,59 +631,20 @@ fn private_paths_of(raw: &[u8]) -> Result<std::collections::BTreeSet<Vec<u8>>, S
     Ok(private)
 }
 
-/// The subcommand of a Git invocation: its first argument that is neither an
-/// option nor the value of a `-c`.
-fn git_verb(args: &[std::ffi::OsString]) -> String {
-    let mut args = args.iter().map(|arg| arg.to_string_lossy());
-    while let Some(arg) = args.next() {
-        if arg == "-c" {
-            args.next();
-        } else if !arg.starts_with('-') {
-            return arg.into_owned();
-        }
+fn finish(args: &[std::ffi::OsString], output: std::process::Output) -> Result<Vec<u8>, String> {
+    if output.status.success() {
+        return Ok(output.stdout);
     }
-    String::new()
-}
-
-/// What separates the exit line [`finish`] writes from Git's own messages.
-const ENDED_WITH: &str = ") ended with ";
-
-fn finish(
-    args: &[std::ffi::OsString],
-    pid: u32,
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: &[u8],
-) -> Result<Vec<u8>, String> {
-    if status.success() {
-        return Ok(stdout);
-    }
-    let verb = git_verb(args);
-    // How the child ended goes on a line of its own, after Git's messages:
-    // callers recognise those by how a line ends (cairn/7542). A child killed
-    // by a signal it does not catch writes nothing, and this line is then all
-    // there is to say what ended it.
-    let ended = format!("git {verb} (pid {pid}{ENDED_WITH}{status}");
-    let stderr = String::from_utf8_lossy(stderr);
-    match stderr.trim() {
-        "" => Err(ended),
-        stderr => Err(format!("git {verb}: {stderr}\n{ended}")),
-    }
-}
-
-/// Whether `line` is the exit line a failed Git's error ends with, rather
-/// than one of Git's own messages.
-pub fn is_exit_line(line: &str) -> bool {
-    line.starts_with("git ") && line.contains(" (pid ") && line.contains(ENDED_WITH)
-}
-
-/// Whether a failed Git died of `SIGBUS`: a file it had mapped was truncated
-/// under it. Git does not catch the signal, so the child leaves its index lock
-/// behind.
-pub fn died_of_bus_error(error: &str) -> bool {
-    error
-        .lines()
-        .any(|line| is_exit_line(line) && line.contains("(SIGBUS)"))
+    let verb = args
+        .iter()
+        .map(|arg| arg.to_string_lossy())
+        .find(|arg| !arg.starts_with('-'))
+        .unwrap_or_default()
+        .into_owned();
+    Err(format!(
+        "git {verb}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
 }
 
 fn parse_oid(output: &[u8]) -> Result<String, String> {

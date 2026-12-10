@@ -331,16 +331,6 @@ impl Orchestrator {
         questions: &[DecisionQuestion],
         requirements: &Requirements,
     ) -> Result<(SelectedOffer, Admitted), DecisionFailure> {
-        self.decision_offer_bounded(project_id, query, questions, requirements, None)
-    }
-    fn decision_offer_bounded(
-        &self,
-        project_id: Option<&str>,
-        query: OfferQuery<'_>,
-        questions: &[DecisionQuestion],
-        requirements: &Requirements,
-        budget: Option<&DecisionBudget>,
-    ) -> Result<(SelectedOffer, Admitted), DecisionFailure> {
         let scope = ModelScope {
             project_id: project_id.map(str::to_string),
         };
@@ -354,7 +344,7 @@ impl Orchestrator {
             let admitted = admit_route(self, &offer, requirements, project_id, VerbKind::Decide)
                 .map_err(DecisionFailure::Unanswerable)?;
             if self
-                .confirm_offer(project_id, &offer, budget)
+                .confirm_offer(project_id, &offer)
                 .map_err(DecisionFailure::Failed)?
             {
                 return Ok((offer, admitted));
@@ -441,7 +431,6 @@ impl Orchestrator {
         &self,
         project_id: Option<&str>,
         offer: &SelectedOffer,
-        budget: Option<&DecisionBudget>,
     ) -> Result<bool, String> {
         if !read_from_chat(offer.served.wire) {
             return Ok(true);
@@ -452,21 +441,8 @@ impl Orchestrator {
         let admitted = admit_probe(self, offer)?;
         let (route, model) = self.decision_route(project_id, offer, &admitted)?;
         let complete = self.models_runtime.complete.clone();
-        let mut budget = budget.cloned();
-        if let Some(budget) = budget.as_mut() {
-            budget.offer_identity = Some((offer.provider.clone(), offer.model.clone()));
-        }
         let outcome = std::thread::spawn(move || {
-            let bounded = budget.as_ref().map(|budget| BudgetedComplete {
-                inner: complete.as_ref(),
-                budget,
-                probe: true,
-            });
-            let transport: &dyn cairn_models::interface::complete::Complete = bounded
-                .as_ref()
-                .map(|c| c as &dyn cairn_models::interface::complete::Complete)
-                .unwrap_or(complete.as_ref());
-            cairn_models::decide::probe(transport, &route, &model, PROBE_TIMEOUT)
+            cairn_models::decide::probe(complete.as_ref(), &route, &model, PROBE_TIMEOUT)
         })
         .join()
         .map_err(|_| "the decision capability probe panicked".to_string())?;
@@ -638,7 +614,6 @@ impl Orchestrator {
                 &decision.questions,
                 &input,
                 &Requirements::default(),
-                None,
             )
             .map(|(decision, _, _)| decision)
         })
@@ -660,42 +635,11 @@ impl Orchestrator {
         project_id: Option<&str>,
         request: DecideRequest,
     ) -> Result<DecideOutcome, DecisionFailure> {
-        self.decide_named_with_budget(project_id, request, None)
-            .await
-    }
-    pub(crate) async fn decide_named_bounded(
-        &self,
-        project_id: Option<&str>,
-        request: DecideRequest,
-        budget: DecisionBudget,
-    ) -> Result<DecideOutcome, DecisionFailure> {
-        let deadline = budget.deadline.clone();
-        deadline
-            .timeout(self.decide_named_with_budget(project_id, request, Some(budget)))
-            .await
-            .map_err(|_| {
-                DecisionFailure::Failed(
-                    "decision deadline elapsed; in-flight usage remains accounted".into(),
-                )
-            })?
-    }
-    async fn decide_named_with_budget(
-        &self,
-        project_id: Option<&str>,
-        request: DecideRequest,
-        budget: Option<DecisionBudget>,
-    ) -> Result<DecideOutcome, DecisionFailure> {
         let started = Instant::now();
         let orch = self.clone();
         let scope = project_id.map(str::to_string);
-        let mut budget = budget;
-        if let Some(budget) = budget.as_mut() {
-            budget.pricing = Some((self.clone(), scope.clone()));
-        }
-        let worker = budget.as_ref().map(|b| b.accounting.worker());
         let (mut decision, offer, admitted) = tokio::task::spawn_blocking(move || {
-            let _worker = worker;
-            orch.decide_named_blocking(scope.as_deref(), &request, budget.as_ref())
+            orch.decide_named_blocking(scope.as_deref(), &request)
         })
         .await
         .map_err(|error| DecisionFailure::Failed(format!("the decision task failed: {error}")))??;
@@ -729,7 +673,6 @@ impl Orchestrator {
         &self,
         project_id: Option<&str>,
         request: &DecideRequest,
-        budget: Option<&DecisionBudget>,
     ) -> Result<(Decision, SelectedOffer, Admitted), DecisionFailure> {
         let named = |value: &Option<String>| {
             value
@@ -761,7 +704,6 @@ impl Orchestrator {
             &request.questions,
             &request.input,
             &request.requirements,
-            budget,
         )
     }
 
@@ -801,34 +743,13 @@ impl Orchestrator {
         questions: &[DecisionQuestion],
         input: &str,
         requirements: &Requirements,
-        budget: Option<&DecisionBudget>,
     ) -> Result<(Decision, SelectedOffer, Admitted), DecisionFailure> {
-        if let Some(budget) = budget {
-            budget
-                .remaining()
-                .map_err(|e| DecisionFailure::Failed(e.to_string()))?;
-        }
-        let (offer, admitted) =
-            self.decision_offer_bounded(project_id, query, questions, requirements, budget)?;
+        let (offer, admitted) = self.decision_offer(project_id, query, questions, requirements)?;
         let (route, sent) = self
             .decision_route(project_id, &offer, &admitted)
             .map_err(DecisionFailure::Failed)?;
-        let mut call_budget = budget.cloned();
-        if let Some(budget) = call_budget.as_mut() {
-            budget.zero_data_retention = admitted.zero_data_retention().map(|a| a.report.clone());
-            budget.offer_identity = Some((offer.provider.clone(), offer.model.clone()));
-        }
-        let bounded = call_budget.as_ref().map(|budget| BudgetedComplete {
-            inner: self.models_runtime.complete.as_ref(),
-            budget,
-            probe: false,
-        });
-        let transport: &dyn cairn_models::interface::complete::Complete = bounded
-            .as_ref()
-            .map(|c| c as &dyn cairn_models::interface::complete::Complete)
-            .unwrap_or(self.models_runtime.complete.as_ref());
         let result = cairn_models::decide::decide(
-            transport,
+            self.models_runtime.complete.as_ref(),
             DecisionCall {
                 route: &route,
                 model: &sent,
@@ -1045,13 +966,6 @@ pub mod testing {
     /// price on every surface that shows decision offers.
     /// A workspace with OpenRouter's decision models listed, its System One
     /// requests recorded.
-    /// Catalog, credential and retention fixtures with a caller-owned transport.
-    pub async fn with_openrouter_complete(complete: Arc<dyn Complete>) -> Orchestrator {
-        let (mut orch, _) = openrouter_decisions().await;
-        orch.models_runtime.complete = complete;
-        orch
-    }
-
     pub async fn openrouter_decisions() -> (Orchestrator, Arc<OpenRouterDecisions>) {
         let mut orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let recorder = Arc::new(OpenRouterDecisions::default());
@@ -1114,7 +1028,6 @@ pub(crate) mod tests {
     use serde_json::{json, Value};
 
     use std::sync::Arc;
-    use std::time::Duration;
 
     /// What a chat server that serves no logprobs answers.
     fn without_logprobs() -> Value {
@@ -1136,14 +1049,12 @@ pub(crate) mod tests {
         json!([{"name": "scale", "type": "choice", "instructions": "How large is this issue?",
                 "options": [{"value": "small"}, {"value": "large"}]}])
     }
-
     fn unanswerable(failure: DecisionFailure) -> String {
         match failure {
             DecisionFailure::Unanswerable(text) => text,
             DecisionFailure::Failed(text) => panic!("expected a refusal, got a failure: {text}"),
         }
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_door_returns_the_full_distribution_and_the_offer_that_answered() {
         let (orch, server, key) = workspace_with_server(
@@ -1201,7 +1112,6 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(server.calls(), 3, "what the probe saw stands");
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_question_comes_back_as_a_refusal_in_its_position() {
         let (orch, server, _) = workspace_with_server(
@@ -1241,7 +1151,6 @@ pub(crate) mod tests {
         assert!(back.decision.answers[0].is_refusal());
         assert_eq!(back, outcome);
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_zero_retention_decision_on_openrouter_carries_zdr_and_says_how_it_was_kept() {
         use crate::backends::retention::fixtures::zdr_list;
@@ -1254,23 +1163,10 @@ pub(crate) mod tests {
                 ("other/model", "Other", "other", false),
             ],
         );
-        let accounting = super::DecisionAccounting::default();
         let outcome = orch
-            .decide_named_bounded(
-                None,
-                jev(Requirements::zero_data_retention()),
-                super::DecisionBudget::new(
-                    std::time::Instant::now() + Duration::from_secs(5),
-                    "fixture",
-                    accounting.clone(),
-                ),
-            )
+            .decide_named(None, jev(Requirements::zero_data_retention()))
             .await
             .unwrap();
-        let records = accounting.snapshot();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].cost_usd, outcome.decision.cost_usd());
-        assert_eq!(records[0].cost_source, outcome.cost_source);
         let sent = recorder.sent.lock().unwrap().clone();
         assert_eq!(
             sent[0].2["provider"],
@@ -1290,7 +1186,6 @@ pub(crate) mod tests {
         assert_eq!(body["cost"], json!(0.000019992));
         assert_eq!(body["costSource"], "provider");
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_model_without_a_zero_retention_endpoint_is_refused_before_any_request() {
         use crate::backends::retention::fixtures::{unreadable_zdr_list, zdr_list};
@@ -1326,7 +1221,6 @@ pub(crate) mod tests {
         assert!(refused.contains("could not be read"), "{refused}");
         assert!(recorder.sent.lock().unwrap().is_empty(), "nothing was sent");
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_workspace_setting_requires_zero_retention_of_a_decision_that_says_nothing() {
         use crate::backends::retention::fixtures::{require_zdr_of_openrouter, zdr_list};
@@ -1362,37 +1256,22 @@ pub(crate) mod tests {
             json!({"zdr": true})
         );
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_decision_whose_provider_reports_no_cost_is_priced_from_the_catalog() {
         let (orch, recorder) = openrouter_decisions().await;
         recorder
             .omit_cost
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let accounting = super::DecisionAccounting::default();
         let outcome = orch
-            .decide_named_bounded(
-                None,
-                jev(Requirements::default()),
-                super::DecisionBudget::new(
-                    std::time::Instant::now() + Duration::from_secs(5),
-                    "fixture",
-                    accounting.clone(),
-                ),
-            )
+            .decide_named(None, jev(Requirements::default()))
             .await
             .unwrap();
-        let records = accounting.snapshot();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].cost_usd, outcome.decision.cost_usd());
-        assert_eq!(records[0].cost_source, outcome.cost_source);
         let body = serde_json::to_value(&outcome).unwrap();
         // 476 input tokens at Jev's listed $0.042 per million.
         let cost = body["cost"].as_f64().expect("priced");
         assert!((cost - 476.0 * 0.042e-6).abs() < 1e-12, "{cost}");
         assert_eq!(body["costSource"], "catalog");
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_hosted_custom_provider_refuses_zero_retention_unless_the_operator_declares_it() {
         let (orch, server, key) = workspace_with_server(
@@ -1430,7 +1309,6 @@ pub(crate) mod tests {
         );
         assert_eq!(server.calls(), 1);
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_model_that_cannot_decide_is_refused_naming_the_offers_that_can() {
         let (orch, server, key) = workspace_with_chat_server_keyed().await;
@@ -1459,7 +1337,6 @@ pub(crate) mod tests {
         );
         assert_eq!(server.calls(), 0, "nothing was asked of any provider");
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_door_never_chooses_a_model() {
         let (orch, server, key) = workspace_with_chat_server_keyed().await;
@@ -1484,7 +1361,6 @@ pub(crate) mod tests {
         }
         assert_eq!(server.calls(), 0);
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unknown_model_is_refused_and_never_answered_by_another() {
         let (orch, server, key) = workspace_with_chat_server_keyed().await;
@@ -1511,7 +1387,6 @@ pub(crate) mod tests {
         assert!(refused.contains("'qwen3'"), "{refused}");
         assert_eq!(server.calls(), 0);
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn malformed_requests_are_refused_before_anything_is_asked() {
         let (orch, server, _) = workspace_with_chat_server_keyed().await;
@@ -1527,7 +1402,6 @@ pub(crate) mod tests {
         .is_err());
         assert_eq!(server.calls(), 0);
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_recipe_node_naming_an_unserved_model_is_told_what_does_serve() {
         let (orch, server, key) = workspace_with_chat_server_keyed().await;
@@ -1555,7 +1429,6 @@ pub(crate) mod tests {
         );
         assert_eq!(server.calls(), 0);
     }
-
     async fn workspace_with_chat_server_keyed() -> (Orchestrator, Arc<Scripted>, String) {
         workspace_with_server(
             CustomProtocol::OpenAiChatCompletions,
@@ -1565,11 +1438,9 @@ pub(crate) mod tests {
         )
         .await
     }
-
     fn decision_recipe(options: &[String]) -> Recipe {
         decision_recipe_naming(options, None)
     }
-
     /// A one-decision recipe whose node's allotment is `model` alone, or none.
     fn decision_recipe_naming(options: &[String], model: Option<&str>) -> Recipe {
         let options = options
@@ -1611,11 +1482,9 @@ edges:
             .unwrap()
             .into_recipe(None, None)
     }
-
     fn yes_no() -> Recipe {
         decision_recipe(&["yes".into(), "no".into()])
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_workspace_decision_default_answers_only_a_node_that_names_no_model() {
         use crate::models::UpdateSettings;
@@ -1669,23 +1538,18 @@ edges:
         assert!(note.message.contains("qwen3 on"), "{}", note.message);
         assert_eq!(server.calls(), 0, "nothing was probed");
     }
-
     fn create(orch: &Orchestrator, recipe: Recipe) -> Result<Recipe, String> {
-        orch.create_recipe(
-            CreateRecipe {
-                name: recipe.name,
-                description: None,
-                trigger: None,
-                workspace_id: Some("default".into()),
-                project_id: None,
-                is_system: None,
-                nodes: Some(recipe.nodes),
-                edges: Some(recipe.edges),
-            },
-            None,
-        )
+        orch.create_recipe(CreateRecipe {
+            name: recipe.name,
+            description: None,
+            trigger: None,
+            workspace_id: Some("default".into()),
+            project_id: None,
+            is_system: None,
+            nodes: Some(recipe.nodes),
+            edges: Some(recipe.edges),
+        })
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_chat_server_without_logprobs_is_refused_before_any_execution_and_then_not_offered() {
         let (orch, server) = workspace_with_chat_server(vec![without_logprobs()]).await;
@@ -1724,7 +1588,6 @@ edges:
         );
         assert_eq!(server.calls(), 1);
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_chat_server_seen_to_answer_is_admitted_for_what_logprobs_can_ask() {
         let (orch, server) = workspace_with_chat_server(vec![with_logprobs()]).await;
@@ -1768,7 +1631,6 @@ edges:
                 },
                 None,
                 Some("default"),
-                None,
             )
             .unwrap_err();
         assert!(refused.contains("at most 20"), "{refused}");
@@ -1792,7 +1654,6 @@ edges:
         // The saved recipe still loads, so it stays editable.
         assert!(orch.get_recipe(&saved.id, None).unwrap().is_some());
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_decision_inputs_change_with_the_setting_and_the_catalog_and_only_then() {
         let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
@@ -1825,394 +1686,5 @@ edges:
         assert_ne!(listed, named, "the catalog's decide offers are an input");
         assert!(listed.contains("openrouter/"), "{listed}");
         assert_eq!(orch.decision_inputs(None).unwrap(), listed);
-    }
-}
-
-/// Accounting is held by the blocking worker, not the caller future.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct DecisionCallRecord {
-    pub category: String,
-    pub provider: String,
-    pub model: String,
-    pub input_tokens: Option<i64>,
-    pub output_tokens: Option<i64>,
-    pub total_tokens: Option<i64>,
-    pub latency_ms: u64,
-    pub late: bool,
-    pub error: Option<String>,
-    pub response: Option<String>,
-    pub completed: bool,
-    pub cost_usd: Option<f64>,
-    pub cost_source: Option<CostSource>,
-    pub zero_data_retention: Option<ZeroDataRetention>,
-}
-#[derive(Default)]
-struct AccountingState {
-    records: Mutex<Vec<DecisionCallRecord>>,
-    active: std::sync::atomic::AtomicUsize,
-    settled: tokio::sync::Notify,
-}
-#[derive(Clone, Default)]
-pub(crate) struct DecisionAccounting(std::sync::Arc<AccountingState>);
-impl DecisionAccounting {
-    pub fn snapshot(&self) -> Vec<DecisionCallRecord> {
-        self.0
-            .records
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-    /// True once every worker has finished. A worker records its call before
-    /// it settles, so a `true` read before [`Self::snapshot`] means that
-    /// snapshot is final; a read after it proves nothing about the snapshot.
-    pub fn is_settled(&self) -> bool {
-        self.0.active.load(std::sync::atomic::Ordering::SeqCst) == 0
-    }
-    pub async fn wait_settled(&self) {
-        loop {
-            let notified = self.0.settled.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.is_settled() {
-                return;
-            }
-            notified.await;
-        }
-    }
-    fn worker(&self) -> AccountingWorker {
-        self.0
-            .active
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        AccountingWorker(self.clone())
-    }
-}
-struct AccountingWorker(DecisionAccounting);
-impl Drop for AccountingWorker {
-    fn drop(&mut self) {
-        self.0
-             .0
-            .active
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        self.0 .0.settled.notify_waiters();
-    }
-}
-#[derive(Clone)]
-pub(crate) struct DecisionBudget {
-    pub deadline: crate::deadline::Deadline,
-    pub category: String,
-    pub accounting: DecisionAccounting,
-    zero_data_retention: Option<ZeroDataRetention>,
-    pricing: Option<(Orchestrator, Option<String>)>,
-    offer_identity: Option<(String, String)>,
-}
-impl DecisionBudget {
-    pub fn new(
-        deadline: impl Into<crate::deadline::Deadline>,
-        category: impl Into<String>,
-        accounting: DecisionAccounting,
-    ) -> Self {
-        Self {
-            deadline: deadline.into(),
-            category: category.into(),
-            accounting,
-            zero_data_retention: None,
-            pricing: None,
-            offer_identity: None,
-        }
-    }
-    fn remaining(&self) -> Result<Duration, cairn_models::interface::complete::CompletionError> {
-        self.deadline
-            .remaining()
-            .ok_or(cairn_models::interface::complete::CompletionError::Timeout)
-    }
-}
-static BOUNDED_REQUESTS: (Mutex<usize>, std::sync::Condvar) =
-    (Mutex::new(0), std::sync::Condvar::new());
-struct DecisionPermit;
-impl DecisionPermit {
-    fn acquire(
-        budget: &DecisionBudget,
-    ) -> Result<Self, cairn_models::interface::complete::CompletionError> {
-        let mut count = BOUNDED_REQUESTS.0.lock().unwrap_or_else(|e| e.into_inner());
-        while *count >= 8 {
-            let remaining = budget.remaining()?;
-            count = BOUNDED_REQUESTS
-                .1
-                .wait_timeout(count, remaining)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        budget.remaining()?;
-        *count += 1;
-        Ok(Self)
-    }
-}
-impl Drop for DecisionPermit {
-    fn drop(&mut self) {
-        *BOUNDED_REQUESTS.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        BOUNDED_REQUESTS.1.notify_one();
-    }
-}
-struct BudgetedComplete<'a> {
-    inner: &'a dyn cairn_models::interface::complete::Complete,
-    budget: &'a DecisionBudget,
-    probe: bool,
-}
-impl cairn_models::interface::complete::Complete for BudgetedComplete<'_> {
-    fn complete(
-        &self,
-        mut call: cairn_models::interface::complete::CompletionCall<'_>,
-    ) -> Result<
-        cairn_models::interface::complete::CompletionReply,
-        cairn_models::interface::complete::CompletionError,
-    > {
-        use cairn_models::interface::complete::{CompletionError, CompletionReply, Delivery};
-        let _permit = DecisionPermit::acquire(self.budget)?;
-        let remaining = self.budget.remaining()?;
-        match &mut call.delivery {
-            Delivery::Whole { timeout } => *timeout = (*timeout).min(remaining),
-            _ => {
-                return Err(CompletionError::InvalidRequest(
-                    "decide requires whole delivery".into(),
-                ))
-            }
-        }
-        let provider = call.wire.backend_key().to_string();
-        let model = call
-            .body
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let started = Instant::now();
-        let record_index = {
-            let mut records = self
-                .budget
-                .accounting
-                .0
-                .records
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let index = records.len();
-            records.push(DecisionCallRecord {
-                category: if self.probe {
-                    "probe".into()
-                } else {
-                    self.budget.category.clone()
-                },
-                provider: provider.clone(),
-                model: model.clone(),
-                input_tokens: None,
-                output_tokens: None,
-                total_tokens: None,
-                latency_ms: 0,
-                late: false,
-                error: None,
-                response: None,
-                completed: false,
-                cost_usd: None,
-                cost_source: None,
-                zero_data_retention: self.budget.zero_data_retention.clone(),
-            });
-            index
-        };
-        let result = self.inner.complete(call);
-        let (input_tokens, output_tokens, total_tokens) = match &result {
-            Ok(CompletionReply::Chat(r)) => r
-                .usage
-                .as_ref()
-                .map(|u| {
-                    (
-                        u.prompt_tokens.map(i64::from),
-                        u.completion_tokens.map(i64::from),
-                        u.total_tokens.map(i64::from),
-                    )
-                })
-                .unwrap_or_default(),
-            Ok(CompletionReply::Decisions(r)) => r
-                .usage
-                .as_ref()
-                .map(|u| (u.input_tokens, u.output_tokens, u.total_tokens))
-                .unwrap_or_default(),
-            Ok(CompletionReply::SystemOne(r)) => r
-                .usage
-                .as_ref()
-                .map(|u| {
-                    (
-                        u.input_tokens,
-                        u.output_tokens,
-                        u.input_tokens.zip(u.output_tokens).map(|(a, b)| a + b),
-                    )
-                })
-                .unwrap_or_default(),
-            _ => (None, None, None),
-        };
-        // Price the request even when answer parsing later refuses it or the
-        // async caller has already returned. Use decide_named's canonical
-        // input-meter contract and pricing function, never a second formula.
-        let provider_cost = match &result {
-            Ok(CompletionReply::Chat(r)) => r.usage.as_ref().and_then(|u| u.cost),
-            Ok(CompletionReply::SystemOne(r)) => r.usage.as_ref().and_then(|u| u.cost),
-            _ => None,
-        };
-        // The caller prices the selected offer, not a dated model alias in
-        // the reply or a backend-specific sent id.
-        let (priced_provider, priced_model) = self
-            .budget
-            .offer_identity
-            .as_ref()
-            .map(|(p, m)| (p.as_str(), m.as_str()))
-            .unwrap_or((&provider, &model));
-        let usage = crate::models::decision::input_usage(input_tokens, provider_cost);
-        let (cost_usd, cost_source) = self
-            .budget
-            .pricing
-            .as_ref()
-            .map(|(orch, project)| {
-                orch.call_cost(project.as_deref(), priced_provider, priced_model, &usage)
-            })
-            .unwrap_or((None, None));
-        self.budget
-            .accounting
-            .0
-            .records
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())[record_index] = DecisionCallRecord {
-            category: if self.probe {
-                "probe".into()
-            } else {
-                self.budget.category.clone()
-            },
-            provider,
-            model,
-            input_tokens,
-            output_tokens,
-            total_tokens,
-            latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            late: self.budget.deadline.expired(),
-            error: result.as_ref().err().map(ToString::to_string),
-            response: result.as_ref().ok().map(|reply| format!("{reply:?}")),
-            completed: true,
-            cost_usd,
-            cost_source,
-            zero_data_retention: self.budget.zero_data_retention.clone(),
-        };
-        result
-    }
-}
-
-#[cfg(test)]
-mod bounded_tests {
-    use super::*;
-    use cairn_models::interface::complete::{
-        Complete, CompletionCall, CompletionError, CompletionReply, CompletionWire, Delivery,
-    };
-    use cairn_models::wire::decisions::http::DecisionsEndpoint;
-    use serde_json::json;
-
-    struct Transport {
-        observed: Mutex<Vec<Duration>>,
-        delay: Duration,
-    }
-    impl Complete for Transport {
-        fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
-            let Delivery::Whole { timeout } = call.delivery else {
-                panic!("whole request")
-            };
-            self.observed.lock().unwrap().push(timeout);
-            std::thread::sleep(self.delay);
-            Ok(CompletionReply::Decisions(serde_json::from_value(json!({
-                "model":"fixture", "answers":[], "usage":{"input_tokens":17,"output_tokens":0,"total_tokens":17}
-            })).unwrap()))
-        }
-    }
-    fn endpoint() -> DecisionsEndpoint {
-        DecisionsEndpoint {
-            provider_name: "fixture".into(),
-            backend_key: "fixture".into(),
-            url: "http://fixture.invalid".into(),
-            withdrawal: None,
-            headers: vec![],
-            context_limits: None,
-            extras: Default::default(),
-        }
-    }
-    #[test]
-    fn expired_budget_never_starts_a_request() {
-        let transport = Transport {
-            observed: Mutex::new(vec![]),
-            delay: Duration::ZERO,
-        };
-        let budget = DecisionBudget::new(
-            Instant::now() - Duration::from_secs(1),
-            "pairwise",
-            Default::default(),
-        );
-        let complete = BudgetedComplete {
-            inner: &transport,
-            budget: &budget,
-            probe: false,
-        };
-        assert!(matches!(
-            complete.complete(CompletionCall::whole(
-                CompletionWire::Decisions(&endpoint()),
-                json!({}),
-                DECISION_TIMEOUT
-            )),
-            Err(CompletionError::Timeout)
-        ));
-        assert!(transport.observed.lock().unwrap().is_empty());
-        assert!(budget.accounting.snapshot().is_empty());
-    }
-    #[tokio::test]
-    async fn late_reply_is_counted_after_caller_returns_and_no_next_request_starts() {
-        let accounting = DecisionAccounting::default();
-        let worker = accounting.worker();
-        let observed = std::sync::Arc::new(Transport {
-            observed: Mutex::new(vec![]),
-            delay: Duration::from_millis(30),
-        });
-        let transport = observed.clone();
-        let budget = DecisionBudget::new(
-            Instant::now() + Duration::from_millis(15),
-            "pairwise",
-            accounting.clone(),
-        );
-        let (sent, started) = tokio::sync::oneshot::channel();
-        let handle = tokio::task::spawn_blocking(move || {
-            let _worker = worker;
-            let complete = BudgetedComplete {
-                inner: transport.as_ref(),
-                budget: &budget,
-                probe: false,
-            };
-            sent.send(()).unwrap();
-            complete
-                .complete(CompletionCall::whole(
-                    CompletionWire::Decisions(&endpoint()),
-                    json!({"model":"fixture"}),
-                    DECISION_TIMEOUT,
-                ))
-                .unwrap();
-            assert!(complete
-                .complete(CompletionCall::whole(
-                    CompletionWire::Decisions(&endpoint()),
-                    json!({}),
-                    DECISION_TIMEOUT
-                ))
-                .is_err());
-        });
-        started.await.unwrap();
-        assert!(!accounting.is_settled());
-        // Dropping the caller's handle cannot release the underlying permit or accounting.
-        drop(handle);
-        accounting.wait_settled().await;
-        let records = accounting.snapshot();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].input_tokens, Some(17));
-        assert_eq!(records[0].output_tokens, Some(0));
-        assert!(records[0].late);
-        assert!(records[0].response.is_some());
-        assert!(observed.observed.lock().unwrap()[0] <= Duration::from_millis(15));
     }
 }

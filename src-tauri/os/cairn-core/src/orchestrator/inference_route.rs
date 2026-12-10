@@ -387,63 +387,15 @@ pub(crate) fn ready_blocking(
     waiting: impl FnMut(&str),
 ) -> Result<Route, String> {
     let first = run_db_blocking(|| ask(orch, model, verb, requester))?;
-    wait_on(
-        orch,
+    wait(
         first,
-        requester,
+        &PACE,
         Patience {
             budget,
             model,
             cancelled,
             waiting,
         },
-    )
-}
-
-/// [`ready_blocking`] for profile `profile` of `model` on `pool`, with no
-/// time budget: a generation's trial engine, which placement reserves for
-/// that generation's own `requester`. Every ask is a fresh request, so a
-/// stopped engine loads again like any request.
-pub(crate) fn ready_profile_blocking(
-    orch: &Orchestrator,
-    model: &str,
-    profile: &str,
-    pool: &PoolKey,
-    requester: &str,
-    cancelled: impl Fn() -> bool,
-    waiting: impl FnMut(&str),
-) -> Result<Route, String> {
-    let first = run_db_blocking(|| async {
-        let inventory = served_inventory(orch).await?;
-        let handle = models::request_profile(orch, model, Some(profile), requester, pool).await?;
-        answer(orch, &inventory, handle).await
-    })?;
-    wait_on(
-        orch,
-        first,
-        requester,
-        Patience {
-            budget: None,
-            model,
-            cancelled,
-            waiting,
-        },
-    )
-}
-
-/// Wait out `first` as `patience` allows, reading its request on the
-/// shared pace and cancelling it when the caller stops waiting.
-fn wait_on<C: Fn() -> bool, W: FnMut(&str)>(
-    orch: &Orchestrator,
-    first: Asked,
-    requester: &str,
-    patience: Patience<'_, C, W>,
-) -> Result<Route, String> {
-    let model = patience.model;
-    wait(
-        first,
-        &PACE,
-        patience,
         |handle| {
             run_db_blocking(|| async {
                 let inventory = served_inventory(orch).await?;

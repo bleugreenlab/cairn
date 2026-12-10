@@ -25,7 +25,6 @@
 //! takes the queue's lock while holding `placing`.
 
 use super::dispatcher::{Assignment, Candidate, Dispatcher, Effects, HardKey, Waiting};
-use super::seat::Seat;
 use super::selection::{
     candidate_warmth, entry_process_capacity, executor_bound_rejection, hard_process_refusal,
     model_room_rejection, peer_protocol_rejection, placement_readings, policy_evidence,
@@ -93,10 +92,6 @@ pub(super) struct Placing {
     /// The rows of entries the deadline task is about to expire, worked out
     /// while they were still waiting, handed over with the expiry.
     expiring: HashMap<String, Vec<PlacementRejection>>,
-    /// Stamps each seat read under this lock, in the order they were read,
-    /// so the queue's copy, published after the lock is dropped, never takes
-    /// an older read over a newer one ([`queue::ExecutionQueue::set_seat`]).
-    seat_reads: u64,
     #[cfg(any(test, feature = "test-utils"))]
     candidate_capture: Option<Arc<Mutex<Vec<String>>>>,
     /// Test-only: run once inside `figure`, after it has read the connection
@@ -126,14 +121,14 @@ struct MachineRow {
 }
 
 impl MachineRow {
-    /// This row as a decision's rejection: a memory or disk shortfall in its
-    /// typed figures, every other status in its own reason.
-    fn recorded(&self, now: u64) -> PlacementRejection {
-        self.rejection(
-            self.room_short
-                .clone()
-                .unwrap_or_else(|| self.candidate.status.rejection_reason(now)),
-        )
+    /// This row as a decision's rejection, where the wire vocabulary has a
+    /// reason that says it.
+    fn recorded(&self, now: u64) -> Option<PlacementRejection> {
+        self.candidate
+            .status
+            .rejection_reason(now)
+            .or_else(|| self.room_short.clone())
+            .map(|reason| self.rejection(reason))
     }
 
     fn rejection(&self, reason: PlacementRejectionReason) -> PlacementRejection {
@@ -181,15 +176,6 @@ fn condition_words(condition: &HostPressureCondition) -> String {
 
 /// What `room` is short of for `need`, from the shared `fits`' shortfall:
 /// the X of "no announced room fits: needs X".
-/// Whether a shortfall is of memory, whose figure has a basis to name.
-fn short_of_memory(short: &RoomShort, need: &Need, room: &AnnouncedRoom) -> bool {
-    match short {
-        RoomShort::Capacity => room.capacity_short(need).memory_budget,
-        RoomShort::Memory(_) => true,
-        _ => false,
-    }
-}
-
 fn describe_room_short(short: &RoomShort, need: &Need, room: &AnnouncedRoom) -> String {
     use cairn_common::executor_protocol::describe_gib;
     match short {
@@ -232,13 +218,6 @@ fn describe_room_short(short: &RoomShort, need: &Need, room: &AnnouncedRoom) -> 
             }
             parts.join("; ")
         }
-        // `fits` words a compile held behind a lane that runs alone as a
-        // memory shortfall whose floor counts that lane's charge; the hold,
-        // not the memory figures, is what the request waits on.
-        RoomShort::Memory(HostPressureCondition::MemoryAvailable {
-            alone_beside: Some(hold),
-            ..
-        }) => format!("its alone hold to clear ({})", hold.describe()),
         RoomShort::Memory(HostPressureCondition::MemoryAvailable {
             available_bytes,
             floor_bytes,
@@ -288,17 +267,13 @@ fn describe_room_short(short: &RoomShort, need: &Need, room: &AnnouncedRoom) -> 
 }
 
 /// A room shortfall as a placement rejection, where one says it: memory
-/// available under the need's floor, or a build volume under its floor. A
-/// need held behind a lane running alone is no memory inequality (its floor
-/// counts the lane's charge), so it is told by the room account, which names
-/// the hold.
+/// available under the need's floor, or a build volume under its floor.
 fn room_short_reason(short: &RoomShort, need: &Need) -> Option<PlacementRejectionReason> {
     match short {
         RoomShort::Memory(HostPressureCondition::MemoryAvailable {
             available_bytes,
             floor_bytes,
             owed_bytes,
-            alone_beside: None,
             ..
         }) => Some(PlacementRejectionReason::InsufficientMemory {
             required_bytes: *floor_bytes,
@@ -459,8 +434,6 @@ fn account_rows(
                                     .find(|hold| hold.entry_id == entry_id)
                                     .map(describe_hold),
                             }
-                        } else if let Some(room_seq) = core.hold_lost(entry_id, executor_id) {
-                            CheckCandidateStatus::HoldLost { room_seq }
                         } else {
                             match core.shortfall(entry_id, executor_id, now) {
                                 Some(Err(_))
@@ -476,31 +449,12 @@ fn account_rows(
                                     let need = &candidates[executor_id].need;
                                     room_short = room_short_reason(&short, need);
                                     let capacity = announced.capacity();
-                                    let (needs, memory) = match cairn_common::executor_protocol::fits(&capacity, need) {
-                                        Err(capacity_short) => (
-                                            format!(
-                                                "{}; this work can never fit here while standing residents remain",
-                                                describe_room_short(&capacity_short, need, &capacity)
-                                            ),
-                                            short_of_memory(&capacity_short, need, &capacity),
+                                    let needs = match cairn_common::executor_protocol::fits(&capacity, need) {
+                                        Err(capacity_short) => format!(
+                                            "{}; this work can never fit here while standing residents remain",
+                                            describe_room_short(&capacity_short, need, &capacity)
                                         ),
-                                        Ok(()) => (
-                                            describe_room_short(&short, need, left),
-                                            short_of_memory(&short, need, left),
-                                        ),
-                                    };
-                                    // A memory shortfall says what its figure
-                                    // stands on, so a request waiting on a
-                                    // class prior reads as one.
-                                    let needs = match pending
-                                        .resolved
-                                        .get(executor_id)
-                                        .filter(|_| memory)
-                                    {
-                                        Some(resolved) => {
-                                            format!("{needs} ({})", resolved.memory_basis())
-                                        }
-                                        None => needs,
+                                        Ok(()) => describe_room_short(&short, need, left),
                                     };
                                     CheckCandidateStatus::NoRoomFits {
                                         needs,
@@ -636,7 +590,7 @@ struct Figured {
 /// generation and its placement facts as last recorded. Either moving
 /// re-figures every waiting entry there, so figures from an older epoch are
 /// never committed over a newer one's.
-type Epoch = (u64, Option<u64>, Option<CompileSlots>, u64);
+type Epoch = (u64, Option<u64>, Option<CompileSlots>);
 
 fn epoch(
     connections: &HashMap<String, ExecutorConnectionState>,
@@ -648,7 +602,6 @@ fn epoch(
             machine.generation,
             facts.get(executor_id).copied(),
             machine.room.as_ref().map(|held| held.room.slots),
-            placement_facts(machine),
         )
     })
 }
@@ -695,29 +648,6 @@ fn hard_key(
             .unmeasured_compile
             .then(|| entry_process_capacity(machine)),
         clamped: resolved.memory_fit.ceiling().is_some(),
-    }
-}
-
-/// The admission kind `machine` will judge `request`'s offer as
-/// ([`Need::of`]). An executor older than
-/// [`PeerFeature::ResidencyBesideAlone`] judges an acquisition as it judges a
-/// command no class names, holding it behind a lane running alone, so it is
-/// figured there as that executor will decide it.
-fn judged_kind(
-    request: &CellRequest,
-    machine: &ExecutorConnectionState,
-) -> cairn_common::wire_vocabulary::CellAdmissionKind {
-    use cairn_common::executor_protocol::PeerFeature;
-    use cairn_common::wire_vocabulary::CellAdmissionKind;
-    match super::residency_routes::admission_kind(request) {
-        CellAdmissionKind::Residency
-            if !machine
-                .peer_protocol
-                .supports(PeerFeature::ResidencyBesideAlone) =>
-        {
-            CellAdmissionKind::Command
-        }
-        kind => kind,
     }
 }
 
@@ -793,10 +723,6 @@ fn placement_facts(entry: &ExecutorConnectionState) -> u64 {
         entry.sender.is_closed(),
     )
     .hash(&mut hasher);
-    // Shared history can change fit while every raw posted fact stays equal.
-    super::selection::effective_standing_bytes(entry, super::host_memory::elapsed_ms())
-        .hash(&mut hasher);
-    entry_process_capacity(entry).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -829,9 +755,17 @@ fn admit_pair(
         .map_or(&pending.request.resource_reservation, |resolved| {
             &resolved.reservation
         });
-    // The last look: an executor that predates a feature the work needs is
-    // turned away here as in its candidate status.
-    if peer_protocol_rejection(machine, PlacementScope { ..scope }).is_some() {
+    // The machine is offered the reservation resolved for it, not the
+    // request's own, so an older executor's memory gate reads that one.
+    if peer_protocol_rejection(
+        machine,
+        PlacementScope {
+            reservation: Some(demand),
+            ..scope
+        },
+    )
+    .is_some()
+    {
         refused_on.push(executor_id.to_string());
         return false;
     }
@@ -864,22 +798,6 @@ fn carry_out(
     let mut gone = Vec::new();
     for assignment in effects.assigned {
         let entry_id = assignment.entry_id.clone();
-        let charge_id = assignment.shared_charge_id;
-        if let Some(id) = charge_id {
-            placing
-                .core
-                .shared_memory
-                .bind_grant_id(id, uuid::Uuid::new_v4().to_string());
-        }
-        if let (Some(id), Some(pending)) = (charge_id, placing.pending.get(&entry_id)) {
-            placing.core.shared_memory.bind_attempt(
-                id,
-                (
-                    pending.request.request_id.clone(),
-                    pending.request.attempt_id.clone(),
-                ),
-            );
-        }
         let delivered = placing.pending.get(&entry_id).is_some_and(|pending| {
             pending
                 .deliveries
@@ -887,10 +805,6 @@ fn carry_out(
                 .is_ok()
         });
         if !delivered {
-            // The assignment never reached a sender: definitive no-offer proof.
-            if let Some(id) = charge_id {
-                abandon_shared_assignment(&mut placing.core, id);
-            }
             placing.pending.remove(&entry_id);
             gone.push(entry_id);
         }
@@ -902,10 +816,6 @@ fn carry_out(
         }
     }
     for (entry_id, executor_id, generation) in effects.released {
-        placing
-            .core
-            .shared_memory
-            .release_headroom(&entry_id, &executor_id, generation);
         release_headroom(connections, &entry_id, &executor_id, Some(generation));
     }
     gone
@@ -963,48 +873,6 @@ fn needs_nesting(request: &CellRequest) -> bool {
 /// The admit closure every mutator is handed.
 pub(super) type Admit<'a> = &'a mut dyn FnMut(&str, &str) -> bool;
 
-fn abandon_shared_assignment(core: &mut Dispatcher, id: u64) {
-    let designated = core
-        .shared_memory
-        .obligations()
-        .find(|o| o.id == id)
-        .is_some_and(|o| core.reserved_on(&o.entry_id) == Some(o.executor_id.as_str()));
-    if designated {
-        core.shared_memory.set_headroom(id, true);
-    }
-    core.shared_memory.abandon_ungranted(id);
-}
-
-/// The only sender of this assignment's grant owns this guard until a grant is
-/// actually queued. Drop therefore proves no execution permission was delivered,
-/// including on cancellation or unwinding, and resolves only this exact token.
-pub(super) struct PendingSharedGrant {
-    pool: Fleet,
-    charge_id: Option<u64>,
-}
-
-impl PendingSharedGrant {
-    pub(super) fn new(pool: &Fleet, charge_id: Option<u64>) -> Self {
-        Self {
-            pool: pool.clone(),
-            charge_id,
-        }
-    }
-
-    pub(super) fn delivered(&mut self) {
-        self.charge_id = None;
-    }
-}
-
-impl Drop for PendingSharedGrant {
-    fn drop(&mut self) {
-        if let Some(id) = self.charge_id {
-            let mut placing = self.pool.lock_placing();
-            abandon_shared_assignment(&mut placing.core, id);
-        }
-    }
-}
-
 /// Leaves the dispatcher when the task waiting for a machine ends, on every
 /// path out of it.
 pub(super) struct JoinedDispatcher {
@@ -1019,73 +887,6 @@ impl Drop for JoinedDispatcher {
 }
 
 impl Fleet {
-    /// The seat the request queued as `identity` waits in (tenet 1502): that
-    /// of every check request the execution it leads answers, together
-    /// ([`Seat::of_all`]). Work that leads no coalesced execution is ordinary.
-    pub(super) fn seat_of(&self, identity: &RequestIdentity) -> Seat {
-        self.in_flight
-            .lock()
-            .unwrap()
-            .leader_seat(identity)
-            .unwrap_or(Seat::Ordinary)
-    }
-
-    /// Another request joined the execution `leader` leads: it waits in the
-    /// seat of all its requests from now. An entry not yet in the dispatcher
-    /// reads its seat as it joins ([`Self::join_dispatcher`]).
-    ///
-    /// The seat is read under the placement lock, as the join reads it, so
-    /// reads are applied in the order they were made: two joins racing each
-    /// other, or a join racing the entry's own enqueue, cannot install an
-    /// older combination over a newer one.
-    /// Signals `arrived` once, when the next reseat has found its entry and
-    /// is about to take `connections` and then `placing`.
-    #[cfg(test)]
-    pub(super) fn on_reseat_waiting_for_test(&self, arrived: std::sync::mpsc::Sender<()>) {
-        *self.reseat_waiting_probe.lock().unwrap() = Some(arrived);
-    }
-
-    pub(super) fn reseat_leader(&self, leader: &RequestIdentity) {
-        let Some(entry_id) = self
-            .queue
-            .with_entry_by_identity(leader, |entry| entry.id.clone())
-        else {
-            return;
-        };
-        #[cfg(test)]
-        if let Some(arrived) = self.reseat_waiting_probe.lock().unwrap().take() {
-            let _ = arrived.send(());
-        }
-        let connections = self.lock_connections();
-        let mut placing = self.lock_placing();
-        if !placing.core.contains(&entry_id) {
-            return;
-        }
-        let seat = self.seat_of(leader);
-        placing.seat_reads += 1;
-        let read = placing.seat_reads;
-        if let (
-            Seat::Cadence {
-                standing_from_unix_ms,
-                ..
-            },
-            Some(pending),
-        ) = (seat, placing.pending.get_mut(&entry_id))
-        {
-            if !pending.interactive {
-                pending.reserve_from_unix_ms = pending
-                    .reserve_from_unix_ms
-                    .min(standing_from_unix_ms.max(unix_time_ms()));
-            }
-        }
-        self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
-            core.set_seat(&entry_id, seat, now, &mut admit)
-        });
-        drop(placing);
-        drop(connections);
-        self.queue.set_seat(leader, seat, read);
-    }
-
     fn lock_placing(&self) -> std::sync::MutexGuard<'_, Placing> {
         self.placing
             .lock()
@@ -1102,7 +903,6 @@ impl Fleet {
         act: impl FnOnce(&mut Dispatcher, Admit<'_>, u64) -> Effects,
     ) {
         let now = unix_time_ms();
-        self.refresh_shared_host_budgets(connections, &mut placing.core, now);
         let mut room_refusals = Vec::new();
         let mut refused_on = Vec::new();
         let mut effects = decide(
@@ -1240,8 +1040,6 @@ impl Fleet {
     /// The one task that sleeps to the earliest deadline: an entry becoming
     /// entitled to hold room, or its horizon.
     async fn run_placing_deadlines(self) {
-        let mut shared_history = tokio::time::interval(Duration::from_secs(5));
-        shared_history.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let next = self.lock_placing().core.next_deadline();
             let deadline = async {
@@ -1257,71 +1055,24 @@ impl Fleet {
                 biased;
                 _ = self.runner_stop.stopped() => return,
                 () = self.placing_deadline.notified() => {}
-                _ = shared_history.tick() => self.shared_memory_history_tick(),
                 () = deadline => {
                     #[cfg(test)]
                     if std::mem::take(&mut self.lock_placing().panic_at_deadline) {
                         panic!("injected into the placement deadline task");
                     }
-                    self.expire_placing(unix_time_ms());
+                    // What each expiring entry stood at, read before the
+                    // dispatcher lets it go: once per expiry.
+                    let expiring = self.lock_placing().core.expiring(unix_time_ms());
+                    for entry_id in expiring {
+                        let rejected = self.waiting_rejections(&entry_id);
+                        self.lock_placing().expiring.insert(entry_id, rejected);
+                    }
+                    self.dispatch(|core, mut admit, now| core.deadline_reached(now, &mut admit));
+                    // An entry that did not expire after all is read afresh
+                    // when it does.
+                    self.lock_placing().expiring.clear();
                 }
             }
-        }
-    }
-
-    /// Snapshot and expire the same set of horizons under the placement lock.
-    pub(super) fn expire_placing(&self, now: u64) {
-        let unattached = self.unattached_enrolled_remotes();
-        loop {
-            // Read queue inputs before taking connections and placing. An entry
-            // may join meanwhile; retry rather than expire it without an account.
-            let entry_ids = self.lock_placing().core.expiring(now);
-            let inputs: HashMap<_, _> = entry_ids
-                .into_iter()
-                .map(|entry_id| {
-                    let input = self
-                        .queue
-                        .with_entry(&entry_id, |entry| {
-                            (
-                                entry.declined.clone(),
-                                entry.state.executor_id().map(str::to_string),
-                            )
-                        })
-                        .unwrap_or_default();
-                    (entry_id, input)
-                })
-                .collect();
-            let connections = self.lock_connections();
-            let mut placing = self.lock_placing();
-            let expiring = placing.core.expiring(now);
-            if expiring
-                .iter()
-                .any(|entry_id| !inputs.contains_key(entry_id))
-            {
-                continue;
-            }
-            for entry_id in expiring {
-                let (declines, offered_to) = &inputs[&entry_id];
-                let rejected = account_rows(
-                    &connections,
-                    &unattached,
-                    &placing,
-                    &entry_id,
-                    declines,
-                    offered_to.as_deref(),
-                    now,
-                )
-                .unwrap_or_default()
-                .into_iter()
-                .map(|row| row.recorded(now))
-                .collect();
-                placing.expiring.insert(entry_id, rejected);
-            }
-            self.dispatch_locked(&connections, &mut placing, |core, mut admit, _| {
-                core.deadline_reached(now, &mut admit)
-            });
-            placing.expiring.clear();
-            return;
         }
     }
 
@@ -1438,12 +1189,17 @@ impl Fleet {
                 .map_or(&request.resource_reservation, |resolved| {
                     &resolved.reservation
                 });
+            // An older executor's memory gate is judged again on the
+            // reservation resolved here, which is what it would be offered:
+            // a request that passed on its own figures can resolve to a
+            // measured peak the older ledger would charge differently.
             if let Some(reason) = hard_process_refusal(machine, resolved.as_ref())
                 .or_else(|| executor_bound_rejection(machine, reservation))
                 .or_else(|| {
                     peer_protocol_rejection(
                         machine,
                         PlacementScope {
+                            reservation: Some(reservation),
                             ..PlacementScope::of(request)
                         },
                     )
@@ -1478,7 +1234,6 @@ impl Fleet {
             let need = Need::of(
                 reservation,
                 request.command_class,
-                judged_kind(request, machine),
                 interactive,
                 pipe_floor_work(request),
                 cairn_common::executor_protocol::needs_build_volume(&offered_repository(
@@ -1765,26 +1520,30 @@ impl Fleet {
             request_id: request.request_id.clone(),
             attempt_id: request.attempt_id.clone(),
         };
-        let (interactive, execution_residency, queued_at, sequence) = self
+        let (interactive, execution_residency, standing, queued_at, sequence) = self
             .queue
             .with_entry(entry_id, |entry| {
                 (
                     entry.interactive,
                     entry.execution_residency.clone(),
+                    entry.standing(),
                     entry.queued_at_unix_ms(),
                     entry.sequence(),
                 )
             })
             .ok_or_else(cancelled)?;
         let horizon = request.wait_horizon_unix_ms;
-        let planned_reserve_from = if interactive {
+        // Standing work is entitled to hold room at once (tenet 1444), and a
+        // machine honours an authorization only from its stated instant.
+        let reserve_from = if interactive {
             horizon
+        } else if standing {
+            now
         } else {
             self.queue
                 .headroom_plan(entry_id, now)
                 .map_or(horizon, |plan| plan.reserve_from_unix_ms)
         };
-        let identity = (request.request_id.clone(), request.attempt_id.clone());
         loop {
             let figured = self
                 .figure(
@@ -1856,31 +1615,6 @@ impl Fleet {
                 )));
                 }
             }
-            // Read under the placement lock, as `reseat_leader` changes it,
-            // so a request joining this execution while it was figured is
-            // never lost.
-            let seat = self.seat_of(&identity);
-            placing.seat_reads += 1;
-            let seat_read = placing.seat_reads;
-            // A main-cadence lane is entitled to hold room from the instant
-            // its freshness ceiling passes, the same instant it stops
-            // yielding, so it never holds room while it yields (tenet 1502);
-            // one that also answers ordinary work is entitled as that is too.
-            // A machine honours an authorization only from its stated instant.
-            let reserve_from = match seat {
-                Seat::Cadence {
-                    standing_from_unix_ms,
-                    answers_ordinary,
-                } if !interactive => {
-                    let stands = standing_from_unix_ms.max(now);
-                    if answers_ordinary {
-                        stands.min(planned_reserve_from)
-                    } else {
-                        stands
-                    }
-                }
-                _ => planned_reserve_from,
-            };
             let (deliveries, receiver) = mpsc::unbounded_channel();
             placing.pending.insert(
                 entry_id.to_string(),
@@ -1900,7 +1634,7 @@ impl Fleet {
             );
             let waiting = Waiting {
                 entry_id: entry_id.to_string(),
-                seat,
+                standing,
                 priority: request.priority,
                 queued_at_unix_ms: queued_at,
                 sequence,
@@ -1923,7 +1657,6 @@ impl Fleet {
             let holds = entry_holds(&placing.core, entry_id);
             drop(placing);
             drop(connections);
-            self.queue.set_seat(&identity, seat, seat_read);
             self.queue.journal_room_closures(&holds, unix_time_ms());
             self.placing_deadline.notify_one();
             return Ok(receiver);
@@ -1946,9 +1679,7 @@ impl Fleet {
         deliveries: &mut Option<mpsc::UnboundedReceiver<Delivery>>,
     ) -> Result<Placement, CellOutcome> {
         loop {
-            // A withdrawn entry may still have its expiry queued here.
-            // Drain that channel before deciding whether it needs to rejoin.
-            let joined = deliveries.is_some();
+            let joined = deliveries.is_some() && self.lock_placing().core.contains(entry_id);
             if !joined {
                 *deliveries = Some(
                     self.join_dispatcher(entry_id, request, plan.cloned(), policy)
@@ -1961,7 +1692,7 @@ impl Fleet {
                 match tokio::time::timeout(Duration::from_millis(remaining), receiver.recv()).await
                 {
                     Ok(delivery) => delivery,
-                    Err(_) => Some(self.assignment_timeout_delivery(entry_id, receiver)),
+                    Err(_) => Some(Delivery::Expired(self.waiting_rejections(entry_id))),
                 };
             match delivery {
                 Some(Delivery::Assigned(assignment)) => {
@@ -1969,17 +1700,10 @@ impl Fleet {
                         Some(placement) => return Ok(placement),
                         // The link it was assigned on is gone or closed:
                         // nothing was sent, and the entry waits again.
-                        None => {
-                            // No wire offer was sent for this assignment.
-                            if let Some(id) = assignment.shared_charge_id {
-                                abandon_shared_assignment(&mut self.lock_placing().core, id);
-                            }
-                            self.dispatcher_declined(entry_id, &assignment.executor_id);
-                        }
+                        None => self.dispatcher_declined(entry_id, &assignment.executor_id),
                     }
                 }
-                Some(Delivery::Expired(mut rejected)) => {
-                    self.stamp_update_bounds(&mut rejected);
+                Some(Delivery::Expired(rejected)) => {
                     self.leave_dispatcher(entry_id);
                     return Err(self.refuse_at_horizon(request, policy, Some(entry_id), rejected));
                 }
@@ -1997,19 +1721,6 @@ impl Fleet {
                 }
             }
         }
-    }
-
-    /// Prefer the dispatcher's delivery even when the timeout won the poll.
-    pub(super) fn assignment_timeout_delivery(
-        &self,
-        entry_id: &str,
-        receiver: &mut mpsc::UnboundedReceiver<Delivery>,
-    ) -> Delivery {
-        // Snapshot first, then drain: if expiry withdrew the entry before the
-        // snapshot, its authoritative account is already queued. If it happens
-        // after this drain, the snapshot still describes the waiting entry.
-        let rejected = self.waiting_rejections(entry_id);
-        receiver.try_recv().unwrap_or(Delivery::Expired(rejected))
     }
 
     /// The placement an assignment stands for: the machine's current link,
@@ -2061,11 +1772,11 @@ impl Fleet {
         let mut rejected: Vec<PlacementRejection> = rows
             .into_iter()
             .filter(|row| row.executor_id != assignment.executor_id)
-            .map(|row| match row.candidate.status {
+            .filter_map(|row| match row.candidate.status {
                 CheckCandidateStatus::Fits { .. } => {
-                    row.rejection(PlacementRejectionReason::OutrankedBy {
+                    Some(row.rejection(PlacementRejectionReason::OutrankedBy {
                         executor_name: chosen_name.clone(),
-                    })
+                    }))
                 }
                 _ => row.recorded(now),
             })
@@ -2152,7 +1863,6 @@ impl Fleet {
             rejected,
         );
         Some(Placement {
-            shared_charge_id: assignment.shared_charge_id,
             selected,
             reservation: resolved,
             decision,
@@ -2245,7 +1955,7 @@ impl Fleet {
             )
             .unwrap_or_default()
             .into_iter()
-            .map(|row| row.recorded(now))
+            .filter_map(|row| row.recorded(now))
             .collect()
         };
         self.stamp_update_bounds(&mut rejected);
@@ -2326,188 +2036,21 @@ impl Fleet {
             &connections,
             &mut placing,
             |core, mut admit, now| match &claimed_by {
-                Some(executor_id) => core.claimed(entry_id, executor_id, now, &mut admit),
+                Some(executor_id) => core.claimed(entry_id, executor_id),
                 None => core.withdraw(entry_id, now, &mut admit),
             },
         );
     }
 
-    /// Hydration configures groups before the first health or placement event.
-    pub(super) fn configure_shared_memory_groups(
-        &self,
-        groups: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
-    ) -> Result<(), &'static str> {
-        self.lock_placing().core.shared_memory.configure(groups)
-    }
-
-    pub(super) fn tracks_shared_memory_executor(&self, executor: &str) -> bool {
-        self.lock_placing()
-            .core
-            .shared_memory
-            .tracks_executor(executor)
-    }
-
-    /// Caller authenticates the current link and validates fresh domain/UID and
-    /// committed-prefix metadata before this independent admission-free path.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn process_shared_settlement_prefix(
-        &self,
-        executor: &str,
-        generation: u64,
-        host_hash: &str,
-        boot_id: &str,
-        account_uid: u32,
-        inventory: &cairn_common::executor_protocol::SharedMemoryCommitments,
-    ) -> Result<(), &'static str> {
-        let mut placing = self.lock_placing();
-        let ledger = &mut placing.core.shared_memory;
-        if !ledger.tracks_executor(executor) {
-            return Ok(());
-        }
-        ledger.confirm_host_boot(executor, host_hash, boot_id, generation)?;
-        ledger.confirm_account_identity(executor, generation, account_uid)?;
-        let present: Vec<_> = inventory.rows.iter().map(|row| row.key.clone()).collect();
-        let identity = |a: &cairn_common::executor_protocol::SharedMemoryAcquisition| {
-            super::dispatcher::shared_room::AcquisitionIdentity {
-                grant_id: a.grant_id.clone(),
-                entry_id: a.entry_id.clone(),
-                request_id: a.request_id.clone(),
-                attempt_id: a.attempt_id.clone(),
-            }
-        };
-        let settled_acquisitions: Vec<_> = inventory
-            .settled_acquisitions
-            .iter()
-            .map(identity)
-            .collect();
-        let present_acquisitions: Vec<_> = inventory
-            .rows
-            .iter()
-            .flat_map(|row| row.acquisitions.iter())
-            .map(identity)
-            .collect();
-        ledger.accept_settlement_prefix(
-            executor,
-            generation,
-            &super::dispatcher::shared_room::SettlementPrefix {
-                incarnation: &inventory.incarnation,
-                inventory_sequence: inventory.sequence,
-                boot_id,
-                journal_id: inventory
-                    .settlement_journal_id
-                    .as_deref()
-                    .ok_or("no valid durable settlement prefix")?,
-                through_sequence: inventory.settlement_sequence,
-                settled_keys: &inventory.settled_keys,
-                present_keys: &present,
-                settled_acquisitions: &settled_acquisitions,
-                present_acquisitions: &present_acquisitions,
-            },
-        )
-    }
-
-    pub(super) fn shared_memory_grant_id(
-        &self,
-        id: u64,
-        entry_id: &str,
-        executor_id: &str,
-        generation: u64,
-    ) -> Option<String> {
-        self.lock_placing()
-            .core
-            .shared_memory
-            .obligations()
-            .find(|o| {
-                o.id == id
-                    && o.entry_id == entry_id
-                    && o.executor_id == executor_id
-                    && o.generation == generation
-            })
-            .and_then(|o| o.grant_id.clone())
-    }
-
-    pub(super) fn shared_memory_tracking(&self, executor: &str) -> bool {
-        self.lock_placing()
-            .core
-            .shared_memory
-            .tracking_required(executor)
-    }
-
-    /// Clone under placement only; release the guard before taking connections.
-    pub(super) fn shared_memory_settlement_ack(
-        &self,
-        executor: &str,
-        generation: u64,
-    ) -> Option<cairn_common::executor_protocol::SharedMemorySettlementAck> {
-        let ack = self
-            .lock_placing()
-            .core
-            .shared_memory
-            .accepted_settlement_ack(executor, generation)?;
-        Some(cairn_common::executor_protocol::SharedMemorySettlementAck {
-            boot_id: ack.boot_id,
-            journal_id: ack.journal_id,
-            through_sequence: ack.through_sequence,
-        })
-    }
-
-    pub(super) fn shared_headroom_released(
-        &self,
-        entry_id: &str,
-        executor_id: &str,
-        generation: u64,
-    ) {
-        self.lock_placing()
-            .core
-            .shared_memory
-            .headroom_released(entry_id, executor_id, generation);
-    }
-
-    /// A truthful, queue-validated refusal before grant, unlike timeout routing.
-    pub(super) fn shared_offer_refused(&self, entry_id: &str, executor_id: &str, generation: u64) {
-        let mut placing = self.lock_placing();
-        let Some(id) = placing
-            .core
-            .shared_memory
-            .matching(entry_id, executor_id, generation)
-        else {
-            return;
-        };
-        if placing.core.reserved_on(entry_id) == Some(executor_id) {
-            // The executor retains this designated hold after refusing its offer.
-            placing.core.shared_memory.set_headroom(id, true);
-        } else {
-            placing.core.shared_memory.resolve(id);
-        }
-    }
-
-    /// Result or causally witnessed absence for this physical execution attempt.
-    /// Disconnect, local timeout and cancellation requests must never call this.
-    pub(super) fn shared_attempt_ended(
-        &self,
-        key: &(String, String),
-        executor_id: &str,
-        generation: u64,
-    ) {
-        let mut placing = self.lock_placing();
-        let ids: Vec<u64> = placing
-            .core
-            .shared_memory
-            .obligations()
-            .filter(|o| {
-                o.attempt.as_ref() == Some(key)
-                    && o.executor_id == executor_id
-                    && o.generation <= generation
-            })
-            .map(|o| o.id)
-            .collect();
-        for id in ids {
-            placing.core.shared_memory.resolve(id);
-        }
-    }
-
-    /// A truthful refusal or uncertain timeout routes locally, but only the
-    /// separate causal hooks above may release a shared lifetime charge.
+    /// A machine refused this entry, its link closed with the offer unsent,
+    /// or it never answered. The refusal stands under the figures the
+    /// machine last announced, and the entry is matched against the other
+    /// machines. What the offer took is given back on the machine's first
+    /// refusal since its last claim under those figures and kept after that
+    /// ([`super::dispatcher::Dispatcher::decline`]), so a closed link, whose
+    /// room goes with it when it detaches, is assigned at most one more
+    /// entry before then. A requeue here would assign the same closed link
+    /// again every time, since admission does not read the link's liveness.
     pub(super) fn dispatcher_declined(&self, entry_id: &str, executor_id: &str) {
         let connections = self.lock_connections();
         let mut placing = self.lock_placing();
@@ -2523,33 +2066,23 @@ impl Fleet {
         self.dispatch(|core, mut admit, now| core.requeue(entry_id, now, &mut admit));
     }
 
-    /// The entries `executor_id`'s link `generation` was asked to hold room
-    /// for ([`Dispatcher::reserved_on_link`]).
-    pub(super) fn reserved_on_link(&self, executor_id: &str, generation: u64) -> Vec<String> {
-        self.lock_placing()
-            .core
-            .reserved_on_link(executor_id, generation)
-    }
-
     /// A machine claimed the entry: it leaves the dispatcher, and room held
     /// for it elsewhere is released.
     pub(super) fn dispatcher_claimed(&self, entry_id: &str, executor_id: &str) {
         let connections = self.lock_connections();
         let mut placing = self.lock_placing();
         placing.pending.remove(entry_id);
-        self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
-            core.claimed(entry_id, executor_id, now, &mut admit)
+        self.dispatch_locked(&connections, &mut placing, |core, _, _| {
+            core.claimed(entry_id, executor_id)
         });
     }
 
     /// The requests waiting for room that may run on `executor_id`, oldest
     /// first, each with the closures of that machine's room that hold it (by
-    /// its own need) and, judged as the dispatcher's walk judges it, whatever
-    /// else keeps it off the machine now. A machine's own queue counts only
-    /// what it has been offered, so this is what waits for it that nothing
-    /// else there shows.
+    /// its own need; none when it waits only for room to free). A machine's
+    /// own queue counts only what it has been offered, so this is what waits
+    /// for it that nothing else there shows.
     pub fn parked_against(&self, executor_id: &str) -> Vec<ParkedRequest> {
-        let now = unix_time_ms();
         let placing = self.lock_placing();
         let waiting: Vec<_> = placing
             .core
@@ -2557,27 +2090,18 @@ impl Fleet {
             .into_iter()
             .map(|(id, since)| {
                 let holds = placing.core.holds_on(&id, executor_id);
-                let kept = kept_off(&placing.core, &id, executor_id, now);
-                (id, since, holds, kept)
+                (id, since, holds)
             })
             .collect();
         drop(placing);
         waiting
             .into_iter()
-            .filter_map(|(id, since, holds, kept)| {
-                let waits_for = kept.map(|kept| match kept {
-                    KeptOff::Short(short) => short,
-                    KeptOff::Behind(better) => format!(
-                        "{}, which it may run on and is kept for",
-                        self.executor_name_for_text(&better)
-                    ),
-                });
+            .filter_map(|(id, since, holds)| {
                 self.queue.with_entry(&id, |entry| ParkedRequest {
                     request_id: entry.request.request_id.clone(),
                     project_id: entry.request.project_id.clone(),
                     since_unix_ms: since,
                     holds,
-                    waits_for,
                 })
             })
             .collect()
@@ -2669,9 +2193,6 @@ impl Fleet {
     /// A machine's link was made. It has no room until it announces; what
     /// each waiting entry needs there is worked out now.
     pub(super) fn dispatcher_attached(&self, executor_id: &str, generation: u64) {
-        crate::operator_requests::republish::signal(
-            crate::operator_requests::republish::FactsInput::Executor(executor_id.to_string()),
-        );
         {
             let connections = self.lock_connections();
             let facts = connections
@@ -2706,9 +2227,6 @@ impl Fleet {
         generation: u64,
         released_offers: &[String],
     ) {
-        crate::operator_requests::republish::signal(
-            crate::operator_requests::republish::FactsInput::Executor(executor_id.to_string()),
-        );
         let connections = self.lock_connections();
         let mut placing = self.lock_placing();
         if placing.core.generation(executor_id) == Some(generation) {
@@ -2762,22 +2280,6 @@ impl Fleet {
         if moved {
             self.spawn_refigure(Some(executor_id.to_string()));
         }
-    }
-
-    /// Shared commitments can free room without changing a candidate's local
-    /// room or its historical fit. Reconsider every sibling under one refreshed
-    /// budget, not only machines the candidate-local admission hook refused.
-    pub(super) fn rewalk_shared_memory_members(&self, members: &[String]) {
-        if members.is_empty() {
-            return;
-        }
-        self.dispatch(|core, mut admit, now| {
-            let mut effects = Effects::default();
-            for member in members {
-                effects.absorb(core.rewalk(member, now, &mut admit));
-            }
-            effects
-        });
     }
 
     /// [`Self::machine_facts_posted`] for every attached machine, after a
@@ -2949,53 +2451,6 @@ pub struct ParkedRequest {
     pub project_id: String,
     pub since_unix_ms: u64,
     pub holds: Vec<cairn_common::executor_protocol::RoomClosure>,
-    /// What keeps it off the machine now, in the words of a placement
-    /// account ("needs ..." completes it): what the room is short of for its
-    /// need, the machine it is kept for, or a refusal that stands. `None`
-    /// when nothing does, which lasts no longer than the dispatch pass that
-    /// offers it.
-    pub waits_for: Option<String>,
-}
-
-/// Why a waiting entry is not offered a machine it may run on.
-enum KeptOff {
-    /// In words: what the room is short of, or what refused it there.
-    Short(String),
-    /// A better machine it is held for ([`Dispatcher::held_off_by`]).
-    Behind(String),
-}
-
-/// What keeps `entry_id` off `executor_id` at `now`, in the order the walk
-/// passes over it: away for now, refused or turned away under the figures the
-/// machine still announces, a room its need does not fit, then a better
-/// machine. `None` when the walk would offer it.
-fn kept_off(core: &Dispatcher, entry_id: &str, executor_id: &str, now: u64) -> Option<KeptOff> {
-    let candidate = core.candidates(entry_id)?.get(executor_id)?;
-    if candidate.away {
-        return Some(KeptOff::Short(
-            "the machine to return from its drain or update".into(),
-        ));
-    }
-    let (_, _, left) = core.room(executor_id)?;
-    if core.refusal_stands(entry_id, executor_id) {
-        return Some(KeptOff::Short(
-            "room the machine has not announced since it refused this request".into(),
-        ));
-    }
-    if core.turned_away_stands(entry_id, executor_id) {
-        return Some(KeptOff::Short(
-            "the runner's last look to pass (a stale link or model residents' room)".into(),
-        ));
-    }
-    if let Some(Err(short)) = core.shortfall(entry_id, executor_id, now) {
-        return Some(KeptOff::Short(describe_room_short(
-            &short,
-            &candidate.need,
-            left,
-        )));
-    }
-    core.held_off_by(entry_id, executor_id, now)
-        .map(|better| KeptOff::Behind(better.to_string()))
 }
 
 /// The closures holding `entry_id` on each machine it may run on, in the
@@ -3036,59 +2491,9 @@ impl Fleet {
         self.lock_placing().after_snapshot = Some(hook);
     }
 
-    /// Act on the dispatcher directly, carrying out nothing it decides.
-    pub(super) fn with_dispatcher_for_test<T>(&self, act: impl FnOnce(&mut Dispatcher) -> T) -> T {
-        act(&mut self.lock_placing().core)
-    }
-
-    /// Run `act` holding `connections` then `placing`, the order every
-    /// placement path takes them, so nothing can hold one while waiting on
-    /// the other and everything that needs either waits behind `act`.
-    pub(super) fn with_placement_held_for_test<T>(&self, act: impl FnOnce() -> T) -> T {
-        let _connections = self.lock_connections();
-        let _placing = self.lock_placing();
-        act()
-    }
-
     /// Make the deadline task panic the next time a deadline fires.
     pub(super) fn panic_at_next_deadline_for_test(&self) {
         self.lock_placing().panic_at_deadline = true;
-    }
-
-    /// Hold `request` waiting, so a posted fact reaches `admit_refused` and
-    /// the facts table rather than only recording the machine's facts.
-    pub(super) fn hold_pending_for_test(&self, request: CellRequest) {
-        let (deliveries, _) = mpsc::unbounded_channel();
-        self.lock_placing().pending.insert(
-            request.request_id.clone(),
-            Pending {
-                restart_dependent: false,
-                restart: None,
-                request: Arc::new(request),
-                plan: None,
-                interactive: false,
-                execution_residency: None,
-                resolved: HashMap::new(),
-                stamp: None,
-                reserve_from_unix_ms: 0,
-                excluded: Vec::new(),
-                deliveries,
-            },
-        );
-    }
-
-    pub(super) fn mark_admit_refused_for_test(&self, executor_id: &str) {
-        self.lock_placing()
-            .admit_refused
-            .insert(executor_id.to_owned());
-    }
-
-    pub(super) fn admit_refused_for_test(&self, executor_id: &str) -> bool {
-        self.lock_placing().admit_refused.contains(executor_id)
-    }
-
-    pub(super) fn placement_facts_recorded_for_test(&self, executor_id: &str) -> bool {
-        self.lock_placing().facts.contains_key(executor_id)
     }
 
     /// The machines the dispatcher holds `entry_id` a candidate on, sorted.
@@ -3105,107 +2510,10 @@ impl Fleet {
 }
 
 #[cfg(test)]
-mod shared_grant_tests {
-    use super::super::dispatcher::shared_room::SharedBudget;
-    use super::*;
-    use std::collections::{BTreeMap, BTreeSet};
-
-    fn charged_retry() -> (Fleet, u64, u64) {
-        let fleet = Fleet::default();
-        let (older, current) = {
-            let mut placing = fleet.lock_placing();
-            let ledger = &mut placing.core.shared_memory;
-            ledger
-                .configure(BTreeMap::from([(
-                    "host".into(),
-                    BTreeSet::from(["a".into(), "b".into()]),
-                )]))
-                .unwrap();
-            ledger.recover("host");
-            ledger.refresh(
-                "host",
-                SharedBudget {
-                    ceiling_bytes: 100,
-                    unmatched_owned_bytes: 0,
-                    valid_until_unix_ms: 1000,
-                },
-            );
-            let older = ledger
-                .charge_offer("entry", "a", 1, 20, 20, false, false, 0)
-                .unwrap()
-                .unwrap();
-            ledger.mark_granted("entry", "a", 1);
-            let current = ledger
-                .charge_offer("entry", "a", 1, 20, 20, false, false, 0)
-                .unwrap()
-                .unwrap();
-            (older, current)
-        };
-        (fleet, older, current)
-    }
-
-    fn ids(fleet: &Fleet) -> Vec<u64> {
-        fleet
-            .lock_placing()
-            .core
-            .shared_memory
-            .obligations()
-            .map(|o| o.id)
-            .collect()
-    }
-
-    #[test]
-    fn cancellation_before_grant_releases_only_the_current_exact_token() {
-        let (fleet, older, current) = charged_retry();
-        let pending = PendingSharedGrant::new(&fleet, Some(current));
-        drop(pending); // same Drop path as cancellation or future abort
-        assert_eq!(ids(&fleet), [older]);
-    }
-
-    #[test]
-    fn rejected_send_releases_current_but_queued_grant_retains_debt() {
-        for reject in [true, false] {
-            let (fleet, older, current) = charged_retry();
-            let (sender, receiver) = mpsc::unbounded_channel::<()>();
-            let receiver = (!reject).then_some(receiver);
-            let mut pending = PendingSharedGrant::new(&fleet, Some(current));
-            let sent = sender.send(()).is_ok();
-            assert_eq!(sent, !reject);
-            if sent {
-                pending.delivered();
-            }
-            drop(pending);
-            assert_eq!(
-                ids(&fleet),
-                if reject {
-                    vec![older]
-                } else {
-                    vec![older, current]
-                }
-            );
-            drop(receiver);
-        }
-    }
-
-    #[test]
-    fn requeued_designated_headroom_charge_is_not_released_by_grant_guard() {
-        let (fleet, older, current) = charged_retry();
-        fleet
-            .lock_placing()
-            .core
-            .shared_memory
-            .set_headroom(current, true);
-        drop(PendingSharedGrant::new(&fleet, Some(current)));
-        assert_eq!(ids(&fleet), [older, current]);
-    }
-}
-
-#[cfg(test)]
 mod room_short_tests {
     use super::describe_room_short;
     use cairn_common::executor_protocol::{
-        fits, Allowance, AloneHold, AloneReason, AloneRoom, AnnouncedRoom, CompileSlots,
-        MemoryRoom, Need, RoomShort,
+        fits, Allowance, AnnouncedRoom, CompileSlots, MemoryRoom, Need, RoomShort,
     };
     use cairn_common::pipe_health::PipeFloorWork;
 
@@ -3249,7 +2557,6 @@ mod room_short_tests {
             charged_cores: 8,
             disk_bytes: 0,
             compile: true,
-            unclassified: false,
             interactive: false,
             work: PipeFloorWork::Process,
             needs_build_volume: false,
@@ -3290,243 +2597,5 @@ mod room_short_tests {
         room.test_cores = 3;
         // Of 12 committed, 3 are test phases a compile does not pay for.
         assert_eq!(describe(&room, &compile()), "8 unit(s), 5 of 14 free");
-    }
-
-    #[test]
-    fn a_lane_running_alone_is_named_not_a_memory_shortfall() {
-        let mut room = room();
-        room.alone = Some(AloneRoom {
-            hold: AloneHold {
-                request_id: "ab9af0a3".into(),
-                reason: AloneReason::CommandSetsJobs,
-            },
-            charge_bytes: 0,
-        });
-        let need = compile();
-        let short = fits(&room, &need).unwrap_err();
-        assert!(matches!(short, RoomShort::Memory(_)));
-        let words = describe_room_short(&short, &need, &room);
-        assert_eq!(
-            words,
-            "its alone hold to clear (request ab9af0a3 runs alone: it sets its own build jobs, \
-             which nothing priced; compile-class work waits until it ends)"
-        );
-        assert!(!words.contains("of memory"));
-    }
-}
-
-#[cfg(test)]
-mod parked_tests {
-    use super::*;
-    use crate::fleet::dispatcher::{Candidate, Dispatcher, Waiting};
-    use crate::fleet::residency_routes::{admission_kind, pipe_floor_work};
-    use cairn_common::executor_protocol::{
-        Allowance, AloneHold, AloneReason, AloneRoom, CellCommandClass, ExecutorSelector,
-        MemoryRoom, OwnerDeathPolicy, ResidencyAcquireRequest, ResidencyFootprint, ResidencyHolder,
-        ResourceReservation,
-    };
-    use cairn_common::pipe_health::PipeFloorWork;
-    use cairn_common::wire_vocabulary::{CellAdmissionKind, CellPriority};
-
-    const GIB: u64 = 1 << 30;
-    const MIB: u64 = 1 << 20;
-    const NOW: u64 = 1_000;
-    const SLOTS: CompileSlots = CompileSlots { slots: 4, width: 8 };
-
-    /// bbs as its page read at 13:01Z: 3 of 4 compile slots and 22 of 32
-    /// units free, 11.6 GiB of memory free, and one cargoTest lane that runs
-    /// alone.
-    fn bbs() -> AnnouncedRoom {
-        AnnouncedRoom {
-            standing: Default::default(),
-            slots: SLOTS,
-            compiling: 1,
-            test_cores: 0,
-            cores: Allowance {
-                limit: 32,
-                committed: 10,
-            },
-            memory: Some(MemoryRoom {
-                available_bytes: 31 * GIB,
-                owed_bytes: 19 * GIB,
-                total_bytes: 62 * GIB,
-            }),
-            memory_budget: None,
-            disk: None,
-            disk_budget: None,
-            reclaimable_memory_bytes: 0,
-            alone: Some(AloneRoom {
-                hold: AloneHold {
-                    request_id: "slot-872".into(),
-                    reason: AloneReason::CommandSetsJobs,
-                },
-                charge_bytes: 31 * GIB,
-            }),
-            provisioning: Vec::new(),
-            holds: Vec::new(),
-            closures: Vec::new(),
-        }
-    }
-
-    /// An agent's job environment, acquired for a terminal named onto bbs.
-    fn acquisition() -> CellRequest {
-        crate::fleet::residency_placement_request_for_test(&ResidencyAcquireRequest {
-            holder: ResidencyHolder::Job {
-                job_id: "a00cc6c2".into(),
-            },
-            repository: RepositoryLocator::ManagedObjects {
-                project_id: "p".into(),
-                repository_id: "p".into(),
-                object_format: cairn_common::executor_protocol::GitObjectFormat::Sha1,
-            },
-            executor: Some(ExecutorSelector {
-                name: Some("bbs".into()),
-                ..ExecutorSelector::default()
-            }),
-            owner_ref: None,
-            selector: None,
-            initial_base_commit: "abc".into(),
-            footprint: ResidencyFootprint {
-                memory_bytes: 64 * MIB,
-                disk_growth_bytes: GIB,
-            },
-            death_policy: OwnerDeathPolicy {
-                heartbeat_timeout_ms: 30_000,
-                reclaim_grace_ms: 30_000,
-            },
-            priority: CellPriority::AgentInteractive,
-            wait_horizon_unix_ms: NOW + 600_000,
-            waiting_since_unix_ms: NOW,
-        })
-    }
-
-    fn need_of(request: &CellRequest, kind: CellAdmissionKind) -> Need {
-        Need::of(
-            &request.resource_reservation,
-            request.command_class,
-            kind,
-            true,
-            pipe_floor_work(request),
-            false,
-            None,
-            SLOTS,
-        )
-    }
-
-    fn waiting(entry_id: &str, need: Need, priority: CellPriority, sequence: u64) -> Waiting {
-        Waiting {
-            entry_id: entry_id.into(),
-            seat: Seat::Ordinary,
-            priority,
-            queued_at_unix_ms: NOW,
-            sequence,
-            horizon_unix_ms: NOW + 600_000,
-            reserve_from_unix_ms: NOW + 600_000,
-            candidates: [(
-                "bbs".to_string(),
-                Candidate {
-                    need,
-                    warm: false,
-                    preference: Default::default(),
-                    key: Default::default(),
-                    away: false,
-                },
-            )]
-            .into(),
-            may_spill: false,
-        }
-    }
-
-    fn offered(effects: &Effects) -> Vec<&str> {
-        effects
-            .assigned
-            .iter()
-            .map(|assignment| assignment.entry_id.as_str())
-            .collect()
-    }
-
-    /// bbs, 12-07 (cairn/8549): a terminal's job acquisition named onto bbs,
-    /// asking no units and 64 MiB, was never offered for its whole horizon
-    /// while other work placed there, and bbs's page said no closure held
-    /// it. It was judged an unclassified command, which waits for a lane
-    /// running alone (cairn/8490), with a floor of that lane's 31 GiB charge.
-    /// An acquisition runs no command: it is offered at once. An executor
-    /// older than the rule still holds it, and both the parked list and the
-    /// horizon's record then name the lone lane, not "nothing" or a memory
-    /// inequality.
-    #[test]
-    fn a_job_acquisition_named_onto_a_machine_is_offered_beside_a_lane_running_alone() {
-        let mut yes = |_: &str, _: &str| true;
-        let mut d = Dispatcher::default();
-        d.attach("bbs", 1);
-        d.set_room("bbs", 1, 1, bbs(), NOW, &mut yes);
-
-        let other = Need::of(
-            &ResourceReservation {
-                concurrency_units: 1,
-                memory_bytes: GIB,
-                ..ResourceReservation::default()
-            },
-            CellCommandClass::Vitest,
-            CellAdmissionKind::Command,
-            false,
-            PipeFloorWork::Process,
-            false,
-            None,
-            SLOTS,
-        );
-        let placed = d.enqueue(
-            waiting("other", other, CellPriority::ReviewCheck, 0),
-            NOW,
-            &mut yes,
-        );
-        assert_eq!(offered(&placed), ["other"], "other work keeps placing");
-
-        let request = acquisition();
-        assert_eq!(request.resource_reservation.concurrency_units, 0);
-        assert_eq!(
-            request.executor.as_ref().and_then(|s| s.name.as_deref()),
-            Some("bbs")
-        );
-
-        // As an executor older than the rule judges it: an unclassified
-        // command, held behind the lone lane.
-        let unclassified = need_of(&request, CellAdmissionKind::Command);
-        assert!(unclassified.unclassified);
-        let held = d.enqueue(
-            waiting(
-                "older",
-                unclassified.clone(),
-                CellPriority::AgentInteractive,
-                1,
-            ),
-            NOW,
-            &mut yes,
-        );
-        assert!(offered(&held).is_empty());
-        match kept_off(&d, "older", "bbs", NOW) {
-            Some(KeptOff::Short(words)) => {
-                assert!(words.starts_with("its alone hold to clear"), "{words}")
-            }
-            _ => panic!("the parked list must name what holds it"),
-        }
-        let Some(Err(short)) = d.shortfall("older", "bbs", NOW) else {
-            panic!("the lone lane holds it");
-        };
-        assert_eq!(
-            room_short_reason(&short, &unclassified),
-            None,
-            "no memory inequality is recorded for a hold"
-        );
-
-        let need = need_of(&request, admission_kind(&request));
-        assert!(!need.unclassified, "an acquisition runs no command");
-        let joined = d.enqueue(
-            waiting("acquire", need, CellPriority::AgentInteractive, 2),
-            NOW,
-            &mut yes,
-        );
-        assert_eq!(offered(&joined), ["acquire"], "offered at once");
-        assert!(d.stranded(NOW).is_empty());
     }
 }

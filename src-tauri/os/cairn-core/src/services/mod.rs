@@ -21,7 +21,6 @@ mod clock;
 mod emitter;
 mod fs;
 mod git;
-pub mod host_network;
 mod http;
 mod process;
 mod pty;
@@ -37,10 +36,7 @@ pub use fs::{
     GUARDED_TREE_MAX_TOTAL_BYTES,
 };
 pub use git::{GitClient, GitOutput, RealGitClient};
-pub use http::{
-    transport_kind, HttpClient, HttpConfig, HttpError, HttpMethod, HttpResponse, RealHttpClient,
-    RedirectTarget, TransportKind,
-};
+pub use http::{HttpClient, HttpConfig, HttpMethod, HttpResponse, RealHttpClient, RedirectTarget};
 pub use process::{
     ChildProcess, CommandOutput, KillOnDrop, ProcessSpawner, RealChildProcess, RealProcessSpawner,
     SpawnConfig,

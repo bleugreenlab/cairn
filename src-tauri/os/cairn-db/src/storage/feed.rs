@@ -390,7 +390,6 @@ mod tests {
             None,
             VerificationStrength::new("strong").unwrap(),
             900,
-            vec![cairn_common::identity::ProofAlgorithm::Ed25519],
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(

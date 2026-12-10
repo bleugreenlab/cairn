@@ -48,11 +48,11 @@ const FILE_CHECK_REQUEST: MutationSpec = MutationSpec {
     required: &[],
     optional: &[
         KeySpec::new("suite", KeyType::Str, "one configured suite"),
-        KeySpec::new("suites", KeyType::Array(&KeyType::Str), "several configured suites, one request each"),
+        KeySpec::new("suites", KeyType::Array, "several configured suites, one request each"),
         KeySpec::new(
             "revision",
             KeyType::Str,
-            "a branch name, commit id or node URI; omitted: this node's own head (required from a thread, which has none). A managed branch or node behind its base is judged carried onto it, which moves that branch's head and tells its owner; a commit id is judged exactly as that commit and never moves a branch",
+            "a branch name, commit id or node URI; omitted: this node's own head (required from a thread, which has none)",
         ),
         KeySpec::new(
             "executor",
@@ -69,13 +69,8 @@ const FILE_CHECK_REQUEST: MutationSpec = MutationSpec {
             KeyType::Bool,
             "run afresh even when a reusable verdict is recorded",
         ),
-        KeySpec::new(
-            "selection",
-            KeyType::Str,
-            "related (default) | full: on a branch revision the default runs the change's related selection, as its review lane does; full runs the whole suite. A revision its target already contains (main's) always runs the whole suite",
-        ),
     ],
-    label: "file a check request (nothing is placed for you but the check; end your turn and its outcome wakes you when it settles, or stay in the turn with run waitFor on the request URI it returns)",
+    label: "file a check request (nothing is placed for you but the check; wait with run waitFor on the request URI it returns)",
     example: "write({changes:[{target:\"cairn:~/checks\",mode:\"append\",payload:{suite:\"rust-lint\",revision:\"main\"}}]})",
 };
 
@@ -84,7 +79,7 @@ pub(crate) const NODE_CHECKS_CONTRACT: ResourceContract =
         kind: ResourceKind::NodeChecks,
         uri_template: "cairn://p/{project}/{number}/{exec}/{node}/checks",
         name: "Node checks",
-        description: "Project check results for a node job — running: live log tail; done: cached pass/fail verdicts — and the check requests it filed (Requested). Append files a check request. Its outcome wakes the filer when it settles, so ending the turn needs no call; to stay in the turn instead, wait for one with run waitFor kind:\"checks\" ref:<request URI>, or for all of this node's open requests with ref:\"cairn:~/checks/requests\" on:\"settled\"",
+        description: "Project check results for a node job — running: live log tail; done: cached pass/fail verdicts — and the check requests it filed (Requested). Append files a check request; wait for one with run waitFor kind:\"checks\" ref:<request URI>, or for all of this node's open requests with ref:\"cairn:~/checks/requests\" on:\"settled\"",
         read_projections: NO_PROJECTIONS,
         related: NO_RELATED,
         cross_actions: NO_CROSS_ACTIONS,
@@ -165,7 +160,7 @@ pub(crate) const NODE_WAKES_CONTRACT: ResourceContract =
             MutationSpec {
                 mode: ChangeMode::Append,
                 required: &[],
-                optional: &[KeySpec::new("subscribe", KeyType::Object, "source filter; kind:\"terminal\" resumes the node when a terminal exits, kind:\"checks\" when a node's project check lanes settle (ref defaults to your own node) or, with ref:<check request URI>, when that request settles (its filer is woken without subscribing), kind:\"posts\" when a post your home may see is published (no ref), kind:\"rebuild\" with contains:<40-hex commit | issue URI> once when the runner boots with a build whose source commit contains it (fires at once if the current boot already does)"), KeySpec::new("schedule", KeyType::Object, "thread-only anchored recurrence with every and reason"), KeySpec::new("condition", KeyType::Object, "thread-only standing SQL predicate over cairn:~/db (sql, reason, optional once); evaluated after every committed write and fires when it starts returning rows"), KeySpec::new("measure", KeyType::Object, "thread-only one-shot measurement for a question that is not a single number (when a capability's effect is one number, file a success criterion on its issue instead: success:[{metric, comparison, threshold, within}]): {in:\"14d\" | at:RFC3339, sql, source:\"cairn://db\" (default) | \"cairn:@/search\", reason, issue?}; the SQL is validated when filed (one naming a table or column its merged issue adds, before the running build contains it, is accepted pending and validated at the first boot that does), run at the due time as your own read, and delivered to you with its rows or error (and as a comment on issue), e.g. {measure:{in:\"14d\",sql:\"SELECT count(*) FROM tool_invocations WHERE ts > unixepoch('now','-14 days')\",source:\"cairn://db\",reason:\"adoption after cairn/8244\",issue:\"cairn://p/cairn/8244\"}}; cancel with delete {unsubscribe:{kind:\"measure\",ref:ID}}"), KeySpec::new("mute", KeyType::Object, "source filter"), KeySpec::new("until", KeyType::Object, "source filter that lifts the mute")],
+                optional: &[KeySpec::new("subscribe", KeyType::Object, "source filter; kind:\"terminal\" resumes the node when a terminal exits, kind:\"checks\" when a node's project check lanes settle (ref defaults to your own node), kind:\"posts\" when a post your home may see is published (no ref), kind:\"rebuild\" with contains:<40-hex commit | issue URI> once when the runner boots with a build whose source commit contains it (fires at once if the current boot already does)"), KeySpec::new("schedule", KeyType::Object, "thread-only anchored recurrence with every and reason"), KeySpec::new("condition", KeyType::Object, "thread-only standing SQL predicate over cairn:~/db (sql, reason, optional once); evaluated after every committed write and fires when it starts returning rows"), KeySpec::new("measure", KeyType::Object, "thread-only one-shot measurement, the way to schedule an adoption check on a change: {in:\"14d\" | at:RFC3339, sql, source:\"cairn://db\" (default) | \"cairn:@/search\", reason, issue?}; the SQL is validated when filed, run at the due time as your own read, and delivered to you with its rows or error (and as a comment on issue), e.g. {measure:{in:\"14d\",sql:\"SELECT count(*) FROM tool_invocations WHERE ts > unixepoch('now','-14 days')\",source:\"cairn://db\",reason:\"adoption after cairn/8244\",issue:\"cairn://p/cairn/8244\"}}; cancel with delete {unsubscribe:{kind:\"measure\",ref:ID}}"), KeySpec::new("mute", KeyType::Object, "source filter"), KeySpec::new("until", KeyType::Object, "source filter that lifts the mute")],
                 label: "subscribe, schedule, arm a condition, schedule a measurement, or mute wakes",
                 example: "write({changes:[{target:\"cairn:~/wakes\",mode:\"append\",payload:{subscribe:{kind:\"terminal\",ref:\"cairn:~/terminal/<slug>\",on:\"exit\"}}}]})",
             },
@@ -191,14 +186,10 @@ pub(crate) const NODE_TASKS_CONTRACT: ResourceContract =
         kind: ResourceKind::NodeTasks,
         uri_template: "cairn://p/{project}/{number}/{exec}/{node}/tasks",
         name: "Node tasks",
-        description: "Delegated sub-agent tasks owned by a node job, or by a sub-agent task at .../task/{task}/tasks (read; spawn via change append; stop one you spawned with a patch {action:\"stop\"} on its own task address)",
+        description: "Delegated sub-agent tasks owned by a node job, or by a sub-agent task at .../task/{task}/tasks (read; spawn via change append)",
         read_projections: NO_PROJECTIONS,
         related: NO_RELATED,
-        cross_actions: &[CrossActionSpec {
-            kind: ResourceKind::Task,
-            mode: ChangeMode::Patch,
-            label: "stop a task you spawned (on its task address)",
-        }],
+        cross_actions: NO_CROSS_ACTIONS,
         mutations: &[MutationSpec {
             mode: ChangeMode::Append,
             required: &[SUBAGENT_TYPE, TASK_DESCRIPTION],
@@ -206,7 +197,7 @@ pub(crate) const NODE_TASKS_CONTRACT: ResourceContract =
                 KeySpec::new("prompt", KeyType::Str, ""),
                 KeySpec::new(
                     "models",
-                    KeyType::Array(&KeyType::Str),
+                    KeyType::Array,
                     "the allotment the task selects its model within, replacing its agent's: pool ids and provider/model pairs, e.g. [lg] or [claude/opus]; defaults to the agent's",
                 ),
                 KeySpec::new(
@@ -256,7 +247,7 @@ pub(crate) const NODE_CALLS_CONTRACT: ResourceContract = ResourceContract {
             ),
             KeySpec::new(
                 "models",
-                KeyType::Array(&KeyType::Str),
+                KeyType::Array,
                 "the allotment the call selects its model within, replacing its agent's: pool ids and provider/model pairs, e.g. [sm] or [claude/haiku]; defaults to the agent's",
             ),
             KeySpec::new("label", KeyType::Str, "durable workflow tag"),
@@ -314,13 +305,8 @@ pub(crate) const NODE_QUESTIONS_CONTRACT: ResourceContract =
                 ),
                 KeySpec::new(
                     "moot_when",
-                    KeyType::Array(&KeyType::Object),
-                    "gate clauses in the after: vocabulary (AND), criterion included; when all come true the question closes itself as moot and you are told, e.g. [{fact:\"pr_state\",issue:\"cairn://p/PROJECT/N\",state:\"merged\"}]",
-                ),
-                KeySpec::new(
-                    "source",
-                    KeyType::Str,
-                    "a parent thread forwarding a child thread's question to the operator: that question's canonical URI. Refused while another forward of it is open. An answer here reaches you and leaves the child's question open for you to answer in your own words; if the child's question is answered directly first, this one closes as moot and you are told",
+                    KeyType::Array,
+                    "gate clauses in the after: vocabulary (AND); when all come true the question closes itself as moot and you are told, e.g. [{fact:\"pr_state\",issue:\"cairn://p/PROJECT/N\",state:\"merged\"}]",
                 ),
             ],
             label: "ask question",

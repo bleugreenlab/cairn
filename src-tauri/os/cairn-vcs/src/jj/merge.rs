@@ -262,10 +262,7 @@ pub struct SquashReport {
 pub enum SquashError {
     CoordinatesChanged,
     TimedOut,
-    EvidenceLimit {
-        domain: super::EvidenceDomain,
-        limit: usize,
-    },
+    EvidenceLimit { limit: usize },
     Repository(String),
 }
 
@@ -276,9 +273,9 @@ impl std::fmt::Display for SquashError {
                 f.write_str("squash source or base moved; prepare the landing again")
             }
             Self::TimedOut => f.write_str("squash timed out: operation budget exhausted"),
-            Self::EvidenceLimit { domain, limit } => write!(
+            Self::EvidenceLimit { limit } => write!(
                 f,
-                "{domain} exceeds the {limit}-entry bound; create a new branch from the current base while preserving its own changes"
+                "squash requires more than {limit} exact predecessor receipts; rebuild the branch from its current base while preserving its own changes"
             ),
             Self::Repository(error) => f.write_str(error),
         }
@@ -291,9 +288,7 @@ impl From<super::AdvanceComputeError> for SquashError {
         match error {
             super::AdvanceComputeError::CoordinatesChanged => Self::CoordinatesChanged,
             super::AdvanceComputeError::TimedOut => Self::TimedOut,
-            super::AdvanceComputeError::EvidenceLimit { domain, limit } => {
-                Self::EvidenceLimit { domain, limit }
-            }
+            super::AdvanceComputeError::EvidenceLimit { limit } => Self::EvidenceLimit { limit },
             other => Self::Repository(other.to_string()),
         }
     }

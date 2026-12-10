@@ -1553,7 +1553,6 @@ mod tests {
             verdict_platforms: Vec::new(),
             avoided_executor_ids: Vec::new(),
             project_requirements: Default::default(),
-            sealed_workspace_check: None,
             command_resource_identity: None,
             resource_reservation: Default::default(),
             learned_estimate: None,
@@ -1561,7 +1560,6 @@ mod tests {
             home_affinity: None,
             publication: None,
             required_peer_features: Vec::new(),
-            fenced_spawn: false,
         };
         state.authorize_request(&request, "executor", 1);
         assert!(state.authorizes(&coordinate(1), &request.base_commit));

@@ -351,54 +351,6 @@ async fn catchup_with_operator_messages_keeps_digest_and_adds_line() {
     assert!(operator < line, "{rendered}");
 }
 
-/// After the operator replaced a message, catch-up names the corrected text in
-/// the original's place and quotes nothing the replaced exchange produced, not
-/// even a row its run wrote after the replacement was recorded.
-#[tokio::test]
-async fn catchup_after_a_replacement_reports_the_correction_not_the_abandoned_exchange() {
-    let (runtime, db) = fixture("delivery-catchup-replaced.db").await;
-    said(&db, "t1", 1, 100, "already read").await;
-    queued(&db, "CANARY_TYPO request", 150).await;
-    said(&db, "t2", 2, 200, "CANARY_ABANDONED answer").await;
-    db.execute_script(format!(
-        "INSERT INTO runs(id,project_id,job_id,issue_id,created_at,updated_at)
-           VALUES('run-2','p','child-job','issue-1',300,300);
-         INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,created_at,updated_at)
-           VALUES('t3','sess-2','run-2','child-job',1,'completed',300,300);
-         INSERT INTO events(id,run_id,sequence,timestamp,event_type,data,turn_id,created_at)
-           VALUES('fix','run-2',1,300,'user','{fix}','t3',300);
-         INSERT INTO operator_deliveries(id,job_id,source_payload,author_provenance,event_id,
-             item_ordinal,run_id,delivery_order,current_revision,created_at)
-           VALUES('fix-delivery','child-job','{{\"text\":\"CORRECTED request\"}}','{{}}','fix',
-             0,'run-2',2,1,300);
-         INSERT INTO message_replacements(id,job_id,idempotency_key,request_payload,
-             expected_history_revision,send_generation,target_delivery_id,target_revision,
-             captured_turn_id,old_session_id,replacement_payload,cut_event_id,cut_item_ordinal,
-             abandoned_event_ids,continuation,stage,new_session_id,new_turn_id,
-             replacement_event_id,installed_revision,new_run_id,created_at)
-           VALUES('op','child-job','k','{{}}',0,1,'q-150',0,'t2','sess','{{}}','t2-text',0,
-             '[\"t2-text\"]','{{}}','installed','sess-2','t3','fix',1,'run-2',300);",
-        fix = user_text("CORRECTED request").replace('\'', "''"),
-    ))
-    .await
-    .unwrap();
-    // A late row of the abandoned run, absent from the recorded suffix.
-    db.execute(
-        "INSERT INTO events(id,run_id,sequence,timestamp,event_type,data,turn_id,created_at)
-         VALUES('t2-late','run-1',299,310,'assistant',?1,'t2',310)",
-        params![assistant_text("CANARY_LATE answer")],
-    )
-    .await
-    .unwrap();
-
-    let (_, rendered) = catchup(&runtime, 1).await;
-
-    assert!(rendered.contains("CORRECTED request"), "{rendered}");
-    for canary in ["CANARY_TYPO", "CANARY_ABANDONED", "CANARY_LATE"] {
-        assert!(!rendered.contains(canary), "{canary}: {rendered}");
-    }
-}
-
 #[tokio::test]
 async fn catchup_question_answers_are_never_operator_words() {
     let (runtime, db) = fixture("delivery-catchup-answer-authorship.db").await;
@@ -613,10 +565,7 @@ async fn catchup_statements_stay_on_their_indexes() {
         assert!(plan.contains(index), "{label} must use {index}:\n{plan}");
         assert!(!plan.contains("SCAN"), "{label} scans:\n{plan}");
         if label != "turn fallback" {
-            assert!(
-                !cairn_db::storage::plan_has_sort(&plan),
-                "{label} sorts:\n{plan}"
-            );
+            assert!(!plan.contains("SORTER"), "{label} sorts:\n{plan}");
         }
         if label == "job chat turns" || label == "window turns" {
             assert!(

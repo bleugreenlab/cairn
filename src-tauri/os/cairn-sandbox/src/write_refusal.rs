@@ -1,8 +1,7 @@
 //! Why a confined process could not write where it tried, said where it fails.
 //!
 //! A fenced spawn may write only its checkout, its scratch and temp
-//! directories, the toolchain caches, the executor's tool cache, the exact macOS
-//! account Metal cache (process-only, not a direct-write authorization), and the grants
+//! directories, the toolchain caches, the executor's tool cache, and the grants
 //! it carries (see [`crate::default_writable_extra`]). A tool that keeps state
 //! anywhere else fails with its own `Permission denied`, which reads as a
 //! file-mode problem. The specimen was `cargo install --root
@@ -47,7 +46,7 @@ pub fn out_of_bounds_write_note(
     output: &str,
     recovered: Option<&Path>,
 ) -> Option<String> {
-    if crate::profile_refusal(confinement, exit_code, output).is_some() {
+    if crate::setuid_refusal_note(confinement, exit_code, output).is_some() {
         return None;
     }
     exit_code.filter(|code| *code != 0)?;
@@ -304,7 +303,7 @@ mod tests {
         let confinement = fenced(worktree.path());
         let output = "/bin/sh: /bin/ps: Operation not permitted";
         assert!(permissions_allow_write(&recovered));
-        assert!(crate::profile_refusal(&confinement, Some(1), output).is_some());
+        assert!(crate::setuid_refusal_note(&confinement, Some(1), output).is_some());
         assert_eq!(
             out_of_bounds_write_note(&confinement, Some(1), output, Some(&recovered)),
             None

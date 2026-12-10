@@ -690,6 +690,7 @@ pub(super) struct RunInsert {
 }
 
 pub(super) async fn insert_run(db: Arc<LocalDb>, input: RunInsert) -> Result<i64, String> {
+    let job_id = input.job_id.clone();
     let existing_active = db
         .write(|conn| {
             let input = RunInsert {
@@ -727,45 +728,36 @@ pub(super) async fn insert_run(db: Arc<LocalDb>, input: RunInsert) -> Result<i64
                     0
                 };
 
-                insert_run_conn(conn, &input).await?;
+                conn.execute(
+                    "INSERT INTO runs(
+                    id, issue_id, project_id, job_id, chat_id, status, session_id,
+                    error_message, started_at, exited_at, created_at, updated_at,
+                    exit_reason, start_mode
+                )
+                VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL, ?7, NULL, ?8, ?9, NULL, ?10)",
+                    params![
+                        input.run_id.as_str(),
+                        input.issue_id.as_deref(),
+                        input.project_id.as_deref(),
+                        input.job_id.as_deref(),
+                        input.status.as_str(),
+                        input.session_id.as_deref(),
+                        input.started_at,
+                        input.created_at,
+                        input.updated_at,
+                        input.start_mode.as_deref(),
+                    ],
+                )
+                .await?;
                 Ok(existing_active)
             })
         })
         .await
         .map_err(|e| db_error("Failed to create run", e))?;
-    Ok(existing_active)
-}
-
-/// The run row itself, for a caller already holding a write transaction.
-pub(super) async fn insert_run_conn(
-    conn: &crate::storage::TrackedConnection,
-    input: &RunInsert,
-) -> DbResult<()> {
-    conn.execute(
-        "INSERT INTO runs(
-            id, issue_id, project_id, job_id, chat_id, status, session_id,
-            error_message, started_at, exited_at, created_at, updated_at,
-            exit_reason, start_mode
-        )
-        VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL, ?7, NULL, ?8, ?9, NULL, ?10)",
-        params![
-            input.run_id.as_str(),
-            input.issue_id.as_deref(),
-            input.project_id.as_deref(),
-            input.job_id.as_deref(),
-            input.status.as_str(),
-            input.session_id.as_deref(),
-            input.started_at,
-            input.created_at,
-            input.updated_at,
-            input.start_mode.as_deref(),
-        ],
-    )
-    .await?;
-    if let Some(job_id) = input.job_id.as_deref() {
-        crate::execution::resolution_cleanups::note_acquisition_conn(conn, job_id).await?;
+    if let Some(job_id) = job_id.as_deref() {
+        crate::execution::resolution_cleanups::note_acquisition_logged(&db, job_id).await;
     }
-    Ok(())
+    Ok(existing_active)
 }
 
 pub(super) async fn load_run(
@@ -1012,6 +1004,7 @@ pub(crate) async fn insert_child_with_agent_snapshot(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     input: ChildInsert,
+    project_path: Option<&Path>,
 ) -> Result<Option<String>, String> {
     let Some(execution_id) = input.execution_id.clone() else {
         // No execution to add to: the host this creates is seeded with the
@@ -1019,14 +1012,15 @@ pub(crate) async fn insert_child_with_agent_snapshot(
         let job_id = input.job_id.clone();
         insert_child_job_session_run(db.clone(), input).await?;
         let job = load_job(db, job_id, "Child job not found").await?;
-        return ensure_host_agent_snapshot(orch, &job, SnapshotFreshness::Frozen).await;
+        return ensure_host_agent_snapshot(orch, &job, project_path, SnapshotFreshness::Frozen)
+            .await;
     };
     ensure_execution_agent_snapshot(
         orch,
         &execution_id,
         &input.agent_config_id,
         input.model.as_deref(),
-        &input.project_id,
+        project_path,
         SnapshotFreshness::Frozen,
     )
     .await
@@ -1577,7 +1571,7 @@ mod child_agent_snapshot_tests {
         let builder = load_job(fx.db.clone(), "b".into(), "builder")
             .await
             .unwrap();
-        ensure_host_agent_snapshot(&fx.orch, &builder, SnapshotFreshness::Frozen)
+        ensure_host_agent_snapshot(&fx.orch, &builder, None, SnapshotFreshness::Frozen)
             .await
             .unwrap();
     }
@@ -1599,7 +1593,7 @@ mod child_agent_snapshot_tests {
         let thread = load_job(fx.db.clone(), "ts".into(), "thread")
             .await
             .unwrap();
-        ensure_host_agent_snapshot(&fx.orch, &thread, SnapshotFreshness::for_job(&thread))
+        ensure_host_agent_snapshot(&fx.orch, &thread, None, SnapshotFreshness::for_job(&thread))
             .await
             .unwrap()
             .expect("a thread host")
@@ -1771,6 +1765,7 @@ mod child_agent_snapshot_tests {
             &fx.orch,
             fx.db.clone(),
             child("c", "b", Some("e"), Some("i"), Some(BRANCH), "rescuer"),
+            None,
         )
         .await
         .unwrap();
@@ -1801,6 +1796,7 @@ mod child_agent_snapshot_tests {
             &fx.orch,
             fx.db.clone(),
             child("c", "ts", Some(&host), None, None, "auditor"),
+            None,
         )
         .await
         .unwrap();
@@ -1832,6 +1828,7 @@ mod child_agent_snapshot_tests {
             &fx.orch,
             fx.db.clone(),
             child("c", "b", Some("e"), Some("i"), Some(BRANCH), "ghost"),
+            None,
         )
         .await
         .expect_err("an agent with no definition has nothing to snapshot");
@@ -1918,77 +1915,6 @@ mod archived_clock_tests {
         assert!(
             archived[1].1.is_some(),
             "the archived run's newest event stands in for its request"
-        );
-    }
-}
-
-#[cfg(test)]
-mod run_acquisition_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_run_and_its_resolved_owner_note_share_the_transaction() {
-        let db = crate::storage::migrated_test_db("run-acquisition-transaction").await;
-        db.execute_script(
-            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
-               VALUES('p','w','P','p','',1,1);
-             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
-               VALUES('i','p',1,'I','merged',1,1);
-             INSERT INTO jobs(id,project_id,issue_id,status,created_at,updated_at)
-               VALUES('j','p','i','complete',1,1);
-             CREATE TRIGGER refuse_acquisition_note BEFORE INSERT ON resolution_cleanups
-               BEGIN SELECT RAISE(ABORT, 'acquisition note refused'); END;",
-        )
-        .await
-        .unwrap();
-        let insert = || RunInsert {
-            run_id: "r".into(),
-            issue_id: Some("i".into()),
-            project_id: Some("p".into()),
-            job_id: Some("j".into()),
-            status: RunStatus::Starting.to_string(),
-            session_id: None,
-            started_at: None,
-            created_at: 1,
-            updated_at: 1,
-            start_mode: None,
-            warn_existing_active: false,
-        };
-        let failed = db
-            .write(|conn| {
-                let input = insert();
-                Box::pin(async move { insert_run_conn(conn, &input).await })
-            })
-            .await;
-        assert!(failed.is_err(), "the acquisition note is required");
-        assert_eq!(
-            db.query_opt("SELECT id FROM runs WHERE id='r'", (), |row| row.text(0))
-                .await
-                .unwrap(),
-            None,
-            "a failed note rolls back the run"
-        );
-        db.execute_script("DROP TRIGGER refuse_acquisition_note;")
-            .await
-            .unwrap();
-        db.write(|conn| {
-            let input = insert();
-            Box::pin(async move { insert_run_conn(conn, &input).await })
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            db.query_opt(
-                "SELECT r.id FROM runs r JOIN resolution_cleanups c
-                   ON c.kind='issue' AND c.subject_id=r.issue_id WHERE r.id='r'",
-                (),
-                |row| row.text(0),
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some("r")
         );
     }
 }

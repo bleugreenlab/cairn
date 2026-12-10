@@ -1,7 +1,6 @@
 mod blocking;
 pub mod camps;
 pub mod check_passes;
-pub mod check_transports;
 mod commit_watch;
 mod context_tokens;
 mod error;
@@ -31,27 +30,17 @@ pub mod checkpoint_probe;
 pub mod address_numbers;
 pub mod authority;
 pub mod content_store;
-pub mod criteria;
 pub mod events;
 pub mod history_pack;
-pub mod host_network;
-pub mod message_replacements;
-pub mod metrics;
 pub mod migration_files;
 pub mod pipe_floor;
 pub mod plan_audit;
 pub mod publications;
 pub mod quarantine;
-pub mod queue_evidence;
 pub mod rebuilds;
 pub mod render;
 pub mod requests;
 pub mod route_feedback;
-pub mod secret_slots;
-pub mod secret_store_events;
-pub mod security_key_ceremonies;
-pub mod security_key_effect_claims;
-pub mod security_keys;
 pub mod served_api;
 pub mod skill_prompts;
 pub mod skyline_watermarks;
@@ -76,14 +65,11 @@ pub use fact_log::{
 pub use failed_dependencies::{failed_dependency_candidates, failed_dependency_candidates_conn};
 pub use feed::{FeedAck, FeedHome, FeedHomeKind, FeedPage, FEED_PAGE_DEFAULT, FEED_PAGE_MAX};
 pub use fold::{fold_if_due, FoldTally};
-pub use local_db::WedgeClause;
 pub use local_db::{
     db_set_paths, db_set_size, move_db_set, AdHocRead, Caller, CheckpointReport, DbCall,
-    DrainBudget, DrainReport, HeldPooledWrite, HolderActivity, HolderKind, LocalDb,
-    MaintenanceRead, OverdueHolder, OverdueWriteWaiter, RetryConfig, StuckReason,
-    TrackedConnection, TrackedRows, WritePathSnapshot, CHECKPOINT_SLOW_AFTER,
-    CHECKPOINT_WEDGE_BACKSTOP, FOLD_AT_LOG_BYTES, PASS_WINDOW, READ_STATEMENT_BOUND,
-    SLOT_WAIT_STUCK, WEDGED_FOLDS_BLOCKED, WRITE_HELD_STUCK, WRITE_PATH_WEDGED,
+    DrainBudget, DrainReport, HolderActivity, HolderKind, LocalDb, MaintenanceRead, OverdueHolder,
+    OverdueWriteWaiter, RetryConfig, TrackedConnection, TrackedRows, CHECKPOINT_SLOW_AFTER,
+    CHECKPOINT_WEDGE_BACKSTOP, FOLD_AT_LOG_BYTES, READ_STATEMENT_BOUND,
 };
 pub use migration::{
     integrity_sweep_due, integrity_sweep_since_last, repair_index_entry_drift, run_integrity_sweep,
@@ -115,19 +101,18 @@ pub use runtime_admission::{
     pending_launch_run_ids_conn, persist_prepared_ordinary_launch, provider_admission_records,
     reap_expired_admissions, renew_admission_leases, requeue_orphaned_admissions,
     transition_admission, withdraw_queued_call_admission, withdraw_queued_ordinary_admission,
-    AdmissionRequest, AdmissionStatus, HostMemoryEnvelope, HostOfflineHold, LaneBudget,
-    LaneOccupancy, LaneShortfall, LaunchOrigin, LeaseDecision, LeaseRenewal, MemoryPriority,
-    NewAdmissionRequest, PreparedOrdinaryLaunch, PreparedRuntimeCall, PreparedRuntimeCapability,
-    PreparedRuntimeClass, PreparedRuntimeHostKind, PreparedRuntimeHostRequirement,
-    PreparedSessionStart, PreparedUserIdentity, ProviderAdmissionOwner, ProviderAdmissionRecord,
-    QueuedOrdinaryLaunch, RuntimeAdmissionReason, RuntimeAdmissionState, RuntimeHostIdentity,
-    RuntimeResourceCapacity, RuntimeResourceClaim, SpawnWindow, UnsettledCallAdmission,
-    WithdrawnAdmission, CALL_ADMISSION_WORKSPACE, DEFAULT_URGENT_BURST,
+    AdmissionRequest, AdmissionStatus, HostMemoryEnvelope, LaneBudget, LaneOccupancy,
+    LaneShortfall, LaunchOrigin, LeaseDecision, LeaseRenewal, MemoryPriority, NewAdmissionRequest,
+    PreparedOrdinaryLaunch, PreparedRuntimeCall, PreparedRuntimeCapability, PreparedRuntimeClass,
+    PreparedRuntimeHostKind, PreparedRuntimeHostRequirement, PreparedSessionStart,
+    PreparedUserIdentity, ProviderAdmissionOwner, ProviderAdmissionRecord, QueuedOrdinaryLaunch,
+    RuntimeAdmissionReason, RuntimeAdmissionState, RuntimeHostIdentity, RuntimeResourceCapacity,
+    RuntimeResourceClaim, SpawnWindow, UnsettledCallAdmission, WithdrawnAdmission,
+    CALL_ADMISSION_WORKSPACE, DEFAULT_URGENT_BURST,
 };
 pub use search_index::{
-    backfill as search_backfill, epoch_seconds, source_key, ArtifactAddress, FutureTimestamp,
-    QueryTerm, QueryTerms, SearchDocumentMeta, SearchIndex, SearchIndexHit, SearchKeyHits,
-    StoredBody, ThreadRowDoc, ThreadRowSource, JOB_EVENTS_OUTBOX_TABLE, SEARCH_MIGRATIONS,
+    source_key, SearchDocumentMeta, SearchIndex, SearchIndexHit, SearchKeyHits, StoredBody,
+    ThreadRowDoc, ThreadRowSource, JOB_EVENTS_OUTBOX_TABLE, SEARCH_MIGRATIONS,
     SEARCH_SCHEMA_VERSION, THREAD_ROWS_OUTBOX_TABLE,
 };
 
@@ -158,31 +143,6 @@ pub async fn migrated_test_db(name: &str) -> LocalDb {
     };
     let path = temp.keep().join(file);
     LocalDb::open_migrated_for_test(path).await.unwrap()
-}
-
-/// Tables whose rows hold credential material: no agent-facing read reaches
-/// them. Every ad hoc read refuses a statement naming one
-/// ([`LocalDb::read_ad_hoc`], the path `cairn://db?sql=`, wake conditions and
-/// search SQL take), and the `cairn://db/<table>` row engine refuses the table.
-/// Only their storage module reads them.
-pub const PROTECTED_TABLES: &[&str] = &[
-    "security_keys",
-    "security_key_events",
-    "security_key_ceremonies",
-    "security_key_proofs",
-    "security_key_effect_claims",
-];
-
-/// The protected table `sql` names, if any. A case-insensitive substring
-/// match over the whole text, literals and quoted identifiers included, so no
-/// spelling SQLite accepts for a table name slips past; a statement merely
-/// mentioning the name is refused too, which costs nothing.
-pub fn names_protected_table(sql: &str) -> Option<&'static str> {
-    let sql = sql.to_ascii_lowercase();
-    PROTECTED_TABLES
-        .iter()
-        .copied()
-        .find(|table| sql.contains(table))
 }
 
 /// A row limit as a SQL `LIMIT` binding. `None` binds `-1`, which SQLite and
@@ -269,40 +229,7 @@ pub async fn query_plan(db: &LocalDb, sql: &str, binds: Vec<turso::Value>) -> St
     .unwrap()
 }
 
-/// Whether `plan` (one [`query_plan`] step, or all of them) orders or groups
-/// rows by materializing them first: a `USE SORTER FOR ORDER BY` / `GROUP BY`
-/// step, or a temp b-tree (`USE TEMP B-TREE FOR ORDER BY`, the heap sort newer
-/// Turso picks for an ORDER BY with a LIMIT, and `UNION`/`INTERSECT`/`EXCEPT
-/// USING TEMP B-TREE`). Engines spell a sort differently, so a guard matching
-/// one spelling passes on the other; every sort guard asks this instead.
-#[cfg(any(test, feature = "test-utils"))]
-pub fn plan_has_sort(plan: &str) -> bool {
-    plan.contains("SORTER") || plan.contains("TEMP B-TREE")
-}
-
-#[cfg(test)]
-mod plan_has_sort_tests {
-    use super::plan_has_sort;
-
-    #[test]
-    fn every_engine_spelling_of_a_sort_is_a_sort() {
-        for step in [
-            "USE SORTER FOR ORDER BY",
-            "USE SORTER FOR GROUP BY",
-            "USE TEMP B-TREE FOR ORDER BY",
-            "UNION USING TEMP B-TREE",
-        ] {
-            let plan = format!("SEARCH m USING INDEX idx_messages_channel (channel_id=?)\n{step}");
-            assert!(plan_has_sort(&plan), "{plan}");
-        }
-        assert!(!plan_has_sort(
-            "SEARCH m USING INDEX idx_messages_channel (channel_id=?)\nSEARCH r USING PRIMARY KEY (rowid=?)"
-        ));
-    }
-}
-
 pub mod census;
-pub mod log_census;
 pub mod outbox;
 pub mod reclaim;
 pub mod retention;

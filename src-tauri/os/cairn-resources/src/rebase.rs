@@ -36,8 +36,7 @@ use cairn_common::query::QueryParam;
 
 use super::common::{find_node_job, node_branch, read_resource};
 use cairn_core::internal::orchestrator::base_advance::{
-    cancel_action, inflight_run_batch_on_branch, mutation_boundary_hold, terminal_checkout_hold,
-    terminal_checkout_holds, InflightRunBatch, TerminalCheckoutHold,
+    cancel_action, inflight_run_batch_on_branch, mutation_boundary_hold, InflightRunBatch,
 };
 use cairn_core::internal::orchestrator::conflict_session::{
     assess_session_tip, load_active_session, load_latest_session, load_reconcile_pass,
@@ -194,11 +193,7 @@ pub(super) async fn read_node_rebase_page(
         }
         Err(error) => return Some(Err(error)),
     };
-    let body =
-        match read_node_rebase(orch, project, number, exec_seq, node_id, params, limits).await {
-            Ok(body) => body,
-            Err(error) => return Some(Err(error)),
-        };
+    let body = read_node_rebase(orch, project, number, exec_seq, node_id, params, limits).await;
     // The renderer reports the lines it rendered only in its own footer; the
     // page size asked for is what a smaller re-read is scaled from, and a read
     // with no limit is scaled from the whole body.
@@ -224,17 +219,17 @@ pub(crate) async fn read_node_rebase(
     node_id: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> Result<String, String> {
+) -> String {
     let request = match parse_rebase_request(params, limits) {
         Ok(request) => request,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let note = request.limit_note.clone();
-    let body = render_node_rebase(orch, project, number, exec_seq, node_id, request).await?;
-    Ok(match note {
+    let body = render_node_rebase(orch, project, number, exec_seq, node_id, request).await;
+    match note {
         Some(note) => format!("> {note}\n\n{body}"),
         None => body,
-    })
+    }
 }
 
 async fn render_node_rebase(
@@ -244,11 +239,11 @@ async fn render_node_rebase(
     exec_seq: i32,
     node_id: &str,
     request: RebaseRequest<'_>,
-) -> Result<String, String> {
+) -> String {
     let db = orch.db.for_project(project).await;
     let rows = match NodeRebaseRows::read(&db, project, number, exec_seq, node_id).await {
         Ok(rows) => rows,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let notices = if matches!(request.view, RebaseView::Summary) {
         cairn_core::internal::resource_notices::render_for(
@@ -260,9 +255,7 @@ async fn render_node_rebase(
         String::new()
     };
     let Some(branch) = rows.branch.clone() else {
-        return Ok(format!(
-            "{notices}This node has no branch, so it cannot have a rebase session."
-        ));
+        return format!("{notices}This node has no branch, so it cannot have a rebase session.");
     };
     // One pinned view of the store for the whole page, so every section
     // describes the same operation and none can settle a split log.
@@ -330,31 +323,19 @@ async fn render_node_rebase(
     let session = match load_active_session(&db, &branch).await {
         Ok(Some(session)) => session,
         Ok(None) => {
-            return Ok(format!(
+            return format!(
                 "{name_section}{request_section}{}",
                 render_closed_session(orch, &db, &rows, &view, &branch, blocked.as_deref()).await
-            ))
+            )
         }
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
 
     let rendered = match request.view {
         RebaseView::Summary => {
             let standing = load_live_standing(orch, &rows, &view, &branch, &session).await;
             let placed = replay_scope(orch, &db, &rows, &branch).await;
-            let config = match rows.project_id() {
-                Some(project_id) => {
-                    cairn_core::config::project_source_context::ProjectSourceContext::load_in(
-                        &db,
-                        &orch.config_dir,
-                        project_id,
-                    )
-                    .await
-                }
-                None => Err("Conflict session has no owning project".to_string()),
-            };
-            Ok(render_summary(
-                &config,
+            render_summary(
                 placed,
                 orch,
                 project,
@@ -367,7 +348,7 @@ async fn render_node_rebase(
                 &view,
                 blocked.as_deref(),
                 request.limits,
-            ))
+            )
         }
         RebaseView::Merged => render_merged(
             &view, project, number, exec_seq, node_id, &session, &request,
@@ -375,11 +356,11 @@ async fn render_node_rebase(
         RebaseView::BaseOurs | RebaseView::BaseTheirs => {
             render_side(orch, project, number, exec_seq, node_id, &session, &request)
         }
-    }?;
+    };
     if !matches!(request.view, RebaseView::Summary) {
-        return Ok(rendered);
+        return rendered;
     }
-    Ok(format!("{name_section}{rendered}"))
+    format!("{name_section}{rendered}")
 }
 
 /// The branch's newest explicit replay request with the hold it is waiting
@@ -701,27 +682,17 @@ async fn render_closed_session(
     // happened to that advance.
     let standing = load_base_standing(orch, rows, view, branch).await;
     let now = match &standing {
-        Ok(standing) if !standing.carries_base => {
-            format!(
-                "\n⚠️ **Since then, the base has moved again.** `{}` is now at `{}`, which this \
+        Ok(standing) if !standing.carries_base => format!(
+            "\n⚠️ **Since then, the base has moved again.** `{}` is now at `{}`, which this \
              branch's ancestry does not contain, and no session opened for it. The outcome above \
              is history, not this branch's current standing.\n\n## Where the advance \
              stands\n\n{}\n{}\n{}\n",
-                standing.base_branch,
-                standing.destination,
-                load_advance_state(
-                    orch,
-                    db,
-                    job_id,
-                    branch,
-                    standing,
-                    &held_terminals(orch, rows, branch)
-                )
-                .await,
-                standing.superseded_note(),
-                replay_next_action(&standing.base_branch, blocked),
-            )
-        }
+            standing.base_branch,
+            standing.destination,
+            load_advance_state(orch, db, job_id, branch, standing).await,
+            standing.superseded_note(),
+            replay_next_action(&standing.base_branch, blocked),
+        ),
         Ok(standing) if standing.origin_drift.is_some() => format!(
             "\nThe branch carries its base's tip as the store holds it, but the store's copy of \
              the base is behind origin.\n{}{}",
@@ -1042,7 +1013,6 @@ async fn catch_up_section(
     let stamp = |at: i64| cairn_core::internal::clock::stamp(at).unwrap_or_else(|| at.to_string());
     let pending = cairn_core::internal::orchestrator::catch_up::base_branch(
         db,
-        &orch.config_dir,
         project_id,
         branch,
         &rows.job_id,
@@ -1168,23 +1138,10 @@ async fn load_advance_state(
     job_id: &str,
     branch: &str,
     standing: &BaseStanding,
-    terminals: &[TerminalCheckoutHold],
 ) -> String {
     let pass = load_reconcile_pass(db, branch, &standing.store_path, &standing.destination).await;
     let hold = with_live_progress(orch, inflight_run_batch_on_branch(db, job_id, branch).await);
-    advance_state(&standing.destination, &pass, &hold, terminals)
-}
-
-/// The terminal checkouts on this branch that a running command keeps behind
-/// it, as this runner holds them.
-fn held_terminals(
-    orch: &Orchestrator,
-    rows: &NodeRebaseRows,
-    branch: &str,
-) -> Vec<TerminalCheckoutHold> {
-    rows.project_id()
-        .map(|project_id| terminal_checkout_holds(orch, project_id, branch))
-        .unwrap_or_default()
+    advance_state(&standing.destination, &pass, &hold)
 }
 
 /// The live hold with where its batch stands now, when this runner holds it.
@@ -1210,9 +1167,8 @@ fn advance_state(
     destination: &str,
     pass: &Result<Option<ReplayPass>, String>,
     hold: &Result<Option<InflightRunBatch>, String>,
-    terminals: &[TerminalCheckoutHold],
 ) -> String {
-    let batch_now = match hold {
+    let held_now = match hold {
         Ok(Some(batch)) => format!(
             " A {} is in flight on this branch now, and nothing moves the branch under it until \
              that batch ends.",
@@ -1222,10 +1178,6 @@ fn advance_state(
         Err(error) => {
             format!(" Whether a run batch on this branch is in flight is unknown: {error}.")
         }
-    };
-    let held_now = match terminal_checkout_hold(terminals) {
-        Some(terminals) => format!("{batch_now} {terminals}"),
-        None => batch_now,
     };
     let pass = match pass {
         Err(error) => {
@@ -1269,7 +1221,7 @@ fn advance_state(
             "**Deferred.** A base-advance pass onto `{destination}` reached this branch{at} and \
              stopped at the mutation boundary without attempting the rebase. It recorded:\
              {quoted}{}",
-            mutation_boundary_hold(hold, terminals)
+            mutation_boundary_hold(hold)
         ),
         (_, Some("failed")) => format!(
             "**Attempted and failed** ({}){at}. The diagnostic says what the pass changed.\
@@ -1639,11 +1591,10 @@ async fn render_no_session(
     };
     let superseded = format!("{}{}", standing.superseded_note(), standing.origin_note());
     let stale_base = standing.origin_drift.is_some();
-    let terminals = held_terminals(orch, rows, branch);
     let advance = if standing.carries_base {
         String::new()
     } else {
-        load_advance_state(orch, db, job_id, branch, &standing, &terminals).await
+        load_advance_state(orch, db, job_id, branch, &standing).await
     };
     let BaseStanding {
         base_branch,
@@ -1660,13 +1611,10 @@ async fn render_no_session(
         );
     }
     if carries_base {
-        let terminals = terminal_checkout_hold(&terminals)
-            .map(|terminals| format!("\n{terminals}\n"))
-            .unwrap_or_default();
         return format!(
             "# Rebase session\n\nNo conflict resolution session for `{branch}`, and none is \
              needed: the branch already carries `{base_branch}` at `{destination}` in its \
-             ancestry. Nothing needs doing here.\n{terminals}{superseded}"
+             ancestry. Nothing needs doing here.\n{superseded}"
         );
     }
 
@@ -1806,7 +1754,6 @@ async fn replay_scope(
 
 #[allow(clippy::too_many_arguments)]
 fn render_summary(
-    config: &Result<cairn_core::config::project_source_context::ProjectSourceContext, String>,
     placed: ReplayScope,
     orch: &Orchestrator,
     project: &str,
@@ -1994,10 +1941,7 @@ fn render_summary(
         } else {
             exact
                 .as_ref()
-                .map(|jj| match config {
-                    Ok(config) => collision_section(&config.source(), jj, &session_store, session),
-                    Err(error) => format!("\nNumbered collision policy unavailable: {error}\n"),
-                })
+                .map(|jj| collision_section(jj, &session_store, session))
                 .unwrap_or_default()
         },
         conflicting_table = file_table(
@@ -2164,23 +2108,23 @@ fn render_merged(
     node_id: &str,
     session: &ConflictSession,
     request: &RebaseRequest<'_>,
-) -> Result<String, String> {
+) -> String {
     let uri = format!("cairn://p/{project}/{number}/{exec_seq}/{node_id}/rebase");
     let (Some(base_rev), Some(theirs_rev)) = (session.base.as_deref(), session.theirs.as_deref())
     else {
-        return Err(format!(
+        return format!(
             "# Merged view\n\nThis merge cannot be computed: the session did not record both \
              outer coordinates for it. The stored identity and file inventory are still intact — \
              read `{uri}` for them."
-        ));
+        );
     };
     if session.is_base_drift() {
-        return Ok(format!(
+        return format!(
             "# Merged view\n\nThis session is **base drift**: every conflicting file is already \
              byte-identical between your branch and the new base, so there is no content to \
              merge and this view would show you an unchanged file. What is stale is your branch's \
              ANCESTRY. Read `{uri}` and request the replay."
-        ));
+        );
     }
 
     // The LIVE tip, not the session's frozen `ours`: a resolution the agent has
@@ -2190,11 +2134,11 @@ fn render_merged(
     let (jj, store) = match store_view.pinned() {
         Ok(pinned) => pinned,
         Err(reason) => {
-            return Err(format!(
+            return format!(
                 "# Merged view\n\nUnavailable: {reason}. This view merges against your branch's \
                  live tip, which cannot be read right now without changing the store; nothing \
                  has been substituted for it. Read `{uri}?view=merged` again shortly."
-            ))
+            )
         }
     };
     let ours_rev = store_view
@@ -2206,7 +2150,7 @@ fn render_merged(
         Some(file) => render_merged_file(
             jj, store, base_rev, &ours_rev, theirs_rev, file, tip_moved, request, &uri,
         ),
-        None => Ok(render_merged_overview(
+        None => render_merged_overview(
             jj,
             store,
             base_rev,
@@ -2216,9 +2160,9 @@ fn render_merged(
             tip_moved,
             &uri,
             request.limits,
-        )),
-    }?;
-    Ok(if session.is_unparseable() {
+        ),
+    };
+    if session.is_unparseable() {
         // The line merge of an unparseable session reports no conflict, so
         // nothing below looks wrong; it is the very text that was refused.
         format!(
@@ -2228,7 +2172,7 @@ fn render_merged(
         )
     } else {
         view
-    })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2242,24 +2186,22 @@ fn render_merged_file(
     tip_moved: bool,
     request: &RebaseRequest<'_>,
     uri: &str,
-) -> Result<String, String> {
+) -> String {
     let paths = vec![file.to_string()];
     let Some((_, sides)) = cairn_core::internal::jj::read_sides_for_paths(
         jj, store, base_rev, ours_rev, theirs_rev, &paths,
     )
     .into_iter()
     .next() else {
-        return Ok(format!(
-            "# Merged — `{file}`\n\nNothing to merge for this path."
-        ));
+        return format!("# Merged — `{file}`\n\nNothing to merge for this path.");
     };
     let sides = match sides {
         Ok(sides) => sides,
         Err(error) => {
-            return Err(format!(
+            return format!(
                 "# Merged — `{file}`\n\nThis merge is unavailable: {error}\n\nThe conflict's \
                  identity and complete file inventory are still recorded — read `{uri}` for them."
-            ))
+            )
         }
     };
     let (Some(base), Some(ours), Some(theirs)) = (
@@ -2267,11 +2209,11 @@ fn render_merged_file(
         sides.ours.mergeable(),
         sides.theirs.mergeable(),
     ) else {
-        return Err(format!(
+        return format!(
             "# Merged — `{file}`\n\nOne side of this path is not UTF-8 text, so it cannot be \
              merged line-wise and this view will not guess at it. Read the two sides as patches \
              instead: `{uri}?view=base-ours&file={file}` and `{uri}?view=base-theirs&file={file}`."
-        ));
+        );
     };
 
     // An unmoved tip has nothing resolved yet, so the markers ARE the answer. A
@@ -2315,9 +2257,7 @@ fn render_merged_file(
     let lines: Vec<&str> = body.lines().collect();
     let total = lines.len();
     if total == 0 {
-        return Ok(format!(
-            "# Merged — `{file}`\n\n{note}\n\nThe merged file is empty."
-        ));
+        return format!("# Merged — `{file}`\n\n{note}\n\nThe merged file is empty.");
     }
     let start = request.offset.min(total);
     let limit = request.limit.unwrap_or(total);
@@ -2343,7 +2283,7 @@ fn render_merged_file(
     } else {
         out.push_str(&format!("\n[lines {}–{} of {}]\n", start + 1, end, total));
     }
-    Ok(out)
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2571,7 +2511,6 @@ fn detect_number_collisions(
 
 /// Render the collision section, probing the store for what each side added.
 fn collision_section(
-    config: &cairn_core::config::project_source::ProjectConfigSource<'_>,
     jj: &cairn_core::internal::jj::JjEnv,
     store: &std::path::Path,
     session: &ConflictSession,
@@ -2639,9 +2578,7 @@ fn collision_section(
     // The directories whose numbers the landing binds, as the destination
     // declares them.
     let bound: BTreeSet<String> = cairn_core::internal::orchestrator::landing::identifier_rules(
-        &cairn_core::internal::orchestrator::landing::landing_settings_at(
-            config, jj, store, theirs,
-        ),
+        &cairn_core::internal::orchestrator::landing::landing_settings_at(jj, store, theirs),
     )
     .unwrap_or_default()
     .into_iter()
@@ -2840,7 +2777,7 @@ fn render_side(
     node_id: &str,
     session: &ConflictSession,
     request: &RebaseRequest<'_>,
-) -> Result<String, String> {
+) -> String {
     let (label, to) = match request.view {
         RebaseView::BaseTheirs => ("base→theirs (what arrived)", session.theirs.as_deref()),
         _ => ("base→ours (what your branch did)", session.ours.as_deref()),
@@ -2852,12 +2789,12 @@ fn render_side(
     let uri = format!("cairn://p/{project}/{number}/{exec_seq}/{node_id}/rebase");
 
     let (Some(from), Some(to)) = (session.base.as_deref(), to) else {
-        return Err(format!(
+        return format!(
             "# {label}\n\nThis side cannot be rendered: the session did not record both \
              coordinates for it. The stored identity and file inventory are still intact — read \
              `{uri}` for them. Nothing here has been substituted from your current tree, which \
              describes a different range."
-        ));
+        );
     };
 
     // Both ends are exact commits: read through a pin that indexes them.
@@ -2869,21 +2806,19 @@ fn render_side(
             }) {
             Ok(patch) => patch,
             Err(error) => {
-                return Err(format!(
+                return format!(
                 "# {label}\n\nThis side is unavailable: {error}\n\nThe conflict's identity and \
                  complete file inventory are still recorded — read `{uri}` for them. This read \
                  deliberately does NOT fall back to your current tree: that describes a different \
                  range and would answer a question you did not ask."
-            ));
+            );
             }
         };
 
     let lines: Vec<&str> = patch.lines().collect();
     let total = lines.len();
     if total == 0 {
-        return Ok(format!(
-            "# {label}\n\n`{from}` → `{to}` — no changes on this side."
-        ));
+        return format!("# {label}\n\n`{from}` → `{to}` — no changes on this side.");
     }
     let start = request.offset.min(total);
     let limit = request.limit.unwrap_or(total);
@@ -2911,7 +2846,7 @@ fn render_side(
     } else {
         out.push_str(&format!("\n[lines {}–{} of {}]\n", start + 1, end, total));
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -3111,7 +3046,7 @@ mod tests {
     /// builder's own run batch. Each recorded state is now said as itself.
     #[test]
     fn an_advance_owed_by_a_branch_with_no_session_is_stated_from_the_record() {
-        let deferred = advance_state("279ddbcf", &Ok(Some(deferred_pass())), &held(), &[]);
+        let deferred = advance_state("279ddbcf", &Ok(Some(deferred_pass())), &held());
         assert!(deferred.contains("**Deferred.**"), "{deferred}");
         assert!(
             deferred.contains(
@@ -3124,7 +3059,7 @@ mod tests {
         assert!(!deferred.contains("stopping the turn"), "{deferred}");
         assert!(!deferred.contains("never ran"), "{deferred}");
 
-        let released = advance_state("279ddbcf", &Ok(Some(deferred_pass())), &Ok(None), &[]);
+        let released = advance_state("279ddbcf", &Ok(Some(deferred_pass())), &Ok(None));
         assert!(
             released.contains("**Deferred.**")
                 && released.contains("No committing run batch holds this branch")
@@ -3132,11 +3067,11 @@ mod tests {
             "a hold whose batch has ended says what carries the branch from here: {released}"
         );
 
-        let never = advance_state("279ddbcf", &Ok(None), &Ok(None), &[]);
+        let never = advance_state("279ddbcf", &Ok(None), &Ok(None));
         assert!(never.contains("**Never ran.**"), "{never}");
         assert!(!never.contains("Deferred"), "{never}");
 
-        let unread = advance_state("279ddbcf", &Err("no such table".to_string()), &held(), &[]);
+        let unread = advance_state("279ddbcf", &Err("no such table".to_string()), &held());
         assert!(
             unread.contains("**unknown**") && unread.contains("no such table"),
             "{unread}"
@@ -3149,7 +3084,7 @@ mod tests {
         let mut contradictory = deferred_pass();
         contradictory.intent_status = Some("completed".to_string());
         contradictory.outcome_kind = Some("rebased_clean".to_string());
-        let contradictory = advance_state("279ddbcf", &Ok(Some(contradictory)), &Ok(None), &[]);
+        let contradictory = advance_state("279ddbcf", &Ok(Some(contradictory)), &Ok(None));
         assert!(contradictory.contains("**Unknown.**"), "{contradictory}");
     }
 

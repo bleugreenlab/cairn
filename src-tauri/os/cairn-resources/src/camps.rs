@@ -85,6 +85,17 @@ pub(crate) async fn read_camps(
     db: &LocalDb,
     project_key: &str,
     params: &[QueryParam],
+) -> String {
+    match camps(orch, db, project_key, params).await {
+        Ok(text) | Err(text) => text,
+    }
+}
+
+async fn camps(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_key: &str,
+    params: &[QueryParam],
 ) -> Result<String, String> {
     let json = wants_json(params)?;
     let (project_id, project_key) = project(db, project_key).await?;
@@ -121,6 +132,18 @@ fn member_line(entry: &MemberEntry) -> String {
 
 /// `cairn://p/{project}/camps/{slug}`.
 pub(crate) async fn read_camp(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_key: &str,
+    slug: &str,
+    params: &[QueryParam],
+) -> String {
+    match camp(orch, db, project_key, slug, params).await {
+        Ok(text) | Err(text) => text,
+    }
+}
+
+async fn camp(
     orch: &Orchestrator,
     db: &LocalDb,
     project_key: &str,
@@ -235,6 +258,18 @@ pub(crate) async fn read_members(
     project_key: &str,
     slug: &str,
     params: &[QueryParam],
+) -> String {
+    match members(orch, db, project_key, slug, params).await {
+        Ok(text) | Err(text) => text,
+    }
+}
+
+async fn members(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_key: &str,
+    slug: &str,
+    params: &[QueryParam],
 ) -> Result<String, String> {
     let json = wants_json(params)?;
     let (project_id, project_key) = project(db, project_key).await?;
@@ -274,10 +309,10 @@ pub(crate) async fn read_camp_posts(
     slug: &str,
     params: &[QueryParam],
     limits: cairn_core::internal::resource_support::paging::ReadLimits,
-) -> Result<String, String> {
+) -> String {
     camp_posts_page(orch, db, project_key, slug, params, limits)
         .await
-        .map(|page| page.body)
+        .map_or_else(|error| error, |page| page.body)
 }
 
 /// [`read_camp_posts`] as a page of posts the read view continues in posts.

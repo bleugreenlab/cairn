@@ -720,9 +720,8 @@ impl PurposeRegistry {
     /// Every item that is the live answer to a main-cadence question, keyed by
     /// its request identity.
     ///
-    /// These are the requests whose cadence seat a machine's room walks ahead
-    /// of every other waiting entry once their freshness ceiling passes
-    /// ([`super::seat::Seat::Cadence`]). A lane is live here only
+    /// These are the dispatcher's standing work, which a machine's room walks
+    /// ahead of every other waiting entry. A lane is live here only
     /// because the cadence's own ledger read found no complete row for its tip
     /// before dispatching it (`checks_main::attempt_lane`; a covered tip is
     /// answered without a run), and a key has at most one live item, so this
@@ -1428,7 +1427,6 @@ impl Fleet {
         let boot_unix_ms = unix_time_ms();
         self.check_adoptions.lock().unwrap().db = Some(db.clone());
         let check_adoptions = self.check_adoptions.clone();
-        let operator_adoptions = self.operator_adoptions.clone();
         // Weak on purpose: the registry owns the journal's sender, so a task
         // that held it would keep its own channel, and the database, open for
         // as long as the process lived.
@@ -1442,7 +1440,6 @@ impl Fleet {
         crate::orchestrator::spawn_onto(
             tokio::runtime::Handle::try_current().ok().as_ref(),
             async move {
-                super::operator_adoptions::preload(&operator_adoptions, &db).await;
                 check_adoptions::preload(&check_adoptions, &db).await;
                 match load_rows(&db).await {
                     Ok(mut rows) => {
@@ -1794,7 +1791,6 @@ impl Fleet {
             .into_iter()
             .map(|(key, _)| key)
             .collect::<HashSet<_>>();
-        self.operator_machine_lost(executor_id, evidence);
         self.check_machine_lost(executor_id, evidence);
         let settled = if protected.is_empty() {
             self.purposes.lock().unwrap().machine_lost(executor_id)
@@ -1848,13 +1844,6 @@ impl Fleet {
             .iter()
             .map(|completion| identify(&completion.request_id, &completion.attempt_id))
             .collect();
-        self.account_operator_acts(
-            executor_id,
-            generation,
-            first_of_connection,
-            &listed,
-            &snapshot.recent_completions,
-        );
         let protected_checks = self.protected_check_claims(executor_id);
         let (post_boot, completions, superseded) = {
             let mut registry = self.purposes.lock().unwrap();
@@ -2319,7 +2308,7 @@ mod tests {
             registry.admit(
                 PurposeKey::main_cadence("two", "rust-tests", "linux"),
                 request("b"),
-                10,
+                10
             ),
             Admission::Admitted
         );

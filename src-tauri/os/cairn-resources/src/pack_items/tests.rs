@@ -63,7 +63,7 @@ fn workspace() -> (tempfile::TempDir, PathBuf) {
     (temp, config_dir)
 }
 
-fn read(config_dir: &Path, pack_id: &str, kind: LibraryKind, name: &str) -> Result<String, String> {
+fn read(config_dir: &Path, pack_id: &str, kind: LibraryKind, name: &str) -> String {
     let roots = LibraryRoots::workspace(config_dir);
     let catalog = pack_catalog(config_dir, &library(), &MachineServiceSnapshot::empty());
     render_pack_item(
@@ -84,7 +84,7 @@ fn read(config_dir: &Path, pack_id: &str, kind: LibraryKind, name: &str) -> Resu
 fn an_unshadowed_pack_item_reads_as_its_definition_and_says_it_is_in_force() {
     let (_temp, config_dir) = workspace();
 
-    let agent = read(&config_dir, "core", LibraryKind::Agent, "build").unwrap();
+    let agent = read(&config_dir, "core", LibraryKind::Agent, "build");
     assert!(agent.starts_with("# Agent `build` — Pack Build"), "{agent}");
     assert!(
         agent.contains("Resolution: in force; cairn://agents/build"),
@@ -93,7 +93,7 @@ fn an_unshadowed_pack_item_reads_as_its_definition_and_says_it_is_in_force() {
     assert!(agent.contains("Origin: pack:core"), "{agent}");
     assert!(agent.contains("Prompt of Pack Build."), "{agent}");
 
-    let recipe = read(&config_dir, "core", LibraryKind::Recipe, "build").unwrap();
+    let recipe = read(&config_dir, "core", LibraryKind::Recipe, "build");
     assert!(recipe.contains("Resolution: in force"), "{recipe}");
     assert!(
         recipe.contains("## source\n\ncairnVersion: 1\nname: Pack Recipe"),
@@ -101,7 +101,7 @@ fn an_unshadowed_pack_item_reads_as_its_definition_and_says_it_is_in_force() {
     );
 
     // In force, a skill renders as `cairn://skills/<id>` does, links and all.
-    let skill = read(&config_dir, "core", LibraryKind::Skill, "matlab").unwrap();
+    let skill = read(&config_dir, "core", LibraryKind::Skill, "matlab");
     assert!(skill.contains("Pack body for matlab."), "{skill}");
     assert!(skill.contains("[pack core]"), "{skill}");
     assert!(
@@ -116,7 +116,7 @@ fn a_shadowed_pack_item_still_reads_as_the_packs_and_names_what_wins() {
     write_agent(&config_dir, "build", "My Build");
     write_skill(&config_dir, "matlab", "My body for matlab.", false);
 
-    let agent = read(&config_dir, "core", LibraryKind::Agent, "build").unwrap();
+    let agent = read(&config_dir, "core", LibraryKind::Agent, "build");
     assert!(agent.contains("Prompt of Pack Build."), "{agent}");
     assert!(!agent.contains("My Build"), "{agent}");
     assert!(
@@ -124,7 +124,7 @@ fn a_shadowed_pack_item_still_reads_as_the_packs_and_names_what_wins() {
         "{agent}"
     );
 
-    let skill = read(&config_dir, "core", LibraryKind::Skill, "matlab").unwrap();
+    let skill = read(&config_dir, "core", LibraryKind::Skill, "matlab");
     assert!(skill.contains("Pack body for matlab."), "{skill}");
     assert!(
         skill.contains("shadowed by ~ (cairn://skills/matlab)"),
@@ -144,11 +144,11 @@ fn a_shadowed_pack_item_still_reads_as_the_packs_and_names_what_wins() {
 fn a_missing_pack_or_item_is_refused_with_what_there_is() {
     let (_temp, config_dir) = workspace();
 
-    let pack = read(&config_dir, "nosuch", LibraryKind::Agent, "build").unwrap_err();
+    let pack = read(&config_dir, "nosuch", LibraryKind::Agent, "build");
     assert!(pack.starts_with("Pack not found: `nosuch`"), "{pack}");
     assert!(pack.contains("core (installed)"), "{pack}");
 
-    let item = read(&config_dir, "core", LibraryKind::Agent, "nope").unwrap_err();
+    let item = read(&config_dir, "core", LibraryKind::Agent, "nope");
     assert!(
         item.starts_with("Agent `nope` is not in pack `core`."),
         "{item}"
@@ -230,8 +230,7 @@ fn every_link_the_library_listings_render_parses() {
             &library(),
             &MachineServiceSnapshot::empty(),
             "core",
-        )
-        .unwrap(),
+        ),
     ];
     let mut pack_items = 0;
     for page in &pages {
@@ -257,7 +256,7 @@ fn every_link_the_library_listings_render_parses() {
         } else {
             "build"
         };
-        assert_every_link_parses(&read(&config_dir, "core", kind, name).unwrap());
+        assert_every_link_parses(&read(&config_dir, "core", kind, name));
     }
-    assert_every_link_parses(&read(&config_dir, "core", LibraryKind::Agent, "nope").unwrap_err());
+    assert_every_link_parses(&read(&config_dir, "core", LibraryKind::Agent, "nope"));
 }

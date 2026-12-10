@@ -11,6 +11,7 @@
 //! config only. Keychain-backed secrets are managed elsewhere.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use cairn_common::authorization::{AuthorityMutation, AuthorityRequest};
 use cairn_core::config::mcp_servers::{
@@ -18,8 +19,8 @@ use cairn_core::config::mcp_servers::{
     upsert_workspace_mcp_server, McpServerConfig, OAuthServerConfig,
 };
 use cairn_core::config::mcp_tools::{self, ToolScope};
-use cairn_core::config::project_source_context::ProjectSourceContext;
-use cairn_core::internal::mcp::handlers::run_context;
+use cairn_core::config::project_settings::load_project_settings_read_only;
+use cairn_core::internal::mcp::handlers::skills_resources;
 use cairn_core::internal::mcp::oauth::store::{self as oauth_store, ProviderRevocation};
 use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -413,34 +414,18 @@ fn scope_label(scope: McpWriteScope) -> &'static str {
     }
 }
 
-/// Resolve the config source of a project-scope write: the current run's
-/// project. Errors when there is no run, or its project's source cannot be
-/// selected.
-async fn resolve_project(
+/// Resolve the project repo path for a project-scope write: the current run's
+/// project. Errors when there is no resolvable project context.
+async fn resolve_project_path(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-) -> Result<ProjectSourceContext, String> {
-    let (run, db) = run_context::lookup_run_routed(&orch.db, request)
+) -> Result<PathBuf, String> {
+    skills_resources::current_run_project(orch, request)
         .await
-        .map_err(|_| {
-            "project scope requires an active run with a resolvable project".to_string()
-        })?;
-    ProjectSourceContext::load_in(&db, &orch.config_dir, &run.project_id).await
-}
-
-/// The authenticated principal a project-scope write is committed as: required
-/// only when the project's configuration is held in the workspace store.
-async fn store_principal(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    project: &ProjectSourceContext,
-) -> Result<Option<cairn_common::identity::PrincipalRef>, String> {
-    if !project.is_workspace() {
-        return Ok(None);
-    }
-    cairn_core::authorization::mutation_principal(orch, request)
-        .await
-        .map(Some)
+        .and_then(|(_, path)| path)
+        .ok_or_else(|| {
+            "project scope requires an active run with a resolvable project path".to_string()
+        })
 }
 
 /// Load the existing servers for a scope (full registry, including disabled).
@@ -452,8 +437,10 @@ async fn existing_servers(
     match scope {
         McpWriteScope::Workspace => Ok(mcp_servers::load_workspace_mcp_servers(&orch.config_dir)),
         McpWriteScope::Project => {
-            let project = resolve_project(orch, request).await?;
-            Ok(mcp_servers::load_project_mcp_servers(&project.source()))
+            let project_path = resolve_project_path(orch, request).await?;
+            Ok(load_project_settings_read_only(&project_path)
+                .mcp_servers
+                .unwrap_or_default())
         }
     }
 }
@@ -512,9 +499,8 @@ async fn write_server(
     match scope {
         McpWriteScope::Workspace => upsert_workspace_mcp_server(&orch.config_dir, name, config),
         McpWriteScope::Project => {
-            let project = resolve_project(orch, request).await?;
-            let principal = store_principal(orch, request, &project).await?;
-            upsert_project_mcp_server(orch, &project, principal.as_ref(), name, config)
+            let project_path = resolve_project_path(orch, request).await?;
+            upsert_project_mcp_server(&project_path, name, config)
         }
     }
 }
@@ -534,36 +520,27 @@ async fn remove_server(
     scope: McpWriteScope,
     name: &str,
 ) -> Result<Result<ProviderRevocation, String>, String> {
-    let project = match scope {
+    let project_path = match scope {
         McpWriteScope::Workspace => None,
-        McpWriteScope::Project => {
-            let project = resolve_project(orch, request).await?;
-            let principal = store_principal(orch, request, &project).await?;
-            Some((project, principal))
-        }
+        McpWriteScope::Project => Some(resolve_project_path(orch, request).await?),
     };
-    // Catalogs and credentials stay keyed by checkout, whichever source
-    // declares the server.
-    let project_path = project
-        .as_ref()
-        .map(|(project, _)| project.checkout.as_path());
     // The catalog withdrawal is part of the removal, not cleanup after it: it
     // is what refuses a capture still in flight, so its failure fails the
     // removal and leaves the server registered for a retry.
-    match &project {
+    match project_path.as_deref() {
         None => {
             mcp_tools::withdraw_and_unregister(&orch.config_dir, ToolScope::Workspace, name, || {
                 delete_workspace_mcp_server(&orch.config_dir, name)
             })
         }
-        Some((project, principal)) => mcp_tools::withdraw_and_unregister(
+        Some(path) => mcp_tools::withdraw_and_unregister(
             &orch.config_dir,
-            ToolScope::Project(&project.checkout),
+            ToolScope::Project(path),
             name,
-            || delete_project_mcp_server(orch, project, principal.as_ref(), name),
+            || delete_project_mcp_server(path, name),
         ),
     }?;
-    let credential_key = cairn_core::config::secrets::credential_key(name, project_path);
+    let credential_key = cairn_core::config::secrets::credential_key(name, project_path.as_deref());
     Ok(oauth_store::sign_out(&credential_key).await)
 }
 

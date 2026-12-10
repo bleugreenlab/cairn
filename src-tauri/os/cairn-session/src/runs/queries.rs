@@ -9,10 +9,6 @@ use cairn_db::error::CairnError;
 use cairn_db::storage::events::history::{
     sort_chat_order, BodyProjection, EventFilter, HistoryError, HistoryReader,
 };
-use cairn_db::storage::message_replacements::{
-    active_layout, derived_item_id, effects_notice_event, effects_notice_id, installed_history,
-    installed_revision, retained_carrier_items,
-};
 use cairn_db::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::{params, Row, Value};
 use cairn_domain::{Event, Prompt, Run, RunStatus};
@@ -110,25 +106,6 @@ pub struct JobTranscriptWindow {
     /// The active-stream placeholder, kept out of `events`. Only `Tail` and
     /// `After` read it; an older page leaves the caller's placeholder alone.
     pub streaming: Option<Event>,
-    /// The job's active-history revision this window was projected at. A
-    /// replaced message rewrites history rather than appending to it, so events
-    /// and cursors from different revisions never compose: the caller re-tails.
-    pub history_revision: i64,
-    /// Where a row sits when that differs from its physical address: a
-    /// corrected message (stored in its replacement run) and the retained items
-    /// of a split carrier are shown at the original message's slot. Every other
-    /// row's position is `(runOrdinals[runId], sequence, item 0)`.
-    pub logical_positions: std::collections::HashMap<String, LogicalPosition>,
-}
-
-/// A row's place in the active transcript: a physical slot, then `item` among
-/// the rows that slot hosts. Pages never split a slot's rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LogicalPosition {
-    pub run_seq: i64,
-    pub sequence: i64,
-    pub item: i64,
 }
 
 /// Windowed transcript loader for application views, keyed by the NODE.
@@ -146,36 +123,9 @@ pub struct LogicalPosition {
 /// validated: the session comes from the requested job's own row, so no client
 /// pointer can address another job's transcript at all.
 ///
-/// Every window is ACTIVE history: the replacement journal is resolved first
-/// and applied to whatever the page reads, since a cut or a correction is
-/// usually outside the page it shapes. A read an installation raced is retried
-/// rather than returned with a revision its events do not match.
-///
 /// Every step is one pooled statement on the caller's runtime, so the read
 /// bound can cut any one of them and a stall names the statement it stalled on.
 pub async fn list_job_transcript_window(
-    db: &LocalDb,
-    job_id: &str,
-    window: TranscriptWindow,
-) -> Result<JobTranscriptWindow, CairnError> {
-    for _ in 0..ACTIVE_HISTORY_READ_ATTEMPTS {
-        let read = read_job_transcript_window(db, job_id, window).await?;
-        if installed_revision(db, job_id)
-            .await
-            .map_err(CairnError::from)?
-            == read.history_revision
-        {
-            return Ok(read);
-        }
-    }
-    Err(CairnError::from(DbError::Row(
-        "active history changed while it was being read; retry".into(),
-    )))
-}
-
-const ACTIVE_HISTORY_READ_ATTEMPTS: usize = 3;
-
-async fn read_job_transcript_window(
     db: &LocalDb,
     job_id: &str,
     window: TranscriptWindow,
@@ -184,9 +134,6 @@ async fn read_job_transcript_window(
         TranscriptWindow::After { rowid } => Some(rowid),
         _ => None,
     };
-    let job_runs = load_job_run_ordinals(db, job_id).await?;
-    let mut reader = HistoryReader::new(db);
-    let history = resolve_active_history(db, &mut reader, job_id, &job_runs).await?;
     let Some(session_id) = resolve_job_transcript_session(db, job_id.to_string()).await? else {
         // A node that has never opened a session has an empty transcript, not an
         // error; echo the cursor so the caller holds position.
@@ -196,28 +143,27 @@ async fn read_job_transcript_window(
             last_rowid: echoed_cursor,
             older: None,
             streaming: None,
-            history_revision: history.revision,
-            logical_positions: std::collections::HashMap::new(),
         });
     };
 
-    let (page, last_rowid, older, read_stream) = match window {
+    let job_runs = load_job_run_ordinals(db, job_id).await?;
+    let mut reader = HistoryReader::new(db);
+    let (events, last_rowid, older, read_stream) = match window {
         TranscriptWindow::Tail { limit } => {
             let lineage = load_session_lineage_ids(db, &session_id).await?;
             let runs = lineage_runs(&job_runs, &lineage);
             prime_transcript_sources(&mut reader, &lineage, &runs).await?;
             let last_rowid = max_event_rowid_for_lineage(&mut reader, &lineage).await?;
-            let (page, older) =
-                load_transcript_page(&mut reader, &runs, None, limit, &history).await?;
-            (page, last_rowid, older, true)
+            let (events, older) = load_transcript_page(&mut reader, &runs, None, limit).await?;
+            (events, last_rowid, older, true)
         }
         TranscriptWindow::Before { position, limit } => {
             let lineage = load_session_lineage_ids(db, &session_id).await?;
             let runs = lineage_runs(&job_runs, &lineage);
             prime_transcript_sources(&mut reader, &lineage, &runs).await?;
-            let (page, older) =
-                load_transcript_page(&mut reader, &runs, Some(position), limit, &history).await?;
-            (page, None, older, false)
+            let (events, older) =
+                load_transcript_page(&mut reader, &runs, Some(position), limit).await?;
+            (events, None, older, false)
         }
         TranscriptWindow::After { rowid } => {
             let sessions = [session_id.clone()];
@@ -225,18 +171,11 @@ async fn read_job_transcript_window(
             prime_transcript_sources(&mut reader, &sessions, &runs).await?;
             let (events, last_rowid) =
                 load_session_events_after(&mut reader, &session_id, rowid).await?;
-            (history.project_delta(events), last_rowid, None, true)
+            (events, last_rowid, None, true)
         }
     };
 
-    let mut logical_positions = std::collections::HashMap::new();
-    let mut events = Vec::with_capacity(page.len());
-    for (position, event) in page {
-        if let Some(position) = position {
-            logical_positions.insert(event.id.clone(), position);
-        }
-        events.push(event);
-    }
+    let mut events = events;
     apply_lean_read_projection(db, &mut reader, &mut events).await?;
     let streaming = if read_stream {
         active_stream_event_for_session(db, &session_id).await?
@@ -264,37 +203,25 @@ async fn read_job_transcript_window(
         last_rowid,
         older,
         streaming,
-        history_revision: history.revision,
-        logical_positions,
     })
 }
 
-/// Where `event_id` sits in this job's active transcript, in the coordinates a
-/// [`TranscriptWindow::Before`] takes: `None` when the job's active transcript
-/// does not hold it (another job's event, or one a replacement abandoned), so
-/// no amount of paging can reach it. A corrected message or a retained carrier
-/// item answers with the slot it is shown at. For a caller holding an event id
-/// with no event, such as a link to one.
+/// Where `event_id` sits in this job's transcript, in the coordinates a
+/// [`TranscriptWindow::Before`] takes: `None` when the job does not hold it, so
+/// no amount of paging can reach it. For a caller holding an event id with no
+/// event, such as a link to one.
 pub async fn locate_job_event(
     db: &LocalDb,
     job_id: &str,
     event_id: &str,
 ) -> Result<Option<TranscriptPosition>, CairnError> {
     let job_runs = load_job_run_ordinals(db, job_id).await?;
-    let mut reader = HistoryReader::new(db);
-    let history = resolve_active_history(db, &mut reader, job_id, &job_runs).await?;
-    if let Some(slot) = history.slot_showing(event_id) {
-        return Ok(Some(slot.position));
-    }
     let run_ids: Vec<String> = job_runs.iter().map(|run| run.id.clone()).collect();
-    let located = reader
+    let located = HistoryReader::new(db)
         .locate_event(&run_ids, event_id)
         .await
         .map_err(history_error)?;
     Ok(located.and_then(|location| {
-        if history.hides_at(event_id, &location.run_id, location.sequence) {
-            return None;
-        }
         job_runs
             .iter()
             .find(|run| run.id == location.run_id)
@@ -303,359 +230,6 @@ pub async fn locate_job_event(
                 sequence: location.sequence,
             })
     }))
-}
-
-/// The replacement journal resolved against the job's physical rows, for a
-/// windowed reader. Applying it to any page yields that page of
-/// `message_replacements::project_events` over the whole history: the same
-/// hidden suffix (including late rows of an abandoned run), and each corrected
-/// message at its original slot. It fails closed wherever that projection
-/// would: a journal naming a correction, cut or abandoned row the job does not
-/// hold never hides anything silently.
-#[derive(Default)]
-struct ActiveWindowHistory {
-    revision: i64,
-    hidden: HashSet<String>,
-    /// From this sequence on, a run's rows are abandoned, late completions too.
-    abandoned_from: std::collections::HashMap<String, i64>,
-    slots: Vec<PlacedSlot>,
-}
-
-/// A [`LogicalSlot`] at its physical position.
-struct PlacedSlot {
-    position: TranscriptPosition,
-    slot_run_id: String,
-    slot_event_id: String,
-    retained_items: i64,
-    /// Effects notices of every edit installed into this slot, in order, each
-    /// with the `(event id, run id)` of that edit's own correction, which
-    /// `effects_notice_event` takes its address and provenance from.
-    notices: Vec<PlacedNotice>,
-    /// `(event id, run id)` of the correction shown here.
-    corrected: Option<(String, String)>,
-}
-
-struct PlacedNotice {
-    operation_id: String,
-    text: String,
-    corrected: (String, String),
-}
-
-impl ActiveWindowHistory {
-    fn hides_at(&self, event_id: &str, run_id: &str, sequence: i64) -> bool {
-        self.hidden.contains(event_id)
-            || self
-                .abandoned_from
-                .get(run_id)
-                .is_some_and(|from| sequence >= *from)
-    }
-
-    fn hides(&self, event: &Event) -> bool {
-        self.hides_at(&event.id, &event.run_id, i64::from(event.sequence))
-    }
-
-    fn correction_slot(&self, event_id: &str) -> Option<&PlacedSlot> {
-        self.slots.iter().find(|slot| {
-            slot.corrected
-                .as_ref()
-                .is_some_and(|(corrected, _)| corrected == event_id)
-        })
-    }
-
-    /// The slot showing `event_id`, as its correction, a retained item, or an
-    /// effects notice.
-    fn slot_showing(&self, event_id: &str) -> Option<&PlacedSlot> {
-        self.correction_slot(event_id).or_else(|| {
-            self.slots.iter().find(|slot| {
-                ((0..usize::try_from(slot.retained_items).unwrap_or(0))
-                    .any(|ordinal| derived_item_id(&slot.slot_event_id, ordinal) == event_id)
-                    && !self.hidden.contains(event_id))
-                    || slot
-                        .notices
-                        .iter()
-                        .any(|notice| effects_notice_id(&notice.operation_id) == event_id)
-            })
-        })
-    }
-
-    /// A forward delta in active terms: abandoned rows dropped, and a
-    /// correction placed at its slot rather than at the tail it was stored in.
-    fn project_delta(&self, events: Vec<Event>) -> Vec<(Option<LogicalPosition>, Event)> {
-        events
-            .into_iter()
-            .filter_map(|event| {
-                if !self.hides(&event) {
-                    return Some((None, event));
-                }
-                self.correction_slot(&event.id)
-                    .map(|slot| (Some(slot.logical(slot.correction_item())), event))
-            })
-            .collect()
-    }
-}
-
-impl PlacedSlot {
-    fn logical(&self, item: i64) -> LogicalPosition {
-        LogicalPosition {
-            run_seq: self.position.run_seq,
-            sequence: self.position.sequence,
-            item,
-        }
-    }
-
-    /// Items `0..retained_items` are kept carrier items, then one per effects
-    /// notice, then the correction: the order `project_events` emits.
-    fn correction_item(&self) -> i64 {
-        self.retained_items + self.notices.len() as i64
-    }
-
-    /// The rows this slot shows, in item order.
-    async fn rows(
-        &self,
-        reader: &mut HistoryReader<'_>,
-        hidden: &HashSet<String>,
-    ) -> Result<Vec<(LogicalPosition, Event)>, CairnError> {
-        let mut rows = Vec::new();
-        if self.retained_items > 0 {
-            let carrier = fetch_event(reader, &self.slot_run_id, &self.slot_event_id).await?;
-            for (ordinal, item) in retained_carrier_items(&carrier, self.retained_items)
-                .map_err(CairnError::from)?
-                .into_iter()
-                .enumerate()
-            {
-                if !hidden.contains(&item.id) {
-                    rows.push((self.logical(ordinal as i64), item));
-                }
-            }
-        }
-        for (index, notice) in self.notices.iter().enumerate() {
-            let (event_id, run_id) = &notice.corrected;
-            let corrected = fetch_event(reader, run_id, event_id).await?;
-            rows.push((
-                self.logical(self.retained_items + index as i64),
-                effects_notice_event(&corrected, &notice.operation_id, &notice.text),
-            ));
-        }
-        if let Some((event_id, run_id)) = &self.corrected {
-            rows.push((
-                self.logical(self.correction_item()),
-                fetch_event(reader, run_id, event_id).await?,
-            ));
-        }
-        Ok(rows)
-    }
-}
-
-async fn fetch_event(
-    reader: &mut HistoryReader<'_>,
-    run_id: &str,
-    event_id: &str,
-) -> Result<Event, CairnError> {
-    reader
-        .run_events_by_id(run_id, &[event_id.to_string()])
-        .await
-        .map_err(history_error)?
-        .into_iter()
-        .next()
-        .map(|row| row.event)
-        .ok_or_else(|| {
-            CairnError::from(DbError::Row(
-                "replacement history names an event its run does not hold".into(),
-            ))
-        })
-}
-
-async fn resolve_active_history(
-    db: &LocalDb,
-    reader: &mut HistoryReader<'_>,
-    job_id: &str,
-    job_runs: &[JobRun],
-) -> Result<ActiveWindowHistory, CairnError> {
-    let replacements = installed_history(db, job_id)
-        .await
-        .map_err(CairnError::from)?;
-    if replacements.is_empty() {
-        return Ok(ActiveWindowHistory::default());
-    }
-    let layout = active_layout(&replacements).map_err(CairnError::from)?;
-    let wanted: HashSet<String> = replacements
-        .iter()
-        .flat_map(|change| {
-            change
-                .abandoned_event_ids
-                .iter()
-                .chain([
-                    &change.cut_event_id,
-                    &change.context_event_id,
-                    &change.replacement_event_id,
-                ])
-                .cloned()
-        })
-        .collect();
-    let located = locate_job_events(db, reader, job_runs, wanted).await?;
-    let absent = || {
-        CairnError::from(DbError::Row(
-            "replacement history names an event this job does not hold".into(),
-        ))
-    };
-    let place = |event_id: &str| -> Result<(&str, TranscriptPosition), CairnError> {
-        let (run_id, sequence) = located.get(event_id).ok_or_else(absent)?;
-        let ordinal = job_runs
-            .iter()
-            .find(|run| &run.id == run_id)
-            .map(|run| run.ordinal)
-            .ok_or_else(absent)?;
-        Ok((
-            run_id.as_str(),
-            TranscriptPosition {
-                run_seq: ordinal,
-                sequence: *sequence,
-            },
-        ))
-    };
-
-    // `project_events` hides, per edit, every row of a run the suffix touches
-    // from the cut on, so a late completion of an abandoned run stays audit-only.
-    // The explicit suffix may begin earlier, at the context boundary.
-    let mut abandoned_from: std::collections::HashMap<String, i64> =
-        std::collections::HashMap::new();
-    for change in &replacements {
-        let (_, cut) = place(&change.cut_event_id)?;
-        let (_, context) = place(&change.context_event_id)?;
-        if context > cut
-            || !change
-                .abandoned_event_ids
-                .iter()
-                .any(|id| id == &change.context_event_id)
-        {
-            return Err(CairnError::from(DbError::Row(
-                "replacement context boundary is absent or after its cut".into(),
-            )));
-        }
-        for event_id in &change.abandoned_event_ids {
-            let (run_id, position) = place(event_id)?;
-            if position < context {
-                return Err(CairnError::from(DbError::Row(
-                    "replacement suffix does not match its exclusive cut".into(),
-                )));
-            }
-            // Rows of a run older than the cut's sit before the cut, so only
-            // their explicit ids are abandoned.
-            let from = match position.run_seq.cmp(&cut.run_seq) {
-                std::cmp::Ordering::Less => continue,
-                std::cmp::Ordering::Equal => cut.sequence,
-                std::cmp::Ordering::Greater => i64::MIN,
-            };
-            abandoned_from
-                .entry(run_id.to_string())
-                .and_modify(|current| *current = (*current).min(from))
-                .or_insert(from);
-        }
-    }
-    let correction_of: std::collections::HashMap<&str, &str> = replacements
-        .iter()
-        .map(|change| {
-            (
-                change.operation_id.as_str(),
-                change.replacement_event_id.as_str(),
-            )
-        })
-        .collect();
-    for event_id in &layout.replacement_event_ids {
-        place(event_id)?;
-    }
-
-    let mut slots = Vec::with_capacity(layout.slots.len());
-    for slot in &layout.slots {
-        let (slot_run_id, position) = place(&slot.slot_event_id)?;
-        let corrected = match &slot.corrected_event_id {
-            Some(event_id) => {
-                let (run_id, at) = place(event_id)?;
-                // A correction is stored in a fresh run. One inside an abandoned
-                // run's tail would take its own reply down with the suffix.
-                if abandoned_from
-                    .get(run_id)
-                    .is_some_and(|from| at.sequence >= *from)
-                {
-                    return Err(CairnError::from(DbError::Row(
-                        "replacement shares a run with its abandoned suffix".into(),
-                    )));
-                }
-                Some((event_id.clone(), run_id.to_string()))
-            }
-            None => None,
-        };
-        let mut notices = Vec::with_capacity(slot.effects_notices.len());
-        for (operation_id, text) in &slot.effects_notices {
-            let event_id = correction_of
-                .get(operation_id.as_str())
-                .ok_or_else(absent)?;
-            let (run_id, _) = place(event_id)?;
-            notices.push(PlacedNotice {
-                operation_id: operation_id.clone(),
-                text: text.clone(),
-                corrected: (event_id.to_string(), run_id.to_string()),
-            });
-        }
-        slots.push(PlacedSlot {
-            position,
-            slot_run_id: slot_run_id.to_string(),
-            slot_event_id: slot.slot_event_id.clone(),
-            retained_items: slot.retained_items,
-            notices,
-            corrected,
-        });
-    }
-    Ok(ActiveWindowHistory {
-        revision: layout.revision,
-        hidden: layout.hidden,
-        abandoned_from,
-        slots,
-    })
-}
-
-/// `(run id, sequence)` of each event in `wanted` that one of the job's runs
-/// holds. Hot rows answer in bulk by primary key; an id that is not hot is
-/// looked for in the job's archived runs.
-async fn locate_job_events(
-    db: &LocalDb,
-    reader: &mut HistoryReader<'_>,
-    job_runs: &[JobRun],
-    wanted: HashSet<String>,
-) -> Result<std::collections::HashMap<String, (String, i64)>, CairnError> {
-    let job_run_ids: HashSet<&str> = job_runs.iter().map(|run| run.id.as_str()).collect();
-    let wanted: Vec<String> = wanted.into_iter().collect();
-    let mut located = std::collections::HashMap::new();
-    for chunk in wanted.chunks(256) {
-        let (placeholders, binds) = text_in_list(chunk);
-        let rows = db
-            .query_all(
-                format!("SELECT id, run_id, sequence FROM events WHERE id IN ({placeholders})"),
-                binds,
-                |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?)),
-            )
-            .await
-            .map_err(CairnError::from)?;
-        for (id, run_id, sequence) in rows {
-            if job_run_ids.contains(run_id.as_str()) {
-                located.insert(id, (run_id, sequence));
-            }
-        }
-    }
-    let run_ids: Vec<String> = job_runs.iter().map(|run| run.id.clone()).collect();
-    for event_id in wanted {
-        if located.contains_key(&event_id) {
-            continue;
-        }
-        if let Some(location) = reader
-            .locate_event(&run_ids, &event_id)
-            .await
-            .map_err(history_error)?
-        {
-            located.insert(event_id, (location.run_id, location.sequence));
-        }
-    }
-    Ok(located)
 }
 
 fn history_error(error: HistoryError) -> CairnError {
@@ -734,145 +308,56 @@ async fn prime_transcript_sources(
         .map_err(history_error)
 }
 
-/// One backward page of the active transcript, oldest first, each row with its
-/// logical position when that differs from its physical one, and the backward
-/// cursor for the page after it.
+/// One backward page of the transcript, oldest first, with the backward cursor
+/// for the page after it.
 ///
 /// Walks the lineage's runs newest to oldest and pages each one on
 /// `idx_events_run_sequence` (`run_id = ? AND sequence < ? ORDER BY sequence
 /// DESC LIMIT ?`), so a page costs what it returns rather than what precedes
 /// it. Runs are long (hundreds of events), so a page usually cuts inside one.
-/// Rows the active history hides do not count toward `limit`; the walk reads on
-/// past them.
 ///
 /// The page then snaps back to the start of the turn its oldest event belongs
 /// to, up to twice `limit`, so a page boundary does not split a tool call from
-/// its result or break up a lifecycle group. Last, every slot the page's span
-/// covers receives the rows shown there, whatever page they are stored on.
+/// its result or break up a lifecycle group.
 async fn load_transcript_page(
     reader: &mut HistoryReader<'_>,
     runs: &[(&str, i64)],
     before: Option<TranscriptPosition>,
     limit: usize,
-    history: &ActiveWindowHistory,
-) -> Result<
-    (
-        Vec<(Option<LogicalPosition>, Event)>,
-        Option<TranscriptPosition>,
-    ),
-    CairnError,
-> {
+) -> Result<(Vec<Event>, Option<TranscriptPosition>), CairnError> {
     let limit = limit.clamp(1, TRANSCRIPT_PAGE_LIMIT_MAX);
-    let mut walk = PageWalk::default();
-    'runs: for (run_id, ordinal) in runs.iter().rev() {
-        let mut below = match before {
+    // Newest first while walking: (run ordinal, event).
+    let mut page: Vec<(i64, Event)> = Vec::new();
+    let mut reached_head = true;
+    for (run_id, ordinal) in runs.iter().rev() {
+        let below = match before {
             Some(position) if *ordinal > position.run_seq => continue,
             Some(position) if *ordinal == position.run_seq => position.sequence,
             _ => i64::MAX,
         };
-        loop {
-            let want = limit - walk.visible.len();
-            let rows = load_run_events_before(reader, run_id, below, None, want).await?;
-            let exhausted = rows.len() < want;
-            for event in rows {
-                below = i64::from(event.sequence);
-                walk.take(*ordinal, run_id, event, history);
-            }
-            if walk.visible.len() >= limit {
-                walk.reached_head = false;
-                break 'runs;
-            }
-            if exhausted {
-                break;
-            }
+        let remaining = limit - page.len();
+        let rows = load_run_events_before(reader, run_id, below, None, remaining).await?;
+        page.extend(rows.into_iter().map(|event| (*ordinal, event)));
+        if page.len() >= limit {
+            reached_head = false;
+            break;
         }
     }
 
-    if !walk.reached_head {
-        snap_page_to_turn_start(reader, &mut walk, limit * 2, history).await?;
+    if !reached_head {
+        snap_page_to_turn_start(reader, runs, &mut page, limit * 2).await?;
     }
 
-    let older = if walk.reached_head {
+    let older = if reached_head {
         None
     } else {
-        walk.oldest.as_ref().map(|oldest| oldest.position)
-    };
-    let mut page: Vec<(LogicalPosition, bool, Event)> = walk
-        .visible
-        .into_iter()
-        .rev()
-        .map(|(position, event)| {
-            let logical = LogicalPosition {
-                run_seq: position.run_seq,
-                sequence: position.sequence,
-                item: 0,
-            };
-            (logical, false, event)
-        })
-        .collect();
-    // The page spans `[older, before)`: a slot at `older` belongs to this page,
-    // because the next one reads strictly below it.
-    let lineage: HashSet<i64> = runs.iter().map(|(_, ordinal)| *ordinal).collect();
-    for slot in &history.slots {
-        let covered = lineage.contains(&slot.position.run_seq)
-            && older.is_none_or(|floor| slot.position >= floor)
-            && before.is_none_or(|ceiling| slot.position < ceiling);
-        if covered {
-            for (logical, event) in slot.rows(reader, &history.hidden).await? {
-                page.push((logical, true, event));
-            }
-        }
-    }
-    page.sort_by_key(|(logical, _, _)| *logical);
-    Ok((
-        page.into_iter()
-            .map(|(logical, relocated, event)| (relocated.then_some(logical), event))
-            .collect(),
-        older,
-    ))
-}
-
-/// The oldest row a backward walk read, shown or hidden: the cursor and the
-/// turn snap both continue from where reading stopped, not from the oldest
-/// visible row.
-struct WalkedRow {
-    position: TranscriptPosition,
-    run_id: String,
-    turn_id: Option<String>,
-}
-
-struct PageWalk {
-    /// Newest first.
-    visible: Vec<(TranscriptPosition, Event)>,
-    oldest: Option<WalkedRow>,
-    reached_head: bool,
-}
-
-impl Default for PageWalk {
-    fn default() -> Self {
-        PageWalk {
-            visible: Vec::new(),
-            oldest: None,
-            reached_head: true,
-        }
-    }
-}
-
-impl PageWalk {
-    fn take(&mut self, ordinal: i64, run_id: &str, event: Event, history: &ActiveWindowHistory) {
-        let position = TranscriptPosition {
-            run_seq: ordinal,
+        page.last().map(|(ordinal, event)| TranscriptPosition {
+            run_seq: *ordinal,
             sequence: i64::from(event.sequence),
-        };
-        self.oldest = Some(WalkedRow {
-            position,
-            run_id: run_id.to_string(),
-            turn_id: event.turn_id.clone(),
-        });
-        if !history.hides(&event) {
-            self.visible.push((position, event));
-        }
-    }
+        })
+    };
+    page.reverse();
+    Ok((page.into_iter().map(|(_, event)| event).collect(), older))
 }
 
 /// A run's events with `floor <= sequence < below`, newest first, reconstructed
@@ -897,39 +382,43 @@ async fn load_run_events_before(
     Ok(page.into_events())
 }
 
-/// Extend a walk back to the first event of the turn its oldest row belongs
-/// to, without growing the visible page past `cap` events.
+/// Extend a newest-first `page` back to the first event of the turn its oldest
+/// event belongs to, without growing it past `cap` events.
 async fn snap_page_to_turn_start(
     reader: &mut HistoryReader<'_>,
-    walk: &mut PageWalk,
+    runs: &[(&str, i64)],
+    page: &mut Vec<(i64, Event)>,
     cap: usize,
-    history: &ActiveWindowHistory,
 ) -> Result<(), CairnError> {
-    let Some(oldest) = walk.oldest.as_ref() else {
+    let Some((ordinal, oldest)) = page.last() else {
         return Ok(());
     };
     let Some(turn_id) = oldest.turn_id.clone() else {
         return Ok(());
     };
-    let room = cap.saturating_sub(walk.visible.len());
+    let room = cap.saturating_sub(page.len());
     if room == 0 {
         return Ok(());
     }
-    let ordinal = oldest.position.run_seq;
-    let oldest_sequence = oldest.position.sequence;
-    let run_id = oldest.run_id.clone();
+    let ordinal = *ordinal;
+    let oldest_sequence = i64::from(oldest.sequence);
+    let Some(run_id) = runs
+        .iter()
+        .find(|(_, run_ordinal)| *run_ordinal == ordinal)
+        .map(|(run_id, _)| *run_id)
+    else {
+        return Ok(());
+    };
     let turn_start = reader
-        .turn_start_sequence(&turn_id, &run_id)
+        .turn_start_sequence(&turn_id, run_id)
         .await
         .map_err(history_error)?;
     let Some(turn_start) = turn_start.filter(|start| *start < oldest_sequence) else {
         return Ok(());
     };
     let rows =
-        load_run_events_before(reader, &run_id, oldest_sequence, Some(turn_start), room).await?;
-    for event in rows {
-        walk.take(ordinal, &run_id, event, history);
-    }
+        load_run_events_before(reader, run_id, oldest_sequence, Some(turn_start), room).await?;
+    page.extend(rows.into_iter().map(|event| (ordinal, event)));
     Ok(())
 }
 
@@ -2479,12 +1968,6 @@ async fn reconcile_stale_runs_db(
                            SELECT 1 FROM runs r
                            WHERE r.job_id = t.job_id
                              AND r.status IN ('starting', 'live')
-                       )
-                       -- An installed message replacement's turn is its
-                       -- durable launch intent, relaunched after this sweep.
-                       AND NOT EXISTS (
-                           SELECT 1 FROM message_replacements m
-                           WHERE m.new_turn_id = t.id AND m.stage = 'installed'
                        )",
                     params![boot_at],
                 )
@@ -2631,20 +2114,20 @@ async fn reconcile_stale_runs_db(
             // once per candidate job.
             let mut rows = conn
                 .query(
-                    concat!("SELECT j.id
+                    "SELECT j.id
                      FROM jobs j
                      WHERE j.status IN ('running', 'pending', 'idle', 'blocked')
                        AND j.thread_id IS NULL
                        AND EXISTS (
                            SELECT 1 FROM issues i
                            WHERE i.id = j.issue_id
-                             AND i.status IN (", cairn_db::resolved_issue_statuses_sql!(), ")
+                             AND i.status IN ('merged', 'closed')
                        )
                        AND NOT EXISTS (
                            SELECT 1 FROM runs r
                            WHERE r.job_id = j.id
                              AND r.status IN ('starting', 'live')
-                       )"),
+                       )",
                     (),
                 )
                 .await?;
@@ -3854,240 +3337,6 @@ mod tests {
         assert_eq!(window_ids(&whole), vec!["e3", "e4", "e5", "e6", "e7", "e8"]);
     }
 
-    async fn insert_row(
-        db: &LocalDb,
-        id: &str,
-        run: &str,
-        session: &str,
-        sequence: i64,
-        data: &str,
-    ) {
-        let event_type: String = serde_json::from_str::<serde_json::Value>(data).unwrap()
-            ["eventType"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        db.execute(
-            "INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?4)",
-            params![id, run, session, sequence, event_type.as_str(), data],
-        )
-        .await
-        .unwrap();
-    }
-
-    fn message(event_type: &str, content: &str) -> String {
-        json!({"eventType": event_type, "content": content}).to_string()
-    }
-
-    /// sess-1/run-1: A, its answer, a bundled carrier B whose second item is the
-    /// edited message, and B's answer. The replacement session sess-2 (a
-    /// rotation of sess-1) holds the correction C and its answer in run-2.
-    async fn seed_replaced_history(db: &LocalDb) {
-        seed_job_run(db, "sess-1").await;
-        db.execute_script(
-            "INSERT INTO sessions(id,job_id,status,created_at,updated_at) VALUES ('sess-1','job-1','closed',1,1);
-             INSERT INTO sessions(id,job_id,status,parent_session_id,created_at,updated_at)
-             VALUES ('sess-2','job-1','open','sess-1',2,2);
-             UPDATE sessions SET replaced_by_id = 'sess-2' WHERE id = 'sess-1';
-             INSERT INTO runs(id,job_id,status,session_id,created_at,updated_at)
-             VALUES ('run-2','job-1','live','sess-2',2,2);
-             UPDATE jobs SET current_session_id = 'sess-2' WHERE id = 'job-1';",
-        )
-        .await
-        .unwrap();
-        let carrier = json!({
-            "eventType": "attention:briefing",
-            "content": "two messages",
-            "raw": {
-                "delivery_items": [
-                    {"event_type": "user", "content": "kept first"},
-                    {"event_type": "user", "content": "typo"}
-                ],
-                "attention_push_ids": ["p1", "p2"]
-            }
-        })
-        .to_string();
-        insert_row(db, "A", "run-1", "sess-1", 1, &message("user", "A")).await;
-        insert_row(
-            db,
-            "A-ans",
-            "run-1",
-            "sess-1",
-            2,
-            &message("assistant", "a"),
-        )
-        .await;
-        insert_row(db, "B", "run-1", "sess-1", 3, &carrier).await;
-        insert_row(
-            db,
-            "B-ans",
-            "run-1",
-            "sess-1",
-            4,
-            &message("assistant", "b"),
-        )
-        .await;
-        insert_row(db, "C", "run-2", "sess-2", 1, &message("user", "fixed")).await;
-        insert_row(
-            db,
-            "C-ans",
-            "run-2",
-            "sess-2",
-            2,
-            &message("assistant", "c"),
-        )
-        .await;
-    }
-
-    async fn install_replacement(db: &LocalDb, cut_item_ordinal: i64, corrected: &str) {
-        db.execute(
-            "INSERT INTO message_replacements
-             (id,job_id,idempotency_key,request_payload,expected_history_revision,send_generation,
-              target_delivery_id,target_revision,captured_turn_id,old_session_id,replacement_payload,
-              cut_event_id,cut_item_ordinal,abandoned_event_ids,continuation,stage,new_session_id,
-              new_turn_id,new_run_id,replacement_event_id,installed_revision,created_at,
-              context_cut_event_id,effects_notice)
-             VALUES ('op-1','job-1','key','{}',0,0,'delivery',0,'turn','sess-1','{}',
-                     'B',?1,'[\"A-ans\",\"B\",\"B-ans\"]','{}','installed','sess-2','turn-2',
-                     'run-2',?2,1,3,'A-ans','EFFECTS_NOTICE')",
-            params![cut_item_ordinal, corrected],
-        )
-        .await
-        .unwrap();
-    }
-
-    fn position(run_seq: i64, sequence: i64) -> TranscriptPosition {
-        TranscriptPosition { run_seq, sequence }
-    }
-
-    /// An installed replacement rewrites every window, not only the page that
-    /// holds the cut: the correction stored in the newest run is shown at the
-    /// original slot after the carrier items it kept, the abandoned suffix and a
-    /// late completion of its run are gone, the revision moves, and a walk of
-    /// one-row pages stitches to exactly the canonical full-history projection.
-    #[tokio::test]
-    async fn a_replacement_rewrites_every_window_at_its_revision() {
-        let db = cairn_db::storage::migrated_test_db("transcript-active-history.db").await;
-        seed_replaced_history(&db).await;
-        let before = page(&db, TranscriptWindow::Tail { limit: 500 }).await;
-        assert_eq!(before.history_revision, 0);
-        assert!(window_ids(&before).contains(&"B"));
-        assert!(before.logical_positions.is_empty());
-
-        install_replacement(&db, 1, "C").await;
-        insert_row(
-            &db,
-            "B-late",
-            "run-1",
-            "sess-1",
-            5,
-            &message("tool_result", "late"),
-        )
-        .await;
-        // A-ans may hold text from both sides of the edited delivery, so the
-        // context boundary abandons it whole; the effects notice precedes C.
-        let active = vec!["A", "B:item:0", "op-1:effects", "C", "C-ans"];
-
-        let tail = page(&db, TranscriptWindow::Tail { limit: 500 }).await;
-        assert_eq!(tail.history_revision, 1);
-        assert_eq!(window_ids(&tail), active);
-        let slot = |item| LogicalPosition {
-            run_seq: 1,
-            sequence: 3,
-            item,
-        };
-        assert_eq!(tail.logical_positions.len(), 3);
-        assert_eq!(tail.logical_positions["op-1:effects"], slot(1));
-        let notice = tail
-            .events
-            .iter()
-            .find(|event| event.id == "op-1:effects")
-            .unwrap();
-        assert_eq!(notice.event_type, "system:message");
-        assert!(notice.data.contains("EFFECTS_NOTICE"));
-        assert_eq!(tail.logical_positions["B:item:0"], slot(0));
-        assert_eq!(tail.logical_positions["C"], slot(2));
-        let corrected = tail.events.iter().find(|event| event.id == "C").unwrap();
-        assert_eq!(
-            (corrected.run_id.as_str(), corrected.sequence),
-            ("run-2", 1)
-        );
-        assert!(tail.events[1].data.contains("kept first"));
-
-        let canonical = cairn_db::storage::events::job_history::load_job_history(
-            &db,
-            "job-1",
-            cairn_db::storage::message_replacements::HistoryMode::Active,
-        )
-        .await
-        .unwrap();
-        let canonical: Vec<&str> = canonical.iter().map(|event| event.id.as_str()).collect();
-        assert_eq!(canonical, active);
-
-        let newest = page(&db, TranscriptWindow::Tail { limit: 1 }).await;
-        let mut stitched: Vec<String> = window_ids(&newest)
-            .iter()
-            .map(|id| id.to_string())
-            .collect();
-        let mut older = newest.older;
-        while let Some(position) = older {
-            let window = page(&db, TranscriptWindow::Before { position, limit: 1 }).await;
-            assert_eq!(window.history_revision, 1);
-            let mut ids: Vec<String> = window_ids(&window)
-                .iter()
-                .map(|id| id.to_string())
-                .collect();
-            ids.append(&mut stitched);
-            stitched = ids;
-            older = window.older;
-        }
-        assert_eq!(stitched, active);
-
-        for (event, expected) in [
-            ("A", Some(position(1, 1))),
-            ("B:item:0", Some(position(1, 3))),
-            ("op-1:effects", Some(position(1, 3))),
-            ("A-ans", None),
-            ("C", Some(position(1, 3))),
-            ("C-ans", Some(position(2, 2))),
-            ("B", None),
-            ("B-ans", None),
-            ("B-late", None),
-        ] {
-            assert_eq!(
-                locate_job_event(&db, "job-1", event).await.unwrap(),
-                expected,
-                "{event}"
-            );
-        }
-
-        let delta = page(&db, TranscriptWindow::After { rowid: 0 }).await;
-        assert_eq!(delta.history_revision, 1);
-        assert_eq!(window_ids(&delta), vec!["C", "C-ans"]);
-        assert_eq!(delta.logical_positions["C"], slot(2));
-    }
-
-    /// A journal whose correction is not stored must not hide the suffix it
-    /// names: every read fails instead.
-    #[tokio::test]
-    async fn a_journal_naming_an_absent_correction_fails_closed() {
-        let db = cairn_db::storage::migrated_test_db("transcript-absent-correction.db").await;
-        seed_replaced_history(&db).await;
-        install_replacement(&db, 0, "never-written").await;
-        assert!(
-            list_job_transcript_window(&db, "job-1", TranscriptWindow::Tail { limit: 500 })
-                .await
-                .is_err()
-        );
-        assert!(
-            list_job_transcript_window(&db, "job-1", TranscriptWindow::After { rowid: 0 })
-                .await
-                .is_err()
-        );
-        assert!(locate_job_event(&db, "job-1", "A").await.is_err());
-    }
-
     /// The bodies the transcript list never renders are withheld from every
     /// list page — archived or not — and come back whole through the
     /// single-event fetch.
@@ -4476,7 +3725,7 @@ mod tests {
         assert!(
             events_plan.contains("idx_events_run_sequence")
                 && !events_plan.contains("SCAN")
-                && !cairn_db::storage::plan_has_sort(&events_plan),
+                && !events_plan.contains("SORTER"),
             "a run's events past a sequence are a range seek: {events_plan}"
         );
     }
@@ -4641,9 +3890,9 @@ mod tests {
             "the page step must seek idx_events_run_sequence, got {page_plan:?}"
         );
         assert!(
-            !page_plan
-                .iter()
-                .any(|step| step.contains("SCAN") || cairn_db::storage::plan_has_sort(step)),
+            !page_plan.iter().any(|step| step.contains("SCAN")
+                || step.contains("SORT")
+                || step.contains("B-TREE")),
             "the page step must neither scan nor sort, got {page_plan:?}"
         );
 
@@ -4679,9 +3928,9 @@ mod tests {
             delta_plan
                 .iter()
                 .any(|step| step.contains("idx_events_session_id"))
-                && !delta_plan
-                    .iter()
-                    .any(|step| step.contains("SCAN") || cairn_db::storage::plan_has_sort(step)),
+                && !delta_plan.iter().any(|step| step.contains("SCAN")
+                    || step.contains("SORT")
+                    || step.contains("B-TREE")),
             "delta must seek its session and rowid cursor: {delta_plan:?}"
         );
 

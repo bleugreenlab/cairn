@@ -174,82 +174,6 @@ async fn a_thread_that_muted_the_route_keeps_the_message_without_a_wake_and_a_fe
         "a muted Posts feed does not mute the route"
     );
 }
-/// A child's post reaches its parent thread passively. The owner delivery
-/// keeps the conversation record and a passive direct, dispatches no turn for
-/// the idle thread, and is carried by the thread's next wake. A post the
-/// classifier routes still wakes its thread at `queue`.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_owner_delivery_rides_along_and_the_classified_delivery_wakes() {
-    let (orch, _) = workspace(vec![choice_reply("devops", &[("devops", 0.82)])]).await;
-    let db = &orch.db.local;
-    db.execute_batch(
-        "INSERT INTO issues(id,project_id,number,title,parent_thread_id,created_at,updated_at)
-           VALUES('owned','p',42,'Owned','t-docs',1,1);
-         UPDATE jobs SET status = 'idle' WHERE id = 'j-docs';
-         UPDATE runs SET status = 'complete' WHERE id = 'r-docs';",
-    )
-    .await
-    .unwrap();
-    publish(
-        &orch,
-        Some("p"),
-        UNADDRESSED,
-        agent("cairn://p/cairn/42/1/builder"),
-    )
-    .await;
-    publish(&orch, Some("p"), UNADDRESSED, human()).await;
-
-    assert_eq!(
-        thread_messages(&orch)
-            .await
-            .into_iter()
-            .map(|(thread, _, _)| thread)
-            .collect::<Vec<_>>(),
-        ["devops", "docs"],
-        "both deliveries keep their conversation record"
-    );
-    assert_eq!(
-        directs_from(&orch, SENDER).await,
-        [
-            (session("devops"), Some("queue".to_string())),
-            (session("docs"), Some("passive".to_string())),
-        ]
-    );
-    let rousing = |job: String| async move {
-        cairn_attention::push::has_pending_waking_live(db, &job)
-            .await
-            .unwrap()
-    };
-    assert!(
-        rousing(session("devops")).await,
-        "the classified post wakes"
-    );
-    assert!(
-        !rousing(session("docs")).await,
-        "the owner delivery is no reason to resume the idle thread"
-    );
-    assert_eq!(
-        db.query_opt_i64(
-            "SELECT COUNT(*) FROM turns WHERE job_id = ?1",
-            (session("docs"),)
-        )
-        .await
-        .unwrap(),
-        Some(0),
-        "no turn is dispatched"
-    );
-    let carried = cairn_attention::push::list_pending_live(db, &session("docs"))
-        .await
-        .unwrap();
-    assert_eq!(
-        carried
-            .iter()
-            .map(|push| push.wake.as_str())
-            .collect::<Vec<_>>(),
-        ["passive"],
-        "the thread's next wake drains it"
-    );
-}
 /// The funnel's other senders are unchanged: the operator's own message is
 /// still the operator's turn, steering.
 #[tokio::test(flavor = "multi_thread")]
@@ -375,18 +299,12 @@ async fn the_authors_own_thread_is_dropped_as_actor_and_the_other_pick_delivered
                 (
                     "dropped".to_string(),
                     Some("actor".to_string()),
-                    Some(build_thread_uri(
-                        PROJECT,
-                        &cairn_uri::ThreadHome::top("devops")
-                    ))
+                    Some(build_thread_uri(PROJECT, "devops"))
                 ),
                 (
                     "fired".to_string(),
                     None,
-                    Some(build_thread_uri(
-                        PROJECT,
-                        &cairn_uri::ThreadHome::top("docs")
-                    ))
+                    Some(build_thread_uri(PROJECT, "docs"))
                 ),
             ],
             "{author}"
@@ -423,9 +341,9 @@ async fn the_authors_own_thread_is_dropped_as_actor_and_the_other_pick_delivered
         assert_eq!(
             preview.sink_previews[0]["targets"],
             json!([
-                {"address": build_thread_uri(PROJECT, &cairn_uri::ThreadHome::top("devops")), "dropped": "actor",
-                 "error": format!("{} wrote this fact, and a route never delivers a fact to its own actor", build_thread_uri(PROJECT, &cairn_uri::ThreadHome::top("devops")))},
-                {"address": build_thread_uri(PROJECT, &cairn_uri::ThreadHome::top("docs"))},
+                {"address": build_thread_uri(PROJECT, "devops"), "dropped": "actor",
+                 "error": format!("{} wrote this fact, and a route never delivers a fact to its own actor", build_thread_uri(PROJECT, "devops"))},
+                {"address": build_thread_uri(PROJECT, "docs")},
             ]),
             "{author}: the Playground shows the drop as a drop"
         );

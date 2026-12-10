@@ -186,10 +186,6 @@ pub struct SearchFilters {
     /// must-not terms inside the index query, before its limit.
     #[serde(default)]
     pub exclude_content_types: Vec<String>,
-    /// Source keys (`{content_type}:{id}`) a result must not have, applied
-    /// like `exclude_content_types`: the asking turn's own events.
-    #[serde(default)]
-    pub exclude_keys: Vec<String>,
     /// Maximum results to return; `None` is every match. A model-facing
     /// search pages this itself (see `cairn_core::search::search_content`).
     pub limit: Option<usize>,

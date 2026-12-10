@@ -10,7 +10,7 @@
 //! agree on which held executions are still waiting to start, so that
 //! predicate lives here too.
 
-/// True when issue `resolved_issue` is resolved: merged, closed or done. This is the
+/// True when issue `resolved_issue` is resolved: merged or closed. This is the
 /// ONE definition of the issue half of execution liveness. [`live_execution_sql!`]
 /// (and so the gate sweep's [`awaiting_release_sql!`]) excludes an execution on
 /// such an issue, and filing an execution refuses such an issue, so release and
@@ -20,18 +20,7 @@
 #[macro_export]
 macro_rules! resolved_issue_sql {
     () => {
-        "(resolved_issue.merged_at IS NOT NULL OR resolved_issue.closed_at IS NOT NULL OR resolved_issue.done_at IS NOT NULL)"
-    };
-}
-
-/// The issue statuses a resolution writes, as an SQL list body: the ONE
-/// spelling of "resolved" for queries that read `issues.status` rather than the
-/// timestamps [`resolved_issue_sql!`] reads. Use inside `concat!`, e.g.
-/// `concat!("i.status NOT IN (", resolved_issue_statuses_sql!(), ")")`.
-#[macro_export]
-macro_rules! resolved_issue_statuses_sql {
-    () => {
-        "'merged','closed','done'"
+        "(resolved_issue.merged_at IS NOT NULL OR resolved_issue.closed_at IS NOT NULL)"
     };
 }
 
@@ -210,7 +199,7 @@ macro_rules! launch_held_execution_sql {
             $crate::supply_hold_owns_job_sql!(),
             ") AND ", $crate::live_execution_sql!(),
             " AND EXISTS (SELECT 1 FROM issues held_issue WHERE held_issue.id = e.issue_id
-                           AND held_issue.merged_at IS NULL AND held_issue.closed_at IS NULL AND held_issue.done_at IS NULL)
+                           AND held_issue.merged_at IS NULL AND held_issue.closed_at IS NULL)
               AND NOT EXISTS (SELECT 1 FROM jobs live_job WHERE live_job.execution_id = e.id
                    AND (live_job.status = 'running' OR (live_job.status = 'pending'
                         AND NOT EXISTS (SELECT 1 FROM provider_limit_holds h
@@ -253,7 +242,7 @@ macro_rules! nonterminal_job_sql {
 macro_rules! open_thread_child_sql {
     () => {
         concat!(
-            "i.merged_at IS NULL AND i.closed_at IS NULL AND i.done_at IS NULL AND (EXISTS (SELECT 1 FROM executions e JOIN jobs j ON j.execution_id = e.id WHERE e.issue_id = i.id AND ",
+            "i.merged_at IS NULL AND i.closed_at IS NULL AND (EXISTS (SELECT 1 FROM executions e JOIN jobs j ON j.execution_id = e.id WHERE e.issue_id = i.id AND ",
             $crate::live_execution_sql!(),
             " AND NOT (",
             $crate::gated_unreleased_sql!(),

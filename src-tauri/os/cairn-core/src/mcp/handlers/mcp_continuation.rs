@@ -52,7 +52,7 @@ async fn dispatch_pending_operation(
                 .call_tool_once(
                     &state.session_key,
                     &state.server,
-                    &state.brokered("mcp continuation round").await?,
+                    &state.brokered("mcp continuation round")?,
                     &state.tool,
                     state.arguments.clone(),
                     Some(input_responses),
@@ -74,7 +74,7 @@ async fn dispatch_pending_operation(
                 .update_task(
                     &state.session_key,
                     &state.server,
-                    &state.brokered("mcp task input").await?,
+                    &state.brokered("mcp task input")?,
                     &task_id,
                     input_responses,
                     Some(&operation_id),
@@ -148,8 +148,8 @@ impl McpContinuationState {
     /// `server` is the scoped credential key, which is also what the gateway
     /// receives, so the config is resolved against exactly the credentials the
     /// call will authenticate with.
-    async fn brokered(&self, purpose: &str) -> Result<crate::security::BrokeredMcpConfig, String> {
-        self.config.brokered(&self.server, purpose).await
+    fn brokered(&self, purpose: &str) -> Result<crate::security::BrokeredMcpConfig, String> {
+        self.config.brokered(&self.server, purpose)
     }
 }
 
@@ -517,7 +517,7 @@ async fn drive_inner(
         .get_task(
             &state.session_key,
             &state.server,
-            &state.brokered("mcp task poll").await?,
+            &state.brokered("mcp task poll")?,
             &task.id,
         )
         .await?
@@ -848,9 +848,7 @@ mod tests {
         );
 
         // And the reference still resolves when the call actually happens.
-        let brokered = futures_util::FutureExt::now_or_never(state.brokered("test"))
-            .expect("expansion without a slot completes at once")
-            .unwrap();
+        let brokered = state.brokered("test").unwrap();
         assert_eq!(
             brokered
                 .resolved_for_connect()
@@ -864,7 +862,7 @@ mod tests {
     async fn db() -> LocalDb {
         let db = LocalDb::open(":memory:").await.unwrap();
         db.exclusive(|conn| Box::pin(async move {
-            conn.execute_batch("CREATE TABLE agent_waits(id TEXT PRIMARY KEY,job_id TEXT,state TEXT NOT NULL,condition_json TEXT NOT NULL,deadline_ms INTEGER,created_at INTEGER DEFAULT 0,kind TEXT,due_at_ms INTEGER,next_poll_at_ms INTEGER,pending_prompt_id TEXT); CREATE TABLE prompts(id TEXT PRIMARY KEY,response TEXT,answered_at INTEGER,mcp_wait_id TEXT REFERENCES agent_waits(id),mcp_consumed_at INTEGER,withdrawn_at INTEGER); CREATE TABLE parent_wakes(kind TEXT NOT NULL,source_id TEXT NOT NULL,state TEXT NOT NULL,finished_at INTEGER); CREATE TABLE operator_notifications(kind TEXT NOT NULL,source_id TEXT NOT NULL,project_id TEXT NOT NULL,job_id TEXT,cause_open INTEGER NOT NULL,resolved_at INTEGER,on_current_turn INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(kind,source_id));").await?;
+            conn.execute_batch("CREATE TABLE agent_waits(id TEXT PRIMARY KEY,job_id TEXT,state TEXT NOT NULL,condition_json TEXT NOT NULL,deadline_ms INTEGER,created_at INTEGER DEFAULT 0,kind TEXT,due_at_ms INTEGER,next_poll_at_ms INTEGER,pending_prompt_id TEXT); CREATE TABLE prompts(id TEXT PRIMARY KEY,response TEXT,answered_at INTEGER,mcp_wait_id TEXT REFERENCES agent_waits(id),mcp_consumed_at INTEGER,withdrawn_at INTEGER); CREATE TABLE operator_notifications(kind TEXT NOT NULL,source_id TEXT NOT NULL,project_id TEXT NOT NULL,job_id TEXT,cause_open INTEGER NOT NULL,resolved_at INTEGER,on_current_turn INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(kind,source_id));").await?;
             Ok(())
         })).await.unwrap();
         db

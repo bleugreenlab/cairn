@@ -204,7 +204,6 @@ impl TranscriptBuilder {
                 will_retry: true, ..
             }
             | SessionEvent::Started { .. }
-            | SessionEvent::SubscriptionTier { .. }
             | SessionEvent::ServerRequest { .. }
             | SessionEvent::RateLimit { .. }
             | SessionEvent::CredentialRejected

@@ -8,20 +8,20 @@
 //! directory is resolved inside the checkout. The act is offered only on an
 //! executor whose measured `OperatorCredentialRead` edge is `Refused` and
 //! current, and the acceptance binds that exact measurement and connection,
-//! because the executor re-probes an edge whose inputs moved, and a floor
-//! measured after acceptance is not the one the operator accepted.
+//! because containment is measured at executor start and replayed rather than
+//! re-probed.
 
 use cairn_common::adjustment::Adjustment;
 use cairn_common::executor_protocol::{
-    ContainmentDeficiency, EdgeDisposition, EdgeId, EdgeRequirement, ExecutorHealthStatus,
-    ExecutorInspection, MaximumDisposition, MutationPolicy, NodeScratchGrant, PeerFeature,
-    ProcessClass, ProcessSandboxMode, WorkloadEnvelope,
+    EdgeDisposition, EdgeId, EdgeRequirement, ExecutorHealthStatus, ExecutorInspection,
+    MaximumDisposition, MutationPolicy, NodeScratchGrant, PeerFeature, ProcessClass,
+    WorkloadEnvelope,
 };
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{
     DeclaredCommandTarget, ExecutorFloorWitness, FencedCommandAcceptance, FencedCommandAct,
-    FencedCommandCommitFacts, FencedCommandExecutorFacts, FencedCommandFacts, FencedCommandSandbox,
-    FencedCommandTarget,
+    FencedCommandCommitFacts, FencedCommandExecutorFacts, FencedCommandFacts,
+    FencedCommandScratchFacts, FencedCommandTarget,
 };
 use cairn_common::run_contract::RUN_BATCH_CEILING_MS;
 use serde_json::Value;
@@ -53,40 +53,9 @@ pub(crate) struct OperatorAct {
     /// `AllowDelta` only for a declared `lands` act, whose tracked changes come
     /// back to be sealed; every other act's are discarded with the cell.
     mutation_policy: MutationPolicy,
-    /// What the batch runs under: [`filed_sandbox`] of the act, or no sandbox
-    /// for Cairn's one rerun of a floored act a sandbox refused. The batch,
-    /// the card's facts and the report all read it from here.
-    sandbox: ProcessSandboxMode,
-    /// Whether the fleet records this cell's grant against its request
-    /// attempt before sending it. Required, never optional: a `fenced_command`
-    /// cell that reaches its grant with no policy is refused, not sent.
-    grant_record: GrantRecord,
-}
-
-/// A `fenced_command` cell's grant-record policy.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum GrantRecord {
-    /// The attempt's first cell: write `granted_at` under this claim, then
-    /// send. A failed write sends nothing.
-    RecordBeforeSend(GrantMarker),
-    /// A rerun with no sandbox, or a later `lands` run: an earlier cell of
-    /// the same attempt was sent, and its record already stands.
-    AlreadyGranted,
-}
-
-/// Which request attempt a cell's grant is recorded against, and under which
-/// consumer claim (`store::mark_attempt_granted`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GrantMarker {
-    pub(crate) attempt_id: String,
-    pub(crate) claim_id: String,
 }
 
 impl OperatorAct {
-    pub(crate) fn grant_record(&self) -> &GrantRecord {
-        &self.grant_record
-    }
-
     pub(crate) fn act(&self) -> &FencedCommandAct {
         &self.act
     }
@@ -115,48 +84,28 @@ impl OperatorAct {
         self.mutation_policy.clone()
     }
 
-    pub(crate) fn sandbox(&self) -> ProcessSandboxMode {
-        self.sandbox
-    }
-
     #[cfg(test)]
     pub(crate) fn for_test(act: FencedCommandAct) -> Self {
         Self {
             base_commit: act.commit.clone(),
-            sandbox: filed_sandbox(&act),
             act,
             repository: "/repo".into(),
             cell_request_id: "cell-request".into(),
             cell_attempt_id: "cell-attempt".into(),
             node_scratch: None,
             mutation_policy: MutationPolicy::PureVerdict,
-            grant_record: GrantRecord::AlreadyGranted,
         }
-    }
-}
-
-/// How a run request's result names the confinement a run ran under.
-pub(crate) fn confinement_phrase(sandbox: Option<ProcessSandboxMode>) -> &'static str {
-    match sandbox {
-        Some(ProcessSandboxMode::CredentialFloor) => ", under the credential floor",
-        Some(ProcessSandboxMode::OperatorUnsandboxed) => ", with no sandbox",
-        _ => "",
-    }
-}
-
-/// The confinement an act runs under as filed: the operator credential floor
-/// (outside the path fence, still unable to read Cairn's credentials), or no
-/// sandbox when the filing asked for none.
-pub(crate) fn filed_sandbox(act: &FencedCommandAct) -> ProcessSandboxMode {
-    match act.sandbox {
-        Some(FencedCommandSandbox::Unsandboxed) => ProcessSandboxMode::OperatorUnsandboxed,
-        None => ProcessSandboxMode::CredentialFloor,
     }
 }
 
 /// The card shows the command in full, so it is bounded where a person can
 /// still read every byte of it.
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
+
+/// The one sentence of consequence the card adds to what its other lines say
+/// (the machine, the commit and `$TMPDIR` are on them already).
+pub(crate) const CONSEQUENCE: &str =
+    "Runs once as you; the agent wrote the code at this commit, which is not shown here.";
 
 /// The containment a `fenced_command` executor must prove: an agent process
 /// there is measured unable to read Cairn's operator credential.
@@ -182,13 +131,7 @@ pub(crate) struct ExecutorFloor {
 }
 
 /// Why an executor cannot take the act, phrased for the agent and the card.
-/// `deficiency` is what placement refused the floor for, when it got that far.
-fn floor_refusal(
-    name: &str,
-    os: &str,
-    disposition: Option<&EdgeDisposition>,
-    deficiency: Option<&ContainmentDeficiency>,
-) -> String {
+fn floor_refusal(name: &str, os: &str, disposition: Option<&EdgeDisposition>) -> String {
     let measured = match disposition {
         None => "not measured".to_string(),
         Some(EdgeDisposition::Ambient { .. }) => {
@@ -196,16 +139,10 @@ fn floor_refusal(
         }
         Some(EdgeDisposition::Constrained { .. }) => "constrained, not refused".into(),
         Some(EdgeDisposition::Unmeasured { reason }) => format!("unmeasured ({reason})"),
-        Some(EdgeDisposition::Refused { .. }) => match deficiency {
-            Some(ContainmentDeficiency::FingerprintChanged) => format!(
-                "refused, but an input that could widen it (its sandbox profile or mount table) changed since that measurement, so it no longer stands. {name}'s executor re-measures it on its own about a minute after the change settles; file again shortly"
-            ),
-            Some(deficiency) => format!(
-                "refused, but that measurement is not current: {}",
-                deficiency.describe()
-            ),
-            None => "refused, but that measurement is not current for this executor".into(),
-        },
+        Some(EdgeDisposition::Refused { .. }) => {
+            "refused, but the measurement is not current for this executor's build, boot or inputs"
+                .into()
+        }
     };
     format!(
         "fenced_command is unavailable on {name} ({os}): its operator-credential floor is {measured}. \
@@ -222,11 +159,9 @@ pub(crate) fn floor_of(inspection: &ExecutorInspection) -> Result<ExecutorFloor,
     let name = inspection.name.clone();
     let os = capabilities.os.clone();
     // The act runs in the operator's login-shell environment, which an older
-    // executor would silently drop, and any act may run with no sandbox (filed
-    // so, or Cairn's rerun of a floored one a sandbox refused), which an older
-    // executor cannot do. The newest gate implies the older one. The colocated
-    // executor is the runner's own build.
-    let gate = PeerFeature::OperatorUnsandboxed;
+    // executor would silently drop; the colocated executor is the runner's own
+    // build.
+    let gate = PeerFeature::OperatorLoginShell;
     if !inspection.colocated && inspection.protocol_version.is_none_or(|v| v < gate.since()) {
         let speaks = match inspection.protocol_version {
             Some(version) => format!("speaks executor protocol v{version}"),
@@ -234,15 +169,15 @@ pub(crate) fn floor_of(inspection: &ExecutorInspection) -> Result<ExecutorFloor,
         };
         return Err(format!(
             "fenced_command is unavailable on {name}: it {speaks}, and running a command in your \
-             login shell's environment, with no sandbox when a tool refuses one, needs v{}. \
-             Update {name}'s executor, or name another executor",
+             login shell's environment needs v{}. Update {name}'s executor, or name another \
+             executor",
             gate.since()
         ));
     }
     let containment = capabilities
         .containment
         .as_ref()
-        .ok_or_else(|| floor_refusal(&name, &os, None, None))?;
+        .ok_or_else(|| floor_refusal(&name, &os, None))?;
     let observation = containment
         .observations
         .iter()
@@ -250,12 +185,12 @@ pub(crate) fn floor_of(inspection: &ExecutorInspection) -> Result<ExecutorFloor,
     let disposition = observation.map(|observation| &observation.disposition);
     containment
         .satisfies(&credential_floor_envelope())
-        .map_err(|refusal| floor_refusal(&name, &os, disposition, Some(&refusal.deficiency)))?;
-    let observation = observation.ok_or_else(|| floor_refusal(&name, &os, None, None))?;
+        .map_err(|_| floor_refusal(&name, &os, disposition))?;
+    let observation = observation.ok_or_else(|| floor_refusal(&name, &os, None))?;
     let scope = observation
         .disposition
         .positive_scope()
-        .ok_or_else(|| floor_refusal(&name, &os, disposition, None))?;
+        .ok_or_else(|| floor_refusal(&name, &os, disposition))?;
     Ok(ExecutorFloor {
         executor_id: health.identity.executor_id.clone(),
         device_id: health.identity.device_id.clone(),
@@ -317,15 +252,12 @@ pub(crate) fn normalize_cwd(cwd: Option<&str>) -> Result<String, String> {
 
 /// The keys a `fenced_command` filing carries flat beside `kind` and
 /// `rationale`.
-const FLAT_KEYS: [&str; 7] = [
-    "command", "declared", "params", "cwd", "timeout", "executor", "sandbox",
+const FLAT_KEYS: [&str; 6] = [
+    "command", "declared", "params", "cwd", "timeout", "executor",
 ];
 
 /// The one filing shape, as every refusal of a malformed filing quotes it.
-pub(crate) const FLAT_SHAPE: &str = "a fenced_command filing is {kind:\"fenced_command\", command, rationale, cwd?, timeout?, executor?, sandbox?: \"none\"} or {kind:\"fenced_command\", declared, params?, rationale, executor?}, with the keys beside kind";
-
-const DECLARED_TAKES_NO_SANDBOX: &str =
-    "a declared fenced_command runs as its declaration says and takes no sandbox";
+pub(crate) const FLAT_SHAPE: &str = "a fenced_command filing is {kind:\"fenced_command\", command, rationale, cwd?, timeout?, executor?} or {kind:\"fenced_command\", declared, params?, rationale, executor?}, with the keys beside kind";
 
 const NESTED_TARGET: &str =
     "a run request's keys sit beside kind; the nested target is the older spelling of the same filing";
@@ -397,9 +329,6 @@ pub(crate) fn lift_filing(payload: &mut Value) -> Result<Vec<Adjustment>, String
                 "fenced_command takes no `target` {other}; {FLAT_SHAPE}"
             ))
         }
-    }
-    if filing.contains_key("declared") && filing.contains_key("sandbox") {
-        return Err(DECLARED_TAKES_NO_SANDBOX.into());
     }
     if let Some(cwd) = filing
         .get("cwd")
@@ -556,7 +485,7 @@ impl RunPosture {
         match self {
             Self::Fenced => None,
             Self::FenceAllows { desktop } => Some(format!(
-                "Your fence is `allow` for this run, so nothing stops `run` from running this command: run it with `run`; no operator request is needed. `run` confines it the same way this request would (only Cairn's credentials are out of reach). Two differences: this request runs on the operator's desktop machine, so give the batch `executor:{{name:\"{desktop}\"}}` to run there too; and `run` sets the operator's login-shell PATH but no other login-shell variable, so export any other variable the command needs inside the command itself. If `run` failed with a sandbox refusal such as `Cannot run while sandboxed`, file this again with `sandbox:\"none\"`."
+                "Your fence is `allow` for this run, so nothing stops `run` from running this command: run it with `run`; no operator request is needed. `run` confines it the same way this request would (only Cairn's credentials are out of reach). Two differences: this request runs on the operator's desktop machine, so give the batch `executor:{{name:\"{desktop}\"}}` to run there too; and `run` sets the operator's login-shell PATH but no other login-shell variable, so export any other variable the command needs inside the command itself."
             )),
             Self::DeclaredCheck => Some(format!(
                 "{} Nothing was filed.",
@@ -588,18 +517,12 @@ pub(crate) struct FilingContext {
 
 /// The act a raw filing freezes. A command `run` could already run is refused
 /// first, then a cwd outside the checkout, then an executor that cannot take
-/// the act. A filing with no sandbox is never one `run` could run: `run`,
-/// checks and accepted dev commands all run under the credential floor's
-/// profile, which is what refused it.
+/// the act.
 pub(crate) fn derive_act(
     target: FencedCommandTarget,
     context: FilingContext,
 ) -> Result<FencedCommandAct, String> {
-    if let Some(refusal) = context
-        .posture
-        .refusal()
-        .filter(|_| target.sandbox.is_none())
-    {
+    if let Some(refusal) = context.posture.refusal() {
         return Err(refusal);
     }
     let cwd = normalize_cwd(target.cwd.as_deref())?;
@@ -614,7 +537,6 @@ pub(crate) fn derive_act(
         command: target.command,
         timeout_ms: target.timeout.unwrap_or(u64::from(RUN_BATCH_CEILING_MS)),
         node: context.node,
-        sandbox: target.sandbox,
         declaration: None,
     })
 }
@@ -648,19 +570,8 @@ async fn run_posture(
     let accepted = crate::config::settings::load_accepted_fence_commands(&orch.config_dir)
         .remove(project_id)
         .unwrap_or_default();
-    let terminals = match crate::config::project_source_context::ProjectSourceContext::load_in(
-        &orch.db.local,
-        &orch.config_dir,
-        project_id,
-    )
-    .await
-    {
-        Ok(context) => crate::config::project_settings::load_terminal_commands(&context.source()),
-        Err(error) => {
-            log::warn!("project {project_id}'s terminal shortcuts are unavailable: {error}");
-            Vec::new()
-        }
-    };
+    let terminals =
+        crate::config::project_settings::load_terminal_commands(std::path::Path::new(&repository));
     let classified = cairn_common::shell_words::command_for_classification(command);
     if crate::config::dev_commands::resolve_carveouts(&classified, &terminals, &accepted).unconfined
     {
@@ -694,7 +605,6 @@ pub(crate) async fn freeze(
     let posture = run_posture(orch, &agent.run_id, &resolution.project_id, &target.command).await;
     // Counted from the log: how often agents file what `run` could already run.
     let refused = match posture {
-        _ if target.sandbox.is_some() => None,
         RunPosture::Fenced => None,
         RunPosture::FenceAllows { .. } => Some("fence_allow"),
         RunPosture::DeclaredCheck => Some("declared_check"),
@@ -759,51 +669,29 @@ pub(crate) async fn node_scratch_now(
         .map_err(|error| format!("the requesting node's $TMPDIR is unreadable: {error}"))
 }
 
-/// The facts the card renders, and the witness an acceptance freezes. Any
-/// error is why the request cannot be accepted now, published as an
-/// unavailable facts version.
+/// The facts the card renders, and the witness an acceptance freezes.
 pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<ActorFacts, String> {
     let act = decode_act(target)?;
     let floor = executor_floor(orch, &act.executor_id)?;
     if floor.device_id != act.device_id {
         return Err(format!(
-            "{} now presents a different device than the one this request was filed for, and the act is frozen to that device. Nothing will make it acceptable; decline it or have it filed again",
+            "executor identity changed since filing: {} now presents a different device; file the request again",
             floor.name
         ));
     }
-    if !floor.online {
-        return Err(format!(
-            "{} is not online; the request can be accepted once it reconnects",
-            floor.name
-        ));
-    }
-    let scratch_head = node_scratch_now(orch, &act)
-        .await?
-        .and_then(|scratch| scratch.head_commit);
-    let document = card(&act, &floor);
-    Ok(ActorFacts {
-        document: serde_json::to_value(document)
-            .map_err(|error| format!("fenced_command facts are unencodable: {error}"))?,
-        running_version: None,
-        main_commit: None,
-        candidate_commit: None,
-        base_commit: None,
-        policy_project_id: None,
-        drain: None,
-        fenced_command: Some(FencedCommandAcceptance {
-            act,
-            witness: floor.witness,
-            scratch_head,
+    let scratch = node_scratch_now(orch, &act).await?;
+    let scratch_head = scratch
+        .as_ref()
+        .and_then(|scratch| scratch.head_commit.clone());
+    let consequence = match &act.declaration {
+        Some(declared) => declared::card_consequence(&act, declared, &floor.name),
+        None => CONSEQUENCE.to_string(),
+    };
+    let document = FencedCommandFacts {
+        scratch: scratch.as_ref().map(|scratch| FencedCommandScratchFacts {
+            head: scratch.head_commit.clone(),
+            bytes: scratch.head_bytes,
         }),
-    })
-}
-
-/// The card for `act` on `floor`. A raw command's card carries no consequence
-/// sentence: its command, machine and commit lines are the whole of it. The
-/// requesting node's scratch is not printed: the card cannot show its
-/// contents, so its row says only that the act runs what it holds at the press.
-fn card(act: &FencedCommandAct, floor: &ExecutorFloor) -> FencedCommandFacts {
-    FencedCommandFacts {
         executor: FencedCommandExecutorFacts {
             name: floor.name.clone(),
             os: floor.os.clone(),
@@ -823,18 +711,30 @@ fn card(act: &FencedCommandAct, floor: &ExecutorFloor) -> FencedCommandFacts {
             .next()
             .unwrap_or_default()
             .into(),
-        sandbox: Some(filed_sandbox(act)),
+        sandbox: Some(crate::fleet::operator_act::OPERATOR_ACT_SANDBOX),
         timeout_ms: act.timeout_ms,
         node: act.node.clone(),
-        consequence: act
-            .declaration
-            .as_ref()
-            .map(|declared| declared::card_consequence(act, declared, &floor.name)),
+        consequence,
         declaration: act.declaration.clone(),
-    }
+    };
+    Ok(ActorFacts {
+        document: serde_json::to_value(document)
+            .map_err(|error| format!("fenced_command facts are unencodable: {error}"))?,
+        running_version: None,
+        main_commit: None,
+        candidate_commit: None,
+        base_commit: None,
+        policy_project_id: None,
+        drain: None,
+        fenced_command: Some(FencedCommandAcceptance {
+            act,
+            witness: floor.witness,
+            scratch_head,
+        }),
+    })
 }
 
-pub(crate) const SCRATCH_MOVED: &str = "the requesting node's $TMPDIR changed since this was accepted (a batch of that node wrote to it); nothing ran. The card is current; accept again to run what it holds now";
+pub(crate) const SCRATCH_MOVED: &str = "the requesting node's $TMPDIR changed since this was accepted (a batch of that node wrote to it); nothing ran. Refresh the card and accept again to run what it holds now";
 
 /// Whether the machine and scratch standing now are the ones accepted. The
 /// branch is deliberately not compared: the cell checks out the frozen commit,
@@ -844,58 +744,20 @@ fn check_live(
     floor: &ExecutorFloor,
     scratch_head: Option<&str>,
 ) -> Result<(), String> {
-    check_machine(accepted, floor)?;
-    if scratch_head != accepted.scratch_head.as_deref() {
-        return Err(SCRATCH_MOVED.into());
-    }
-    Ok(())
-}
-
-/// Whether the machine standing now is the one accepted: the same device, on
-/// the same connection, with the same credential-floor measurement, online.
-pub(crate) fn check_machine(
-    accepted: &FencedCommandAcceptance,
-    floor: &ExecutorFloor,
-) -> Result<(), String> {
     if floor.device_id != accepted.act.device_id {
         return Err("executor identity changed since acceptance; nothing ran".into());
     }
     if floor.witness != accepted.witness {
-        let ExecutorFloorWitness {
-            connection_generation,
-            executor_build_id,
-            boot_generation,
-            floor_fingerprint,
-            floor_measured_at_unix_ms,
-        } = &accepted.witness;
-        let now = &floor.witness;
-        let moved: Vec<&str> = [
-            (
-                connection_generation != &now.connection_generation,
-                "it reconnected",
-            ),
-            (
-                executor_build_id != &now.executor_build_id,
-                "its executor build changed",
-            ),
-            (boot_generation != &now.boot_generation, "it restarted"),
-            (
-                floor_fingerprint != &now.floor_fingerprint
-                    || floor_measured_at_unix_ms != &now.floor_measured_at_unix_ms,
-                "its credential floor was re-measured",
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(changed, what)| changed.then_some(what))
-        .collect();
         return Err(format!(
-            "{} changed since acceptance ({}); nothing ran, and the operator must accept again",
-            floor.name,
-            moved.join(", ")
+            "{}'s connection or credential-floor measurement changed since acceptance (generation, build, boot or fingerprint); nothing ran, and the operator must accept again",
+            floor.name
         ));
     }
     if !floor.online {
         return Err(format!("{} is not online; nothing ran", floor.name));
+    }
+    if scratch_head != accepted.scratch_head.as_deref() {
+        return Err(SCRATCH_MOVED.into());
     }
     Ok(())
 }
@@ -967,9 +829,9 @@ mod tests {
         let mut rebuilt = live(&accepted);
         rebuilt.witness.executor_build_id = "build-10".into();
         for moved in [reconnected, remeasured, rebuilt] {
-            let error = check_live(&accepted, &moved, Some(&head)).unwrap_err();
-            assert!(error.contains("must accept again"), "{error}");
-            assert!(!error.contains("()"), "names what moved: {error}");
+            assert!(check_live(&accepted, &moved, Some(&head))
+                .unwrap_err()
+                .contains("must accept again"));
         }
 
         let mut offline = live(&accepted);
@@ -989,34 +851,6 @@ mod tests {
         let mut empty = accepted_act();
         empty.scratch_head = None;
         assert!(check_live(&empty, &live(&empty), None).is_ok());
-    }
-
-    /// A raw command's card says nothing beyond its command, machine and
-    /// commit; only a declared command's card carries a consequence sentence.
-    #[test]
-    fn only_a_declared_card_carries_a_consequence() {
-        let accepted = accepted_act();
-        let raw = card(&accepted.act, &live(&accepted));
-        assert_eq!(raw.consequence, None);
-        let encoded = serde_json::to_value(&raw).unwrap();
-        assert!(encoded.get("consequence").is_none(), "{encoded}");
-
-        let mut declared = accepted.act.clone();
-        declared.declaration = Some(cairn_common::requests::DeclaredAct {
-            name: "bump".into(),
-            label: "Bump the version".into(),
-            consequence: "Lands 1.2.4.".into(),
-            params: vec![],
-            defined_by_commit: "b".repeat(40),
-            declaration_digest: "e".repeat(64),
-            lands: None,
-            then: None,
-        });
-        let consequence = card(&declared, &live(&accepted)).consequence.unwrap();
-        assert!(
-            consequence.starts_with("Lands 1.2.4. Runs agent/x's own `bump` once on mac"),
-            "{consequence}"
-        );
     }
 
     #[test]
@@ -1077,7 +911,6 @@ mod tests {
         assert!(matches!(
             ok.unwrap(),
             FilingTarget::Raw(FencedCommandTarget {
-                sandbox: None,
                 timeout: None,
                 executor: None,
                 ..
@@ -1122,7 +955,6 @@ mod tests {
                 executor: Some("local".into()),
                 command: "ls".into(),
                 cwd: Some("src".into()),
-                sandbox: None,
                 timeout: Some(5_000),
             })
         );
@@ -1135,7 +967,6 @@ mod tests {
         assert!(matches!(
             flat_timeout.unwrap(),
             FilingTarget::Raw(FencedCommandTarget {
-                sandbox: None,
                 timeout: Some(9),
                 ..
             })
@@ -1166,27 +997,15 @@ mod tests {
     /// login-shell environment, naming its version and what to do, before
     /// looking at its credential floor. The desktop's own executor is the
     /// runner's build and is never refused for its version.
-    ///
-    /// Every act may run with no sandbox (filed so, or rerun after a refusal),
-    /// so the gate is the unsandboxed mode's: a remote executor at the
-    /// login-shell version alone is refused too, named with the version it
-    /// needs.
     #[test]
     fn an_executor_older_than_the_login_shell_cannot_take_the_act() {
-        let gate = PeerFeature::OperatorUnsandboxed;
-        assert!(gate.since() > PeerFeature::OperatorLoginShell.since());
+        let gate = PeerFeature::OperatorLoginShell;
         let mut remote = crate::resource_support::executors::testing::inspection("studio", false);
-        for version in [
-            None,
-            Some(PeerFeature::OperatorLoginShell.since() - 1),
-            Some(PeerFeature::OperatorLoginShell.since()),
-            Some(gate.since() - 1),
-        ] {
+        for version in [None, Some(gate.since() - 1)] {
             remote.protocol_version = version;
             let error = floor_of(&remote).unwrap_err();
             assert!(
-                error.contains(&format!("needs v{}", gate.since()))
-                    && error.contains("login shell's environment")
+                error.contains("login shell's environment needs v")
                     && error.contains("Update studio's executor"),
                 "{error}"
             );
@@ -1197,164 +1016,6 @@ mod tests {
         assert!(!floor.contains("login shell"), "{floor}");
         let desktop = crate::resource_support::executors::testing::inspection("local", true);
         assert!(!floor_of(&desktop).unwrap_err().contains("login shell"));
-    }
-
-    /// A floor whose inputs moved under it is refused saying so and what to
-    /// do, and the same machine is accepted again once its executor has
-    /// re-measured, bound to the new measurement.
-    #[test]
-    fn a_drifted_floor_is_refused_until_the_executor_re_measures_it() {
-        use cairn_common::executor_protocol::{
-            ContainmentObservations, EdgeFingerprint, EdgeObservation, EffectClass, Fingerprint,
-            FingerprintAlgorithm, ObservedEffect, PositiveScope, ProbeVersion, RemotePlatform,
-        };
-        let edge = EdgeId::OperatorCredentialRead;
-        let definition = edge.definition();
-        let fingerprint = |digest: &str| Fingerprint {
-            algorithm: FingerprintAlgorithm::Sha256,
-            digest: digest.into(),
-            inputs: definition.invalidation_inputs.to_vec(),
-        };
-        let floor = |probed: &str, current: &str| ContainmentObservations {
-            executor_build_id: "b".into(),
-            boot_generation: "g".into(),
-            platform: Some(RemotePlatform::DarwinArm64),
-            current_fingerprints: vec![EdgeFingerprint {
-                edge,
-                fingerprint: Some(fingerprint(current)),
-            }],
-            observations: vec![EdgeObservation {
-                edge,
-                disposition: EdgeDisposition::Refused {
-                    scope: PositiveScope {
-                        executor_build_id: "b".into(),
-                        boot_generation: "g".into(),
-                        platform: RemotePlatform::DarwinArm64,
-                        process_class: definition.key.process_class,
-                        carrier: definition.key.carrier,
-                        policy_mode: definition.key.policy_mode,
-                        probe_version: ProbeVersion::V1,
-                        claim_revision: definition.claim_revision,
-                        invalidation_fingerprint: fingerprint(probed),
-                    },
-                    observed: ObservedEffect {
-                        effect: EffectClass::Read,
-                        positive_control_passed: true,
-                        detail: "refused".into(),
-                    },
-                },
-                observed_at_unix_ms: 1,
-            }],
-        };
-        let mut desktop = crate::resource_support::executors::testing::inspection("local", true);
-        desktop.health.advertisement.capabilities.os = "macos".into();
-
-        desktop.health.advertisement.capabilities.containment =
-            Some(floor("before the mount", "after the mount"));
-        let refused = floor_of(&desktop).unwrap_err();
-        assert!(
-            refused.contains("changed since that measurement")
-                && refused.contains("re-measures it on its own"),
-            "{refused}"
-        );
-
-        desktop.health.advertisement.capabilities.containment =
-            Some(floor("after the mount", "after the mount"));
-        let accepted = floor_of(&desktop).unwrap();
-        assert_eq!(accepted.witness.floor_fingerprint, "after the mount");
-    }
-
-    /// `sandbox:"none"` is the one value the key takes; it lifts from the
-    /// flat and the nested spelling, freezes into the act, runs the act with
-    /// no sandbox, and is part of what coalesces. A declared filing takes no
-    /// sandbox, and an act filed without the key encodes as it always did.
-    #[test]
-    fn a_filing_may_ask_for_no_sandbox_and_nothing_else() {
-        let none = raw(filing(
-            json!({"command":"log show --last 5m","sandbox":"none"}),
-        ));
-        assert_eq!(none.sandbox, Some(FencedCommandSandbox::Unsandboxed));
-        let nested = raw(filing(
-            json!({"target":{"command":"log show --last 5m","sandbox":"none"}}),
-        ));
-        assert_eq!(nested.sandbox, Some(FencedCommandSandbox::Unsandboxed));
-        for bad in [json!("off"), json!(true), json!("None"), json!(null)] {
-            let given = filing(json!({"command":"ls","sandbox":bad.clone()}));
-            if bad.is_null() {
-                assert_eq!(raw(given).sandbox, None);
-                continue;
-            }
-            let error = lifted(given).0.unwrap_err();
-            assert!(error.contains("sandbox?: \"none\""), "{bad}: {error}");
-        }
-        let declared = lifted(filing(json!({"declared":"bump","sandbox":"none"})))
-            .0
-            .unwrap_err();
-        assert_eq!(declared, DECLARED_TAKES_NO_SANDBOX);
-
-        let unsandboxed = derive_act(none, context(RunPosture::Fenced)).unwrap();
-        assert_eq!(unsandboxed.sandbox, Some(FencedCommandSandbox::Unsandboxed));
-        assert_eq!(
-            filed_sandbox(&unsandboxed),
-            ProcessSandboxMode::OperatorUnsandboxed
-        );
-        let floored = derive_act(
-            raw(filing(json!({"command":"log show --last 5m"}))),
-            context(RunPosture::Fenced),
-        )
-        .unwrap();
-        assert_eq!(filed_sandbox(&floored), ProcessSandboxMode::CredentialFloor);
-        let floored_encoding = encode_act(&floored).unwrap();
-        assert!(!floored_encoding.contains("sandbox"), "{floored_encoding}");
-        let unsandboxed_encoding = encode_act(&unsandboxed).unwrap();
-        assert!(unsandboxed_encoding.contains("\"sandbox\":\"none\""));
-        assert_eq!(
-            decode_act(Some(&unsandboxed_encoding)).unwrap(),
-            unsandboxed
-        );
-        assert_ne!(
-            coalescing_key(&floored_encoding),
-            coalescing_key(&unsandboxed_encoding)
-        );
-
-        // The batch the act becomes needs an executor that runs it so.
-        let batch_features = |act: FencedCommandAct| {
-            crate::fleet::operator_act::operator_act_batch_features(&OperatorAct::for_test(act))
-        };
-        assert!(batch_features(unsandboxed).contains(&PeerFeature::OperatorUnsandboxed));
-        assert!(!batch_features(floored).contains(&PeerFeature::OperatorUnsandboxed));
-    }
-
-    /// What `run` could already run is refused for a floored filing, but a
-    /// filing with no sandbox is never one: `run`, checks and accepted dev
-    /// commands all run under the floor's profile, which is what refused it.
-    #[test]
-    fn a_filing_with_no_sandbox_is_never_refused_as_runnable() {
-        for posture in [
-            RunPosture::Fenced,
-            RunPosture::FenceAllows {
-                desktop: "studio".into(),
-            },
-            RunPosture::DeclaredCheck,
-            RunPosture::AcceptedDevCommand,
-        ] {
-            let target = raw(filing(json!({"command":"log show","sandbox":"none"})));
-            assert!(
-                derive_act(target, context(posture.clone())).is_ok(),
-                "{posture:?}"
-            );
-        }
-        let allow = derive_act(
-            raw(filing(json!({"command":"log show"}))),
-            context(RunPosture::FenceAllows {
-                desktop: "studio".into(),
-            }),
-        )
-        .unwrap_err();
-        assert!(
-            allow.contains("file this again with `sandbox:\"none\"`"),
-            "{allow}"
-        );
     }
 
     /// The rewritten command, run by bash as the act runs it: a `cd` that fails
@@ -1429,7 +1090,6 @@ mod tests {
                     executor: None,
                     command: command.into(),
                     cwd: None,
-                    sandbox: None,
                     timeout: None,
                 }),
                 "{cwd}"
@@ -1564,7 +1224,6 @@ mod tests {
             command: command.into(),
             timeout_ms: 1_000,
             node: node.into(),
-            sandbox: None,
             declaration: None,
         }
     }

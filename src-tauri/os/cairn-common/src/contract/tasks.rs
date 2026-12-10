@@ -104,33 +104,17 @@ pub(crate) const TASK_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::Task,
     uri_template: "cairn://p/{project}/{number}/{exec}/{node}/task/{name}",
     name: "Task summary",
-    description: "Sub-agent task job summary with status and metadata. An append of content sends the task a direct message, delivered exactly as an append to its /messages is. A patch with action:stop ends the task for its spawner: a call waiting on it returns at once saying it was stopped, with what it had produced. A patch with executor sets the task's own placement default (a task never inherits its parent's); executor:null clears it. A patch carries action or executor, never both.",
+    description: "Sub-agent task job summary with status and metadata. A patch with executor sets the task's own placement default (a task never inherits its parent's); executor:null clears it.",
     read_projections: NO_PROJECTIONS,
     related: TASK_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
-    mutations: &[
-        MutationSpec {
-            mode: ChangeMode::Append,
-            required: &[CONTENT],
-            optional: DIRECT_MESSAGE_OPTIONS,
-            label: "send direct message",
-            example: "write({changes:[{target:\"cairn:~/task/NAME\",mode:\"append\",payload:{content:\"...\"}}]})",
-        },
-        MutationSpec {
-            mode: ChangeMode::Patch,
-            required: &[TASK_ACTION],
-            optional: &[TASK_STOP_REASON],
-            label: "stop a task you spawned",
-            example: "write({changes:[{target:\"cairn:~/task/NAME\",mode:\"patch\",payload:{action:\"stop\",reason:\"finishing this myself\"}}]})",
-        },
-        MutationSpec {
-            mode: ChangeMode::Patch,
-            required: &[PLACEMENT_DEFAULT_EXECUTOR],
-            optional: &[],
-            label: "set or clear the task's placement default",
-            example: "write({changes:[{target:\"cairn:~\",mode:\"patch\",payload:{executor:{name:\"bbs\"}}}]})",
-        },
-    ],
+    mutations: &[MutationSpec {
+        mode: ChangeMode::Patch,
+        required: &[PLACEMENT_DEFAULT_EXECUTOR],
+        optional: &[],
+        label: "set or clear the task's placement default",
+        example: "write({changes:[{target:\"cairn:~\",mode:\"patch\",payload:{executor:{name:\"bbs\"}}}]})",
+    }],
 };
 
 pub(crate) const TASK_MESSAGES_CONTRACT: ResourceContract =
@@ -150,7 +134,7 @@ pub(crate) const TASK_MESSAGES_CONTRACT: ResourceContract =
             },
             ProjectionSpec {
                 key: "offset",
-                values: "N messages skipped, oldest first; -N reads the last N (a page's footer names the next page)",
+                values: "N messages skipped, oldest first (a page's footer names the next page)",
             },
             ProjectionSpec {
                 key: "limit",

@@ -21,7 +21,7 @@ use std::sync::Arc;
 const ISSUE_COLUMNS: &str = "id, project_id, number, title, description, status, progress,
     attention, priority, completed_at, dismissed_at, created_at, updated_at, model,
     merged_at, closed_at, parent_issue_id, parent_thread_id, author_principal_json,
-    appearance_snapshot_json, done_at, done_artifact_uri, done_title";
+    appearance_snapshot_json";
 
 /// [`ISSUE_COLUMNS`] with `description` read as NULL, in the same positions
 /// so one row decoder serves both. The list never carries a description
@@ -29,20 +29,7 @@ const ISSUE_COLUMNS: &str = "id, project_id, number, title, description, status,
 const LIST_COLUMNS: &str = "id, project_id, number, title, NULL, status, progress,
     attention, priority, completed_at, dismissed_at, created_at, updated_at, model,
     merged_at, closed_at, parent_issue_id, parent_thread_id, author_principal_json,
-    appearance_snapshot_json, done_at, done_artifact_uri, done_title";
-
-/// `n` listed issues of a project (`?1`), the ids bound one per placeholder
-/// so each is one seek on the `id` key. Read through `json_each`, Turso
-/// reaches `issues` through `idx_issues_project_id` and walks the whole
-/// project, whether the list is an `IN` subquery or the outer side of a join.
-/// `+project_id` keeps the planner off `idx_issues_project_number`, which it
-/// otherwise prefers to the `id` key.
-fn ids_list_sql(n: usize) -> String {
-    format!(
-        "SELECT {LIST_COLUMNS} FROM issues WHERE +project_id = ? AND id IN ({})",
-        cairn_db::sql::placeholders(n)
-    )
-}
+    appearance_snapshot_json";
 
 /// The project an issue belongs to, for announcing a stored change to that
 /// project's readers. An issue's project never changes.
@@ -84,7 +71,6 @@ pub fn installation_machine_authorship(
         VerificationStrength::new("local_process")
             .map_err(|e| db_internal(format!("invalid installation verification: {e}")))?,
         decided_at,
-        Vec::new(),
     )
     .map_err(|e| db_internal(format!("invalid installation verification: {e}")))?;
     let evidence = AppearanceEvidence::new(
@@ -253,9 +239,6 @@ fn issue_from_row(row: &cairn_db::turso::Row) -> DbResult<Issue> {
         backend_override: row.opt_text(13)?,
         merged_at: row.opt_i64(14)?,
         closed_at: row.opt_i64(15)?,
-        done_at: row.opt_i64(20)?,
-        done_artifact_uri: row.opt_text(21)?,
-        done_title: row.opt_text(22)?,
         parent_issue_id: row.opt_text(16)?,
         parent_thread_id: row.opt_text(17)?,
         held_executions: Vec::new(),
@@ -648,9 +631,8 @@ pub async fn get_by_number(
 }
 
 /// Finished issues leave the unbounded working set; failed and complete do not.
-const FINISHED_STATUSES: &str = concat!("(", cairn_db::resolved_issue_statuses_sql!(), ")");
-const FINISHED_AT: &str =
-    "MAX(COALESCE(merged_at, 0), COALESCE(closed_at, 0), COALESCE(done_at, 0))";
+const FINISHED_STATUSES: &str = "('merged', 'closed')";
+const FINISHED_AT: &str = "MAX(COALESCE(merged_at, 0), COALESCE(closed_at, 0))";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueListCursor {
@@ -705,7 +687,6 @@ impl Default for IssueListQuery {
 pub struct FinishedTotals {
     pub merged: i64,
     pub closed: i64,
-    pub done: i64,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -738,7 +719,6 @@ pub async fn list_page(
                 match row.text(0)?.as_str() {
                     "merged" => totals.merged = row.i64(1)?,
                     "closed" => totals.closed = row.i64(1)?,
-                    "done" => totals.done = row.i64(1)?,
                     _ => {}
                 }
             }
@@ -746,17 +726,14 @@ pub async fn list_page(
             let mut issues = Vec::new();
             let mut older_cursor = None;
             if let IssueListQuery::Ids(ids) = &query {
-                use cairn_db::turso::Value as SqlValue;
-                for chunk in ids.chunks(cairn_db::sql::IN_LIST_CHUNK) {
-                    let params = std::iter::once(SqlValue::Text(project_id.to_string()))
-                        .chain(chunk.iter().map(|id| SqlValue::Text(id.clone())))
-                        .collect::<Vec<_>>();
-                    let mut rows = conn.query(&ids_list_sql(chunk.len()), params).await?;
-                    while let Some(row) = rows.next().await? {
-                        issues.push(issue_from_row(&row)?);
-                    }
+                let ids_json = serde_json::to_string(ids).map_err(|e| db_internal(e.to_string()))?;
+                let mut rows = conn.query(
+                    &format!("SELECT {LIST_COLUMNS} FROM issues WHERE project_id = ?1 AND id IN (SELECT value FROM json_each(?2)) ORDER BY number DESC"),
+                    params![project_id.as_str(), ids_json],
+                ).await?;
+                while let Some(row) = rows.next().await? {
+                    issues.push(issue_from_row(&row)?);
                 }
-                issues.sort_by_key(|issue| std::cmp::Reverse(issue.number));
             } else {
                 if matches!(query, IssueListQuery::Head { .. }) {
                     let mut rows = conn.query(
@@ -788,8 +765,7 @@ pub async fn list_page(
                     finished.truncate(limit);
                     let last = finished.last().expect("nonempty finished page");
                     debug_assert!(last.status.is_finished());
-                    let finished_at = last.merged_at.unwrap_or(0).max(last.closed_at.unwrap_or(0)).max(last.done_at.unwrap_or(0));
-                    older_cursor = Some(format!("{finished_at}:{}", last.number));
+                    older_cursor = Some(format!("{}:{}", last.merged_at.unwrap_or(0).max(last.closed_at.unwrap_or(0)), last.number));
                 }
                 issues.extend(finished);
             }
@@ -825,9 +801,6 @@ struct IssueListRow<'a> {
     backend_override: &'a Option<String>,
     merged_at: Option<i64>,
     closed_at: Option<i64>,
-    done_at: Option<i64>,
-    done_artifact_uri: &'a Option<String>,
-    done_title: &'a Option<String>,
     held_executions: &'a [crate::models::HeldExecution],
     wont_start_executions: &'a [crate::models::HeldExecution],
     parent_issue_id: &'a Option<String>,
@@ -856,9 +829,6 @@ impl<'a> From<&'a Issue> for IssueListRow<'a> {
             backend_override,
             merged_at,
             closed_at,
-            done_at,
-            done_artifact_uri,
-            done_title,
             held_executions,
             wont_start_executions,
             parent_issue_id,
@@ -883,9 +853,6 @@ impl<'a> From<&'a Issue> for IssueListRow<'a> {
             backend_override,
             merged_at: *merged_at,
             closed_at: *closed_at,
-            done_at: *done_at,
-            done_artifact_uri,
-            done_title,
             held_executions,
             wont_start_executions,
             parent_issue_id,
@@ -1129,18 +1096,11 @@ pub struct ResolveOutcome {
     /// that is already terminal and cross nothing. Re-resolving an issue that
     /// was already terminal reports `false`, so it is not announced again.
     pub became_terminal: bool,
-    /// Sessions owed a nudge for the success-criterion messages this write
-    /// committed (a criterion dropped at merge, or judged there).
-    pub criteria_nudges: Vec<super::criteria::Nudge>,
 }
 
 /// Record an issue's terminal resolution, and in the same write snapshot it as
 /// a tenet evidence event owned by `device_id` (this machine's stable id).
 /// Production callers must use `status::resolve_terminal` for the lifecycle cascade.
-///
-/// The issue's success criteria freeze in this same write, from the
-/// database alone, so no edit can land after the merge and nothing here waits
-/// on a store.
 pub async fn resolve(
     db: &LocalDb,
     clock: &dyn Clock,
@@ -1193,31 +1153,6 @@ pub async fn resolve(
                     )
                     .await?
                 }
-                Resolution::Done => {
-                    // What the resolution records is read here, in the write
-                    // that resolves, so a confirmation and a manual patch share
-                    // one answer and the intent clears with the flip.
-                    let record =
-                        crate::execution::report_resolution::done_record_conn(conn, &id).await?;
-                    conn.execute(
-                        "UPDATE issues
-                         SET done_at = ?1, completed_at = ?2, progress = 'done',
-                             attention = 'none', status = 'done',
-                             done_artifact_uri = ?3, done_title = ?4, done_via = ?5,
-                             updated_at = ?6
-                         WHERE id = ?7 AND status IS NOT 'done'",
-                        params![
-                            now,
-                            now,
-                            record.artifact_uri.as_deref(),
-                            record.title.as_deref(),
-                            record.via.as_str(),
-                            now,
-                            id.as_str()
-                        ],
-                    )
-                    .await?
-                }
             };
             // Resolved now, every entry under the issue reads resolved by it.
             if resolved > 0 {
@@ -1225,13 +1160,6 @@ pub async fn resolve(
                     cairn_db::stored_status::notifications::issue_resolution(conn, &id, Some(now))
                         .await?;
             }
-            // The issue's predictions are fixed by the write that resolves it.
-            let criteria_nudges = if resolved > 0 {
-                super::criteria::freeze_for_resolution_conn(conn, &id, resolution, now * 1_000)
-                    .await?
-            } else {
-                Vec::new()
-            };
             // Resolved, none of the issue's gated executions will start.
             let project_id = issue_project_conn(conn, &id).await?;
             let _ = cairn_db::stored_status::executions::set_issue_resolved(
@@ -1245,16 +1173,12 @@ pub async fn resolve(
                     Resolution::Closed => {
                         cairn_db::stored_status::executions::IssueResolution::Closed
                     }
-                    Resolution::Done => cairn_db::stored_status::executions::IssueResolution::Done,
                 },
             )
             .await?;
             // Settlement of what the issue's jobs hold is owed from this
             // commit on, until a pass leaves nothing pending.
             crate::execution::resolution_cleanups::record_issue(conn, &id, resolution).await?;
-            crate::threads::db_grants::lapse_for_issue(conn, &id, now).await?;
-            super::endorsement::release_for_issue(conn, &id, resolution.status(), now, &device_id)
-                .await?;
             let reason = SessionCloseReason::from(resolution);
 
             // Live work was stopped before this write, while the issue was
@@ -1324,7 +1248,6 @@ pub async fn resolve(
             Ok(ResolveOutcome {
                 closed_sessions,
                 became_terminal,
-                criteria_nudges,
             })
         })
     })
@@ -1345,44 +1268,27 @@ impl IssueResolutionGuard {
     }
 }
 
-fn resolution_mutex(
-    db: &LocalDb,
-    id: &str,
-) -> ((std::path::PathBuf, String), Arc<tokio::sync::Mutex<()>>) {
+pub(crate) async fn lock_resolution(db: &LocalDb, id: &str) -> IssueResolutionGuard {
     type Key = (std::path::PathBuf, String);
     type Locks = std::collections::HashMap<Key, std::sync::Weak<tokio::sync::Mutex<()>>>;
     static LOCKS: std::sync::OnceLock<std::sync::Mutex<Locks>> = std::sync::OnceLock::new();
     let key = (db.path().to_path_buf(), id.to_string());
-    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap();
-    locks.retain(|_, mutex| mutex.strong_count() > 0);
-    let mutex = match locks.get(&key).and_then(std::sync::Weak::upgrade) {
-        Some(mutex) => mutex,
-        None => {
-            let mutex = Arc::new(tokio::sync::Mutex::new(()));
-            locks.insert(key.clone(), Arc::downgrade(&mutex));
-            mutex
+    let mutex = {
+        let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap();
+        locks.retain(|_, mutex| mutex.strong_count() > 0);
+        match locks.get(&key).and_then(std::sync::Weak::upgrade) {
+            Some(mutex) => mutex,
+            None => {
+                let mutex = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(key.clone(), Arc::downgrade(&mutex));
+                mutex
+            }
         }
     };
-    (key, mutex)
-}
-
-pub(crate) async fn lock_resolution(db: &LocalDb, id: &str) -> IssueResolutionGuard {
-    let (key, mutex) = resolution_mutex(db, id);
     IssueResolutionGuard {
         _hold: mutex.lock_owned().await,
         key,
     }
-}
-
-/// The issue's resolution hold if nobody holds it now. For a caller that only
-/// repeats a resolution someone may already be settling (a pull-request read
-/// that observed the merge), which must not wait out that settlement.
-pub(crate) fn try_lock_resolution(db: &LocalDb, id: &str) -> Option<IssueResolutionGuard> {
-    let (key, mutex) = resolution_mutex(db, id);
-    Some(IssueResolutionGuard {
-        _hold: mutex.try_lock_owned().ok()?,
-        key,
-    })
 }
 
 pub async fn unresolve(db: &LocalDb, clock: &dyn Clock, id: &str) -> Result<(), CairnError> {
@@ -1397,9 +1303,7 @@ pub async fn unresolve(db: &LocalDb, clock: &dyn Clock, id: &str) -> Result<(), 
             // reopen Failed work; tell that shared projection we already did so.
             conn.execute(
                 "UPDATE issues
-                 SET merged_at = NULL, closed_at = NULL, done_at = NULL,
-                     done_artifact_uri = NULL, done_title = NULL, done_via = NULL,
-                     completed_at = NULL,
+                 SET merged_at = NULL, closed_at = NULL, completed_at = NULL,
                      resolution_generation = resolution_generation + 1,
                      updated_at = ?1
                  WHERE id = ?2",
@@ -1521,18 +1425,11 @@ async fn close_sessions_for_issue_conn(
     Ok(closed)
 }
 
-/// Returns whether endorsements were released; the caller settles the queue after commit.
-pub async fn delete_db(db: &LocalDb, issue_id: &str, device_id: &str) -> Result<bool, CairnError> {
+pub async fn delete_db(db: &LocalDb, issue_id: &str) -> Result<(), CairnError> {
     let issue_id = issue_id.to_string();
-    let device_id = device_id.to_string();
-    let now = chrono::Utc::now().timestamp();
     db.write(|conn| {
         let issue_id = issue_id.clone();
-        let device_id = device_id.clone();
         Box::pin(async move {
-            let released =
-                super::endorsement::release_for_issue(conn, &issue_id, "deleted", now, &device_id)
-                    .await?;
             // Owner-specific references that are not rooted at a job.
             conn.execute(
                 "DELETE FROM execution_trigger_sources
@@ -1556,7 +1453,7 @@ pub async fn delete_db(db: &LocalDb, issue_id: &str, device_id: &str) -> Result<
                 params![issue_id.as_str()],
             )
             .await?;
-            Ok(released > 0)
+            Ok(())
         })
     })
     .await
@@ -1653,22 +1550,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(page.issues.len(), 4);
-        let numbers = page.issues.iter().map(|i| i.number).collect::<Vec<_>>();
-        assert!(numbers.windows(2).all(|w| w[0] > w[1]), "{numbers:?}");
-        let plan = db
-            .query_all(
-                format!("EXPLAIN QUERY PLAN {}", ids_list_sql(2)),
-                params!["p", "f10", "u6"],
-                |row| row.text(3),
-            )
-            .await
-            .unwrap()
-            .join("\n");
-        assert!(
-            plan.contains("USING INDEX sqlite_autoindex_issues_1 (id=?)"),
-            "{plan}"
-        );
-        assert!(!plan.contains("idx_issues_project_id"), "{plan}");
         assert!(page.issues.iter().any(|i| i.id == "dismissed"));
         assert!(page.issues.iter().any(|i| i.id == "dismissed-finished"));
         assert!(!page.issues.iter().any(|i| i.id == "foreign"));
@@ -1867,7 +1748,6 @@ mod tests {
             None,
             VerificationStrength::new("session-bound").unwrap(),
             1,
-            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(
@@ -2483,9 +2363,7 @@ mod tests {
         .await
         .unwrap();
 
-        endorsement_lifecycle_tests::seed(&db, "issue-1").await;
-        assert!(delete_db(&db, "issue-1", "test-device").await.unwrap());
-        endorsement_lifecycle_tests::assert_released(&db, "issue-1", "deleted").await;
+        delete_db(&db, "issue-1").await.unwrap();
 
         for (table, sql) in [
             ("issues", "SELECT COUNT(*) FROM issues WHERE id = 'issue-1'"),
@@ -2550,9 +2428,7 @@ mod tests {
         .await
         .unwrap();
 
-        delete_db(&db, "issue-jobless", "test-device")
-            .await
-            .unwrap();
+        delete_db(&db, "issue-jobless").await.unwrap();
 
         for table in ["events", "runs", "issues"] {
             let count = db
@@ -2565,43 +2441,5 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 0, "{table}");
         }
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod endorsement_lifecycle_tests {
-    use crate::storage::{LocalDb, RowExt};
-    use cairn_db::turso::params;
-
-    pub(crate) async fn seed(db: &LocalDb, issue_id: &str) {
-        db.execute(
-            "INSERT INTO issue_endorsements(issue_id,principal_key,reason,since)
-             VALUES (?1,'thread:release-test','keep the reason',1),
-                    ('release-peer','thread:release-test','other work',1)",
-            params![issue_id],
-        )
-        .await
-        .unwrap();
-    }
-
-    pub(crate) async fn assert_released(db: &LocalDb, issue_id: &str, cause: &str) {
-        assert_eq!(
-            db.query_opt_text(
-                "SELECT ended_by FROM issue_endorsements WHERE issue_id=?1",
-                params![issue_id],
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some(cause)
-        );
-        assert_eq!(db.query_one(
-            "SELECT COUNT(*) FROM issue_endorsements WHERE principal_key='thread:release-test' AND ended_at IS NULL",
-            (), |row| row.i64(0),
-        ).await.unwrap(), 1, "the surviving endorsement regains the whole unit");
-        assert_eq!(db.query_one(
-            "SELECT COUNT(*) FROM issue_endorsement_events WHERE issue_id=?1 AND action='release' AND cause=?2 AND reason='keep the reason'",
-            params![issue_id, cause], |row| row.i64(0),
-        ).await.unwrap(), 1, "release is audited exactly once and preserves its reason");
     }
 }

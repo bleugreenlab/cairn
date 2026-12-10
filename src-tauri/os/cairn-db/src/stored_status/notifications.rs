@@ -93,83 +93,15 @@ fn announce_job_inputs(conn: &TrackedConnection, project_id: &str) {
 /// the resolve writer that stamps existing rows has already run by then. This
 /// is the one value a setter copies rather than receives: the issue row's own
 /// stored resolution, by primary key.
-const ISSUE_RESOLVED_AT_SQL: &str = concat!(
-    "(SELECT CASE WHEN i.status IN (",
-    crate::resolved_issue_statuses_sql!(),
-    ")
-         THEN COALESCE(i.merged_at, i.closed_at, i.done_at, i.updated_at) END
-    FROM issues i WHERE i.id = ?6)"
-);
+const ISSUE_RESOLVED_AT_SQL: &str = "(SELECT CASE WHEN i.status IN ('merged', 'closed')
+         THEN COALESCE(i.merged_at, i.closed_at, i.updated_at) END
+    FROM issues i WHERE i.id = ?6)";
 
 /// Insert a cause's row, open; or, with `owed_until`, as a debt: neither open
 /// nor resolved, so no read shows it, until it is settled or the deadline
 /// passes. A debt changes nothing the operator sees, so it announces nothing.
-///
-/// A child thread's own attention is its parent's (tenet 1510): a question or
-/// a failure on a job whose reporting line is a parent, at any task depth
-/// ([`crate::lineage::reporting_line_conn`]), is no operator entry but a wake
-/// owed to the parent ([`super::parent_wakes`]), due now or, for a debt, at
-/// its deadline, so the parent hears of a failure only if its recovery never
-/// comes. Permission requests, tenets, PRs and review gates keep their owners:
-/// the first two are the operator's authority, and the last two belong to
-/// issues, whose attention is the operator's under any thread. A failed read
-/// of the reporting line fails the write rather than reach the operator.
 #[allow(clippy::too_many_arguments)]
 async fn insert(
-    conn: &TrackedConnection,
-    kind: &str,
-    cause: &Cause<'_>,
-    on_current_turn: bool,
-    background: bool,
-    stale_at: Option<i64>,
-    detail_json: &str,
-    owed_until: Option<i64>,
-) -> DbResult<StatusWritten> {
-    if kind == KIND_QUESTION || kind == KIND_FAILURE {
-        if let Some(job_id) = cause.job_id {
-            if let crate::lineage::ReportingLine::Parent {
-                child_thread_id,
-                parent_thread_id,
-            } = crate::lineage::reporting_line_conn(conn, job_id).await?
-            {
-                // Nothing the operator sees changed, whatever the wake did.
-                let _ = super::parent_wakes::owe(
-                    conn,
-                    &super::parent_wakes::Owed {
-                        kind,
-                        source_id: cause.source_id,
-                        project_id: cause.project_id,
-                        job_id,
-                        turn_id: cause.turn_id,
-                        child_thread_id: &child_thread_id,
-                        parent_thread_id: &parent_thread_id,
-                        at: cause.at,
-                        background,
-                        detail_json,
-                        due_at: owed_until.unwrap_or_else(|| chrono::Utc::now().timestamp()),
-                    },
-                )
-                .await?;
-                return Ok(StatusWritten::UNCHANGED);
-            }
-        }
-    }
-    insert_row(
-        conn,
-        kind,
-        cause,
-        on_current_turn,
-        background,
-        stale_at,
-        detail_json,
-        owed_until,
-    )
-    .await
-}
-
-/// [`insert`]'s row, for the operator whoever the job reports to.
-#[allow(clippy::too_many_arguments)]
-async fn insert_row(
     conn: &TrackedConnection,
     kind: &str,
     cause: &Cause<'_>,
@@ -455,11 +387,10 @@ pub async fn question_closed(
     prompt_id: &str,
     at: i64,
 ) -> DbResult<StatusWritten> {
-    let owed = super::parent_wakes::question_settled(conn, prompt_id, at).await?;
     let Some((job_id, project_id, on_current_turn)) =
         close(conn, KIND_QUESTION, prompt_id, at).await?
     else {
-        return Ok(owed);
+        return Ok(StatusWritten::UNCHANGED);
     };
     if on_current_turn {
         if let Some(job_id) = job_id {
@@ -1219,18 +1150,15 @@ pub async fn turn_created(
     job_id: &str,
     at: i64,
 ) -> DbResult<StatusWritten> {
-    let owed = super::parent_wakes::failures_settled(conn, job_id, at).await?;
-    Ok(owed.merge(
-        announce_returned(
-            conn,
-            "UPDATE operator_notifications SET cause_open = 0, resolved_at = ?2, owed_until = NULL
-              WHERE job_id = ?1 AND kind = 'agent_failed'
-                AND (cause_open = 1 OR owed_until IS NOT NULL)
-             RETURNING project_id",
-            params![job_id, at],
-        )
-        .await?,
-    ))
+    announce_returned(
+        conn,
+        "UPDATE operator_notifications SET cause_open = 0, resolved_at = ?2, owed_until = NULL
+          WHERE job_id = ?1 AND kind = 'agent_failed'
+            AND (cause_open = 1 OR owed_until IS NOT NULL)
+         RETURNING project_id",
+        params![job_id, at],
+    )
+    .await
 }
 
 /// Job `job_id` ended: nothing automatic continues an ended job, so every
@@ -1239,88 +1167,15 @@ async fn owed_failures_handed_back(
     conn: &TrackedConnection,
     job_id: &str,
 ) -> DbResult<StatusWritten> {
-    let owed =
-        super::parent_wakes::failures_due(conn, job_id, chrono::Utc::now().timestamp()).await?;
-    Ok(owed.merge(
-        announce_returned(
-            conn,
-            "UPDATE operator_notifications SET cause_open = 1, owed_until = NULL
-              WHERE job_id = ?1 AND kind = 'agent_failed' AND owed_until IS NOT NULL
-             RETURNING project_id",
-            params![job_id],
-        )
-        .await?,
-    ))
-}
-
-/// A wake owed to a child thread's parent for `kind`/`source_id` could not be
-/// delivered within [`super::parent_wakes::FALLBACK_AFTER_SECS`] of falling
-/// due: at `now` the cause becomes the operator's after all, as the entry it
-/// would have had. Its job's place labels it with the child's address, and a
-/// failure's line says its parent could not be told.
-pub async fn parent_wake_fell_back(
-    conn: &TrackedConnection,
-    kind: &str,
-    source_id: &str,
-    now: i64,
-) -> DbResult<StatusWritten> {
-    let Some(wake) = super::parent_wakes::fall_back(conn, kind, source_id, now).await? else {
-        return Ok(StatusWritten::UNCHANGED);
-    };
-    let Some(job) = job_facts(conn, &wake.job_id).await? else {
-        return Ok(StatusWritten { changed: true });
-    };
-    let cause = Cause {
-        source_id,
-        project_id: &wake.project_id,
-        job_id: Some(&wake.job_id),
-        turn_id: wake.turn_id.as_deref(),
-        issue_id: job.issue_id.as_deref(),
-        at: wake.at,
-    };
-    if kind == KIND_QUESTION {
-        let on_current_turn =
-            wake.turn_id.is_some() && job.current_turn_id.as_deref() == wake.turn_id.as_deref();
-        let written = insert_row(
-            conn,
-            KIND_QUESTION,
-            &cause,
-            on_current_turn,
-            wake.background,
-            None,
-            "{}",
-            None,
-        )
-        .await?;
-        if written.changed && on_current_turn {
-            move_counter(conn, "open_questions", &wake.job_id, &wake.project_id, 1).await?;
-        }
-        let ended = if job.ended() {
-            job_liveness(conn, &wake.job_id, false).await?
-        } else {
-            StatusWritten::UNCHANGED
-        };
-        return Ok(StatusWritten { changed: true }.merge(written).merge(ended));
-    }
-    let mut detail = serde_json::from_str::<serde_json::Value>(&wake.detail_json)
-        .unwrap_or_else(|_| serde_json::json!({}));
-    detail["cause"] = serde_json::Value::from(CAUSE_PARENT_UNREACHABLE);
-    let written = insert_row(
+    announce_returned(
         conn,
-        KIND_FAILURE,
-        &cause,
-        false,
-        false,
-        None,
-        &detail.to_string(),
-        None,
+        "UPDATE operator_notifications SET cause_open = 1, owed_until = NULL
+          WHERE job_id = ?1 AND kind = 'agent_failed' AND owed_until IS NOT NULL
+         RETURNING project_id",
+        params![job_id],
     )
-    .await?;
-    Ok(StatusWritten { changed: true }.merge(written))
+    .await
 }
-
-/// A fallen-back failure's `cause`: the child's parent could not be told.
-pub const CAUSE_PARENT_UNREACHABLE: &str = "parent_unreachable";
 
 /// The recoveries owed by `now` that never produced a successor: each failure
 /// is the operator's. Run by the gate sweep pass, whose sleep bound
@@ -1612,113 +1467,6 @@ pub async fn issue_resolution(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A child thread's own session and its tasks at any depth report to
-    /// their parent (tenet 1510); the parent's own session, and an issue's
-    /// job under the child, report to the operator. The two task generations
-    /// are left unstamped (`thread_id` NULL, as rows from before stamping
-    /// are), so the walk, not the stamp, finds the child at depth two. A
-    /// question from depth two is no operator notification but one wake owed
-    /// to the parent.
-    #[cfg(feature = "test-utils")]
-    #[tokio::test]
-    async fn one_reporting_line_decides_parent_or_operator_at_any_depth() {
-        use crate::lineage::{reporting_line_conn, ReportingLine};
-        let db = crate::storage::migrated_test_db("child-thread-notifications.db").await;
-        db.execute_script(
-            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
-               VALUES ('p', 'default', 'P', 'p', '/tmp/p', 1, 1);
-             INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
-               VALUES ('i', 'p', 7, 'Issue', 'active', 1, 1);
-             INSERT INTO threads (id, project_id, name, created_at, updated_at)
-               VALUES ('parent', 'p', 'execution', 1, 1);
-             INSERT INTO threads (id, project_id, name, parent_thread_id, created_at, updated_at)
-               VALUES ('child', 'p', 'latency', 'parent', 1, 1);
-             INSERT INTO jobs (id, thread_id, issue_id, parent_job_id, project_id, status, uri_segment, node_name, created_at, updated_at)
-               VALUES ('j-parent', 'parent', NULL, NULL, 'p', 'running', 'thread', 'Thread', 1, 1),
-                      ('j-child', 'child', NULL, NULL, 'p', 'running', 'thread', 'Thread', 1, 1),
-                      ('j-task', NULL, NULL, 'j-child', 'p', 'running', 'probe', 'Probe', 1, 1),
-                      ('j-task2', NULL, NULL, 'j-task', 'p', 'running', 'deeper', 'Deeper', 1, 1),
-                      ('j-issue', NULL, 'i', NULL, 'p', 'running', 'builder', 'Builder', 1, 1);",
-        )
-        .await
-        .unwrap();
-        let child = ReportingLine::Parent {
-            child_thread_id: "child".into(),
-            parent_thread_id: "parent".into(),
-        };
-        for (job, expected) in [
-            ("j-parent", ReportingLine::Operator),
-            ("j-child", child.clone()),
-            ("j-task", child.clone()),
-            ("j-task2", child.clone()),
-            ("j-issue", ReportingLine::Operator),
-            ("no-such-job", ReportingLine::Operator),
-        ] {
-            let line = db
-                .read(move |conn| Box::pin(async move { reporting_line_conn(conn, job).await }))
-                .await
-                .unwrap();
-            assert_eq!(line, expected, "{job}");
-        }
-        let written = db
-            .write(|conn| {
-                Box::pin(async move {
-                    let cause = Cause {
-                        source_id: "prompt-1",
-                        project_id: "p",
-                        job_id: Some("j-task2"),
-                        turn_id: None,
-                        issue_id: None,
-                        at: 5,
-                    };
-                    question_asked(conn, &cause, false, true).await
-                })
-            })
-            .await
-            .unwrap();
-        assert!(!written.changed);
-        assert_eq!(
-            db.query_opt_i64("SELECT count(*) FROM operator_notifications", ())
-                .await
-                .unwrap(),
-            Some(0)
-        );
-        assert_eq!(
-            db.query_opt_text(
-                "SELECT child_thread_id || '>' || parent_thread_id || ':' || state
-                   FROM parent_wakes WHERE kind = 'question' AND source_id = 'prompt-1'",
-                ()
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some("child>parent:owed")
-        );
-    }
-
-    /// A lineage that never ends is an error, not the operator: the walk
-    /// fails closed.
-    #[cfg(feature = "test-utils")]
-    #[tokio::test]
-    async fn a_lineage_cycle_is_an_error_not_the_operator() {
-        let db = crate::storage::migrated_test_db("reporting-line-cycle.db").await;
-        db.execute_script(
-            "PRAGMA foreign_keys = OFF;
-             INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
-               VALUES ('p', 'default', 'P', 'p', '/tmp/p', 1, 1);
-             INSERT INTO jobs (id, parent_job_id, project_id, status, created_at, updated_at)
-               VALUES ('a', 'b', 'p', 'running', 1, 1), ('b', 'a', 'p', 'running', 1, 1);",
-        )
-        .await
-        .unwrap();
-        let line = db
-            .read(|conn| {
-                Box::pin(async move { crate::lineage::reporting_line_conn(conn, "a").await })
-            })
-            .await;
-        assert!(line.is_err(), "{line:?}");
-    }
 
     #[test]
     fn the_open_predicates_share_one_turn_rule() {

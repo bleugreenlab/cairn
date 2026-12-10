@@ -1,6 +1,4 @@
 use crate::config::agents as config_agents;
-use crate::config::library_roots;
-use crate::config::project_source_context::ProjectSourceContext;
 use crate::execution::delegation::{
     DelegatedTaskPayload, SpawnCallPacketsInput, SpawnTaskPacketsInput, SpawnWorkflowPacketsInput,
 };
@@ -12,15 +10,18 @@ use crate::models::AgentConfig;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{LocalDb, RowExt};
 use cairn_common::protocol::CallbackResponse;
+use cairn_config::library::LibraryRoots;
 use cairn_models::turn::SuspendKind;
 use serde::Serialize;
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::broadcast;
 
 use super::common::{
     dispatch_ready_agent_jobs, ensure_task_execution_context, latest_run_for_job,
     link_or_retire_unmaterialized_packet, lookup_run_context, persist_call_packet,
-    persist_task_packet, refresh_packet_state, select_optional_text, ParentRunContext,
+    persist_task_packet, project_repo_path, refresh_packet_state, select_optional_text,
+    ParentRunContext,
 };
 use super::results::{build_task_callback_response, task_artifact_uri, task_has_settled};
 use super::resume::{
@@ -52,14 +53,18 @@ async fn resolve_task_agent_config(
     orch: &Orchestrator,
     parent_ctx: &ParentRunContext,
     _execution_id: &str,
-    source: Option<&ProjectSourceContext>,
+    project_path: Option<&std::path::Path>,
     payload: &DelegatedTaskPayload,
 ) -> Result<AgentConfig, String> {
-    let roots = library_roots::roots(&orch.config_dir, source);
-    let file_agent = match config_agents::get_agent(&roots, &payload.subagent_type) {
+    let config_dir = orch.config_dir.clone();
+    let file_agent = match config_agents::get_agent(
+        &LibraryRoots::at(&config_dir, project_path),
+        &payload.subagent_type,
+    ) {
         Ok(Some(agent)) => agent,
         Ok(None) => {
-            let agents = config_agents::list_agents(&roots).unwrap_or_default();
+            let agents = config_agents::list_agents(&LibraryRoots::at(&config_dir, project_path))
+                .unwrap_or_default();
             let mut found = None;
             for result in agents {
                 if let crate::config::ConfigResult::Ok(agent) = result {
@@ -77,7 +82,7 @@ async fn resolve_task_agent_config(
         Err(e) => return Err(format!("Failed to load agent config: {}", e)),
     };
 
-    let policy = library_roots::contextual_packages(source);
+    let policy = crate::config::contextual_packages::load_contextual_packages(project_path);
     let selection = policy.selection(
         crate::config::contextual_packages::ContextualPackageKind::Agent,
         &file_agent.id,
@@ -360,16 +365,9 @@ pub async fn spawn_task_packets_within(
         Ok(ctx) => ctx,
         Err(e) => return TaskSpawnOutcome::refuse_all(count, e),
     };
-    let source = match ProjectSourceContext::load_in(
-        &orch.db.local,
-        &orch.config_dir,
-        &parent_ctx.project_id,
-    )
-    .await
-    {
-        Ok(source) => source,
-        Err(e) => return TaskSpawnOutcome::refuse_all(count, e),
-    };
+    let project_path = project_repo_path(&db, &parent_ctx.project_id)
+        .await
+        .map(PathBuf::from);
     let execution_id = match ensure_task_execution_context(orch, &parent_ctx).await {
         Ok(execution_id) => execution_id,
         Err(e) => return TaskSpawnOutcome::refuse_all(count, e),
@@ -389,8 +387,14 @@ pub async fn spawn_task_packets_within(
         if multiple && payload.task_index.is_none() {
             payload.task_index = Some(index as i32);
         }
-        match resolve_task_agent_config(orch, &parent_ctx, &execution_id, Some(&source), &payload)
-            .await
+        match resolve_task_agent_config(
+            orch,
+            &parent_ctx,
+            &execution_id,
+            project_path.as_deref(),
+            &payload,
+        )
+        .await
         {
             Ok(config) => resolved.push((payload, config)),
             Err(e) => return TaskSpawnOutcome::refuse_batch(count, index, e),

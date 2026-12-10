@@ -118,53 +118,26 @@ pub fn git_ceilings(
     std::env::join_paths(ceilings).unwrap_or_else(|_| seal_root.as_os_str().to_owned())
 }
 
-/// Where a test makes the directory it binds a unix socket fixture in: the
-/// nearest directory, from this process's temp directory up to the base its
-/// seal root was created in, beneath which a fixture path still fits
-/// `sockaddr_un` (104 bytes on macOS, NUL included). See
-/// [`socket_fixture_base_within`].
-///
-/// Panics when not even the seal's base fits: a fixture cannot be placed
-/// anywhere this process is known to be allowed to write, and the remedy is a
-/// shorter temp root from whoever started the process, not a wider fence.
-pub fn socket_fixture_base() -> PathBuf {
-    let temp = std::env::temp_dir();
-    let seal_root = std::env::var_os(SEALED_ENV)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    socket_fixture_base_within(&temp, seal_root.as_deref()).unwrap_or_else(|| {
-        panic!(
-            "socket fixture: no directory between {} and its seal's base leaves room for a socket path",
-            temp.display()
-        )
-    })
-}
-
-/// The pure rule behind [`socket_fixture_base`]: `temp` itself when a fixture
-/// fits beneath it, otherwise its nearest ancestor that leaves room, but never
-/// above the parent of `seal_root` (the directory the seal was created in).
-///
-/// The walk stays inside that tree because it is the one temp tree a fenced
-/// process is known to write: under an executor cell it is the cell's own temp
-/// directory, and a host-wide root such as `/tmp` is not granted on Linux or
-/// macOS. A seal nested under a long temp directory therefore puts its socket
-/// fixtures in the seal's base rather than leaving the fence's grant. A `temp`
-/// outside the seal (or with no seal) is used only as is.
+/// Where a test makes the directory it binds a unix socket fixture in: this
+/// process's temp directory, which a fence grants and its owner reclaims,
+/// whenever a fixture path beneath it still fits `sockaddr_un` (104 bytes on
+/// macOS, NUL included); `/tmp` only when the temp directory nests too deep for
+/// that, as a seal under a node's scratch does. A fenced process cannot write
+/// `/tmp`, so a test that lands there needs a shallower temp directory, not a
+/// wider fence.
 ///
 /// The reserve covers a fixture's own `/<prefix>XXXXXX/<name>` and the
 /// `/private` that macOS canonicalization adds; a fixture longer than that
 /// shortens its names rather than raising it.
-pub fn socket_fixture_base_within(temp: &Path, seal_root: Option<&Path>) -> Option<PathBuf> {
+pub fn socket_fixture_base() -> PathBuf {
     const FIXTURE_RESERVE: usize = 24;
     const SOCKET_PATH_MAX: usize = 103;
-    let floor = seal_root
-        .filter(|root| temp.starts_with(root))
-        .and_then(Path::parent)
-        .unwrap_or(temp);
-    temp.ancestors()
-        .take_while(|dir| dir.starts_with(floor))
-        .find(|dir| dir.as_os_str().len() + FIXTURE_RESERVE <= SOCKET_PATH_MAX)
-        .map(Path::to_path_buf)
+    let temp = std::env::temp_dir();
+    if temp.as_os_str().len() + FIXTURE_RESERVE <= SOCKET_PATH_MAX {
+        temp
+    } else {
+        PathBuf::from("/tmp")
+    }
 }
 
 fn temp_candidates() -> Vec<PathBuf> {
@@ -332,43 +305,6 @@ mod tests {
         assert!(is_within(&home, &alias.join("scratch")));
         assert!(is_within(&home, &home));
         assert!(!is_within(&home.join("scratch"), &home));
-    }
-
-    /// A seal nested under a cell's temp directory leaves no room for a socket
-    /// beneath its own temp, so fixtures climb to the seal's base, which the
-    /// fence grants, and never past it to a host root such as `/tmp`.
-    #[test]
-    fn socket_fixtures_climb_to_the_seal_base_and_no_further() {
-        let cell = PathBuf::from("/home/dev/.cairn-exec/tmp/c0123456789a/t0123456789ab");
-        let root = cell.join("cairn-rust-tests-nextest-AbC123");
-        let temp = root.join("tmp");
-        assert!(
-            temp.as_os_str().len() + 24 > 103,
-            "the fixture must force the climb"
-        );
-        assert_eq!(socket_fixture_base_within(&temp, Some(&root)), Some(cell));
-
-        let short_root = PathBuf::from("/tmp/seal");
-        let short_temp = short_root.join("tmp");
-        assert_eq!(
-            socket_fixture_base_within(&short_temp, Some(&short_root)),
-            Some(short_temp.clone()),
-            "a temp directory with room is used as is"
-        );
-
-        let deep_cell = PathBuf::from("/home/dev/.cairn-exec/tmp/c0123456789a")
-            .join("cairn-cell-tmp-ab6d7cde-b8c6-4ddc-a94f-857104dfea05");
-        let deep_root = deep_cell.join("cairn-rust-tests-nextest-AbC123");
-        assert_eq!(
-            socket_fixture_base_within(&deep_root.join("tmp"), Some(&deep_root)),
-            None,
-            "a seal base with no room is refused, not escaped"
-        );
-        assert_eq!(
-            socket_fixture_base_within(&deep_root.join("tmp"), None),
-            None,
-            "without a seal only the temp directory itself is known writable"
-        );
     }
 
     #[test]

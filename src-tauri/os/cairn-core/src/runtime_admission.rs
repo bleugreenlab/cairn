@@ -453,7 +453,6 @@ mod tests {
             model: Some("gpt-5.6-sol".into()),
             account_id: Some("account".into()),
             provider: Some("codex".into()),
-            network_wait_since_unix_ms: None,
         }
     }
 

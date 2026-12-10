@@ -17,38 +17,29 @@ pub(super) async fn read_check_request(
     project: &str,
     id: &str,
     json: bool,
-) -> Result<String, String> {
+) -> String {
     let segment = id;
     let db = orch.db.for_project(project).await;
     let project_id = match project_id_by_key(&db, project).await {
         Ok(project_id) => project_id,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let request_db = match requests::request_db(orch, &project_id).await {
         Ok(db) => db,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let (row, legacy) =
         match requests::load_request_by_segment(&request_db, &project_id, segment).await {
             Ok(Some(found)) => found,
-            Ok(None) => {
-                return Err(format!(
-                    "Check request {segment} is unknown in this project"
-                ))
-            }
-            Err(error) => return Err(error),
+            Ok(None) => return format!("Check request {segment} is unknown in this project"),
+            Err(error) => return error,
         };
     let value = match requests::request_value(orch, request_db, project, &row).await {
         Ok(value) => value,
-        Err(error) => {
-            return Err(format!(
-                "Unable to read check request {}: {error}",
-                row.number
-            ))
-        }
+        Err(error) => return format!("Unable to read check request {}: {error}", row.number),
     };
     if json {
-        return Ok(value.to_string());
+        return value.to_string();
     }
     let body = render(project, &row, &value);
     if legacy {
@@ -57,12 +48,12 @@ pub(super) async fn read_check_request(
             id: segment.to_string(),
         }
         .to_uri();
-        Ok(format!(
+        format!(
             "{}\n\n{body}",
             cairn_db::storage::address_numbers::legacy_adjustment(&received, &row.uri(project))
-        ))
+        )
     } else {
-        Ok(body)
+        body
     }
 }
 
@@ -86,29 +77,6 @@ fn consumer_label(consumer: &str) -> &str {
     }
 }
 
-/// How the judged commit was captured, when the request recorded it: for a
-/// managed revision the head before its carry and the Git tree after, so a
-/// reader never takes the carried commit for the head it was filed at.
-fn capture_lines(capture: &serde_json::Value) -> Vec<String> {
-    let text = |key: &str| capture[key].as_str().filter(|value| !value.is_empty());
-    let mut lines = Vec::new();
-    if capture["authority"].as_str() == Some("managed") {
-        if let Some(before) = text("headBefore") {
-            lines.push(format!("- Head before: {before}"));
-        }
-        if let Some(tree) = text("gitTree") {
-            lines.push(format!("- Git tree: {tree}"));
-        }
-        if let (Some(branch), Some(commit)) = (text("baseBranch"), text("baseCommit")) {
-            lines.push(format!("- Base: {branch}@{commit}"));
-        }
-    }
-    if let Some(provenance) = text("provenance") {
-        lines.push(format!("- Captured: {provenance}"));
-    }
-    lines
-}
-
 fn render(project: &str, row: &CheckRequestRow, value: &serde_json::Value) -> String {
     let uri = row.uri(project);
     let mut lines = vec![
@@ -127,7 +95,6 @@ fn render(project: &str, row: &CheckRequestRow, value: &serde_json::Value) -> St
     if let Some(commit) = &row.commit_sha {
         lines.push(format!("- Commit: {commit}"));
     }
-    lines.extend(capture_lines(&value["capture"]));
     if let Some(machine) = &row.pinned_executor {
         lines.push(format!("- Pinned to: {}", executor_link(machine)));
     }
@@ -221,7 +188,7 @@ pub(super) async fn read_open_check_requests(
     exec_seq: i32,
     node_id: &str,
     task_name: Option<&str>,
-) -> Result<String, String> {
+) -> String {
     let db = orch.db.for_project(project).await;
     let job_id = match cairn_core::internal::resource_support::node_owner::resolve_node_or_task_job_id_for_read(
         &db, project, number, exec_seq, node_id, task_name,
@@ -229,10 +196,10 @@ pub(super) async fn read_open_check_requests(
     .await
     {
         Ok(job_id) => job_id,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     match requests::open_requests_of_requester(orch, &job_id).await {
-        Ok(rows) => Ok(render_open(
+        Ok(rows) => render_open(
             project,
             number,
             exec_seq,
@@ -240,8 +207,8 @@ pub(super) async fn read_open_check_requests(
             task_name,
             &rows,
             now_ms(),
-        )),
-        Err(error) => Err(format!("Unable to read open check requests: {error}")),
+        ),
+        Err(error) => format!("Unable to read open check requests: {error}"),
     }
 }
 

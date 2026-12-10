@@ -3,7 +3,6 @@
 use cairn_domain::Model;
 use serde_json::Value;
 
-use crate::interface::rewind::CodexHistoryMode;
 use crate::interface::session::{ApprovalMode, CodexNativeTools, CodexToolScope};
 
 /// Codex's `approvalPolicy` for an approval mode. Cairn's verb handlers make
@@ -86,11 +85,6 @@ pub fn build_thread_start_params(
                 serde_json::json!(true),
             );
         }
-    } else {
-        // Only a paginated thread can be reverted. The pinned server already
-        // defaults to it, but the mode is asked for rather than assumed, and
-        // what the thread reports is what a rewind checkpoint records.
-        params["historyMode"] = serde_json::json!(CodexHistoryMode::PAGINATED);
     }
     insert_effort_override(&mut config, reasoning_effort);
     if !config.is_empty() {
@@ -106,15 +100,6 @@ pub fn build_thread_start_params(
         params["developerInstructions"] = serde_json::json!(instructions);
     }
     params
-}
-
-/// `thread/revert`: drop `before_turn_id` and every later turn from the
-/// thread's history, keeping the thread itself.
-pub fn build_thread_revert_params(thread_id: &str, before_turn_id: &str) -> Value {
-    serde_json::json!({
-        "threadId": thread_id,
-        "beforeTurnId": before_turn_id,
-    })
 }
 
 /// The thread methods (`thread/start`, `resume`, `fork`) have no effort

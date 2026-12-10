@@ -31,7 +31,7 @@ async fn thread_uri_for_id(
 ) -> Option<String> {
     let mut rows = conn
         .query(
-            "SELECT p.key, t.name, (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id)
+            "SELECT p.key, t.name
              FROM threads t
              JOIN projects p ON p.id = t.project_id
              WHERE t.id = ?1
@@ -43,7 +43,7 @@ async fn thread_uri_for_id(
     let row = rows.next().await.ok()??;
     Some(cairn_uri::build_thread_uri(
         &row.text(0).ok()?,
-        &cairn_db::lineage::thread_home(row.text(1).ok()?, row.opt_text(2).ok()?),
+        &row.text(1).ok()?,
     ))
 }
 
@@ -169,20 +169,18 @@ async fn render_possibly_related_block(
 pub(super) async fn read_issue(
     db: &LocalDb,
     local: &LocalDb,
-    dbs: &[std::sync::Arc<LocalDb>],
     project_key: &str,
     number: i32,
-) -> Result<String, String> {
+) -> String {
     let key = project_key.to_owned();
-    let (head, authorship, before_endorsements, tail, issue_id) =
-        match read_resource(db, move |conn| {
-            Box::pin(async move { render_issue_parts(conn, &key, number).await })
-        })
-        .await
-        {
-            Ok(parts) => parts,
-            Err(error) => return Err(error),
-        };
+    let (head, authorship, tail) = match read_resource(db, move |conn| {
+        Box::pin(async move { render_issue_parts(conn, &key, number).await })
+    })
+    .await
+    {
+        Ok(parts) => parts,
+        Err(error) => return error,
+    };
     // The author's display name reads the private database's alias
     // registries, so it is resolved after the issue's read has released.
     let created_by = cairn_core::identity::display::display_for(
@@ -192,28 +190,7 @@ pub(super) async fn read_issue(
     )
     .await
     .inline();
-    let endorsers =
-        match cairn_core::internal::execution::placement::endorsement::support_for(dbs, &issue_id)
-            .await
-        {
-            Ok(endorsers) => endorsers,
-            Err(error) => return Err(format!("Failed to read endorsements: {error}")),
-        };
-    let mut endorsements = String::new();
-    if !endorsers.is_empty() {
-        endorsements.push_str("## endorsed by\n\n");
-        for endorser in endorsers {
-            endorsements.push_str(&format!(
-                "- {} · {}\n",
-                endorser.thread_uri,
-                endorser.share.display_share()
-            ));
-        }
-        endorsements.push('\n');
-    }
-    Ok(format!(
-        "{head}Created by: {created_by}\n{before_endorsements}{endorsements}{tail}"
-    ))
+    format!("{head}Created by: {created_by}\n{tail}")
 }
 
 /// The issue page around its "Created by" line: everything before it, the
@@ -228,8 +205,6 @@ async fn render_issue_parts(
         String,
         Option<cairn_core::issues::crud::IssueAuthorship>,
         String,
-        String,
-        String,
     ),
     String,
 > {
@@ -241,8 +216,7 @@ async fn render_issue_parts(
         .query(
             "
             SELECT id, title, status, description, created_at, parent_issue_id, parent_thread_id,
-                   author_principal_json, appearance_snapshot_json,
-                   done_at, done_artifact_uri, done_title
+                   author_principal_json, appearance_snapshot_json
             FROM issues
             WHERE project_id = ?1 AND number = ?2
             LIMIT 1
@@ -264,7 +238,6 @@ async fn render_issue_parts(
         parent_issue_id,
         parent_thread_id,
         authorship,
-        done,
     ) = match issue_rows.next().await {
         Ok(Some(row)) => {
             let parsed: DbResult<_> = (|| {
@@ -281,10 +254,6 @@ async fn render_issue_parts(
                     row.opt_text(5)?,
                     row.opt_text(6)?,
                     authorship,
-                    {
-                        let (uri, title) = (row.opt_text(10)?, row.opt_text(11)?);
-                        row.opt_i64(9)?.map(|at| (at, uri, title))
-                    },
                 ))
             })();
             match parsed {
@@ -307,18 +276,6 @@ async fn render_issue_parts(
 
     let mut head = format!("# {}/{}: {}\n\n", project_key, number, title);
     head.push_str(&format!("Status: {} | Created: {}\n", status, created_date));
-    // A done issue names what resolved it: the report that was its work, or
-    // nothing when it was marked done by hand with no confirmed report.
-    if let Some((done_at, uri, title)) = &done {
-        let when =
-            cairn_core::internal::clock::date(*done_at).unwrap_or_else(|| "Unknown".to_string());
-        let what = match (title, uri) {
-            (Some(title), Some(uri)) => format!(" — {title} ({uri})"),
-            (None, Some(uri)) => format!(" — {uri}"),
-            _ => " — no confirmed report".to_string(),
-        };
-        head.push_str(&format!("Resolved: done {when}{what}\n"));
-    }
     let mut output = String::new();
     if !labels.is_empty() {
         output.push_str(&format!(
@@ -411,20 +368,11 @@ async fn render_issue_parts(
         .await,
     );
 
-    let before_endorsements = std::mem::take(&mut output);
-
     // Description
     if !description.is_empty() {
         output.push_str("## Description\n\n");
         output.push_str(&description);
         output.push_str("\n\n");
-    }
-
-    match cairn_core::issues::criteria::render_section_conn(conn, &issue_id).await {
-        Ok(section) => output.push_str(&section),
-        Err(error) => output.push_str(&format!(
-            "## Success criteria\n\nCould not be read: {error}\n\n"
-        )),
     }
 
     // Comments (inlined)
@@ -496,7 +444,7 @@ async fn render_issue_parts(
 
     if executions.is_empty() {
         output.push_str("  (no executions yet)\n\n");
-        return Ok((head, authorship, before_endorsements, output, issue_id));
+        return Ok((head, authorship, output));
     }
 
     // A held execution has no nodes, so its gate census is the only thing
@@ -685,21 +633,18 @@ async fn render_issue_parts(
 
     output.push('\n');
 
-    Ok((head, authorship, before_endorsements, output, issue_id))
+    Ok((head, authorship, output))
 }
 
 /// Read an issue's executions collection. Lists each execution's seq, status,
 /// and trigger, and advertises the append-to-start action.
-pub(super) async fn read_issue_executions(
-    db: &LocalDb,
-    project_key: &str,
-    number: i32,
-) -> Result<String, String> {
+pub(super) async fn read_issue_executions(db: &LocalDb, project_key: &str, number: i32) -> String {
     let key = project_key.to_owned();
     read_resource(db, move |conn| {
         Box::pin(async move { render_issue_executions(conn, &key, number).await })
     })
     .await
+    .unwrap_or_else(|error| error)
 }
 
 /// Statements, and the formatting of the rows they return, only.
@@ -874,18 +819,14 @@ fn render_comment(comment: &cairn_core::models::Comment, uri: &str) -> String {
 /// Render an issue's stored comments, each with its stable id, source
 /// (user or agent), and timestamp so a caller can pick one to edit or delete.
 /// Read-only: creating a comment stays on the issue-URI append.
-pub(super) async fn read_issue_comments(
-    db: &LocalDb,
-    project_key: &str,
-    number: i32,
-) -> Result<String, String> {
+pub(super) async fn read_issue_comments(db: &LocalDb, project_key: &str, number: i32) -> String {
     let issue_id = match resolve_issue_id_for_comments(db, project_key, number).await {
         Ok(issue_id) => issue_id,
-        Err(message) => return Err(message),
+        Err(message) => return message,
     };
     let comments = match cairn_core::issues::comments::list(db, &issue_id).await {
         Ok(comments) => comments,
-        Err(error) => return Err(format!("Failed to load comments: {error}")),
+        Err(error) => return format!("Failed to load comments: {error}"),
     };
     let project_upper = cairn_uri::canonical_project(project_key);
     let mut out = format!("# Comments — {}/{}\n\n", project_upper, number);
@@ -898,7 +839,7 @@ Post a new comment by appending to the issue URI.\n\n",
         let uri = build_issue_comment_uri(&project_upper, number, comment.seq as i32);
         out.push_str(&render_comment(comment, &uri));
     }
-    Ok(out)
+    out
 }
 
 /// Render a single issue comment, addressed by its stable id. The comment must
@@ -908,14 +849,14 @@ pub(super) async fn read_issue_comment(
     project_key: &str,
     number: i32,
     comment_seq: i32,
-) -> Result<String, String> {
+) -> String {
     let issue_id = match resolve_issue_id_for_comments(db, project_key, number).await {
         Ok(issue_id) => issue_id,
-        Err(message) => return Err(message),
+        Err(message) => return message,
     };
     let comments = match cairn_core::issues::comments::list(db, &issue_id).await {
         Ok(comments) => comments,
-        Err(error) => return Err(format!("Failed to load comments: {error}")),
+        Err(error) => return format!("Failed to load comments: {error}"),
     };
     match comments
         .iter()
@@ -929,12 +870,12 @@ pub(super) async fn read_issue_comment(
                 comment.seq, project_upper, number
             );
             out.push_str(&render_comment(comment, &uri));
-            Ok(out)
+            out
         }
-        None => Err(format!(
+        None => format!(
             "Comment {comment_seq} not found on issue {}-{number}",
             cairn_uri::canonical_project(project_key)
-        )),
+        ),
     }
 }
 
@@ -1011,19 +952,19 @@ pub(super) async fn read_issue_execution(
     project_key: &str,
     number: i32,
     exec_seq: i32,
-) -> Result<String, String> {
+) -> String {
     let key = project_key.to_owned();
     let read = read_resource(db, move |conn| {
         Box::pin(async move { execution_snapshot_row(conn, &key, number, exec_seq).await })
     });
     let (execution_id, snapshot_json, live) = match read.await {
         Ok(row) => row,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
 
     let snapshot = match cairn_core::config::snapshot_migrate::load(&snapshot_json) {
         Ok(snapshot) => snapshot,
-        Err(e) => return Err(format!("Failed to parse snapshot: {e}")),
+        Err(e) => return format!("Failed to parse snapshot: {e}"),
     };
 
     let evaluations =
@@ -1034,7 +975,7 @@ pub(super) async fn read_issue_execution(
         .await
         {
             Ok(evaluations) => evaluations,
-            Err(error) => return Err(error),
+            Err(error) => return error,
         };
 
     let mut output = render_execution_snapshot(project_key, number, exec_seq, &snapshot);
@@ -1082,7 +1023,7 @@ pub(super) async fn read_issue_execution(
         &evaluations,
         live,
     ));
-    Ok(output)
+    output
 }
 
 /// One line per condition evaluation, oldest first. In a live execution, a node
@@ -1535,7 +1476,7 @@ mod execution_snapshot_read_tests {
         .await;
         hold_execution(&db, "exec-held").await;
 
-        let out = read_issue_executions(&db, "cairn", 1).await.unwrap();
+        let out = read_issue_executions(&db, "cairn", 1).await;
         assert!(
             out.contains(&format!(
                 "- execution 4 [held] (triggered: manual) — {HELD_SUMMARY} — cairn://p/cairn/1/executions/4\n"
@@ -1553,7 +1494,7 @@ mod execution_snapshot_read_tests {
     async fn renders_seeded_snapshot() {
         let db = test_db().await;
         seed(&db).await;
-        let out = read_issue_execution(&db, "cairn", 1, 3).await.unwrap();
+        let out = read_issue_execution(&db, "cairn", 1, 3).await;
         assert!(out.contains("name: My Recipe (r)"), "{out}");
     }
 
@@ -1564,7 +1505,7 @@ mod execution_snapshot_read_tests {
         exec(&db, "INSERT INTO jobs(id, execution_id, issue_id, project_id, status, created_at, updated_at) VALUES ('job-1','exec-1','issue-1','proj-1','failed',1,1)").await;
         exec(&db, "INSERT INTO runs(id, job_id, status, error_message, exit_reason, created_at, updated_at) VALUES ('run-1','job-1','crashed','jj git import failed: packed-refs lock\\nfull detail','job_preparation_failed',2,2)").await;
 
-        let out = read_issue_executions(&db, "cairn", 1).await.unwrap();
+        let out = read_issue_executions(&db, "cairn", 1).await;
         assert!(
             out.contains("jj git import failed: packed-refs lock"),
             "{out}"
@@ -1583,7 +1524,7 @@ mod execution_snapshot_read_tests {
         exec(&db, "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq) VALUES ('exec-2','r','issue-1','proj-1','running',2,4)").await;
         exec(&db, "INSERT INTO execution_supersessions(id, issue_id, superseded_execution_id, successor_execution_id, reason, actor_kind, actor_ref, created_at) VALUES ('sup-1','issue-1','exec-1','exec-2','successor_created','operator-ui',NULL,2)").await;
 
-        let out = read_issue_executions(&db, "cairn", 1).await.unwrap();
+        let out = read_issue_executions(&db, "cairn", 1).await;
         assert!(
             out.contains("execution 3 [complete] (triggered: manual) — superseded"),
             "{out}"

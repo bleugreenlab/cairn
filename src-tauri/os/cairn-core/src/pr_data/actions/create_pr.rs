@@ -143,7 +143,7 @@ fn publish_failure_remedy(error: &str) -> &'static str {
 /// writes a new version of it or pushes its prose or branch again. A reopened
 /// pull request stays sealed; its follow-up is a new execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sealed {
+pub(crate) enum Sealed {
     Merged,
     Closed,
 }
@@ -174,7 +174,7 @@ impl Sealed {
 
 /// The merge request's recorded lifecycle, read before anything is written,
 /// pushed or edited.
-pub(super) async fn recorded_seal(db: &LocalDb, mr_id: &str) -> Result<Option<Sealed>, String> {
+async fn recorded_seal(db: &LocalDb, mr_id: &str) -> Result<Option<Sealed>, String> {
     db.query_opt(
         "SELECT status, github_state FROM merge_requests WHERE id = ?1",
         (mr_id.to_string(),),
@@ -186,7 +186,7 @@ pub(super) async fn recorded_seal(db: &LocalDb, mr_id: &str) -> Result<Option<Se
 }
 
 /// `cairn://p/KEY/N` for a node URI `cairn://p/KEY/N/EXEC/NODE`.
-pub(super) fn issue_uri_of(node_uri: &str) -> Option<String> {
+fn issue_uri_of(node_uri: &str) -> Option<String> {
     let rest = node_uri.strip_prefix("cairn://p/")?;
     let mut parts = rest.splitn(3, '/');
     let (key, number) = (parts.next()?, parts.next()?);
@@ -248,18 +248,6 @@ pub(crate) fn sealed_refusal(
     )
 }
 
-/// What [`ensure_pr_artifact_writable`] established, when it did not refuse.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PrGate {
-    /// Nothing stands in the way: there is no pull request yet, it is local,
-    /// only the record was asked and calls it open, or GitHub confirmed it open.
-    Writable,
-    /// GitHub could not be reached, so whether the pull request is still open
-    /// is unknown. Only a local act gets this answer; the caller stores and
-    /// holds publication ([`super::forge_wait`]) instead of publishing.
-    Unreachable(crate::github::reachability::ForgeUnreachable),
-}
-
 /// The one gate on every write of a create-pr artifact: a new version, a
 /// publish of its branch, or a sync of its prose into the pull request.
 ///
@@ -267,11 +255,9 @@ pub enum PrGate {
 /// the record calls open is then read live from GitHub when `live` is set,
 /// unconditionally: `github_fetched_at` dates the last fetch that changed
 /// something, not the last look, so no stored timestamp can say the record is
-/// fresh. A read GitHub answered with a merge or close refuses, because a
-/// stale "open" is how a merged pull request's record came to be rewritten.
-/// A read that never reached GitHub refuses only an act on GitHub; a local act
-/// is told [`PrGate::Unreachable`]. `live` is unset only where network I/O must
-/// not run (under a store lock); the deferred sync re-gates live.
+/// fresh. A failed read refuses, because a stale "open" is how a merged pull
+/// request's record came to be rewritten. `live` is unset only where network
+/// I/O must not run (under a store lock); the deferred sync re-gates live.
 ///
 /// A job with no merge request yet is writable: its first pull request has not
 /// opened. `act` is what the caller was about to do, which a refusal says did
@@ -281,7 +267,7 @@ pub async fn ensure_pr_artifact_writable(
     job_id: &str,
     live: bool,
     act: GatedAct,
-) -> Result<PrGate, String> {
+) -> Result<(), String> {
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -296,13 +282,13 @@ pub async fn ensure_pr_artifact_writable(
         .await
         .map_err(|e| db_error("Failed to resolve merge request", e))?
     else {
-        return Ok(PrGate::Writable);
+        return Ok(());
     };
     if let Some(sealed) = recorded_seal(&db, &mr.mr_id).await? {
         return Err(refusal_for_job(&db, job_id, mr.github_pr_number, sealed, act).await);
     }
     let Some(pr_number) = mr.github_pr_number.filter(|_| live && !mr.is_local) else {
-        return Ok(PrGate::Writable);
+        return Ok(());
     };
     // The live read goes through the GitHub App even though the prose edit runs
     // through `gh`. A missing installation is fixed in GitHub's settings, where
@@ -321,39 +307,16 @@ pub async fn ensure_pr_artifact_writable(
     }
     // The snapshot's own observation of a merge or close records it, so the
     // refusal below and the row agree.
-    let snapshot = match crate::pr_data::actions::refresh::pr_snapshot_for_job(
+    let snapshot = crate::pr_data::actions::refresh::pr_snapshot_for_job(
         orch,
         &mr.job_id,
         Some(std::time::Instant::now()),
     )
     .await
-    {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            // Where the two cases part. Storing a version, or syncing one
-            // already stored, changes nothing on GitHub until it is published,
-            // so a read that never reached GitHub lets it store and hold its
-            // publication; the forge settlement publishes it only once GitHub
-            // confirms the pull request open, and never over a merged or
-            // closed one. Publishing the branch acts on GitHub at once and
-            // stays refused, as does `action:"merge"`, whose landing refuses
-            // on its own when the pull request's state cannot be read.
-            let unreachable = crate::github::reachability::ForgeUnreachable::find_in(&error);
-            if let (Some(unreachable), GatedAct::NewVersion | GatedAct::ProseSync) =
-                (unreachable, act)
-            {
-                return Ok(PrGate::Unreachable(unreachable));
-            }
-            return Err(unconfirmed_refusal(
-                pr_number,
-                Unconfirmed::Unanswered(error),
-                act,
-            ));
-        }
-    };
+    .map_err(|error| unconfirmed_refusal(pr_number, Unconfirmed::Unanswered(error), act))?;
     match Sealed::from_state(&snapshot.cache.state) {
         Some(sealed) => Err(refusal_for_job(&db, job_id, Some(pr_number), sealed, act).await),
-        None => Ok(PrGate::Writable),
+        None => Ok(()),
     }
 }
 
@@ -371,15 +334,6 @@ enum Unconfirmed {
 
 fn unconfirmed_refusal(pr_number: i32, cause: Unconfirmed, act: GatedAct) -> String {
     let consequence = act.consequence();
-    if let Unconfirmed::Unanswered(error) = &cause {
-        if let Some(unreachable) = crate::github::reachability::ForgeUnreachable::find_in(error) {
-            return format!(
-                "{} Could not confirm PR #{pr_number} is still open. {consequence}\nRemedy: retry \
-                 once GitHub answers. Acting on a pull request that may have merged is refused.",
-                unreachable.sentence()
-            );
-        }
-    }
     let (cause, remedy) = match cause {
         Unconfirmed::UnknownOwner(error) => (
             format!("its repository owner could not be resolved ({error})"),
@@ -572,7 +526,7 @@ pub async fn sync_create_pr_artifact_for_job(
     title: &str,
     body: Option<&str>,
 ) -> Result<bool, String> {
-    sync_pr_prose(orch, job_id, title, body, None, None).await
+    sync_pr_prose(orch, job_id, title, body, None).await
 }
 
 /// Appended to a create-pr artifact write's summary when its pull-request
@@ -604,16 +558,13 @@ pub enum DeferredPrSyncOutcome {
     /// A newer version replaced this one before its sync ran; that version's
     /// own write syncs it, and this older one must not overwrite it.
     Superseded { by_version: i32 },
-    /// GitHub could not be reached, so the version's publication is held
-    /// until it answers. `reply` says so.
-    Held { reply: String },
 }
 
 /// How many times [`complete_deferred_pr_sync`] re-syncs when a newer artifact
 /// version lands while it is editing the pull request.
 const DEFERRED_PR_SYNC_ATTEMPTS: usize = 3;
 
-pub(super) async fn latest_artifact_version(
+async fn latest_artifact_version(
     orch: &Orchestrator,
     job_id: &str,
     output_name: &str,
@@ -679,33 +630,15 @@ pub async fn complete_deferred_pr_sync(
         // a merge seen here restores the record and keeps this version as a
         // post-merge draft.
         if attempt == 0 {
-            if let PrGate::Unreachable(unreachable) =
-                ensure_pr_artifact_writable(orch, &deferral.job_id, true, GatedAct::ProseSync)
-                    .await?
-            {
-                return hold_deferred(orch, &deferral.job_id, &id, version, &unreachable).await;
-            }
+            ensure_pr_artifact_writable(orch, &deferral.job_id, true, GatedAct::ProseSync).await?;
         }
         let title = data
             .get("title")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| format!("create-pr artifact version {version} has no title"))?;
         let body = data.get("body").and_then(serde_json::Value::as_str);
-        match sync_pr_prose(orch, &deferral.job_id, title, body, published_branch, None).await {
-            Ok(true) => {
-                super::forge_wait::clear_prose_hold_through(orch, &deferral.job_id, version).await
-            }
-            Ok(false) => return Ok(DeferredPrSyncOutcome::NoPullRequest),
-            Err(error) => {
-                return match crate::github::reachability::ForgeUnreachable::from_command_failure(
-                    &error,
-                ) {
-                    Some(unreachable) => {
-                        hold_deferred(orch, &deferral.job_id, &id, version, &unreachable).await
-                    }
-                    None => Err(error),
-                }
-            }
+        if !sync_pr_prose(orch, &deferral.job_id, title, body, published_branch).await? {
+            return Ok(DeferredPrSyncOutcome::NoPullRequest);
         }
         synced_id = id;
     }
@@ -721,25 +654,12 @@ pub async fn complete_deferred_pr_sync(
     }
 }
 
-async fn hold_deferred(
-    orch: &Orchestrator,
-    job_id: &str,
-    artifact_id: &str,
-    version: i32,
-    unreachable: &crate::github::reachability::ForgeUnreachable,
-) -> Result<DeferredPrSyncOutcome, String> {
-    super::forge_wait::hold_prose_for_job(orch, job_id, artifact_id, version, unreachable)
-        .await
-        .map(|reply| DeferredPrSyncOutcome::Held { reply })
-}
-
-pub(super) async fn sync_pr_prose(
+async fn sync_pr_prose(
     orch: &Orchestrator,
     job_id: &str,
     title: &str,
     body: Option<&str>,
     published_branch: Option<&str>,
-    fence: Option<&super::forge_wait::ClaimFence<'_>>,
 ) -> Result<bool, String> {
     let job_id = job_id.to_string();
     let Some(mr_context) = orch
@@ -780,17 +700,9 @@ pub(super) async fn sync_pr_prose(
             }
             None => false,
         };
-        // A settlement's claim is re-read before each act on GitHub; once
-        // another pass has taken it, this one stops without acting.
-        if let Some(fence) = fence {
-            fence.check().await?;
-        }
         if !already_published {
             publish_branch_for_artifact_sync(orch, &mr_context.repo_path, &mr_context.mr_id)
                 .await?;
-        }
-        if let Some(fence) = fence {
-            fence.check().await?;
         }
         edit_pull_request_prose(
             orch,

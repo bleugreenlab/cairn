@@ -61,9 +61,7 @@ pub enum DelegatedScope {
     /// An agent in the service's own project: project resources, under the
     /// service's fence, with the narrowings [`classify_delegated`] applies,
     /// plus the database of the agent's own thread when it is one.
-    ProjectAgent {
-        thread: Option<cairn_uri::ThreadHome>,
-    },
+    ProjectAgent { thread: Option<String> },
     /// A thread's service called by that thread itself: its schedule, its
     /// session, or one of its tasks. Everything [`DelegatedScope::ProjectAgent`]
     /// admits for the thread, plus the `target` items the thread can use from a
@@ -71,14 +69,14 @@ pub enum DelegatedScope {
     /// target's own gates and each logged. A service call has no turn to answer
     /// a prompt, so one that would prompt is refused instead (tenet 1313's
     /// ruling on cairn/5624).
-    Owner { thread: cairn_uri::ThreadHome },
+    Owner { thread: String },
     /// A page's call: the owning thread's database, read and written, plus
     /// verdict-only `command` and `code` batches, which the run tool places
     /// only as page-call batches (scratch-only, read-allowlisted, relay-only,
     /// on an executor that has proven that policy). Nothing else: no files,
     /// no other resource, no tool targets, no commit, branch, or placement
     /// choice ([`classify_page_call`]).
-    PageCall { thread: cairn_uri::ThreadHome },
+    PageCall { thread: String },
     /// Nothing. The call may still be served; any Cairn request made for it
     /// is refused with `reason`.
     Empty { reason: String },
@@ -86,9 +84,9 @@ pub enum DelegatedScope {
 
 impl DelegatedScope {
     /// The thread whose database a call may write, if any.
-    pub fn writable_thread(&self) -> Option<&cairn_uri::ThreadHome> {
+    pub fn writable_thread(&self) -> Option<&str> {
         match self {
-            DelegatedScope::ProjectAgent { thread } => thread.as_ref(),
+            DelegatedScope::ProjectAgent { thread } => thread.as_deref(),
             DelegatedScope::Owner { thread } | DelegatedScope::PageCall { thread } => Some(thread),
             DelegatedScope::Empty { .. } => None,
         }
@@ -96,17 +94,24 @@ impl DelegatedScope {
 }
 
 /// The thread a home acts in: the thread itself or one of its tasks.
-fn acting_thread(home: &str) -> Option<cairn_uri::ThreadHome> {
-    acting_thread_of(home).map(|(_, home)| home)
+fn acting_thread(home: &str) -> Option<String> {
+    acting_thread_of(home).map(|(_, name)| name)
 }
 
 /// [`acting_thread`], with the project the thread is in.
-fn acting_thread_of(home: &str) -> Option<(String, cairn_uri::ThreadHome)> {
-    let parsed = cairn_uri::parse_uri(home)?;
-    let (project, home, path) = cairn_uri::thread_home_path(&parsed)?;
-    (path.is_empty()
-        || matches!(path.as_slice(), [task, task_name] if task == "task" && !task_name.is_empty()))
-    .then_some((project, home))
+fn acting_thread_of(home: &str) -> Option<(String, String)> {
+    match cairn_uri::parse_uri(home)? {
+        CairnResource::Thread {
+            project,
+            name,
+            path,
+        } if path.is_empty()
+            || matches!(path.as_slice(), [task, task_name] if task == "task" && !task_name.is_empty()) =>
+        {
+            Some((project, name))
+        }
+        _ => None,
+    }
 }
 
 /// Whether `caller` may call a service `owner` owns, or why not.
@@ -122,7 +127,7 @@ pub(crate) fn admit_caller(
     project_key: &str,
     caller: &super::protocol::CallerFrame,
 ) -> Result<(), String> {
-    let super::ServiceOwner::Thread { home: owner, .. } = owner else {
+    let super::ServiceOwner::Thread { name: owner, .. } = owner else {
         return Ok(());
     };
     match acting_thread_of(&caller.acting_for) {
@@ -160,11 +165,11 @@ pub fn delegation_for(
         CallerKind::Agent | CallerKind::Schedule
             if matches!(
                 (owner, &thread),
-                (super::ServiceOwner::Thread { home, .. }, Some(acting)) if home == acting
+                (super::ServiceOwner::Thread { name, .. }, Some(acting)) if name == acting
             ) =>
         {
             DelegatedScope::Owner {
-                thread: thread.expect("matched Some above"),
+                thread: thread.unwrap_or_default(),
             }
         }
         // Any other agent, and a project's schedule (which acts for the
@@ -600,7 +605,7 @@ pub(crate) fn classify(run: &ServiceRun, tool: &str, payload: &Value) -> Result<
         ServiceRunRole::Delegated {
             scope: DelegatedScope::ProjectAgent { thread },
             ..
-        } => classify_delegated(run, thread.as_ref(), false, tool, payload),
+        } => classify_delegated(run, thread.as_deref(), false, tool, payload),
         ServiceRunRole::Delegated {
             scope: DelegatedScope::Owner { thread },
             ..
@@ -627,19 +632,21 @@ impl ServiceRun {
 }
 
 /// Whether `resource` is `thread`'s database or something under it.
-fn in_thread_db(resource: &CairnResource, thread: &cairn_uri::ThreadHome) -> Option<Vec<String>> {
-    let (_, home, path) = cairn_uri::thread_home_path(resource)?;
-    (home == *thread && path.first().map(String::as_str) == Some("db")).then(|| path[1..].to_vec())
+fn in_thread_db<'a>(resource: &'a CairnResource, thread: &str) -> Option<&'a [String]> {
+    match resource {
+        CairnResource::Thread { name, path, .. }
+            if name == thread && path.first().map(String::as_str) == Some("db") =>
+        {
+            Some(&path[1..])
+        }
+        _ => None,
+    }
 }
 
 /// A write to `thread`'s database: SQL on the database itself, or rows of a
 /// table (never the reserved `schema`).
-fn thread_db_writable(
-    resource: &CairnResource,
-    thread: &cairn_uri::ThreadHome,
-    mode: &str,
-) -> bool {
-    match in_thread_db(resource, thread).as_deref() {
+fn thread_db_writable(resource: &CairnResource, thread: &str, mode: &str) -> bool {
+    match in_thread_db(resource, thread) {
         Some([]) => mode == "patch",
         Some([table, rest @ ..]) if table != "schema" && rest.len() <= 1 => {
             matches!(mode, "create" | "append" | "patch" | "replace" | "delete")
@@ -655,7 +662,7 @@ pub(crate) const PAGE_CALL_INTERPRETERS: [&str; 6] =
 
 fn classify_page_call(
     run: &ServiceRun,
-    thread: &cairn_uri::ThreadHome,
+    thread: &str,
     tool: &str,
     payload: &Value,
 ) -> Result<(), String> {
@@ -710,35 +717,7 @@ fn classify_page_call(
     }
 }
 
-/// Whether `change` pushes one reading to a metric of the run's project: the
-/// one write a thread's service may make beyond a call's own records, on its
-/// own account (its timers) as well as inside a call. Only syntactic here;
-/// the metric dispatch accepts it only when the service's owning thread owns
-/// the metric, and refuses a project service.
-fn metric_push(run: &ServiceRun, change: &Value) -> bool {
-    matches!(run.owner, super::ServiceOwner::Thread { .. })
-        && change.get("mode").and_then(Value::as_str) == Some("append")
-        && change
-            .get("target")
-            .and_then(Value::as_str)
-            .and_then(|target| project_resource(run, target))
-            .is_some_and(|resource| matches!(resource, CairnResource::ProjectMetric { .. }))
-}
-
-/// Whether every change of a `write` pushes a metric reading.
-fn all_metric_pushes(run: &ServiceRun, payload: &Value) -> bool {
-    payload
-        .get("changes")
-        .and_then(Value::as_array)
-        .is_some_and(|changes| {
-            !changes.is_empty() && changes.iter().all(|change| metric_push(run, change))
-        })
-}
-
 fn classify_standing(run: &ServiceRun, tool: &str, payload: &Value) -> Result<(), String> {
-    if tool == "write" && all_metric_pushes(run, payload) {
-        return Ok(());
-    }
     let home = run.home();
     let outside = |what: String| {
         format!(
@@ -792,15 +771,14 @@ fn writable(resource: &CairnResource, mode: &str) -> bool {
         CairnResource::IssueMessages { .. }
         | CairnResource::ProjectMessages { .. }
         | CairnResource::NodeMessages { .. } => mode == "append",
-        // The parser leaves a thread's sub-path (a child's name first) for the
-        // thread resolver, so a thread's messages arrive as a path segment. A
-        // thread's database is writable only by the call acting for that
-        // thread (see `thread_db_writable` and the store's ownership rule).
-        resource => {
-            let messages = cairn_uri::thread_home_path(resource)
-                .is_some_and(|(_, _, path)| path == ["messages"]);
-            mode == "append" && messages
+        // The parser leaves a thread's sub-path for the thread resolver, so a
+        // thread's messages arrive as a path segment. A thread's database is
+        // writable only by the call acting for that thread (see
+        // `thread_db_writable` and the store's ownership rule).
+        CairnResource::Thread { path, .. } => {
+            mode == "append" && matches!(path.as_slice(), [messages] if messages == "messages")
         }
+        _ => false,
     }
 }
 
@@ -838,7 +816,7 @@ pub(crate) fn run_targets(payload: &Value) -> Vec<String> {
 
 fn classify_delegated(
     run: &ServiceRun,
-    own_thread: Option<&cairn_uri::ThreadHome>,
+    own_thread: Option<&str>,
     owner_targets: bool,
     tool: &str,
     payload: &Value,
@@ -888,12 +866,11 @@ fn classify_delegated(
             for change in &changes {
                 let target = change.get("target").and_then(Value::as_str).unwrap_or("");
                 let mode = change.get("mode").and_then(Value::as_str).unwrap_or("");
-                let allowed = metric_push(run, change)
-                    || project_resource(run, target).is_some_and(|resource| {
-                        writable(&resource, mode)
-                            || own_thread
-                                .is_some_and(|thread| thread_db_writable(&resource, thread, mode))
-                    });
+                let allowed = project_resource(run, target).is_some_and(|resource| {
+                    writable(&resource, mode)
+                        || own_thread
+                            .is_some_and(|thread| thread_db_writable(&resource, thread, mode))
+                });
                 if !allowed {
                     return Err(refused(format!(
                         "`{mode}` `{target}`: a call writes only comments, messages, and the calling thread's database"
@@ -1049,7 +1026,7 @@ mod tests {
     fn spanish() -> crate::project_services::ServiceOwner {
         crate::project_services::ServiceOwner::Thread {
             id: "t-1".into(),
-            home: cairn_uri::ThreadHome::top("spanish"),
+            name: "spanish".into(),
         }
     }
 
@@ -1094,64 +1071,6 @@ mod tests {
         .is_err());
     }
 
-    /// A thread's service may push a reading to a metric of its project, on
-    /// its own account or inside its thread's call, and nothing more there:
-    /// no definition, patch or other project's metric, and a project service
-    /// not at all. Whether its thread owns the metric is the dispatch's check.
-    #[test]
-    fn a_thread_service_may_push_metric_readings_and_nothing_else_of_metrics() {
-        let write = |run: &ServiceRun, target: &str, mode: &str| {
-            classify(
-                run,
-                "write",
-                &json!({"changes": [{"target": target, "mode": mode, "payload": {"value": 1}}]}),
-            )
-        };
-        let mut standing = run(ServiceRunRole::Standing);
-        standing.owner = spanish();
-        standing.service = "tutor".into();
-        let mut owner_call = run(ServiceRunRole::Delegated {
-            caller_kind: CallerKind::Schedule,
-            acting_for: "cairn://p/cairn/spanish".into(),
-            scope: DelegatedScope::Owner {
-                thread: cairn_uri::ThreadHome::top("spanish"),
-            },
-        });
-        owner_call.owner = spanish();
-        for thread_service in [&standing, &owner_call] {
-            assert!(write(
-                thread_service,
-                "cairn:@/metrics/cloudflare.errors",
-                "append"
-            )
-            .is_ok());
-            assert!(write(thread_service, "cairn://p/cairn/metrics/x", "append").is_ok());
-            for (target, mode) in [
-                ("cairn:@/metrics/x", "patch"),
-                ("cairn:@/metrics", "append"),
-                ("cairn://p/other/metrics/x", "append"),
-            ] {
-                assert!(
-                    write(thread_service, target, mode).is_err(),
-                    "{mode} {target}"
-                );
-            }
-        }
-        // A push beside any other write is judged as that write.
-        let mixed = classify(
-            &standing,
-            "write",
-            &json!({"changes": [
-                {"target": "cairn:@/metrics/x", "mode": "append"},
-                {"target": "cairn://p/cairn/12/comments", "mode": "append"}
-            ]}),
-        );
-        assert!(mixed.is_err());
-        let project_standing = run(ServiceRunRole::Standing);
-        assert!(write(&project_standing, "cairn:@/metrics/x", "append").is_err());
-        assert!(write(&delegated(), "cairn:@/metrics/x", "append").is_err());
-    }
-
     fn delegated() -> ServiceRun {
         run(ServiceRunRole::Delegated {
             caller_kind: CallerKind::Agent,
@@ -1176,7 +1095,7 @@ mod tests {
         assert_eq!(
             delegation_for(&project, &caller(CallerKind::Page, "cairn://p/cairn/prep")),
             DelegatedScope::PageCall {
-                thread: cairn_uri::ThreadHome::top("prep")
+                thread: "prep".into()
             }
         );
         assert_eq!(
@@ -1185,7 +1104,7 @@ mod tests {
                 &caller(CallerKind::Agent, "cairn://p/cairn/prep/task/scout")
             ),
             DelegatedScope::ProjectAgent {
-                thread: Some(cairn_uri::ThreadHome::top("prep"))
+                thread: Some("prep".into())
             }
         );
         assert_eq!(
@@ -1223,13 +1142,13 @@ mod tests {
             run
         };
         let owner = delegated_as(DelegatedScope::Owner {
-            thread: cairn_uri::ThreadHome::top("spanish"),
+            thread: "spanish".into(),
         });
         let agent = delegated_as(DelegatedScope::ProjectAgent {
-            thread: Some(cairn_uri::ThreadHome::top("spanish")),
+            thread: Some("spanish".into()),
         });
         let page = delegated_as(DelegatedScope::PageCall {
-            thread: cairn_uri::ThreadHome::top("spanish"),
+            thread: "spanish".into(),
         });
         let target = |target: &str| json!({"commands": [{"target": target}]});
         for allowed in [
@@ -1294,7 +1213,7 @@ mod tests {
             caller_kind: CallerKind::Page,
             acting_for: "cairn://p/cairn/prep".into(),
             scope: DelegatedScope::PageCall {
-                thread: cairn_uri::ThreadHome::top("prep"),
+                thread: "prep".into(),
             },
         })
     }
@@ -1451,7 +1370,7 @@ mod tests {
             caller_kind: CallerKind::Agent,
             acting_for: "cairn://p/cairn/prep".into(),
             scope: DelegatedScope::ProjectAgent {
-                thread: Some(cairn_uri::ThreadHome::top("prep")),
+                thread: Some("prep".into()),
             },
         });
         let write = |run: &ServiceRun, target: &str| {
@@ -1603,26 +1522,5 @@ mod tests {
         )
         .is_ok());
         assert!(classify(&call, "check_run", &json!({})).is_err());
-    }
-}
-
-#[cfg(test)]
-mod child_thread_write_tests {
-    use super::*;
-
-    /// A delegated call appends to a child thread's messages as it does to a
-    /// top-level thread's, and writes nothing else beneath either.
-    #[test]
-    fn a_child_threads_messages_are_writable_as_a_top_level_threads_are() {
-        for thread in [
-            "cairn://p/cairn/execution",
-            "cairn://p/cairn/execution/latency",
-        ] {
-            let resource =
-                |suffix: &str| cairn_uri::parse_uri(&format!("{thread}/{suffix}")).unwrap();
-            assert!(writable(&resource("messages"), "append"), "{thread}");
-            assert!(!writable(&resource("messages"), "patch"), "{thread}");
-            assert!(!writable(&resource("chat"), "append"), "{thread}");
-        }
     }
 }

@@ -51,7 +51,6 @@ async fn create_detects_and_persists_repo_default_branch() {
         create_input("proj-dev", "Dev", "DEV", &repo_path.to_string_lossy()),
         None,
         None,
-        "test-device",
     )
     .await
     .unwrap();
@@ -95,14 +94,10 @@ async fn delete_db_removes_project_and_reports_missing_project() {
     .await
     .unwrap();
 
-    crud::delete_db(&db, "project-1", "test-device")
-        .await
-        .unwrap();
+    crud::delete_db(&db, "project-1").await.unwrap();
     assert!(crud::get_db(&db, "project-1").await.unwrap().is_none());
 
-    let error = crud::delete_db(&db, "project-1", "test-device")
-        .await
-        .unwrap_err();
+    let error = crud::delete_db(&db, "project-1").await.unwrap_err();
     assert!(matches!(
         error,
         CairnError::NotFound {

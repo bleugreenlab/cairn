@@ -22,7 +22,7 @@ pub(crate) fn store_queued_event_with_turn(
         now,
         turn_id,
         queued_transcript_event(session_id, message),
-        Carries::Nothing,
+        &[],
     )
 }
 
@@ -182,12 +182,19 @@ impl SnapshotFreshness {
 pub(crate) async fn ensure_host_agent_snapshot(
     orch: &Orchestrator,
     job: &DbJob,
+    project_path: Option<&Path>,
     freshness: SnapshotFreshness,
 ) -> Result<Option<String>, String> {
     let Some(execution_id) = job.execution_id.clone() else {
-        return create_host_execution(orch, job, job.agent_config_id.as_deref(), None)
-            .await
-            .map(Some);
+        return create_host_execution(
+            orch,
+            job,
+            job.agent_config_id.as_deref(),
+            None,
+            project_path,
+        )
+        .await
+        .map(Some);
     };
     // A job with no agent of its own (a workflow run, say) still wants a host to
     // book its packets in; there is simply nothing to snapshot for it.
@@ -199,7 +206,7 @@ pub(crate) async fn ensure_host_agent_snapshot(
         &execution_id,
         agent_config_id,
         job.model.as_deref(),
-        &job.project_id,
+        project_path,
         freshness,
     )
     .await?;
@@ -208,8 +215,7 @@ pub(crate) async fn ensure_host_agent_snapshot(
 
 /// The half of [`ensure_host_agent_snapshot`] that needs no job row: guarantee
 /// that an existing execution's snapshot carries `agent_config_id`, resolved
-/// with `job_model` composed in, from `project_id`'s selected config source.
-/// A caller about to create a job on that
+/// with `job_model` composed in. A caller about to create a job on that
 /// execution establishes its agent here first, so a job whose fence could never
 /// resolve is refused before any row of it exists.
 pub(crate) async fn ensure_execution_agent_snapshot(
@@ -217,7 +223,7 @@ pub(crate) async fn ensure_execution_agent_snapshot(
     execution_id: &str,
     agent_config_id: &str,
     job_model: Option<&str>,
-    project_id: &str,
+    project_path: Option<&Path>,
     freshness: SnapshotFreshness,
 ) -> Result<(), String> {
     let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
@@ -269,19 +275,13 @@ pub(crate) async fn ensure_execution_agent_snapshot(
     // root not mounted — must not brick the turn. It just stops tracking until
     // the definition resolves again. A snapshot that does not exist yet has no
     // such fallback, and that case propagates below.
-    let resolution = orch
-        .library_roots_async(Some(project_id))
-        .await
-        .and_then(|roots| {
-            let agent = resolve_host_agent(
-                &roots,
-                agent_config_id,
-                job_model,
-                stored.as_ref().and_then(|agent| agent.selection.as_ref()),
-            )?;
-            Ok((roots, agent))
-        });
-    let (roots, mut resolved) = match resolution {
+    let mut resolved = match resolve_host_agent(
+        &orch.config_dir,
+        agent_config_id,
+        job_model,
+        stored.as_ref().and_then(|agent| agent.selection.as_ref()),
+        project_path,
+    ) {
         Ok(resolved) => resolved,
         Err(error) if stored.is_some() => {
             log::warn!(
@@ -301,7 +301,7 @@ pub(crate) async fn ensure_execution_agent_snapshot(
         return Ok(());
     }
 
-    for (skill_id, skill) in host_skill_snapshots(&roots, &resolved) {
+    for (skill_id, skill) in host_skill_snapshots(&orch.config_dir, &resolved, project_path) {
         snapshot.skills.entry(skill_id).or_insert(skill);
     }
     snapshot
@@ -332,8 +332,9 @@ pub async fn ensure_job_agent_snapshot(
         .await
         .map_err(|e| e.to_string())?;
     let job = load_job(owning, job_id.to_string(), "Job not found").await?;
+    let project_path = load_project_path(orch.db.clone(), job.project_id.clone()).await?;
     let freshness = SnapshotFreshness::for_job(&job);
-    ensure_host_agent_snapshot(orch, &job, freshness).await
+    ensure_host_agent_snapshot(orch, &job, project_path.as_deref(), freshness).await
 }
 
 /// Seat a thread session job's explicit selection in its host, creating the
@@ -353,9 +354,16 @@ pub(crate) async fn seat_job_selection(
         .await
         .map_err(|e| e.to_string())?;
     let mut job = load_job(owning.clone(), job_id.to_string(), "Job not found").await?;
+    let project_path = load_project_path(orch.db.clone(), job.project_id.clone()).await?;
     job.model = Some(selection.model.to_string());
-    let execution_id =
-        create_host_execution(orch, &job, job.agent_config_id.as_deref(), Some(selection)).await?;
+    let execution_id = create_host_execution(
+        orch,
+        &job,
+        job.agent_config_id.as_deref(),
+        Some(selection),
+        project_path.as_deref(),
+    )
+    .await?;
     let agent_id = job
         .agent_config_id
         .as_deref()
@@ -366,7 +374,7 @@ pub(crate) async fn seat_job_selection(
         &execution_id,
         agent_id,
         job.model.as_deref(),
-        &job.project_id,
+        project_path.as_deref(),
         SnapshotFreshness::for_job(&job),
     )
     .await?;
@@ -439,6 +447,7 @@ async fn create_host_execution(
     job: &DbJob,
     agent_config_id: Option<&str>,
     carried: Option<&crate::models::ModelSelection>,
+    project_path: Option<&Path>,
 ) -> Result<String, String> {
     let db = crate::execution::routing::owning_db_for_job(&orch.db, &job.id)
         .await
@@ -459,9 +468,14 @@ async fn create_host_execution(
     let mut agents = HashMap::new();
     let mut skills = HashMap::new();
     if let Some(agent_config_id) = agent_config_id {
-        let roots = orch.library_roots_async(Some(&job.project_id)).await?;
-        let agent = resolve_host_agent(&roots, agent_config_id, job.model.as_deref(), carried)?;
-        skills = host_skill_snapshots(&roots, &agent);
+        let agent = resolve_host_agent(
+            &orch.config_dir,
+            agent_config_id,
+            job.model.as_deref(),
+            carried,
+            project_path,
+        )?;
+        skills = host_skill_snapshots(&orch.config_dir, &agent, project_path);
         agents.insert(agent_config_id.to_string(), agent);
     }
     let now = chrono::Utc::now().timestamp();
@@ -533,14 +547,16 @@ async fn create_host_execution(
 ///
 /// [`FileAgent::snapshot`]: crate::config::agents::FileAgent::snapshot
 fn resolve_host_agent(
-    roots: &LibraryRoots,
+    config_dir: &Path,
     agent_config_id: &str,
     job_model: Option<&str>,
     carried: Option<&crate::models::ModelSelection>,
+    project_path: Option<&Path>,
 ) -> Result<AgentSnapshot, String> {
-    let file_agent = config_agents::get_agent(roots, agent_config_id)
-        .map_err(|e| format!("Failed to load agent config '{agent_config_id}': {e}"))?
-        .ok_or_else(|| format!("Agent config '{agent_config_id}' not found"))?;
+    let file_agent =
+        config_agents::get_agent(&LibraryRoots::at(config_dir, project_path), agent_config_id)
+            .map_err(|e| format!("Failed to load agent config '{agent_config_id}': {e}"))?
+            .ok_or_else(|| format!("Agent config '{agent_config_id}' not found"))?;
     let mut snapshot = file_agent.snapshot();
     if let Some(model) = job_model {
         let names_job_model =
@@ -563,14 +579,17 @@ fn resolve_host_agent(
 /// would be a large write for a field nothing at runtime reads. An agent that
 /// names none inherits all of them, which is not an enumerable reference.
 fn host_skill_snapshots(
-    roots: &LibraryRoots,
+    config_dir: &Path,
     agent: &AgentSnapshot,
+    project_path: Option<&Path>,
 ) -> HashMap<String, crate::models::SkillSnapshot> {
     let mut out = HashMap::new();
     let Some(skill_ids) = agent.skills.as_ref().filter(|ids| !ids.is_empty()) else {
         return out;
     };
-    let Ok(file_skills) = crate::config::skills::list_skills(roots) else {
+    let Ok(file_skills) =
+        crate::config::skills::list_skills(&LibraryRoots::at(config_dir, project_path))
+    else {
         return out;
     };
     for result in file_skills {
@@ -580,7 +599,7 @@ fn host_skill_snapshots(
         if !skill_ids.iter().any(|id| id == &skill.id) {
             continue;
         }
-        // Library resolution yields project first, so the first occurrence of an
+        // config_root_subdirs yields project first, so the first occurrence of an
         // id wins and project skills shadow workspace ones.
         out.entry(skill.id.clone())
             .or_insert(crate::models::SkillSnapshot {
@@ -732,25 +751,14 @@ async fn write_execution_snapshot(
 /// Returns the id of the event it inserted, which for a push-carrying event is
 /// also the delivery's identity: it is what the stamped rows point at, and
 /// therefore the one handle that can undo the delivery whole.
-/// What a stored transcript event delivers, recorded in its insert's own
-/// transaction so the delivery and its carrying event commit together.
-pub(super) enum Carries<'a> {
-    Nothing,
-    /// Attention pushes, stamped delivered by the event.
-    Pushes(&'a [crate::orchestrator::attention_push::PushReceipt]),
-    /// A thread message a launch carried without a push, recorded in the
-    /// operator-input ledger.
-    ThreadMessage(&'a str),
-}
-
-pub(super) fn store_transcript_event_with_turn(
+fn store_transcript_event_with_turn(
     orch: &Orchestrator,
     run_id: &str,
     session_id: &str,
     now: i32,
     turn_id: Option<&str>,
     transcript_event: TranscriptEvent,
-    carries: Carries<'_>,
+    pushes: &[crate::orchestrator::attention_push::PushReceipt],
 ) -> Result<String, String> {
     let event_id = ids::mint_child(run_id);
     let event_type = transcript_event.event_type.clone();
@@ -788,24 +796,11 @@ pub(super) fn store_transcript_event_with_turn(
     })?;
     // CAIRN-1881: when this event carries attention pushes, stamp them delivered
     // in the same transaction as the event INSERT (atomic delivery seam).
-    let pushes = match carries {
-        Carries::Pushes(pushes) if !pushes.is_empty() => {
-            insert_event_stamping_pushes(owning, event, pushes.to_vec())?;
-            pushes
-        }
-        Carries::ThreadMessage(message_id) => {
-            crate::transcripts::stream_store::insert_event_recording_thread_input(
-                owning,
-                event,
-                message_id.to_string(),
-            )?;
-            &[]
-        }
-        Carries::Nothing | Carries::Pushes(_) => {
-            insert_event(owning, event)?;
-            &[]
-        }
-    };
+    if pushes.is_empty() {
+        insert_event(owning, event)?;
+    } else {
+        insert_event_stamping_pushes(owning, event, pushes.to_vec())?;
+    }
 
     let _ = orch.services.emitter.emit(
         "db-change",
@@ -842,39 +837,7 @@ pub(crate) fn store_user_event_with_turn(
     now: i32,
     turn_id: Option<&str>,
 ) -> Result<(), String> {
-    store_user_like_event_with_turn(
-        orch,
-        run_id,
-        session_id,
-        content,
-        now,
-        turn_id,
-        "user",
-        Carries::Nothing,
-    )
-}
-
-/// Store the `user` event a launch carries thread message `message_id` on,
-/// recording that message's operator-input delivery in the same transaction.
-pub(crate) fn store_thread_input_event_with_turn(
-    orch: &Orchestrator,
-    run_id: &str,
-    session_id: &str,
-    content: &str,
-    now: i32,
-    turn_id: Option<&str>,
-    message_id: &str,
-) -> Result<(), String> {
-    store_user_like_event_with_turn(
-        orch,
-        run_id,
-        session_id,
-        content,
-        now,
-        turn_id,
-        "user",
-        Carries::ThreadMessage(message_id),
-    )
+    store_user_like_event_with_turn(orch, run_id, session_id, content, now, turn_id, "user")
 }
 
 /// Store the cold-resume seed as a `user:seed` event (CAIRN-2534).
@@ -891,16 +854,7 @@ pub(crate) fn store_seed_event_with_turn(
     now: i32,
     turn_id: Option<&str>,
 ) -> Result<(), String> {
-    store_user_like_event_with_turn(
-        orch,
-        run_id,
-        session_id,
-        content,
-        now,
-        turn_id,
-        "user:seed",
-        Carries::Nothing,
-    )
+    store_user_like_event_with_turn(orch, run_id, session_id, content, now, turn_id, "user:seed")
 }
 
 /// Store a job's opening prompt as a `user:launch` event (CAIRN-3408).
@@ -943,7 +897,7 @@ pub fn store_launch_event_with_turn(
         now,
         turn_id,
         transcript_event,
-        Carries::Nothing,
+        &[],
     )
 }
 
@@ -993,7 +947,6 @@ pub fn store_continuation_event_with_turn(
         now,
         turn_id,
         crate::transcripts::CONTINUATION_EVENT_TYPE,
-        Carries::Nothing,
     )
 }
 
@@ -1009,7 +962,6 @@ fn store_user_like_event_with_turn(
     now: i32,
     turn_id: Option<&str>,
     event_type: &str,
-    carries: Carries<'_>,
 ) -> Result<(), String> {
     let transcript_event = TranscriptEvent {
         event_type: event_type.to_string(),
@@ -1034,7 +986,7 @@ fn store_user_like_event_with_turn(
         now,
         turn_id,
         transcript_event,
-        carries,
+        &[],
     )
     .map(|_| ())
 }
@@ -1090,16 +1042,13 @@ pub(crate) fn store_blocking_write_result_with_resolution(
         crate::mcp::handlers::write::replay::complete_blocking_report(&db, &run, &tool, blocking)
             .await
     })?;
-    // The report renders as the client renders the same call answered inline:
-    // led by its failure line, and an error whenever an item failed.
-    let shown = cairn_common::delivery::change_result_text(&report);
     store_tool_result_event_with_resolution(
         orch,
         run_id,
         session_id,
         tool_use_id,
-        &shown.text,
-        is_error || shown.is_error,
+        &report,
+        is_error,
         now,
         turn_id,
         resolution,
@@ -1142,14 +1091,9 @@ pub fn store_tool_result_event_with_resolution(
         now,
         turn_id,
         transcript_event,
-        Carries::Nothing,
+        &[],
     )
     .map(|_| ())
-}
-
-pub(crate) struct AttentionDelivery<'a> {
-    pub content: &'a str,
-    pub items: &'a serde_json::Value,
 }
 
 /// Persist a single carrying event for drained attention pushes and stamp each
@@ -1164,19 +1108,15 @@ pub(crate) fn store_attention_push_event(
     orch: &Orchestrator,
     run_id: &str,
     session_id: &str,
-    delivery: AttentionDelivery<'_>,
+    content: &str,
     pushes: &[crate::orchestrator::attention_push::PushReceipt],
     now: i32,
     turn_id: Option<&str>,
 ) -> Result<String, String> {
-    let AttentionDelivery {
-        content,
-        items: delivery_items,
-    } = delivery;
-    // Empty operator projections still need a durable carrying event, without
-    // creating a chat row. The resolved prompt remains in the event content.
+    // CAIRN-1891: the carrying event for a resumed-into wake renders through the
+    // wake-card formatter; `content` is the structured `{active, catchup}` JSON.
     let transcript_event = TranscriptEvent {
-        event_type: crate::orchestrator::attention_push::push_event_type(content).to_string(),
+        event_type: "attention:briefing".to_string(),
         session_id: Some(session_id.to_string()),
         parent_tool_use_id: None,
         content: Some(content.to_string()),
@@ -1189,8 +1129,7 @@ pub(crate) fn store_attention_push_event(
         is_error: false,
         thinking_ms: None,
         queued_message_id: None,
-        raw: Some(serde_json::json!({ "delivery_items": delivery_items,
-            "attention_push_ids": pushes.iter().map(|push| &push.id).collect::<Vec<_>>() })),
+        raw: None,
     };
     store_transcript_event_with_turn(
         orch,
@@ -1199,7 +1138,7 @@ pub(crate) fn store_attention_push_event(
         now,
         turn_id,
         transcript_event,
-        Carries::Pushes(pushes),
+        pushes,
     )
 }
 
@@ -1271,7 +1210,7 @@ mod host_snapshot_tests {
         /// Run the ensure and return the execution id it settled on.
         async fn ensure(&self, job_id: &str, freshness: SnapshotFreshness) -> String {
             let job = self.job(job_id).await;
-            ensure_host_agent_snapshot(&self.orch, &job, freshness)
+            ensure_host_agent_snapshot(&self.orch, &job, None, freshness)
                 .await
                 .unwrap()
                 .expect("host execution")
@@ -1359,7 +1298,7 @@ mod host_snapshot_tests {
         seed_thread_session(&fx, None).await;
         selection::serve_claude_and_codex(&fx.orch, selection::codex_on_top());
 
-        select_job_model(&fx.orch, &fx.db, &fx.job("j").await).unwrap();
+        select_job_model(&fx.orch, &fx.db, &fx.job("j").await, None).unwrap();
         let stored = fx
             .orch
             .job_selection("j")
@@ -1381,7 +1320,7 @@ mod host_snapshot_tests {
         // The host snapshot derives its selection from `jobs.model`; the turn
         // takes the stored effort with it.
         fx.ensure("j", SnapshotFreshness::Tracking).await;
-        let agent = load_agent_config(&fx.orch, &fx.job("j").await)
+        let agent = load_agent_config(&fx.orch, &fx.job("j").await, None)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -1392,7 +1331,7 @@ mod host_snapshot_tests {
 
         // A later launch keeps the stored choice, whatever the ladder says now.
         selection::serve_claude_and_codex(&fx.orch, selection::two_makers());
-        select_job_model(&fx.orch, &fx.db, &fx.job("j").await).unwrap();
+        select_job_model(&fx.orch, &fx.db, &fx.job("j").await, None).unwrap();
         assert_eq!(fx.orch.job_selection("j").unwrap().as_ref(), Some(&stored));
 
         // Historical launch options must not replace an explicit provider edit
@@ -1401,7 +1340,7 @@ mod host_snapshot_tests {
         let custom = crate::models::ModelSelection::new("custom", Model::new("gpt-5.6-sol"));
         seat_job_selection(&fx.orch, "j", &custom).await.unwrap();
         let agent =
-            super::super::config_loading::load_launch_agent_config(&fx.orch, &mut stale_job)
+            super::super::config_loading::load_launch_agent_config(&fx.orch, &mut stale_job, None)
                 .unwrap()
                 .unwrap();
         assert_eq!(agent.selection.as_ref(), Some(&custom));
@@ -1411,7 +1350,7 @@ mod host_snapshot_tests {
         let neon = crate::models::ModelSelection::new("agy", Model::new("gemini-4-neon-high"));
         seat_job_selection(&fx.orch, "j", &neon).await.unwrap();
         let agent =
-            super::super::config_loading::load_launch_agent_config(&fx.orch, &mut stale_job)
+            super::super::config_loading::load_launch_agent_config(&fx.orch, &mut stale_job, None)
                 .unwrap()
                 .unwrap();
         assert_eq!(stale_job.model.as_deref(), Some("gemini-4-neon-high"));
@@ -1442,7 +1381,7 @@ mod host_snapshot_tests {
             .unwrap();
         selection::serve_claude_and_codex(&fx.orch, selection::two_makers());
 
-        select_job_model(&fx.orch, &fx.db, &fx.job("j").await).unwrap();
+        select_job_model(&fx.orch, &fx.db, &fx.job("j").await, None).unwrap();
         assert_eq!(fx.orch.job_selection("j").unwrap(), None);
         assert_eq!(fx.job("j").await.model, None);
     }
@@ -1536,7 +1475,7 @@ mod host_snapshot_tests {
         );
         // A continuation that loaded the predecessor model before the edit must
         // not overwrite the newer explicit provider when it eventually refreshes.
-        ensure_host_agent_snapshot(&fx.orch, &stale_job, SnapshotFreshness::Tracking)
+        ensure_host_agent_snapshot(&fx.orch, &stale_job, None, SnapshotFreshness::Tracking)
             .await
             .unwrap();
 
@@ -1751,7 +1690,7 @@ mod host_snapshot_tests {
         std::fs::remove_file(fx.agents_dir.join("thread.md")).unwrap();
 
         let job = fx.job("j").await;
-        ensure_host_agent_snapshot(&fx.orch, &job, SnapshotFreshness::Tracking)
+        ensure_host_agent_snapshot(&fx.orch, &job, None, SnapshotFreshness::Tracking)
             .await
             .expect_err("an agent that cannot be resolved has no snapshot to stand in for it");
 

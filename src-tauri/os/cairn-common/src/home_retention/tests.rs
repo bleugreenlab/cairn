@@ -26,34 +26,6 @@ fn the_registry_is_well_formed() {
     for name in FORMER_BUILD_ROOT_ENTRIES {
         assert!(classify(name, None).is_some(), "{name} is not registered");
     }
-    for entry in HOME_RETENTION.iter().chain(
-        HOME_RETENTION
-            .iter()
-            .flat_map(|entry| entry.children.iter()),
-    ) {
-        if let Some(issue) = entry.rule.issue() {
-            assert!(
-                issue.starts_with("cairn://p/"),
-                "{} names its issue as {issue}",
-                entry.name
-            );
-        }
-    }
-}
-
-#[test]
-fn the_tool_cache_has_an_enforced_rule() {
-    let entry = classify(crate::executor_paths::TOOL_CACHE_DIR, None).unwrap();
-    assert_eq!(
-        entry.rule.issue(),
-        None,
-        "tool-cache is no longer undecided"
-    );
-    assert!(
-        matches!(entry.rule, HomeRule::Budget { enforcer } if enforcer.contains("sweep_tool_cache")),
-        "tool-cache names its cairn-exec enforcer: {:?}",
-        entry.rule
-    );
 }
 
 #[test]
@@ -222,18 +194,4 @@ fn writerless_leftovers_stay_unclaimed() {
         .collect::<Vec<_>>();
     expected.sort();
     assert_eq!(unclaimed_entries(home.path()).unwrap(), expected);
-}
-
-#[test]
-fn inference_is_enforced_and_its_orchestrator_cache_is_its_own() {
-    let inference = classify(crate::executor_paths::INFERENCE_DIR, None).unwrap();
-    assert!(matches!(inference.rule, HomeRule::Lifecycle { .. }));
-    // A stopped server's state under `run/` is the parent's rule.
-    assert_eq!(classify("inference", Some("run")), Some(inference));
-    assert!(matches!(
-        classify("inference", Some("engine-pins")).unwrap().rule,
-        HomeRule::Replaced { .. }
-    ));
-    // Never a former build root's: the orchestrator's engine pins live there.
-    assert!(!FORMER_BUILD_ROOT_ENTRIES.contains(&crate::executor_paths::INFERENCE_DIR));
 }

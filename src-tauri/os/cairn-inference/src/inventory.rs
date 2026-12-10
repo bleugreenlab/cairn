@@ -168,21 +168,6 @@ pub enum ValidationError {
     EmptyAddress {
         machine: MachineName,
     },
-    /// Two deployments sharing a machine on one port: whichever starts second
-    /// finds the address in use, or its health check answered by the other.
-    SharedPort {
-        deployment: DeploymentId,
-        other: DeploymentId,
-        port: u16,
-        machine: MachineName,
-    },
-    /// A deployment written with no port, when none was free near its
-    /// engine's default on its machines.
-    NoFreePort {
-        deployment: DeploymentId,
-        from: u16,
-        to: u16,
-    },
     /// An id written twice in one inventory document.
     DuplicateId {
         kind: &'static str,
@@ -326,19 +311,6 @@ impl fmt::Display for ValidationError {
             Self::EmptyAddress { machine } => {
                 write!(f, "machine {machine} has an empty address")
             }
-            Self::SharedPort {
-                deployment,
-                other,
-                port,
-                machine,
-            } => write!(
-                f,
-                "deployment {deployment} listens on port {port}, as deployment {other} does, and both run on {machine}; deployments sharing a machine listen on different ports (leave apiPort out and Cairn chooses a free one)"
-            ),
-            Self::NoFreePort { deployment, from, to } => write!(
-                f,
-                "deployment {deployment} names no apiPort, and every port from {from} to {to} is taken by another deployment on its machines; give it one"
-            ),
             Self::DuplicateId { kind, id } => write!(f, "{kind} {id} appears twice"),
         }
     }
@@ -520,15 +492,6 @@ fn path_ok(path: &str) -> bool {
     path.is_empty() || path.starts_with('/')
 }
 
-/// How many ports from its engine's default a deployment's port is sought
-/// in, the default first: each deployment on a machine listens on its own.
-pub const PORT_SPAN: u16 = 64;
-
-/// The first machine `a` and `b` both occupy.
-fn shared_machine<'d>(a: &'d Deployment, b: &Deployment) -> Option<&'d MachineName> {
-    a.machines.iter().find(|m| b.machines.contains(m))
-}
-
 impl Inventory {
     pub fn insert_model(&mut self, model: Model) {
         self.models.insert(model.name.clone(), model);
@@ -544,149 +507,6 @@ impl Inventory {
 
     pub fn insert_machine(&mut self, machine: MachineRecord) {
         self.machines.insert(machine.name.clone(), machine);
-    }
-
-    /// The port a deployment of `profile` prefers: its server's default, and
-    /// vLLM's for a command profile, which names no server.
-    pub fn default_port(&self, profile: &InferenceProfileId) -> u16 {
-        self.profiles
-            .get(profile)
-            .and_then(|profile| profile.engine.server())
-            .map_or(Server::Vllm.default_port(), Server::default_port)
-    }
-
-    /// The ports the deployments other than `except` listen on that share
-    /// one of `machines`.
-    pub fn ports_beside(&self, machines: &[MachineName], except: &DeploymentId) -> BTreeSet<u16> {
-        self.deployments
-            .values()
-            .filter(|other| &other.id != except)
-            .filter(|other| other.machines.iter().any(|m| machines.contains(m)))
-            .map(|other| other.api_port)
-            .collect()
-    }
-
-    /// A port no deployment but `except` listens on among `machines`: the
-    /// engine's `default` when it is free, otherwise the next free one within
-    /// [`PORT_SPAN`] of it.
-    pub fn free_port(
-        &self,
-        default: u16,
-        machines: &[MachineName],
-        except: &DeploymentId,
-    ) -> Result<u16, ValidationError> {
-        let from = default;
-        let to = from.saturating_add(PORT_SPAN - 1);
-        let taken = self.ports_beside(machines, except);
-        (from..=to)
-            .find(|port| !taken.contains(port))
-            .ok_or_else(|| ValidationError::NoFreePort {
-                deployment: except.clone(),
-                from,
-                to,
-            })
-    }
-
-    /// The port deployment `id` listens on placed on `machines`, its engine
-    /// defaulting to `default`:
-    /// the one its record already has while no other deployment there has
-    /// it, so a deployment written again keeps its port, and otherwise a
-    /// free one ([`Self::free_port`]).
-    pub fn port_for(
-        &self,
-        id: &DeploymentId,
-        default: u16,
-        machines: &[MachineName],
-    ) -> Result<u16, ValidationError> {
-        if let Some(kept) = self
-            .deployments
-            .get(id)
-            .map(|existing| existing.api_port)
-            .filter(|port| *port != 0 && !self.ports_beside(machines, id).contains(port))
-        {
-            return Ok(kept);
-        }
-        self.free_port(default, machines, id)
-    }
-
-    /// Give every deployment written without a port (0) one: the port
-    /// `before` recorded for it while no other deployment on its machines
-    /// has that, so a record written again without its port keeps it, else a
-    /// free one, in id order. One for which none is free keeps 0, which
-    /// [`Self::problems`] names.
-    pub fn fill_unset_ports(&mut self, before: &Inventory) {
-        let unset: Vec<DeploymentId> = self
-            .deployments
-            .values()
-            .filter(|d| d.api_port == 0)
-            .map(|d| d.id.clone())
-            .collect();
-        for id in unset {
-            let deployment = &self.deployments[&id];
-            let taken = self.ports_beside(&deployment.machines, &id);
-            let kept = before
-                .deployments
-                .get(&id)
-                .map(|was| was.api_port)
-                .filter(|port| *port != 0 && !taken.contains(port));
-            let default = self.default_port(&deployment.profile);
-            let port = match kept {
-                Some(port) => Ok(port),
-                None => self.free_port(default, &deployment.machines, &id),
-            };
-            if let (Ok(port), Some(deployment)) = (port, self.deployments.get_mut(&id)) {
-                deployment.api_port = port;
-            }
-        }
-    }
-
-    /// Move each deployment that shares a port with an earlier one on one of
-    /// its machines to a free port, and each with no port to one. `created`
-    /// ranks the deployments earliest first (those it leaves out follow, in
-    /// id order), so of two that collide the one written later moves and the
-    /// first keeps its port. Says what moved, one line each.
-    pub fn separate_shared_ports(&mut self, created: &[DeploymentId]) -> Vec<String> {
-        let mut ranked: Vec<DeploymentId> = created
-            .iter()
-            .filter(|id| self.deployments.contains_key(*id))
-            .cloned()
-            .collect();
-        let rest: Vec<DeploymentId> = self
-            .deployments
-            .keys()
-            .filter(|id| !ranked.contains(id))
-            .cloned()
-            .collect();
-        ranked.extend(rest);
-        let mut moved = Vec::new();
-        for (at, id) in ranked.iter().enumerate() {
-            let deployment = &self.deployments[id];
-            let clash = ranked[..at].iter().find_map(|earlier| {
-                let earlier = &self.deployments[earlier];
-                (earlier.api_port == deployment.api_port)
-                    .then(|| shared_machine(deployment, earlier))
-                    .flatten()
-                    .map(|machine| (earlier.id.clone(), machine.clone()))
-            });
-            if deployment.api_port != 0 && clash.is_none() {
-                continue;
-            }
-            let default = self.default_port(&deployment.profile);
-            let Ok(port) = self.free_port(default, &deployment.machines, id) else {
-                continue;
-            };
-            let was = deployment.api_port;
-            moved.push(match clash {
-                Some((earlier, machine)) => format!(
-                    "deployment {id} shared port {was} with {earlier} on {machine}; it now listens on {port}"
-                ),
-                None => format!("deployment {id} had no port; it now listens on {port}"),
-            });
-            if let Some(deployment) = self.deployments.get_mut(id) {
-                deployment.api_port = port;
-            }
-        }
-        moved
     }
 
     /// Every validation error, in a stable order. Empty when coherent.
@@ -773,30 +593,6 @@ impl Inventory {
                         path: path.clone(),
                     });
                 }
-            }
-            if deployment.api_port == 0 {
-                let from = self.default_port(&deployment.profile);
-                problems.push(ValidationError::NoFreePort {
-                    deployment: id(),
-                    from,
-                    to: from.saturating_add(PORT_SPAN - 1),
-                });
-                continue;
-            }
-            // Each pair once, named by the later id.
-            if let Some((other, machine)) = self
-                .deployments
-                .range(..deployment.id.clone())
-                .map(|(_, other)| other)
-                .filter(|other| other.api_port == deployment.api_port)
-                .find_map(|other| Some((other, shared_machine(deployment, other)?)))
-            {
-                problems.push(ValidationError::SharedPort {
-                    deployment: id(),
-                    other: other.id.clone(),
-                    port: deployment.api_port,
-                    machine: machine.clone(),
-                });
             }
         }
         problems
@@ -920,12 +716,10 @@ impl Inventory {
         }
     }
 
-    /// Parse a whole inventory in Cairn's own record format, give each
-    /// deployment written without a port a free one, and validate it,
+    /// Parse a whole inventory in Cairn's own record format and validate it,
     /// refusing it with every problem it has.
     pub fn from_yaml(text: &str) -> Result<Inventory, YamlError> {
-        let (mut inventory, mut problems) = Self::parse_records(text)?;
-        inventory.fill_unset_ports(&Inventory::default());
+        let (inventory, mut problems) = Self::parse_records(text)?;
         problems.extend(inventory.problems());
         if problems.is_empty() {
             Ok(inventory)
@@ -957,161 +751,8 @@ mod tests {
     fn a_deployment_may_name_any_machines_its_profile_counts() {
         let mut inventory = test_inventory();
         insert_command_profile(&mut inventory, "straddle", 2);
-        let mut straddle = deployment("straddle", &["sp1", "halo"]);
-        straddle.api_port = 8002;
-        inventory.insert_deployment(straddle);
+        inventory.insert_deployment(deployment("straddle", &["sp1", "halo"]));
         assert_eq!(problems_of(&inventory), Vec::new());
-    }
-
-    fn on(inventory: &mut Inventory, id: &str, machines: &[&str], port: u16) {
-        let mut placed = deployment(id, machines);
-        placed.profile = match machines.len() {
-            1 => "qwen36-fast".into(),
-            _ => "dsv4f-tp2".into(),
-        };
-        placed.api_port = port;
-        inventory.insert_deployment(placed);
-    }
-
-    #[test]
-    fn a_port_is_the_default_when_free_and_the_next_free_one_otherwise() {
-        let mut inventory = test_inventory();
-        let qwen = 8000;
-        // halo runs qwen3-embed-4b on 8000.
-        assert_eq!(
-            inventory.free_port(qwen, &["sp2".into()], &"new".into()),
-            Ok(8001),
-            "dsv4f-tp2 spans sp1 and sp2 on 8000"
-        );
-        assert_eq!(
-            inventory.free_port(qwen, &["halo".into()], &"new".into()),
-            Ok(8001)
-        );
-        // sp1 holds 8000 (dsv4f-tp2) and 8001 (qwen36-fast); a gang across
-        // sp1 and halo sees both machines' ports.
-        on(&mut inventory, "also-halo", &["halo"], 8002);
-        assert_eq!(
-            inventory.free_port(qwen, &["sp1".into(), "halo".into()], &"new".into()),
-            Ok(8003)
-        );
-        assert_eq!(
-            inventory.free_port(qwen, &["elsewhere".into()], &"new".into()),
-            Ok(8000)
-        );
-        for port in 8000..8000 + PORT_SPAN {
-            on(&mut inventory, &format!("full-{port}"), &["full"], port);
-        }
-        assert_eq!(
-            inventory.free_port(qwen, &["full".into()], &"new".into()),
-            Err(ValidationError::NoFreePort {
-                deployment: "new".into(),
-                from: 8000,
-                to: 8063
-            })
-        );
-    }
-
-    #[test]
-    fn a_deployment_written_again_keeps_its_port() {
-        let mut inventory = test_inventory();
-        let qwen = 8000;
-        let id = DeploymentId::from("qwen36-fast");
-        assert_eq!(inventory.port_for(&id, qwen, &["sp1".into()]), Ok(8001));
-        // Its default came free since; it keeps the port it was given.
-        inventory
-            .deployments
-            .remove(&DeploymentId::from("dsv4f-tp2"));
-        assert_eq!(inventory.port_for(&id, qwen, &["sp1".into()]), Ok(8001));
-        // Moved beside a deployment on its port, it is given another.
-        on(&mut inventory, "there", &["sp9"], 8001);
-        assert_eq!(inventory.port_for(&id, qwen, &["sp9".into()]), Ok(8000));
-    }
-
-    #[test]
-    fn deployments_sharing_a_machine_may_not_share_a_port() {
-        let mut inventory = test_inventory();
-        on(&mut inventory, "zz-straddle", &["sp2", "halo"], 8000);
-        assert_eq!(
-            problems_of(&inventory),
-            vec![ValidationError::SharedPort {
-                deployment: "zz-straddle".into(),
-                other: "dsv4f-tp2".into(),
-                port: 8000,
-                machine: "sp2".into(),
-            }]
-        );
-        inventory
-            .deployments
-            .get_mut(&DeploymentId::from("zz-straddle"))
-            .unwrap()
-            .api_port = 8002;
-        assert_eq!(problems_of(&inventory), vec![], "apart, they are fine");
-        on(&mut inventory, "elsewhere", &["sp3"], 8000);
-        assert_eq!(problems_of(&inventory), vec![], "no machine in common");
-    }
-
-    #[test]
-    fn a_deployment_written_without_a_port_is_given_a_free_one() {
-        let mut inventory = test_inventory();
-        let yaml: String = inventory
-            .to_yaml()
-            .lines()
-            .filter(|line| line.trim() != "apiPort: 8001")
-            .map(|line| format!("{line}\n"))
-            .collect();
-        let read = Inventory::from_yaml(&yaml).unwrap();
-        assert_eq!(
-            read.deployments[&DeploymentId::from("qwen36-fast")].api_port,
-            8001,
-            "8000 is dsv4f-tp2's on sp1"
-        );
-        on(&mut inventory, "unset", &["halo"], 0);
-        assert!(problems_of(&inventory)
-            .iter()
-            .any(|p| matches!(p, ValidationError::NoFreePort { .. })));
-        inventory.fill_unset_ports(&Inventory::default());
-        assert_eq!(
-            inventory.deployments[&DeploymentId::from("unset")].api_port,
-            8001
-        );
-        assert_eq!(problems_of(&inventory), vec![]);
-    }
-
-    /// What bginf-studio held on 12-06: four oMLX deployments on :8000.
-    #[test]
-    fn shared_ports_are_separated_moving_the_later_created() {
-        let mut inventory = test_inventory();
-        for id in ["openjev", "inkling", "qwen4", "old"] {
-            on(&mut inventory, id, &["studio"], 8000);
-        }
-        on(&mut inventory, "gang", &["studio", "halo"], 8001);
-        let created: Vec<DeploymentId> = ["old", "inkling", "openjev"]
-            .map(DeploymentId::from)
-            .to_vec();
-        let moved = inventory.separate_shared_ports(&created);
-        let port = |id: &str| inventory.deployments[&DeploymentId::from(id)].api_port;
-        assert_eq!(port("old"), 8000, "the earliest keeps its port");
-        assert_eq!(
-            (port("inkling"), port("openjev")),
-            (8002, 8003),
-            "8001 is the gang's on studio"
-        );
-        assert_eq!(port("gang"), 8001);
-        // One created at an unknown time comes last.
-        assert_eq!(port("qwen4"), 8004);
-        assert_eq!(
-            moved,
-            vec![
-                "deployment inkling shared port 8000 with old on studio; it now listens on 8002",
-                "deployment openjev shared port 8000 with old on studio; it now listens on 8003",
-                "deployment qwen4 shared port 8000 with old on studio; it now listens on 8004",
-            ]
-        );
-        assert_eq!(problems_of(&inventory), vec![]);
-        assert!(
-            inventory.separate_shared_ports(&created).is_empty(),
-            "separating again moves nothing"
-        );
     }
 
     #[test]

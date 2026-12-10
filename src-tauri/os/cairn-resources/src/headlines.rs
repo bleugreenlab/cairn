@@ -60,28 +60,31 @@ pub(crate) fn thread_name(project: &str, value: &str) -> Result<String, String> 
     if !value.starts_with("cairn:") {
         return Ok(value.to_string());
     }
-    // The merged headlines are the operator's, so they name top-level
-    // threads: a child's headlines report to its parent (tenet 1510).
-    match cairn_uri::parse_uri(value)
-        .as_ref()
-        .and_then(cairn_uri::thread_root)
-    {
-        Some((owner, home)) if owner == cairn_uri::canonical_project(project) => {
-            match home.top_level() {
-                Some(name) => Ok(name.to_string()),
-                None => Err(format!(
-                    "{value} is a child thread; its headlines report to its parent, not to the project's headlines"
-                )),
-            }
-        }
+    match cairn_uri::parse_uri(value) {
+        Some(cairn_uri::CairnResource::Thread {
+            project: owner,
+            name,
+            path,
+        }) if path.is_empty() && owner == cairn_uri::canonical_project(project) => Ok(name),
         _ => Err(format!(
             "thread must be a thread name or a thread URI of this project, like {}",
-            cairn_uri::build_thread_uri(project, &cairn_uri::ThreadHome::top("NAME"))
+            cairn_uri::build_thread_uri(project, "NAME")
         )),
     }
 }
 
 pub(crate) async fn read_project_headlines(
+    db: &LocalDb,
+    project: &str,
+    params: &[QueryParam],
+    limits: ReadLimits,
+) -> String {
+    match render_project_headlines(db, project, params, limits).await {
+        Ok(text) | Err(text) => text,
+    }
+}
+
+async fn render_project_headlines(
     db: &LocalDb,
     project: &str,
     params: &[QueryParam],
@@ -130,10 +133,7 @@ fn render(project: &str, merged: &MergedHeadlines) -> String {
 
 /// `- [alpha #3](row) — line (ref) · ts`, on one line.
 fn line_row(project: &str, line: &MergedHeadline) -> String {
-    let root = format!(
-        "{}/db",
-        cairn_uri::build_thread_uri(project, &cairn_uri::ThreadHome::top(&line.thread))
-    );
+    let root = format!("{}/db", cairn_uri::build_thread_uri(project, &line.thread));
     let row = cairn_uri::build_db_row_uri(&root, "headlines", &line.id.to_string());
     let text = line.line.split_whitespace().collect::<Vec<_>>().join(" ");
     format!(

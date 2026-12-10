@@ -20,9 +20,6 @@ pub enum ResolutionActor {
     /// An agent/recipe via the MCP write path — refuse a `merged` resolution
     /// while a PR is open and name the real merge lever (CAIRN-2287).
     Agent,
-    /// Cairn itself, resolving on a fact it recorded: a report-ending recipe's
-    /// confirmed terminal artifact (`execution::report_resolution`).
-    System,
 }
 
 /// A job still live on an issue when a terminal resolution is requested.
@@ -116,7 +113,7 @@ impl StatusUpdate {
                 .map(|branch| format!("`{branch}`"))
                 .collect();
             lines.push(format!(
-                "Retiring in the background: {}. A branch other work still uses, or whose commits have not landed on a merged or done resolution, is kept.",
+                "Retiring in the background: {}. A branch other work still uses, or whose commits have not landed on a merged resolution, is kept.",
                 branches.join(", ")
             ));
         }
@@ -130,8 +127,7 @@ impl StatusUpdate {
 }
 
 /// Why a status update did not apply: an agent's `merged` resolution while a
-/// PR is open, a `done` resolution while a PR is open or a report awaits its
-/// confirmation, a status that is not settable, live work that could not be
+/// PR is open, a status that is not settable, live work that could not be
 /// stopped, or a storage failure. Live work alone never refuses a resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolutionRefusal {
@@ -168,7 +164,7 @@ pub async fn check_resolution(
 ) -> Result<(), ResolutionRefusal> {
     match status {
         // A resolution: keep checking below.
-        "merged" | "closed" | "done" => {}
+        "merged" | "closed" => {}
         // Unresolving is always allowed.
         "backlog" => return Ok(()),
         // Every other status is derived from execution state. This is checked
@@ -191,34 +187,10 @@ pub async fn check_resolution(
         }
     }
 
-    if status == "done" {
-        // `done` means nothing landed. With a PR open the work is code on its
-        // way to landing, and resolving done would orphan it: merge or close
-        // the PR instead.
-        if let Some((project_key, number)) = open_merge_request_for_issue(orch, id).await? {
-            return Err(ResolutionRefusal::Rejected(format!(
-                "Refusing to mark {project_key}/{number} done: it has an OPEN pull request, and `done` means the work succeeded without landing code. Merge the PR (which resolves the issue merged) or close it first."
-            )));
-        }
-        // A report still waiting on its gate is resolved by confirming it,
-        // which records the report as what resolved the issue. The write
-        // boundary carries that confirmation out for a caller who may confirm;
-        // a status patch that reaches here without it would bypass the gate.
-        let db = crud::owning_db_for_issue(&orch.db, id)
-            .await
-            .map_err(|error| error.to_string())?;
-        if let Some(report) = crate::execution::report_resolution::pending_report(&db, id).await? {
-            return Err(ResolutionRefusal::Rejected(format!(
-                "Refusing to mark this issue done: its report {} ({}) is waiting for confirmation. Confirm the artifact instead, and the confirmation resolves the issue done:\n  write({{changes:[{{target:\"{}\",mode:\"patch\",payload:{{confirmed:true}}}}]}})",
-                report.title, report.artifact_uri, report.artifact_uri
-            )));
-        }
-    }
-
     Ok(())
 }
 
-/// Record a status: resolve the issue (`merged`/`closed`/`done`) or reopen it
+/// Record a status: resolve the issue (`merged`/`closed`) or reopen it
 /// (`backlog`).
 ///
 /// A resolution proceeds on the first call even while work is live on the
@@ -232,7 +204,7 @@ pub async fn update_status(
     status: &str,
     actor: ResolutionActor,
 ) -> Result<StatusUpdate, ResolutionRefusal> {
-    let is_terminal_state = matches!(status, "merged" | "closed" | "done");
+    let is_terminal_state = status == "merged" || status == "closed";
 
     // Every refusal before anything is written comes from here.
     check_resolution(orch, id, status, actor).await?;
@@ -272,12 +244,6 @@ pub async fn update_status(
             )
             .await?
             .settled;
-        }
-        "done" => {
-            update.settled =
-                resolve_terminal(orch, &owning_db, id, Resolution::Done, StopFailure::Refuses)
-                    .await?
-                    .settled;
         }
         "backlog" => {
             crud::unresolve(&owning_db, &*orch.services.clock, id)
@@ -350,14 +316,12 @@ pub async fn update_status(
         let status_label = status.to_string();
         // A merged resolution recorded here did NOT run a fold (that is the PR
         // action's job), so teardown must preserve any branch whose commits have
-        // not landed — the KMCP data-loss guard (CAIRN-2287). A done resolution
-        // keeps unlanded work the same way: report work often commits what it
-        // must not lose. A closed resolution is an explicit discard and deletes
-        // branches as before.
-        let reason = match status {
-            "merged" => crate::execution::teardown::TeardownReason::Merged,
-            "done" => crate::execution::teardown::TeardownReason::Done,
-            _ => crate::execution::teardown::TeardownReason::Discarded,
+        // not landed — the KMCP data-loss guard (CAIRN-2287). A closed resolution
+        // is an explicit discard and deletes branches as before.
+        let reason = if status == "merged" {
+            crate::execution::teardown::TeardownReason::Merged
+        } else {
+            crate::execution::teardown::TeardownReason::Discarded
         };
         // Read before teardown starts so the reply can name what it was handed;
         // whether each branch actually goes is teardown's own decision.
@@ -610,11 +574,7 @@ pub(crate) fn resolve_terminal_locked<'a>(
             .flatten()
             .unwrap_or_else(|| "cairn://".to_string());
         let mut report = SettlementReport::new(resolution);
-        let live_work = match settlement_step(issue_id, "live-work census", || {
-            live_work_for_issue(orch, issue_id)
-        })
-        .await
-        {
+        let live_work = match live_work_for_issue(orch, issue_id).await {
             Ok(live_work) => live_work,
             Err(error) => {
                 report.resources.extend(
@@ -632,15 +592,13 @@ pub(crate) fn resolve_terminal_locked<'a>(
             }
         };
         report.resources.extend(
-            settlement_step(issue_id, "stop live jobs", || {
-                settle_live_jobs_with(orch, owning_db, &live_work, resolution, |orch, job_id| {
-                    crate::orchestrator::lifecycle::stop_job_for_resolution_preserving_run(
-                        orch,
-                        job_id,
-                        resolution,
-                        response_run_id,
-                    )
-                })
+            settle_live_jobs_with(orch, owning_db, &live_work, resolution, |orch, job_id| {
+                crate::orchestrator::lifecycle::stop_job_for_resolution_preserving_run(
+                    orch,
+                    job_id,
+                    resolution,
+                    response_run_id,
+                )
             })
             .await
             .resources,
@@ -650,10 +608,8 @@ pub(crate) fn resolve_terminal_locked<'a>(
         }
         report.settled = live_work;
 
-        if let Err(error) = settlement_step(issue_id, "release dev instances", || {
-            crate::execution::teardown::release_issue_dev_instances(orch, issue_id)
-        })
-        .await
+        if let Err(error) =
+            crate::execution::teardown::release_issue_dev_instances(orch, issue_id).await
         {
             report.resources.extend(
                 SettlementReport::pending(
@@ -674,13 +630,7 @@ pub(crate) fn resolve_terminal_locked<'a>(
         // lock, and a write either finishes before this edge or is refused after
         // it. Only the row write sits inside the hold; stopping processes above and
         // teardown afterwards never do.
-        let revocation = match settlement_step(
-            issue_id,
-            "publication revocation store lock",
-            || revocation_store_lock(orch, owning_db, issue_id),
-        )
-        .await
-        {
+        let revocation = match revocation_store_lock(orch, owning_db, issue_id).await {
             Ok(revocation) => revocation,
             // Not recorded: an unordered resolution is the state this hold exists
             // to prevent. The resolution's own retries (the status write sent
@@ -698,22 +648,18 @@ pub(crate) fn resolve_terminal_locked<'a>(
                 };
             }
         };
-        let device_id = orch.anon_device_manager.device_id();
-        let resolved = settlement_step(issue_id, "record resolution", || {
-            crud::resolve(
-                owning_db,
-                &*orch.services.clock,
-                issue_id,
-                resolution,
-                &device_id,
-            )
-        })
+        let resolved = crud::resolve(
+            owning_db,
+            &*orch.services.clock,
+            issue_id,
+            resolution,
+            &orch.anon_device_manager.device_id(),
+        )
         .await;
         drop(revocation);
         let crud::ResolveOutcome {
             closed_sessions,
             became_terminal,
-            criteria_nudges,
         } = match resolved {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -733,16 +679,6 @@ pub(crate) fn resolve_terminal_locked<'a>(
             }
         };
 
-        if !criteria_nudges.is_empty() {
-            crate::orchestrator::wakes::metrics::nudge_all(orch, criteria_nudges);
-        }
-        if resolution == Resolution::Merged {
-            // A freeze may leave starts for the scheduler to resolve, moves
-            // the next criterion deadline, and may have answered one, which a
-            // `criterion` gate reads.
-            crate::orchestrator::wakes::metrics::wake_scheduler();
-            crate::execution::gates::sweep::notify_gate_evidence_changed();
-        }
         for session in &closed_sessions {
             let Some(run) = orch.process_state.find_process_by_session(session) else {
                 continue;
@@ -768,56 +704,31 @@ pub(crate) fn resolve_terminal_locked<'a>(
 
         // The issue is resolved — quit any in-flight turn-end review suite so it does
         // not keep running against a merged/closed issue (CAIRN-2648).
-        settlement_step(issue_id, "cancel turn-end checks", || {
-            crate::execution::checks_turn_end::cancel_turn_end_checks_for_issue(
-                orch, owning_db, issue_id,
-            )
-        })
+        crate::execution::checks_turn_end::cancel_turn_end_checks_for_issue(
+            orch, owning_db, issue_id,
+        )
         .await;
         // And its handoff-cadence lanes, which run as check requests.
-        settlement_step(issue_id, "cancel handoff checks", || {
-            crate::execution::checks::handoff::cancel_for_issue(orch, owning_db, issue_id)
-        })
-        .await;
-        // Retirement settles every node's lanes for good. A node whose wave
-        // was just cancelled announces it when that wave releases; the rest
-        // have no wave to announce anything, so the edge is routed for them.
-        {
-            let edge_orch = orch.clone();
-            let issue_id = issue_id.to_string();
-            orch.spawn_detached(async move {
-                crate::orchestrator::wakes::route_checks_settled_edges_for_issue(
-                    &edge_orch, &issue_id,
-                )
-                .await;
-            });
-        }
+        crate::execution::checks::handoff::cancel_for_issue(orch, owning_db, issue_id).await;
 
         report.resources.extend(
-            settlement_step(issue_id, "work left on closed sessions", || {
-                settle_work_left_on_closed_sessions(
-                    orch,
-                    owning_db,
-                    &closed_sessions,
-                    &issue_uri,
-                    resolution,
-                    response_run_id,
-                )
-            })
+            settle_work_left_on_closed_sessions(
+                orch,
+                owning_db,
+                &closed_sessions,
+                &issue_uri,
+                resolution,
+                response_run_id,
+            )
             .await,
         );
 
-        settlement_step(issue_id, "job projection", || {
-            settle_job_projection_for_issue(orch, owning_db, issue_id)
-        })
-        .await;
+        settle_job_projection_for_issue(orch, owning_db, issue_id).await;
 
         // A profile generation on the issue ends with it, keeping its draft only
         // if verification already passed it.
-        if let Err(error) = settlement_step(issue_id, "profile generations", || {
-            crate::orchestrator::inference_generate::issue_resolved(orch, issue_id)
-        })
-        .await
+        if let Err(error) =
+            crate::orchestrator::inference_generate::issue_resolved(orch, issue_id).await
         {
             log::warn!(
                 "Ending the profile generations of resolved issue {issue_id} failed: {error}"
@@ -825,11 +736,9 @@ pub(crate) fn resolve_terminal_locked<'a>(
         }
 
         report.resources.extend(
-            settlement_step(issue_id, "issue resources", || {
-                crate::execution::teardown::settle_issue_resources(
-                    orch, owning_db, issue_id, resolution,
-                )
-            })
+            crate::execution::teardown::settle_issue_resources(
+                orch, owning_db, issue_id, resolution,
+            )
             .await,
         );
         if became_terminal {
@@ -840,67 +749,13 @@ pub(crate) fn resolve_terminal_locked<'a>(
         // merge or close, the recipe action — so this is where `issue_resolution`
         // and `pr_state` gates hear about it.
         crate::execution::gates::sweep::notify_gate_evidence_changed();
-        if let Err(error) = settlement_step(issue_id, "queue settlement", || {
-            crate::execution::queue::settle(orch)
-        })
-        .await
-        {
+        if let Err(error) = crate::execution::queue::settle(orch).await {
             log::warn!("Queue settlement after issue resolution failed: {error}");
         }
         orch.notify_tenet_evidence();
 
         Ok(report)
     })
-}
-
-/// A settlement step that takes longer than this is logged at INFO when it
-/// ends, like a slow `jj_store_phase`.
-pub(crate) const SETTLEMENT_STEP_SLOW: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// A settlement step still running after this is announced while it runs, so a
-/// settlement that never finishes still names the await it is stuck in.
-pub(crate) const SETTLEMENT_STEP_STUCK: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Run one step of the terminal settlement of `subject` (an issue or PR owner
-/// id), timed: one `settlement_step` line when it ends, at INFO past
-/// [`SETTLEMENT_STEP_SLOW`] and at DEBUG otherwise, and one WARN line if it is
-/// still running after [`SETTLEMENT_STEP_STUCK`].
-///
-/// `make` builds the step's future off the caller's frame and it is held boxed
-/// (`cairn_platform::stack::off_frame`). A settlement awaits a dozen steps in
-/// sequence, and a step held inline beside its stuck timer costs about twice
-/// its child in every caller's state and debug poll frame: enough to take the
-/// merge path past the 2 MiB a tokio worker has (`stack_headroom`).
-pub(crate) async fn settlement_step<T, F: std::future::Future<Output = T>>(
-    subject: &str,
-    step: &str,
-    make: impl FnOnce() -> F,
-) -> T {
-    let started = std::time::Instant::now();
-    let mut work = cairn_platform::stack::off_frame(make);
-    let output = tokio::select! {
-        output = &mut work => output,
-        _ = tokio::time::sleep(SETTLEMENT_STEP_STUCK) => {
-            log::warn!(
-                "settlement_step subject={subject} step={step} still running after {}s",
-                SETTLEMENT_STEP_STUCK.as_secs()
-            );
-            work.await
-        }
-    };
-    let elapsed = started.elapsed();
-    if elapsed >= SETTLEMENT_STEP_SLOW {
-        log::info!(
-            "settlement_step subject={subject} step={step} duration_ms={}",
-            elapsed.as_millis()
-        );
-    } else {
-        log::debug!(
-            "settlement_step subject={subject} step={step} duration_ms={}",
-            elapsed.as_millis()
-        );
-    }
-    output
 }
 
 /// How many times the project lookup behind the revocation hold is tried
@@ -998,29 +853,12 @@ async fn announce_resolution(
     if !ctx.status.is_terminal() {
         return;
     }
-    // A done issue's watchers learn what its work produced: the report, by
-    // title and address, ahead of what the resolution stopped.
-    let mut settlement = report.to_string();
-    if ctx.status == crate::models::IssueStatus::Done {
-        if let Ok(Some(issue)) = crud::get(db, issue_id).await {
-            let line = match (issue.done_title, issue.done_artifact_uri) {
-                (Some(title), Some(uri)) => format!("done: {title} ({uri})"),
-                (None, Some(uri)) => format!("done: {uri}"),
-                _ => "done: no confirmed report".to_string(),
-            };
-            settlement = if settlement.is_empty() {
-                line
-            } else {
-                format!("{line}\n{settlement}")
-            };
-        }
-    }
     orch.emit_attention_event(crate::orchestrator::AttentionEvent {
         issue_id: issue_id.to_string(),
         issue_uri: ctx.issue_uri(),
         fact: crate::orchestrator::AttentionFact::Resolved {
             final_status: ctx.status.clone(),
-            settlement: Some(settlement),
+            settlement: Some(report.to_string()),
         },
         attention: ctx.attention,
         status: ctx.status,
@@ -1158,7 +996,6 @@ async fn settle_work_left_on_closed_sessions(
             match resolution {
                 Resolution::Merged => crate::fleet::CancelCause::IssueMerged,
                 Resolution::Closed => crate::fleet::CancelCause::IssueClosed,
-                Resolution::Done => crate::fleet::CancelCause::IssueDone,
             },
         );
         if cancelled > 0 {
@@ -1537,40 +1374,6 @@ mod tests {
             crate::resource_support::testing::port(),
         )
         .build()
-    }
-
-    #[tokio::test]
-    async fn status_resolutions_release_endorsements_without_revival() {
-        use crate::issues::crud::endorsement_lifecycle_tests::{assert_released, seed};
-        for status in ["merged", "closed", "done"] {
-            let orch = orch_with_queued_job().await;
-            let db = &orch.db.local;
-            seed(db, "issue-1").await;
-            db.execute("UPDATE issues SET status='failed' WHERE id='issue-1'", ())
-                .await
-                .unwrap();
-            assert_eq!(
-                db.query_one(
-                    "SELECT COUNT(*) FROM issue_endorsements WHERE ended_at IS NULL",
-                    (),
-                    |row| row.i64(0)
-                )
-                .await
-                .unwrap(),
-                2
-            );
-            update_status(&orch, "issue-1", status, ResolutionActor::User)
-                .await
-                .unwrap();
-            assert_released(db, "issue-1", status).await;
-            update_status(&orch, "issue-1", status, ResolutionActor::User)
-                .await
-                .unwrap();
-            crud::unresolve(db, &*orch.services.clock, "issue-1")
-                .await
-                .unwrap();
-            assert_released(db, "issue-1", status).await;
-        }
     }
 
     /// A failed project lookup is not evidence that there is no store: it is
@@ -2291,7 +2094,6 @@ mod projection_tests {
             let reason = match resolution {
                 Resolution::Merged => "issue_merged",
                 Resolution::Closed => "issue_closed",
-                Resolution::Done => "issue_done",
             };
             for session in [
                 "s-builder",
@@ -2502,7 +2304,7 @@ mod projection_tests {
     async fn the_migration_closes_the_sessions_of_cancelled_jobs() {
         use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
         let dir = tempfile::tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(dir.path().join("cancelled-sessions.db"))
+        let db = LocalDb::open(dir.path().join("cancelled-sessions.db"))
             .await
             .unwrap();
         let before = TURSO_MIGRATIONS
@@ -2602,7 +2404,7 @@ mod projection_tests {
     async fn the_migration_closes_the_sessions_of_resolved_issues() {
         use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
         let dir = tempfile::tempdir().unwrap();
-        let db = LocalDb::open_unsynced_for_test(dir.path().join("resolved-sessions.db"))
+        let db = LocalDb::open(dir.path().join("resolved-sessions.db"))
             .await
             .unwrap();
         let before = TURSO_MIGRATIONS
@@ -2821,7 +2623,7 @@ mod projection_tests {
             "retire_late_reviews_of_resolved_issues",
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let db = LocalDb::open_unsynced_for_test(dir.path().join("resolved-review-pushes.db"))
+            let db = LocalDb::open(dir.path().join("resolved-review-pushes.db"))
                 .await
                 .unwrap();
             let before = TURSO_MIGRATIONS
@@ -2864,10 +2666,10 @@ mod projection_tests {
         .await
         .unwrap();
 
-            const AUDIT: &str = concat!("SELECT p.id FROM attention_pushes p
+            const AUDIT: &str = "SELECT p.id FROM attention_pushes p
             JOIN issues i ON p.key = 'review:cairn://p/' || (SELECT key FROM projects WHERE id = i.project_id) || '/' || i.number
-           WHERE p.delivered_event_id IS NULL AND p.retired_at IS NULL AND i.status IN (", cairn_db::resolved_issue_statuses_sql!(), ")
-           ORDER BY p.id");
+           WHERE p.delivered_event_id IS NULL AND p.retired_at IS NULL AND i.status IN ('merged', 'closed')
+           ORDER BY p.id";
             let selected = ids(&db, AUDIT).await;
             assert_eq!(selected, vec!["r-closed", "r-merged"]);
 

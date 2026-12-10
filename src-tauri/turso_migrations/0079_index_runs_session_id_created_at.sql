@@ -9,9 +9,8 @@
 -- ORDER BY, dropping the sort entirely
 -- ("SEARCH runs USING INDEX idx_runs_session_id_created_at").
 --
--- Verified against the real schema with EXPLAIN QUERY PLAN before/after;
--- cairn-session's runs::queries::tests::skyline_tail_after_an_edge_reads_only_what_follows_it
--- asserts the session's runs are a seek of this index, so it cannot silently
--- regress.
+-- Verified against the real schema with EXPLAIN QUERY PLAN before/after; the
+-- storage::migrations test migration_0079_indexes_session_runs_query asserts the
+-- plan change so it cannot silently regress.
 CREATE INDEX IF NOT EXISTS idx_runs_session_id_created_at
   ON runs(session_id, created_at);

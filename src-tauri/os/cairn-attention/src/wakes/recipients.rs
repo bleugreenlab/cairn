@@ -259,12 +259,6 @@ pub struct FactAudience {
     /// Triggers and direct addressees, resolved by the host.
     pub offered: Vec<(StableRecipient, Reason, Wake)>,
     pub exclude: Exclusions,
-    /// Jobs whose stable recipient takes the fact passively because something
-    /// that already woke it carries the same news: the fact rides along with
-    /// that wake, or with the next one, and never starts a turn of its own.
-    /// Mapped to stable recipients as [`Exclusions::jobs`] is, so a thread
-    /// reached on a session it has since rotated from is still matched.
-    pub ride_along_jobs: Vec<String>,
 }
 
 impl FactAudience {
@@ -280,7 +274,6 @@ impl FactAudience {
             parent_level,
             offered: Vec::new(),
             exclude: Exclusions::default(),
-            ride_along_jobs: Vec::new(),
         }
     }
 }
@@ -401,18 +394,6 @@ pub async fn resolve_recipients_conn(
         }
         !candidate.reasons.is_empty()
     });
-    let mut riding_along = BTreeSet::new();
-    for job in &audience.ride_along_jobs {
-        riding_along.insert(stable_recipient_for_job_conn(conn, job).await?);
-    }
-    for candidate in found.0.values_mut() {
-        if riding_along.contains(&candidate.recipient) {
-            for reached in &mut candidate.reasons {
-                reached.level = reached.level.min(Wake::Passive);
-            }
-            candidate.recompute();
-        }
-    }
     Ok(found)
 }
 
@@ -912,69 +893,6 @@ mod tests {
         .await
         .unwrap();
         assert!(revalidate("waker", vec![reached("c1")]).await.is_empty());
-    }
-
-    /// A child thread is not in base camp: the census offers it nothing for a
-    /// base-camp fact, and a queued base-camp reason is withdrawn at delivery
-    /// while its explicit reason stands. A named camp it joined still reaches
-    /// it at the camp's level.
-    #[tokio::test]
-    async fn a_child_thread_hears_no_base_camp_notice_but_keeps_what_it_asked_for() {
-        let db = fixture().await;
-        db.execute_script(
-            "INSERT INTO threads(id,project_id,name,status,attention,parent_thread_id,created_at,updated_at) VALUES('kid','p','kid','active','none','lead',2,2);
-             INSERT INTO jobs(id,project_id,thread_id,uri_segment,status,created_at,updated_at) VALUES('kid-session','p','kid','thread','idle',2,2);
-             INSERT INTO wake_subscriptions(id,source_kind,camp_id,subject_key,subject_json,created_at,updated_at) VALUES('ck','camp','c1','kid','{}',2,2);",
-        )
-        .await
-        .unwrap();
-        let census = resolve(&db, &addressing("b")).await;
-        assert!(
-            census
-                .iter()
-                .all(|(recipient, _)| *recipient != thread("kid")),
-            "a base-camp fact never reaches a child: {census:?}"
-        );
-        assert!(
-            census.contains(&(thread("lead"), Wake::Passive)),
-            "its parent still hears it"
-        );
-        assert!(
-            resolve(&db, &addressing("c1"))
-                .await
-                .contains(&(thread("kid"), Wake::Wake)),
-            "a named camp the child joined still wakes it"
-        );
-
-        let queued = vec![
-            Reached {
-                reason: Reason::Camp { camp: "b".into() },
-                level: Wake::Passive,
-            },
-            Reached {
-                reason: Reason::Addressed {
-                    field: "mentions".into(),
-                },
-                level: Wake::Wake,
-            },
-        ];
-        let kept = db
-            .read(move |conn| {
-                let queued = queued.clone();
-                Box::pin(async move { revalidate_reasons_conn(conn, &thread("kid"), queued).await })
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            kept,
-            vec![Reached {
-                reason: Reason::Addressed {
-                    field: "mentions".into()
-                },
-                level: Wake::Wake,
-            }],
-            "only the implicit base-camp reason is withdrawn"
-        );
     }
 
     /// A receipt queued before cairn/7002, rewritten by its migration, keeps

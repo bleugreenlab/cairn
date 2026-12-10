@@ -74,37 +74,6 @@ where
     })
 }
 
-/// Run `future` on a counted task of the current runtime and wait for it.
-///
-/// A caller that stops waiting (a timeout, a `select!`, a dropped request)
-/// leaves the future running to its end instead of cancelling it part-way. It
-/// is for database writes: a transaction must not be abandoned between its
-/// `BEGIN` and its `COMMIT` (docs/database.md, "A commit can wait on another
-/// transaction's commit"). The task starts when this is called, not when the
-/// returned future is first polled, and is attributed to the caller.
-///
-/// Do not await it while holding a lock: put the whole locked section in the
-/// future instead. A waiter that holds a lock while the task it waits on is not
-/// yet polled can deadlock a runtime whose threads are all blocked on that
-/// lock, as a current-thread test runtime readily is.
-#[track_caller]
-pub fn to_completion<F>(future: F) -> impl Future<Output = F::Output>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    let task = spawn_boxed_on(&Handle::current(), Box::pin(future));
-    async move {
-        match task.await {
-            Ok(output) => output,
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            // Nothing aborts this handle, so only a runtime shutting down
-            // cancels the task, and then this waiter is being dropped too.
-            Err(error) => panic!("a task run to completion was cancelled: {error}"),
-        }
-    }
-}
-
 /// Spawn a non-Send task on the current LocalSet, attributed to the entered
 /// runtime. Like Tokio's spawn_local, panics outside a local execution context.
 #[track_caller]
@@ -245,26 +214,6 @@ mod tests {
         let _task = spawn_on(&handle, pending::<()>());
         drop(rt);
         assert_eq!(snapshot(&handle, 8).total_live, 0);
-    }
-
-    #[test]
-    fn a_waiter_that_stops_waiting_leaves_the_future_running_to_its_end() {
-        let rt = runtime();
-        rt.block_on(async {
-            let (entered, has_entered) = tokio::sync::oneshot::channel();
-            let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
-            let (finished, has_finished) = tokio::sync::oneshot::channel();
-            let waiter = to_completion(async move {
-                entered.send(()).unwrap();
-                resumed.await.unwrap();
-                finished.send(7).unwrap();
-            });
-            has_entered.await.unwrap();
-            drop(waiter);
-            resume.send(()).unwrap();
-            assert_eq!(has_finished.await.unwrap(), 7);
-            assert_eq!(to_completion(async { 7 }).await, 7);
-        });
     }
 
     #[test]

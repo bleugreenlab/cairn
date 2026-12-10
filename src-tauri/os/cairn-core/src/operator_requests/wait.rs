@@ -61,11 +61,8 @@ pub(crate) fn request_changed(request_id: &str) {
 /// kinds whose outcome is a wake, not an answer.
 pub(crate) fn wait_requested(payload: &Value) -> Result<bool, String> {
     match payload.get("wait") {
-        None => Ok(matches!(
-            payload.get("kind").and_then(Value::as_str),
-            Some(kind) if kind == RequestKind::FencedCommand.as_str()
-                || kind == RequestKind::SecretSlot.as_str()
-        )),
+        None => Ok(payload.get("kind").and_then(Value::as_str)
+            == Some(RequestKind::FencedCommand.as_str())),
         Some(Value::Bool(wait)) => Ok(*wait),
         Some(other) => Err(format!(
             "Invalid request filing: `wait` must be true or false (whether this call holds for the request's outcome), not {other}"
@@ -93,10 +90,8 @@ pub fn split_filing(payload: &Value) -> Result<ParsedFiling, String> {
     if let Some(object) = filing.as_object_mut() {
         object.remove("wait");
     }
-    let mut adjustments = super::fenced_command::lift_filing(&mut filing)
+    let adjustments = super::fenced_command::lift_filing(&mut filing)
         .map_err(|error| format!("Invalid request filing: {error}"))?;
-    // A value-shaped filing is refused in exactly the one sentence.
-    adjustments.extend(cairn_common::secret_slot::lift_filing(&mut filing)?);
     let input = serde_json::from_value(filing)
         .map_err(|error| format!("Invalid request filing: {error}"))?;
     Ok(ParsedFiling {
@@ -119,125 +114,6 @@ pub fn filed_summary(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -
     )
 }
 
-/// What a filing that does not wait answers with: the request's address, kind
-/// and state, what it is waiting for, and how its outcome reaches the filer,
-/// with the adjustments its payload was read with on the lines after. `data`
-/// carries only what a program would use; the full record is one read away at
-/// the request's own address.
-pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> (String, Value) {
-    let request = &filed.request;
-    let uri = &request.uri;
-    let label = format!(
-        "{uri} ({}, {})",
-        request.kind.as_str(),
-        request.state.as_str()
-    );
-    let head = if filed.created {
-        format!("Filed {label}")
-    } else {
-        let others: std::collections::BTreeSet<&str> = request
-            .requesters
-            .iter()
-            .filter(|requester| requester.active && requester.origin_uri != filed.origin_uri)
-            .map(|requester| requester.origin_uri.as_str())
-            .collect();
-        if others.is_empty() {
-            format!("Joined {label}, an existing request you had already filed")
-        } else {
-            format!(
-                "Joined {label}, an existing request {} already waiting on",
-                others.into_iter().collect::<Vec<_>>().join(", ")
-            )
-        }
-    };
-    let wake = if filed.wake_destination.is_empty() {
-        "you"
-    } else {
-        filed.wake_destination.as_str()
-    };
-    let slot = || request.target.as_deref().unwrap_or("the requested slot");
-    let body = match request.state {
-        RequestState::Open => {
-            let what = match request.kind {
-                RequestKind::FencedCommand => {
-                    let machine = request
-                        .facts
-                        .as_ref()
-                        .and_then(|facts| facts.document.pointer("/executor/name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("its executor");
-                    format!("waiting for the operator to accept it on {machine}")
-                }
-                RequestKind::Rebuild => "waiting for the operator to accept the rebuild".into(),
-                RequestKind::LiftDrain => format!(
-                    "waiting for the operator to accept lifting the drain on {}",
-                    request.target.as_deref().unwrap_or("its executor")
-                ),
-                RequestKind::SecretSlot => format!(
-                    "waiting for the operator to fill slot `{}`; only the slot's presence comes back, never a value",
-                    slot()
-                ),
-            };
-            format!(
-                "{what}. Its outcome wakes {wake} when it settles; read {uri} for its state, or withdraw it with patch {{withdraw:true}}."
-            )
-        }
-        RequestState::Accepted | RequestState::Acting => format!(
-            "the operator accepted it and it is under way. Its outcome wakes {wake} when it settles; read {uri} for its state."
-        ),
-        _ if request.kind == RequestKind::SecretSlot => format!(
-            "slot `{}` is already filled; read {uri} for its presence, never a value.",
-            slot()
-        ),
-        _ => format!("it has already settled; read {uri} for its outcome."),
-    };
-    let text = cairn_common::adjustment::with_summary(format!("{head}: {body}"), adjustments);
-    let mut data = request_data(request);
-    data["joined"] = Value::Bool(!filed.created);
-    (text, data)
-}
-
-/// The `data` every request mutation reply carries: what a program would use,
-/// with the full record one read away at `uri`.
-pub fn request_data(request: &OperatorRequest) -> Value {
-    serde_json::json!({
-        "uri": request.uri,
-        "kind": request.kind.as_str(),
-        "state": request.state.as_str(),
-        "created": request.created_at,
-    })
-}
-
-/// What a withdrawal answers with: the address and the state the request is in
-/// now, which depends on whether anyone else still waits on it. The
-/// withdrawer's contribution is already inactive, so every active requester is
-/// someone else.
-pub fn withdrawn_reply(request: &OperatorRequest, adjustments: &[Adjustment]) -> (String, Value) {
-    let others: std::collections::BTreeSet<&str> = request
-        .requesters
-        .iter()
-        .filter(|requester| requester.active)
-        .map(|requester| requester.origin_uri.as_str())
-        .collect();
-    let state = request.state.as_str();
-    let outcome = match others.len() {
-        0 => format!("no one else is waiting on it, so it is {state}"),
-        count => format!(
-            "{} {} still waiting on it, so it stays {state}",
-            others.into_iter().collect::<Vec<_>>().join(", "),
-            if count == 1 { "is" } else { "are" }
-        ),
-    };
-    let text = cairn_common::adjustment::with_summary(
-        format!(
-            "Withdrew your open contribution to {}; {outcome}.",
-            request.uri
-        ),
-        adjustments,
-    );
-    (text, request_data(request))
-}
-
 /// File a waiting request and hold the call for its outcome: the filing, its
 /// applied summary, and the rendered outcome when it arrives inside the
 /// inline budget, otherwise the hand-off marker with the call parked. Fails
@@ -248,7 +124,7 @@ pub async fn file_and_wait(
     payload: &Value,
 ) -> Result<(FiledOperatorRequest, String, String), String> {
     let parsed = split_filing(payload)?;
-    let filed = super::file_for(orch, request, parsed.input, true).await?;
+    let filed = super::file(orch, request, parsed.input).await?;
     let summary = filed_summary(&filed, &parsed.adjustments);
     // Attempts already settled when this call joined are some earlier
     // filer's outcome; only a later one answers this wait. A fresh request has
@@ -264,11 +140,8 @@ pub async fn file_and_wait(
     .await
     {
         Ok(Some(settled)) => scrubbed_outcome(&settled),
-        Ok(None) => match park(orch, request, &filed.request, baseline.clone()).await {
-            Ok(marker) => marker,
-            Err(why) => not_waiting(orch, &filed, &baseline, &why).await,
-        },
-        Err(error) => not_waiting(orch, &filed, &baseline, &error).await,
+        Ok(None) => park(orch, request, &filed.request, baseline).await,
+        Err(error) => not_waiting(&filed.request, &error),
     };
     Ok((filed, summary, outcome))
 }
@@ -288,43 +161,16 @@ fn settled_attempts(request: &OperatorRequest) -> Vec<String> {
 /// and an inconclusive attempt leaves it `failed`, so a newly reported attempt
 /// ends the wait whatever state it left behind.
 fn reached(request: &OperatorRequest, baseline: &[String]) -> bool {
-    store::outcome_reached(request, baseline)
-}
-
-/// The call of the run `run_id` that held for `request_id`'s outcome will not
-/// carry it: it could not park, or its parked wait was abandoned. The outcome
-/// goes back to waking the run's home, and is woken at once if it has already
-/// landed past `baseline`. Returns the request's address for the call's text.
-pub(crate) async fn hand_back(
-    orch: &Orchestrator,
-    run_id: &str,
-    request_id: &str,
-    baseline: &[String],
-) -> Result<Option<String>, String> {
-    let home = crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(&orch.db.local, run_id)
-        .await?;
-    store::hand_back_to_wake(
-        &orch.db.local,
-        request_id,
-        &home,
-        baseline,
-        chrono::Utc::now().timestamp(),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    Ok(store::get_request(&orch.db.local, request_id)
-        .await
-        .map_err(|error| error.to_string())?
-        .map(|request| request.uri))
-}
-
-/// What a parked request wait's call is told when the wait is abandoned: the
-/// request stands, and its outcome now wakes the node instead.
-pub(crate) fn abandoned_text(uri: Option<&str>, why: &str) -> String {
-    let uri = uri.unwrap_or("the operator request");
-    format!(
-        "{why} The request itself stands: its outcome wakes this node when it settles (at once if it already has). Read {uri} for its state; do not file it again."
-    )
+    matches!(
+        request.state,
+        RequestState::Done
+            | RequestState::Failed
+            | RequestState::Declined
+            | RequestState::Withdrawn
+    ) || request
+        .attempts
+        .iter()
+        .any(|attempt| attempt.outcome.is_some() && !baseline.contains(&attempt.id))
 }
 
 /// Await the request's outcome, level-triggered: the row is read first and
@@ -405,30 +251,39 @@ pub(crate) async fn resolve_parked(
 /// Park the filing call on its request's outcome. The row is written and the
 /// turn yielded before anything that can resolve it is armed (see
 /// `durable_suspend`), and the resolver re-reads the request after the park,
-/// so an outcome landing during the hand-off is still found. Answers the
-/// hand-off marker, or why the call could not park.
+/// so an outcome landing during the hand-off is still found.
 async fn park(
     orch: &Orchestrator,
     request: &CallbackRequest,
     filed: &OperatorRequest,
     baseline: Vec<String>,
-) -> Result<String, String> {
-    let (ctx, db) = crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request).await?;
-    let turn_id = orch
-        .process_state
-        .get_current_turn_id(&ctx.run_id)
-        .ok_or("the filing call has no active turn to park")?;
-    let session_id = durable_suspend::run_session(&db, &ctx.run_id)
-        .await?
-        .ok_or("the filing call has no active session")?;
+) -> String {
+    let (ctx, db) =
+        match crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request).await {
+            Ok(found) => found,
+            Err(error) => return not_waiting(filed, &error),
+        };
+    let Some(turn_id) = orch.process_state.get_current_turn_id(&ctx.run_id) else {
+        return not_waiting(filed, "the filing call has no active turn to park");
+    };
+    let session_id = match durable_suspend::run_session(&db, &ctx.run_id).await {
+        Ok(Some(session)) => session,
+        Ok(None) => return not_waiting(filed, "the filing call has no active session"),
+        Err(error) => return not_waiting(filed, &error),
+    };
     let tool_use_id = match request.tool_use_id.clone() {
         Some(id) => id,
         None => match claim_tool_use_id(&db, &ctx.run_id, &turn_id, files_a_request).await {
             Claim::One(id) => id,
-            Claim::None => return Err("its write call could not be found in this turn".into()),
-            Claim::Ambiguous(_) => return Err(
-                "several identical write calls of this turn file requests, and answering one would risk answering another".into(),
-            ),
+            Claim::None => {
+                return not_waiting(filed, "its write call could not be found in this turn")
+            }
+            Claim::Ambiguous(_) => {
+                return not_waiting(
+                    filed,
+                    "several identical write calls of this turn file requests, and answering one would risk answering another",
+                )
+            }
         },
     };
     let record = Record {
@@ -445,7 +300,10 @@ async fn park(
         deadline: None,
         created: chrono::Utc::now().timestamp_millis(),
     };
-    let handoff = durable_suspend::suspend(orch, &db, &record).await?;
+    let handoff = match durable_suspend::suspend(orch, &db, &record).await {
+        Ok(handoff) => handoff,
+        Err(error) => return not_waiting(filed, &error),
+    };
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
         if !handoff.parked().await {
@@ -457,7 +315,7 @@ async fn park(
         }
         resolve_parked(orch, db, record).await;
     });
-    Ok(REQUEST_WAIT_SUSPENDED_MARKER.to_string())
+    REQUEST_WAIT_SUSPENDED_MARKER.to_string()
 }
 
 /// The `write` invocation a waiting filing came from, for a transport that
@@ -485,30 +343,12 @@ fn files_a_request(name: &str, input: &Value) -> bool {
 }
 
 /// What the filer is told when the request is filed but the call cannot wait:
-/// the request stands, and its outcome is handed back to a wake at the filer's
-/// home, since no call will carry it.
-async fn not_waiting(
-    orch: &Orchestrator,
-    filed: &FiledOperatorRequest,
-    baseline: &[String],
-    why: &str,
-) -> String {
-    let uri = &filed.request.uri;
-    log::warn!("waiting filing of {uri} could not wait: {why}");
-    if let Err(error) = store::hand_back_to_wake(
-        &orch.db.local,
-        &filed.request.id,
-        &filed.wake_destination,
-        baseline,
-        chrono::Utc::now().timestamp(),
-    )
-    .await
-    {
-        log::warn!("{uri} could not hand its outcome back to a wake: {error}");
-    }
+/// the request stands, and its outcome still reaches the filer as a wake.
+fn not_waiting(filed: &OperatorRequest, why: &str) -> String {
+    log::warn!("waiting filing of {} could not wait: {why}", filed.uri);
     super::scrub_text(format!(
-        "Operator request {uri} is filed and pending, but this call could not wait for it ({why}). Its outcome wakes {} when it settles.",
-        filed.wake_destination
+        "Operator request {} is filed and pending, but this call could not wait for it ({why}). Its outcome reaches you as a wake when it settles.",
+        filed.uri
     ))
 }
 
@@ -551,13 +391,6 @@ pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
     };
     let report = attempt.report.as_ref().or(request.report.as_ref());
     let evidence = report.and_then(|report| report.get("evidence"));
-    if request.kind == RequestKind::SecretSlot {
-        if let Some(presence) = evidence.cloned().and_then(|evidence| {
-            serde_json::from_value::<cairn_common::secret_slot::SecretSlotPresence>(evidence).ok()
-        }) {
-            return super::secret_slot::render_presence(&presence);
-        }
-    }
     let fenced = (request.kind == RequestKind::FencedCommand)
         .then(|| {
             evidence
@@ -567,9 +400,7 @@ pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
         .flatten()
         .and_then(Result::ok);
     let mut text = match (fenced, evidence) {
-        (Some(fenced), _) => {
-            render_fenced_command(uri, &fenced, outcome, FencedCommandOutput::Window)
-        }
+        (Some(fenced), _) => render_fenced_command(uri, &fenced, outcome),
         (None, Some(evidence)) => format!(
             "Operator request {uri} {}. Its report:\n```json\n{}\n```",
             outcome_phrase(outcome),
@@ -622,29 +453,12 @@ fn outcome_phrase(outcome: &RequestAttemptOutcome) -> &'static str {
 /// from the request.
 const OUTPUT_WINDOW_BYTES: usize = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
 
-/// The most of a refused first attempt's output shown beside the rerun's.
-const REFUSED_OUTPUT_WINDOW_BYTES: usize = 4 * 1024;
-
-/// Whether a result is a bounded waiting-call reply or a pageable member read.
-#[derive(Clone, Copy)]
-pub enum FencedCommandOutput<'a> {
-    Window,
-    /// A member may keep a refusal's distinct output in a numbered block.
-    Whole {
-        refusal_reference: Option<&'a str>,
-    },
-}
-
-pub const STORED_OUTPUT_OMISSION_NOTICE: &str =
-    "[the request kept this output's head and tail; the middle was too large to keep]";
-
 /// A run request's report as text: the one renderer the resumed write and
 /// the request's read both use.
 pub fn render_fenced_command(
     uri: &str,
     report: &FencedCommandReport,
     outcome: &RequestAttemptOutcome,
-    output_view: FencedCommandOutput<'_>,
 ) -> String {
     let headline = if !report.ran && *outcome == RequestAttemptOutcome::Inconclusive {
         "whether the command ran is unknown".to_string()
@@ -674,76 +488,17 @@ pub fn render_fenced_command(
         } else {
             format!("; passed {}", environment.names.join(", "))
         };
-        let confinement = super::fenced_command::confinement_phrase(report.sandbox);
-        lines.push(format!(
-            "Ran in: bash, {}{passed}{confinement}",
-            environment.source
-        ));
-    }
-    if let Some(first) = &report.sandbox_refusal {
-        let ended = match (first.timed_out, first.exit_code) {
-            (true, _) => "timed out".to_string(),
-            (false, Some(code)) => format!("exited {code}"),
-            (false, None) => "ended with no exit code".to_string(),
-        };
-        let after = first
-            .duration_ms
-            .map(|ms| format!(" after {}", duration(ms)))
-            .unwrap_or_default();
-        lines.push(format!(
-            "Ran twice. The first attempt, under the credential floor, {ended} with `{}`{after}; Cairn ran the whole command again from the start with no sandbox, so anything before that point ran twice. The result below is the second run.",
-            first.refusal.line
-        ));
-        let output = match output_view {
-            FencedCommandOutput::Window => first.output.trim_end_matches('\n'),
-            FencedCommandOutput::Whole { .. } => &first.output,
-        };
-        if !output.is_empty() {
-            if let FencedCommandOutput::Whole {
-                refusal_reference: Some(reference),
-            } = output_view
-            {
-                lines.push(format!("First attempt's output: {reference}"));
-            } else {
-                let shown = match output_view {
-                    FencedCommandOutput::Window => {
-                        cairn_common::read::elide_tail_biased(output, REFUSED_OUTPUT_WINDOW_BYTES)
-                    }
-                    FencedCommandOutput::Whole { .. } => output.to_string(),
-                };
-                let fence = fence_for(&shown);
-                let separator = if shown.ends_with('\n') { "" } else { "\n" };
-                lines.push(format!(
-                    "First attempt's output:\n{fence}text\n{shown}{separator}{fence}"
-                ));
-                if matches!(output_view, FencedCommandOutput::Whole { .. })
-                    && first
-                        .output_bytes
-                        .is_some_and(|bytes| bytes as usize > first.output.len())
-                {
-                    lines.push(STORED_OUTPUT_OMISSION_NOTICE.to_string());
-                }
-            }
-        }
+        lines.push(format!("Ran in: bash, {}{passed}", environment.source));
     }
     if let Some(detail) = report.detail.as_deref().filter(|detail| !detail.is_empty()) {
         lines.push(format!("Detail: {detail}"));
     }
-    let output = match output_view {
-        FencedCommandOutput::Window => report.output.trim_end_matches('\n'),
-        FencedCommandOutput::Whole { .. } => &report.output,
-    };
+    let output = report.output.trim_end_matches('\n');
     if !output.is_empty() {
-        let shown = match output_view {
-            FencedCommandOutput::Window => {
-                cairn_common::read::elide_tail_biased(output, OUTPUT_WINDOW_BYTES)
-            }
-            FencedCommandOutput::Whole { .. } => output.to_string(),
-        };
+        let shown = cairn_common::read::elide_tail_biased(output, OUTPUT_WINDOW_BYTES);
         let fence = fence_for(&shown);
-        let separator = if shown.ends_with('\n') { "" } else { "\n" };
         lines.push(format!(
-            "Output (stdout, then stderr after its `stderr:` line, as `run` shows it):\n{fence}text\n{shown}{separator}{fence}"
+            "Output (stdout, then stderr after its `stderr:` line, as `run` shows it):\n{fence}text\n{shown}\n{fence}"
         ));
         if shown.len() != output.len() {
             // The window keeps the output's head whole, so the lines it
@@ -757,12 +512,14 @@ pub fn render_fenced_command(
             lines.push(format!(
                 "[the middle of the output is omitted above; continue: {uri}?section=output&offset={kept}]"
             ));
-        }
-        if report
+        } else if report
             .output_bytes
             .is_some_and(|bytes| bytes as usize > report.output.len())
         {
-            lines.push(STORED_OUTPUT_OMISSION_NOTICE.to_string());
+            lines.push(
+                "[the request kept this output's head and tail; the middle was too large to keep]"
+                    .to_string(),
+            );
         }
     } else if report.ran {
         lines.push("The command printed no output.".to_string());
@@ -847,7 +604,6 @@ pub mod testing {
             Some(CredentialRef::new("desktop_operator_credential").unwrap()),
             VerificationStrength::new("local_shared_secret").unwrap(),
             1,
-            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(
@@ -875,8 +631,6 @@ pub mod testing {
                 &super::super::registry::act_digest(RequestKind::FencedCommand, None, None),
             ),
             facts_version: 1,
-            shown_facts_version: None,
-            rebound: vec![],
             revision: 1,
             candidate_commit: None,
             base_commit: None,
@@ -884,8 +638,6 @@ pub mod testing {
             drain: None,
             fenced_command: None,
             chained_from: None,
-            carried_from: None,
-            secret_slot: None,
             operator: principal.clone(),
             appearance: AppearanceSnapshot::new(principal, evidence, vec![], None).unwrap(),
             accepted_at: 1,
@@ -937,58 +689,7 @@ mod tests {
             landed_commit: None,
             sealed_commit: None,
             base: None,
-            sandbox_refusal: None,
         }, "builtCommit": null})
-    }
-
-    /// A rerun's result says it ran twice, under what, why, and that what ran
-    /// before the refusal ran twice, and shows the first attempt's output
-    /// before the second's.
-    #[test]
-    fn a_rerun_reports_both_attempts_and_that_the_command_ran_twice() {
-        let mut report = fenced(true, Some(0), "Filtering the log data\n2026-12-05 entry");
-        report["evidence"]["environment"] =
-            json!({"source":"login shell /bin/zsh","names":["PATH"]});
-        report["evidence"]["sandbox"] = json!("operatorUnsandboxed");
-        report["evidence"]["sandboxRefusal"] = json!({
-            "sandbox": "credentialFloor", "exitCode": 64, "timedOut": false,
-            "refusal": {"signature": "cannotRunWhileSandboxed", "line": "log: Cannot run while sandboxed"},
-            "durationMs": 400, "output": "log: Cannot run while sandboxed\n", "outputBytes": 32,
-            "cellAttemptId": "cell-attempt"
-        });
-        let done = with_attempt(
-            request(RequestKind::FencedCommand, RequestState::Done),
-            "a1",
-            RequestAttemptOutcome::Done,
-            report,
-        );
-        let text = render_outcome(&done);
-        for said in [
-            "the act ran and the command exited 0.",
-            "Ran in: bash, login shell /bin/zsh; passed PATH, with no sandbox",
-            "Ran twice. The first attempt, under the credential floor, exited 64 with `log: Cannot run while sandboxed` after 400 ms; Cairn ran the whole command again from the start with no sandbox, so anything before that point ran twice.",
-            "First attempt's output:\n```text\nlog: Cannot run while sandboxed\n```",
-        ] {
-            assert!(text.contains(said), "{said}\n---\n{text}");
-        }
-        let first = text.find("First attempt's output").unwrap();
-        let second = text.find("Filtering the log data").unwrap();
-        assert!(first < second, "{text}");
-
-        let mut floored = fenced(true, Some(2), "failed");
-        floored["evidence"]["environment"] = json!({"source":"login shell /bin/zsh","names":[]});
-        floored["evidence"]["sandbox"] = json!("credentialFloor");
-        let text = render_outcome(&with_attempt(
-            request(RequestKind::FencedCommand, RequestState::Done),
-            "a1",
-            RequestAttemptOutcome::Done,
-            floored,
-        ));
-        assert!(
-            text.contains("Ran in: bash, login shell /bin/zsh, under the credential floor"),
-            "{text}"
-        );
-        assert!(!text.contains("Ran twice"), "{text}");
     }
 
     #[test]

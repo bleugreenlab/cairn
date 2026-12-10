@@ -30,14 +30,9 @@ use serde_json::json;
 /// the run advances against. Returns the snapshot JSON plus the worker agent's
 /// node id (import remaps node ids to fresh UUIDs, so the seeded job's
 /// `recipe_node_id` must be the imported id, not the YAML's `worker-1`).
-fn proof_snapshot(summary_policy: &str) -> (String, String) {
-    // Only the terminal `summary` node is user-gated in the fixture; the
-    // living `scratch` doc is auto either way.
-    let yaml = include_str!("../fixtures/ctx-self-proof.yaml").replace(
-        "confirmPolicy: user",
-        &format!("confirmPolicy: {summary_policy}"),
-    );
-    let file = RecipeFile::from_yaml(&yaml).expect("proof recipe parses");
+fn proof_snapshot() -> (String, String) {
+    let file = RecipeFile::from_yaml(include_str!("../fixtures/ctx-self-proof.yaml"))
+        .expect("proof recipe parses");
     let validation = file.validate();
     assert!(
         validation.valid,
@@ -88,11 +83,7 @@ fn proof_snapshot(summary_policy: &str) -> (String, String) {
 /// job's `recipe_node_id` is the imported worker node id; its `uri_segment`
 /// stays `worker` (the URI path the agent addresses).
 async fn seed(db: &LocalDb) {
-    seed_with(db, "user").await;
-}
-
-async fn seed_with(db: &LocalDb, summary_policy: &str) {
-    let (snapshot, worker_id) = proof_snapshot(summary_policy);
+    let (snapshot, worker_id) = proof_snapshot();
     db.write(move |conn| {
         let snapshot = snapshot.clone();
         let worker_id = worker_id.clone();
@@ -107,8 +98,6 @@ async fn seed_with(db: &LocalDb, summary_policy: &str) {
             conn.execute("INSERT INTO issues (id, project_id, number, title, status, attention, parent_thread_id, parent_job_id, created_at, updated_at) VALUES ('i-1','p-1',1,'T','active','none','thread-lead','job-lead',1,1)", ()).await?;
             conn.execute("INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES ('exec-1','recipe-1','i-1','p-1','running',1,1,?1)", (snapshot.as_str(),)).await?;
             conn.execute("INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at) VALUES ('job-worker','exec-1',?1,'i-1','p-1','running','worker','worker',1,1)", (worker_id.as_str(),)).await?;
-            // An execution derives `complete` only once a job of it has run.
-            conn.execute("INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at) VALUES ('run-worker','p-1','job-worker','live',1,1)", ()).await?;
             conn.execute("INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at) VALUES ('s-1','job-worker','codex','open',1,1,1)", ()).await?;
             conn.execute("INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, ended_at, updated_at) VALUES ('t-1','s-1','job-worker',1,'complete','initial',1,2,2)", ()).await?;
             Ok::<_, DbError>(())
@@ -204,8 +193,6 @@ async fn ctx_self_living_doc_lifecycle_alongside_terminal_gate() {
 
     // The filing thread confirms the gate (the reserved `confirmed` key on a
     // patch).
-    // The lead reads the report it confirms.
-    common::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
     common::change_resource_as_run(
         &orch,
         write_to(summary_uri, "patch", json!({"confirmed": true})),
@@ -218,102 +205,6 @@ async fn ctx_self_living_doc_lifecycle_alongside_terminal_gate() {
     // The ctx-self chain is untouched by the terminal lifecycle.
     assert_eq!(versions(&db, "scratch").await, vec![1, 2, 3]);
     assert_eq!(versions(&db, "summary").await, vec![1]);
-
-    // The recipe has no `pr` node and `summary` ends it, so it is a report:
-    // the gate owner's confirmation resolves the issue done, recording it.
-    let (status, via, uri) = resolution_after_drain(&db).await;
-    assert_eq!(status, "done");
-    assert_eq!(via.as_deref(), Some("confirmation"));
-    assert_eq!(uri.as_deref(), Some(summary_uri));
-}
-
-/// The issue's status and done record once the report drain has settled. The
-/// drain runs detached after the execution's projection publishes, so this
-/// polls briefly rather than assuming it already ran.
-async fn resolution_after_drain(db: &LocalDb) -> (String, Option<String>, Option<String>) {
-    let read = || async {
-        db.read(|conn| {
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT status, done_via, done_artifact_uri FROM issues WHERE id = 'i-1'",
-                        (),
-                    )
-                    .await?;
-                let row = rows.next().await?.expect("issue row");
-                Ok::<_, DbError>((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?))
-            })
-        })
-        .await
-        .unwrap()
-    };
-    for _ in 0..100 {
-        let state = read().await;
-        if state.0 == "done" {
-            return state;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    read().await
-}
-
-/// `status:"done"` on an issue whose report waits on its gate is that gate's
-/// confirmation: the producing node may not give it, and is refused naming who
-/// may; the gate owner's patch confirms the report and resolves the issue done.
-#[tokio::test]
-async fn status_done_confirms_a_pending_report_only_for_its_gate_owner() {
-    let (temp, db) = common::migrated_db().await;
-    let db = Arc::new(db);
-    seed(&db).await;
-    let orch = orchestrator(&temp, db.clone());
-    let summary_uri = "cairn://p/csl/1/1/worker/summary";
-    let issue_uri = "cairn://p/csl/1";
-    common::change_resource(
-        &orch,
-        write_to(summary_uri, "create", json!({"result": "findings"})),
-    )
-    .await;
-
-    let refused = common::change_resource_as_run(
-        &orch,
-        write_to(issue_uri, "patch", json!({"status": "done"})),
-        Some("run-worker"),
-    )
-    .await;
-    assert!(refused.contains("may confirm"), "{refused}");
-    assert!(refused.contains(summary_uri), "names the report: {refused}");
-    let status =
-        common::scalar_text_by_id(&db, "SELECT status FROM issues WHERE id = ?1", "i-1").await;
-    assert_ne!(status.as_deref(), Some("done"));
-
-    // Resolving done confirms the report, so the gate owner must have read it.
-    let unread = common::change_resource_as_run(
-        &orch,
-        write_to(issue_uri, "patch", json!({"status": "done"})),
-        Some("run-lead"),
-    )
-    .await;
-    assert!(
-        unread.contains("you have not read it") && unread.contains("Read the report"),
-        "{unread}"
-    );
-    let status =
-        common::scalar_text_by_id(&db, "SELECT status FROM issues WHERE id = ?1", "i-1").await;
-    assert_ne!(status.as_deref(), Some("done"));
-
-    common::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
-    let confirmed = common::change_resource_as_run(
-        &orch,
-        write_to(issue_uri, "patch", json!({"status": "done"})),
-        Some("run-lead"),
-    )
-    .await;
-    assert!(confirmed.contains("Confirmed report"), "{confirmed}");
-    assert!(confirmed.contains(summary_uri), "{confirmed}");
-    let (status, via, uri) = resolution_after_drain(&db).await;
-    assert_eq!(status, "done");
-    assert_eq!(via.as_deref(), Some("confirmation"));
-    assert_eq!(uri.as_deref(), Some(summary_uri));
 }
 
 /// An artifact read tells the node's declared output, a declared context
@@ -341,257 +232,4 @@ async fn artifact_reads_tell_declared_names_from_unknown_ones() {
 
     let reread = common::read_resource(&orch, "cairn://p/csl/1/1/worker/zzz").await;
     assert!(reread.contains("borrowed-shape-proof"), "{reread}");
-}
-
-/// Whether execution `exec-1` still holds a run-queue seat: the queue keeps
-/// only executions `live_execution_sql!` admits, which a resolved issue's are
-/// not.
-async fn execution_is_live(db: &LocalDb) -> bool {
-    common::query_i64(
-        db,
-        concat!(
-            "SELECT COUNT(*) FROM executions e WHERE e.id = 'exec-1' AND ",
-            cairn_db::live_execution_sql!()
-        ),
-    )
-    .await
-    .unwrap()
-        > 0
-}
-
-async fn issue_status(db: &LocalDb) -> String {
-    common::scalar_text_by_id(db, "SELECT status FROM issues WHERE id = ?1", "i-1")
-        .await
-        .unwrap()
-}
-
-/// Under `auto` the handoff is the confirmation: writing the report resolves
-/// the issue done with no review, records it, and frees the queue seat.
-#[tokio::test]
-async fn an_auto_report_resolves_its_issue_done_at_handoff_and_leaves_the_queue() {
-    let (temp, db) = common::migrated_db().await;
-    let db = Arc::new(db);
-    seed_with(&db, "auto").await;
-    let orch = orchestrator(&temp, db.clone());
-    assert!(execution_is_live(&db).await);
-
-    let summary_uri = "cairn://p/csl/1/1/worker/summary";
-    common::change_resource(
-        &orch,
-        write_to(summary_uri, "create", json!({"result": "measured"})),
-    )
-    .await;
-
-    let (status, via, uri) = resolution_after_drain(&db).await;
-    assert_eq!(status, "done");
-    assert_eq!(via.as_deref(), Some("handoff"));
-    assert_eq!(uri.as_deref(), Some(summary_uri));
-    assert!(
-        !execution_is_live(&db).await,
-        "a done issue gives up its seat"
-    );
-}
-
-/// A report confirmed while another branch of its execution is still running
-/// keeps its intent, and resolves when that branch finishes last, even though
-/// no job's status moves in the sweep that completes the execution.
-#[tokio::test]
-async fn a_report_confirmed_first_resolves_when_a_non_job_branch_finishes_last() {
-    let (temp, db) = common::migrated_db().await;
-    let db = Arc::new(db);
-    seed(&db).await;
-    db.execute(
-        "INSERT INTO action_runs (id, execution_id, recipe_node_id, action_config_id, issue_id, project_id, status, created_at)
-         VALUES ('other-branch', 'exec-1', 'side-1', 'builtin:noop', 'i-1', 'p-1', 'running', 1)",
-        (),
-    )
-    .await
-    .unwrap();
-    let orch = orchestrator(&temp, db.clone());
-    let summary_uri = "cairn://p/csl/1/1/worker/summary";
-    common::change_resource(
-        &orch,
-        write_to(summary_uri, "create", json!({"result": "findings"})),
-    )
-    .await;
-    // The lead reads the report it confirms.
-    common::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
-    common::change_resource_as_run(
-        &orch,
-        write_to(summary_uri, "patch", json!({"confirmed": true})),
-        Some("run-lead"),
-    )
-    .await;
-    assert_eq!(job_status(&db).await, "complete");
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert_eq!(
-        issue_status(&db).await,
-        "active",
-        "the other branch is still running"
-    );
-
-    db.execute(
-        "UPDATE action_runs SET status = 'complete' WHERE id = 'other-branch'",
-        (),
-    )
-    .await
-    .unwrap();
-    cairn_core::internal::execution::advancement::recompute_execution_jobs(&orch, "exec-1")
-        .unwrap();
-
-    let (status, via, uri) = resolution_after_drain(&db).await;
-    assert_eq!(status, "done");
-    assert_eq!(via.as_deref(), Some("confirmation"));
-    assert_eq!(uri.as_deref(), Some(summary_uri));
-}
-
-/// The gate sweep's drain resolves an intent no sweep hook saw (a host that
-/// stopped between the confirmation and the drain), and resolves nothing that
-/// carries no intent: an issue already finished with a confirmed report before
-/// `done` existed stays as it is.
-#[tokio::test]
-async fn the_drain_resolves_recorded_intent_and_never_backfills() {
-    let (temp, db) = common::migrated_db().await;
-    let db = Arc::new(db);
-    seed(&db).await;
-    let orch = orchestrator(&temp, db.clone());
-    common::change_resource(
-        &orch,
-        write_to(
-            "cairn://p/csl/1/1/worker/summary",
-            "create",
-            json!({"result": "old findings"}),
-        ),
-    )
-    .await;
-    // The shape an issue finished before this change has: its report
-    // confirmed, its work complete, and no recorded intent.
-    db.execute_script(
-        "UPDATE artifacts SET confirmed = 1 WHERE job_id = 'job-worker' AND output_name = 'summary';
-         UPDATE jobs SET status = 'complete' WHERE id = 'job-worker';
-         UPDATE executions SET status = 'complete', completed_at = 2 WHERE id = 'exec-1';
-         UPDATE issues SET status = 'complete' WHERE id = 'i-1';",
-    )
-    .await
-    .unwrap();
-    cairn_core::internal::execution::report_resolution::drain_all(&orch).await;
-    assert_eq!(issue_status(&db).await, "complete", "no backfill");
-
-    db.execute(
-        "UPDATE executions
-            SET report_resolution_artifact_id = (SELECT id FROM artifacts WHERE job_id = 'job-worker' AND output_name = 'summary'),
-                report_resolution_via = 'confirmation', report_resolution_at = 3
-          WHERE id = 'exec-1'",
-        (),
-    )
-    .await
-    .unwrap();
-    cairn_core::internal::execution::report_resolution::drain_all(&orch).await;
-    let (status, via, _) = resolution_after_drain(&db).await;
-    assert_eq!(status, "done");
-    assert_eq!(via.as_deref(), Some("confirmation"));
-}
-
-/// A deferred report is not confirmed, so its issue holds: nothing resolves
-/// and the execution keeps its seat.
-#[tokio::test]
-async fn a_deferred_report_holds_its_issue() {
-    let (temp, db) = common::migrated_db().await;
-    let db = Arc::new(db);
-    seed(&db).await;
-    let orch = orchestrator(&temp, db.clone());
-    let summary_uri = "cairn://p/csl/1/1/worker/summary";
-    common::change_resource(
-        &orch,
-        write_to(summary_uri, "create", json!({"result": "draft"})),
-    )
-    .await;
-    common::change_resource_as_run(
-        &orch,
-        write_to(
-            summary_uri,
-            "patch",
-            json!({"defer": {"until": [{"fact": "clock", "notBefore": "2099-01-01T00:00:00Z"}]}}),
-        ),
-        Some("run-lead"),
-    )
-    .await;
-    cairn_core::internal::execution::report_resolution::drain_all(&orch).await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert_eq!(job_status(&db).await, "blocked");
-    assert_ne!(issue_status(&db).await, "done");
-    assert!(execution_is_live(&db).await);
-}
-
-/// The queue tells the truth about a report: with one seat, the report's
-/// execution holds it while its report waits on review, and the entry below it
-/// is queued. Confirming the report resolves the issue done, the entry leaves,
-/// and the next one takes the seat.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_report_waits_on_review_in_its_seat_and_done_hands_the_seat_on() {
-    use cairn_core::internal::execution::queue::settle;
-
-    let (temp, db) = common::migrated_db().await;
-    let db = Arc::new(db);
-    seed(&db).await;
-    db.execute_script(
-        "INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at)
-           VALUES ('i-2','p-1',2,'Next','active','none',1,1);
-         INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
-           VALUES ('exec-2','recipe-1','i-2','p-1','running',2,1);
-         INSERT INTO jobs (id, execution_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at)
-           VALUES ('job-next','exec-2','i-2','p-1','pending','next','next',2,2);
-         INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
-           VALUES ('t-next','s-next','job-next',1,'complete','initial',2,2);
-         UPDATE jobs SET current_turn_id = 't-next' WHERE id = 'job-next';",
-    )
-    .await
-    .unwrap();
-    let orch = orchestrator(&temp, db.clone());
-    orch.update_settings(cairn_core::models::UpdateSettings {
-        max_concurrent_executions: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
-
-    let summary_uri = "cairn://p/csl/1/1/worker/summary";
-    common::change_resource(
-        &orch,
-        write_to(summary_uri, "create", json!({"result": "findings"})),
-    )
-    .await;
-    let before = settle(&orch).await.unwrap();
-    assert!(before.runs("exec-1"), "the report holds the one seat");
-    assert!(!before.runs("exec-2"));
-    let view = cairn_resources::queue::view(&orch).await.unwrap();
-    let report = view
-        .items
-        .iter()
-        .find(|row| row.item.execution_id == "exec-1")
-        .expect("the report's entry");
-    assert!(
-        report.state.starts_with("waiting on ") && report.state.ends_with(" 1/1"),
-        "a report awaiting confirmation reads as waiting in its seat, never running: {}",
-        report.state
-    );
-
-    // The lead reads the report it confirms.
-
-    common::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
-
-    common::change_resource_as_run(
-        &orch,
-        write_to(summary_uri, "patch", json!({"confirmed": true})),
-        Some("run-lead"),
-    )
-    .await;
-    let (status, _, _) = resolution_after_drain(&db).await;
-    assert_eq!(status, "done");
-
-    let after = settle(&orch).await.unwrap();
-    assert!(
-        after.item("exec-1").is_none(),
-        "a done issue's execution leaves the queue"
-    );
-    assert!(after.runs("exec-2"), "the next entry takes the freed seat");
 }

@@ -22,10 +22,7 @@ pub struct CallbackRequest {
     pub tool: String,
     /// Tool-specific payload.
     pub payload: serde_json::Value,
-    /// Provider tool-call correlation assertion (MCP `claudecode/toolUseId` or
-    /// `callId`, or an explicit native ID). Paired only with the authenticated
-    /// run; never provenance or authority to select a run. Independently resolved
-    /// transcript identity takes precedence. Absent for callers without an ID.
+    /// Tool use ID from MCP protocol - tracks parent for batch_tasks children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_use_id: Option<String>,
     /// Codex's thread id (CAIRN-2549). Set by `cairn-cmd` from the `tools/call`
@@ -445,7 +442,6 @@ mod tests {
             Some(CredentialRef::new("desktop_operator_credential").unwrap()),
             VerificationStrength::new("local_shared_secret").unwrap(),
             1,
-            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(

@@ -92,7 +92,7 @@ impl log::Log for Stderr {
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
-    cairn_checkenv::install_checkout_identity(env!("CARGO_MANIFEST_DIR"));
+    cairn_build_id::install();
     let level = match std::env::var("CLONE_LOG").as_deref() {
         Ok("debug") => log::LevelFilter::Debug,
         Ok("warn") => log::LevelFilter::Warn,
@@ -223,15 +223,11 @@ fn cutoff() -> i64 {
 /// order, whether or not they are packed yet.
 async fn pass_order(db: &LocalDb, limit: i64) -> Res<Vec<String>> {
     db.query_all(
-        concat!(
-            "SELECT DISTINCT i.completed_at, j.execution_id
+        "SELECT DISTINCT i.completed_at, j.execution_id
          FROM issues i JOIN jobs j ON j.issue_id = i.id
-         WHERE i.status IN (",
-            cairn_db::resolved_issue_statuses_sql!(),
-            ") AND i.completed_at IS NOT NULL
+         WHERE i.status IN ('merged', 'closed') AND i.completed_at IS NOT NULL
            AND i.completed_at < ?1 AND j.execution_id IS NOT NULL
-         ORDER BY i.completed_at, j.execution_id LIMIT ?2"
-        ),
+         ORDER BY i.completed_at, j.execution_id LIMIT ?2",
         (cutoff(), limit),
         |row| row.text(1),
     )
@@ -272,7 +268,7 @@ fn canonical(value: Json) -> Json {
 /// One job read as the app and the resources read it: its `chat/raw` JSON, and
 /// its app tail window as canonical JSON (or the error it read as).
 struct JobViews {
-    raw: Result<String, String>,
+    raw: String,
     tail: Result<Json, String>,
 }
 
@@ -297,7 +293,7 @@ fn tail_hash(tail: &Result<Json, String>) -> String {
 /// window.
 async fn job_hashes(db: &LocalDb, job: &str) -> Json {
     let views = job_views(db, job).await;
-    json!({ "raw": views.raw.as_ref().map(|raw| sha(raw.as_bytes())).unwrap_or_else(|error| format!("error: {error}")), "tail": tail_hash(&views.tail) })
+    json!({ "raw": sha(views.raw.as_bytes()), "tail": tail_hash(&views.tail) })
 }
 
 /// Where two app windows differ, by structure only: counts, the first
@@ -564,7 +560,7 @@ async fn identity(path: &str, archive: &str, n: &str) -> Res<Json> {
             } else if hot.raw != packed.raw {
                 differing.push(json!({
                     "execution": execution, "job": job, "view": "raw",
-                    "bytes": [hot.raw.as_ref().map(String::len), packed.raw.as_ref().map(String::len)],
+                    "bytes": [hot.raw.len(), packed.raw.len()],
                 }));
             }
             if hot.tail != again.tail {

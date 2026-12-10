@@ -73,14 +73,6 @@ pub struct Thread {
     pub last_child_activity_at: Option<i64>,
     #[serde(default)]
     pub active_child_count: i64,
-    /// The top-level thread this one is a child of (tenet 1510), or `None` for
-    /// a top-level thread. A child's address is `{parent}/{name}`.
-    #[serde(default)]
-    pub parent_thread_id: Option<String>,
-    /// The parent's current name, read with the row so a child renders its
-    /// own address without a second lookup.
-    #[serde(default)]
-    pub parent_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,10 +94,6 @@ pub struct CreateThread {
     pub definition: Option<String>,
     pub migrated_from_number: Option<i64>,
     pub model: Option<crate::ModelSelection>,
-    /// The top-level thread to create this one beneath, as a child thread
-    /// (tenet 1510). `None` creates a top-level thread.
-    #[serde(default)]
-    pub parent_thread_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

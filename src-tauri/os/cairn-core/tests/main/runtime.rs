@@ -65,7 +65,7 @@ async fn search_outbox_feeds_tantivy_index() {
         INSERT INTO comments(id, issue_id, content, source, created_at)
          VALUES ('comment-1', 'issue-1', 'needle comment', 'user', 3);
         INSERT INTO messages(id, channel_type, channel_id, sender_name, content, created_at)
-         VALUES ('message-1', 'issue', 'PROJ/1', 'tester', 'needle message', 4);
+         VALUES ('message-1', 'issue', 'issue-1', 'tester', 'needle message', 4);
         ",
     )
     .await

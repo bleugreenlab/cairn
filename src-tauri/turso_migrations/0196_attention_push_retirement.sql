@@ -80,18 +80,12 @@ ALTER TABLE attention_pushes ADD COLUMN retirement_reason TEXT
 -- `boundary` is deliberately absent from the key. It would sit between the seek
 -- column and the ordering column and push `list_pending` back onto a sorter,
 -- whereas as a residual filter it costs a comparison over a per-recipient set
--- that retirement now keeps small. (recipient, created_at, id) matched the
--- drain's `ORDER BY created_at ASC, id ASC` exactly, so neither drain sorted.
+-- that retirement now keeps small. (recipient, created_at, id) matches the
+-- drain's `ORDER BY created_at ASC, id ASC` exactly, so neither drain sorts.
 --
--- That no longer holds: the drain order now leads with a steer priority
--- (cairn/7082) no index can supply, so both drains sort their recipient's
--- active pending set, and the planner seeks either this index or
--- idx_attention_pushes_supersede below (both lead with the recipient and hold
--- only active pending rows). What still matters is that the drain never walks
--- retired or delivered history; cairn-attention's
--- push::tests::pending_drains_seek_only_the_live_backlog asserts that for the
--- exact production queries, because Turso keeps no table statistics and a plan
--- is the only evidence an index is load-bearing.
+-- `storage::migrations::migration_0196_retirement_defines_the_pending_population`
+-- asserts the plan for the exact production queries, because Turso keeps no
+-- table statistics and a plan is the only evidence an index is load-bearing.
 DROP INDEX IF EXISTS idx_attention_pushes_pending;
 CREATE INDEX IF NOT EXISTS idx_attention_pushes_pending
   ON attention_pushes (recipient, created_at, id)

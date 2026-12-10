@@ -79,7 +79,6 @@ async fn branch_fixture_with(
     ))
     .await
     .unwrap();
-    crate::projects::library_trust::trust_for_test(&db, "p").await;
 
     let config_dir = root.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
@@ -91,7 +90,6 @@ async fn branch_fixture_with(
         config_dir,
         crate::resource_support::testing::port(),
     )
-    .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())
     .build();
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
@@ -330,305 +328,69 @@ async fn identical_filings_racing_each_other_get_one_request() {
     assert!(!again.joined, "a settled request is never joined");
     assert_ne!(again.id, id);
 }
-/// A request on a builder's own head, filed while its branch is behind its
-/// base, judges that branch carried onto its base: acceptance pins nothing,
-/// the driver's one capture carries the branch, and the row records the
-/// carried commit, its tree and the capture. A re-drive after a restart judges
-/// that carried commit, without preparing again, even once the head moved on.
+/// A request on its own head is about the head it was filed at, captured as
+/// that exact commit. With S open for an earlier head, filing S at the current
+/// head is a request of its own. Once the head moves on after filing, the
+/// request still judges the commit it was filed at, on its first drive and on
+/// a re-drive after a restart alike.
 #[tokio::test]
-async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
-    let Some(bin) = crate::jj::testing::jj_bin() else {
-        return;
-    };
-    let fixture = behind_base_fixture(&bin).await;
-    let orch = &fixture.orch;
-
-    let (revision, coordinate) = accepted_revision(orch, SUBJECT_JOB, None).await.unwrap();
-    assert!(
-        matches!(revision, ManualCheckRevision::OwnHead),
-        "an own managed head is not a snapshot: {revision:?}"
-    );
-    assert_eq!(coordinate, Coordinate::FiledAt(fixture.agent.clone()));
-    let clause = pending_carry(orch, SUBJECT_JOB, &revision).await;
-    assert_eq!(
-        clause.as_deref(),
-        Some(
-            "its branch `agent/proj-7-builder-0` is 1 commit behind `main`, so the check judges \
-             it carried onto `main` and the branch head will move"
-        ),
-        "the filing reply says the head will move"
-    );
-    let accepted = accept(&orch.db.local, &spec("unit", None), "unit", &coordinate)
-        .await
-        .unwrap();
-    assert_eq!(row(orch, &accepted.id).await.commit_sha, None);
-
-    // The driver's one capture.
-    let contract = super::super::manual::resolve_manual_check_contract_snapshot(
-        orch,
-        SUBJECT_JOB,
-        "unit",
-        revision,
-        None,
-        Some(accepted.number),
-        RequestedSelection::Related,
-    )
-    .await
-    .unwrap();
-    let capture = contract.capture.clone().expect("a managed capture");
-    assert_eq!(capture.authority, "managed");
-    assert!(capture.advanced, "the branch was behind its base");
-    assert_eq!(capture.head_before.as_deref(), Some(fixture.agent.as_str()));
-    assert_eq!(capture.base_commit.as_deref(), Some(fixture.main.as_str()));
-    let carried = capture.head_after.clone();
-    assert_ne!(carried, fixture.agent);
-    assert_eq!(contract.context.commit_sha, carried);
-    assert_eq!(
-        fixture.tips().await,
-        vec![fixture.main.clone(), carried.clone()],
-        "the branch was carried onto its base, and nothing else moved"
-    );
-    assert_eq!(
-        carry_notes(orch).await.len(),
-        1,
-        "an owner's own request leaves only the one carry note"
-    );
-
-    super::super::manual::record_request_resolution(&orch.db.local, &accepted.id, &contract)
-        .await
-        .unwrap();
-    let pinned = row(orch, &accepted.id).await;
-    assert_eq!(pinned.commit_sha.as_deref(), Some(carried.as_str()));
-    let tree = orch
-        .db
-        .local
-        .query_opt_text(
-            "SELECT tree_hash FROM check_requests WHERE id=?1",
-            (accepted.id.clone(),),
-        )
-        .await
-        .unwrap();
-    assert_eq!(tree.as_deref(), Some(contract.context.tree_hash.as_str()));
-    assert_eq!(
-        super::super::manual::recorded_request_capture(&orch.db.local, "p", &accepted.id).await,
-        Some(capture)
-    );
-
-    // The head moves on after the capture.
-    let moved = std::process::Command::new(&bin)
-        .args(["--ignore-working-copy", "bookmark", "set", AGENT_BRANCH])
-        .args(["-r", fixture.main.as_str(), "--allow-backwards", "-R"])
-        .arg(&fixture.store)
-        .env("JJ_CONFIG", fixture.store.join("no-such-config.toml"))
-        .output()
-        .unwrap();
-    assert!(moved.status.success(), "{moved:?}");
-    let head_now = crate::execution::cache::resolve_job_logical_head(orch, SUBJECT_JOB)
-        .await
-        .unwrap();
-    assert_ne!(head_now, carried, "the job's head moved on");
-
-    match revision_for_redrive(orch, &pinned, SUBJECT_JOB)
-        .await
-        .unwrap()
-    {
-        ManualCheckRevision::Captured(captured) => {
-            assert_eq!(
-                captured.commit_id, carried,
-                "a re-drive judges the carried head"
-            );
-            assert!(captured.prepared.is_none(), "a re-drive prepares nothing");
-        }
-        other => panic!("a re-drive did not judge the recorded commit: {other:?}"),
-    }
-}
-/// The branch fixture with one commit on `main` the agent branch lacks, which
-/// also declares the `unit` suite: a branch behind its base.
-async fn behind_base_fixture(bin: &str) -> BranchFixture {
-    use crate::jj::testing::git;
-    branch_fixture_with(
-        bin,
-        |repo| {
-            std::fs::create_dir_all(repo.join(".cairn")).unwrap();
-            std::fs::write(
-                repo.join(".cairn/config.yaml"),
-                "checks:\n  unit:\n    command: echo ok\n    when: review\n",
-            )
-            .unwrap();
-            git(repo, &["add", "."]);
-            git(repo, &["commit", "-q", "-m", "declare unit on the base"]);
-        },
-        "",
-    )
-    .await
-}
-
-/// Every carry note the branch owner has been sent, by content.
-async fn carry_notes(orch: &Orchestrator) -> Vec<String> {
-    orch.db
-        .local
-        .query_all(
-            "SELECT content FROM messages WHERE content LIKE '[Base branch update]%'",
-            (),
-            |row| row.text(0),
-        )
-        .await
-        .unwrap()
-}
-
-/// A request by one principal on another node's branch, behind its base,
-/// carries that branch. Its owner gets one passive note naming the request,
-/// its suite and filer, and the heads before and after; the filing reply says
-/// the head will move, and the requester's settle notice names the carry. A
-/// re-drive judges the carried commit and tells the owner nothing more.
-#[tokio::test]
-async fn a_request_on_another_nodes_branch_tells_its_owner_and_its_requester() {
-    let Some(bin) = crate::jj::testing::jj_bin() else {
-        return;
-    };
-    let fixture = behind_base_fixture(&bin).await;
-    let orch = &fixture.orch;
-    const REQUESTER: &str = "cairn://p/proj/thread-x";
-
-    let (revision, coordinate) = accepted_revision(orch, SUBJECT_JOB, Some(NODE_URI))
-        .await
-        .unwrap();
-    assert!(
-        matches!(revision, ManualCheckRevision::Managed(_)),
-        "{revision:?}"
-    );
-    let clause = pending_carry(orch, SUBJECT_JOB, &revision)
-        .await
-        .expect("a branch behind its base will move");
-    assert!(clause.contains("1 commit behind `main`"), "{clause}");
-    assert!(clause.contains("the branch head will move"), "{clause}");
-
-    let mut filing = spec("unit", Some(NODE_URI));
-    filing.requester_ref = REQUESTER.into();
-    filing.requester_job_id = None;
-    let accepted = accept(&orch.db.local, &filing, "unit", &coordinate)
-        .await
-        .unwrap();
-    let uri = request_uri("proj", accepted.number);
-    let contract = super::super::manual::resolve_manual_check_contract_snapshot(
-        orch,
-        SUBJECT_JOB,
-        "unit",
-        revision,
-        None,
-        Some(accepted.number),
-        RequestedSelection::Related,
-    )
-    .await
-    .unwrap();
-    let capture = contract.capture.clone().expect("a managed capture");
-    assert!(capture.advanced);
-    let (before, after) = (fixture.agent.clone(), capture.head_after.clone());
-    super::super::manual::record_request_resolution(&orch.db.local, &accepted.id, &contract)
-        .await
-        .unwrap();
-
-    let notes = carry_notes(orch).await;
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    for named in [
-        uri.as_str(),
-        "`unit`",
-        REQUESTER,
-        &before[..12],
-        &after[..12],
-    ] {
-        assert!(
-            notes[0].contains(named),
-            "the note lacks {named}: {}",
-            notes[0]
-        );
-    }
-
-    let pinned = row(orch, &accepted.id).await;
-    let notice = super::delivery::settled_notice(
-        &orch.db.local,
-        &uri,
-        &pinned,
-        &CheckRequestAnswer::Failed {
-            error: "done".into(),
-        },
-    )
-    .await;
-    assert!(
-        notice.contains(&format!(
-            "head `{}` became `{}`",
-            &before[..12],
-            &after[..12]
-        )),
-        "{notice}"
-    );
-
-    let again = revision_for_redrive(orch, &pinned, SUBJECT_JOB)
-        .await
-        .unwrap();
-    let redriven = super::super::manual::resolve_manual_check_contract_snapshot(
-        orch,
-        SUBJECT_JOB,
-        "unit",
-        again,
-        None,
-        Some(accepted.number),
-        RequestedSelection::Related,
-    )
-    .await
-    .unwrap();
-    assert_eq!(redriven.context.commit_sha, after);
-    assert_eq!(
-        carry_notes(orch).await.len(),
-        1,
-        "a re-drive tells nobody again"
-    );
-}
-
-/// An own-head request on a branch that already contains its base is the
-/// managed revision too, and its capture rewrites nothing.
-#[tokio::test]
-async fn an_own_head_request_at_its_base_rewrites_nothing() {
+async fn an_own_head_request_judges_the_head_it_was_filed_at() {
+    use crate::jj::testing::{git, git_stdout};
     let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let fixture = branch_fixture(&bin).await;
     let orch = &fixture.orch;
-    let before = fixture.tips().await;
-    let (revision, coordinate) = accepted_revision(orch, SUBJECT_JOB, None).await.unwrap();
-    assert!(
-        matches!(revision, ManualCheckRevision::OwnHead),
-        "{revision:?}"
-    );
+    let accepted_commit = |revision: ManualCheckRevision| match revision {
+        ManualCheckRevision::Captured(captured) => captured.commit_id,
+        other => panic!("an own-head request was not captured at acceptance: {other:?}"),
+    };
+    let first_drive = accepted_revision(orch, SUBJECT_JOB, None).await.unwrap();
     assert_eq!(
-        pending_carry(orch, SUBJECT_JOB, &revision).await,
-        None,
-        "a branch level with its base says nothing new"
+        accepted_commit(first_drive),
+        fixture.agent,
+        "filed at head A"
     );
-    assert_eq!(coordinate, Coordinate::FiledAt(fixture.agent.clone()));
-    let job = super::super::manual::load_manual_job_row(&orch.db.local, SUBJECT_JOB)
+
+    let own = spec("unit", None);
+    let earlier = open_key(&own, "unit", &Coordinate::Commit(fixture.main.clone()));
+    let open_earlier = insert_request(
+        orch,
+        "running",
+        &format!("open_key='{earlier}',commit_sha='{}'", fixture.main),
+    )
+    .await;
+    let filed = file_check_request(orch, own).await.unwrap();
+    assert!(
+        !filed.joined,
+        "head A joined the request for an earlier head"
+    );
+    assert_ne!(filed.id, open_earlier);
+    let row = load_request(&orch.db.local, "p", &filed.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.commit_sha.as_deref(), Some(fixture.agent.as_str()));
+
+    // The head moves on to B after the request was filed.
+    git(&fixture.repo, &["checkout", "-q", AGENT_BRANCH]);
+    std::fs::write(fixture.repo.join("shared.rs"), "agent, later\n").unwrap();
+    git(&fixture.repo, &["commit", "-q", "-am", "later agent work"]);
+    let b = git_stdout(&fixture.repo, &["rev-parse", "HEAD"]);
+    git(&fixture.repo, &["checkout", "-q", "main"]);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    crate::jj::ensure_project_store(&jj, &fixture.store, &fixture.repo).unwrap();
+    let head_now = crate::execution::cache::resolve_job_logical_head(orch, SUBJECT_JOB)
         .await
         .unwrap();
-    let captured = super::super::manual::capture_manual_check_coordinate(
-        orch,
-        &job,
-        revision,
-        "unit",
-        Some(1),
-    )
-    .await
-    .unwrap();
-    assert_eq!(captured.commit, fixture.agent);
-    let capture = captured.capture.expect("a managed capture");
-    assert_eq!(capture.authority, "managed");
-    assert!(!capture.advanced);
-    assert_eq!(capture.head_before.as_deref(), Some(fixture.agent.as_str()));
+    assert_eq!(head_now, b, "the job's head moved to B");
+
+    let redrive = revision_for_redrive(orch, &row, SUBJECT_JOB).await.unwrap();
     assert_eq!(
-        fixture.tips().await,
-        before,
-        "a capture at base moved a branch"
+        accepted_commit(redrive),
+        fixture.agent,
+        "a re-drive judges head A, not B"
     );
-    assert!(carry_notes(orch).await.is_empty(), "nothing was carried");
 }
 /// A lane left running on its machine because the runner is shutting down is
 /// not an answer: the request stays open and `running`, says so, and keeps
@@ -932,7 +694,6 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
             ))
             .await
             .unwrap();
-        crate::projects::library_trust::trust_for_test(&local, "p").await;
         let runner = |search: &str| {
             let search = Arc::new(
                 crate::storage::SearchIndex::open_or_create(config_dir.join(search)).unwrap(),
@@ -943,7 +704,6 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
                 config_dir.clone(),
                 crate::resource_support::testing::port(),
             )
-            .fixture_compute_budgets()
             .jj_binary_path(bin.clone())
             .build()
         };
@@ -964,11 +724,8 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
                 "unit",
                 accepted_revision(&first, SUBJECT_JOB, Some("main"))
                     .await
-                    .unwrap()
-                    .0,
+                    .unwrap(),
                 None,
-                None,
-                RequestedSelection::Related,
             )
             .await
             .unwrap();
@@ -982,7 +739,6 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
                 &contract.configured_check,
                 &contract.placement,
                 contract.plan.resource_class,
-                contract.plan.memory_class,
                 contract.timeout_ms,
                 crate::execution::cache::InfraScopes::head_only(
                     SUBJECT_JOB,
@@ -1022,7 +778,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
                 run_context: None,
                 status_board: None,
                 on_complete: None,
-                seat: crate::fleet::seat::CheckSeat::Ordinary,
+                purpose: None,
                 publication: None,
             };
             file_check_request(
@@ -1129,9 +885,9 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
         })
         .await
         .expect("the re-driven request settles");
+        executor.await.unwrap();
         let recorded = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
         assert_eq!(recorded.state, "recorded", "{:?}", recorded.evidence);
-        executor.await.unwrap();
         assert_eq!(recorded.commit_sha, queued.commit_sha, "the same commit");
         let observation = recorded.observation_id.clone().expect("its observation");
         assert_eq!(
@@ -1450,442 +1206,4 @@ async fn a_running_request_never_resumes_its_waiter_early() {
     .await
     .is_none());
     assert_eq!(settle_wakes_told(&orch).await, 0);
-}
-
-/// Every settle notice delivered so far, by content.
-async fn settle_notices(orch: &Orchestrator) -> Vec<String> {
-    orch.db
-        .local
-        .query_all(
-            "SELECT content FROM messages WHERE content LIKE '[Check request settled]%'",
-            (),
-            |row| row.text(0),
-        )
-        .await
-        .unwrap()
-}
-
-/// A second node, `x`, a wake can reach: the subscriber that is not the
-/// requester.
-async fn seed_watching_node(orch: &Orchestrator) {
-    orch.db
-        .local
-        .execute_script(
-            "UPDATE jobs SET issue_id='i',execution_id='e',node_name='reviewer',uri_segment='reviewer' WHERE id='x';
-             INSERT INTO runs(id,project_id,job_id,issue_id,created_at,updated_at) VALUES('x-run','p','x','i',1,1);",
-        )
-        .await
-        .unwrap();
-}
-
-/// cairn/8322: a requester that files a check and ends its turn is woken with
-/// the outcome, once. Filing arms the wake; the notice carries the suite, the
-/// verdict, the test counts and the observation; replaying the settlement, or
-/// the boot pass that recovers a settlement a restart cut off, tells nothing
-/// more.
-#[tokio::test]
-async fn a_requester_that_ends_its_turn_is_woken_once_with_the_outcome() {
-    let (_root, orch) = row_fixture().await;
-    seed_waiting_node(&orch).await;
-    let filing = spec("rust-tests", None);
-    let key = open_key(&filing, "rust-tests", &Coordinate::Unresolved);
-    let id = insert_request(
-        &orch,
-        "running",
-        &format!("open_key='{key}', cadence='requested', context_json='{RECOVERY_CONTEXT}'"),
-    )
-    .await;
-    let filed = file_check_request(&orch, filing).await.unwrap();
-    assert_eq!(filed.id, id, "joined, so no driver races the test");
-    let armed = orch
-        .db
-        .local
-        .query_opt_text(
-            "SELECT created_by FROM wake_subscriptions WHERE job_id='j' AND source_ref=?1 AND one_shot=1",
-            (filed.uri.clone(),),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        armed.as_deref(),
-        Some("system"),
-        "filing armed the requester"
-    );
-
-    crate::execution::cache::attach_manual_check_observation(
-        &orch.db.local,
-        "p",
-        &id,
-        "source",
-        "evaluated-commit",
-        "evaluated-tree",
-        "input",
-        "fresh",
-    )
-    .await
-    .unwrap();
-    let open = row(&orch, &id).await;
-    let recorded = request_answer(&orch, orch.db.local.clone(), &open)
-        .await
-        .unwrap();
-    settle(&orch, &orch.db.local, &open, recorded.clone()).await;
-    let notices = settle_notices(&orch).await;
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    let notice = &notices[0];
-    for expected in [
-        "`rust-tests`",
-        "at `evaluated-co`",
-        "\u{2014} passed:",
-        "Tests: 9 passed, 0 failed, 0 skipped.",
-        "Observation: cairn://p/proj/check-observations/1.",
-        filed.uri.as_str(),
-    ] {
-        assert!(
-            notice.contains(expected),
-            "{expected} missing from {notice}"
-        );
-    }
-
-    settle(&orch, &orch.db.local, &open, recorded).await;
-    delivery::announce_cut_off_settlements(&orch).await;
-    // A restart between the settle write and its routing leaves the wake
-    // armed; the boot pass routes it, and the receipt keeps it one notice.
-    crate::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &filed.uri)
-        .await
-        .unwrap();
-    delivery::announce_cut_off_settlements(&orch).await;
-    assert_eq!(settle_notices(&orch).await.len(), 1, "told once");
-}
-
-/// A requester parked in a `waitFor` on its request when it settles is
-/// answered by the wait, so it gets no notice; another node that subscribed
-/// to the request is told once. A cancelled request says it has no verdict.
-#[tokio::test]
-async fn a_parked_requester_is_answered_by_its_wait_and_a_subscriber_by_the_notice() {
-    let (_root, orch) = row_fixture().await;
-    seed_waiting_node(&orch).await;
-    seed_watching_node(&orch).await;
-    let id = insert_request(&orch, "queued", "cadence='requested', held_count=2").await;
-    let uri = row(&orch, &id).await.uri("proj");
-    crate::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &uri)
-        .await
-        .unwrap();
-    let condition = serde_json::json!({
-        "kind": "check_requests", "uri": uri, "project_id": "p", "ids": [id],
-    })
-    .to_string();
-    orch.db
-        .local
-        .execute_script(
-            "INSERT INTO sessions(id,job_id,status,sequence,created_at,updated_at) VALUES('s','j','open',1,1,1);
-             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
-               VALUES('t','s','j-run','j',1,'yielded','initial',1,1,1);",
-        )
-        .await
-        .unwrap();
-    orch.db
-        .local
-        .execute(
-            "INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at,kind)
-             VALUES('w','j','j-run','s','t','tool',?1,'pending',1,'check_requests')",
-            (condition,),
-        )
-        .await
-        .unwrap();
-    let request = request_at(&orch, &uri).await.unwrap().unwrap();
-    assert_eq!(
-        watch_request(&orch, "x", "agent", &request).await.unwrap(),
-        RequestWatch::Armed
-    );
-
-    let cancelled = CheckRequestAnswer::Cancelled {
-        reason: "cancelled by operator before placement; no verdict".into(),
-    };
-    settle(
-        &orch,
-        &orch.db.local,
-        &row(&orch, &id).await,
-        cancelled.clone(),
-    )
-    .await;
-    let notices = settle_notices(&orch).await;
-    assert_eq!(notices.len(), 1, "the subscriber alone: {notices:?}");
-    assert!(
-        notices[0].contains("cancelled, no verdict"),
-        "{}",
-        notices[0]
-    );
-    assert!(
-        notices[0].contains("No machine took it: 2 refusals"),
-        "{}",
-        notices[0]
-    );
-    let requester_wakes = orch
-        .db
-        .local
-        .query_one(
-            "SELECT COUNT(*) FROM wake_subscriptions WHERE job_id='j' AND source_ref=?1",
-            (uri.clone(),),
-            |row| row.i64(0),
-        )
-        .await
-        .unwrap();
-    assert_eq!(requester_wakes, 0, "the wait took the requester's wake");
-    settle(&orch, &orch.db.local, &row(&orch, &id).await, cancelled).await;
-    assert_eq!(settle_notices(&orch).await.len(), 1, "and only once");
-}
-
-/// Subscribing to a request that has already settled fires at once, and an
-/// address that names no request is refused, naming it.
-#[tokio::test]
-async fn a_subscription_to_a_settled_request_fires_at_once() {
-    let (_root, orch) = row_fixture().await;
-    seed_waiting_node(&orch).await;
-    seed_watching_node(&orch).await;
-    let id = insert_request(
-        &orch,
-        "failed",
-        r#"outcome_json='{"state":"failed","error":"runner refused"}',evidence='runner refused'"#,
-    )
-    .await;
-    let uri = row(&orch, &id).await.uri("proj");
-    let request = request_at(&orch, &uri).await.unwrap().unwrap();
-    assert_eq!(
-        watch_request(&orch, "x", "agent", &request).await.unwrap(),
-        RequestWatch::AlreadySettled
-    );
-    let notices = settle_notices(&orch).await;
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert!(
-        notices[0].contains("no verdict: failed without a verdict: runner refused"),
-        "{}",
-        notices[0]
-    );
-
-    let missing = request_at(&orch, "cairn://p/proj/check-requests/999")
-        .await
-        .err()
-        .expect("no such request");
-    assert!(
-        missing.contains("no check request 999 in proj"),
-        "{missing}"
-    );
-    assert!(request_at(&orch, "cairn://p/proj/7/1/builder/checks")
-        .await
-        .unwrap()
-        .is_none());
-}
-
-/// A requester that ends while its request is still open (its issue merges,
-/// or it is stopped) is told nothing, and no settle wake outlives it: the
-/// resolution and the stop take it back after cancelling the request.
-#[tokio::test]
-async fn an_ending_requester_leaves_no_settle_wake_behind() {
-    use crate::transitions::Resolution;
-    let (_root, orch) = row_fixture().await;
-    seed_waiting_node(&orch).await;
-    let armed = |uri: String| {
-        let orch = orch.clone();
-        async move {
-            orch.db
-                .local
-                .query_one(
-                    "SELECT COUNT(*) FROM wake_subscriptions WHERE job_id='j' AND source_ref=?1",
-                    (uri,),
-                    |row| row.i64(0),
-                )
-                .await
-                .unwrap()
-        }
-    };
-
-    let merged = insert_request(&orch, "queued", "cadence='requested'").await;
-    let merged_uri = row(&orch, &merged).await.uri("proj");
-    crate::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &merged_uri)
-        .await
-        .unwrap();
-    orch.db
-        .local
-        .execute("UPDATE issues SET status='merged' WHERE id='i'", ())
-        .await
-        .unwrap();
-    settle_requests_for_resolution(&orch, &orch.db.local, &["j".into()], Resolution::Merged)
-        .await
-        .unwrap();
-    assert_eq!(row(&orch, &merged).await.state, "cancelled");
-    assert_eq!(armed(merged_uri).await, 0, "the merge took the wake back");
-
-    let stopped = insert_request(&orch, "queued", "cadence='requested'").await;
-    let stopped_uri = row(&orch, &stopped).await.uri("proj");
-    crate::orchestrator::wakes::hand_settle_wake_to(&orch, "j", &stopped_uri)
-        .await
-        .unwrap();
-    cancel_requests_of_stopped_job(&orch, "j").await;
-    assert_eq!(row(&orch, &stopped).await.state, "cancelled");
-    assert_eq!(armed(stopped_uri).await, 0, "the stop took the wake back");
-    assert!(settle_notices(&orch).await.is_empty(), "nothing was told");
-}
-
-/// What is already recorded for the requested suite at the exact commit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Recorded {
-    /// A complete code red from a turn-end lane's filtered selection.
-    Red,
-    /// The same red, with the request filed `retry:true`.
-    RedWithRetry,
-    /// An infrastructure stop: not a verdict.
-    InfrastructureStop,
-}
-
-/// A request for a suite and exact commit whose newest complete verdict is a
-/// code red is answered with that observation, whatever selection it ran, and
-/// nothing is placed. `retry:true` runs the suite afresh, and a recorded
-/// infrastructure stop is no verdict, so it runs too.
-#[test]
-#[serial_test::serial(jj)]
-fn a_recorded_red_at_the_exact_commit_answers_a_request_unless_retried_or_infrastructure() {
-    for recorded in [
-        Recorded::Red,
-        Recorded::RedWithRetry,
-        Recorded::InfrastructureStop,
-    ] {
-        request_against_recorded(recorded);
-    }
-}
-
-fn request_against_recorded(recorded: Recorded) {
-    use crate::execution::checks::write_check_stack_headroom::commit;
-    use crate::jj::tests::{init_project, jj_bin};
-    use cairn_common::executor_protocol::ExecutorMessage;
-    let Some(bin) = jj_bin() else {
-        return;
-    };
-    let home = tempfile::tempdir().unwrap();
-    let project = tempfile::tempdir().unwrap();
-    let repo = project.path().to_path_buf();
-    init_project(&repo);
-    let head = commit(
-        &repo,
-        &[(
-            ".cairn/config.yaml",
-            "checks:\n  unit:\n    command: echo ok\n    when: review\n",
-        )],
-        "declare unit",
-    );
-    crate::stack_headroom::within_budget("check request against the record", move || async move {
-        let config_dir = home.path().to_path_buf();
-        let local = Arc::new(
-            crate::storage::LocalDb::open_migrated_for_test(config_dir.join("checks.db"))
-                .await
-                .unwrap(),
-        );
-        let failure_kind = match recorded {
-            Recorded::InfrastructureStop => "'infrastructure'",
-            Recorded::Red | Recorded::RedWithRetry => "NULL",
-        };
-        local
-            .execute_script(format!(
-                "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('ws','w',1,1);
-                 INSERT INTO projects(id,workspace_id,name,key,repo_path,default_branch,created_at,updated_at)
-                   VALUES('p','ws','P','proj','{}','main',1,1);
-                 INSERT INTO jobs(id,project_id,branch,status,created_at,updated_at)
-                   VALUES('j','p','agent/requester','running',1,1);
-                 INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
-                     environment_fingerprint,exit_code,verdict,failure_kind,complete,reusable,parser_version,
-                     result_schema_version,ran_at,duration_ms,cadence,output_tail,verdict_platform,selection)
-                   VALUES('turn-end-red','p','{head}','tree','unit','filtered-selection-key','env',1,'failed',
-                     {failure_kind},1,1,1,1,1000,10,'review','unit failed','{}','filtered');",
-                repo.to_string_lossy(),
-                crate::execution::check_identity::gating_platform(),
-            ))
-            .await
-            .unwrap();
-        crate::projects::library_trust::trust_for_test(&local, "p").await;
-        let search = Arc::new(
-            crate::storage::SearchIndex::open_or_create(config_dir.join("search")).unwrap(),
-        );
-        let orch = Orchestrator::builder(
-            Arc::new(crate::db::DbState::new(local.clone(), search)),
-            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
-            config_dir.clone(),
-            crate::resource_support::testing::port(),
-        )
-        .fixture_compute_budgets()
-        .jj_binary_path(bin.clone())
-        .build();
-        let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
-        orch.fleet.attach_announced_executor(sender);
-        let mut request = spec("unit", Some("main"));
-        request.retry = recorded == Recorded::RedWithRetry;
-        let filed = file_check_request(&orch, request).await.unwrap();
-
-        if recorded != Recorded::Red {
-            tokio::time::timeout(std::time::Duration::from_secs(120), async {
-                loop {
-                    if let Some(ExecutorMessage::Offer { .. }) = machine.recv().await {
-                        return;
-                    }
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("{recorded:?}: the request runs the suite afresh"));
-            let open = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
-            assert!(open.is_open(), "{recorded:?}: {:?}", open.evidence);
-            assert!(open.observation_id.is_none(), "{recorded:?}");
-            return;
-        }
-
-        tokio::time::timeout(std::time::Duration::from_secs(120), async {
-            loop {
-                let mut settled = subscribe_settlements();
-                let row = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
-                if !row.is_open() {
-                    return;
-                }
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_millis(500), settled.changed())
-                        .await;
-            }
-        })
-        .await
-        .expect("the request settles from the record");
-        let answered = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
-        assert_eq!(answered.state, "recorded", "{:?}", answered.evidence);
-        assert_eq!(answered.commit_sha.as_deref(), Some(head.as_str()));
-        assert_eq!(answered.observation_id.as_deref(), Some("turn-end-red"));
-        assert!(answered.request_id.is_none(), "nothing was submitted");
-        while let Ok(Some(frame)) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), machine.recv()).await
-        {
-            assert!(
-                !matches!(frame, ExecutorMessage::Offer { .. }),
-                "nothing is placed for a request the record answers"
-            );
-        }
-        let answer = request_answer(&orch, local.clone(), &answered)
-            .await
-            .unwrap();
-        let words = verdict_words(&answer);
-        assert!(
-            words.starts_with("answered from the record: unit already failed"),
-            "{words}"
-        );
-        assert!(
-            words.contains("cairn://p/proj/check-observations/"),
-            "{words}"
-        );
-        assert!(words.contains("retry:true"), "{words}");
-        assert_eq!(
-            local
-                .query_one(
-                    "SELECT COUNT(*) FROM check_result_observations WHERE check_name='unit'",
-                    (),
-                    |row| row.i64(0),
-                )
-                .await
-                .unwrap(),
-            1,
-            "no new observation"
-        );
-    });
 }

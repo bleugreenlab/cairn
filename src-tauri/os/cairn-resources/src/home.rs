@@ -33,10 +33,10 @@ pub(crate) async fn read_project_home(
     key: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> Result<String, String> {
+) -> String {
     let query = match parse_params(params, limits) {
         Ok(v) => v,
-        Err(e) => return Err(e),
+        Err(e) => return e,
     };
     let (requested_key, limit, before, json) =
         (key.to_owned(), query.limit, query.before, query.json);
@@ -51,16 +51,17 @@ pub(crate) async fn read_project_home(
     .await
     {
         Ok(v) => v,
-        Err(e) => return Err(e),
+        Err(e) => return e,
     };
     let payload = match hydrate_home_candidates(db, key, limit, candidates).await {
         Ok(v) => v,
-        Err(e) => return Err(format!("Failed to read project home: {e}")),
+        Err(e) => return format!("Failed to read project home: {e}"),
     };
     if json {
-        serde_json::to_string(&payload).map_err(|e| format!("Failed to render project home: {e}"))
+        serde_json::to_string(&payload)
+            .unwrap_or_else(|e| format!("Failed to render project home: {e}"))
     } else {
-        Ok(render(&payload))
+        render(&payload)
     }
 }
 /// One parsed `?limit=&before=&format=` request for a page of the timeline.
@@ -582,9 +583,7 @@ mod tests {
             // matching the original two statements within one read.
             let statements = db.read_statement_count();
             let checkouts = db.read_checkout_count();
-            let rendered = read_project_home(&db, "proj", &[], ReadLimits::Paged)
-                .await
-                .unwrap();
+            let rendered = read_project_home(&db, "proj", &[], ReadLimits::Paged).await;
             assert!(rendered.contains("entry 511"));
             assert_eq!(db.read_statement_count() - statements, 2);
             assert_eq!(db.read_checkout_count() - checkouts, 1);
@@ -846,9 +845,7 @@ mod tests {
                 },
             );
         }
-        let rendered = read_project_home(&db, "proj", &[], ReadLimits::Paged)
-            .await
-            .unwrap();
+        let rendered = read_project_home(&db, "proj", &[], ReadLimits::Paged).await;
         assert!(rendered.contains(&withheld_notice("home-incident")));
         assert!(!rendered.contains("the restored body"));
         assert!(!rendered.contains("second run"));

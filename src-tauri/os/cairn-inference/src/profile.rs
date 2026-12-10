@@ -391,14 +391,6 @@ pub struct Native {
     /// digests taken of it, are what they were before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<u64>,
-    /// The most bytes an oMLX server's SSD prefix cache may hold on disk
-    /// (its `ssd_cache_max_size`, GDN sidecars included), which the renderer
-    /// passes as `--paged-ssd-cache-max-size`; absent, it is
-    /// [`OMLX_DISK_CACHE_BYTES`]. Never oMLX's own `auto`, which grows to half
-    /// the free disk. Absent from a profile that does not set it, as
-    /// [`Self::context`] is.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disk_cache_bytes: Option<u64>,
 }
 
 /// A downloadable build of a serving program, pinned by its content hash.
@@ -574,30 +566,9 @@ impl Native {
                     })
                 }) =>
             {
-                Some("an omlx server's --model-dir, --base-path, --hf-cache and --paged-ssd-cache-* flags are Cairn's: it serves the pinned snapshot alone, by the served name, from a base path of the deployment's own, with an SSD cache bounded by diskCacheBytes")
+                Some("an omlx server's --model-dir, --base-path and --hf-cache are Cairn's: it serves the pinned snapshot alone, by the served name, from a base path of the deployment's own")
             }
-            (_, Server::Omlx)
-                if OMLX_RENDERED_ENV
-                    .iter()
-                    .any(|key| self.env.contains_key(*key)) =>
-            {
-                Some("an omlx server's SSD cache place and size are Cairn's: set diskCacheBytes, not OMLX_SSD_CACHE_DIR or OMLX_SSD_CACHE_MAX_SIZE")
-            }
-            _ => self
-                .context_problem()
-                .or_else(|| self.disk_cache_problem()),
-        }
-    }
-
-    /// What is wrong with [`Self::disk_cache_bytes`]: a positive bound, and
-    /// only on the server that has the cache.
-    fn disk_cache_problem(&self) -> Option<&'static str> {
-        match self.disk_cache_bytes? {
-            0 => Some("diskCacheBytes is a positive number of bytes"),
-            _ if self.server != Server::Omlx => {
-                Some("only an omlx server takes diskCacheBytes, the bound on its SSD prefix cache")
-            }
-            _ => None,
+            _ => self.context_problem(),
         }
     }
 
@@ -631,30 +602,8 @@ pub const MLX_PROGRAM: &str = "mlx_lm.server";
 pub const OMLX_PROGRAM: &str = "omlx";
 
 /// The `omlx serve` flags the renderer passes itself ([`crate::render`]).
-const OMLX_RENDERED_FLAGS: [&str; 6] = [
-    "--model-dir",
-    "--base-path",
-    "--hf-cache",
-    "--no-hf-cache",
-    "--paged-ssd-cache-dir",
-    "--paged-ssd-cache-max-size",
-];
-
-/// The `OMLX_*` variables that would move or resize the SSD cache the
-/// renderer bounds (oMLX 0.8.5 `GlobalSettings._apply_env_overrides`).
-const OMLX_RENDERED_ENV: [&str; 2] = ["OMLX_SSD_CACHE_DIR", "OMLX_SSD_CACHE_MAX_SIZE"];
-
-/// The SSD prefix cache bound an oMLX deployment gets when its profile sets
-/// no [`Native::disk_cache_bytes`]: 8 GiB. oMLX keeps the cache in
-/// `$base/cache` and evicts least recently used blocks (main KV and GDN
-/// sidecars on one budget) past this bound. Unbounded (`auto`, half the free
-/// disk) a 4B model's cache reached 103 GiB in two hours of agent traffic,
-/// about 37 KiB a prompt token; 8 GiB still holds a couple of hundred
-/// thousand tokens of recent prefixes, the shared system prompts and live
-/// conversations a prefix hit comes from, while a machine with a few
-/// deployments keeps tens of GiB, not hundreds. A profile whose model needs
-/// more (a long context on a large KV) states its own.
-pub const OMLX_DISK_CACHE_BYTES: u64 = 8 << 30;
+const OMLX_RENDERED_FLAGS: [&str; 4] =
+    ["--model-dir", "--base-path", "--hf-cache", "--no-hf-cache"];
 
 /// Whether `name` can be an oMLX model id: oMLX names a model by its folder
 /// in `--model-dir`, and the served name is also a path segment of its load
@@ -764,23 +713,6 @@ impl Server {
         matches!(self, Self::MlxLm | Self::Omlx)
     }
 
-    /// Where the server lists the models it serves, so a health check can
-    /// tell the answer is its deployment's own model
-    /// ([`cairn_common::executor_protocol::DeploymentServes`]): oMLX's
-    /// `/v1/models/status`, whose entries say whether each is `loaded`, and
-    /// vLLM's `/v1/models`, which names only what it serves (verification
-    /// asks it for the profile's served name, and vLLM refuses any other).
-    /// `None` for llama.cpp and `mlx_lm.server`, which answer a request under
-    /// whatever name it gives, so their listing says nothing about which
-    /// server answered.
-    pub fn models_path(self) -> Option<&'static str> {
-        match self {
-            Self::Omlx => Some("/v1/models/status"),
-            Self::Vllm => Some("/v1/models"),
-            Self::LlamaCpp | Self::MlxLm => None,
-        }
-    }
-
     /// The path whose answer means the deployment serves its model. oMLX
     /// answers `/v1/models` before any model is loaded, and its `/health`
     /// answers 503 until its pinned model is.
@@ -848,10 +780,7 @@ pub enum MountSource {
 pub struct HostOptions {
     #[serde(default)]
     pub ipc_host: bool,
-    /// Host networking, which every container Cairn runs needs: its server
-    /// listens on the machine's own address (`{host}`), which a container on
-    /// the runtime's bridge network does not have, so a profile without it
-    /// is refused when rendered.
+    /// Host networking; without it the deployment's API port is published.
     #[serde(default)]
     pub network_host: bool,
     /// `/dev/shm` size as the runtime takes it (`64g`).
@@ -881,18 +810,15 @@ pub struct SourcePin {
 }
 
 /// The placeholders a container's or native engine's args and env may hold,
-/// filled in when it is rendered: the address the server listens on
-/// (`{host}`, the machine's own address as the orch reaches it, see
-/// [`crate::machine::Addresses::listen_on`]), the deployment's API port, the
-/// profile's served name, the weights' repository and revision, the rank and
-/// machine count, the fast-link address of the head and of the machine
-/// itself, and where the server reads the pinned files: the Hugging Face
-/// cache (`{cache}`, the cache mount's path in a container, the machine's own
+/// filled in when it is rendered: the deployment's API port, the profile's
+/// served name, the weights' repository and revision, the rank and machine
+/// count, the fast-link address of the head and of the machine itself, and
+/// where the server reads the pinned files: the Hugging Face cache
+/// (`{cache}`, the cache mount's path in a container, the machine's own
 /// cache natively), the weights' snapshot directory in it (`{snapshot}`,
 /// which a server loading a whole repository takes), and the first weight
 /// file (`{weights}`).
 pub const PLACEHOLDERS: &[&str] = &[
-    "host",
     "port",
     "servedName",
     "model",
@@ -1637,7 +1563,6 @@ mod tests {
             args: vec!["-m".into(), "{weights}".into(), "--port".into(), "{port}".into()],
             env: BTreeMap::new(),
             context: None,
-            disk_cache_bytes: None,
         }
     }
 
@@ -1657,7 +1582,6 @@ mod tests {
             args: vec!["--model".into(), "{snapshot}".into()],
             env: BTreeMap::new(),
             context: None,
-            disk_cache_bytes: None,
         }
     }
 
@@ -1674,12 +1598,11 @@ mod tests {
                 },
             },
             program: OMLX_PROGRAM.into(),
-            args: ["serve", "--host", "{host}", "--port", "{port}", "--headless"]
+            args: ["serve", "--host", "0.0.0.0", "--port", "{port}", "--headless"]
                 .map(String::from)
                 .to_vec(),
             env: BTreeMap::new(),
             context: None,
-            disk_cache_bytes: None,
         }
     }
 

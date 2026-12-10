@@ -35,7 +35,6 @@ fn operator_act_request(act: &OperatorAct) -> CellRequest {
         publication: None,
         // Set from the batch by `operator_act_submission`.
         required_peer_features: Vec::new(),
-        fenced_spawn: false,
         command_class: CellCommandClass::classify(&frozen.command),
         placement_work_class: PlacementWorkClass::AgentSessions,
         command: frozen.command.clone(),
@@ -63,7 +62,6 @@ fn operator_act_request(act: &OperatorAct) -> CellRequest {
         verdict_platforms: Vec::new(),
         avoided_executor_ids: Vec::new(),
         project_requirements: Default::default(),
-        sealed_workspace_check: None,
         command_resource_identity: None,
         resource_reservation: Default::default(),
         learned_estimate: None,
@@ -78,25 +76,22 @@ fn operator_act_request(act: &OperatorAct) -> CellRequest {
 /// environment.
 pub(crate) const OPERATOR_ACT_INTERPRETER: &str = "/bin/bash";
 
+/// The confinement an operator act runs under: outside the path fence, but
+/// still unable to read Cairn's operator credential. The card's facts and the
+/// run's report state it from here rather than inferring it.
+pub(crate) const OPERATOR_ACT_SANDBOX: ProcessSandboxMode = ProcessSandboxMode::CredentialFloor;
+
 /// One `bash -c` item carrying the exact accepted bytes, outside the path
-/// fence, in the operator's login-shell environment, under the act's own
-/// confinement ([`OperatorAct::sandbox`]): the operator-credential floor, or
-/// no sandbox at all.
+/// fence but under the operator-credential floor, in the operator's login-shell
+/// environment.
 fn operator_act_batch(act: &OperatorAct, runner_context_id: String) -> ProcessBatch {
     let frozen = act.act();
-    let sandbox_mode = act.sandbox();
     ProcessBatch {
-        preview: None,
         files: Vec::new(),
         sequential: true,
         stop_on_error: true,
-        sandbox_mode,
-        // The executor binds a batch's envelope to the policy it applies, and
-        // the floor's evidence does not describe a spawn with no profile, so
-        // an unsandboxed act carries none. The cell request still selects a
-        // machine by the floor (`operator_act_request`).
-        containment: (sandbox_mode != ProcessSandboxMode::OperatorUnsandboxed)
-            .then(credential_floor_envelope),
+        sandbox_mode: OPERATOR_ACT_SANDBOX,
+        containment: Some(credential_floor_envelope()),
         timeout_bases: Vec::new(),
         items: vec![ProcessBatchItem {
             header: "fenced_command".into(),
@@ -124,8 +119,7 @@ fn operator_act_batch(act: &OperatorAct, runner_context_id: String) -> ProcessBa
 /// The cell request and batch an act becomes, built together so the request
 /// requires every peer feature its batch carries: placement then refuses an
 /// executor too old to run the act as accepted (in the login-shell
-/// environment, or with no sandbox) rather than letting it drop the field and
-/// run it otherwise.
+/// environment) rather than letting it drop the field and run it otherwise.
 pub(super) fn operator_act_submission(
     act: &OperatorAct,
     runner_context_id: String,
@@ -136,14 +130,6 @@ pub(super) fn operator_act_submission(
     (request, batch)
 }
 
-/// The peer features the batch an act becomes requires.
-#[cfg(test)]
-pub(crate) fn operator_act_batch_features(
-    act: &OperatorAct,
-) -> Vec<cairn_common::executor_protocol::PeerFeature> {
-    operator_act_batch(act, "context".into()).required_peer_features()
-}
-
 impl Fleet {
     /// Run the act once. Returns the cell request as placement prepared it,
     /// which a returned delta is sealed against, with the outcome.
@@ -152,7 +138,6 @@ impl Fleet {
         orch: &Orchestrator,
         act: &OperatorAct,
     ) -> (CellRequest, CellOutcome) {
-        self.register_operator_act(act);
         let runner_context_id = uuid::Uuid::new_v4().to_string();
         let output = output_guard::RelayedOutput::shared();
         self.runner_contexts.lock().unwrap().insert(
@@ -172,8 +157,6 @@ impl Fleet {
             ),
         );
         let (mut request, batch) = operator_act_submission(act, runner_context_id.clone());
-        let key = (request.request_id.clone(), request.attempt_id.clone());
-        self.note_operator_grant_record(&key, act.grant_record().clone());
         let outcome = match self.prepare_execution(orch, &mut request).await {
             Ok(prepared) => {
                 self.execute_prepared(orch, request.clone(), Some(batch), prepared)
@@ -181,85 +164,8 @@ impl Fleet {
             }
             Err(outcome) => outcome,
         };
-        self.forget_operator_grant_record(&key);
-        let outcome = self.await_operator_act_cell(&key, outcome).await;
-        self.record_ungranted_operator_outcome(&key, &outcome);
         output_guard::flush_batch_output(orch, &output, None);
         self.settle_runner_context(&runner_context_id);
         (request, outcome)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use cairn_common::executor_protocol::{PeerFeature, PolicyMode};
-    use cairn_common::requests::{FencedCommandAct, FencedCommandSandbox};
-
-    fn act(sandbox: Option<FencedCommandSandbox>) -> FencedCommandAct {
-        FencedCommandAct {
-            executor_id: "exec-1".into(),
-            device_id: "device-1".into(),
-            project_id: "project".into(),
-            branch: "agent/x".into(),
-            commit: "a".repeat(40),
-            cwd: String::new(),
-            command: "log show --last 5m".into(),
-            timeout_ms: 90_000,
-            node: "cairn://p/p/1/1/builder".into(),
-            sandbox,
-            declaration: None,
-        }
-    }
-
-    /// An act with no sandbox carries no containment envelope in its batch,
-    /// because the floor's evidence does not describe a spawn with no
-    /// profile, while its cell request still places it only where the floor
-    /// is measured refused. It needs an executor that runs the mode, keeps the
-    /// act's whole timeout, and passes both the dispatch-side and the
-    /// executor-side envelope relation.
-    #[test]
-    fn an_unsandboxed_act_is_placed_by_the_floor_but_carries_no_envelope() {
-        let unsandboxed = OperatorAct::for_test(act(Some(FencedCommandSandbox::Unsandboxed)));
-        let (request, batch) = operator_act_submission(&unsandboxed, "context".into());
-        assert_eq!(batch.sandbox_mode, ProcessSandboxMode::OperatorUnsandboxed);
-        assert_eq!(batch.containment, None);
-        let selector = request.executor.as_ref().unwrap();
-        assert_eq!(selector.containment, Some(credential_floor_envelope()));
-        assert!(request
-            .required_peer_features
-            .contains(&PeerFeature::OperatorUnsandboxed));
-        assert_eq!(
-            request.required_peer_features,
-            batch.required_peer_features()
-        );
-        assert_eq!(batch.items[0].timeout_ms, 90_000);
-        assert_eq!(request.timeout_ms, 90_000);
-        assert_eq!(batch.items[0].sandbox_mode, None);
-        assert_eq!(
-            batch.items[0].effective_sandbox_mode(batch.sandbox_mode),
-            Ok(ProcessSandboxMode::OperatorUnsandboxed)
-        );
-        // The placement selector still describes how the work runs.
-        assert!(selector
-            .containment
-            .as_ref()
-            .unwrap()
-            .matches_policy_mode(PolicyMode::of(batch.sandbox_mode))
-            .is_ok());
-
-        let floored = OperatorAct::for_test(act(None));
-        let (request, batch) = operator_act_submission(&floored, "context".into());
-        assert_eq!(batch.sandbox_mode, ProcessSandboxMode::CredentialFloor);
-        assert_eq!(batch.containment, Some(credential_floor_envelope()));
-        assert!(batch
-            .containment
-            .as_ref()
-            .unwrap()
-            .matches_policy_mode(PolicyMode::of(batch.sandbox_mode))
-            .is_ok());
-        assert!(!request
-            .required_peer_features
-            .contains(&PeerFeature::OperatorUnsandboxed));
     }
 }

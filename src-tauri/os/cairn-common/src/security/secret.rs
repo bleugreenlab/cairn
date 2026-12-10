@@ -175,12 +175,6 @@ pub enum SecretCategory {
     /// the engine requires of every request reaching it over the network.
     /// Rotating means starting the deployment afresh.
     InferenceDeploymentKey,
-    /// The secret store's recovery code while it is on the operator's screen.
-    /// It unwraps the data key of every copy of the store sealed under it, so
-    /// it is every stored secret at once. Cairn keeps it nowhere; a detection
-    /// means the code reached output while it was shown, and the remedy is
-    /// issuing a new code (which does not revoke backups taken before).
-    RecoveryCode,
 }
 
 impl SecretCategory {
@@ -198,7 +192,6 @@ impl SecretCategory {
             Self::AccountToken => "account-token",
             Self::IngressEndpointSecret => "ingress-endpoint-secret",
             Self::InferenceDeploymentKey => "inference-deployment-key",
-            Self::RecoveryCode => "recovery-code",
         }
     }
 }
@@ -369,49 +362,6 @@ impl SecretMaterial {
         );
 
         DerivedForms { forms }
-    }
-}
-
-/// A credential the broker resolved and registered.
-///
-/// Lives here, beside [`SecretMaterial`], so crates below `cairn-core` (the
-/// provider credential and model crates) can receive a brokered value; only
-/// the broker produces one.
-///
-/// Deliberately missing: `Debug`, `Display`, `Serialize`, `Deserialize`,
-/// `Clone`, and `PartialEq`. There is exactly one way to reach the bytes,
-/// [`Self::expose`], so every place plaintext leaves the broker is a named,
-/// greppable call rather than an incidental `{:?}` or `to_string`.
-pub struct BrokeredSecret {
-    value: Zeroizing<String>,
-    id: SecretId,
-}
-
-impl BrokeredSecret {
-    /// Wrap a value already registered with the scrubbing registry under `id`.
-    ///
-    /// The broker's constructor. A structural test keeps every call inside
-    /// `cairn-core`'s `security/broker.rs`, because a carrier made anywhere
-    /// else would look brokered without having been registered.
-    pub fn registered(value: String, id: SecretId) -> Self {
-        Self {
-            value: Zeroizing::new(value),
-            id,
-        }
-    }
-
-    /// The credential's plaintext, for injection into a transport.
-    ///
-    /// The deliberate exposure. The returned borrow belongs in an HTTP header,
-    /// a child process environment, or a request body, never in a log line, a
-    /// serializer, a database row, or anything a model observes.
-    pub fn expose(&self) -> &str {
-        &self.value
-    }
-
-    /// Non-secret identity, safe in logs and detection reports.
-    pub fn id(&self) -> &SecretId {
-        &self.id
     }
 }
 

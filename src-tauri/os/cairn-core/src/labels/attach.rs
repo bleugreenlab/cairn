@@ -485,8 +485,7 @@ mod tests {
             .await
             .unwrap()
             .join("\n");
-        // Either of the indexes that lead with `project_id`.
-        assert!(plan.contains("USING INDEX idx_issues_project_"), "{plan}");
+        assert!(plan.contains("USING INDEX idx_issues_project_id"), "{plan}");
         assert!(
             plan.contains("USING COVERING INDEX sqlite_autoindex_issue_labels_1"),
             "{plan}"

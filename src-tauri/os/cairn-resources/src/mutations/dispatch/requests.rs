@@ -68,9 +68,12 @@ pub(super) async fn dispatch(
             let filed = cairn_core::operator_requests::file(orch, request, parsed.input)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-            let (summary, data) =
-                cairn_core::operator_requests::wait::filed_reply(&filed, &parsed.adjustments);
-            *applied_data = Some(data);
+            let summary =
+                cairn_core::operator_requests::wait::filed_summary(&filed, &parsed.adjustments);
+            *applied_data = Some(
+                serde_json::to_value(filed)
+                    .map_err(|error| build_failure(index, item, error.to_string()))?,
+            );
             summary
         }
         CairnResource::Request { id } => {
@@ -94,9 +97,14 @@ pub(super) async fn dispatch(
                 .then(|| legacy_adjustment(&resource.to_uri(), &updated.uri))
                 .into_iter()
                 .collect();
-            let (summary, data) =
-                cairn_core::operator_requests::wait::withdrawn_reply(&updated, &adjusted);
-            *applied_data = Some(data);
+            let summary = cairn_common::adjustment::with_summary(
+                format!("Withdrew your open contribution to {}", updated.uri),
+                &adjusted,
+            );
+            *applied_data = Some(
+                serde_json::to_value(updated)
+                    .map_err(|error| build_failure(index, item, error.to_string()))?,
+            );
             summary
         }
         _ => unreachable!(),
@@ -146,31 +154,19 @@ mod tests {
     /// key guard untouched and parses as a filing, with `wait` absent, true or
     /// false. A contract that did not declare `wait` refused it at the guard,
     /// before the filing parser that accepts it was reached.
-    ///
-    /// The same holds for the offer with no sandbox, whose `sandbox:"none"`
-    /// the contract declares and the filing parses into the target.
     #[test]
     fn the_offered_payload_is_accepted_by_the_append_path_with_or_without_wait() {
-        for unsandboxed in [false, true] {
-            let offer = cairn_core::operator_requests::fenced_command::offer::offer_for(
-                "gh auth status",
-                Some("studio"),
-                false,
-                Ok(()),
-                false,
-                unsandboxed,
-            );
-            offered_payload_is_accepted(&offer, unsandboxed);
-        }
-    }
-
-    fn offered_payload_is_accepted(offer: &str, unsandboxed: bool) {
+        let offer = cairn_core::operator_requests::fenced_command::offer::offer_for(
+            "gh auth status",
+            Some("studio"),
+            false,
+            Ok(()),
+            false,
+        );
         let line = offer.lines().find(|line| line.starts_with('{')).unwrap();
         let offered: serde_json::Value = serde_json::from_str(line).unwrap();
         let change = &offered["changes"][0];
         assert_eq!(change["target"], "cairn://requests");
-        let sandbox = parsed_sandbox(&change["payload"]);
-        assert_eq!(sandbox.is_some(), unsandboxed, "{sandbox:?}");
         for wait in [None, Some(true), Some(false)] {
             let mut payload = change["payload"].clone();
             if let Some(wait) = wait {
@@ -193,17 +189,6 @@ mod tests {
             assert_eq!(parsed.wait, wait.unwrap_or(true));
             assert!(parsed.adjustments.is_empty());
         }
-    }
-
-    /// The `sandbox` the filing path lifts into a payload's target.
-    fn parsed_sandbox(payload: &serde_json::Value) -> Option<serde_json::Value> {
-        let parsed = cairn_core::operator_requests::wait::split_filing(payload).unwrap();
-        parsed
-            .input
-            .target
-            .as_ref()
-            .and_then(|target| target.get("sandbox"))
-            .cloned()
     }
 
     #[test]

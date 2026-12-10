@@ -27,14 +27,13 @@ use std::sync::{Arc, Mutex};
 use cairn_platform::services::process::{ChildProcess, SpawnConfig};
 use serde_json::Value;
 
-pub use super::rewind::{DeliveryReceipt, NativeRewind};
 use crate::codex::app_server::AppServerClient;
 use crate::codex::thread_router::ThreadRouter;
 use crate::session::mcp::McpServers;
 use crate::wire::MessageContent;
 
 /// Whether a session starts a new provider conversation, continues its own,
-/// continues its own from an earlier point, or forks another's.
+/// or forks another's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionStart {
     New {
@@ -43,13 +42,6 @@ pub enum SessionStart {
     Resume {
         session_id: String,
         backend_id: String,
-    },
-    /// Continue the rewound conversation from just before the message being
-    /// replaced. Only Claude and Codex open one; every other provider refuses
-    /// it, and the caller replaces the message cold instead.
-    Rewind {
-        session_id: String,
-        rewind: NativeRewind,
     },
     Fork {
         session_id: String,
@@ -62,17 +54,13 @@ impl SessionStart {
         match self {
             SessionStart::New { session_id }
             | SessionStart::Resume { session_id, .. }
-            | SessionStart::Rewind { session_id, .. }
             | SessionStart::Fork { session_id, .. } => session_id,
         }
     }
 
-    /// The provider conversation this start continues: a resume's, or the
-    /// one a rewind cuts back.
     pub fn backend_id(&self) -> Option<&str> {
         match self {
             SessionStart::Resume { backend_id, .. } => Some(backend_id),
-            SessionStart::Rewind { rewind, .. } => Some(rewind.conversation_id()),
             _ => None,
         }
     }
@@ -517,13 +505,6 @@ pub enum SessionError {
     Spawn(String),
     /// The process started but the conversation could not be opened.
     Protocol(String),
-    /// The process started, but a request of the opening handshake got no
-    /// answer within its bound, before the turn's input was sent. This is the
-    /// shape a lost network route leaves; whether one did is the caller's to
-    /// establish from evidence of its own. `process_reaped` says whether the
-    /// provider killed and reaped the process it started for this open; when
-    /// false, the process is the caller's to stop.
-    HandshakeTimeout { text: String, process_reaped: bool },
     /// The conversation opened, but the session's `cairn` MCP server did not
     /// attach to it.
     McpUnavailable(String),
@@ -543,8 +524,7 @@ impl fmt::Display for SessionError {
             | Self::Setup(text)
             | Self::Spawn(text)
             | Self::Protocol(text)
-            | Self::McpUnavailable(text)
-            | Self::HandshakeTimeout { text, .. } => f.write_str(text),
+            | Self::McpUnavailable(text) => f.write_str(text),
             Self::ProviderRefused { evidence, .. } => f.write_str(evidence),
         }
     }
@@ -809,19 +789,6 @@ pub trait SessionControl: Send + Any {
     /// sessions raise none says so.
     fn reply(&mut self, _id: &Value, _reply: ServerReply) -> Result<(), String> {
         Err("this session takes no replies".to_string())
-    }
-    /// Apply an exact verified rewind without sending a prompt. Only providers
-    /// whose cut is durable before the next input implement this operation.
-    /// The caller must mark continuation unsafe before calling it.
-    fn prepare_rewind(&mut self, _rewind: &NativeRewind) -> Result<String, String> {
-        Err("this session cannot prepare a durable rewind on its live control".into())
-    }
-    /// What the provider reported about the message [`Self::open_turn`] or
-    /// [`Self::send`] last delivered, read right after that delivery to
-    /// record its rewind checkpoint. `None` from a provider whose delivery
-    /// reports nothing a rewind could use.
-    fn delivery_receipt(&self) -> Option<DeliveryReceipt> {
-        None
     }
     /// Provider-specific operations (Codex goals) downcast through here.
     fn as_any_mut(&mut self) -> &mut dyn Any;

@@ -6,7 +6,6 @@ use super::super::{
 use super::*;
 use cairn_common::executor_protocol::{CellOwnerRef, MutationPolicy};
 use cairn_common::wire_vocabulary::CellPriority;
-use cairn_db::storage::check_transports::{self, TransportPayload, TransportReadError};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -40,20 +39,12 @@ struct Snapshot {
     #[serde(skip)]
     run_context: Option<crate::mcp::handlers::RunContext>,
     // Only the three content transports are data. Launch credentials are
-    // reacquired from the runner's environment, never journaled.
-    //
-    // The row stores `transport_ref`, the digest naming the exact bytes in
-    // `check_transport_payloads`, held by this request's owner edge (cairn-db
-    // `storage::check_transports`), so a row update logs no bundle. `transport`
-    // is the pairs in memory, never written: a row filed before cairn/8783
-    // carries them inline and launches from them as they are. Both are absent
-    // once the request settles ([`SETTLED_CONTEXT`]): a settled request never
+    // reacquired from the runner's environment, never journaled. Absent once
+    // the request settles ([`SETTLED_CONTEXT`]): a settled request never
     // launches again, and the cell request it still rebuilds for its fold
     // publication reads ids, repository and project, never an item's env.
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     transport: Vec<(String, String)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    transport_ref: Option<String>,
     phase: WriteLanePhase,
 }
 
@@ -69,13 +60,9 @@ impl Snapshot {
             }
         }
     }
-    /// The snapshot a filing stores, and the payload its reference names.
-    fn capture(
-        request: &PlannedCheckRequest,
-        phase: WriteLanePhase,
-    ) -> Result<(Self, TransportPayload), String> {
+    fn capture(request: &PlannedCheckRequest, phase: WriteLanePhase) -> Result<Self, String> {
         if request.on_complete.is_some()
-            || request.seat != crate::fleet::seat::CheckSeat::Ordinary
+            || request.purpose.is_some()
             || request.publication.is_some()
         {
             return Err(
@@ -93,19 +80,7 @@ impl Snapshot {
         {
             return Err("cadence request and recording coordinates disagree".into());
         }
-        let transport: Vec<(String, String)> = request
-            .item
-            .env
-            .iter()
-            .filter(|(name, _)| {
-                super::super::CHECK_CONTENT_TRANSPORTS
-                    .iter()
-                    .any(|(content, _)| name == content)
-            })
-            .cloned()
-            .collect();
-        let payload = TransportPayload::encode(&transport);
-        let snapshot = Self {
+        Ok(Self {
             project_id: request.project_id.clone(),
             project_key: request
                 .owner
@@ -121,46 +96,25 @@ impl Snapshot {
             item: request.item.clone(),
             run_context: request.run_context.clone(),
             phase,
-            transport_ref: Some(payload.digest().to_string()),
-            transport,
-        };
-        Ok((snapshot, payload))
+            transport: request
+                .item
+                .env
+                .iter()
+                .filter(|(name, _)| {
+                    super::super::CHECK_CONTENT_TRANSPORTS
+                        .iter()
+                        .any(|(content, _)| name == content)
+                })
+                .cloned()
+                .collect(),
+        })
     }
 
-    /// Whether the stored snapshot still holds a launch transport, by
-    /// reference or inline. A settled request has released it.
-    fn holds_transport(&self) -> bool {
-        self.transport_ref.is_some() || !self.transport.is_empty()
-    }
-
-    /// The pairs this request launches with: the stored bytes its reference
-    /// names, read back exactly, or a pre-reference row's inline pairs. Never
-    /// recomputed from the checkout or configuration, and never empty in
-    /// place of a reference that cannot be read.
-    ///
-    /// `project_id` is the row's scalar column, the identity the owner edge
-    /// was attached under, never the serialized one.
-    async fn launch_transport(
-        &self,
-        db: &LocalDb,
-        project_id: &str,
-    ) -> Result<Vec<(String, String)>, TransportReadError> {
-        match &self.transport_ref {
-            Some(digest) => check_transports::load(db, project_id, digest).await,
-            None => Ok(self.transport.clone()),
-        }
-    }
-
-    fn restore(
-        &self,
-        orch: &Orchestrator,
-        id: &str,
-        transport: Vec<(String, String)>,
-    ) -> PlannedCheckRequest {
+    fn restore(&self, orch: &Orchestrator, id: &str) -> PlannedCheckRequest {
         let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         let env = super::super::slot_check_env(jj.shell_env());
         let mut item = self.item.clone();
-        item.env = super::super::write_check_transport_env(&env, transport);
+        item.env = super::super::write_check_transport_env(&env, self.transport.clone());
         let producer = CheckProducer {
             consumer: CheckConsumer::Write,
             consumer_ref: id.to_string(),
@@ -184,7 +138,7 @@ impl Snapshot {
             run_context: self.run_context.clone(),
             status_board: None,
             on_complete: None,
-            seat: crate::fleet::seat::CheckSeat::Ordinary,
+            purpose: None,
             publication: None,
         }
     }
@@ -195,9 +149,7 @@ impl Snapshot {
         id: &str,
         identity: &(String, String),
     ) -> cairn_common::executor_protocol::CellRequest {
-        // The cell request carries the slot's environment and no item's, so
-        // it needs no transport: a settled request has none to give.
-        let request = self.restore(orch, id, Vec::new());
+        let request = self.restore(orch, id);
         let selector = request.item.executor.clone();
         let platforms = request.item.verdict_platforms.clone();
         let avoid = request.item.avoid_executor_ids.clone();
@@ -295,23 +247,18 @@ struct Fold {
     patch: String,
     paths: Vec<String>,
     landed_on_tested_base: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    withheld: Vec<String>,
 }
 
-/// A write request's `context_json` as its settling write leaves it, in the
-/// transaction that releases its transport edge ([`check_transports::release`]).
+/// A write request's `context_json` as its settling write leaves it.
 ///
-/// The launch transport is the wave's changed-file list plus, whenever the
-/// wave plans the executor-protocol suite, the executor's base-content bundle
-/// (1.7-2.8 MB on the 11-27 database). A request stores its digest, or on a row
-/// filed before cairn/8783 the pairs themselves; nothing reads either once the
-/// request has settled. Everything else stays, because a wave still in flight
-/// replays its settled phases after a restart and reads their raw results,
-/// delta and fold.
+/// The launch transport is the request's bulk: the wave's changed-file list
+/// plus, whenever the wave plans the executor-protocol suite, the executor's
+/// base-content bundle (1.7-2.8 MB on the 11-27 database), copied into every
+/// suite's request. Nothing reads it once the request has settled. Everything
+/// else stays, because a wave still in flight replays its settled phases after
+/// a restart and reads their raw results, delta and fold.
 pub(crate) const SETTLED_CONTEXT: &str = "CASE WHEN consumer='write' \
-     THEN json_remove(context_json,'$.write_lane.transport','$.write_lane.transport_ref') \
-     ELSE context_json END";
+     THEN json_remove(context_json,'$.write_lane.transport') ELSE context_json END";
 
 /// What a settled write request keeps once no wave of its job is undelivered:
 /// its phase, item and final recording (what `rearm_deliveries` and a legacy
@@ -320,12 +267,11 @@ pub(crate) const SETTLED_CONTEXT: &str = "CASE WHEN consumer='write' \
 /// only by a wave replay, and a delivered wave never replays; the request's
 /// answer itself is `outcome_json`.
 const RETIRED_CONTEXT: &str = "json_remove(context_json,'$.write_lane.transport',\
-     '$.write_lane.transport_ref','$.returned.results','$.returned.delta','$.fold','$.terminal')";
+     '$.returned.results','$.returned.delta','$.fold','$.terminal')";
 
 /// Whether a write request's context still holds something [`RETIRED_CONTEXT`]
 /// drops, so a retirement pass rewrites only rows it shrinks.
 const RETIRABLE: &str = "(json_type(context_json,'$.write_lane.transport') IS NOT NULL \
-     OR json_type(context_json,'$.write_lane.transport_ref') IS NOT NULL \
      OR json_type(context_json,'$.returned.results') IS NOT NULL \
      OR json_type(context_json,'$.returned.delta') IS NOT NULL \
      OR json_type(context_json,'$.fold') IS NOT NULL \
@@ -406,47 +352,25 @@ pub(crate) async fn compact_settled_backlog(orch: Orchestrator) {
 
 /// One backlog write: each settled write request among `rowids` keeps what
 /// [`RETIRED_CONTEXT`] keeps when its job has no undelivered wave, and what
-/// [`SETTLED_CONTEXT`] keeps while one could still replay it. A settled request
-/// released its transport as it settled; one that reaches this write holding
-/// an edge anyway releases it here, with the reference.
+/// [`SETTLED_CONTEXT`] keeps while one could still replay it.
 async fn compact_settled_rows(db: &LocalDb, rowids: &[i64]) -> Result<u64, String> {
     let list = rowids
         .iter()
         .map(i64::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let matched = format!(
-        "rowid IN ({list}) AND consumer='write' AND state IN {SETTLED_STATES} AND {RETIRABLE}"
-    );
-    db.write(move |conn| {
-        let matched = matched.clone();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(&format!("SELECT rowid FROM check_requests WHERE {matched}"), ())
-                .await?;
-            let mut settled = Vec::new();
-            while let Some(row) = rows.next().await? {
-                settled.push(row.i64(0)?);
-            }
-            drop(rows);
-            if settled.is_empty() {
-                return Ok(0);
-            }
-            check_transports::release_owner_rows(conn, "check_requests", &settled).await?;
-            Ok(conn.execute(
-                &format!(
-                    "UPDATE check_requests SET context_json=CASE
-                         WHEN EXISTS(SELECT 1 FROM write_check_waves w
-                                      WHERE w.job_id=check_requests.subject_job_id AND w.delivered=0)
-                         THEN json_remove(context_json,'$.write_lane.transport','$.write_lane.transport_ref')
-                         ELSE {RETIRED_CONTEXT} END
-                      WHERE {matched}"
-                ),
-                (),
-            )
-            .await?)
-        })
-    })
+    db.execute(
+        format!(
+            "UPDATE check_requests SET context_json=CASE
+                 WHEN EXISTS(SELECT 1 FROM write_check_waves w
+                              WHERE w.job_id=check_requests.subject_job_id AND w.delivered=0)
+                 THEN json_remove(context_json,'$.write_lane.transport')
+                 ELSE {RETIRED_CONTEXT} END
+              WHERE rowid IN ({list}) AND consumer='write' AND state IN {SETTLED_STATES}
+                AND {RETIRABLE}"
+        ),
+        (),
+    )
     .await
     .map_err(|error| error.to_string())
 }
@@ -469,74 +393,18 @@ async fn context(db: &LocalDb, id: &str) -> Result<Option<Context>, String> {
         )
         .await
         .map_err(|e| e.to_string())?;
-    parse_context(id, value.as_deref())
-}
-
-fn parse_context(id: &str, value: Option<&str>) -> Result<Option<Context>, String> {
     match value {
         Some(value)
-            if serde_json::from_str::<serde_json::Value>(value)
+            if serde_json::from_str::<serde_json::Value>(&value)
                 .ok()
                 .is_some_and(|v| v.get("write_lane").is_some()) =>
         {
-            serde_json::from_str(value)
+            serde_json::from_str(&value)
                 .map(Some)
                 .map_err(|e| format!("invalid durable write lane {id}: {e}"))
         }
         _ => Ok(None),
     }
-}
-
-/// A write request's durable context together with its settlement, read in
-/// one statement. The driver checkpoints `recorded` and only then settles the
-/// row, so a waiter that read the two separately could see the settled row
-/// without the checkpoint that answers it, and report a recorded verdict as a
-/// failure its wave then records a second time.
-struct Lane {
-    context: Context,
-    state: String,
-    evidence: Option<String>,
-}
-
-impl Lane {
-    /// What the request's filer is owed: its raw result once that is final for
-    /// this phase, the settlement that ended the request without one, or
-    /// `None` while it is still open.
-    fn answer(&self) -> Option<Result<&Returned, String>> {
-        let c = &self.context;
-        if c.recorded || (c.write_lane.phase != WriteLanePhase::Verifier && c.returned.is_some()) {
-            return Some(
-                c.returned
-                    .as_ref()
-                    .ok_or_else(|| "recorded write request lost its raw answer".to_string()),
-            );
-        }
-        (!is_open_state(&self.state)).then(|| {
-            Err(self
-                .evidence
-                .clone()
-                .unwrap_or_else(|| format!("write request settled {}", self.state)))
-        })
-    }
-}
-
-async fn lane_state(db: &LocalDb, id: &str) -> Result<Option<Lane>, String> {
-    let row = db
-        .query_opt(
-            "SELECT context_json,state,evidence FROM check_requests WHERE id=?1",
-            (id.to_string(),),
-            |row| Ok((row.opt_text(0)?, row.text(1)?, row.opt_text(2)?)),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let Some((context, state, evidence)) = row else {
-        return Ok(None);
-    };
-    Ok(parse_context(id, context.as_deref())?.map(|context| Lane {
-        context,
-        state,
-        evidence,
-    }))
 }
 
 async fn checkpoint(
@@ -586,7 +454,6 @@ pub(crate) async fn load_planned_fold(
                 patch: f.patch,
                 paths: f.paths,
                 landed_on_tested_base: f.landed_on_tested_base,
-                withheld: f.withheld,
             })
         }))
 }
@@ -614,7 +481,6 @@ pub(crate) async fn record_planned_fold(
         patch: f.patch,
         paths: f.paths,
         landed_on_tested_base: f.landed_on_tested_base,
-        withheld: f.withheld,
     });
     checkpoint(&db, &id, "fold", &fold).await
 }
@@ -642,11 +508,23 @@ pub(crate) async fn file_planned_check_request(
     let db = request_db(orch, &project_id).await?;
     let mut settled = subscribe_settlements();
     loop {
-        let lane = lane_state(&db, &filed.id)
+        let c = context(&db, &filed.id)
             .await?
             .ok_or("write request lost its immutable context")?;
-        if let Some(answer) = lane.answer() {
-            return answer.map(|r| r.outcome(orch, &filed.id, &lane.context.write_lane));
+        if c.recorded || (c.write_lane.phase != WriteLanePhase::Verifier && c.returned.is_some()) {
+            return c
+                .returned
+                .as_ref()
+                .ok_or_else(|| "recorded write request lost its raw answer".to_string())
+                .map(|r| r.outcome(orch, &filed.id, &c.write_lane));
+        }
+        let row = load_request(&db, &project_id, &filed.id)
+            .await?
+            .ok_or("write request vanished")?;
+        if !row.is_open() {
+            return Err(row
+                .evidence
+                .unwrap_or_else(|| format!("write request settled {}", row.state)));
         }
         settled
             .changed()
@@ -661,7 +539,7 @@ pub(super) async fn file(
     request: PlannedCheckRequest,
     phase: WriteLanePhase,
 ) -> Result<FiledRequest, String> {
-    let (snapshot, payload) = Snapshot::capture(&request, phase)?;
+    let snapshot = Snapshot::capture(&request, phase)?;
     let id = filing_id(&snapshot.project_id, &key);
     let db = request_db(orch, &snapshot.project_id).await?;
     let recording = snapshot.item.recording_plan.as_ref().unwrap();
@@ -678,8 +556,6 @@ pub(super) async fn file(
         retry: false,
         requester_ref: request.producer.consumer_ref.clone(),
         requester_job_id: Some(snapshot.requesting_job_id.clone()),
-        // A planned lane carries its own command; nothing is selected here.
-        selection: super::RequestedSelection::Related,
     };
     let serialized = serde_json::to_string(&Context {
         write_lane: snapshot.clone(),
@@ -697,7 +573,7 @@ pub(super) async fn file(
         &spec.suite,
         &Coordinate::Commit(snapshot.sealed_commit.clone()),
         Some(&id),
-        Some((&serialized, &payload)),
+        Some(&serialized),
     )
     .await?;
     if accepted.id != id {
@@ -710,7 +586,6 @@ pub(super) async fn file(
         || persisted.write_lane.sealed_commit != snapshot.sealed_commit
         || persisted.write_lane.item.command != snapshot.item.command
         || persisted.write_lane.item.input_hash != snapshot.item.input_hash
-        || persisted.write_lane.item.sealed_workspace_check != snapshot.item.sealed_workspace_check
     {
         return Err("stable write phase was retried with different execution coordinates".into());
     }
@@ -729,9 +604,6 @@ pub(super) async fn file(
     }
     if !driving(&id) {
         let mut live = request;
-        if accepted.joined {
-            launch_as_filed(&mut live, &persisted.write_lane, &db, &spec.project_id).await?;
-        }
         live.producer = CheckProducer {
             consumer: CheckConsumer::Write,
             consumer_ref: id.clone(),
@@ -747,31 +619,7 @@ pub(super) async fn file(
         id,
         suite: spec.suite,
         joined: accepted.joined,
-        carry: None,
     })
-}
-
-/// Point a refiling's live request at the transport its row was filed with,
-/// so the live driver launches what was filed, never its own recomputation.
-/// A row that holds none (settled) leaves the live request as it is.
-async fn launch_as_filed(
-    live: &mut PlannedCheckRequest,
-    filed: &Snapshot,
-    db: &LocalDb,
-    project_id: &str,
-) -> Result<(), String> {
-    if !filed.holds_transport() {
-        return Ok(());
-    }
-    let transport = filed
-        .launch_transport(db, project_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    live.item.env = super::super::write_check_transport_env(&live.env, transport);
-    if let Some(recording) = &mut live.item.recording_plan {
-        recording.effective_env = live.item.env.clone();
-    }
-    Ok(())
 }
 
 /// Returns true when this row belongs to the immutable planned driver.
@@ -935,74 +783,13 @@ async fn drive_inner(
         }
         return Ok(());
     }
-    let mut request = match live {
-        Some(live) => *live,
-        None => {
-            let transport = if row.is_open() {
-                match c.write_lane.launch_transport(&db, &row.project_id).await {
-                    Ok(transport) => transport,
-                    Err(TransportReadError::Db { source, .. }) => {
-                        return Err(format!("read the write lane's launch transport: {source}"))
-                    }
-                    // The sealed bytes are gone or altered: the lane cannot be
-                    // launched or recorded as it was planned, and no retry
-                    // brings them back.
-                    Err(error) => {
-                        settle(
-                            orch,
-                            &db,
-                            &row,
-                            CheckRequestAnswer::Lost {
-                                evidence: format!("the write lane cannot be relaunched: {error}"),
-                            },
-                        )
-                        .await;
-                        return Ok(());
-                    }
-                }
-            } else {
-                // Settled: its transport was released with the reference.
-                Vec::new()
-            };
-            c.write_lane.restore(orch, id, transport)
-        }
-    };
+    let mut request = live
+        .map(|r| *r)
+        .unwrap_or_else(|| c.write_lane.restore(orch, id));
     request.project_id = row.project_id.clone();
     request.requesting_job_id = c.write_lane.requesting_job_id.clone();
     request.owner.project_id = row.project_id.clone();
     request.owner.job_id = row.subject_job_id.clone();
-    let recording = request
-        .item
-        .recording_plan
-        .as_ref()
-        .ok_or("write request lost its sealed revision")?;
-    recording
-        .governing_revision
-        .validate_for_project(&row.project_id)?;
-    // Workspace recovery verifies the retained store object. InTree keeps its
-    // existing durable-plan replay semantics and Live preparation policy.
-    if matches!(
-        &recording.governing_revision,
-        cairn_config::project_source::ConfigRevision::WorkspaceCommit { .. }
-    ) {
-        let sealed = super::super::load_checks_contract_at_revision(
-            &db,
-            &orch.config_dir,
-            &row.project_id,
-            std::path::Path::new(&request.repository),
-            &recording.evaluated_commit,
-            &recording.governing_revision,
-        )
-        .await
-        .map_err(|error| error.manual_diagnostic(&recording.evaluated_commit))?;
-        if request.item.sealed_workspace_check != sealed.workspace_check_config() {
-            return Err(
-                "write request preparation disagrees with its immutable configuration".into(),
-            );
-        }
-    } else if request.item.sealed_workspace_check.is_some() {
-        return Err("InTree request carries a Workspace preparation seal".into());
-    }
     if c.returned.is_none() {
         // A claim whose lane does not run this suite is a sibling's lane the
         // row was mistakenly bound to: it is no grant of this request's.
@@ -1146,7 +933,7 @@ async fn drive_inner(
         .ok_or("missing write recording plan")?;
     let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
         &recording.evaluated_commit,
-        recording.governing_revision.clone(),
+        &recording.defined_by_commit,
         &recording.tree_hash,
         &recording.input_hash,
     );
@@ -1159,7 +946,7 @@ async fn drive_inner(
         &row.project_id,
         CheckRunCommit {
             evaluated: &recording.evaluated_commit,
-            governing_revision: &recording.governing_revision,
+            defined_by: &recording.defined_by_commit,
         },
         &recording.tree_hash,
         &recording.job_id,
@@ -1249,9 +1036,7 @@ async fn drive_inner(
 /// `lost`) has nothing left to take, and a delivery the fleet refuses can
 /// never succeed. Either ends this request's delivery for good; a refusal is
 /// kept as `delivery_refused`, so no later pass or boot delivers it again.
-/// A refused consumer is withdrawn, because a consumer left `running` keeps
-/// its lane adopted and the machine's result unacknowledged. Only a delivery
-/// or withdrawal that did not commit is returned for retry.
+/// Only a delivery that did not commit is returned for retry.
 async fn deliver_checkpointed(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1263,13 +1048,8 @@ async fn deliver_checkpointed(
     let Some(identity) = c.returned.as_ref().and_then(|r| r.identity.as_ref()) else {
         return Ok(());
     };
-    // Ahead of the terminal short-circuit: a withdrawal commits its consumer's
-    // terminal state before it settles the physical claim, so a pass whose
-    // settlement failed leaves a terminal consumer and an unsettled claim.
-    // Withdrawal is idempotent, and only repeating it finishes that claim
-    // and lets its machine be acknowledged.
-    if let Some(reason) = &c.delivery_refused {
-        return withdraw_refused(orch, identity, row, reason).await;
+    if c.delivery_refused.is_some() {
+        return Ok(());
     }
     let consumer = orch
         .fleet
@@ -1285,27 +1065,6 @@ async fn deliver_checkpointed(
         return orch.fleet.withdraw_check_consumer(identity,&row.suite,"write",&row.id,
             "durable write result produced no accepted observation; its full result and delta remain on the request row").await;
     };
-    // A result that never reached the lane's recorder with its identity (a
-    // substrate failure such as an interrupted object fetch carries no
-    // publication) is recorded under the request alone, and its consumer is
-    // still `running`. The request's observation is that consumer's, so it
-    // commits it as the recorder would have before delivering.
-    if consumer
-        .as_deref()
-        .is_some_and(|state| matches!(state, "running" | "awaiting_adoption" | "joined"))
-    {
-        match orch
-            .fleet
-            .record_check_claim_observation(identity, &row.suite, observation)
-            .await
-        {
-            Ok(()) => {}
-            Err(ObservationWriteError::Transient(error)) => return Err(error),
-            Err(ObservationWriteError::Refused(reason)) => {
-                return refuse_delivery(orch, db, row, identity, observation, &reason).await;
-            }
-        }
-    }
     match orch
         .fleet
         .deliver_check_consumer(identity, &row.suite, "write", &row.id, observation)
@@ -1314,48 +1073,13 @@ async fn deliver_checkpointed(
         Ok(()) => Ok(()),
         Err(ObservationWriteError::Transient(error)) => Err(error),
         Err(ObservationWriteError::Refused(reason)) => {
-            refuse_delivery(orch, db, row, identity, observation, &reason).await
+            log::warn!(
+                "write request {}: delivery of observation {observation} was refused: {reason}; the request keeps its answer and is not delivered again",
+                row.id
+            );
+            checkpoint(db, &row.id, "delivery_refused", &reason).await
         }
     }
-}
-
-/// Keep a refusal as the request's final delivery outcome, then withdraw its
-/// consumer so the lane can settle and its machine be acknowledged.
-async fn refuse_delivery(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    row: &CheckRequestRow,
-    identity: &(String, String),
-    observation: &str,
-    reason: &str,
-) -> Result<(), String> {
-    log::warn!(
-        "write request {}: delivery of observation {observation} was refused: {reason}; the request keeps its answer, is not delivered again, and withdraws from lane {}",
-        row.id,
-        identity.0
-    );
-    checkpoint(db, &row.id, "delivery_refused", &reason).await?;
-    withdraw_refused(orch, identity, row, reason).await
-}
-
-async fn withdraw_refused(
-    orch: &Orchestrator,
-    identity: &(String, String),
-    row: &CheckRequestRow,
-    reason: &str,
-) -> Result<(), String> {
-    orch.fleet
-        .withdraw_check_consumer(
-            identity,
-            &row.suite,
-            "write",
-            &row.id,
-            &format!(
-                "check request {} keeps its answer, but its delivery was refused: {reason}",
-                row.id
-            ),
-        )
-        .await
 }
 
 static FINALIZERS: LazyLock<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
@@ -1377,15 +1101,14 @@ pub(crate) async fn finalize_planned_check_request(
         .or_default()
         .clone();
     let _guard = lock.lock().await;
-    // One read: a phase that returned, recorded and settled between a context
-    // read and a row read would look like a loss with nothing to finalize.
-    let Lane {
-        context: c, state, ..
-    } = lane_state(&db, &id)
+    let c = context(&db, &id)
         .await?
         .ok_or("write phase has not been filed")?;
     if c.returned.is_none() {
-        if !is_open_state(&state) {
+        let row = load_request_by_id(&db, &id)
+            .await?
+            .ok_or("write phase disappeared")?;
+        if !row.is_open() {
             // Loss/cancellation returned no command result. Keep the wave's
             // existing terminal failure; there is nothing to record or fold.
             return Ok(PlannedCheckBatchOutcome {
@@ -1403,13 +1126,13 @@ pub(crate) async fn finalize_planned_check_request(
         .clone()
         .ok_or("final coordinate lacks its recording proof")?;
     if recording.plan.name != c.write_lane.item.name
-        || recording.governing_revision
+        || recording.defined_by_commit
             != c.write_lane
                 .item
                 .recording_plan
                 .as_ref()
                 .unwrap()
-                .governing_revision
+                .defined_by_commit
     {
         return Err("final recording proof names a different suite or definition".into());
     }
@@ -1556,7 +1279,6 @@ pub(crate) async fn install_granted_write_for_test(
         serde_json::from_value(claim.recording_plans[0].clone()).unwrap();
     let plan = &recording.plan;
     let item = PlannedCheckBatchItem {
-        sealed_workspace_check: None,
         recording_plan: Some(recording.clone()),
         index: 0,
         name: plan.name.clone(),
@@ -1598,7 +1320,6 @@ pub(crate) async fn install_granted_write_for_test(
         item,
         run_context: None,
         transport: Vec::new(),
-        transport_ref: None,
         phase: WriteLanePhase::Verifier,
     };
     let c = Context {

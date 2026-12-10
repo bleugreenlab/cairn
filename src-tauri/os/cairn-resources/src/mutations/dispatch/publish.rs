@@ -1,7 +1,7 @@
 //! Mutation dispatch for the publish action (`cairn://p/<project>/publish`).
 //!
 //! `append {action:"start", kind?, commit?, force?, tool?}` asks for a
-//! publication. The verified desktop operator or an agent run in the
+//! publication. The operator (a request with no run) or an agent run in the
 //! same project may start one; a page or a service may not, because a
 //! publication places release builds on the fleet.
 
@@ -70,13 +70,8 @@ async fn requester(
     if request.row_write_origin().is_some() {
         return Err("a page or a service cannot start a publication".into());
     }
-    if request.is_desktop_operator() {
+    if request.run_id.as_deref().is_none_or(str::is_empty) {
         return Ok("operator".into());
-    }
-    if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
-        return Err(
-            "Starting a publication requires the desktop operator or an authenticated run".into(),
-        );
     }
     let agent =
         cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
@@ -136,16 +131,10 @@ pub(super) async fn dispatch(
     let uri = build_project_publication_uri(&project_key, &started.publication.id);
     let replaced = started.replaced.map_or_else(String::new, |old| {
         format!(
-            " It replaced {}, which had not begun, carrying its forced targets.",
+            " It replaced {}, which had not begun.",
             build_project_publication_uri(&project_key, &old)
         )
     });
-    let forced = &started.publication.force_targets;
-    let replaced = if forced.is_empty() {
-        replaced
-    } else {
-        format!("{replaced} It forces {}.", forced.join(", "))
-    };
     Ok(Some(format!(
         "Publication {uri} queued ({} {}, shadow): it runs once no other publication of {project_key} is running, and its legs appear on that resource as they settle.{replaced}",
         started.publication.kind,
@@ -161,33 +150,6 @@ pub(super) async fn dispatch(
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[tokio::test]
-    async fn requester_requires_verified_operator_or_same_project_agent() {
-        use super::super::thread_adoption_tests::{add_thread, request, thread_run};
-        use cairn_common::protocol::DispatchOrigin;
-        let env =
-            cairn_core::internal::execution::gates::sweep::testing::env("publish-origin.db").await;
-        add_thread(&env, "actor-thread", "actor").await;
-        thread_run(&env, "actor-run", Some("actor-thread"), None).await;
-        for run in [None, Some(""), Some("missing-run")] {
-            assert!(requester(&env.orch, &request(run), "prj").await.is_err());
-        }
-        let mut call = request(Some("actor-run"));
-        assert_eq!(
-            requester(&env.orch, &call, "prj").await.unwrap(),
-            "cairn://p/prj/actor"
-        );
-        assert!(requester(&env.orch, &call, "other").await.is_err());
-        call.origin = Some(DispatchOrigin::UnverifiedLocal);
-        assert!(requester(&env.orch, &call, "prj").await.is_err());
-        call = request(None);
-        call.origin = Some(DispatchOrigin::DesktopOperator);
-        assert_eq!(
-            requester(&env.orch, &call, "prj").await.unwrap(),
-            "operator"
-        );
-    }
 
     #[test]
     fn a_start_payload_is_checked_key_by_key() {

@@ -8,7 +8,8 @@
 //! [`hash_prompt`] returns the journaled result with no new call job, while a
 //! mismatch is a cache miss that runs the call live and overwrites the row.
 //!
-//! The journal is per-machine runner-transient state, so losing it degrades gracefully to cache-miss re-runs, never to corruption.
+//! The journal is per-machine runner-transient state (Private in `TABLE_SCOPES`),
+//! so losing it degrades gracefully to cache-miss re-runs, never to corruption.
 //! Core call admission consults the journal; call finalization records the result.
 
 use cairn_db::turso::params;

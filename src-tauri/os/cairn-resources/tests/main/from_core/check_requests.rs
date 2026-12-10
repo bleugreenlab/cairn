@@ -182,7 +182,6 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
             ))
             .await
             .unwrap();
-            cairn_core::projects::library_trust::trust_for_test(&local, "p").await;
             let search = std::sync::Arc::new(
                 cairn_core::internal::storage::SearchIndex::open_or_create(
                     config_dir.join("search"),

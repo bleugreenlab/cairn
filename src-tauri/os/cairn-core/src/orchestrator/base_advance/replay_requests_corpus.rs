@@ -35,9 +35,9 @@ fn fixture(bin: &str) -> Fixture {
     let registry = repo.path().join(MIGRATIONS);
     std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
     std::fs::create_dir_all(repo.path().join("src-tauri/turso_migrations")).unwrap();
-    std::fs::create_dir_all(cairn_config::project_source::library_dir(repo.path())).unwrap();
+    std::fs::create_dir_all(repo.path().join(".cairn")).unwrap();
     std::fs::write(
-        cairn_config::project_source::live_config_path(repo.path()),
+        repo.path().join(".cairn/config.yaml"),
         "landing:\n  merge:\n    - paths: [src-tauri/os/cairn-db/src/storage/migrations.rs]\n      kind: ordered-set\n",
     )
     .unwrap();
@@ -159,7 +159,6 @@ async fn replay_harness(bin: &str, name: &str, base_files: &[(&str, &str)]) -> R
         fx.home.clone(),
         crate::resource_support::testing::port(),
     )
-    .fixture_compute_budgets()
     .jj_binary_path(bin)
     .build();
     Replay {

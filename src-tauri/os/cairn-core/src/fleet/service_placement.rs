@@ -140,7 +140,6 @@ impl ResidentLaunch {
 
     pub(crate) fn spec(&self) -> ResidentProcessSpec {
         ResidentProcessSpec {
-            preview: None,
             stdout_framing: self.stdout_framing,
             runtime_packages: self.runtime_packages.clone(),
             program: self.program.clone(),
@@ -759,7 +758,7 @@ impl LeaseCore {
                         role: role.trim().to_string(),
                     },
                     reservation: None,
-                    process: Box::new(launch.spec()),
+                    process: launch.spec(),
                 },
             )
             .await;

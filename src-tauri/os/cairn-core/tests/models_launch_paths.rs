@@ -18,75 +18,22 @@ fn os_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Roots under `os/`, present in every checkout including the public mirror.
-const REQUIRED_ROOTS: &[&str] = &[
-    "cairn-core/src",
-    "cairn-resources/src",
-    "cairn-session/src",
-    "cairn-models/src",
-];
-
-/// Roots beside `os/`, absent from the public mirror and so scanned only when
-/// present.
-const OPTIONAL_ROOTS: &[&str] = &[
-    "cairn-transport/src",
-    "cairn-models-subscriptions/src",
-    "src",
-];
-
 /// Source trees that must not open a second launch path.
 fn scanned_roots() -> Vec<PathBuf> {
     let os = os_root();
     let beside_os = os.parent().map(Path::to_path_buf).unwrap_or_default();
-    REQUIRED_ROOTS
-        .iter()
-        .map(|root| os.join(root))
-        .chain(OPTIONAL_ROOTS.iter().map(|root| beside_os.join(root)))
-        .filter(|root| root.is_dir())
-        .collect()
-}
-
-/// The required roots `roots` is missing. `scanned_roots` silently drops a
-/// directory that does not exist, so a moved crate would leave every scan
-/// below passing while checking nothing.
-fn missing_required_roots(roots: &[PathBuf]) -> Vec<&'static str> {
-    REQUIRED_ROOTS
-        .iter()
-        .copied()
-        .filter(|required| !roots.iter().any(|root| root.ends_with(required)))
-        .collect()
-}
-
-#[test]
-fn the_scan_covers_the_runtime() {
-    let missing = missing_required_roots(&scanned_roots());
-    assert!(
-        missing.is_empty(),
-        "launch-path scan roots no longer exist under {}; point REQUIRED_ROOTS at \
-         where the crates moved: {missing:?}",
-        os_root().display()
-    );
-    // Not vacuous: the facet's own app-server client is what the rule allows.
-    assert!(
-        !hits(APP_SERVER_SPAWNS, &[]).is_empty(),
-        "no app-server spawn found anywhere; the scan or its needles have gone stale"
-    );
-}
-
-/// Negative control: a renamed root is reported missing.
-#[test]
-fn a_renamed_scan_root_is_caught() {
-    let renamed: Vec<PathBuf> = scanned_roots()
-        .into_iter()
-        .map(|root| {
-            if root.ends_with("cairn-models/src") {
-                os_root().join("cairn-models-renamed/src")
-            } else {
-                root
-            }
-        })
-        .collect();
-    assert_eq!(missing_required_roots(&renamed), vec!["cairn-models/src"]);
+    [
+        os.join("cairn-core/src"),
+        os.join("cairn-resources/src"),
+        os.join("cairn-session/src"),
+        os.join("cairn-models/src"),
+        beside_os.join("cairn-transport/src"),
+        beside_os.join("cairn-models-subscriptions/src"),
+        beside_os.join("src"),
+    ]
+    .into_iter()
+    .filter(|root| root.is_dir())
+    .collect()
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

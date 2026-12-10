@@ -13,9 +13,7 @@ const COLUMNS: &str = "id, project_id, name, jurisdiction, status, attention,
      WHERE i.parent_thread_id = threads.id AND i.dismissed_at IS NULL),
     (SELECT COUNT(*) FROM issues i
      WHERE i.parent_thread_id = threads.id AND i.dismissed_at IS NULL
-       AND i.status IN ('active', 'waiting')),
-    parent_thread_id,
-    (SELECT parent.name FROM threads parent WHERE parent.id = threads.parent_thread_id)";
+       AND i.status IN ('active', 'waiting'))";
 
 fn from_row(row: &cairn_db::turso::Row) -> DbResult<Thread> {
     Ok(Thread {
@@ -31,37 +29,7 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<Thread> {
         updated_at: row.i64(9)?,
         last_child_activity_at: row.opt_i64(10)?,
         active_child_count: row.i64(11)?,
-        parent_thread_id: row.opt_text(12)?,
-        parent_name: row.opt_text(13)?,
     })
-}
-
-/// A thread row's address home: `name`, or `parent/name` for a child.
-pub fn home_of(thread: &Thread) -> cairn_uri::ThreadHome {
-    cairn_db::lineage::thread_home(thread.name.clone(), thread.parent_name.clone())
-}
-
-/// The refusal for a child thread whose parent is closed.
-fn closed_parent_refusal(parent: &str) -> String {
-    format!(
-        "thread '{parent}' is closed, so it takes no child threads: reopen it first. A child thread works inside its parent's charter, and closing a parent closes its children."
-    )
-}
-
-/// Bump a parent's hierarchy revision inside a structural write beneath it,
-/// so two such writes conflict on the parent row instead of each validating
-/// against a parent the other is changing (tenet 1510; `docs/database.md`,
-/// write skew).
-async fn touch_hierarchy_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    parent_id: &str,
-) -> DbResult<()> {
-    conn.execute(
-        "UPDATE threads SET hierarchy_revision = hierarchy_revision + 1 WHERE id = ?1",
-        params![parent_id],
-    )
-    .await?;
-    Ok(())
 }
 
 /// Update a thread, seat its explicit model, and apply any provider change.
@@ -89,16 +57,11 @@ pub async fn update_with_lifecycle(
     let outcome = update(db, input).await?;
     // Closing a thread closes its node's scratch everywhere and removes its
     // jobs' residences on the runner; reopening it later starts fresh ones.
-    // Children closed with their parent get the same teardown, each.
     if outcome.thread.status == crate::models::ThreadStatus::Closed
         && outcome.previous.status != crate::models::ThreadStatus::Closed
     {
         crate::node_scratch::lifecycle::close_for_thread(orch, &outcome.thread.id).await;
         crate::scratch::residences::end_thread(orch, db, &outcome.thread.id).await;
-        for (_, child) in &outcome.closed_children {
-            crate::node_scratch::lifecycle::close_for_thread(orch, &child.id).await;
-            crate::scratch::residences::end_thread(orch, db, &child.id).await;
-        }
     }
     // Reopening is the reversal a held delivery (a rebuild firing a closed
     // thread could not take) waits for.
@@ -243,21 +206,14 @@ pub async fn list(db: &LocalDb, project_id: &str) -> Result<Vec<Thread>, CairnEr
     .map_err(CairnError::from)
 }
 
-/// The project's thread at `home`, closed ones included (see [`list`]).
-pub async fn by_home(
-    db: &LocalDb,
-    project_id: &str,
-    home: &cairn_uri::ThreadHome,
-) -> Result<Thread, String> {
-    let not_found = || format!("Thread '{}' not found", home.path());
-    let id = super::thread_id_in_project(db, project_id, home)
+/// The project's thread named `name`, closed ones included (see [`list`]).
+pub async fn by_name(db: &LocalDb, project_id: &str, name: &str) -> Result<Thread, String> {
+    list(db, project_id)
         .await
         .map_err(|e| e.to_string())?
-        .ok_or_else(not_found)?;
-    get(db, &id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(not_found)
+        .into_iter()
+        .find(|thread| thread.name == name)
+        .ok_or_else(|| format!("Thread '{name}' not found"))
 }
 
 /// The shape the server allocates when a create arrives with no name.
@@ -372,14 +328,7 @@ pub async fn create_with_admission(
         // A thread whose pin did not land would run its first turn on the
         // provider its model's name implies, so it is not left behind.
         if let Err(error) = seated {
-            if let Err(cleanup) = delete(
-                db,
-                orch.services.emitter.as_ref(),
-                &thread.id,
-                &orch.anon_device_manager.device_id(),
-            )
-            .await
-            {
+            if let Err(cleanup) = delete(db, orch.services.emitter.as_ref(), &thread.id).await {
                 tracing::error!(thread_id = %thread.id, %cleanup, "failed to remove a thread whose model could not be seated");
             }
             return Err(CairnError::Internal(format!(
@@ -404,17 +353,7 @@ fn names_provider(provider: Option<&str>, requested: &str, backend: &str) -> boo
 
 pub async fn create(db: &LocalDb, input: CreateThread) -> Result<Thread, CairnError> {
     if let Some(name) = input.name.as_deref() {
-        if input.parent_thread_id.is_some() {
-            cairn_uri::thread_name::validate_child_thread_name(name)
-        } else {
-            validate_thread_name(name)
-        }
-        .map_err(CairnError::Internal)?;
-    }
-    if input.parent_thread_id.is_some() && input.name.is_none() {
-        return Err(CairnError::Internal(
-            "a child thread needs a name: its parent names it at creation".into(),
-        ));
+        validate_thread_name(name).map_err(CairnError::Internal)?;
     }
     if let Some(definition) = input.definition.as_deref() {
         super::resolve_thread_definition(Some(definition)).map_err(CairnError::Internal)?;
@@ -442,31 +381,11 @@ pub async fn create(db: &LocalDb, input: CreateThread) -> Result<Thread, CairnEr
                     Some(name) => name,
                     None => allocate_placeholder_name(conn, &input.project_id, now).await?,
                 };
-                if let Some(parent_id) = input.parent_thread_id.as_deref() {
-                    let parent = get_conn(conn, parent_id)
-                        .await?
-                        .ok_or_else(|| DbError::Row("the parent thread does not exist".into()))?;
-                    if parent.project_id != input.project_id {
-                        return Err(DbError::Row(
-                            "a child thread lives in its parent's project".into(),
-                        ));
-                    }
-                    if parent.parent_thread_id.is_some() {
-                        return Err(DbError::Row(format!(
-                            "thread '{}' is itself a child thread, and child threads are one level deep: it cannot have child threads of its own",
-                            home_of(&parent).path()
-                        )));
-                    }
-                    if !parent.status.is_active() {
-                        return Err(DbError::Row(closed_parent_refusal(&parent.name)));
-                    }
-                    touch_hierarchy_conn(conn, parent_id).await?;
-                }
                 conn.execute(
                     "INSERT INTO threads
                  (id, project_id, name, jurisdiction, definition,
-                  migrated_from_number, created_at, updated_at, parent_thread_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+                  migrated_from_number, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
                     params![
                         id.as_str(),
                         input.project_id.as_str(),
@@ -474,8 +393,7 @@ pub async fn create(db: &LocalDb, input: CreateThread) -> Result<Thread, CairnEr
                         input.jurisdiction,
                         input.definition,
                         input.migrated_from_number,
-                        now,
-                        input.parent_thread_id.as_deref()
+                        now
                     ],
                 )
                 .await
@@ -494,8 +412,6 @@ pub async fn create(db: &LocalDb, input: CreateThread) -> Result<Thread, CairnEr
                         DbError::Row(format!(
                             "allocated thread placeholder collided with an existing name: {name}"
                         ))
-                    } else if message.contains("unique") && input.parent_thread_id.is_some() {
-                        DbError::Row(format!("its parent already has a child thread named {name}"))
                     } else if message.contains("unique") {
                         DbError::Row(format!("thread name already exists in project: {name}"))
                     } else {
@@ -542,10 +458,6 @@ pub async fn create(db: &LocalDb, input: CreateThread) -> Result<Thread, CairnEr
 pub struct ThreadUpdate {
     pub thread: Thread,
     pub previous: Thread,
-    /// Child threads this update closed with their parent (tenet 1510), each
-    /// as it stood before and after, so the caller runs the same teardown and
-    /// announcements for each as for the parent.
-    pub closed_children: Vec<(Thread, Thread)>,
 }
 
 pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, CairnError> {
@@ -585,26 +497,6 @@ pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, C
             // Closing is dormancy, not deletion: the session can reopen, so its
             // durable thread database deliberately survives this transition.
             let reopening = status.is_active() && !previous.status.is_active();
-            let closing = !status.is_active() && previous.status.is_active();
-            if let Some(parent_id) = previous.parent_thread_id.as_deref() {
-                if name != previous.name {
-                    cairn_uri::thread_name::validate_child_thread_name(&name)
-                        .map_err(DbError::Row)?;
-                }
-                if reopening {
-                    let parent = get_conn(conn, parent_id)
-                        .await?
-                        .ok_or_else(|| DbError::Row("the parent thread does not exist".into()))?;
-                    if !parent.status.is_active() {
-                        return Err(DbError::Row(closed_parent_refusal(&parent.name)));
-                    }
-                }
-                if reopening || closing || name != previous.name {
-                    touch_hierarchy_conn(conn, parent_id).await?;
-                }
-            } else if reopening || closing {
-                touch_hierarchy_conn(conn, &id).await?;
-            }
 
             conn.execute(
                 "UPDATE threads SET name=?1, jurisdiction=?2, definition=?3, status=?4, updated_at=unixepoch() WHERE id=?5",
@@ -613,45 +505,10 @@ pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, C
             if status.is_active() && (definition_written || reopening) {
                 super::ensure_thread_session_conn(conn, &id, None).await?;
             }
-            // Closing a parent closes its open children in the same
-            // transaction; reopening it leaves them closed until each is
-            // reopened on its own.
-            let mut closed_children = Vec::new();
-            if closing && previous.parent_thread_id.is_none() {
-                let mut rows = conn
-                    .query(
-                        "SELECT id FROM threads WHERE parent_thread_id = ?1 AND status = 'active'",
-                        params![id.as_str()],
-                    )
-                    .await?;
-                let mut ids = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    ids.push(row.text(0)?);
-                }
-                drop(rows);
-                for child in ids {
-                    let before = get_conn(conn, &child)
-                        .await?
-                        .ok_or_else(|| DbError::Row("child thread vanished".into()))?;
-                    conn.execute(
-                        "UPDATE threads SET status = 'closed', updated_at = unixepoch() WHERE id = ?1",
-                        params![child.as_str()],
-                    )
-                    .await?;
-                    let after = get_conn(conn, &child)
-                        .await?
-                        .ok_or_else(|| DbError::Row("child thread vanished".into()))?;
-                    closed_children.push((before, after));
-                }
-            }
             let thread = get_conn(conn, &id)
                 .await?
                 .ok_or_else(|| DbError::Row("updated thread was not found".into()))?;
-            Ok(ThreadUpdate {
-                thread,
-                previous,
-                closed_children,
-            })
+            Ok(ThreadUpdate { thread, previous })
         })
     })
     .await
@@ -662,123 +519,78 @@ pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, C
 /// runtime ON DELETE cascades.
 ///
 /// `emitter` announces the tenets the deletion removed; the caller announces
-/// the thread itself. Returns whether endorsements were released; the caller
-/// settles the queue after commit.
+/// the thread itself.
 pub async fn delete(
     db: &LocalDb,
     emitter: &dyn crate::services::EventEmitter,
     id: &str,
-    device_id: &str,
-) -> Result<bool, CairnError> {
+) -> Result<(), CairnError> {
     let id = id.to_string();
-    let device_id = device_id.to_string();
-    let now = chrono::Utc::now().timestamp();
-    // A parent's child threads go with it, and the whole owned subtree is one
-    // transaction: a refusal anywhere in it (a tenet carrying a verdict) leaves
-    // every thread and record in place, and a child is never orphaned.
-    let (deleted, released_tenets, released_endorsements) = db
+    let store_id = id.clone();
+    let released_tenets = db
         .write(|conn| {
             let id = id.clone();
-            let device_id = device_id.clone();
             Box::pin(async move {
-                // The same structural write a child's create or close makes, so
-                // a child created concurrently conflicts with this delete rather
-                // than landing beneath a parent this transaction removes.
-                let parent = conn
-                    .query(
-                        "SELECT parent_thread_id FROM threads WHERE id = ?1",
-                        params![id.as_str()],
-                    )
-                    .await?
-                    .next()
-                    .await?
-                    .map(|row| row.opt_text(0))
-                    .transpose()?
-                    .flatten();
-                touch_hierarchy_conn(conn, parent.as_deref().unwrap_or(&id)).await?;
-                let mut rows = conn
-                    .query(
-                        "SELECT id FROM threads WHERE parent_thread_id = ?1",
-                        params![id.as_str()],
-                    )
+                // First, so a thread whose tenets carry verdicts is refused before
+                // anything else it owns is touched.
+                let released_tenets = crate::tenets::release_deleted_thread_conn(conn, &id).await?;
+                conn.execute(
+                    "UPDATE issues SET parent_thread_id = NULL WHERE parent_thread_id = ?1",
+                    params![id.as_str()],
+                )
+                .await?;
+                // Its children leave the thread's focus count, so a start
+                // held on it can no longer be held by it.
+                crate::execution::gates::sweep::notify_gate_evidence_changed();
+                conn.execute(
+                    "DELETE FROM comments WHERE thread_id = ?1",
+                    params![id.as_str()],
+                )
+                .await?;
+                conn.execute(
+                    "DELETE FROM messages WHERE channel_type = 'thread' AND channel_id = ?1",
+                    params![id.as_str()],
+                )
+                .await?;
+
+                crate::jobs::cleanup::delete_owned_jobs(
+                    conn,
+                    crate::jobs::cleanup::JobOwner::Thread,
+                    &id,
+                )
+                .await?;
+                conn.execute(
+                    "DELETE FROM wake_conditions WHERE home_kind = 'thread' AND home_id = ?1",
+                    params![id.as_str()],
+                )
+                .await?;
+                conn.execute(
+                    "DELETE FROM wake_schedules WHERE home_kind = 'thread' AND home_id = ?1",
+                    params![id.as_str()],
+                )
+                .await?;
+                conn.execute(
+                    "DELETE FROM wake_measures WHERE home_kind = 'thread' AND home_id = ?1",
+                    params![id.as_str()],
+                )
+                .await?;
+                conn.execute(
+                    "DELETE FROM service_schedules WHERE owner_thread = ?1",
+                    params![id.as_str()],
+                )
+                .await?;
+                conn.execute("DELETE FROM threads WHERE id = ?1", params![id.as_str()])
                     .await?;
-                let mut deleted = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    deleted.push(row.text(0)?);
-                }
-                drop(rows);
-                // Children before the parent, whose row they reference.
-                deleted.push(id);
-                let mut released_tenets = Vec::new();
-                let mut released_endorsements = false;
-                for thread in &deleted {
-                    let (tenets, endorsements) =
-                        delete_thread_rows_conn(conn, thread, now, &device_id).await?;
-                    released_tenets.push(tenets);
-                    released_endorsements |= endorsements;
-                }
-                Ok((deleted, released_tenets, released_endorsements))
+                Ok(released_tenets)
             })
         })
         .await
         .map_err(CairnError::from)?;
-    for released in released_tenets {
-        released.announce(emitter);
+    released_tenets.announce(emitter);
+    if let Err(error) = super::db_store::remove(&store_id).await {
+        tracing::error!(thread_id = %store_id, %error, "failed to remove deleted thread database");
     }
-    for thread in deleted {
-        if let Err(error) = super::db_store::remove(&thread).await {
-            tracing::error!(thread_id = %thread, %error, "failed to remove deleted thread database");
-        }
-    }
-    Ok(released_endorsements)
-}
-
-/// Delete one thread's row and the rows it owns, inside the caller's
-/// transaction. Returns the tenets it released and whether endorsements were.
-async fn delete_thread_rows_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    id: &str,
-    now: i64,
-    device_id: &str,
-) -> DbResult<(crate::tenets::ReleasedTenets, bool)> {
-    // First, so a thread whose tenets carry verdicts is refused before
-    // anything else it owns is touched.
-    let released_tenets = crate::tenets::release_deleted_thread_conn(conn, id).await?;
-    let released_endorsements =
-        crate::issues::endorsement::release_for_thread(conn, id, "thread_deleted", now, device_id)
-            .await?;
-    conn.execute(
-        "UPDATE issues SET parent_thread_id = NULL WHERE parent_thread_id = ?1",
-        params![id],
-    )
-    .await?;
-    // Its children leave the thread's focus count, so a start
-    // held on it can no longer be held by it.
-    crate::execution::gates::sweep::notify_gate_evidence_changed();
-    conn.execute("DELETE FROM comments WHERE thread_id = ?1", params![id])
-        .await?;
-    conn.execute(
-        "DELETE FROM messages WHERE channel_type = 'thread' AND channel_id = ?1",
-        params![id],
-    )
-    .await?;
-    crate::jobs::cleanup::delete_owned_jobs(conn, crate::jobs::cleanup::JobOwner::Thread, id)
-        .await?;
-    for table in ["wake_conditions", "wake_schedules", "wake_measures"] {
-        conn.execute(
-            &format!("DELETE FROM {table} WHERE home_kind = 'thread' AND home_id = ?1"),
-            params![id],
-        )
-        .await?;
-    }
-    conn.execute(
-        "DELETE FROM service_schedules WHERE owner_thread = ?1",
-        params![id],
-    )
-    .await?;
-    conn.execute("DELETE FROM threads WHERE id = ?1", params![id])
-        .await?;
-    Ok((released_tenets, released_endorsements > 0))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -823,265 +635,6 @@ mod tests {
         assert_eq!(detail.active_child_count, rows[0].active_child_count);
     }
 
-    fn child(project_id: &str, parent: &Thread, name: &str) -> CreateThread {
-        CreateThread {
-            parent_thread_id: Some(parent.id.clone()),
-            ..input(project_id, name)
-        }
-    }
-
-    async fn resolve(db: &LocalDb, home: &cairn_uri::ThreadHome) -> Option<String> {
-        super::super::thread_id_in_project(db, "project-a", home)
-            .await
-            .unwrap()
-    }
-
-    /// Child threads (tenet 1510): a name is unique among a parent's
-    /// children and among top-level threads, independently; the typed home
-    /// resolves each to its own row; and one level deep is enforced.
-    #[tokio::test]
-    async fn child_threads_are_named_per_parent_and_one_level_deep() {
-        let db = db("thread-children-names.db").await;
-        seed_project(&db, "project-a").await;
-        let execution = create(&db, input("project-a", "execution")).await.unwrap();
-        let harness = create(&db, input("project-a", "harness")).await.unwrap();
-        let top = create(&db, input("project-a", "latency")).await.unwrap();
-        let under_execution = create(&db, child("project-a", &execution, "latency"))
-            .await
-            .unwrap();
-        let under_harness = create(&db, child("project-a", &harness, "latency"))
-            .await
-            .unwrap();
-        assert_eq!(under_execution.parent_name.as_deref(), Some("execution"));
-        assert_eq!(home_of(&under_execution).path(), "execution/latency");
-
-        let nested = |parent: &str| cairn_uri::ThreadHome::nested(parent, "latency");
-        assert_eq!(
-            resolve(&db, &cairn_uri::ThreadHome::top("latency")).await,
-            Some(top.id)
-        );
-        assert_eq!(
-            resolve(&db, &nested("execution")).await,
-            Some(under_execution.id.clone())
-        );
-        assert_eq!(
-            resolve(&db, &nested("harness")).await,
-            Some(under_harness.id)
-        );
-        assert_eq!(resolve(&db, &nested("latency")).await, None);
-        // A child's leaf alone never resolves to the child.
-        assert_eq!(
-            resolve(&db, &cairn_uri::ThreadHome::top("execution:latency")).await,
-            None
-        );
-
-        let duplicate = create(&db, child("project-a", &execution, "latency"))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            duplicate.contains("already has a child thread named latency"),
-            "{duplicate}"
-        );
-        let grandchild = create(&db, child("project-a", &under_execution, "deeper"))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(grandchild.contains("one level deep"), "{grandchild}");
-        let reserved = create(&db, child("project-a", &execution, "chat"))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            reserved.contains("reserved") && reserved.contains("wakes"),
-            "{reserved}"
-        );
-        seed_project(&db, "project-b").await;
-        let elsewhere = create(&db, child("project-b", &execution, "other"))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(elsewhere.contains("parent's project"), "{elsewhere}");
-    }
-
-    /// Closing a parent closes its children in the same write; reopening the
-    /// parent leaves them closed; a child cannot reopen, or be created, under
-    /// a closed parent; deleting a parent deletes its children.
-    #[tokio::test]
-    async fn a_parent_closes_and_deletes_its_children_with_it() {
-        let db = db("thread-children-lifecycle.db").await;
-        seed_project(&db, "project-a").await;
-        let parent = create(&db, input("project-a", "execution")).await.unwrap();
-        let first = create(&db, child("project-a", &parent, "latency"))
-            .await
-            .unwrap();
-        let second = create(&db, child("project-a", &parent, "throughput"))
-            .await
-            .unwrap();
-        let status = |id: String, status| UpdateThread {
-            id,
-            name: None,
-            jurisdiction: None,
-            definition: None,
-            status: Some(status),
-            model: None,
-        };
-        use crate::models::ThreadStatus::{Active, Closed};
-        update(&db, status(second.id.clone(), Closed))
-            .await
-            .unwrap();
-        let closed = update(&db, status(parent.id.clone(), Closed))
-            .await
-            .unwrap();
-        assert_eq!(
-            closed
-                .closed_children
-                .iter()
-                .map(|(_, after)| after.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["latency"],
-            "only the open child is closed by its parent"
-        );
-        let state = |id: String| {
-            let db = &db;
-            async move { get(db, &id).await.unwrap().unwrap().status }
-        };
-        assert_eq!(state(first.id.clone()).await, Closed);
-
-        let refused = update(&db, status(first.id.clone(), Active))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            refused.contains("closed") && refused.contains("reopen"),
-            "{refused}"
-        );
-        let refused = create(&db, child("project-a", &parent, "new"))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(refused.contains("closed"), "{refused}");
-
-        update(&db, status(parent.id.clone(), Active))
-            .await
-            .unwrap();
-        assert_eq!(
-            state(first.id.clone()).await,
-            Closed,
-            "reopening the parent leaves children closed"
-        );
-        update(&db, status(first.id.clone(), Active)).await.unwrap();
-        assert_eq!(state(first.id.clone()).await, Active);
-
-        delete(
-            &db,
-            &crate::services::testing::CapturingEmitter::default(),
-            &parent.id,
-            "device",
-        )
-        .await
-        .unwrap();
-        for id in [parent.id, first.id, second.id] {
-            assert!(
-                get(&db, &id).await.unwrap().is_none(),
-                "{id} survives its parent"
-            );
-        }
-    }
-
-    /// A parent's deletion is one transaction over its owned subtree: when the
-    /// parent is refused (its tenets carry the operator's verdicts), its
-    /// children and their records are untouched.
-    #[tokio::test]
-    async fn a_refused_parent_deletion_leaves_its_children_and_their_records() {
-        let db = db("thread-children-refused-delete.db").await;
-        seed_project(&db, "project-a").await;
-        let parent = create(&db, input("project-a", "execution")).await.unwrap();
-        let child = create(&db, child("project-a", &parent, "latency"))
-            .await
-            .unwrap();
-        db.execute_script(format!(
-            "INSERT INTO tenets (id, project_id, number, proposing_thread_id, statement, status, verdict,
-                                 answered_at, origin, proposer_principal_json, created_at, updated_at)
-               VALUES ('tn-1', 'project-a', 1, '{parent}', 'Answered.', 'approved', 'yes', 1, 'standing', '{{}}', 1, 1);
-             INSERT INTO messages(id, channel_type, channel_id, sender_name, content, created_at)
-               VALUES ('child-message', 'thread', '{child}', 'system', 'hello', 1);",
-            parent = parent.id,
-            child = child.id,
-        ))
-        .await
-        .unwrap();
-        let child_session = session_job_id(&db, &child.id).await.unwrap();
-        assert!(child_session.is_some());
-
-        let refused = delete(
-            &db,
-            &crate::services::testing::CapturingEmitter::default(),
-            &parent.id,
-            "device",
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(refused.contains("close the thread instead"), "{refused}");
-        assert!(get(&db, &parent.id).await.unwrap().is_some());
-        assert!(get(&db, &child.id).await.unwrap().is_some());
-        assert_eq!(session_job_id(&db, &child.id).await.unwrap(), child_session);
-        let messages = db
-            .query_opt_text(
-                "SELECT id FROM messages WHERE channel_type = 'thread' AND channel_id = ?1",
-                (child.id.clone(),),
-            )
-            .await
-            .unwrap();
-        assert_eq!(messages.as_deref(), Some("child-message"));
-    }
-
-    /// A child created while its parent is being deleted either lands before
-    /// the delete (and goes with the parent) or is refused; the subtree is
-    /// never partly deleted and no child is left without its parent.
-    #[tokio::test]
-    async fn a_child_created_during_its_parents_deletion_is_never_orphaned() {
-        let db = db("thread-children-delete-race.db").await;
-        seed_project(&db, "project-a").await;
-        for round in 0..8 {
-            let parent = create(&db, input("project-a", &format!("parent-{round}")))
-                .await
-                .unwrap();
-            let existing = create(&db, child("project-a", &parent, "existing"))
-                .await
-                .unwrap();
-            let emitter = crate::services::testing::CapturingEmitter::default();
-            let (created, deleted) = tokio::join!(
-                create(&db, child("project-a", &parent, "racer")),
-                delete(&db, &emitter, &parent.id, "device"),
-            );
-            let orphans = db
-                .query_opt_text(
-                    "SELECT id FROM threads WHERE parent_thread_id IS NOT NULL
-                       AND parent_thread_id NOT IN (SELECT id FROM threads)",
-                    (),
-                )
-                .await
-                .unwrap();
-            assert_eq!(orphans, None, "round {round}: an orphaned child");
-            let parent_left = get(&db, &parent.id).await.unwrap().is_some();
-            let existing_left = get(&db, &existing.id).await.unwrap().is_some();
-            assert_eq!(
-                parent_left, existing_left,
-                "round {round}: the subtree was partly deleted"
-            );
-            assert_eq!(parent_left, deleted.is_err(), "round {round}");
-            if let Ok(racer) = created {
-                assert_eq!(
-                    get(&db, &racer.id).await.unwrap().is_some(),
-                    parent_left,
-                    "round {round}: the created child outlived or predeceased its parent"
-                );
-            }
-        }
-    }
-
     fn input(project_id: &str, name: &str) -> CreateThread {
         CreateThread {
             name: Some(name.into()),
@@ -1093,7 +646,6 @@ mod tests {
     /// claim about what the topic is called.
     fn unnamed(project_id: &str) -> CreateThread {
         CreateThread {
-            parent_thread_id: None,
             project_id: project_id.into(),
             name: None,
             jurisdiction: Some("Own this topic".into()),
@@ -1236,7 +788,6 @@ mod tests {
             &db,
             &crate::services::testing::CapturingEmitter::new(),
             &deleted.id,
-            "test-device",
         )
         .await
         .unwrap();
@@ -1713,34 +1264,13 @@ mod tests {
         .await
         .unwrap();
 
-        db.execute(
-            "INSERT INTO issue_endorsements(issue_id,principal_key,reason,since)
-             VALUES ('thread-deleted-work',?1,'remember',1)",
-            params![format!("thread:{}", thread.id)],
-        )
-        .await
-        .unwrap();
-        assert!(delete(
+        delete(
             &db,
             &crate::services::testing::CapturingEmitter::new(),
             &thread.id,
-            "test-device",
         )
         .await
-        .unwrap());
-        assert_eq!(
-            db.query_opt_text(
-                "SELECT ended_by FROM issue_endorsements WHERE issue_id='thread-deleted-work'",
-                (),
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some("thread_deleted")
-        );
-        assert_eq!(db.query_one(
-            "SELECT COUNT(*) FROM issue_endorsement_events WHERE issue_id='thread-deleted-work' AND action='release' AND cause='thread_deleted'", (), |row| row.i64(0),
-        ).await.unwrap(), 1);
+        .unwrap();
         for table in [
             "comments",
             "messages",

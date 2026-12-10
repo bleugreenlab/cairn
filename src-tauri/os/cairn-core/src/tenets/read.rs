@@ -172,7 +172,7 @@ pub struct TenetGate {
 #[serde(rename_all = "camelCase")]
 pub struct TenetEvidence {
     pub source_uri: String,
-    /// `supports`, `contradicts`, or `retires`.
+    /// `supports` or `contradicts`.
     pub sign: String,
     /// The probability of the chosen sign. Measured when `measured_by` is set;
     /// otherwise the judge reported it about itself.
@@ -184,9 +184,6 @@ pub struct TenetEvidence {
     /// The proposing thread's judgment that this row misreads the work, when
     /// it made one. The row and its sign stand either way.
     pub dismissal: Option<EvidenceDismissal>,
-    /// For a `retires` row, the retired names from the merged diff that the
-    /// tenet's text carries; empty otherwise.
-    pub matched_terms: Vec<String>,
 }
 
 /// A proposing thread's dismissal of one evidence row.
@@ -303,15 +300,9 @@ pub async fn thread_named(db: &LocalDb, project_id: &str, name: &str) -> Result<
     let project = project_id.to_string();
     let wanted = name.to_string();
     db.read(|conn| {
-        Box::pin(async move {
-            // A surface's bare `thread` name selects a top-level thread.
-            crate::threads::thread_id_by_home_conn(
-                conn,
-                &project,
-                &cairn_uri::ThreadHome::top(wanted),
-            )
-            .await
-        })
+        Box::pin(
+            async move { crate::threads::thread_id_by_name_conn(conn, &project, &wanted).await },
+        )
     })
     .await
     .map_err(|error| format!("Failed to resolve thread {name}: {error}"))?
@@ -501,7 +492,7 @@ async fn evidence_by_tenet(
     let rows = db
         .query_all(
             "SELECT tenet_id, source_uri, sign, confidence, measured_by, evaluated_at,
-                    dismissed_at, dismissed_by_thread_id, dismissed_reason, detail
+                    dismissed_at, dismissed_by_thread_id, dismissed_reason
              FROM tenet_evidence WHERE project_id = ?1
              ORDER BY evaluated_at DESC, id",
             (project_id.to_string(),),
@@ -512,18 +503,6 @@ async fn evidence_by_tenet(
                     }
                     _ => None,
                 };
-                let matched_terms = row
-                    .opt_text(9)?
-                    .and_then(|detail| serde_json::from_str::<serde_json::Value>(&detail).ok())
-                    .and_then(|detail| {
-                        detail["matched_terms"].as_array().map(|terms| {
-                            terms
-                                .iter()
-                                .filter_map(|term| term.as_str().map(str::to_string))
-                                .collect()
-                        })
-                    })
-                    .unwrap_or_default();
                 Ok((
                     row.text(0)?,
                     TenetEvidence {
@@ -533,7 +512,6 @@ async fn evidence_by_tenet(
                         measured_by: row.opt_text(4)?,
                         evaluated_at: row.i64(5)?,
                         dismissal: None,
-                        matched_terms,
                     },
                     dismissed,
                 ))

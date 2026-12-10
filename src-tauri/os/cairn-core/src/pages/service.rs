@@ -38,42 +38,6 @@ pub struct PageServiceRequest {
     pub params: Value,
 }
 
-/// The URIs of the pages of thread `thread` whose newest version declares the
-/// thread service `service_uri`: the pages a delete of that service leaves
-/// calling a name that answers `unknown_service`.
-pub async fn pages_declaring_service(
-    orch: &Orchestrator,
-    project_key: &str,
-    thread: &str,
-    service_uri: &str,
-) -> Result<Vec<String>, String> {
-    let wanted = DeclaredService::parse(service_uri)?.canonical();
-    let owner = super::PageAddress {
-        project: project_key.to_string(),
-        number: 0,
-        exec_seq: 0,
-        node_id: thread.to_string(),
-        name: String::new(),
-    };
-    let db = orch.db.for_project(project_key).await;
-    let (_, pages) = super::store::list_owner_pages(&db, &owner).await?;
-    Ok(pages
-        .into_iter()
-        .filter(|(_, row)| {
-            service_names(&row.data).iter().any(|entry| {
-                DeclaredService::parse(entry).is_ok_and(|entry| entry.canonical() == wanted)
-            })
-        })
-        .map(|(name, _)| {
-            super::PageAddress {
-                name,
-                ..owner.clone()
-            }
-            .uri()
-        })
-        .collect())
-}
-
 fn answer_error(code: &str, message: &str) -> Value {
     json!({ "ok": false, "error": { "code": code, "message": message } })
 }
@@ -159,7 +123,7 @@ pub async fn page_service(
         DeclaredService::Project(id) => (ServiceOwner::Project, id.clone()),
         DeclaredService::Thread {
             project,
-            home: thread,
+            thread,
             service,
         } => {
             if *project != project_key {

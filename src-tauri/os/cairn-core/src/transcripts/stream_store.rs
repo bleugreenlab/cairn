@@ -109,11 +109,6 @@ pub fn insert_event_stamping_pushes(
                         conn, &pushes, &event.id,
                     )
                     .await?;
-                    for (ordinal, push) in pushes.iter().enumerate() {
-                        cairn_db::operator_deliveries::record_push_event_conn(
-                            conn, &push.id, &event.id, ordinal as i64,
-                        ).await?;
-                    }
                     if stamped < pushes.len() {
                         log::info!(
                             "resume briefing {} stamped {stamped} of {} pushes; the rest were superseded while rendering or already delivered",
@@ -126,39 +121,6 @@ pub fn insert_event_stamping_pushes(
                     // delivery stamp commit or roll back together.
                     crate::orchestrator::attention_push::advance_read_cursors_conn(conn, &push_ids)
                         .await?;
-                }
-                Ok(count > 0)
-            })
-        })
-        .await
-        .map_err(|e| e.to_string())
-    })
-}
-
-/// Insert the `user` event a launch carried a thread message on and, in the
-/// **same transaction**, record that message in the operator-input ledger:
-/// the carrying-event seam [`insert_event_stamping_pushes`] is for a push, for
-/// a thread's opening delivered without one. Mirrors [`insert_event`]; a
-/// duplicate event id records nothing.
-pub fn insert_event_recording_thread_input(
-    db: Arc<LocalDb>,
-    event: EventInsert,
-    message_id: String,
-) -> Result<bool, String> {
-    block_on_stream_db(async move {
-        db.write(|conn| {
-            let event = event.clone();
-            let message_id = message_id.clone();
-            Box::pin(async move {
-                let count = insert_event_conn(conn, &event).await?;
-                if count > 0 {
-                    record_read_tokens_if_applicable(conn, &event).await?;
-                    cairn_db::operator_deliveries::record_thread_event_conn(
-                        conn,
-                        &message_id,
-                        &event.id,
-                    )
-                    .await?;
                 }
                 Ok(count > 0)
             })

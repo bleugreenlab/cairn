@@ -29,9 +29,7 @@ pub async fn backfill_tool_invocations(db: &LocalDb) -> DbResult<ToolBackfillSum
 ///
 /// A second marker versions the narrower result-timestamp repair added after `result_ts`
 /// existed: installs that already completed the original pass only revisit runs
-/// that have NULL-result tool_invocations rows. A third records the excerpt
-/// and shape of the last 30 days' failed calls, indexed before
-/// `tool_invocations` kept them.
+/// that have NULL-result tool_invocations rows.
 pub async fn run_historical_backfill(db: &LocalDb) -> DbResult<()> {
     let ran_full_backfill = if historical_backfill_complete(db).await? {
         false
@@ -50,29 +48,15 @@ pub async fn run_historical_backfill(db: &LocalDb) -> DbResult<()> {
         true
     };
 
-    if !marker_set(db, TOOL_RESULTS_MARKER).await? {
+    if !tool_result_backfill_complete(db).await? {
         if !ran_full_backfill {
             queries::reconcile_tool_invocation_results(db).await?;
         }
-        set_marker(db, TOOL_RESULTS_MARKER).await?;
-    }
-
-    if !marker_set(db, TOOL_ERROR_TEXT_MARKER).await? {
-        let filled = queries::backfill_tool_error_text(db).await?;
-        log::info!(
-            "analytics tool error text backfill: runs={} rows={}",
-            filled.runs_processed,
-            filled.rows_written
-        );
-        set_marker(db, TOOL_ERROR_TEXT_MARKER).await?;
+        mark_tool_result_backfill_complete(db).await?;
     }
 
     Ok(())
 }
-
-/// `analytics_rollup_backfill_state` columns marking one-time Tier B repairs.
-const TOOL_RESULTS_MARKER: &str = "tool_results_backfilled_at";
-const TOOL_ERROR_TEXT_MARKER: &str = "tool_error_text_backfilled_at";
 
 async fn historical_backfill_complete(db: &LocalDb) -> DbResult<bool> {
     db.query_one(
@@ -95,19 +79,19 @@ async fn mark_historical_backfill_complete(db: &LocalDb) -> DbResult<()> {
     .map(|_| ())
 }
 
-async fn marker_set(db: &LocalDb, marker: &'static str) -> DbResult<bool> {
+async fn tool_result_backfill_complete(db: &LocalDb) -> DbResult<bool> {
     db.query_one(
-        format!("SELECT {marker} FROM analytics_rollup_backfill_state WHERE id = 1"),
+        "SELECT tool_results_backfilled_at FROM analytics_rollup_backfill_state WHERE id = 1",
         (),
         |row| Ok(row.opt_i64(0)?.is_some()),
     )
     .await
 }
 
-async fn set_marker(db: &LocalDb, marker: &'static str) -> DbResult<()> {
+async fn mark_tool_result_backfill_complete(db: &LocalDb) -> DbResult<()> {
     let now = chrono::Utc::now().timestamp();
     db.execute(
-        format!("UPDATE analytics_rollup_backfill_state SET {marker} = ?1 WHERE id = 1"),
+        "UPDATE analytics_rollup_backfill_state SET tool_results_backfilled_at = ?1 WHERE id = 1",
         (now,),
     )
     .await

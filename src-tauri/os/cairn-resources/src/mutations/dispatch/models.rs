@@ -1,12 +1,10 @@
-//! The writes the facet's read side accepts.
+//! Stopping a model session through the cairn-models facet.
 //!
-//! Stopping a model session is the node stop reached by another address: the
-//! session resolves to its live run, and that run goes through the same
-//! `stop_session` a node's `action:"stop"` does, so the turn is interrupted,
-//! the session parks warm and resumable, and child runs stop with it.
-//!
-//! Pausing or resuming the embedding backfill goes through the one control
-//! Settings uses (`Orchestrator::set_embedding_backfill_paused`).
+//! The one write the facet's read side accepts. It is the node stop reached by
+//! another address: the session resolves to its live run, and that run goes
+//! through the same `stop_session` a node's `action:"stop"` does, so the turn
+//! is interrupted, the session parks warm and resumable, and child runs stop
+//! with it.
 
 use super::super::{build_failure, payload_str};
 use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
@@ -23,9 +21,6 @@ pub(super) async fn dispatch(
     dry_run: bool,
     resource: &CairnResource,
 ) -> ResourceMutationResult<Option<String>> {
-    if let (CairnResource::ModelsEmbeddings, ChangeMode::Patch) = (resource, item.mode) {
-        return backfill(orch, index, item, dry_run).await.map(Some);
-    }
     let (CairnResource::ModelsSession { id }, ChangeMode::Patch) = (resource, item.mode) else {
         return Ok(None);
     };
@@ -65,45 +60,4 @@ pub(super) async fn dispatch(
     Ok(Some(format!(
         "Stopped session {key}: interrupted run {run_id}'s active turn and parked the session warm (resumable; cascades to child runs)"
     )))
-}
-
-/// `action:"pause"` or `"resume"` on `cairn://models/embeddings`.
-async fn backfill(
-    orch: &Orchestrator,
-    index: usize,
-    item: &ChangeItem,
-    dry_run: bool,
-) -> ResourceMutationResult<String> {
-    let refused = || {
-        build_failure(
-            index,
-            item,
-            "payload.action must be \"pause\" or \"resume\": cairn://models/embeddings pauses or resumes the history backfill; change the model with a cairn://settings patch of embeddingModel",
-        )
-    };
-    let payload = item.payload.as_ref().ok_or_else(refused)?;
-    let paused = match payload_str(payload, "action", &[]) {
-        Some("pause") => true,
-        Some("resume") => false,
-        _ => return Err(refused()),
-    };
-    if dry_run {
-        return Ok(format!(
-            "Would {} the history backfill",
-            if paused { "pause" } else { "resume" }
-        ));
-    }
-    let status = orch
-        .set_embedding_backfill_paused(paused)
-        .await
-        .map_err(|error| build_failure(index, item, error))?;
-    let progress = status
-        .turns
-        .map(|turns| format!(" Turns {} / {}.", turns.embedded, turns.eligible))
-        .unwrap_or_default();
-    Ok(if paused {
-        format!("Paused the history backfill: the turn walk over old history and the resource sweep hold where they are; new turns, writes, filings and search queries still embed.{progress} Resume with action:\"resume\".")
-    } else {
-        format!("Resumed the history backfill from where it stopped.{progress}")
-    })
 }

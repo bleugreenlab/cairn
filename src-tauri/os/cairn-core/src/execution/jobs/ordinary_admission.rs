@@ -6,10 +6,6 @@ use crate::storage::RowExt;
 use std::sync::Arc;
 
 use super::private_lane::WORKSPACE;
-
-mod host_offline;
-pub(super) use host_offline::launch_owed_successors;
-
 const OWNER: &str = "ordinary-session-promoter";
 
 /// The lease owner this boot's promoter stamps on private rows. The boot id
@@ -39,44 +35,16 @@ struct OrdinaryLaunchState {
     project_id: String,
     session_status: String,
     current_session_id: Option<String>,
-    /// The run the prepared turn is bound to now.
-    turn_run_id: Option<String>,
-    correction: CorrectionOwnership,
 }
 
-use cairn_db::storage::message_replacements::CorrectionOwnership;
-
-/// Refusal for a correction's packet whose turn no longer owns the job's
-/// current correction: a newer edit installed, the head moved, or the turn was
-/// settled. Its prepared input never reaches a provider.
-const STALE_CORRECTION_REFUSAL: &str = "prepared correction is no longer the job's current history";
-/// Refusal for a correction's packet while an edit is reserved on its job.
-/// The turn stays the correction's; the edit's stop, or the redrive after the
-/// edit fails, decides what runs next.
-const BLOCKED_CORRECTION_REFUSAL: &str = "an edit is reserved on this job";
-
 impl OrdinaryLaunchState {
-    /// Why the prepared launch of `run_id` in `session_id` must not start now.
-    /// Read under the job's launch lock immediately before the provider start,
-    /// so it is the final word on the packet.
-    fn refusal_reason(&self, session_id: &str, run_id: &str) -> Option<&'static str> {
+    fn refusal_reason(&self, session_id: &str) -> Option<&'static str> {
         if self.session_status != "open" || self.current_session_id.as_deref() != Some(session_id) {
-            return Some("session closed before launch");
-        }
-        if self.run_status != "starting" || !self.turn_awaits_launch {
-            return Some("run or turn is no longer launchable");
-        }
-        match self.correction {
-            CorrectionOwnership::NotCorrection => None,
-            CorrectionOwnership::Stale => Some(STALE_CORRECTION_REFUSAL),
-            CorrectionOwnership::Blocked => Some(BLOCKED_CORRECTION_REFUSAL),
-            // A correction travels only in the packet its turn is bound to:
-            // a packet left behind by an earlier withdrawal never matches a
-            // turn a later launch rebound.
-            CorrectionOwnership::Current if self.turn_run_id.as_deref() != Some(run_id) => {
-                Some("run or turn is no longer launchable")
-            }
-            CorrectionOwnership::Current => None,
+            Some("session closed before launch")
+        } else if self.run_status != "starting" || !self.turn_awaits_launch {
+            Some("run or turn is no longer launchable")
+        } else {
+            None
         }
     }
 }
@@ -89,39 +57,20 @@ fn load_ordinary_launch_state(
     let run = run_id.to_string();
     let turn = turn_id.to_string();
     run_db(async move {
-        db.read(|conn| {
-            let (run, turn) = (run.clone(), turn.clone());
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        format!(
-                            "SELECT r.status,{},j.project_id,s.status,j.current_session_id,t.run_id FROM runs r JOIN jobs j ON j.id=r.job_id JOIN sessions s ON s.id=r.session_id JOIN turns t ON t.id=?2 WHERE r.id=?1",
-                            super::TURN_AWAITS_LAUNCH_SQL
-                        ),
-                        (run.as_str(), turn.as_str()),
-                    )
-                    .await?;
-                let Some(row) = rows.next().await? else {
-                    return Ok(None);
-                };
-                let (run_status, turn_awaits_launch, project_id, session_status) =
-                    (row.text(0)?, row.i64(1)? != 0, row.text(2)?, row.text(3)?);
-                let (current_session_id, turn_run_id) = (row.opt_text(4)?, row.opt_text(5)?);
-                drop(rows);
-                let correction =
-                    cairn_db::storage::message_replacements::correction_ownership_conn(conn, &turn)
-                        .await?;
-                Ok(Some(OrdinaryLaunchState {
-                    run_status,
-                    turn_awaits_launch,
-                    project_id,
-                    session_status,
-                    current_session_id,
-                    turn_run_id,
-                    correction,
-                }))
-            })
-        })
+        db.query_opt(
+            format!(
+                "SELECT r.status,{},j.project_id,s.status,j.current_session_id FROM runs r JOIN jobs j ON j.id=r.job_id JOIN sessions s ON s.id=r.session_id JOIN turns t ON t.id=?2 WHERE r.id=?1",
+                super::TURN_AWAITS_LAUNCH_SQL
+            ),
+            (run, turn),
+            |row| Ok(OrdinaryLaunchState {
+                run_status: row.text(0)?,
+                turn_awaits_launch: row.i64(1)? != 0,
+                project_id: row.text(2)?,
+                session_status: row.text(3)?,
+                current_session_id: row.opt_text(4)?,
+            }),
+        )
         .await
         .map_err(|e| e.to_string())
     })
@@ -145,7 +94,7 @@ fn resume_warm_race(
     })?;
     let state = load_ordinary_launch_state(owning.clone(), &snapshot.run_id, &snapshot.turn_id)?
         .ok_or_else(|| "prepared ordinary warm continuation is no longer durable".to_string())?;
-    if let Some(reason) = state.refusal_reason(&snapshot.session_id, &snapshot.run_id) {
+    if let Some(reason) = state.refusal_reason(&snapshot.session_id) {
         return withdraw_unlaunched(orch, lease, snapshot, launch_guard, reason);
     }
     let project_id = state.project_id;
@@ -384,32 +333,14 @@ pub(super) fn enqueue_or_start(
     prepared: &mut PreparedJob,
     identity_override: Option<crate::identity::UserIdentity>,
 ) -> Result<bool, String> {
-    if crate::previews::runner::is_preview_runner() {
-        return Err(crate::previews::runner::AGENTS_REFUSED.to_string());
-    }
     let backend = backend_for(prepared);
     let capability = backend.runtime_launch_capability(&crate::backends::RuntimeLaunch {
         is_ephemeral_call: false,
         server_instance_key: None,
     })?;
-    let needs_network = backend.launch_needs_host_network(
-        orch,
-        Some(&prepared.project_id),
-        prepared.job_model.as_ref().map(Model::as_str),
-    );
-    // A stateless launch has no durable row while it can start, but one that
-    // must wait for this machine's network takes the durable queue like any
-    // other: its claim adds no process, so it is charged nothing, and it waits
-    // there through restarts, visible as a network wait, until recovery
-    // promotes its lane. Any launch held here is queued carrying its wait.
-    let network_hold = if needs_network {
-        orch.host_network.offline_hold()
-    } else {
-        None
-    };
-    if capability.class == crate::backends::RuntimeClass::StatelessHttp && network_hold.is_none() {
+    if capability.class == crate::backends::RuntimeClass::StatelessHttp {
         if !orch.startup_readiness.is_ready() {
-            defer_stateless_start(orch, prepared, identity_override, needs_network);
+            defer_stateless_start(orch, prepared, identity_override);
             return Ok(false);
         }
         return start_stateless_now(orch, prepared, identity_override, &mut None);
@@ -443,12 +374,6 @@ pub(super) fn enqueue_or_start(
             session_id: session_id.clone(),
             source_backend_id: source_backend_id.clone(),
         },
-        // A rewind is not idempotent, so it must never ride a launch intent
-        // that recovery could replay; only message replacement starts one.
-        crate::backends::SessionStart::Rewind { .. } => return Err(
-            "a native rewind is started only by message replacement, never by ordinary admission"
-                .to_string(),
-        ),
     };
     let routed_provider =
         crate::credentials::RoutedProvider::for_backend(&backend.name().to_ascii_lowercase());
@@ -577,7 +502,6 @@ pub(super) fn enqueue_or_start(
                         server_instance_key: claim.server_instance_key,
                         logical_stream_units: claim.logical_stream_units,
                         estimated_memory_bytes: claim.estimated_memory_bytes,
-                        requires_network: needs_network,
                     },
                     // An operator waiting on this launch goes ahead of background
                     // work; the urgent burst bound keeps ordinary work moving.
@@ -585,7 +509,6 @@ pub(super) fn enqueue_or_start(
                     now,
                 },
                 snapshot,
-                network_hold,
             )
             .await
             .map(|_| ())
@@ -647,7 +570,7 @@ fn start_stateless_now(
     let launch_state = load_ordinary_launch_state(owning, &prepared.run_id, &prepared.turn_id)?;
     let refusal = launch_state
         .as_ref()
-        .map(|state| state.refusal_reason(&prepared.session_id, &prepared.run_id))
+        .map(|state| state.refusal_reason(&prepared.session_id))
         .unwrap_or(Some("run or turn is no longer launchable"));
     if let Some(reason) = refusal {
         return_undelivered_attention(
@@ -656,12 +579,12 @@ fn start_stateless_now(
             &prepared.turn_id,
             TurnDelivery::Unknown,
         );
-        let withdrawn = settle_unlaunched_run(orch, &prepared.run_id, &prepared.turn_id)?;
+        let settled = settle_unlaunched_run(orch, &prepared.run_id, &prepared.turn_id)?;
         // Recomputing may launch a successor: neither the old launch claim nor
         // this non-reentrant mutex may survive into it.
         drop(prepared.launch_claim.take());
         drop(launch_guard);
-        if withdrawn != Withdrawn::NotOurs {
+        if settled {
             log::info!(
                 "withdrew stateless launch of run {}: {reason}",
                 prepared.run_id
@@ -674,7 +597,6 @@ fn start_stateless_now(
                 );
             }
         }
-        relaunch_kept_replacement(orch, &prepared.job_id, withdrawn);
         return Ok(false);
     }
     let started = super::start_ordinary_session_now(orch, prepared, identity_override);
@@ -703,16 +625,10 @@ fn start_stateless_now(
 /// its start returns. The caller reads `started=false` and hands the launch's
 /// attention delivery over, exactly as for a queued launch, so every exit here
 /// that ends without a process returns that delivery.
-///
-/// Readiness follows the reconciliation of this machine's route, which a
-/// launch deferred before it could not see. One that `needs_network` and
-/// finds the machine confirmed offline once released re-enters admission,
-/// which queues it durably for the network instead of starting it.
 fn defer_stateless_start(
     orch: &Orchestrator,
     prepared: &mut PreparedJob,
     identity_override: Option<crate::identity::UserIdentity>,
-    needs_network: bool,
 ) {
     let claim = prepared
         .launch_claim
@@ -741,23 +657,6 @@ fn defer_stateless_start(
         orch.startup_readiness.wait_ready_blocking();
         let run_id = deferred.run_id.clone();
         let turn_id = deferred.turn_id.clone();
-        if needs_network && orch.host_network.offline_hold().is_some() {
-            if let Err(error) = enqueue_or_start(&orch, &mut deferred, identity_override) {
-                log::warn!("deferred stateless launch of run {run_id} could not wait for the network: {error}");
-                terminalize_failed_start(
-                    &orch,
-                    &run_id,
-                    &deferred.session_id,
-                    &deferred.job_id,
-                    &turn_id,
-                    &error,
-                    TurnDelivery::Unknown,
-                    deferred.launch_claim.take(),
-                    None,
-                );
-            }
-            return;
-        }
         // The locked handoff revalidates durable session, run and turn facts;
         // missing or unreadable facts never permit a provider prompt.
         let mut registration = None;
@@ -777,7 +676,6 @@ fn defer_stateless_start(
                 &error,
                 TurnDelivery::Unknown,
                 deferred.launch_claim.take(),
-                None,
             );
         }
         // Dropping `deferred` releases its launch claim, now that the process
@@ -864,7 +762,6 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
             }
         }
         let floor = orch.process_floor_refusal();
-        let offline = orch.host_network.offline_hold();
         let now = chrono::Utc::now().timestamp();
         let decision = run_db(async move {
             crate::storage::lease_next_admission_within(
@@ -879,7 +776,6 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
                 spawn_window,
                 crate::storage::MemoryPriority::Interactive,
                 floor.as_ref(),
-                offline.as_ref(),
             )
             .await
             .map_err(|error| error.to_string())
@@ -912,13 +808,6 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
                 // frees one promotes again.
                 if matches!(shortfall, crate::storage::LaneShortfall::Ramp { .. }) {
                     super::private_lane::note_ramp_hold(orch, &head_request_id);
-                    return Ok(());
-                }
-                // Only launches waiting for the network are queued: nothing is
-                // evicted for them, and calls that yield to queued sessions
-                // need not yield to these. Recovery promotes the lane again.
-                if matches!(shortfall, crate::storage::LaneShortfall::HostOffline { .. }) {
-                    super::calls::promote_queued_call_lanes(orch);
                     return Ok(());
                 }
                 // A spawn in flight is about to change what the probe reads, and
@@ -1025,14 +914,9 @@ fn start_leased(
     let session_id = snapshot.session_id.clone();
     let job_id = snapshot.job_id.clone();
     let turn_id = snapshot.turn_id.clone();
-    // The exact launch, which a successor replays if this start is cut off by
-    // this machine's outage.
-    let replay = snapshot.clone();
     let mut registration = None;
     let mut delivery = TurnDelivery::Unknown;
-    orch.start_attempts.open(&run_id);
     let result = start_leased_inner(orch, &lease, snapshot, &mut registration, &mut delivery);
-    let attempt = orch.start_attempts.take(&run_id);
     if let Err(error) = &result {
         let launch_lock = orch.job_launch_lock(&job_id);
         let launch_guard = launch_lock
@@ -1048,19 +932,7 @@ fn start_leased(
                 .capture_turn_owner_for_identity(identity)
                 .is_some_and(|owner| owner.turn_id() != turn_id)
         });
-        // A process that registered got past its handshake, so only a start
-        // whose process never did can have been cut off by an outage.
-        let outage = (!newer_turn && registration.is_none())
-            .then(|| {
-                attempt
-                    .as_ref()
-                    .and_then(|attempt| host_offline::attributable_outage(orch, attempt))
-            })
-            .flatten();
-        // A start the outage may take keeps its lease until the transition
-        // answers, so the lease is journalled for what actually happened and
-        // covers the run while the transition writes.
-        if !newer_turn && outage.is_none() {
+        if !newer_turn {
             // Journal only the lease this launch held. Never take a claim from
             // the current run-id pointer: it may belong to a replacement.
             let state = if registration.is_some() {
@@ -1078,28 +950,6 @@ fn start_leased(
             }
         }
         drop(launch_guard);
-        if let (Some(episode), Some(attempt)) = (outage.as_deref(), attempt.as_ref()) {
-            let owed = host_offline::owe_successor(orch, &replay, episode, error, attempt)
-                .unwrap_or_else(|owe_error| {
-                    log::warn!(
-                        "could not owe run {run_id} a successor after this machine's outage: {owe_error}"
-                    );
-                    false
-                });
-            let state = if owed { "cancelled" } else { "failed" };
-            if let Err(finish_error) = finish(orch, &lease, state, Some(error)) {
-                if !owed {
-                    return Err(format!(
-                        "{error}; additionally failed to terminalize admission lease: {finish_error}"
-                    ));
-                }
-                log::warn!("ordinary admission {run_id} lease was not journalled after its outage: {finish_error}");
-            }
-            if owed {
-                host_offline::launch_owed_successor(orch, &run_id);
-                return Ok(false);
-            }
-        }
         terminalize_failed_start(
             orch,
             &run_id,
@@ -1109,32 +959,9 @@ fn start_leased(
             error,
             delivery,
             None,
-            attempt.as_ref(),
         );
     }
     result
-}
-
-fn session_start_of(start: crate::storage::PreparedSessionStart) -> crate::backends::SessionStart {
-    match start {
-        crate::storage::PreparedSessionStart::New { session_id } => {
-            crate::backends::SessionStart::New { session_id }
-        }
-        crate::storage::PreparedSessionStart::Resume {
-            session_id,
-            backend_id,
-        } => crate::backends::SessionStart::Resume {
-            session_id,
-            backend_id,
-        },
-        crate::storage::PreparedSessionStart::Fork {
-            session_id,
-            source_backend_id,
-        } => crate::backends::SessionStart::Fork {
-            session_id,
-            source_backend_id,
-        },
-    }
 }
 
 /// Fail a launch whose start failed after its source was told admission owns
@@ -1152,10 +979,7 @@ fn terminalize_failed_start(
     error: &str,
     delivery: TurnDelivery,
     launch_claim: Option<crate::orchestrator::JobLaunchClaim>,
-    attempt: Option<&crate::backends::start_attempt::StartAttempt>,
 ) {
-    let start_phase = attempt.map(|attempt| attempt.phase.as_str());
-    let handshake_started_at = attempt.and_then(|attempt| attempt.handshake_started_at);
     let launch_lock = orch.job_launch_lock(job_id);
     let launch_guard = launch_lock
         .lock()
@@ -1214,17 +1038,9 @@ fn terminalize_failed_start(
                     if !preserve_run {
                         conn.execute(
                             "UPDATE runs SET status='crashed',error_message=?1,exit_reason='session_start_failed',
-                             exited_at=?2,updated_at=?2,start_phase=?5,handshake_started_at=?6
-                             WHERE id=?3 AND status IN ('starting','live')
+                             exited_at=?2,updated_at=?2 WHERE id=?3 AND status IN ('starting','live')
                              AND NOT EXISTS (SELECT 1 FROM turns WHERE run_id=?3 AND id!=?4 AND state IN ('pending','running'))",
-                            cairn_db::turso::params![
-                                error.as_str(),
-                                now,
-                                run_id.as_str(),
-                                turn_id.as_str(),
-                                start_phase,
-                                handshake_started_at
-                            ],
+                            cairn_db::turso::params![error.as_str(), now, run_id.as_str(), turn_id.as_str()],
                         ).await?;
                     }
                     Ok(())
@@ -1246,7 +1062,11 @@ fn terminalize_failed_start(
             if let Err(error) = crate::execution::advancement::recompute_job(orch, job_id) {
                 log::error!("could not recompute job {job_id} after launch failure: {error}");
             }
-            super::wake_waiters_of_settled_job(orch, job_id, (!preserve_run).then_some(run_id));
+            super::wake_waiters_after_start_failure(
+                orch,
+                job_id,
+                (!preserve_run).then_some(run_id),
+            );
         }
         Err(mark_error) => {
             log::error!("could not mark promoted job {job_id} start failed: {mark_error}");
@@ -1317,7 +1137,7 @@ fn start_leased_inner(
         load_ordinary_launch_state(owning.clone(), &snapshot.run_id, &snapshot.turn_id)?;
     let refusal = launch_state
         .as_ref()
-        .map(|state| state.refusal_reason(&snapshot.session_id, &snapshot.run_id))
+        .map(|state| state.refusal_reason(&snapshot.session_id))
         .unwrap_or(Some("run or turn is no longer launchable"));
     if let Some(reason) = refusal {
         return withdraw_unlaunched(orch, lease, &snapshot, launch_guard, reason);
@@ -1330,15 +1150,6 @@ fn start_leased_inner(
     // `queued` under its own generation, the prepared launch stays as it was,
     // and the next pass records the shortfall and holds it.
     let OrdinaryLease::Private(private) = lease;
-    // The same boundary for this machine's route, for every launch that needs
-    // it, whether it spawns a process or rides a shared server: the lease may
-    // predate the outage. The row returns to `queued` carrying its wait, in
-    // one write fenced by this generation; nothing is charged to the launch.
-    if private.resource_claim.requires_network {
-        if let Some(hold) = orch.host_network.offline_hold() {
-            return hold_for_host_network(orch, private, &hold, launch_guard);
-        }
-    }
     if private.resource_claim.spawns_dedicated_process() {
         if let Some(floor) = orch.process_floor_refusal() {
             transition(orch, lease, "leased", "queued")?;
@@ -1361,7 +1172,25 @@ fn start_leased_inner(
     }
     transition(orch, lease, "leased", "starting")?;
     let prompt = snapshot.prompt.clone();
-    let session_start = session_start_of(snapshot.session_start);
+    let session_start = match snapshot.session_start {
+        crate::storage::PreparedSessionStart::New { session_id } => {
+            crate::backends::SessionStart::New { session_id }
+        }
+        crate::storage::PreparedSessionStart::Resume {
+            session_id,
+            backend_id,
+        } => crate::backends::SessionStart::Resume {
+            session_id,
+            backend_id,
+        },
+        crate::storage::PreparedSessionStart::Fork {
+            session_id,
+            source_backend_id,
+        } => crate::backends::SessionStart::Fork {
+            session_id,
+            source_backend_id,
+        },
+    };
     let agent_config: Option<AgentConfig> = serde_json::from_value(snapshot.agent_config)
         .map_err(|e| format!("restore ordinary agent config: {e}"))?;
     let output: Option<OutputSchemaInfo> = snapshot
@@ -1526,61 +1355,6 @@ fn start_leased_inner(
     }
 }
 
-/// Return a leased launch to the queue because this machine lost its route
-/// after the lease: `Ok(false)`, nothing started, nothing failed. The caller's
-/// warming slot is released as for any start that did not happen.
-///
-/// Recovery promotes every lane once. If it fired while this write was in
-/// flight, its pass found this row still leased and passed it by, so the
-/// route is read once more after the write: recovered means promote here,
-/// still offline means leave the row for recovery, with no pass of its own
-/// that could requeue it again.
-fn hold_for_host_network(
-    orch: &Orchestrator,
-    lease: &crate::storage::AdmissionRequest,
-    hold: &crate::storage::HostOfflineHold,
-    launch_guard: std::sync::MutexGuard<'_, ()>,
-) -> Result<bool, String> {
-    let owner = lease
-        .lease_owner
-        .clone()
-        .ok_or_else(|| "private ordinary lease has no owner".to_string())?;
-    let returned = run_db({
-        let db = orch.db.local.clone();
-        let request_id = lease.request_id.clone();
-        let generation = lease.lease_generation;
-        let episode_id = hold.episode_id.clone();
-        async move {
-            crate::storage::host_network::return_lease_for_host_network(
-                &db,
-                &request_id,
-                &owner,
-                generation,
-                &episode_id,
-                chrono::Utc::now().timestamp(),
-            )
-            .await
-            .map_err(|error| error.to_string())
-        }
-    })?;
-    drop(launch_guard);
-    if !returned {
-        return Err(format!(
-            "ordinary admission {} lease was replaced before its network hold",
-            lease.request_id
-        ));
-    }
-    log::info!(
-        "ordinary admission {} returned to the queue before its start: this machine has had no network since {}",
-        lease.request_id,
-        hold.since
-    );
-    if orch.host_network.offline_hold().is_none() {
-        promote_private_lane(orch, &lease.resource_lane);
-    }
-    Ok(false)
-}
-
 /// Exit reason for the run of a leased launch the promoter withdrew before any
 /// process existed for it, because something else already owns the session's
 /// launch: its live process, a competing launch, or whoever settled its turn.
@@ -1607,12 +1381,12 @@ fn withdraw_unlaunched(
         &snapshot.turn_id,
         TurnDelivery::Unknown,
     );
-    let withdrawn = settle_unlaunched_run(orch, &snapshot.run_id, &snapshot.turn_id)?;
+    let settled = settle_unlaunched_run(orch, &snapshot.run_id, &snapshot.turn_id)?;
     finish(orch, lease, "cancelled", Some(detail))?;
     // Re-deriving the job may launch it again, and the launch lock is not
     // reentrant.
     drop(launch_guard);
-    if withdrawn != Withdrawn::NotOurs {
+    if settled {
         log::info!(
             "withdrew promoted launch of run {} for job {} before any process: {detail}",
             &snapshot.run_id[..snapshot.run_id.len().min(8)],
@@ -1625,65 +1399,19 @@ fn withdraw_unlaunched(
             );
         }
     }
-    relaunch_kept_replacement(orch, &snapshot.job_id, withdrawn);
     Ok(false)
 }
 
-/// What withdrawing a run that never reached a process settled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Withdrawn {
-    /// The run was no longer `starting`: whoever ended it owns its turn too.
-    NotOurs,
-    /// The run exited and the turn it would have started was cancelled.
-    Settled,
-    /// The run exited, but its turn is an installed message replacement's
-    /// successor and stays pending, unbound, for a later launch to deliver the
-    /// correction. `first` is whether the withdrawn run was the one
-    /// installation pre-allocated.
-    ReplacementKept { first: bool },
-}
-
-/// Launch an installed replacement's kept turn again, through the ordinary
-/// replacement funnel, when admission withdrew the run installation
-/// pre-allocated for it. Only that first withdrawal relaunches: a relaunch's own
-/// run being withdrawn too leaves the turn pending for the job's next launch or
-/// the boot relaunch of installed turns, so a refusal that persists cannot
-/// loop. The relaunch cannot adopt the exited run, so it starts on a new run
-/// from the recorded safe prefix, never a native continuation.
-fn relaunch_kept_replacement(orch: &Orchestrator, job_id: &str, withdrawn: Withdrawn) {
-    if withdrawn != (Withdrawn::ReplacementKept { first: true }) {
-        return;
-    }
-    let lock = orch.job_launch_lock(job_id);
-    let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Err(error) =
-        super::lifecycle::continue_job_launch_locked_for_replacement(orch, job_id, guard)
-    {
-        log::warn!("could not relaunch job {job_id}'s withdrawn message replacement: {error}");
-    }
-}
-
 /// Settle a still-`starting` run whose launch is being withdrawn before it
-/// reached a process, with the pending turn bound to it. A run no longer
-/// `starting` was settled by whoever ended it, and its turn is theirs too.
+/// reached a process, with the pending turn bound to it. Returns whether this
+/// call settled it; a run no longer `starting` was settled by whoever ended it,
+/// and its turn is theirs too.
 ///
 /// Nothing failed, so the run ends `exited` rather than `crashed`, and the turn
 /// `cancelled` as `launch_refused` rather than `failed`: the job projection
 /// reads a cancelled turn as resumable, never as failed work, so the job rests
 /// on whatever the session's live process does next.
-///
-/// A turn that owns the job's current correction, or still owns it behind a
-/// reserved edit ([`CorrectionOwnership`]), is the one exception. Its corrected
-/// message is already the visible history and reaches the agent only through
-/// that pending turn, so cancelling it would lose the correction for good. It
-/// is unbound from the exited run and kept pending instead. A stale
-/// correction's turn is cancelled like any other, so its packet can never be
-/// delivered by a later ordinary launch.
-fn settle_unlaunched_run(
-    orch: &Orchestrator,
-    run_id: &str,
-    turn_id: &str,
-) -> Result<Withdrawn, String> {
+fn settle_unlaunched_run(orch: &Orchestrator, run_id: &str, turn_id: &str) -> Result<bool, String> {
     let dbs = orch.db.clone();
     let run_id = run_id.to_string();
     let turn_id = turn_id.to_string();
@@ -1711,41 +1439,7 @@ fn settle_unlaunched_run(
                             )
                             .await?;
                         if changed == 0 {
-                            return Ok(Withdrawn::NotOurs);
-                        }
-                        // A withdrawn launch of a native replacement's prepared
-                        // run fails its one native start: the next start of the
-                        // corrected turn begins from the recorded safe prefix.
-                        cairn_db::storage::message_replacements::spend_native_start_for_withdrawn_run_conn(
-                            conn, &run_id,
-                        )
-                        .await?;
-                        use cairn_db::storage::message_replacements as journal;
-                        let ownership = journal::correction_ownership_conn(conn, &turn_id).await?;
-                        if matches!(
-                            ownership,
-                            CorrectionOwnership::Current | CorrectionOwnership::Blocked
-                        ) {
-                            let kept = conn.execute(
-                                "UPDATE turns SET run_id=NULL, updated_at=?3 WHERE id=?1 AND run_id=?2 AND state='pending'",
-                                cairn_db::turso::params![turn_id.as_str(), run_id.as_str(), now],
-                            )
-                            .await?;
-                            conn.on_commit(cairn_db::admission_hint::evidence_changed);
-                            if kept == 0 {
-                                // Bound to another launch, which owns it.
-                                return Ok(Withdrawn::Settled);
-                            }
-                            // Only a current installed successor withdrawn from
-                            // the run installation pre-allocated relaunches;
-                            // a blocked turn waits for its edit to settle.
-                            let first = ownership == CorrectionOwnership::Current
-                                && journal::installed_for_turn_conn(conn, &turn_id)
-                                    .await?
-                                    .is_some_and(|operation| {
-                                        operation.new_run_id.as_deref() == Some(run_id.as_str())
-                                    });
-                            return Ok(Withdrawn::ReplacementKept { first });
+                            return Ok(false);
                         }
                         let cancelled = conn.execute(
                             // Every turn the launch would have started: pending, or
@@ -1771,28 +1465,25 @@ fn settle_unlaunched_run(
                         )
                         .await?;
                         conn.on_commit(cairn_db::admission_hint::evidence_changed);
-                        Ok(Withdrawn::Settled)
+                        Ok(true)
                     })
                 }
             })
             .await
             .map_err(|e| e.to_string())?;
-        if settled == Withdrawn::NotOurs {
-            return Ok((settled, None));
+        if !settled {
+            return Ok(None);
         }
-        Ok((
-            settled,
-            Some([
-                crate::notify::run_db_change_for_id(&db, &run_id, "update").await,
-                crate::notify::turn_db_change_for_id(&db, &turn_id, "update").await,
-            ]),
-        ))
+        Ok(Some([
+            crate::notify::run_db_change_for_id(&db, &run_id, "update").await,
+            crate::notify::turn_db_change_for_id(&db, &turn_id, "update").await,
+        ]))
     })?;
-    let (withdrawn, changes) = changes;
+    let settled = changes.is_some();
     for change in changes.into_iter().flatten() {
         let _ = orch.services.emitter.emit("db-change", change);
     }
-    Ok(withdrawn)
+    Ok(settled)
 }
 
 /// Return the attention delivery a queued launch's turn carried, because the
@@ -2697,29 +2388,6 @@ mod tests {
         n: u32,
         run_status: &str,
     ) {
-        queue_launch_with(
-            orch,
-            template,
-            n,
-            run_status,
-            crate::storage::PreparedSessionStart::New {
-                session_id: format!("s{n}"),
-            },
-            None,
-        )
-        .await;
-    }
-
-    /// [`queue_launch`] with the prepared launch's session start and pinned
-    /// account given; answers the launch it persisted.
-    async fn queue_launch_with(
-        orch: &Orchestrator,
-        template: &crate::storage::PreparedOrdinaryLaunch,
-        n: u32,
-        run_status: &str,
-        session_start: crate::storage::PreparedSessionStart,
-        provider_account_id: Option<&str>,
-    ) -> crate::storage::PreparedOrdinaryLaunch {
         orch.db.local.execute_script(format!("\
             INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,node_name,uri_segment,status,current_session_id,created_at,updated_at) VALUES('j{n}','e','builder{n}','i','p','Builder','builder{n}','running','s{n}',1,1);\
             INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at) VALUES('s{n}','j{n}','claude','open',1,1,1);\
@@ -2734,12 +2402,12 @@ mod tests {
         launch.run_id = format!("r{n}");
         launch.session_id = format!("s{n}");
         launch.turn_id = format!("t{n}");
-        launch.session_start = session_start;
-        launch.provider_account_id = provider_account_id.map(str::to_string);
-        crate::storage::persist_prepared_ordinary_launch(&orch.db.local, launch.clone())
+        launch.session_start = crate::storage::PreparedSessionStart::New {
+            session_id: format!("s{n}"),
+        };
+        crate::storage::persist_prepared_ordinary_launch(&orch.db.local, launch)
             .await
             .unwrap();
-        launch
     }
 
     /// DDL cannot run inside the concurrent transactions `execute_script` opens.
@@ -2917,182 +2585,6 @@ mod tests {
             text(&orch, "SELECT CAST(COUNT(*) AS TEXT) FROM events WHERE run_id='r2' AND event_type<>'user'").await,
             "0"
         );
-    }
-
-    /// Make the fixture's queued launch an installed correction's: its pending
-    /// turn `t` the job's head and the successor of an installed operation at
-    /// the job's current history revision.
-    async fn queue_correction(orch: &Orchestrator) {
-        orch.db.local.execute_script(
-            "PRAGMA foreign_keys = OFF;
-             INSERT INTO message_replacements (id, job_id, idempotency_key, request_payload,
-                 expected_history_revision, send_generation, target_delivery_id, target_revision,
-                 captured_turn_id, old_session_id, replacement_payload, cut_event_id,
-                 cut_item_ordinal, continuation, stage, new_session_id, new_turn_id, new_run_id,
-                 replacement_event_id, installed_revision, created_at)
-               VALUES ('op', 'j', 'op', '{}', 0, 0, 'delivery', 0, 'old-turn', 'old-session',
-                 '{\"text\":\"fixed\"}', 'cut', 0, '{\"kind\":\"cold\",\"reason\":\"r\",\"seed\":\"SEED\"}',
-                 'installed', 's', 't', 'cold', 'corrected', 1, 1);
-             INSERT INTO job_history_revisions(job_id, revision) VALUES ('j', 1);
-             UPDATE jobs SET current_turn_id = 't' WHERE id = 'j';",
-        ).await.unwrap();
-    }
-
-    async fn ownership_of_t(orch: &Orchestrator) -> super::CorrectionOwnership {
-        orch.db
-            .local
-            .read(|conn| {
-                Box::pin(async move {
-                    cairn_db::storage::message_replacements::correction_ownership_conn(conn, "t")
-                        .await
-                })
-            })
-            .await
-            .unwrap()
-    }
-
-    /// The promoter's final recheck, under the launch lock, delivers a queued
-    /// correction only while its turn owns the job's current correction in the
-    /// packet it is bound to. A stale packet is withdrawn and its turn
-    /// cancelled, with no ordinary launch in its place; a packet blocked by a
-    /// reserved edit is withdrawn but its turn kept, pending and unbound, for
-    /// the edit to settle.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_queued_correction_starts_only_while_its_turn_owns_the_current_correction() {
-        use super::CorrectionOwnership as Owned;
-        let stale = "cancelled:launch_refused";
-        for (case, mutation, ownership, detail, turn_after) in [
-            ("current", "", Owned::Current, None, "running"),
-            (
-                "superseded",
-                "UPDATE job_history_revisions SET revision = 2 WHERE job_id = 'j';",
-                Owned::Stale,
-                Some(super::STALE_CORRECTION_REFUSAL),
-                stale,
-            ),
-            (
-                "head-moved",
-                "UPDATE jobs SET current_turn_id = 'elsewhere' WHERE id = 'j';",
-                Owned::Stale,
-                Some(super::STALE_CORRECTION_REFUSAL),
-                stale,
-            ),
-            (
-                "orphaned-recovery",
-                "DELETE FROM message_replacements; UPDATE turns SET start_reason = 'correction_recovery' WHERE id = 't';",
-                Owned::Stale,
-                Some(super::STALE_CORRECTION_REFUSAL),
-                stale,
-            ),
-            (
-                "rebound",
-                "UPDATE turns SET run_id = 'later' WHERE id = 't';",
-                Owned::Current,
-                Some("run or turn is no longer launchable"),
-                "pending:later",
-            ),
-            (
-                "reserved",
-                "INSERT INTO message_replacements (id, job_id, idempotency_key, request_payload,
-                     expected_history_revision, send_generation, target_delivery_id, target_revision,
-                     captured_turn_id, captured_run_id, old_session_id, replacement_payload,
-                     cut_event_id, cut_item_ordinal, stage, created_at)
-                   VALUES ('edit', 'j', 'edit', '{}', 1, 0, 'corrected-delivery', 0, 't', 'cold',
-                     's', '{\"text\":\"again\"}', 'corrected', 0, 'reserved', 2);",
-                Owned::Blocked,
-                Some(super::BLOCKED_CORRECTION_REFUSAL),
-                "pending:",
-            ),
-        ] {
-            let (orch, request, snapshot) =
-                lifecycle_fixture(&format!("ordinary-correction-{case}.db")).await;
-            queue_correction(&orch).await;
-            if !mutation.is_empty() {
-                // "head-moved" and "rebound" point at a turn and a run that do
-                // not exist; the parents are beside the point of the case.
-                let script =
-                    format!("PRAGMA foreign_keys = OFF; {mutation} PRAGMA foreign_keys = ON;");
-                orch.db.local.execute_batch(&script).await.unwrap();
-            }
-            assert_eq!(ownership_of_t(&orch).await, ownership, "{case}");
-            let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let counted = starts.clone();
-            let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
-                &orch,
-                move || Box::new(CountingBackend(counted.clone())),
-            );
-
-            let started =
-                super::start_leased(&orch, super::OrdinaryLease::Private(request), snapshot)
-                    .unwrap();
-
-            assert_eq!(started, detail.is_none(), "{case}");
-            assert_eq!(
-                starts.load(std::sync::atomic::Ordering::SeqCst),
-                usize::from(detail.is_none()),
-                "{case}: a refused correction starts nothing, ordinary fallback included"
-            );
-            let Some(detail) = detail else {
-                continue;
-            };
-            assert_eq!(
-                request_state(&orch, "req").await,
-                ("cancelled".to_string(), Some(detail.to_string())),
-                "{case}"
-            );
-            assert_eq!(
-                text(
-                    &orch,
-                    "SELECT status || ':' || COALESCE(exit_reason, '') FROM runs WHERE id='cold'"
-                )
-                .await,
-                format!("exited:{}", super::LAUNCH_SUPERSEDED_EXIT_REASON),
-                "{case}"
-            );
-            let turn = if turn_after == stale {
-                "SELECT state || ':' || COALESCE(end_reason, '') FROM turns WHERE id='t'"
-            } else {
-                "SELECT state || ':' || COALESCE(run_id, '') FROM turns WHERE id='t'"
-            };
-            assert_eq!(text(&orch, turn).await, turn_after, "{case}");
-        }
-    }
-
-    /// An operator Stop while a correction's launch waits in the queue settles
-    /// its turn, which then owns nothing: a later promotion of the packet, or
-    /// any recovery, never delivers it.
-    #[tokio::test(flavor = "current_thread")]
-    async fn stopping_a_queued_correction_ends_its_ownership_and_nothing_delivers_it() {
-        let (orch, _, _) = lifecycle_fixture("ordinary-stop-queued-correction.db").await;
-        queue_correction(&orch).await;
-        orch.db.local.execute(
-            "UPDATE runtime_admission_requests SET state='queued', lease_owner=NULL, lease_expires_at=NULL WHERE request_id='req'",
-            (),
-        ).await.unwrap();
-        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = starts.clone();
-        let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
-            &orch,
-            move || Box::new(CountingBackend(counted.clone())),
-        );
-
-        crate::orchestrator::lifecycle::stop_job(&orch, "j").unwrap();
-        promote_and_settle(&orch);
-
-        assert_eq!(
-            text(
-                &orch,
-                "SELECT state || ':' || COALESCE(end_reason, '') FROM turns WHERE id='t'"
-            )
-            .await,
-            "cancelled:user_stop"
-        );
-        assert_eq!(
-            ownership_of_t(&orch).await,
-            super::CorrectionOwnership::Stale
-        );
-        assert_eq!(request_state(&orch, "req").await.0, "cancelled");
-        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3818,7 +3310,6 @@ mod tests {
             None,
             None,
             crate::storage::MemoryPriority::Interactive,
-            None,
             None,
         )
         .await
@@ -4759,207 +4250,6 @@ mod tests {
         (orch, snapshot)
     }
 
-    /// Mark `id`'s queued launch as one that reaches a hosted model.
-    async fn needs_network(orch: &Orchestrator, id: &str) {
-        orch.db
-            .local
-            .execute(
-                "UPDATE runtime_admission_requests SET claim_json=json_set(claim_json,'$.requiresNetwork',json('true')) WHERE request_id=?1",
-                (id.to_string(),),
-            )
-            .await
-            .unwrap();
-    }
-
-    /// Confirm an outage of this machine's route, as two no-route samples do.
-    async fn go_offline(orch: &Orchestrator) -> crate::storage::HostOfflineHold {
-        use crate::services::host_network::RouteEvidence;
-        let now = chrono::Utc::now().timestamp();
-        crate::orchestrator::host_network::apply(orch, &RouteEvidence::NoRoute, now).await;
-        crate::orchestrator::host_network::apply(orch, &RouteEvidence::NoRoute, now + 2).await;
-        orch.host_network
-            .offline_hold()
-            .expect("the outage is confirmed")
-    }
-
-    async fn come_back(orch: &Orchestrator) {
-        let now = chrono::Utc::now().timestamp();
-        crate::orchestrator::host_network::apply(
-            orch,
-            &crate::services::host_network::RouteEvidence::UsableRoute,
-            now,
-        )
-        .await;
-    }
-
-    async fn wait_episode(orch: &Orchestrator, id: &str) -> Option<String> {
-        orch.db
-            .local
-            .query_one(
-                "SELECT network_wait_episode_id FROM runtime_admission_requests WHERE request_id=?1",
-                (id.to_string(),),
-                |row| row.opt_text(0),
-            )
-            .await
-            .unwrap()
-    }
-
-    /// cairn/8685: while this machine has no route, a launch that needs it
-    /// waits queued with its wait recorded, reaching no backend and failing
-    /// nothing, while the local launch behind it starts. Recovery starts the
-    /// held launch exactly once.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_offline_host_holds_hosted_launches_and_recovery_starts_each_once() {
-        let (orch, snapshot) = empty_lane_fixture("lane-host-offline.db", roomy_gc()).await;
-        queue_launch(&orch, &snapshot, 1, "starting").await;
-        queue_launch(&orch, &snapshot, 2, "starting").await;
-        needs_network(&orch, "req1").await;
-        let (starts, _gate, _backend) = install_gated(&orch, "none", false);
-        let hold = go_offline(&orch).await;
-
-        promote_and_settle(&orch);
-        promote_and_settle(&orch);
-        until_state(&orch, "req2", &["active"]).await;
-        assert_eq!(
-            starts_of(&starts, "r2"),
-            1,
-            "local work behind the held launch starts"
-        );
-        assert_eq!(starts_of(&starts, "r1"), 0, "no backend call while offline");
-        assert_eq!(request_state(&orch, "req1").await, ("queued".into(), None));
-        assert_eq!(
-            wait_episode(&orch, "req1").await,
-            Some(hold.episode_id.clone())
-        );
-        assert_eq!(
-            text(&orch, "SELECT status FROM runs WHERE id='r1'").await,
-            "starting"
-        );
-        assert_eq!(
-            text(&orch, "SELECT status FROM jobs WHERE id='j1'").await,
-            "running"
-        );
-        let snapshot = crate::orchestrator::host_network::snapshot(&orch)
-            .await
-            .unwrap();
-        assert_eq!(snapshot.waiting_launches, 1);
-
-        come_back(&orch).await;
-        until_state(&orch, "req1", &["active"]).await;
-        settle(&orch).await;
-        assert_eq!(starts_of(&starts, "r1"), 1, "recovery starts it once");
-        assert_eq!(wait_episode(&orch, "req1").await, None);
-    }
-
-    /// cairn/8685: a lease granted before the outage reaches the spawn after
-    /// it. It goes back to the queue under its own generation, with its wait,
-    /// and no failure; passes during the outage leave it queued rather than
-    /// spinning; recovery starts it once.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_lease_that_meets_an_outage_before_its_spawn_returns_to_the_queue() {
-        let (orch, snapshot) = empty_lane_fixture("lane-host-offline-race.db", roomy_gc()).await;
-        queue_launch(&orch, &snapshot, 1, "starting").await;
-        needs_network(&orch, "req1").await;
-        let (starts, _gate, _backend) = install_gated(&orch, "none", false);
-        let owner = super::private_lease_owner(&orch);
-        let now = chrono::Utc::now().timestamp();
-        let lease = crate::storage::lease_next_admission(
-            &orch.db.local,
-            "private-runtime",
-            "lane",
-            &owner,
-            now,
-            now + 300,
-        )
-        .await
-        .unwrap()
-        .expect("leased while online");
-        let launch = crate::storage::get_prepared_ordinary_launch(&orch.db.local, "req1")
-            .await
-            .unwrap()
-            .unwrap();
-        let hold = go_offline(&orch).await;
-
-        let starter = orch.clone();
-        let started = tokio::task::spawn_blocking(move || {
-            super::start_leased(&starter, super::OrdinaryLease::Private(lease), launch)
-        })
-        .await
-        .unwrap();
-        assert_eq!(started, Ok(false));
-        let request = crate::storage::get_admission_request(&orch.db.local, "req1")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            (
-                request.state.as_str(),
-                request.lease_generation,
-                request.failure_detail
-            ),
-            ("queued", 1, None)
-        );
-        assert_eq!(wait_episode(&orch, "req1").await, Some(hold.episode_id));
-        promote_and_settle(&orch);
-        assert_eq!(
-            request_state(&orch, "req1").await.0,
-            "queued",
-            "no requeue spin"
-        );
-        assert_eq!(starts_of(&starts, "r1"), 0);
-        assert_eq!(
-            text(&orch, "SELECT status FROM jobs WHERE id='j1'").await,
-            "running"
-        );
-
-        come_back(&orch).await;
-        until_state(&orch, "req1", &["active"]).await;
-        settle(&orch).await;
-        assert_eq!(starts_of(&starts, "r1"), 1);
-    }
-
-    /// cairn/8685: a launch that adds no process (a stateless HTTP session
-    /// held for the network) waits durably like any other: queued through the
-    /// outage, across a restart's requeue, and started once on recovery with
-    /// its original prompt.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_held_launch_that_adds_no_process_survives_restart_and_starts_once() {
-        let (orch, snapshot) =
-            empty_lane_fixture("lane-host-offline-stateless.db", roomy_gc()).await;
-        queue_launch(&orch, &snapshot, 1, "starting").await;
-        orch.db
-            .local
-            .execute(
-                "UPDATE runtime_admission_requests SET claim_json='{\"residentProcessUnits\":0,\"logicalStreamUnits\":1,\"requiresNetwork\":true}' WHERE request_id='req1'",
-                (),
-            )
-            .await
-            .unwrap();
-        let (starts, _gate, _backend) = install_gated(&orch, "none", false);
-        go_offline(&orch).await;
-        promote_and_settle(&orch);
-        assert_eq!(request_state(&orch, "req1").await.0, "queued");
-        // A restart's recovery requeues and promotes; still offline, it waits.
-        super::recover_on_startup(&orch).await;
-        settle(&orch).await;
-        assert_eq!(request_state(&orch, "req1").await.0, "queued");
-        assert_eq!(starts_of(&starts, "r1"), 0);
-        let published = crate::orchestrator::host_network::snapshot(&orch)
-            .await
-            .unwrap();
-        assert_eq!(published.waiting_launches, 1);
-
-        come_back(&orch).await;
-        until_state(&orch, "req1", &["active"]).await;
-        settle(&orch).await;
-        assert_eq!(starts_of(&starts, "r1"), 1);
-        assert_eq!(
-            text(&orch, "SELECT data FROM events WHERE id='ev1'").await,
-            "{\"eventType\":\"user\",\"content\":\"queued 1\",\"isError\":false}",
-            "the original input is what it was"
-        );
-    }
-
     /// A start that takes minutes (a managed CLI's first install) holds no
     /// pass: the pass that leased it returns, the triggers that land meanwhile
     /// each return at once, the launch queued behind it leases and starts
@@ -5245,7 +4535,6 @@ mod tests {
             hold_the_only_write_slot, until, waiting_from,
         };
         let (mut orch, snapshot) = empty_lane_fixture("lane-floor-handback.db", roomy_gc()).await;
-        crate::execution::jobs::parked_writes::journal_startup_writes_landed(&orch);
         orch.measure_pipe_floor_for_test();
         queue_launch(&orch, &snapshot, 1, "starting").await;
         let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -5349,7 +4638,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_parked_claim_folds_every_trigger_and_its_rerun_leases_what_they_enqueued() {
         use crate::execution::jobs::parked_writes::{
-            hold_the_only_write_slot, spawn_write, spawned_writes_waiting, until, waiting_from,
+            hold_the_only_write_slot, until, waiting_from,
         };
         let (orch, _, snapshot) = lifecycle_fixture("lane-parked-claim.db").await;
         orch.db
@@ -5383,12 +4672,19 @@ mod tests {
             waiting_from(&db, "runtime_admission.rs") == 1
         })
         .await;
-        let enqueue = spawn_write(
-            &db,
-            "UPDATE runtime_admission_requests SET resource_lane='lane' WHERE request_id='req2'",
-        );
+        let enqueue = {
+            let db = db.clone();
+            cairn_common::task::spawn(async move {
+                db.execute(
+                    "UPDATE runtime_admission_requests SET resource_lane='lane' WHERE request_id='req2'",
+                    (),
+                )
+                .await
+                .unwrap();
+            })
+        };
         until("the enqueue waits behind the claim", || {
-            spawned_writes_waiting(&db) == 1 && waiting_from(&db, "runtime_admission.rs") == 1
+            db.pooled_writes_waiting() == 2
         })
         .await;
         let triggers: Vec<_> = (0..10)
@@ -5407,7 +4703,7 @@ mod tests {
             1,
             "ten triggers against a parked claim add no claim beside it"
         );
-        assert_eq!(spawned_writes_waiting(&db), 1, "the enqueue still waits");
+        assert_eq!(db.pooled_writes_waiting(), 2);
 
         release.add_permits(1);
         holder.await.unwrap();
@@ -5416,7 +4712,7 @@ mod tests {
         settle(&orch).await;
         assert_eq!(started(&starts), 1, "the rerun started the enqueued launch");
         assert_eq!(request_state(&orch, "req2").await.0, "active");
-        assert_eq!(waiting_from(&db, "runtime_admission.rs"), 0);
+        assert_eq!(db.pooled_writes_waiting(), 0);
     }
 
     /// A live session's lease that expired while its renewal was parked still
@@ -5823,41 +5119,6 @@ mod tests {
         }
     }
 
-    /// cairn/8685 review: a stateless launch deferred during startup, before
-    /// the route was reconciled, that finds this machine confirmed offline
-    /// when readiness opens is queued durably for the network, not started,
-    /// its wait recorded by the write that queues it rather than by a later
-    /// lane pass; recovery then starts it once.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_stateless_launch_deferred_before_an_outage_is_confirmed_waits_durably() {
-        let (orch, starts, _backend) =
-            held_launch_fixture("stateless-deferral-offline.db", "openrouter").await;
-        defer_stateless_launch(&orch, &starts).await;
-        go_offline(&orch).await;
-        open_readiness_and_await_release(&orch).await;
-        assert_eq!(started(&starts), 0, "no provider call while offline");
-        let request = format!("ordinary-admission:{}", "cold");
-        until_state(&orch, &request, &["queued"]).await;
-        assert!(
-            wait_episode(&orch, &request).await.is_some(),
-            "its wait is recorded"
-        );
-        assert_eq!(
-            text(&orch, "SELECT status FROM runs WHERE id='cold'").await,
-            "starting"
-        );
-
-        come_back(&orch).await;
-        for _ in 0..1_000 {
-            if started(&starts) == 1 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        settle(&orch).await;
-        assert_eq!(started(&starts), 1, "recovery starts it once");
-    }
-
     /// cairn/4758 review: a call with no durable admission row (a stateless
     /// HTTP call, or a Codex call whose app-server pool key is not yet known)
     /// waits for readiness in the background holding its launch claim, which the
@@ -6261,600 +5522,6 @@ mod tests {
             orch.process_state.has_process("cold"),
             Some(false),
             "no process is left registered"
-        );
-    }
-
-    /// How a [`CutOffBackend`] start of one run fails.
-    #[derive(Clone, Copy)]
-    enum Cutoff {
-        /// A handshake request timed out before any input; `reaped` is
-        /// whether the driver proved the process it started gone.
-        BeforeInput { reaped: bool },
-        /// The same timeout text, after the input was handed over.
-        AfterInput,
-        /// A refusal during the handshake (signed out, say).
-        Refused,
-    }
-
-    /// Each start's run, prompt, and session start (`new:<id>` or
-    /// `resume:<conversation>`).
-    type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
-
-    /// A backend that marks its handshake and input boundary where the real
-    /// drivers do, fails the runs it is told to once each, and records every
-    /// start.
-    struct CutOffBackend {
-        cut: Arc<Mutex<std::collections::HashMap<String, Cutoff>>>,
-        seen: Seen,
-    }
-
-    const CUT_OFF_TIMEOUT: &str = "Antigravity ACP `session/new` timed out after 30s";
-
-    impl AgentBackend for CutOffBackend {
-        fn name(&self) -> &str {
-            "Claude"
-        }
-        fn is_available(&self) -> Result<(), String> {
-            Ok(())
-        }
-        fn discover_models(&self) -> Result<Vec<DiscoveredModel>, String> {
-            Ok(Vec::new())
-        }
-        fn serves(
-            &self,
-            _: &crate::orchestrator::Orchestrator,
-            _: Option<&str>,
-        ) -> Vec<cairn_models::types::catalog::ServedVerb> {
-            Vec::new()
-        }
-        fn start_session(
-            &self,
-            config: SessionConfig,
-            orch: &Orchestrator,
-            _admitted: crate::backends::Admitted,
-        ) -> Result<(), String> {
-            let run_id = config.run_id.clone();
-            let start = match &config.session_start {
-                crate::backends::SessionStart::New { session_id } => format!("new:{session_id}"),
-                crate::backends::SessionStart::Resume { backend_id, .. } => {
-                    format!("resume:{backend_id}")
-                }
-                _ => "other".to_string(),
-            };
-            self.seen
-                .lock()
-                .unwrap()
-                .push((run_id.clone(), config.prompt.clone(), start));
-            orch.start_attempts.handshake_began(&run_id);
-            let cut = self.cut.lock().unwrap().remove(&run_id);
-            match cut {
-                Some(Cutoff::BeforeInput { reaped }) => {
-                    orch.start_attempts.handshake_timed_out(&run_id, reaped);
-                    return Err(CUT_OFF_TIMEOUT.into());
-                }
-                Some(Cutoff::AfterInput) => {
-                    orch.start_attempts.delivering_input(&run_id);
-                    return Err(CUT_OFF_TIMEOUT.into());
-                }
-                Some(Cutoff::Refused) => return Err("Antigravity is signed out".into()),
-                None => {}
-            }
-            orch.start_attempts.delivering_input(&run_id);
-            orch.process_state
-                .register_process(
-                    run_id.clone(),
-                    crate::agent_process::process::RunHandle::test_handle(
-                        Some(config.session_start.session_id()),
-                        None,
-                    ),
-                )
-                .map_err(|error| error.to_string())?;
-            Ok(())
-        }
-        fn supports_resume(&self) -> bool {
-            true
-        }
-        fn supports_warm_processes(&self) -> bool {
-            true
-        }
-    }
-
-    fn install_cut_off(orch: &Orchestrator, cuts: &[(&str, Cutoff)]) -> (Seen, impl Sized) {
-        let cut = Arc::new(Mutex::new(
-            cuts.iter()
-                .map(|(run, cutoff)| (run.to_string(), *cutoff))
-                .collect::<std::collections::HashMap<_, _>>(),
-        ));
-        let seen = Seen::default();
-        let (held, recorded) = (cut.clone(), seen.clone());
-        let backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
-            orch,
-            move || {
-                Box::new(CutOffBackend {
-                    cut: held.clone(),
-                    seen: recorded.clone(),
-                })
-            },
-        );
-        (seen, backend)
-    }
-
-    /// A run's status, exit reason and recorded start phase.
-    async fn run_end(orch: &Orchestrator, run: &str) -> (String, Option<String>, Option<String>) {
-        orch.db
-            .local
-            .query_one(
-                "SELECT status, exit_reason, start_phase FROM runs WHERE id=?1",
-                (run.to_string(),),
-                |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
-            )
-            .await
-            .unwrap()
-    }
-
-    /// The successor launched for `predecessor`'s cut-off start.
-    async fn successor_of(orch: &Orchestrator, predecessor: &str) -> Option<String> {
-        orch.db
-            .local
-            .query_opt(
-                "SELECT successor_run_id FROM host_offline_relaunches WHERE predecessor_run_id=?1 AND state='launched'",
-                (predecessor.to_string(),),
-                |row| row.text(0),
-            )
-            .await
-            .unwrap()
-    }
-
-    async fn runs_of(orch: &Orchestrator, job: &str) -> String {
-        text(
-            orch,
-            &format!("SELECT CAST(COUNT(*) AS TEXT) FROM runs WHERE job_id='{job}'"),
-        )
-        .await
-    }
-
-    async fn provider_holds(orch: &Orchestrator) -> String {
-        text(
-            orch,
-            "SELECT CAST(COUNT(*) AS TEXT) FROM provider_limit_holds",
-        )
-        .await
-    }
-
-    /// Promote until `run` has left `starting`.
-    async fn promote_until_settled(orch: &Orchestrator, run: &str) {
-        for _ in 0..200 {
-            let promoting = orch.clone();
-            tokio::task::spawn_blocking(move || promote_and_settle(&promoting))
-                .await
-                .unwrap();
-            if run_end(orch, run).await.0 != "starting" {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        panic!("{run} never settled");
-    }
-
-    /// cairn/8733: a start whose handshake times out before its input while
-    /// this machine has no route ends `host_offline`, not failed. Its turn
-    /// stays pending on one successor, which waits for the route and then
-    /// sends the same input once, on a new conversation as the failed New
-    /// would have. No provider hold is armed.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_start_cut_off_by_an_outage_waits_and_its_successor_replays_it_once() {
-        let (orch, snapshot) = empty_lane_fixture("host-offline-cut-off.db", roomy_gc()).await;
-        queue_launch(&orch, &snapshot, 1, "starting").await;
-        let (seen, _backend) =
-            install_cut_off(&orch, &[("r1", Cutoff::BeforeInput { reaped: true })]);
-        let hold = go_offline(&orch).await;
-        promote_until_settled(&orch, "r1").await;
-
-        assert_eq!(
-            run_end(&orch, "r1").await,
-            (
-                "exited".into(),
-                Some("host_offline".into()),
-                Some("handshake".into())
-            )
-        );
-        let successor = successor_of(&orch, "r1")
-            .await
-            .expect("one successor is owed and launched");
-        assert_eq!(
-            text(
-                &orch,
-                "SELECT state || ':' || run_id FROM turns WHERE id='t1'"
-            )
-            .await,
-            format!("pending:{successor}"),
-            "the turn and its input moved to the successor"
-        );
-        assert_eq!(
-            text(&orch, "SELECT status FROM jobs WHERE id='j1'").await,
-            "running"
-        );
-        let request = format!("ordinary-admission:{successor}");
-        assert_eq!(request_state(&orch, &request).await.0, "queued");
-        assert_eq!(
-            wait_episode(&orch, &request).await,
-            Some(hold.episode_id.clone()),
-            "the successor waits for the route like any held launch"
-        );
-        assert_eq!(
-            seen.lock().unwrap().len(),
-            1,
-            "nothing starts while offline"
-        );
-        assert_eq!(
-            orch.process_state.has_process("r1"),
-            Some(false),
-            "no output of the cut-off start has a process to land through"
-        );
-
-        come_back(&orch).await;
-        until_state(&orch, &request, &["active"]).await;
-        settle(&orch).await;
-        let seen = seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2, "the successor started once: {seen:?}");
-        assert_eq!(seen[1].0, successor);
-        assert_eq!(seen[1].1, seen[0].1, "the same input, sent once");
-        assert_eq!(seen[1].2, "new:s1", "a failed New opens a new conversation");
-        assert_eq!(
-            text(&orch, "SELECT state FROM turns WHERE id='t1'").await,
-            "running"
-        );
-        assert_eq!(provider_holds(&orch).await, "0");
-    }
-
-    /// cairn/8733: the outage takes a failure only when the start ended in its
-    /// handshake on a timeout, with its process reaped, and a confirmed outage
-    /// overlapped it. Online (an outage long over), after the input, with the
-    /// process unproven gone, or on a refusal, the start fails as before.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn only_a_reaped_timeout_before_input_during_an_outage_is_the_hosts() {
-        let (orch, snapshot) = empty_lane_fixture("host-offline-attribution.db", roomy_gc()).await;
-        crate::storage::host_network::begin_host_network_episode(
-            &orch.db.local,
-            "past",
-            crate::services::host_network::LOCAL_HOST,
-            100,
-            "no_route",
-        )
-        .await
-        .unwrap();
-        crate::storage::host_network::end_host_network_episode(
-            &orch.db.local,
-            "past",
-            200,
-            "route",
-        )
-        .await
-        .unwrap();
-        let (_seen, _backend) = install_cut_off(
-            &orch,
-            &[
-                ("r1", Cutoff::BeforeInput { reaped: true }),
-                ("r2", Cutoff::AfterInput),
-                ("r3", Cutoff::BeforeInput { reaped: false }),
-                ("r4", Cutoff::Refused),
-            ],
-        );
-        queue_launch(&orch, &snapshot, 1, "starting").await;
-        promote_until_settled(&orch, "r1").await;
-
-        go_offline(&orch).await;
-        for n in 2..=4 {
-            queue_launch(&orch, &snapshot, n, "starting").await;
-            promote_until_settled(&orch, &format!("r{n}")).await;
-        }
-        for (run, phase) in [
-            ("r1", "handshake"),
-            ("r2", "input_delivery"),
-            ("r3", "handshake"),
-            ("r4", "handshake"),
-        ] {
-            assert_eq!(
-                run_end(&orch, run).await,
-                (
-                    "crashed".into(),
-                    Some("session_start_failed".into()),
-                    Some(phase.into())
-                ),
-                "{run}"
-            );
-            assert_eq!(
-                text(
-                    &orch,
-                    &format!("SELECT state FROM turns WHERE run_id='{run}'")
-                )
-                .await,
-                "failed",
-                "{run}"
-            );
-        }
-        assert_eq!(
-            text(
-                &orch,
-                "SELECT CAST(COUNT(*) AS TEXT) FROM host_offline_relaunches"
-            )
-            .await,
-            "0"
-        );
-    }
-
-    /// cairn/8733: the debt is what launches the successor, once. Duplicate
-    /// wakes and promoter passes find it already launched. A debt left owed
-    /// (by a restart, or by a launch that failed and rolled its claim back) is
-    /// launched by the next promoter pass, with no restart, exactly once; one
-    /// whose turn was settled first launches nothing.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_owed_successor_launches_once_and_never_after_its_turn_settled() {
-        let (orch, snapshot) = empty_lane_fixture("host-offline-owed.db", roomy_gc()).await;
-        let (_seen, _backend) =
-            install_cut_off(&orch, &[("r1", Cutoff::BeforeInput { reaped: true })]);
-        let hold = go_offline(&orch).await;
-        queue_launch(&orch, &snapshot, 1, "starting").await;
-        promote_until_settled(&orch, "r1").await;
-        assert!(successor_of(&orch, "r1").await.is_some());
-
-        let attempt = crate::backends::start_attempt::StartAttempt {
-            phase: crate::backends::start_attempt::StartPhase::Handshake,
-            handshake_started_at: Some(chrono::Utc::now().timestamp()),
-            handshake_timeout_reaped: Some(true),
-        };
-        let mut owed = Vec::new();
-        for n in [2, 3] {
-            let launch = queue_launch_with(
-                &orch,
-                &snapshot,
-                n,
-                "starting",
-                crate::storage::PreparedSessionStart::New {
-                    session_id: format!("s{n}"),
-                },
-                None,
-            )
-            .await;
-            owed.push(launch);
-        }
-        // Run 3's turn is stopped after its debt is written, before anything
-        // launched it.
-        let (debtor, episode) = (orch.clone(), hold.episode_id.clone());
-        tokio::task::spawn_blocking(move || {
-            for launch in &owed {
-                assert!(super::host_offline::owe_successor(
-                    &debtor,
-                    launch,
-                    &episode,
-                    CUT_OFF_TIMEOUT,
-                    &attempt
-                )
-                .unwrap());
-            }
-        })
-        .await
-        .unwrap();
-        orch.db
-            .local
-            .execute("UPDATE turns SET state='cancelled' WHERE id='t3'", ())
-            .await
-            .unwrap();
-
-        let recovering = orch.clone();
-        tokio::task::spawn_blocking(move || {
-            super::host_offline::launch_owed_successor(&recovering, "r1");
-            crate::execution::jobs::promote_private_lanes_for_test(&recovering);
-            crate::execution::jobs::promote_private_lanes_for_test(&recovering);
-        })
-        .await
-        .unwrap();
-        assert_eq!(runs_of(&orch, "j1").await, "2", "one successor for r1");
-        assert!(successor_of(&orch, "r2").await.is_some());
-        assert_eq!(runs_of(&orch, "j2").await, "2", "one successor for r2");
-        assert_eq!(
-            text(
-                &orch,
-                "SELECT state FROM host_offline_relaunches WHERE predecessor_run_id='r3'"
-            )
-            .await,
-            "abandoned"
-        );
-        assert_eq!(runs_of(&orch, "j3").await, "1", "nothing launched for r3");
-    }
-
-    /// cairn/8733: a debt whose stored launch no longer restores (its JSON, or
-    /// its agent config) is settled `failed` and its turn fails as an ordinary
-    /// failed start's does, its attention returned, with no successor run left
-    /// `starting`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_owed_launch_that_no_longer_restores_fails_its_turn() {
-        let (orch, snapshot) = empty_lane_fixture("host-offline-unrestorable.db", roomy_gc()).await;
-        let hold = go_offline(&orch).await;
-        let attempt = crate::backends::start_attempt::StartAttempt {
-            phase: crate::backends::start_attempt::StartPhase::Handshake,
-            handshake_started_at: Some(chrono::Utc::now().timestamp()),
-            handshake_timeout_reaped: Some(true),
-        };
-        let mut owed = Vec::new();
-        for n in [1, 2] {
-            owed.push(
-                queue_launch_with(
-                    &orch,
-                    &snapshot,
-                    n,
-                    "starting",
-                    crate::storage::PreparedSessionStart::New {
-                        session_id: format!("s{n}"),
-                    },
-                    None,
-                )
-                .await,
-            );
-            brief(&orch, &format!("r{n}"), &format!("t{n}"), &format!("j{n}")).await;
-        }
-        let (debtor, episode) = (orch.clone(), hold.episode_id.clone());
-        tokio::task::spawn_blocking(move || {
-            for launch in &owed {
-                assert!(super::host_offline::owe_successor(
-                    &debtor,
-                    launch,
-                    &episode,
-                    CUT_OFF_TIMEOUT,
-                    &attempt
-                )
-                .unwrap());
-            }
-        })
-        .await
-        .unwrap();
-        orch.db
-            .local
-            .execute_script(
-                "UPDATE host_offline_relaunches SET launch_json='not json' WHERE predecessor_run_id='r1';
-                 UPDATE host_offline_relaunches SET launch_json=json_set(launch_json,'$.agent_config','no agent') WHERE predecessor_run_id='r2';",
-            )
-            .await
-            .unwrap();
-
-        let passing = orch.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::execution::jobs::promote_private_lanes_for_test(&passing);
-        })
-        .await
-        .unwrap();
-        for n in [1, 2] {
-            assert_eq!(
-                text(
-                    &orch,
-                    &format!("SELECT state || ':' || (failure LIKE '%no longer restores%') FROM host_offline_relaunches WHERE predecessor_run_id='r{n}'")
-                )
-                .await,
-                "failed:1",
-                "r{n}"
-            );
-            assert_eq!(
-                text(&orch, &format!("SELECT state FROM turns WHERE id='t{n}'")).await,
-                "failed",
-                "r{n}"
-            );
-            assert_eq!(
-                runs_of(&orch, &format!("j{n}")).await,
-                "1",
-                "no successor run for r{n}"
-            );
-            assert!(
-                delivery_returned(&orch, &format!("j{n}"), &format!("t{n}")).await,
-                "r{n}'s attention goes back to its queue"
-            );
-        }
-    }
-
-    /// cairn/8733: a cut-off Resume resumes the conversation Cairn persisted,
-    /// on an account routing resolves for it rather than one copied from the
-    /// predecessor's launch (which carried none), and an outage with a usage
-    /// probe failing in it leaves account health, usage windows and holds as
-    /// they were.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_cut_off_resume_resumes_its_conversation_and_touches_no_provider_state() {
-        let (orch, snapshot) = empty_lane_fixture("host-offline-resume.db", roomy_gc()).await;
-        std::fs::create_dir_all(&orch.config_dir).unwrap();
-        let account = orch
-            .add_account(
-                crate::credentials::ApiProvider::Anthropic,
-                "Claude".to_string(),
-                crate::credentials::ProviderAuth::ClaudeProfile { oauth: None },
-                None,
-            )
-            .unwrap();
-        let windows = vec![cairn_models::types::usage::ProviderUsageWindow {
-            id: "weekly".to_string(),
-            label: "Current week".to_string(),
-            scope: cairn_models::types::usage::ProviderUsageScope::Weekly,
-            scope_target: None,
-            used_percent: 20.0,
-            remaining_percent: 80.0,
-            resets_at: Some(i64::MAX),
-            reset_at_text: None,
-            window_duration_mins: None,
-        }];
-        orch.record_account_health(&account.id, windows.clone(), None)
-            .unwrap();
-        let health = |orch: &Orchestrator| {
-            orch.get_credential_store()
-                .unwrap()
-                .accounts
-                .into_iter()
-                .find(|candidate| candidate.id == account.id)
-                .unwrap()
-                .health
-                .unwrap()
-        };
-        let before = health(&orch);
-
-        queue_launch_with(
-            &orch,
-            &snapshot,
-            1,
-            "starting",
-            crate::storage::PreparedSessionStart::Resume {
-                session_id: "s1".into(),
-                backend_id: "conv-1".into(),
-            },
-            None,
-        )
-        .await;
-        let (seen, _backend) =
-            install_cut_off(&orch, &[("r1", Cutoff::BeforeInput { reaped: true })]);
-        go_offline(&orch).await;
-        promote_until_settled(&orch, "r1").await;
-        orch.apply_captured_account_usage(
-            &account.id,
-            cairn_models::types::usage::ProviderUsageSnapshot::error(
-                "claude",
-                "claude_usage_oauth",
-                "error sending request: network is unreachable",
-                None,
-            ),
-        )
-        .unwrap();
-
-        let successor = successor_of(&orch, "r1").await.expect("a successor");
-        let (start, account_pin) = orch
-            .db
-            .local
-            .query_one(
-                "SELECT session_start_json, provider_account_id FROM prepared_ordinary_launches WHERE run_id=?1",
-                (successor.clone(),),
-                |row| Ok((row.text(0)?, row.opt_text(1)?)),
-            )
-            .await
-            .unwrap();
-        assert!(start.contains("conv-1"), "{start}");
-        assert_eq!(
-            account_pin.as_deref(),
-            Some(account.id.as_str()),
-            "the successor's account is resolved by routing, not copied"
-        );
-        let after = health(&orch);
-        assert_eq!(after.windows, before.windows);
-        assert_eq!(after.blocked_until, before.blocked_until);
-        assert!(after.held.is_none());
-        assert_eq!(provider_holds(&orch).await, "0");
-
-        come_back(&orch).await;
-        until_state(
-            &orch,
-            &format!("ordinary-admission:{successor}"),
-            &["active"],
-        )
-        .await;
-        settle(&orch).await;
-        let seen = seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2, "{seen:?}");
-        assert_eq!(
-            seen[1].2, "resume:conv-1",
-            "a failed Resume resumes the same conversation"
         );
     }
 }

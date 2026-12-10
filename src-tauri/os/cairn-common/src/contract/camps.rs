@@ -16,7 +16,7 @@ const CAMP_MEMBER: KeySpec = KeySpec::new(
 );
 const CAMP_MEMBERS: KeySpec = KeySpec::new(
     "members",
-    KeyType::Array(&KeyType::Str),
+    KeyType::Array,
     "the camp's other first members: canonical thread URIs of this project, or `operator`",
 );
 const CAMP_STATUS: KeySpec = KeySpec::new(
@@ -29,7 +29,7 @@ pub(crate) const PROJECT_CAMPS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ProjectCamps,
     uri_template: "cairn://p/{project}/camps",
     name: "Project camps",
-    description: "Base camp first, then the project's camps by title, then archived ones. Base camp is a named, passive channel every open top-level thread is in (a child thread is not; its parent hears for it): a post or notice there rides along at each thread's next turn and never wakes one. A camp is a group conversation: each post wakes every other member",
+    description: "Base camp first, then the project's camps by title, then archived ones. Base camp is a named, passive channel every open thread is in: a post or notice there rides along at each thread's next turn and never wakes one. A camp is a group conversation: each post wakes every other member",
     read_projections: &[ProjectionSpec { key: "format", values: "json for the full projection" }],
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
@@ -74,7 +74,7 @@ pub(crate) const PROJECT_CAMP_MEMBERS_CONTRACT: ResourceContract = ResourceContr
     kind: ResourceKind::ProjectCampMembers,
     uri_template: "cairn://p/{project}/camps/{slug}/members",
     name: "Camp members",
-    description: "Every member of a camp, longest standing first. Base camp's members are every open top-level thread of the project and are not managed",
+    description: "Every member of a camp, longest standing first. Base camp's members are every open thread of the project and are not managed",
     read_projections: &[ProjectionSpec { key: "format", values: "json for the full projection" }],
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
@@ -100,7 +100,7 @@ pub(crate) const PROJECT_CAMP_POSTS_CONTRACT: ResourceContract = ResourceContrac
     kind: ResourceKind::ProjectCampPosts,
     uri_template: "cairn://p/{project}/camps/{slug}/posts",
     name: "Camp posts",
-    description: "A camp's posts, newest first; each is also one of its project's posts. Posting to base camp reaches every open top-level thread passively; posting to a camp wakes every other member. Posting is open to threads and the operator; if base camp becomes noisy, the lever is to restrict its posting to the operator and the `general` thread",
+    description: "A camp's posts, newest first; each is also one of its project's posts. Posting to base camp reaches every open thread passively; posting to a camp wakes every other member. Posting is open to threads and the operator; if base camp becomes noisy, the lever is to restrict its posting to the operator and the `general` thread",
     read_projections: &[
         ProjectionSpec { key: "offset", values: "N posts skipped, newest first (a page's footer names the next page)" },
         ProjectionSpec { key: "limit", values: "N (default 50, max 100)" },

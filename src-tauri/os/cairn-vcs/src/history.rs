@@ -28,8 +28,6 @@ use jj_lib::repo::Repo;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::revset::ResolvedRevsetExpression;
 
-use cairn_common::path_suffix::ends_in_path;
-
 use crate::{best_common_ancestor, load_repo_for_history};
 
 /// Why a history query produced no answer.
@@ -43,16 +41,6 @@ pub enum HistoryError {
     PathAbsent {
         commit: String,
         path: String,
-    },
-    /// The path names nothing at the commit, and several tracked files end in
-    /// it, so it means none of them in particular.
-    PathAmbiguous {
-        commit: String,
-        path: String,
-        /// The first [`AMBIGUOUS_CANDIDATES_SHOWN`] matches, in path order.
-        candidates: Vec<String>,
-        /// Every match, including those not listed.
-        total: usize,
     },
     /// The question has an answer this surface declines to compute (a binary
     /// or oversized file, a directory, a conflicted path).
@@ -73,29 +61,6 @@ impl fmt::Display for HistoryError {
             Self::PathAbsent { commit, path } => {
                 write!(f, "`{path}` does not exist at commit {commit}")
             }
-            Self::PathAmbiguous {
-                commit,
-                path,
-                candidates,
-                total,
-            } => {
-                let listed = candidates
-                    .iter()
-                    .map(|candidate| format!("`{candidate}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let unlisted = total.saturating_sub(candidates.len());
-                let more = if unlisted > 0 {
-                    format!(" and {unlisted} more")
-                } else {
-                    String::new()
-                };
-                write!(
-                    f,
-                    "`{path}` does not exist at commit {commit}, and {total} tracked files end in \
-                     it: {listed}{more}. Name one in full."
-                )
-            }
             Self::Refused(reason) => f.write_str(reason),
             Self::TimedOut { limit } => {
                 write!(
@@ -114,10 +79,6 @@ impl std::error::Error for HistoryError {}
 fn repository_error(error: impl fmt::Display) -> HistoryError {
     HistoryError::Repository(error.to_string())
 }
-
-/// How many of an ambiguous path's matches [`HistoryError::PathAmbiguous`]
-/// names.
-pub const AMBIGUOUS_CANDIDATES_SHOWN: usize = 10;
 
 /// A count that stops at a cap instead of walking an arbitrarily long range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,9 +185,6 @@ pub struct AnnotatedLine {
 /// A file's line-by-line attribution at one commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Annotation {
-    /// The file annotated: the requested path, or the one tracked file whose
-    /// path ends in it when the requested path names nothing.
-    pub path: String,
     pub lines: Vec<AnnotatedLine>,
     /// Metadata for every commit some line is attributed to.
     pub commits: HashMap<String, CommitInfo>,
@@ -691,40 +649,7 @@ pub async fn planned_path_changes(
 /// walk is cut into bounded passes rather than run as one unbounded one.
 const ANNOTATE_PASS_GENERATIONS: u64 = 512;
 
-/// The files tracked at `commit` whose paths end in `path` on a component
-/// boundary ([`ends_in_path`]), in path order.
-async fn files_ending_in(
-    repo: &dyn Repo,
-    commit: &Commit,
-    path: &str,
-    started: Instant,
-    limit: Duration,
-) -> Result<Vec<String>, HistoryError> {
-    let root = repo
-        .store()
-        .get_commit(repo.store().root_commit_id())
-        .map_err(repository_error)?;
-    let tree = commit.tree();
-    let mut entries = root
-        .tree()
-        .diff_stream(&tree, &jj_lib::matchers::EverythingMatcher);
-    let mut found = BTreeSet::new();
-    while let Some(entry) = entries.next().await {
-        check_deadline(started, limit)?;
-        entry.values.map_err(repository_error)?;
-        let candidate = entry.path.as_internal_file_string();
-        if ends_in_path(candidate, path) {
-            found.insert(candidate.to_string());
-        }
-    }
-    Ok(found.into_iter().collect())
-}
-
 /// Attribute each line of `path` at `commit` to the commit that introduced it.
-///
-/// A `path` that names nothing at `commit` is read as the one tracked file
-/// whose path ends in it, when exactly one does ([`Annotation::path`] names
-/// it); when several do, the read is [`HistoryError::PathAmbiguous`].
 ///
 /// Refuses directories, conflicted paths, files over `max_bytes`, and files
 /// that look binary. A walk that outruns `limit` fails with
@@ -741,47 +666,13 @@ pub async fn annotate(
     with_repo(repository_path, move |repo| async move {
         let started = Instant::now();
         let id = indexed_commit(repo.as_ref(), &commit)?;
-        let mut file_path =
-            repo_path(&path)?.ok_or_else(|| HistoryError::InvalidPath(path.clone()))?;
+        let file_path = repo_path(&path)?.ok_or_else(|| HistoryError::InvalidPath(path.clone()))?;
         let starting = repo.store().get_commit(&id).map_err(repository_error)?;
-        let mut path = path;
-        let mut value = starting
+        let value = starting
             .tree()
             .path_value(&file_path)
             .await
             .map_err(repository_error)?;
-        if matches!(value.as_resolved(), Some(None)) {
-            let entered = file_path.as_internal_file_string().to_string();
-            let mut matches =
-                files_ending_in(repo.as_ref(), &starting, &entered, started, limit).await?;
-            match matches.len() {
-                0 => {
-                    return Err(HistoryError::PathAbsent {
-                        commit: id.hex(),
-                        path,
-                    })
-                }
-                1 => {
-                    path = matches.remove(0);
-                    file_path =
-                        repo_path(&path)?.ok_or_else(|| HistoryError::InvalidPath(path.clone()))?;
-                    value = starting
-                        .tree()
-                        .path_value(&file_path)
-                        .await
-                        .map_err(repository_error)?;
-                }
-                total => {
-                    matches.truncate(AMBIGUOUS_CANDIDATES_SHOWN);
-                    return Err(HistoryError::PathAmbiguous {
-                        commit: id.hex(),
-                        path,
-                        candidates: matches,
-                        total,
-                    });
-                }
-            }
-        }
         match value.as_resolved() {
             Some(None) => {
                 return Err(HistoryError::PathAbsent {
@@ -864,11 +755,7 @@ pub async fn annotate(
                     .to_string(),
             });
         }
-        Ok(Annotation {
-            path,
-            lines,
-            commits,
-        })
+        Ok(Annotation { lines, commits })
     })
     .await
 }

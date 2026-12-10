@@ -1,5 +1,5 @@
 //! The classifier against real bytecode from the pinned engine, the two
-//! registries against the migrated schema, and every trigger body.
+//! registries against both lineages, and every trigger body.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -211,30 +211,6 @@ async fn the_classifier_names_each_way_a_wide_row_is_reached() {
     .await;
 }
 
-/// `indexes` names what a statement reads through and not what a write only
-/// maintains, so an index no sighting names has no reader.
-#[tokio::test]
-async fn the_classifier_names_the_indexes_a_statement_reads_through() {
-    let (_temp, db) = toy_db().await;
-    let cases: &[(&str, &[&str])] = &[
-        ("SELECT id FROM toy_wide WHERE name = ?", &["toy_wide_name"]),
-        (
-            "SELECT name FROM toy_wide ORDER BY name",
-            &["toy_wide_name"],
-        ),
-        ("SELECT late FROM toy_wide WHERE tag = ?", &["toy_wide_tag"]),
-        ("SELECT late FROM toy_wide WHERE id = ?", &[]),
-        // Rewrites both indexes' entries and seeks neither.
-        ("UPDATE toy_wide SET name = ?, tag = ? WHERE id = ?", &[]),
-        ("INSERT INTO toy_wide (name, tag) VALUES (?, ?)", &[]),
-    ];
-    for (sql, expected) in cases {
-        let (listing, classified) = audit(&db, sql, TOY).await;
-        let indexes: Vec<&str> = classified.indexes.iter().map(String::as_str).collect();
-        assert_eq!(&indexes, expected, "{sql}\n{}", listing.render());
-    }
-}
-
 // --- 2. The statements 5866, 5894, 5864 and 5876 fixed, before and after. ---
 
 /// `due_wait_ids` after #4666: schedule columns and a partial index. Gating
@@ -444,10 +420,7 @@ async fn a_finding_names_the_index_it_goes_through() {
     let (chat_turns, listing) = index_of(CHAT_TURNS_BEFORE_4664.to_string()).await;
     assert_eq!(
         chat_turns,
-        [(
-            "events".to_string(),
-            Some("idx_events_run_sequence".to_string())
-        )],
+        [("events".to_string(), Some("idx_events_run_id".to_string()))],
         "5876:\n{listing}"
     );
     let (walk, listing) = index_of(
@@ -605,7 +578,7 @@ async fn trigger_scans(db: &LocalDb, on: Option<&str>) -> Vec<Scan> {
     scans
 }
 
-/// Every trigger in the migrated schema, explained through a statement that fires it
+/// Every trigger in both lineages, explained through a statement that fires it
 /// with its body inlined, walks no table. This covers 5907's class whether or
 /// not any test runs the statement that fires the trigger. The foreign-key
 /// cascades those statements fire are held to the same rule:
@@ -670,7 +643,7 @@ fn a_trigger_event_is_read_past_a_name_that_spells_one() {
     }
 }
 
-// --- 4. The registries against the migrated schema. ---
+// --- 4. The registries against both lineages. ---
 
 /// Every table the schema creates, with its columns.
 async fn both_lineages() -> BTreeMap<String, BTreeSet<String>> {
@@ -797,7 +770,7 @@ async fn every_trigger_is_declared_and_every_declaration_exists() {
     assert_eq!(
         trigger_audit(AUDITED_TRIGGERS, &triggers),
         TriggerAudit::default(),
-        "every trigger the migrations create needs one AUDITED_TRIGGERS entry \
+        "every trigger either lineage creates needs one AUDITED_TRIGGERS entry \
          (storage/plan_audit/registry.rs) saying why its body seeks, and every entry must exist"
     );
 }
@@ -1173,9 +1146,7 @@ async fn fixed_sql_helpers_name_their_statement_instead_of_a_raw_borrow() {
 #[tokio::test]
 async fn a_database_short_of_a_lineage_head_is_not_audited() {
     let temp = tempdir().unwrap();
-    let db = LocalDb::open_unsynced_for_test(temp.path().join("toy.db"))
-        .await
-        .unwrap();
+    let db = LocalDb::open(temp.path().join("toy.db")).await.unwrap();
     db.execute_batch(
         "CREATE TABLE executions (id TEXT PRIMARY KEY, snapshot TEXT, released_at INTEGER)",
     )
@@ -1282,7 +1253,7 @@ async fn fleet_observation_queries_seek_their_windows() {
     assert!(
         !last_plan
             .iter()
-            .any(|line| crate::storage::plan_has_sort(line)),
+            .any(|line| line.contains("SORT") || line.contains("TEMP B-TREE")),
         "{last_plan:#?}"
     );
     for plan in [&lost_plan, &last_plan] {

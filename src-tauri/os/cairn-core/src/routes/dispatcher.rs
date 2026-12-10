@@ -7,7 +7,7 @@ use cairn_uri::{parse_uri, CairnResource};
 use serde_json::{Map, Value};
 
 use super::decision::{self as decisions, DecisionRun};
-use super::definition::{Bindable, SinkUrgency};
+use super::definition::Bindable;
 use super::{
     explain_clause, matches, ArgumentBinding, ChannelDestination, Fact, GraphEdge, Presence,
     RouteFact, RouteGraph, RouteNode, RouteNodeConfig, RouteSink,
@@ -63,7 +63,7 @@ enum MessageTarget {
     },
     Thread {
         project: String,
-        home: cairn_uri::ThreadHome,
+        name: String,
     },
 }
 
@@ -90,15 +90,17 @@ fn resolve_message_target(target: &str) -> Result<(MessageTarget, String), Strin
                 canonical,
             ))
         }
-        resource => {
-            let Some((project, home)) = resource.as_ref().and_then(cairn_uri::thread_root) else {
-                return Err(format!(
-                    "message target must resolve to a project, issue, or thread: {target}"
-                ));
-            };
-            let canonical = cairn_uri::build_thread_uri(&project, &home);
-            Ok((MessageTarget::Thread { project, home }, canonical))
+        Some(CairnResource::Thread {
+            project,
+            name,
+            path,
+        }) if path.is_empty() => {
+            let canonical = cairn_uri::build_thread_uri(&project, &name);
+            Ok((MessageTarget::Thread { project, name }, canonical))
         }
+        _ => Err(format!(
+            "message target must resolve to a project, issue, or thread: {target}"
+        )),
     }
 }
 
@@ -114,19 +116,15 @@ fn route_uri(route: &crate::config::routes::FileRoute, fact: &RouteFact) -> Stri
 }
 
 /// Append a route's message to `target`, authored as the route. A thread
-/// hears it as the route's judgment at the sink's `urgency`: `queue` waits for
-/// the thread's next turn, waking it if idle, and `passive` wakes nobody and
-/// rides along with that next turn. Neither steers the turn in progress: a
-/// route raises a delivery, never the operator's voice and never an
-/// interruption. A project or issue stream has its own delivery, which the
-/// urgency does not change.
+/// hears it as the route's judgment, queued for its next turn rather than
+/// steering the one in progress: a route raises a delivery, never the
+/// operator's voice and never an interruption.
 async fn deliver_message(
     orch: &Orchestrator,
     route_id: &str,
     route_uri: &str,
     target: &MessageTarget,
     text: &str,
-    urgency: SinkUrgency,
 ) -> Result<(), String> {
     match target {
         MessageTarget::Stream { project, number } => {
@@ -140,7 +138,7 @@ async fn deliver_message(
             .await
             .map(|_| ())
         }
-        MessageTarget::Thread { project, home } => {
+        MessageTarget::Thread { project, name } => {
             let db = orch.db.for_project(project).await;
             let project_id = db
                 .query_text(
@@ -150,12 +148,15 @@ async fn deliver_message(
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("Project not found: {project}"))?;
-            let thread = crate::threads::crud::by_home(&db, &project_id, home)
+            let thread = crate::threads::crud::list(&db, &project_id)
                 .await
-                .map_err(|_| {
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|thread| thread.name == *name)
+                .ok_or_else(|| {
                     format!(
                         "Thread not found: {}",
-                        cairn_uri::build_thread_uri(project, home)
+                        cairn_uri::build_thread_uri(project, name)
                     )
                 })?;
             crate::messages::delivery::append_thread_message(
@@ -167,7 +168,7 @@ async fn deliver_message(
                     uri: route_uri,
                 },
                 text,
-                urgency.delivery(),
+                crate::messages::queued::DeliveryUrgency::Queue,
             )
             .await
             .map(|_| ())
@@ -986,9 +987,7 @@ async fn sink_preview(
             }
             preview
         }
-        RouteSink::Message {
-            target, urgency, ..
-        } => {
+        RouteSink::Message { target, .. } => {
             let plans = message_targets_for_fact(orch, bindings, target, fact).await;
             let targets: Vec<Value> = plans
                 .iter()
@@ -1003,7 +1002,7 @@ async fn sink_preview(
                 TargetPlan::Deliver { canonical, .. } => Some(canonical.clone()),
                 TargetPlan::SinkDrop(_) => None,
             });
-            serde_json::json!({"nodeId":node_id,"kind":"message","target":first,"targets":targets,"urgency":urgency,"text":prepared.text})
+            serde_json::json!({"nodeId":node_id,"kind":"message","target":first,"targets":targets,"text":prepared.text})
         }
         RouteSink::Label { issue, labels } => match bindings.string(issue) {
             Ok(issue) => {
@@ -1497,9 +1496,7 @@ async fn dispatch_into(
                         fact_log_id,
                     });
                 }
-                RouteSink::Message {
-                    target, urgency, ..
-                } => {
+                RouteSink::Message { target, .. } => {
                     // A bound list fans out here, one delivery and one journal
                     // row per address, so a decision asked once can reach
                     // several targets while every other sink still fires once.
@@ -1509,14 +1506,7 @@ async fn dispatch_into(
                             TargetPlan::Deliver { target, canonical } => {
                                 let delivered = super::with_provenance(
                                     route.id.clone(),
-                                    deliver_message(
-                                        orch,
-                                        &route.id,
-                                        &uri,
-                                        &target,
-                                        &prepared.text,
-                                        *urgency,
-                                    ),
+                                    deliver_message(orch, &route.id, &uri, &target, &prepared.text),
                                 )
                                 .await
                                 .map(|()| canonical);
@@ -1697,10 +1687,9 @@ pub mod testing {
         presence: Presence,
         context: RouteContext<'_>,
     ) -> Result<Vec<ChannelSubmission>, String> {
-        let source = crate::routes::worker::project_source(orch, context.project_id).await?;
         let routes = orch.fact_log.index.routes(
             &orch.config_dir,
-            source.as_ref(),
+            context.project_path,
             orch.services.clock.now(),
         )?;
         let mut submissions = Vec::new();
@@ -1879,7 +1868,6 @@ mod tests {
             None,
             VerificationStrength::new("allowlist").unwrap(),
             41,
-            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(
@@ -1945,7 +1933,7 @@ mod tests {
             (
                 MessageTarget::Thread {
                     project: "cairn".into(),
-                    home: cairn_uri::ThreadHome::top("devops")
+                    name: "devops".into()
                 },
                 "cairn://p/cairn/devops".into()
             )
@@ -2940,7 +2928,6 @@ mod tests {
             let sink = RouteSink::Message {
                 target: Bindable::Fixed("cairn://p/cairn/42".into()),
                 body: Some(template.into()),
-                urgency: SinkUrgency::Queue,
             };
             prepare_sink_text(&sink, &fields).map(|text| text.text)
         };

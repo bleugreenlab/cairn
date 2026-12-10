@@ -132,10 +132,10 @@ pub(super) async fn read_corpus(
     request: &McpCallbackRequest,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> Result<String, String> {
+) -> String {
     corpus_page(orch, request, params, limits)
         .await
-        .map(|page| page.body)
+        .map_or_else(|error| error, |page| page.body)
 }
 
 /// [`read_corpus`] as a page of posts the read view continues in posts.
@@ -180,10 +180,10 @@ pub(super) async fn read_posts(
     scope: PostScope<'_>,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> Result<String, String> {
+) -> String {
     posts_page(db, orch, scope, params, limits)
         .await
-        .map(|page| page.body)
+        .map_or_else(|error| error, |page| page.body)
 }
 
 /// One page of a posts collection, newest first. A limited page reads one post
@@ -212,7 +212,7 @@ pub(super) async fn posts_page(
     }
     let shown = posts.len();
     let (body, unit_ends) = if query.json {
-        let body = serde_json::to_string(&posts).map_err(|error| error.to_string())?;
+        let body = serde_json::to_string(&posts).unwrap_or_else(|error| error.to_string());
         (body, None)
     } else if posts.is_empty() {
         ("# Posts\n\nNo posts found.".to_string(), Some(Vec::new()))
@@ -249,22 +249,22 @@ pub async fn read_post(
     orch: Option<&Orchestrator>,
     id: i64,
     params: &[QueryParam],
-) -> Result<String, String> {
+) -> String {
     let PostsQuery { json, .. } = match options(params) {
         Ok(value) => value,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let post = match db.get_post(id).await {
         Ok(Some(post)) => post,
-        Ok(None) => return Err(format!("Post {id} not found.")),
-        Err(error) => return Err(format!("Failed to read post: {error}")),
+        Ok(None) => return format!("Post {id} not found."),
+        Err(error) => return format!("Failed to read post: {error}"),
     };
     let comments = match db.list_post_comments(id).await {
         Ok(comments) => comments,
-        Err(error) => return Err(format!("Failed to read post comments: {error}")),
+        Err(error) => return format!("Failed to read post comments: {error}"),
     };
     if json {
-        return Ok(serde_json::json!({"post": post, "comments": comments}).to_string());
+        return serde_json::json!({"post": post, "comments": comments}).to_string();
     }
     let context = PostContext::resolve(db, orch, std::slice::from_ref(&post)).await;
     let mut post = post;
@@ -296,36 +296,28 @@ pub async fn read_post(
         output.push('\n');
         output.push_str(&render_comment(&comment, &context, PostForm::Read));
     }
-    Ok(output)
+    output
 }
 
 /// `cairn://posts/{id}/comments/{cid}` — one comment, under the header of the
 /// post it answers, so a cited comment reads with its context.
-pub(super) async fn read_post_comment(
-    db: &LocalDb,
-    post_id: i64,
-    comment_id: i64,
-) -> Result<String, String> {
+pub(super) async fn read_post_comment(db: &LocalDb, post_id: i64, comment_id: i64) -> String {
     let post = match db.get_post(post_id).await {
         Ok(Some(post)) => post,
-        Ok(None) => return Err(format!("Post {post_id} not found.")),
-        Err(error) => return Err(format!("Failed to read post: {error}")),
+        Ok(None) => return format!("Post {post_id} not found."),
+        Err(error) => return format!("Failed to read post: {error}"),
     };
     let comment = match find_post_comment(db, post_id, comment_id).await {
         Ok(Some(comment)) => comment,
-        Ok(None) => {
-            return Err(format!(
-                "Comment {comment_id} not found on cairn://posts/{post_id}."
-            ))
-        }
-        Err(error) => return Err(error),
+        Ok(None) => return format!("Comment {comment_id} not found on cairn://posts/{post_id}."),
+        Err(error) => return error,
     };
     let context = PostContext::resolve(db, None, std::slice::from_ref(&post)).await;
-    Ok(format!(
+    format!(
         "# On [{}](cairn://posts/{post_id})\n\n{}",
         post.title.as_deref().unwrap_or("Untitled"),
         render_comment(&comment, &context, PostForm::Read)
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -359,7 +351,6 @@ mod tests {
             None,
             VerificationStrength::new("session-bound").unwrap(),
             900,
-            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(
@@ -420,8 +411,7 @@ mod tests {
                 value: "json".into(),
             }],
         )
-        .await
-        .unwrap();
+        .await;
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["post"]["createdAt"], created_at);
     }
@@ -448,7 +438,7 @@ mod tests {
             value: "json".into(),
         }];
         let json: serde_json::Value =
-            serde_json::from_str(&read_post(&db, None, id, &params).await.unwrap()).unwrap();
+            serde_json::from_str(&read_post(&db, None, id, &params).await).unwrap();
         assert_eq!(json["post"]["author"]["run_id"], RUN);
         assert_eq!(json["post"]["projectId"], PROJECT);
         assert_eq!(json["comments"][0]["author"]["run_id"], RUN);

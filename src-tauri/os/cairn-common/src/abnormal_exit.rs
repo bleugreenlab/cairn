@@ -12,12 +12,6 @@
 //! last act, and the successor adopts it at boot: reads it, deletes it, and
 //! holds it for the rest of its life as the answer to "why am I young?".
 //!
-//! Deliberate exits are the transport watchdog's abort and the runner's
-//! self-restart on a wedged database write path (cairn/8705). The marker is
-//! the one-restart half; [`crate::deliberate_exits`] is the persistent half,
-//! a ledger the successor never consumes, which carries the journal row, the
-//! self-restart window and the operator's notice.
-//!
 //! The marker is deliberately NOT the crash report. The OS writes its report
 //! seconds after the abort — 18s in the incident this was built from — so the
 //! successor cannot name that path at boot. [`crash_report_for`] resolves it at

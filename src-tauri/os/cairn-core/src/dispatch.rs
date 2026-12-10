@@ -442,14 +442,7 @@ pub async fn dispatch_tool(
     request: &crate::mcp::types::McpCallbackRequest,
     read_cursors: &std::sync::Mutex<std::collections::HashMap<String, usize>>,
 ) -> ObservedSafe<DispatchOutput> {
-    // A task-local scope holds its child by value; keep the served call out
-    // of both this poll frame and the scope's frame in unoptimized builds.
-    let future = off_frame(|| serve_tool(orch, request, read_cursors));
-    let output = if crate::mcp::handlers::write::is_change_tool_name(&request.tool) {
-        crate::mcp::handlers::write::replay::scope_delivery(future).await
-    } else {
-        future.await
-    };
+    let output = serve_tool(orch, request, read_cursors).await;
     if output.refusal.is_none() || !request.is_model_facing() {
         return output;
     }
@@ -2053,8 +2046,9 @@ async fn claim_pushes(
         let carried: Vec<_> = claim.iter().map(|(push, _, _)| push.clone()).collect();
         let resolved = claim
             .iter()
-            .map(|(_, resolved, _)| resolved.clone())
-            .collect::<Vec<_>>();
+            .map(|(_, resolved, _)| resolved.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
         let by_reference: Vec<String> = claim
             .iter()
             .filter(|(_, _, fit)| *fit == ReminderFit::Reference)

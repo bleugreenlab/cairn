@@ -215,7 +215,35 @@ pub async fn confirm_latest_artifact_conn(
     expected: Option<&str>,
 ) -> DbResult<Artifact> {
     let now = chrono::Utc::now().timestamp() as i32;
-    let existing = gated_head_conn(conn, job_id).await?;
+    let terminal_name = resolve_terminal_artifact_name_conn(conn, job_id).await?;
+    let existing = {
+        let mut rows = match terminal_name.as_deref() {
+            Some(name) => {
+                conn.query(
+                    format!(
+                        "SELECT {} FROM artifacts WHERE job_id = ?1 AND output_name = ?2 ORDER BY version DESC LIMIT 1",
+                        cairn_db::artifacts::ARTIFACT_COLUMNS
+                    ),
+                    params![job_id, name],
+                )
+                .await?
+            }
+            None => {
+                conn.query(
+                    format!(
+                        "SELECT {} FROM artifacts WHERE job_id = ?1 ORDER BY version DESC LIMIT 1",
+                        cairn_db::artifacts::ARTIFACT_COLUMNS
+                    ),
+                    (job_id,),
+                )
+                .await?
+            }
+        };
+        rows.next()
+            .await?
+            .map(|row| cairn_db::artifacts::artifact_from_row(&row))
+            .transpose()?
+    };
     if let Some(expected) = expected {
         if existing.as_ref().map(|artifact| artifact.id.as_str()) != Some(expected) {
             return Err(DbError::Row(format!(
@@ -276,43 +304,6 @@ pub async fn confirm_latest_artifact_conn(
             })
         }
     }
-}
-
-/// The version a confirmation of `job_id`'s gate would confirm: the newest of
-/// its terminal chain, or the newest artifact overall when the job has no
-/// terminal name (see [`confirm_latest_artifact_conn`]). `None` when the job has
-/// written nothing.
-pub async fn gated_head_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    job_id: &str,
-) -> DbResult<Option<Artifact>> {
-    let terminal_name = resolve_terminal_artifact_name_conn(conn, job_id).await?;
-    let mut rows = match terminal_name.as_deref() {
-            Some(name) => {
-                conn.query(
-                    format!(
-                        "SELECT {} FROM artifacts WHERE job_id = ?1 AND output_name = ?2 ORDER BY version DESC LIMIT 1",
-                        cairn_db::artifacts::ARTIFACT_COLUMNS
-                    ),
-                    params![job_id, name],
-                )
-                .await?
-            }
-            None => {
-                conn.query(
-                    format!(
-                        "SELECT {} FROM artifacts WHERE job_id = ?1 ORDER BY version DESC LIMIT 1",
-                        cairn_db::artifacts::ARTIFACT_COLUMNS
-                    ),
-                    (job_id,),
-                )
-                .await?
-            }
-    };
-    rows.next()
-        .await?
-        .map(|row| cairn_db::artifacts::artifact_from_row(&row))
-        .transpose()
 }
 
 /// Resolve a job's terminal (`context-out`) artifact name from its execution

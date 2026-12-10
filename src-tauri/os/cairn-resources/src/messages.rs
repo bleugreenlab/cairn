@@ -120,20 +120,6 @@ fn message_page(
     }
 }
 
-/// A page's count line: how many messages it holds, and which of the whole
-/// stream when it holds fewer than all of them.
-fn count_line(offset: usize, shown: usize, total: usize) -> String {
-    if shown == 0 || shown == total {
-        format!("{shown} message(s)\n\n")
-    } else {
-        format!(
-            "messages {}\u{2013}{} of {total}\n\n",
-            offset + 1,
-            offset + shown
-        )
-    }
-}
-
 /// Append one line per message to `out`, returning where each ends (a
 /// message's content may span lines).
 fn push_messages(out: &mut String, messages: &[cairn_core::models::Message]) -> Vec<usize> {
@@ -173,10 +159,10 @@ pub(super) async fn read_project_messages(
     project_key: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> Result<String, String> {
+) -> String {
     project_messages_page(orch, db, project_key, params, limits)
         .await
-        .map(|page| page.body)
+        .map_or_else(|error| error, |page| page.body)
 }
 
 /// One page of a project's board, oldest first. A model's read is bounded to
@@ -218,7 +204,7 @@ pub(super) async fn project_messages_page(
     .map_err(|e| format!("Failed to query messages: {}", e))?;
     let mut out = format!("# Messages — {}\n\n", project_ctx.project_key);
     out.push_str(&project_board_purpose(&project_ctx.project_key));
-    out.push_str(&count_line(offset, messages.len(), total));
+    out.push_str(&format!("{} message(s)\n\n", messages.len()));
     let ends = push_messages(&mut out, &messages);
     out.push_str(&references_after(orch, &messages).await);
     Ok(message_page(out, ends, offset, limit, total))
@@ -356,7 +342,7 @@ pub(super) async fn read_project_message(
     project_key: &str,
     id: &str,
     params: &[QueryParam],
-) -> Result<String, String> {
+) -> String {
     use cairn_db::storage::address_numbers::{resolve, with_legacy_line, Numbered};
     let received = cairn_uri::CairnResource::ProjectMessage {
         project: project_key.to_string(),
@@ -364,27 +350,24 @@ pub(super) async fn read_project_message(
     }
     .to_uri();
     if let Some(param) = params.first() {
-        return Err(format!(
-            "Unsupported query parameter '{}' for {received}",
-            param.key
-        ));
+        return format!("Unsupported query parameter '{}' for {received}", param.key);
     }
     let not_found = || format!("Message {received} not found.");
     let resolved = match resolve(db, Numbered::Message, None, id).await {
         Ok(Some(resolved)) => resolved,
-        Ok(None) => return Err(not_found()),
-        Err(error) => return Err(format!("Failed to read {received}: {error}")),
+        Ok(None) => return not_found(),
+        Err(error) => return format!("Failed to read {received}: {error}"),
     };
     let uri = cairn_uri::build_message_uri(project_key, resolved.number);
     let msg = match cairn_core::messages::db::get_message_by_id_async(db, &resolved.id).await {
         Ok(Some(msg)) => msg,
-        Ok(None) => return Err(not_found()),
-        Err(error) => return Err(format!("Failed to read {uri}: {error}")),
+        Ok(None) => return not_found(),
+        Err(error) => return format!("Failed to read {uri}: {error}"),
     };
     match message_in_project(db, &msg, project_key).await {
         Ok(true) => {}
-        Ok(false) => return Err(not_found()),
-        Err(error) => return Err(format!("Failed to read {uri}: {error}")),
+        Ok(false) => return not_found(),
+        Err(error) => return format!("Failed to read {uri}: {error}"),
     }
     let ts = cairn_core::internal::clock::stamp_with_seconds(msg.created_at)
         .unwrap_or_else(|| msg.created_at.to_string());
@@ -412,7 +395,7 @@ pub(super) async fn read_project_message(
     }
     out.push_str(&format!("\n{}\n", msg.content));
     out.push_str(&references_after(orch, std::slice::from_ref(&msg)).await);
-    Ok(with_legacy_line(&resolved, &received, &uri, out))
+    with_legacy_line(&resolved, &received, &uri, out)
 }
 
 /// Read the direct-message stream for a node, thread, or sub-agent task.
@@ -432,7 +415,7 @@ pub(super) async fn read_node_messages(
     task_name: Option<&str>,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> Result<String, String> {
+) -> String {
     node_messages_page(
         orch,
         db,
@@ -445,7 +428,7 @@ pub(super) async fn read_node_messages(
         limits,
     )
     .await
-    .map(|page| page.body)
+    .map_or_else(|error| error, |page| page.body)
 }
 
 /// One page of a node or task's direct stream. Without `since` or `offset`
@@ -500,7 +483,7 @@ pub(super) async fn node_messages_page(
             page.total
         ));
     } else {
-        out.push_str(&count_line(page.offset, page.messages.len(), page.total));
+        out.push_str(&format!("{} message(s)\n\n", page.messages.len()));
     }
     let ends = push_direct_messages(&mut out, &page.messages, project_key);
     out.push_str(&references_after(orch, &page.messages).await);
@@ -514,10 +497,10 @@ pub(super) async fn read_issue_messages(
     number: i32,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> Result<String, String> {
+) -> String {
     issue_messages_page(orch, db, project_key, number, params, limits)
         .await
-        .map(|page| page.body)
+        .map_or_else(|error| error, |page| page.body)
 }
 
 /// One page of an issue's channel, oldest first.
@@ -548,7 +531,7 @@ pub(super) async fn issue_messages_page(
     )
     .map_err(|e| format!("Failed to query messages: {}", e))?;
     let mut out = format!("# Messages — {}/{}\n\n", project_key, number);
-    out.push_str(&count_line(offset, messages.len(), total));
+    out.push_str(&format!("{} message(s)\n\n", messages.len()));
     let ends = push_messages(&mut out, &messages);
     out.push_str(&references_after(orch, &messages).await);
     Ok(message_page(out, ends, offset, limit, total))
@@ -699,9 +682,8 @@ mod tests {
             "the newest page says where it sits in the whole stream"
         );
         let read = page.body;
-        let whole = read_node_messages(&orch, db, "p", 0, 0, "ux", None, &[], ReadLimits::Whole)
-            .await
-            .unwrap();
+        let whole =
+            read_node_messages(&orch, db, "p", 0, 0, "ux", None, &[], ReadLimits::Whole).await;
         assert!(whole.contains("history 00"), "{whole}");
         assert!(whole.contains("history 59"), "{whole}");
         assert!(
@@ -738,8 +720,7 @@ mod tests {
             }],
             ReadLimits::Paged,
         )
-        .await
-        .unwrap();
+        .await;
         assert!(
             forward.contains("history 00"),
             "`since` reads forward: {forward}"

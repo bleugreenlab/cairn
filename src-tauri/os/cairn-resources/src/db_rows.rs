@@ -20,7 +20,7 @@ use cairn_common::read::{
 use cairn_core::internal::resource_support::sql_rows::{
     coerce_for_column, count_sql, describe_filters, equality_sql, has_no_affinity, load_shape,
     match_values, no_column, no_table, parse_filters, pk_segment, run_count, sql_param, where_sql,
-    Column, Filter, PayloadUse, TableShape, COLUMN_MAPPED, COLUMN_REASSIGNED, WHERE_FORMS,
+    Column, Filter, PayloadUse, TableShape, COLUMN_MAPPED, WHERE_FORMS,
 };
 use cairn_db::turso::Value;
 use cairn_uri::{
@@ -71,7 +71,7 @@ const HEADLINE_SHORTENED: &str =
 
 /// `text`, trimmed, cut at the last word boundary that leaves room for an
 /// ellipsis within `max` characters.
-pub(crate) fn shorten_at_word(text: &str, max: usize) -> String {
+fn shorten_at_word(text: &str, max: usize) -> String {
     let text = text.trim();
     if text.chars().count() <= max {
         return text.to_string();
@@ -119,72 +119,6 @@ fn fit_headline_line(
     }
 }
 
-fn closed_journal_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "event" | "decision" | "lesson" | "practice" | "reference"
-    )
-}
-
-fn fold_journal_outcome(
-    shape: &TableShape,
-    columns: &mut [(String, Value)],
-    location: &str,
-    adjustments: &mut Vec<Adjustment>,
-) {
-    if !shape.table.eq_ignore_ascii_case("journal") {
-        return;
-    }
-    let Some(kind) = columns
-        .iter()
-        .find_map(|(name, value)| match (name.as_str(), value) {
-            ("kind", Value::Text(kind)) if closed_journal_kind(kind) => Some(kind.clone()),
-            _ => None,
-        })
-    else {
-        return;
-    };
-    let outcome = columns
-        .iter()
-        .find_map(|(name, value)| match (name.as_str(), value) {
-            ("resolution", Value::Text(text)) => Some(text.clone()),
-            _ => None,
-        });
-    let has_time = columns
-        .iter()
-        .any(|(name, value)| name == "resolved_at" && *value != Value::Null);
-    if outcome.is_none() && !has_time {
-        return;
-    }
-    if let Some(outcome) = outcome {
-        let Some((_, Value::Text(note))) = columns.iter_mut().find(|(name, _)| name == "note")
-        else {
-            return;
-        };
-        note.push_str("\n\nOutcome: ");
-        note.push_str(&outcome);
-        if let Some((_, value)) = columns.iter_mut().find(|(name, _)| name == "resolution") {
-            *value = Value::Null;
-        }
-    }
-    if let Some((_, value)) = columns.iter_mut().find(|(name, _)| name == "resolved_at") {
-        *value = Value::Null;
-    }
-    adjustments.push(Adjustment::new(
-        location,
-        "`resolution` / `resolved_at`",
-        "`resolution` folded into `note`, `resolved_at` dropped",
-        match kind.as_str() {
-            "event" => "event rows are complete when written",
-            "decision" => "decision rows are complete when written",
-            "lesson" => "lesson rows are complete when written",
-            "practice" => "practice rows are complete when written",
-            "reference" => "reference rows are complete when written",
-            _ => unreachable!(),
-        },
-    ));
-}
-
 /// A quoted value for a refusal, cut so a long one cannot bury the fix.
 fn quoted_excerpt(text: &str) -> String {
     const MAX_CHARS: usize = 80;
@@ -196,52 +130,28 @@ fn quoted_excerpt(text: &str) -> String {
     }
 }
 
-/// Refuse a value a JSON column cannot hold, or return its unambiguous mapping.
-/// Non-JSON plain strings consisting entirely of whitespace-separated addresses
-/// become arrays when the shape admits them, shedding one trailing comma or
-/// semicolon per token. Other plain strings are ambiguous and stay refused;
-/// already-JSON text is checked as written, never split or wrapped.
-fn check_json_value<'a>(
+/// Refuse a value a JSON column cannot hold. A plain string is never split or
+/// wrapped into JSON: `"a b"` could be one element or two, so the writer says
+/// which.
+fn check_json_value(
     shape: &TableShape,
     column: &Column,
-    value: &'a serde_json::Value,
-) -> Result<std::borrow::Cow<'a, serde_json::Value>, String> {
-    use std::borrow::Cow;
-
+    value: &serde_json::Value,
+) -> Result<(), String> {
     let Some(json) = column.json else {
-        return Ok(Cow::Borrowed(value));
+        return Ok(());
     };
     let got = match value {
-        serde_json::Value::Null => return Ok(Cow::Borrowed(value)),
+        serde_json::Value::Null => return Ok(()),
         serde_json::Value::String(text) => match serde_json::from_str::<serde_json::Value>(text) {
-            Err(_) => {
-                if json.admits(&serde_json::json!([])) {
-                    let addresses: Vec<&str> = text
-                        .split_whitespace()
-                        .map(|token| token.strip_suffix([',', ';']).unwrap_or(token))
-                        .collect();
-                    if !addresses.is_empty()
-                        && addresses.iter().all(|token| {
-                            url::Url::parse(token).is_ok_and(|uri| {
-                                uri.scheme() == "file"
-                                    || token
-                                        .split_once(':')
-                                        .is_some_and(|(_, tail)| tail.starts_with("//"))
-                            })
-                        })
-                    {
-                        return Ok(Cow::Owned(serde_json::json!(addresses)));
-                    }
-                }
-                format!(
-                    "the plain string {}, which is not JSON",
-                    quoted_excerpt(text)
-                )
-            }
-            Ok(parsed) if json.admits(&parsed) => return Ok(Cow::Borrowed(value)),
+            Err(_) => format!(
+                "the plain string {}, which is not JSON",
+                quoted_excerpt(text)
+            ),
+            Ok(parsed) if json.admits(&parsed) => return Ok(()),
             Ok(_) => format!("the string {}", quoted_excerpt(text)),
         },
-        other if json.admits(other) => return Ok(Cow::Borrowed(value)),
+        other if json.admits(other) => return Ok(()),
         other => other.to_string(),
     };
     Err(format!(
@@ -431,10 +341,9 @@ pub(crate) fn select_row_sql(
 ///
 /// A key the table does not have is written to the one column it can mean
 /// ([`TableShape::mapped_column`]) and the mapping recorded in `adjustments`
-/// at `location`. A key that could mean none or several is refused. Two keys
-/// landing on one column are settled by [`settle_contested_columns`] or
-/// refused. A headline line too long for the table is shortened
-/// ([`fit_headline_line`]).
+/// at `location`; a key that could mean none or several is refused, as is a
+/// payload whose keys name one column twice. A headline line too long for the
+/// table is shortened ([`fit_headline_line`]).
 pub(crate) fn payload_columns(
     shape: &TableShape,
     payload: &serde_json::Map<String, serde_json::Value>,
@@ -442,48 +351,32 @@ pub(crate) fn payload_columns(
     location: &str,
     adjustments: &mut Vec<Adjustment>,
 ) -> Result<Vec<(String, Value)>, String> {
-    let mut resolved = Vec::with_capacity(payload.len());
+    let mut columns: Vec<(String, Value)> = Vec::with_capacity(payload.len());
+    let mut mapped = Vec::new();
+    let mut named_by: Vec<(&str, &str)> = Vec::new();
     for (key, value) in payload {
-        let (column, reach) = match shape.column(key) {
-            Some(column) => (column, KeyReach::Exact),
+        let column = match shape.column(key) {
+            Some(column) => column,
             None => {
                 let column = shape
                     .mapped_column(key)
                     .ok_or_else(|| no_column(shape, key))?;
-                (column, KeyReach::of(shape, key, column))
+                mapped.push(Adjustment::new(
+                    location,
+                    format!("`{key}`"),
+                    format!("column `{}`", column.name),
+                    COLUMN_MAPPED,
+                ));
+                column
             }
         };
-        resolved.push(ResolvedKey {
-            key,
-            value,
-            column,
-            reach,
-        });
-    }
-    settle_contested_columns(shape, &mut resolved, use_)?;
-
-    let mut columns: Vec<(String, Value)> = Vec::with_capacity(resolved.len());
-    let mut mapped = Vec::new();
-    for ResolvedKey {
-        key,
-        value,
-        column,
-        reach,
-    } in resolved
-    {
-        let reason = match reach {
-            KeyReach::Exact => None,
-            KeyReach::Named | KeyReach::Spelling => Some(COLUMN_MAPPED),
-            KeyReach::Reassigned => Some(COLUMN_REASSIGNED),
-        };
-        if let Some(reason) = reason {
-            mapped.push(Adjustment::new(
-                location,
-                format!("`{key}`"),
-                format!("column `{}`", column.name),
-                reason,
+        if let Some((_, first)) = named_by.iter().find(|(name, _)| *name == column.name) {
+            return Err(format!(
+                "payload keys `{first}` and `{key}` both name `{}`.`{}`; keep one",
+                shape.table, column.name
             ));
         }
+        named_by.push((column.name.as_str(), key.as_str()));
         if use_ == PayloadUse::Update
             && shape.primary_key().is_some_and(|pk| pk.name == column.name)
         {
@@ -492,198 +385,13 @@ pub(crate) fn payload_columns(
                 column.name
             ));
         }
-        let value = check_json_value(shape, column, value)?;
-        if let std::borrow::Cow::Owned(serde_json::Value::Array(addresses)) = &value {
-            mapped.push(Adjustment::new(
-                format!("{location}.{}", column.name),
-                format!("one string of {} addresses", addresses.len()),
-                format!("a JSON array of {}", addresses.len()),
-                "every whitespace-separated token is an address",
-            ));
-        }
-        let value = sql_param(value.as_ref()).map_err(|error| format!("payload.{key}: {error}"))?;
+        check_json_value(shape, column, value)?;
+        let value = sql_param(value).map_err(|error| format!("payload.{key}: {error}"))?;
         columns.push((column.name.clone(), value));
     }
     adjustments.extend(mapped);
     fit_headline_line(shape, &mut columns, location, adjustments);
-    fold_journal_outcome(shape, &mut columns, location, adjustments);
     Ok(columns)
-}
-
-/// How a payload key reached its column, weakest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum KeyReach {
-    /// Within two edits of the column's name: a guess from spelling alone, so
-    /// `link` reaches `line`.
-    Spelling,
-    /// A starter table's alias for the column, or a key that contains the
-    /// column's name or is contained in it (`headline` and `line`): the key
-    /// says the column's word, not merely something spelled like it.
-    Named,
-    /// Given up a contested column to a closer key and moved to the one
-    /// required column the row lacked.
-    Reassigned,
-    /// The column's own name.
-    Exact,
-}
-
-impl KeyReach {
-    /// The reach of `key`, which the table does not have, to `column`, the
-    /// one column [`TableShape::mapped_column`] says it can mean.
-    fn of(shape: &TableShape, key: &str, column: &Column) -> Self {
-        let key = cairn_common::adjustment::fold(key);
-        let name = cairn_common::adjustment::fold(&column.name);
-        let aliased = shape
-            .aliased_column(&key)
-            .is_some_and(|aliased| aliased.name == column.name);
-        let contains = !key.is_empty() && (key.contains(&name) || name.contains(&key));
-        if aliased || contains {
-            Self::Named
-        } else {
-            Self::Spelling
-        }
-    }
-}
-
-struct ResolvedKey<'p, 's> {
-    key: &'p str,
-    value: &'p serde_json::Value,
-    column: &'s Column,
-    reach: KeyReach,
-}
-
-/// The columns an insert must name that no resolved key names yet, in
-/// declared order.
-fn unfilled_required<'s>(
-    shape: &'s TableShape,
-    resolved: &[ResolvedKey<'_, 's>],
-) -> Vec<&'s Column> {
-    shape
-        .columns
-        .iter()
-        .filter(|column| {
-            shape.required_for_insert(column)
-                && !resolved.iter().any(|key| key.column.name == column.name)
-        })
-        .collect()
-}
-
-/// Two keys that resolved to one column. On an insert where both keys were
-/// mapped (neither spells the column), one reaches it more closely
-/// ([`KeyReach`]), and exactly one required column is still unfilled, the
-/// closer key keeps the contested column and the other takes the unfilled
-/// one when its value fits there. Anything else is refused, naming the
-/// table's columns so the writer can name the one meant.
-fn settle_contested_columns<'s>(
-    shape: &'s TableShape,
-    resolved: &mut [ResolvedKey<'_, 's>],
-    use_: PayloadUse,
-) -> Result<(), String> {
-    // Each reassignment fills a column no key named, so it never creates a
-    // new contest and the loop ends.
-    loop {
-        let contest = resolved.iter().enumerate().find_map(|(later, key)| {
-            resolved[..later]
-                .iter()
-                .position(|earlier| earlier.column.name == key.column.name)
-                .map(|earlier| (earlier, later))
-        });
-        let Some((first, second)) = contest else {
-            return Ok(());
-        };
-        let unfilled = match use_ {
-            PayloadUse::Insert => unfilled_required(shape, resolved),
-            PayloadUse::Update => Vec::new(),
-        };
-        let (a, b) = (&resolved[first], &resolved[second]);
-        let weaker = match (a.reach, b.reach) {
-            (KeyReach::Named, KeyReach::Spelling) => Some(second),
-            (KeyReach::Spelling, KeyReach::Named) => Some(first),
-            _ => None,
-        };
-        let target = match (weaker, unfilled.as_slice()) {
-            (Some(weaker), [only])
-                if use_ == PayloadUse::Insert
-                    && value_fits(shape, only, resolved[weaker].value) =>
-            {
-                Some((weaker, *only))
-            }
-            _ => None,
-        };
-        let Some((weaker, column)) = target else {
-            return Err(contest_refusal(
-                shape, a.key, b.key, a.column, &unfilled, use_,
-            ));
-        };
-        resolved[weaker].column = column;
-        resolved[weaker].reach = KeyReach::Reassigned;
-    }
-}
-
-/// The refusal for two keys naming one column: every column with its required
-/// mark, which required ones are still unfilled, and what to name.
-fn contest_refusal(
-    shape: &TableShape,
-    first: &str,
-    second: &str,
-    contested: &Column,
-    unfilled: &[&Column],
-    use_: PayloadUse,
-) -> String {
-    let listed: Vec<String> = shape
-        .columns
-        .iter()
-        .map(|column| {
-            let required = use_ == PayloadUse::Insert && shape.required_for_insert(column);
-            let open = unfilled.iter().any(|open| open.name == column.name);
-            match (required, open) {
-                (true, true) => format!("`{}` (required, unfilled)", column.name),
-                (true, false) => format!("`{}` (required)", column.name),
-                _ => format!("`{}`", column.name),
-            }
-        })
-        .collect();
-    let advice = if unfilled.is_empty() {
-        "Keep one, or name the column each key means.".to_string()
-    } else {
-        let names: Vec<String> = unfilled
-            .iter()
-            .map(|column| format!("`{}`", column.name))
-            .collect();
-        format!("Name {} explicitly.", names.join(" and "))
-    };
-    format!(
-        "payload keys `{first}` and `{second}` both resolve to `{}`; `{}`'s columns are {}. {advice}",
-        contested.name,
-        shape.table,
-        listed.join(", ")
-    )
-}
-
-/// Whether `value` can fill `column` as written: not null, JSON a JSON column
-/// admits, text for a TEXT column, and a number (or text spelling one) for a
-/// numeric column. A column without affinity stores whatever it is given.
-fn value_fits(shape: &TableShape, column: &Column, value: &serde_json::Value) -> bool {
-    if value.is_null() {
-        return false;
-    }
-    if column.json.is_some() {
-        return check_json_value(shape, column, value).is_ok();
-    }
-    if has_no_affinity(&column.decl_type) {
-        return true;
-    }
-    if has_text_affinity(&column.decl_type) {
-        return value.is_string();
-    }
-    let integer_only = column.decl_type.to_ascii_uppercase().contains("INT");
-    match value {
-        serde_json::Value::Bool(_) => true,
-        serde_json::Value::Number(number) => !integer_only || number.is_i64() || number.is_u64(),
-        serde_json::Value::String(text) if integer_only => text.trim().parse::<i64>().is_ok(),
-        serde_json::Value::String(text) => text.trim().parse::<f64>().is_ok_and(f64::is_finite),
-        _ => false,
-    }
 }
 
 /// The payload keys of an in-place text edit. In an edit they are operations,
@@ -733,10 +441,10 @@ pub(crate) fn is_text_edit(
 }
 
 /// A row patch's in-place text edit, `{old_string, new_string, field?,
-/// replace_all?}`, beside any whole column values the payload also carries.
-/// `column` is `None` when no `field` was named and the table has several text
-/// columns: the row's text decides which one, or under `replace_all` which ones
-/// ([`TextReplacement::apply_where_found`]).
+/// replace_all?}`, on one column, beside any whole column values the payload
+/// also carries. `column` is `None` when no `field` was named and the table
+/// has several text columns: the row's text decides it
+/// ([`TextReplacement::apply_to_one_of`]).
 struct RowTextEdit {
     column: Option<String>,
     old: String,
@@ -747,8 +455,7 @@ struct RowTextEdit {
 
 /// Parse the edit [`is_text_edit`] recognized. `field` names the column; without
 /// it the table's only non-key TEXT column is meant, or, when it has several,
-/// whichever one the row's text shows old_string in (each of them, under
-/// `replace_all`).
+/// whichever one the row's text shows old_string in.
 fn parse_row_text_edit(
     shape: &TableShape,
     payload: &serde_json::Map<String, serde_json::Value>,
@@ -832,21 +539,12 @@ fn refuse_whole_value_beside_edit(
     }
 }
 
-/// A row patch resolved into the column map it amounts to.
-pub(crate) struct ResolvedRowPatch {
-    pub columns: serde_json::Map<String, serde_json::Value>,
-    /// `Replaced 3 matches in `note` and 1 in `refs`.` when one text edit
-    /// landed in several columns, for the reply.
-    pub replaced: Option<String>,
-}
-
 /// Resolve a row patch into the column map it amounts to. A column map is
 /// returned as given. An in-place text edit reads the row's current text,
 /// applies the edit through [`TextReplacement`] (the one replacement issues
-/// and artifacts use), and returns the payload's other columns plus each
-/// edited column's whole new value, so [`payload_columns`] checks them like any
-/// patch and one UPDATE writes them all or none. Columns chosen by searching
-/// the row's text are reported in `adjustments`.
+/// and artifacts use), and returns the payload's other columns plus the edited
+/// column's whole new value, so [`payload_columns`] checks it like any patch.
+/// A column chosen by searching the row's text is reported in `adjustments`.
 pub(crate) async fn resolve_row_patch(
     db: &LocalDb,
     shape: &TableShape,
@@ -855,80 +553,9 @@ pub(crate) async fn resolve_row_patch(
     row_uri: &str,
     payload: serde_json::Map<String, serde_json::Value>,
     adjustments: &mut Vec<Adjustment>,
-) -> Result<ResolvedRowPatch, String> {
-    let mut patch =
-        resolve_row_text_patch(db, shape, pk, pk_text, row_uri, payload, adjustments).await?;
-    if !shape.table.eq_ignore_ascii_case("journal") {
-        return Ok(patch);
-    }
-    let mut effective = serde_json::Map::new();
-    for (key, value) in &patch.columns {
-        let column = shape.column(key).or_else(|| shape.mapped_column(key));
-        if let Some(column) = column {
-            effective.insert(column.name.clone(), value.clone());
-        }
-    }
-    if !["kind", "resolution", "resolved_at"]
-        .iter()
-        .any(|name| effective.contains_key(*name))
-    {
-        return Ok(patch);
-    }
-    let supplied = effective.clone();
-    let (sql, values) = select_row_sql(shape, pk, pk_text);
-    let fetched = db
-        .read(move |conn| Box::pin(async move { fetch(conn, &sql, values).await }))
-        .await
-        .map_err(|error| {
-            format!(
-                "Reading {row_uri} failed: {}",
-                cairn_core::threads::db_store::sanitize_error(error)
-            )
-        })?;
-    let Some(row) = fetched.rows.first() else {
-        return Ok(patch);
-    };
-    let current = row_object(&fetched.columns, row);
-    for name in ["kind", "note", "resolution", "resolved_at"] {
-        if !effective.contains_key(name) {
-            if let Some(value) = current.get(name) {
-                effective.insert(name.to_string(), value.clone());
-            }
-        }
-    }
-    if effective
-        .get("kind")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(closed_journal_kind)
-        && (effective.get("resolution").is_some_and(|v| !v.is_null())
-            || effective.get("resolved_at").is_some_and(|v| !v.is_null()))
-    {
-        // Retain the original payload so key mappings are still reported once.
-        for name in ["kind", "note", "resolution", "resolved_at"] {
-            if !supplied.contains_key(name) {
-                if let Some(value) = effective.get(name) {
-                    patch.columns.insert(name.to_string(), value.clone());
-                }
-            }
-        }
-    }
-    Ok(patch)
-}
-
-async fn resolve_row_text_patch(
-    db: &LocalDb,
-    shape: &TableShape,
-    pk: &Column,
-    pk_text: &str,
-    row_uri: &str,
-    payload: serde_json::Map<String, serde_json::Value>,
-    adjustments: &mut Vec<Adjustment>,
-) -> Result<ResolvedRowPatch, String> {
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     if !is_text_edit(shape, &payload) {
-        return Ok(ResolvedRowPatch {
-            columns: payload,
-            replaced: None,
-        });
+        return Ok(payload);
     }
     let edit = parse_row_text_edit(shape, &payload)?;
     let searched: Vec<String> = match &edit.column {
@@ -966,7 +593,7 @@ async fn resolve_row_text_patch(
         new: &edit.new,
         replace_all: edit.replace_all,
     };
-    let (edited, replaced_summary) = match edit.column {
+    let (column, replaced) = match edit.column {
         Some(column) => {
             let current = match row.first() {
                 Some(Value::Text(text)) => text,
@@ -982,10 +609,9 @@ async fn resolve_row_text_patch(
                 }
             };
             let replaced = replacement.apply(current)?;
-            (vec![(column, replaced)], None)
+            (column, replaced)
         }
-        // No table-wide default: the row's text decides which column is meant,
-        // or under replace_all which columns.
+        // No table-wide default: the row's text decides which column is meant.
         None => {
             let texts: Vec<(&str, Option<&str>)> = searched
                 .iter()
@@ -996,33 +622,20 @@ async fn resolve_row_text_patch(
                 })
                 .collect();
             let owner = format!("`{}`", shape.table);
-            let found = replacement.apply_where_found(&FieldSearch {
+            let chosen = replacement.apply_to_one_of(&FieldSearch {
                 noun: FieldNoun::Column,
                 owner: &owner,
                 default: None,
                 texts: &texts,
             })?;
-            for field in &found.fields {
-                refuse_whole_value_beside_edit(shape, &edit.rest, &field.name)?;
-            }
-            let summary = found.replaced_summary();
-            adjustments.extend(found.adjustment);
-            let edited = found
-                .fields
-                .into_iter()
-                .map(|field| (field.name, field.replaced))
-                .collect();
-            (edited, summary)
+            refuse_whole_value_beside_edit(shape, &edit.rest, &chosen.name)?;
+            adjustments.extend(chosen.adjustment);
+            (chosen.name, chosen.replaced)
         }
     };
     let mut columns = edit.rest;
-    for (column, replaced) in edited {
-        columns.insert(column, serde_json::Value::String(replaced));
-    }
-    Ok(ResolvedRowPatch {
-        columns,
-        replaced: replaced_summary,
-    })
+    columns.insert(column, serde_json::Value::String(replaced));
+    Ok(columns)
 }
 
 fn quoted_list<'a>(names: impl Iterator<Item = &'a str>) -> String {
@@ -1416,18 +1029,9 @@ pub(crate) async fn produce(
         affordance,
         images: Vec::new(),
         failed: false,
-        adjustments: Vec::new(),
     };
     if table == RESERVED_TABLE_SEGMENT {
         return line(reserved_table_segment_refusal(&store.root), affordance);
-    }
-    if let Some(table) = cairn_db::storage::names_protected_table(table) {
-        return RenderedResource::failed(
-            format!(
-                "`{table}` is protected: it holds credential material no resource read reaches"
-            ),
-            affordance,
-        );
     }
     let shape = match load_shape(store.db, table).await {
         Ok(Some(shape)) => shape,
@@ -1592,7 +1196,6 @@ async fn read_collection(
         affordance: None,
         images: Vec::new(),
         failed: false,
-        adjustments: Vec::new(),
     })
 }
 
@@ -1906,7 +1509,7 @@ pub(crate) fn table_affordance(
                         only.name
                     ),
                     _ => format!(
-                        "the text column to edit, one of: {}; without it, the one whose text contains old_string, or with replace_all every one that does (the primary key and non-text columns are never edited)",
+                        "the text column to edit, one of: {}; without it, the one whose text contains old_string",
                         text_column_list(shape)
                     ),
                 };
@@ -1931,12 +1534,7 @@ pub(crate) fn table_affordance(
                     ],
                     optional: vec![
                         operation_key("field", "str", field_note),
-                        operation_key(
-                            "replace_all",
-                            "bool",
-                            "replace every match; with no field, in every text column containing old_string"
-                                .to_string(),
-                        ),
+                        operation_key("replace_all", "bool", "replace every match".to_string()),
                     ],
                     example: format!(
                         "write({{changes:[{{target:\"{target}\",mode:\"patch\",payload:{{old_string:\"old\",new_string:\"new\",field:{example_field}}}}}]}})"
@@ -2387,123 +1985,6 @@ mod tests {
         assert!(attempts().mapped_column("body").is_none());
     }
 
-    /// The starter `headlines` table's shape: `line` and `ref` required, the
-    /// timestamps defaulted.
-    fn headlines() -> TableShape {
-        TableShape {
-            table: "headlines".to_string(),
-            columns: vec![
-                column("id", "INTEGER", false, None, 1),
-                column("ts", "TEXT", true, Some("now"), 0),
-                column("line", "TEXT", true, None, 0),
-                column("ref", "TEXT", true, None, 0),
-                column("until", "TEXT", true, Some("later"), 0),
-            ],
-        }
-    }
-
-    #[test]
-    fn two_keys_on_one_column_settle_on_the_one_unfilled_required_column() {
-        let payload = |value: serde_json::Value| value.as_object().unwrap().clone();
-        let mut adjusted = Vec::new();
-        let columns = payload_columns(
-            &headlines(),
-            &payload(serde_json::json!({"headline": "Shipped it", "link": "cairn://p/cairn/8484"})),
-            PayloadUse::Insert,
-            "payload",
-            &mut adjusted,
-        )
-        .unwrap();
-        assert!(columns.contains(&("line".to_string(), Value::Text("Shipped it".into()))));
-        assert!(columns.contains(&(
-            "ref".to_string(),
-            Value::Text("cairn://p/cairn/8484".into())
-        )));
-        let reported: Vec<String> = adjusted.iter().map(ToString::to_string).collect();
-        assert_eq!(reported.len(), 2, "{reported:?}");
-        assert!(reported
-            .iter()
-            .any(|line| line.contains("`headline` \u{2192} column `line`")));
-        assert!(reported
-            .iter()
-            .any(|line| line.contains("`link` \u{2192} column `ref`")));
-
-        // A value that cannot fill the unfilled column is not moved there.
-        let error = payload_columns(
-            &headlines(),
-            &payload(serde_json::json!({"headline": "Shipped it", "link": 7})),
-            PayloadUse::Insert,
-            "payload",
-            &mut Vec::new(),
-        )
-        .unwrap_err();
-        assert!(error.contains("`ref` (required, unfilled)"), "{error}");
-    }
-
-    #[test]
-    fn two_keys_on_one_column_with_two_unfilled_required_columns_are_refused_by_column() {
-        let shape = TableShape {
-            table: "headlines".to_string(),
-            columns: vec![
-                column("id", "INTEGER", false, None, 1),
-                column("line", "TEXT", true, None, 0),
-                column("ref", "TEXT", true, None, 0),
-                column("kind", "TEXT", true, None, 0),
-                column("until", "TEXT", false, None, 0),
-            ],
-        };
-        let error = payload_columns(
-            &shape,
-            &serde_json::json!({"headline": "Shipped it", "link": "cairn://p/cairn/8484"})
-                .as_object()
-                .unwrap()
-                .clone(),
-            PayloadUse::Insert,
-            "payload",
-            &mut Vec::new(),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error,
-            "payload keys `headline` and `link` both resolve to `line`; `headlines`'s columns are \
-             `id`, `line` (required), `ref` (required, unfilled), `kind` (required, unfilled), `until`. \
-             Name `ref` and `kind` explicitly."
-        );
-    }
-
-    #[test]
-    fn exact_and_single_mapped_keys_are_unchanged_by_contest_settling() {
-        let payload = |value: serde_json::Value| value.as_object().unwrap().clone();
-        let mut adjusted = Vec::new();
-        let columns = payload_columns(
-            &headlines(),
-            &payload(serde_json::json!({"line": "Shipped it", "ref": "cairn://p/cairn/1"})),
-            PayloadUse::Insert,
-            "payload",
-            &mut adjusted,
-        )
-        .unwrap();
-        assert_eq!(columns.len(), 2);
-        assert!(adjusted.is_empty(), "{adjusted:?}");
-
-        // One mapped key keeps today's mapping and never moves to `ref`, even
-        // though `ref` is required and unfilled.
-        let mut adjusted = Vec::new();
-        let columns = payload_columns(
-            &headlines(),
-            &payload(serde_json::json!({"link": "cairn://p/cairn/1"})),
-            PayloadUse::Insert,
-            "payload",
-            &mut adjusted,
-        )
-        .unwrap();
-        assert_eq!(
-            columns,
-            vec![("line".to_string(), Value::Text("cairn://p/cairn/1".into()))]
-        );
-        assert_eq!(adjusted.len(), 1);
-    }
-
     #[test]
     fn a_headline_too_long_is_shortened_at_a_word_and_reported() {
         let headlines = TableShape {
@@ -2572,7 +2053,7 @@ mod tests {
     fn table_resource(table: &str) -> CairnResource {
         CairnResource::ThreadDbTable {
             project: "cairn".to_string(),
-            home: cairn_uri::ThreadHome::top("t"),
+            name: "t".to_string(),
             table: table.to_string(),
         }
     }

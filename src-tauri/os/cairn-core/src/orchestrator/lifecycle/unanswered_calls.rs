@@ -37,7 +37,6 @@ pub(crate) enum InterruptCause {
     UserStop,
     /// The host serving the turn died; the boot sweep settled it.
     HostRestart,
-    RunnerOutage(crate::runs::outage::RunnerOutage),
     /// The agent process serving the turn ended while its host lived, for the
     /// run's `exit_reason`: a kill (watchdog recovery, a stop, a provider
     /// change), a crash, or a reap of a run with no process behind it.
@@ -261,24 +260,17 @@ pub(crate) enum Loss<'a> {
     /// The host died under the call. Nothing drained its write, so a file
     /// write may have committed without ever recording its ledger row.
     HostRestart,
-    RunnerOutage {
-        opening: &'a str,
-    },
     /// The call's process ended while the host lived, as `opening` says. A
     /// write the teardown let reach its boundary (`drained`) has a ledger row
     /// exactly when it took effect; one still running when the answer was
     /// written may yet take effect.
-    ProcessEnd {
-        opening: &'a str,
-        drained: bool,
-    },
+    ProcessEnd { opening: &'a str, drained: bool },
 }
 
 impl Loss<'_> {
     fn opening(&self) -> &str {
         match self {
             Self::HostRestart => RESTART_OPENING,
-            Self::RunnerOutage { opening } => opening,
             Self::ProcessEnd { opening, .. } => opening,
         }
     }
@@ -390,9 +382,7 @@ fn lost_write_answer(
     let Some(row) = ledger else {
         return if has_identical_open_twin {
             answer_saying(loss, RESTART_OUTCOME_UNKNOWN, CallEffect::Unknown)
-        } else if matches!(loss, Loss::HostRestart | Loss::RunnerOutage { .. })
-            && write_carries_file_targets(input)
-        {
+        } else if matches!(loss, Loss::HostRestart) && write_carries_file_targets(input) {
             answer_saying(loss, RESTART_WRITE_FILES_UNKNOWN, CallEffect::Unknown)
         } else if write_may_target_outside_worktree(input) {
             answer_saying(loss, PROCESS_END_WRITE_OUTSIDE_UNKNOWN, CallEffect::Unknown)
@@ -457,12 +447,11 @@ pub(crate) fn lost_call_answer(
             LostCallAnswer {
                 text: match loss {
                     Loss::HostRestart => run_batch_lost_to_restart_text(commits),
-                    Loss::RunnerOutage { opening } => format!("{opening} This call’s outcome is unknown; inspect its effects before rerunning it."),
                     Loss::ProcessEnd { opening, .. } => {
                         run_batch_lost_with_process_text(opening, commits)
                     }
                 },
-                effect: if commits || matches!(loss, Loss::RunnerOutage { .. }) {
+                effect: if commits {
                     CallEffect::Unknown
                 } else {
                     CallEffect::None
@@ -681,11 +670,6 @@ async fn lost_call_results(
                 Some(process_end_opening(exit_reason)),
             )
         }
-        InterruptCause::RunnerOutage(outage) => (
-            HOST_RESTART_REASON,
-            Some(crate::runs::outage::RUNNER_OUTAGE_RECOVERY.to_string()),
-            Some(outage.opening()),
-        ),
         InterruptCause::HostRestart | InterruptCause::UserStop => (HOST_RESTART_REASON, None, None),
     };
     let mut results = Vec::with_capacity(open.len());
@@ -693,9 +677,6 @@ async fn lost_call_results(
         let tool = &call.tool;
         let is_write = is_write_tool_call(&tool.name);
         let loss = match opening.as_deref() {
-            Some(opening) if matches!(cause, InterruptCause::RunnerOutage(_)) => {
-                Loss::RunnerOutage { opening }
-            }
             Some(opening) => Loss::ProcessEnd {
                 opening,
                 drained: !(is_write && orch.write_stops.is_applying(run_id, &tool.id)),
@@ -717,31 +698,13 @@ async fn lost_call_results(
                 })
                 .count()
                 > 1;
-        let mut answer = lost_call_answer(
+        let answer = lost_call_answer(
             loss,
             &tool.name,
             &tool.input,
             ledger.as_ref(),
             has_identical_open_twin,
         );
-        if let InterruptCause::RunnerOutage(outage) = cause {
-            if normalized_tool_name(&tool.name).eq_ignore_ascii_case("run") {
-                let never_placed = db.query_opt(
-                    "SELECT 1 WHERE EXISTS (
-                       SELECT 1 FROM run_batch_requests WHERE run_id=?1 AND tool_use_id=?2
-                     ) AND NOT EXISTS (
-                       SELECT 1 FROM run_batch_requests WHERE run_id=?1 AND tool_use_id=?2
-                         AND (machine IS NOT NULL OR executor_id IS NOT NULL OR attempt_id IS NOT NULL
-                           OR started_ms IS NOT NULL OR ended_ms IS NOT NULL OR \"end\" IS NOT NULL)
-                     )",
-                    (run_id.to_string(), tool.id.clone()), |_| Ok(()),
-                ).await.map_err(|error| error.to_string())?.is_some();
-                if never_placed {
-                    answer.text = format!("{} This call was never placed, so nothing ran or was committed; rerun it if still needed.", outage.opening());
-                    answer.effect = CallEffect::None;
-                }
-            }
-        }
         results.push(PendingToolResult {
             tool_use_id: tool.id.clone(),
             tool_name: tool.name.clone(),
@@ -781,49 +744,9 @@ fn pending_tool_results(
             let db = crate::execution::routing::owning_db_for_run(&orch.db, &run_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            let cause = match cause {
-                InterruptCause::ProcessLost { ref exit_reason }
-                    if exit_reason == crate::runs::outage::RUNNER_OUTAGE_RECOVERY =>
-                {
-                    let recorded = db
-                        .query_opt(
-                            "SELECT details_json FROM codex_watchdog_lifecycle
-                         WHERE run_id=?1 AND kind='recovery_claimed'
-                           AND reason='runner_outage_recovery' AND details_json IS NOT NULL
-                         ORDER BY created_at DESC LIMIT 1",
-                            (run_id.clone(),),
-                            |row| row.text(0),
-                        )
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    let outage = if let Some(recorded) = recorded {
-                        Some(
-                            serde_json::from_str::<crate::runs::outage::RunnerOutage>(&recorded)
-                                .map_err(|error| {
-                                    format!("invalid recorded runner outage: {error}")
-                                })?,
-                        )
-                    } else {
-                        crate::runs::outage::inherited_outage(
-                            &orch,
-                            &db,
-                            &run_id,
-                            chrono::Utc::now().timestamp(),
-                        )
-                        .await
-                        .map_err(|error| error.to_string())?
-                    };
-                    match outage {
-                        Some(outage) => InterruptCause::RunnerOutage(outage),
-                        None => InterruptCause::HostRestart,
-                    }
-                }
-                cause => cause,
-            };
             match cause {
                 InterruptCause::UserStop => user_stop_results(&orch, &db, &run_id, &turn_id).await,
                 InterruptCause::HostRestart
-                | InterruptCause::RunnerOutage(_)
                 | InterruptCause::ProcessLost { .. }
                 | InterruptCause::Resolution { .. } => {
                     lost_call_results(&orch, &db, &run_id, &turn_id, &cause).await

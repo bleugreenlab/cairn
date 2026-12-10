@@ -249,105 +249,6 @@ async fn file_on(env: &Env, run: &str, number: i32, tenet: i64) -> String {
     .unwrap()
 }
 
-/// `after` sent beside an issue filing's `execution` object can mean only
-/// `execution.after`: the write carries it there, says so, and the filing holds.
-#[tokio::test]
-async fn a_top_level_after_beside_execution_files_the_issue_held() {
-    let env = env("tenet-gate-top-level-after.db").await;
-    let tenet = proposed_tenet(&env, None).await;
-    let mut call = request(Some(THREAD_RUN));
-    call.payload = json!({"changes": [{
-        "target": "cairn://p/prj/issues",
-        "mode": "append",
-        "payload": {"title": "Held plan", "execution": {"recipe": RECIPE}, "after": on_tenet(tenet)}
-    }]});
-    let report = cairn_core::internal::mcp::handlers::write::handle_write(&env.orch, &call).await;
-    let parsed: Value = serde_json::from_str(&report).unwrap();
-    assert_eq!(parsed["applied"].as_array().unwrap().len(), 1, "{report}");
-    assert!(
-        report.contains("`after` \u{2192} `execution.after`"),
-        "{report}"
-    );
-    assert_eq!(report.matches("Adjusted:").count(), 1, "{report}");
-    assert_eq!(execution(&env, 10).await.1, "held");
-}
-
-/// The refusal an issue filing gets through the agent's `write`, which no
-/// issue survives.
-async fn filing_refusal(env: &Env, payload: Value) -> String {
-    let mut call = request(Some(THREAD_RUN));
-    call.payload = json!({"changes": [{"target": "cairn://p/prj/issues", "mode": "append", "payload": payload}]});
-    let report = cairn_core::internal::mcp::handlers::write::handle_write(&env.orch, &call).await;
-    let parsed: Value = serde_json::from_str(&report).unwrap();
-    assert!(
-        parsed["applied"].as_array().is_none_or(Vec::is_empty),
-        "{report}"
-    );
-    assert_eq!(
-        count(env, "SELECT COUNT(*) FROM issues WHERE number >= 10").await,
-        0,
-        "{report}"
-    );
-    parsed["failures"][0]["error"].as_str().unwrap().to_string()
-}
-
-/// A top-level `after` with no single home is refused, saying which value to
-/// keep or what shape to send; one that moves still meets the gate grammar,
-/// refused exactly as `execution.after` is, with the move named.
-#[tokio::test]
-async fn a_top_level_after_with_no_single_home_or_a_bad_clause_is_refused() {
-    let env = env("tenet-gate-top-level-after-refused.db").await;
-    let tenet = proposed_tenet(&env, None).await;
-
-    let both = filing_refusal(
-        &env,
-        json!({"title": "t", "execution": {"recipe": RECIPE, "after": on_tenet(tenet)}, "after": on_tenet(tenet)}),
-    )
-    .await;
-    assert!(
-        both.contains("keep `execution.after` and drop the top-level `after`"),
-        "{both}"
-    );
-
-    let orphan = filing_refusal(&env, json!({"title": "t", "after": on_tenet(tenet)})).await;
-    assert!(
-        orphan.contains("`after` belongs to `execution`")
-            && orphan.contains("`execution:{recipe:\"…\", after:[…]}`"),
-        "{orphan}"
-    );
-
-    let bad = json!([{"fact": "no_such_fact"}]);
-    let inside = filing_refusal(
-        &env,
-        json!({"title": "t", "execution": {"recipe": RECIPE, "after": bad}}),
-    )
-    .await;
-    let moved = filing_refusal(
-        &env,
-        json!({"title": "t", "execution": {"recipe": RECIPE}, "after": bad}),
-    )
-    .await;
-    assert_eq!(
-        moved,
-        format!(
-            "{inside}\nAdjusted: `changes[0].payload.after` `after` \u{2192} `execution.after` \
-             (the one object this action takes it in)."
-        )
-    );
-
-    // A key inside `execution` the filing does not read is refused, never
-    // dropped: dropping this one would start the work ungated.
-    let misspelled = filing_refusal(
-        &env,
-        json!({"title": "t", "execution": {"recipe": RECIPE, "afer": on_tenet(tenet)}}),
-    )
-    .await;
-    assert!(
-        misspelled.contains("payload.execution has no key `afer` (did you mean `after`?)"),
-        "{misspelled}"
-    );
-}
-
 /// The blanket rule is gone: a thread files whatever recipe it judges right,
 /// with no tenet, through either door, and the work starts.
 #[tokio::test]
@@ -456,14 +357,7 @@ async fn only_the_tenets_append_reports_a_proposed_tenet() {
     )
     .await
     .unwrap();
-    let mut created = created.unwrap();
-    // The filing's own record is the execution it started, held on the tenet;
-    // nothing in it reports a tenet.
-    let execution = created
-        .as_object_mut()
-        .and_then(|data| data.remove("execution"))
-        .expect("the filing records its execution");
-    assert_eq!(execution["state"], "held", "{execution}");
+    let created = created.unwrap();
     assert_eq!(
         created,
         json!({"projectKey": "prj", "number": 10, "uri": "cairn://p/prj/10"})

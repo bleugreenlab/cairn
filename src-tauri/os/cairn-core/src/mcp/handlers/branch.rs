@@ -36,7 +36,7 @@ pub async fn resolve_current_for_read(
     request: &McpCallbackRequest,
 ) -> Result<BranchResolution, String> {
     let (run, db) = super::run_context::lookup_run_routed(&orch.db, request).await?;
-    let project = project_context_by_id_in_db(&db, &orch.config_dir, &run.project_id).await?;
+    let project = project_context_by_id_in_db(&db, &run.project_id).await?;
     let job_id = run.job_id.clone();
     let coordinates = db
         .read(move |conn| {
@@ -101,7 +101,7 @@ pub(crate) async fn project_repository_path(
     let db = crate::execution::routing::routing_db_for_id(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
-    let project = project_context_by_id_in_db(&db, &orch.config_dir, project_id).await?;
+    let project = project_context_by_id_in_db(&db, project_id).await?;
     project
         .project_path
         .ok_or_else(|| format!("project '{project_id}' has no local repository"))
@@ -203,8 +203,7 @@ pub(crate) async fn capture_publication_base(
         .await
         .map_err(|error| error.to_string())?;
     let declared = normalized_base(declared);
-    let project =
-        project_context_by_id_in_db(&db, &orch.config_dir, &resolution.project_id).await?;
+    let project = project_context_by_id_in_db(&db, &resolution.project_id).await?;
     let branch = declared
         .clone()
         .unwrap_or_else(|| project.default_branch.clone());
@@ -499,11 +498,6 @@ fn looks_like_commit_id(rev: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CapturePurpose {
     Check,
-    /// A durable check request, as the owner's carry note names it: its
-    /// address, its suite, and who filed it.
-    CheckRequest {
-        named: String,
-    },
     /// The turn-end review wave of `job_id`, capturing its own head. A replay
     /// this capture installs must not withdraw the very wave capturing it.
     ReviewWave {
@@ -725,10 +719,6 @@ pub(crate) async fn capture_revision(
     let (project_id, owner) = (revision.project_id.clone(), owner_job_id.clone());
     let request = match purpose {
         CapturePurpose::Check => PreparationRequest::for_check(project_id, branch.clone(), owner),
-        CapturePurpose::CheckRequest { named } => PreparationRequest {
-            check_request: Some(named),
-            ..PreparationRequest::for_check(project_id, branch.clone(), owner)
-        },
         CapturePurpose::ReviewWave { job_id } => PreparationRequest {
             capturing_review_of: Some(job_id),
             ..PreparationRequest::for_check(project_id, branch.clone(), owner)
@@ -798,9 +788,6 @@ pub(crate) enum RetirementCause {
     IssueMerged,
     /// The job's issue was closed without merging.
     IssueClosed,
-    /// The job's issue was resolved done: its work succeeded without landing
-    /// code.
-    IssueDone,
     /// The job itself was archived: stopped for good rather than parked, which
     /// is what a terminal resolution does to the work it settles, the work of
     /// dependent issues included.
@@ -817,7 +804,6 @@ impl RetirementCause {
         match self {
             Self::IssueMerged => "issue_merged",
             Self::IssueClosed => "issue_closed",
-            Self::IssueDone => "issue_done",
             Self::JobCancelled => "job_cancelled",
             Self::SessionClosed => "session_closed",
         }
@@ -841,7 +827,6 @@ impl std::fmt::Display for BranchRetired {
         let why = match self.cause {
             RetirementCause::IssueMerged => format!("issue {issue} was merged"),
             RetirementCause::IssueClosed => format!("issue {issue} was closed"),
-            RetirementCause::IssueDone => format!("issue {issue} was resolved done"),
             RetirementCause::JobCancelled => {
                 "this session's work was stopped for good when its issue (or the issue it \
                  builds on) resolved"
@@ -964,7 +949,6 @@ pub(crate) async fn publication_authority_in(
     let mut cause = match issue_status.as_deref() {
         Some("merged") => Some(RetirementCause::IssueMerged),
         Some("closed") => Some(RetirementCause::IssueClosed),
-        Some("done") => Some(RetirementCause::IssueDone),
         // The durable publication intent precedes the target move; the merged
         // MR supersedes it once recording succeeds. Neither a failed MR claim
         // nor a failed issue cascade can reauthorize surviving batches after
@@ -986,10 +970,7 @@ pub(crate) async fn publication_authority_in(
         match session {
             Ok(Some((status, reason)))
                 if status == "closed"
-                    && matches!(
-                        reason.as_deref(),
-                        Some("issue_merged" | "issue_closed" | "issue_done")
-                    ) =>
+                    && matches!(reason.as_deref(), Some("issue_merged" | "issue_closed")) =>
             {
                 cause = Some(RetirementCause::SessionClosed)
             }
@@ -1310,58 +1291,43 @@ async fn project_context_by_id(
     orch: &Orchestrator,
     project_id: &str,
 ) -> Result<ProjectBranchContext, String> {
-    project_context_by_id_in_db(&orch.db.local, &orch.config_dir, project_id).await
+    project_context_by_id_in_db(&orch.db.local, project_id).await
 }
 
-/// The project's checkout and effective default branch. The configured
-/// `defaultBranch` is read from the project's selected config source; a project
-/// with a checkout whose source cannot be resolved is an error rather than a
-/// read of that checkout's `.cairn/` in its place.
 async fn project_context_by_id_in_db(
     db: &crate::storage::LocalDb,
-    home: &Path,
     project_id: &str,
 ) -> Result<ProjectBranchContext, String> {
-    let owned_id = project_id.to_string();
-    let (repo_path, stored_default) = db
-        .read(move |conn| {
-            let project_id = owned_id.clone();
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT repo_path, default_branch FROM projects WHERE id = ?1 LIMIT 1",
-                        params![project_id.as_str()],
-                    )
-                    .await?;
-                let Some(row) = rows.next().await? else {
-                    return Err(crate::storage::DbError::Row(format!(
-                        "No project found with id '{project_id}'"
-                    )));
-                };
-                Ok((row.opt_text(0)?, row.opt_text(1)?))
+    let project_id = project_id.to_string();
+    db.read(move |conn| {
+        let project_id = project_id.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT repo_path, default_branch FROM projects WHERE id = ?1 LIMIT 1",
+                    params![project_id.as_str()],
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return Err(crate::storage::DbError::Row(format!(
+                    "No project found with id '{project_id}'"
+                )));
+            };
+            let repo_path = row.opt_text(0)?;
+            let stored_default = row.opt_text(1)?;
+            let default_branch = crate::config::project_settings::effective_default_branch(
+                repo_path.as_deref().map(Path::new),
+                stored_default.as_deref(),
+            );
+            Ok(ProjectBranchContext {
+                project_id,
+                project_path: repo_path.map(PathBuf::from),
+                default_branch,
             })
         })
-        .await
-        .map_err(|e| e.to_string())?;
-    let repo_path = repo_path.filter(|path| !path.trim().is_empty());
-    let source = match repo_path {
-        Some(_) => Some(
-            crate::config::project_source_context::ProjectSourceContext::load_in(
-                db, home, project_id,
-            )
-            .await?,
-        ),
-        None => None,
-    };
-    let default_branch = crate::config::project_settings::effective_default_branch(
-        source.as_ref().map(|context| context.source()).as_ref(),
-        stored_default.as_deref(),
-    );
-    Ok(ProjectBranchContext {
-        project_id: project_id.to_string(),
-        project_path: repo_path.map(PathBuf::from),
-        default_branch,
     })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 async fn resolve_node_uri(
@@ -1611,9 +1577,10 @@ mod tests {
 
     /// A timed-out or cooling-down preparation reaches the caller as an
     /// explicit preparation outcome: never "conflicts with base", never a
-    /// verdict, and naming the refusal itself. This proves what a check or run
-    /// makes of the refusals; no test drives the preparer itself into a
-    /// timeout or cooldown.
+    /// verdict, and naming the refusal itself. (The preparer's own runtime test
+    /// `an_expired_budget_times_the_fast_path_out_with_a_cooldown_and_installs_nothing`
+    /// proves the refusal and cooldown are produced; this proves what a check
+    /// or run makes of them.)
     #[test]
     fn timeout_and_cooldown_refusals_are_preparation_outcomes_not_verdicts() {
         use crate::orchestrator::base_advance::preparation::PreparationRefusal;

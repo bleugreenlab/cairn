@@ -97,8 +97,6 @@
 //! bounded and always ends in a wave that runs — see [`WAVE_SETTLE_CEILING_MS`]
 //! for why deferral may never become suppression.
 
-use crate::config::project_source::{resolve, Revision};
-use crate::config::tree_readers::JjStoreTree;
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -107,11 +105,11 @@ use cairn_uri::{build_node_checks_uri, build_task_checks_uri};
 use sha2::{Digest, Sha256};
 
 use crate::execution::checks::{
-    check_input_hashes, execute_check_contract, load_checks_contract_at_commit_detailed,
+    check_input_hashes, execute_check_contract, load_checks_contract_at_commit,
     resolve_check_contract_at_commit, resolve_check_timeout_ms, submit_planned_check,
     turn_end_plans, CheckConsumer, CheckExecMode, CheckFailureKind, CheckOutcome, CheckProducer,
     CheckRunProducer, CheckRunTarget, CheckStatusBoard, PlannedCheckBatchItem, PlannedCheckRequest,
-    DEFAULT_REVIEW_CHECK_TIMEOUT_MS,
+    CHECKS_CONFIG_PATH, DEFAULT_REVIEW_CHECK_TIMEOUT_MS,
 };
 use crate::execution::inputs::{
     any_check_declares_inputs, ResolvedInputs, TreeBlobs, TreeSnapshot,
@@ -155,9 +153,6 @@ pub(crate) struct TurnEndAttempt {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WavePlan {
     pub head: String,
-    /// Absent on legacy plans whose configuration provenance was not recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub governing_revision: Option<cairn_config::project_source::ConfigRevision>,
     pub base: String,
     pub tree_hash: String,
     pub checks: std::collections::HashMap<String, crate::config::project_settings::CheckCommand>,
@@ -1491,7 +1486,7 @@ pub(crate) async fn turn_end_launchability(orch: &Orchestrator, job_id: &str) ->
         .await;
     match statuses {
         Ok(Some((issue_status, job_status))) => {
-            if matches!(issue_status.as_str(), "merged" | "closed" | "done") {
+            if matches!(issue_status.as_str(), "merged" | "closed") {
                 return WaveLaunchability::Withdrawn(WaveWithdrawal::IssueResolved(issue_status));
             }
             if job_status == "cancelled" {
@@ -1983,61 +1978,37 @@ async fn run_turn_end_checks_inner(
     let base = prepared.base_commit.clone();
     let target_head = prepared.base_commit.clone();
 
-    // Resolve the selected source once. Workspace definition and preparation
-    // remain pinned to this snapshot even while the wave yields to node work;
-    // InTree continues to read the evaluated commit's own definition.
-    let (
-        checks,
-        extra_inputs,
-        unsupported,
-        budgets,
-        governing_revision,
-        workspace_policy,
-        sealed_workspace_check,
-    ) = match load_checks_contract_at_commit_detailed(
-        &owning_db,
-        &orch.config_dir,
-        &coords.project_id,
-        &repo_root,
-        &sealed_commit,
-    )
-    .await
-    {
-        Ok(loaded) => {
-            let sealed_workspace_check = loaded.workspace_check_config();
-            (
+    // 2. Load the checks contract DECLARED BY the sealed commit this turn is
+    // about. Definition and content come from the same tree, so a branch's own
+    // `.cairn/config.yaml` edit governs its own cadence and no sibling's
+    // (CAIRN-3333).
+    let (checks, extra_inputs, unsupported, budgets, defined_by_commit) =
+        match load_checks_contract_at_commit(&repo_root, &sealed_commit).await {
+            Some(loaded) if !loaded.contract.checks.is_empty() => (
                 loaded.contract.checks,
                 loaded.contract.extra_inputs,
                 loaded.contract.unsupported,
                 loaded.contract.budgets,
-                loaded.governing_revision,
-                loaded.workspace_policy,
-                sealed_workspace_check,
-            )
-        }
-        Err(
-            crate::execution::checks::CommitChecksContractError::Missing
-            | crate::execution::checks::CommitChecksContractError::NoChecks
-            | crate::execution::checks::CommitChecksContractError::Untrusted(_),
-        ) => {
-            log::debug!(
-                "turn-end checks for job {}: commit {} declares no checks; nothing to run",
-                short_id(job_id),
-                sealed_commit
-            );
-            return Ok(TurnEndDisposition::Skipped(
-                "selected configuration declares no review checks",
-            ));
-        }
-        Err(error) => return Err(error.manual_diagnostic(&sealed_commit)),
-    };
-    if let cairn_config::project_source::ConfigRevision::InTreeCommit(commit) = &governing_revision
-    {
-        assert_eq!(
-            commit, &sealed_commit,
-            "InTree review checks must evaluate their defining commit"
-        );
-    }
+                loaded.defined_by_commit,
+            ),
+            _ => {
+                log::debug!(
+                    "turn-end checks for job {}: commit {} declares no checks; nothing to run",
+                    short_id(job_id),
+                    sealed_commit
+                );
+                return Ok(TurnEndDisposition::Skipped(
+                    "sealed commit declares no review checks",
+                ));
+            }
+        };
+    // Hard assert, not a log: a definition arriving from any tree but the sealed
+    // commit is the defect this binding exists to prevent, and it must fail
+    // visibly rather than record a sibling's check against this node.
+    assert_eq!(
+        defined_by_commit, sealed_commit,
+        "turn-end checks must be defined by the commit they evaluate"
+    );
 
     // 3. Resolve the DB that owns this job (used below to queue the results push).
     let owning = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
@@ -2084,7 +2055,7 @@ async fn run_turn_end_checks_inner(
             ));
         }
     };
-    if changed.is_empty() && workspace_policy.is_none() {
+    if changed.is_empty() {
         log::debug!(
             "turn-end checks for job {}: empty changed-file set; nothing to run",
             short_id(job_id)
@@ -2101,31 +2072,13 @@ async fn run_turn_end_checks_inner(
     let config_jj = jj.clone();
     let config_repository = logical_repository.clone();
     let config_tip = target_head.clone();
-    let config_context = crate::config::project_source_context::ProjectSourceContext::load_in(
-        &owning_db,
-        &orch.config_dir,
-        &coords.project_id,
-    )
-    .await?;
     let owed = tokio::task::spawn_blocking(move || {
-        resolve(
-            &config_context.source(),
-            Revision::At {
-                commit: &config_tip,
-                reader: &JjStoreTree {
-                    jj: &config_jj,
-                    store: &config_repository,
-                },
-            },
+        crate::jj::text_at_revision(
+            &config_jj,
+            &config_repository,
+            &config_tip,
+            CHECKS_CONFIG_PATH,
         )
-        .map_err(|error| error.to_string())
-        .and_then(|resolved| {
-            resolved
-                .bytes
-                .map(String::from_utf8)
-                .transpose()
-                .map_err(|error| error.to_string())
-        })
     })
     .await
     .map_err(|error| format!("the target config task failed: {error}"))
@@ -2153,8 +2106,6 @@ async fn run_turn_end_checks_inner(
     // 5. Select the applicable turn-end checks (cadence + input gate). Resolving
     // each check's inputs reads the sealed tree, and target expansion may run
     // cargo metadata, so planning belongs on the blocking pool.
-    let planning_policy = workspace_policy.clone();
-    let planning_revision = governing_revision.clone();
     let planning_checks = checks.clone();
     let planning_extra_inputs = extra_inputs.clone();
     let planning_changed = changed.clone();
@@ -2169,9 +2120,7 @@ async fn run_turn_end_checks_inner(
         tokio::task::spawn_blocking(move || {
             // The entry listing feeds both the derived closures and the per-check
             // cache key below, so it is read once here.
-            let entries = if planning_policy.is_some()
-                || any_check_declares_inputs(planning_checks.values())
-            {
+            let entries = if any_check_declares_inputs(planning_checks.values()) {
                 tree_entries(&planning_jj, &planning_repository, &planning_commit).ok()
             } else {
                 None
@@ -2181,43 +2130,19 @@ async fn run_turn_end_checks_inner(
                 repository: &planning_repository,
             };
             let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
-            if planning_policy.is_some() {
-                if let Some(name) = planning_checks.keys().next() {
-                    crate::execution::inputs::workspace_runner_support(&snapshot)
-                        .map_err(|error| format!("Workspace review check {name:?}: {error}"))?;
-                }
-            }
             let inputs =
                 ResolvedInputs::resolve(&planning_checks, &planning_extra_inputs, &snapshot);
             // Every check is planned once. The wave runs the turn-end share,
             // and records which checks of every cadence apply: `/checks` reads
             // a lane missing from that record as excluded by its impact, so a
             // write lane the review cadence never runs must still be listed.
-            let expected_toolchain = crate::execution::check_identity::expected_planning_toolchain(
-                &planning_checks,
-                &planning_repo,
-            );
-            let mut every = plan_checks(
-                &planning_checks,
-                &inputs,
-                &planning_changed,
-                &expected_toolchain,
-            );
-            if planning_policy.is_some() {
-                crate::execution::selection::consider_workspace_inputs(&mut every);
-            }
+            let every = plan_checks(&planning_checks, &inputs, &planning_changed, &planning_repo);
             let applicable_names = every
                 .iter()
                 .filter(|plan| plan.applies)
                 .map(|plan| plan.name.clone())
                 .collect::<std::collections::HashSet<_>>();
-            let mut plans = turn_end_plans(every, &planning_checks);
-            if let Some(policy) = planning_policy.as_ref() {
-                for plan in &mut plans {
-                    plan.workspace_inputs_reusable =
-                        crate::execution::check_identity::workspace_inputs_reusable(policy);
-                }
-            }
+            let plans = turn_end_plans(every, &planning_checks);
             if plans.is_empty() {
                 return Ok((
                     plans,
@@ -2228,6 +2153,8 @@ async fn run_turn_end_checks_inner(
                     None,
                 ));
             }
+            // The same held probe `plan_checks` just made for these plans.
+            let expected_toolchain = cairn_checkenv::expected_toolchain_identity_in(&planning_repo);
             // 6. The immutable tree identity, and every configured check's input
             // hash at it: the key this wave reuses and records under, and the key
             // the `/checks` projection reads lanes by while the wave runs.
@@ -2245,12 +2172,6 @@ async fn run_turn_end_checks_inner(
             // here because its key names it.
             let base_findings = crate::execution::lint_baseline::lint_baseline_for(
                 &crate::execution::lint_baseline::LintBaselineSource {
-                    governing: &crate::execution::lint_baseline::BaselineGoverning::sealed(
-                        &planning_revision,
-                        &planning_checks,
-                        &planning_extra_inputs,
-                        planning_policy.as_ref(),
-                    ),
                     jj: &planning_jj,
                     object_repository: &planning_repo,
                     repository: &planning_repository,
@@ -2262,7 +2183,7 @@ async fn run_turn_end_checks_inner(
                 &planning_project,
                 planning_checks.keys().map(String::as_str),
             );
-            let mut input_hashes = check_input_hashes(
+            let input_hashes = check_input_hashes(
                 &planning_checks,
                 &inputs,
                 entries.as_deref(),
@@ -2273,16 +2194,6 @@ async fn run_turn_end_checks_inner(
                     base_findings: base_findings.as_ref(),
                 },
             );
-            if let Some(policy) = planning_policy.as_ref() {
-                for (name, hash) in &mut input_hashes {
-                    *hash = crate::execution::check_identity::workspace_input_hash(
-                        hash,
-                        &planning_checks[name],
-                        policy,
-                        &planning_extra_inputs,
-                    );
-                }
-            }
             Ok::<_, String>((
                 plans,
                 applicable_names,
@@ -2329,7 +2240,6 @@ async fn run_turn_end_checks_inner(
     // pinned to the sealed tree.
     let plan = std::sync::Arc::new(WavePlan {
         head: sealed_commit.clone(),
-        governing_revision: Some(governing_revision.clone()),
         base: wave_base,
         tree_hash: tree_hash.clone(),
         checks: checks.clone(),
@@ -2371,7 +2281,6 @@ async fn run_turn_end_checks_inner(
                 &cache_job_id,
                 &cache_commit,
                 &coords.repository_path,
-                workspace_policy.as_ref(),
                 &plans
                     .iter()
                     .map(|plan| review_check_placement_question(cache_checks.get(&plan.name)))
@@ -2421,11 +2330,7 @@ async fn run_turn_end_checks_inner(
             crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND
         );
     }
-    let to_run = match turn_end_launch(
-        cache_filtered,
-        tree_matches_base,
-        workspace_policy.is_some(),
-    ) {
+    let to_run = match turn_end_launch(cache_filtered, tree_matches_base) {
         TurnEndLaunch::Launch(plans) => plans,
         TurnEndLaunch::Skip(TurnEndSkip::FullyCached) => {
             log::debug!(
@@ -2488,13 +2393,11 @@ async fn run_turn_end_checks_inner(
     let covered_db = db.clone();
     let covered_project = coords.project_id.clone();
     let covered_lanes = to_run.clone();
-    let covered_revision = governing_revision.clone();
     let submit = tokio::task::spawn_blocking(move || {
         lanes_to_submit(&covered_lanes, |plan, input_hash| {
             crate::execution::checks::reusable_verdict_for_plan(
                 covered_db.clone(),
                 &covered_project,
-                &covered_revision,
                 plan,
                 input_hash,
                 TURN_END_EFFECTIVE_ENV,
@@ -2582,7 +2485,6 @@ async fn run_turn_end_checks_inner(
         job_id,
         &sealed_commit,
         &coords.repository_path,
-        workspace_policy.as_ref(),
         &to_run
             .iter()
             .map(|(plan, _)| review_check_placement_question(checks.get(&plan.name)))
@@ -2594,7 +2496,7 @@ async fn run_turn_end_checks_inner(
         .map(|(_, input_hash)| {
             crate::execution::cache::SealedCheckCoordinate::new(
                 &sealed_commit,
-                governing_revision.clone(),
+                &defined_by_commit,
                 &tree_hash,
                 input_hash,
             )
@@ -2607,7 +2509,7 @@ async fn run_turn_end_checks_inner(
         job_id: job_id.to_string(),
         attempt_id: attempt_id.to_string(),
         evaluated: sealed_commit.clone(),
-        governing_revision: governing_revision.clone(),
+        defined_by: defined_by_commit.clone(),
         tree_hash: tree_hash.clone(),
         plans: to_run.clone(),
         sealed_coordinates,
@@ -2636,7 +2538,6 @@ async fn run_turn_end_checks_inner(
             .map(|&index| {
                 let (plan, input_hash) = &to_run[index];
                 let item = PlannedCheckBatchItem {
-                    sealed_workspace_check: sealed_workspace_check.clone(),
                     recording_plan: Some(
                         crate::execution::checks::CheckAdoptionRecordingPlan::new(
                             plan,
@@ -2656,7 +2557,6 @@ async fn run_turn_end_checks_inner(
                             .get(&plan.name)
                             .expect("planned check must retain its configured definition")
                             .clone(),
-                        memory_class: plan.memory_class,
                     },
                     command: plan.command.clone(),
                     stream_id: crate::mcp::handlers::run::check_stream_id(&checks_tool_id, index),
@@ -2698,7 +2598,7 @@ async fn run_turn_end_checks_inner(
                     // A turn-end request answers for one node's own tip, so no
                     // other request asks its question and there is nothing for
                     // it to displace.
-                    seat: crate::fleet::seat::CheckSeat::Ordinary,
+                    purpose: None,
                     publication: None,
                 }
             })
@@ -3109,7 +3009,6 @@ async fn run_pin_bump_lane(
         scope.head.clone(),
         &lane.check,
         Some(&placement),
-        crate::execution::selection::RequestedSelection::Full,
     )
     .await?;
     let result = execute_check_contract(
@@ -3125,7 +3024,7 @@ async fn run_pin_bump_lane(
             ),
             node_kind: format!("pin-bump {}", lane.platform),
             owner_job_id: Some(scope.job_id.clone()),
-            seat: crate::fleet::seat::CheckSeat::Ordinary,
+            purpose: None,
         },
         false,
         std::sync::Arc::new(|_| {}),
@@ -3198,7 +3097,6 @@ pub(crate) async fn review_infra_scopes(
     job_id: &str,
     commit: &str,
     repository: &str,
-    workspace_policy: Option<&crate::config::project_settings::ExecutionProjectPolicy>,
     questions: &[crate::execution::checks::CheckPlacementQuestion],
 ) -> Vec<crate::execution::cache::InfraScopes> {
     crate::execution::checks::plan_infra_scopes(
@@ -3208,7 +3106,6 @@ pub(crate) async fn review_infra_scopes(
             job_id,
             commit_sha: commit,
             repository,
-            workspace_policy,
             mutation_policy: crate::fleet::MutationPolicy::PureVerdict,
             work_class: crate::fleet::PlacementWorkClass::ReviewChecks,
         },
@@ -3741,28 +3638,25 @@ fn format_retired_checks_section(
     let mut out = String::from("\n### Systematic checks\n\n");
     let Some(head) = retired.head() else {
         out.push_str(&format!(
-            "This node was {outcome} before any review wave recorded a plan, so no lanes are \
-             on record.\n"
+            "This node was {outcome}. No readable review-wave plan is on record, so its \
+             captured coordinates and lanes are unknown.\n"
         ));
         return out;
     };
     let head = &head[..head.len().min(12)];
     out.push_str(&format!(
-        "This node was {outcome}. Its branch is retired, so these are the lanes its last \
-         review wave planned for its head, `{head}`, each with what was recorded for it; \
-         nothing will run them again.\n\n"
+        "This node was {outcome}. Its branch is retired, so these are the lanes recorded for \
+         its last head, `{head}`, and nothing will run them again.\n\n"
     ));
     match statuses {
-        Some([]) => out.push_str("That wave planned no lanes.\n"),
+        Some([]) => out.push_str("That head configured no checks.\n"),
         Some(statuses) => push_check_lines(&mut out, statuses, None, None),
         None => out.push_str("Its recorded lanes could not be read just now.\n"),
     }
     out
 }
 
-/// One line per lane, with a failing or running lane's output beneath it. A
-/// lane whose verdict has an observation ends its line with that
-/// observation's citation.
+/// One line per lane, with a failing or running lane's output beneath it.
 ///
 /// The words follow [`crate::execution::checks_status::LaneExistence`], the
 /// same states the merge's verdict gate names, so the block a reader sees
@@ -3801,9 +3695,8 @@ fn push_check_lines(
                     .map(|a| format!(" \u{2014} {a}"))
                     .unwrap_or_default();
                 out.push_str(&format!(
-                    "- \u{2298} {}: died without a verdict{annotation}{}\n",
-                    status.name,
-                    status.citation_suffix()
+                    "- \u{2298} {}: died without a verdict{annotation}\n",
+                    status.name
                 ));
                 if let Some(detail) = status
                     .output_tail
@@ -3838,32 +3731,20 @@ fn push_check_lines(
                 let annotation = format_status_annotation(status)
                     .map(|a| format!(" ({a})"))
                     .unwrap_or_default();
-                out.push_str(&format!(
-                    "- \u{2713} {}{annotation}{}\n",
-                    status.name,
-                    status.citation_suffix()
-                ));
+                out.push_str(&format!("- \u{2713} {}{annotation}\n", status.name));
             }
             NodeCheckState::Unverified => {
                 let annotation = format_status_annotation(status)
                     .map(|a| format!(" — {a}"))
                     .unwrap_or_default();
-                out.push_str(&format!(
-                    "- ⚠ {}{annotation}{}\n",
-                    status.name,
-                    status.citation_suffix()
-                ));
+                out.push_str(&format!("- ⚠ {}{annotation}\n", status.name));
             }
             NodeCheckState::Failed => {
                 let annotation = format_status_annotation(status)
                     .map(|a| format!(" \u{2014} {a}"))
                     .or_else(|| formatted_failure_names(status).map(|n| format!(" \u{2014} {n}")))
                     .unwrap_or_default();
-                out.push_str(&format!(
-                    "- \u{2717} {}{annotation}{}\n",
-                    status.name,
-                    status.citation_suffix()
-                ));
+                out.push_str(&format!("- \u{2717} {}{annotation}\n", status.name));
                 if let Some(attribution) = &status.base_attribution {
                     out.push_str(&format!("  - of these, {}\n", attribution.headline()));
                     for line in attribution.line_texts() {
@@ -4002,19 +3883,13 @@ enum TurnEndSkip {
 /// cache-filtering pass that produces `uncached`, so that inheritance has
 /// necessarily already happened before this is called: a skipped zero-delta node
 /// still renders the base's results rather than an empty checklist. Whatever is
-/// left uncovered stays uncovered for InTree — a check that has never run on
-/// this tree is the base's business, not this node's. Workspace configuration
-/// evolves independently of the code tree, so its uncovered lanes still run.
-fn turn_end_launch(
-    uncached: Vec<(CheckPlan, String)>,
-    tree_matches_base: bool,
-    workspace: bool,
-) -> TurnEndLaunch {
+/// left uncovered stays uncovered — a check that has never run on this tree is
+/// the base's business, not this node's.
+fn turn_end_launch(uncached: Vec<(CheckPlan, String)>, tree_matches_base: bool) -> TurnEndLaunch {
     if uncached.is_empty() {
         return TurnEndLaunch::Skip(TurnEndSkip::FullyCached);
     }
-    // Equal code cannot prove coverage under a separately published configuration.
-    if tree_matches_base && !workspace {
+    if tree_matches_base {
         return TurnEndLaunch::Skip(TurnEndSkip::TreeMatchesBase(
             uncached
                 .into_iter()
@@ -4285,7 +4160,7 @@ struct ReviewGroupRecorder {
     job_id: String,
     attempt_id: String,
     evaluated: String,
-    governing_revision: cairn_config::project_source::ConfigRevision,
+    defined_by: String,
     tree_hash: String,
     plans: Vec<(CheckPlan, String)>,
     sealed_coordinates: Vec<crate::execution::cache::SealedCheckCoordinate>,
@@ -4525,7 +4400,7 @@ impl ReviewGroupRecorder {
                 &self.project_id,
                 crate::execution::checks::CheckRunCommit {
                     evaluated: &self.evaluated,
-                    governing_revision: &self.governing_revision,
+                    defined_by: &self.defined_by,
                 },
                 &self.tree_hash,
                 &self.job_id,
@@ -4805,8 +4680,6 @@ mod tests {
             last_affinity_key: None,
             preparation_fingerprint: None,
             residency: Some(CellResidency {
-                shared_memory_acquisitions: Vec::new(),
-                retirement: None,
                 holder,
                 repository: RepositoryLocator::ColocatedPath {
                     project_id: "p".into(),
@@ -5359,7 +5232,6 @@ mod tests {
             let plan = std::sync::Arc::new(WavePlan {
                 capture: None,
                 head: "old-head-0123456789".into(),
-                governing_revision: None,
                 base: "old-base".into(),
                 tree_hash: "old-tree".into(),
                 checks: Default::default(),
@@ -5499,7 +5371,6 @@ mod tests {
     fn status(name: &str, state: NodeCheckState) -> NodeCheckStatus {
         NodeCheckStatus {
             observation_id: None,
-            citation: None,
             job_id: "job".to_string(),
             request_id: None,
             name: name.to_string(),
@@ -5967,7 +5838,6 @@ mod tests {
                     waiting_on_turn: false,
                 }),
                 terminal_reason: None,
-                wave_state: None,
                 retired: None,
             };
             let pr = snapshot.lane_lines().join("\n");
@@ -6272,11 +6142,15 @@ pinBumps:
             &std::collections::HashMap::new(),
             &TreeSnapshot::empty(),
         );
-        let ordinary =
-            crate::execution::checks::applicable_turn_end_checks(&checks, &inputs, changed, "")
-                .into_iter()
-                .map(|plan| plan.name)
-                .collect();
+        let ordinary = crate::execution::checks::applicable_turn_end_checks(
+            &checks,
+            &inputs,
+            changed,
+            Path::new("/repo"),
+        )
+        .into_iter()
+        .map(|plan| plan.name)
+        .collect();
         (
             ordinary,
             pin_bump_lanes_owed(target_config, changed).unwrap(),
@@ -6320,7 +6194,7 @@ pinBumps:
             vec![modified(
                 "src-tauri/os/cairn-models/src/session/codex/pin.rs",
             )],
-            vec![modified(crate::config::project_source::CONFIG_REL_PATH)],
+            vec![modified(".cairn/config.yaml")],
         ] {
             assert_eq!(
                 wave_lanes(Some(PIN_BUMP_TARGET_CONFIG), &changed),
@@ -6389,18 +6263,14 @@ pinBumps:
             job_id: "j-1".into(),
             attempt_id: "durability-wave".into(),
             evaluated: "original-head".into(),
-            governing_revision: cairn_config::project_source::ConfigRevision::InTreeCommit(
-                "original-definition".into(),
-            ),
+            defined_by: "original-definition".into(),
             tree_hash: "original-tree".into(),
             sealed_coordinates: plans
                 .iter()
                 .map(|(_, input)| {
                     crate::execution::cache::SealedCheckCoordinate::new(
                         "original-head",
-                        cairn_config::project_source::ConfigRevision::InTreeCommit(
-                            "original-definition".into(),
-                        ),
+                        "original-definition",
                         "original-tree",
                         input,
                     )
@@ -6549,7 +6419,6 @@ pinBumps:
         assert!(crate::execution::checks::reusable_verdict_for_plan(
             recorder.db.clone(),
             "p",
-            &recorder.governing_revision,
             plan,
             input,
             TURN_END_EFFECTIVE_ENV,
@@ -6997,7 +6866,6 @@ pinBumps:
     fn uncached_plan(name: &str) -> (CheckPlan, String) {
         (
             CheckPlan {
-                workspace_inputs_reusable: true,
                 name: name.to_string(),
                 applies: true,
                 command: format!("bun run {name}"),
@@ -7008,7 +6876,6 @@ pinBumps:
                 config_error: None,
                 verdict_platforms: Vec::new(),
                 verdict_runtime: Vec::new(),
-                memory_class: Default::default(),
             },
             format!("input-{name}"),
         )
@@ -7032,7 +6899,7 @@ pinBumps:
             uncached_plan("rust-windows-executor-stack"),
         ];
 
-        let decision = turn_end_launch(uncached.clone(), true, false);
+        let decision = turn_end_launch(uncached.clone(), true);
 
         match decision {
             TurnEndLaunch::Skip(TurnEndSkip::TreeMatchesBase(names)) => assert_eq!(
@@ -7043,17 +6910,11 @@ pinBumps:
             other => panic!("a zero-delta node must take no admission at all, got {other:?}"),
         }
 
-        assert_eq!(
-            turn_end_launch(uncached.clone(), true, true),
-            TurnEndLaunch::Launch(uncached.clone()),
-            "Workspace configuration can change while the code stays identical to base"
-        );
-
         // Control: the same uncached plans on a node whose tree genuinely differs
         // still launch, unchanged. Without this, a gate that skipped everything
         // would also pass.
         assert_eq!(
-            turn_end_launch(uncached.clone(), false, false),
+            turn_end_launch(uncached.clone(), false),
             TurnEndLaunch::Launch(uncached),
             "a node that actually changed something still runs its checks"
         );
@@ -7062,7 +6923,7 @@ pinBumps:
     #[test]
     fn a_fully_cached_tree_launches_nothing() {
         assert_eq!(
-            turn_end_launch(Vec::new(), false, false),
+            turn_end_launch(Vec::new(), false),
             TurnEndLaunch::Skip(TurnEndSkip::FullyCached)
         );
     }

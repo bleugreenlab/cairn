@@ -47,26 +47,13 @@ pub trait ResourcePort: Send + Sync {
     ) -> RenderedResource;
 
     // ── writes ─────────────────────────────────────────────
-    /// Plan file-backed resource writes without persisting anything. The engine
-    /// publishes the returned relative file edits through its normal transaction.
-    /// `refused` items were already refused on their own and are never planned.
-    async fn plan_file_changes(
-        &self,
-        _orch: &Orchestrator,
-        _request: &McpCallbackRequest,
-        _changes: &[ChangeItem],
-        _preview: bool,
-        _refused: &[usize],
-    ) -> Result<Option<super::values::ResourceFilePlan>, ResourceMutationFailure> {
-        Ok(None)
-    }
     /// Normalize every resource item's payload keys against its contract.
     async fn normalize_payloads(
         &self,
         orch: &Orchestrator,
         request: &McpCallbackRequest,
         items: &mut [ChangeItem],
-    ) -> (Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>);
+    ) -> Result<Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>>;
     /// Dispatch one resource change. `held_store` is the store guard a caller
     /// already holds for the project it writes; the store lock is not reentrant.
     async fn dispatch_change(
@@ -137,7 +124,7 @@ pub trait ResourcePort: Send + Sync {
         &self,
         orch: &Orchestrator,
         project: &str,
-        home: &cairn_uri::ThreadHome,
+        name: &str,
     ) -> Result<Option<Arc<LocalDb>>, String>;
 
     // ── channels ───────────────────────────────────────────
@@ -166,19 +153,6 @@ pub trait ResourcePort: Send + Sync {
         policy: SeedPolicy,
         observer: &WorkObserver,
     ) -> Result<ThreadSeed, String>;
-    /// The seed body a replacement session starts from: active history strictly
-    /// before `cut`, with only context proven to predate it. Pure; the caller
-    /// frames, persists and launches the text it returns, and delivers the
-    /// corrected message separately.
-    async fn compose_replacement_seed(
-        &self,
-        db: &LocalDb,
-        job: &DbJob,
-        cut: &crate::resource_support::values::ReplacementCut,
-        now: i64,
-        policy: SeedPolicy,
-        observer: &WorkObserver,
-    ) -> Result<String, String>;
     async fn reseed_verbatim_baseline_bytes(
         &self,
         db: &LocalDb,

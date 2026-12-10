@@ -187,7 +187,7 @@ mod tests {
         .unwrap();
         let owner = ServiceOwner::Thread {
             id: "t-1".into(),
-            home: cairn_uri::ThreadHome::top("spanish"),
+            name: "spanish".into(),
         };
         let project = ensure_service_job(&db, "p", &ServiceOwner::Project, "tutor")
             .await

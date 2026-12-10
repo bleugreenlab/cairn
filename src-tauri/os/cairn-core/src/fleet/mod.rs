@@ -8,9 +8,7 @@ pub mod absence;
 mod assignments;
 pub use assignments::ParkedRequest;
 mod check_adoptions;
-mod operator_adoptions;
 pub(crate) use check_adoptions::{CheckConsumerGuard, RETAINED_RESULT_RETRY};
-pub(crate) use operator_adoptions::OperatorActRecovery;
 mod coalescing;
 pub mod counters;
 mod dispatcher;
@@ -25,7 +23,6 @@ pub mod load;
 pub mod machine_services;
 pub mod management;
 pub mod models;
-mod narrow_compile;
 pub(crate) mod occupancy;
 pub(crate) mod operator_act;
 pub(crate) mod output_guard;
@@ -33,7 +30,6 @@ pub mod placement;
 pub mod placement_default;
 pub mod pools;
 pub(crate) mod preparation;
-mod preview_batch;
 mod profile_reads;
 pub mod publishers;
 pub mod purpose;
@@ -43,8 +39,6 @@ pub mod repair;
 pub mod residency;
 pub mod resident_relay;
 mod resource_profiles;
-pub(crate) use resource_profiles::narrow_identity;
-pub mod seat;
 pub use cairn_common::executor_protocol::memory_reservation_cap;
 pub mod rollout;
 pub use rollout::ArtifactUnavailable;
@@ -133,7 +127,6 @@ use cairn_platform::stack::off_frame;
 mod colocated;
 mod dispatch;
 mod health;
-mod host_memory;
 mod listener;
 mod relay_authority;
 mod requirements;
@@ -144,8 +137,6 @@ use colocated::require_colocated_population;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use colocated::PendingTreeAdoptionResult;
 pub use colocated::{kernel_wait_diagnostic, NO_COLOCATED_EXECUTOR};
-#[cfg(test)]
-pub(crate) use dispatch::grant_left_without_result;
 pub use dispatch::CancelOutcome;
 #[cfg(test)]
 use dispatch::{
@@ -159,14 +150,12 @@ use dispatch::{
     LeaderPreparation, RunnerStop,
 };
 pub(crate) use dispatch::{
-    BatchPace, ExecutedRequest, GrantBindingError, GrantWithoutResult, PlacementStop, RequestReport,
+    BatchPace, ExecutedRequest, GrantWithoutResult, PlacementStop, RequestReport,
 };
 pub use health::{evidence_context, SnapshotReceipt};
 #[cfg(test)]
 use health::{executor_link_status, held_request_key, EXECUTOR_LINK_STALE_AFTER_MS};
-use health::{
-    join_runner_work, retained_results, snapshot_work, EXECUTOR_TELEMETRY_STALE_AFTER_MS,
-};
+use health::{join_runner_work, snapshot_work, EXECUTOR_TELEMETRY_STALE_AFTER_MS};
 use listener::{EnrolledRemoteRecord, ExecutorListenerPublication};
 pub use listener::{
     ExecutorDisconnectOrigin, ExecutorHello, LinkRemediation, LinkStallBounds, LinkStallCause,
@@ -196,9 +185,7 @@ use residency_routes::{
     acquired_residency_holder, judge_link, pipe_floor_work, GrantedCell, PreviousHome,
     ResidencyRoute,
 };
-pub(crate) use residency_routes::{
-    describe_quiet_ms, EnvironmentEviction, EvictionCause, HomeReattachment,
-};
+pub(crate) use residency_routes::{describe_quiet_ms, EnvironmentEviction, EvictionCause};
 #[cfg(test)]
 pub(crate) use residency_routes::{residency_placement_request_for_test, residency_queue_entry_id};
 pub use residency_routes::{DrainResidents, HeldEnvironment};
@@ -206,14 +193,12 @@ use residency_routes::{HomePrices, WithdrawnHome, ENVIRONMENT_LEASE_GRACE_MS};
 #[cfg(test)]
 use residency_routes::{MaterializationReadCandidate, HOME_WITHDRAWAL_MS};
 pub use selection::publisher_ineligibility;
-pub use selection::single_process_capacity;
 #[cfg(test)]
 use selection::{
     account_from_journal, aggregate_batch_learned_estimates, clamp_declared_concurrency,
     judge_process_evidence, kernel_kills_for_memory, model_room_rejection,
     no_matching_executor_diagnostic, own_label_refusal, pipe_health_rejection,
-    placement_rejection_line, unresolved_rationale, PLACEMENT_REJECTION_REPORT_INTERVAL,
-    RECENT_PLACEMENT_DECISIONS,
+    unresolved_rationale, RECENT_PLACEMENT_DECISIONS,
 };
 use selection::{
     candidate_rejection, memory_brake_exists, placement_decision, process_fit,
@@ -316,9 +301,6 @@ struct CoalescedSubscriber {
     waiter: oneshot::Sender<CoalescedDelivery>,
     priority: CellPriority,
     requesting_job_id: Option<String>,
-    /// This request's own seat ([`seat::CheckSeat::seat`]). The execution
-    /// waits in the seat of all its subscribers together ([`seat::Seat::of_all`]).
-    seat: seat::Seat,
 }
 
 /// One shared execution. Its leader is the request its key names.
@@ -376,18 +358,6 @@ impl InFlightRegistry {
             .insert(identity.clone(), subscriber);
         self.subscriber_keys.insert(identity, key.clone());
         (key, false)
-    }
-
-    /// The seat of the execution `leader` leads: that of every request it
-    /// answers together ([`seat::Seat::of_all`]). `None` when it leads none.
-    fn leader_seat(&self, leader: &RequestIdentity) -> Option<seat::Seat> {
-        let (_, execution) = self.by_key.iter().find(|(key, _)| &key.leader == leader)?;
-        seat::Seat::of_all(
-            execution
-                .subscribers
-                .values()
-                .map(|subscriber| subscriber.seat),
-        )
     }
 
     /// Open the execution `key` names, indexing each of `subscribers` to it.
@@ -538,13 +508,8 @@ pub(crate) enum CheckCandidateStatus {
     /// new figures (cairn/7339 comment 11).
     RefusedTwice { room_seq: u64 },
     /// It was asked to hold room for the request until its running work
-    /// ends. `hold` is the hold its announced room carries; `None` while no
-    /// room it announced since the ask has answered it.
+    /// ends. `hold` is the hold its announced room carries, when it does.
     HoldingRoom { room_seq: u64, hold: Option<String> },
-    /// Its room `room_seq` lacks the hold it was asked for: it never
-    /// installed it, or dropped it. It is asked again once its figures
-    /// change.
-    HoldLost { room_seq: u64 },
     /// Attached, and has announced no room yet: silence, not a lack of room.
     RoomNotAnnounced { attached_at_unix_ms: Option<u64> },
     /// Its link is stale by the placement liveness bound (tenet 1311): last
@@ -574,20 +539,10 @@ pub(crate) enum CheckCandidateStatus {
 }
 
 impl CheckCandidateStatus {
-    /// The status as a placement decision's rejection row. Every status has
-    /// one: a machine the request waits on for room is recorded with the
-    /// account's own clause ([`PlacementRejectionReason::WaitingForRoom`]),
-    /// so a pinned or named machine is never the one row a decision lacks.
-    fn rejection_reason(&self, now_unix_ms: u64) -> PlacementRejectionReason {
-        self.own_rejection_reason(now_unix_ms).unwrap_or_else(|| {
-            PlacementRejectionReason::WaitingForRoom {
-                account: crate::execution::checks::room_wait_clause(self).unwrap_or_default(),
-            }
-        })
-    }
-
-    /// The reason a status that is not a room wait is told by.
-    fn own_rejection_reason(&self, now_unix_ms: u64) -> Option<PlacementRejectionReason> {
+    /// The status as a placement decision's rejection row, where the wire
+    /// vocabulary has a reason that says it. A room shortfall other than
+    /// memory or disk, and a machine that has announced no room, have none.
+    fn rejection_reason(&self, now_unix_ms: u64) -> Option<PlacementRejectionReason> {
         match self {
             Self::Declined(decline) => Some(PlacementRejectionReason::Declined {
                 reason: decline.reason,
@@ -607,7 +562,6 @@ impl CheckCandidateStatus {
             | Self::NoRoomFits { .. }
             | Self::RefusedTwice { .. }
             | Self::HoldingRoom { .. }
-            | Self::HoldLost { .. }
             | Self::RoomNotAnnounced { .. }
             | Self::Fits { .. } => None,
         }
@@ -722,7 +676,6 @@ pub enum CancelCause {
     JobStopped,
     IssueMerged,
     IssueClosed,
-    IssueDone,
     /// The operator compacted the job's session. Ends the session's own work
     /// only; see [`CancelCause::ends_job_work_at`].
     OperatorCompact,
@@ -746,7 +699,6 @@ impl CancelCause {
             Self::JobStopped => "job stopped".into(),
             Self::IssueMerged => "its issue was merged".into(),
             Self::IssueClosed => "its issue was closed".into(),
-            Self::IssueDone => "its issue was resolved done".into(),
             Self::OperatorCompact => "the operator compacted the job".into(),
             Self::OperatorRetracted => "the operator cancelled this request".into(),
             Self::Superseded => "a newer request for the same answer replaced it".into(),
@@ -801,7 +753,6 @@ pub(crate) enum AdoptionOwner {
     /// A durable check request (`check_requests`), whose driver re-binds to
     /// the lane at boot.
     CheckRequest,
-    OperatorAct,
 }
 
 /// One eligible machine placement cannot decide on right now, because a
@@ -1157,40 +1108,8 @@ impl Fleet {
     }
 }
 
-type HomeGrantObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
-
-impl Fleet {
-    /// Call `observer` with the job id and request id each time a batch bound
-    /// to a job's home is actually granted to its machine: the moment the
-    /// home's checkout starts moving to the batch's base. A batch withdrawn,
-    /// cancelled or refused before its grant is never reported. The observer
-    /// runs on the dispatch path and must not block.
-    pub(crate) fn subscribe_home_granted(
-        &self,
-        observer: impl Fn(&str, &str) + Send + Sync + 'static,
-    ) {
-        self.home_grant_observers
-            .lock()
-            .unwrap()
-            .push(Arc::new(observer));
-    }
-
-    pub(crate) fn note_home_granted(&self, job_id: &str, request_id: &str) {
-        let observers = self.home_grant_observers.lock().unwrap().clone();
-        for observer in &observers {
-            observer(job_id, request_id);
-        }
-    }
-
-    /// Resolves once this runner has begun to stop.
-    pub(crate) async fn runner_stopped(&self) {
-        self.runner_stop.stopped().await;
-    }
-}
-
 pub(crate) mod node_scratch;
 pub use inference::DeploymentReportReceived;
-pub use inference::{build_presence, BuildPresence, Holdings};
 pub(crate) use node_scratch::NodeScratchEvent;
 
 /// Consecutive refusals of one machine on the same pair of protocols.
@@ -1331,7 +1250,6 @@ pub struct Fleet {
     /// keeps the machine's history: the ring is the runner's account of the
     /// machine, not the link's.
     load_rings: Arc<Mutex<HashMap<String, load::LoadRing>>>,
-    host_memory_history: Arc<Mutex<host_memory::History>>,
     disconnect_origins: Arc<Mutex<HashMap<(String, u64), ExecutorDisconnectOrigin>>>,
     /// Woken when a machine attaches or its link ends, for what waits for a
     /// machine to be present (enrollment, a named executor, a residency
@@ -1397,9 +1315,6 @@ pub struct Fleet {
     /// Where deployment reports go; see [`Fleet::subscribe_deployment_reports`].
     deployment_reports:
         Arc<Mutex<Option<mpsc::UnboundedSender<inference::DeploymentReportReceived>>>>,
-    /// What each machine's weight cache holds and the blob grants in flight
-    /// (cairn/8318).
-    peer_weights: Arc<inference::PeerWeights>,
     /// Every recorded preparation refusal, by executor id then project id.
     ///
     /// The in-memory face of `executor_preparation_refusals`, hydrated when the
@@ -1459,10 +1374,6 @@ pub struct Fleet {
     /// runner restart costs one placement on the runner's platform, and a live
     /// home's route persists anyway.
     previous_homes: Arc<Mutex<HashMap<String, PreviousHome>>>,
-    /// Each reattachment to an environment a machine already holds, by
-    /// holder, while its answer is outstanding. What a batch waiting on that
-    /// answer reads to say where it waits.
-    reattaching_homes: Arc<Mutex<HashMap<String, residency_routes::Reattaching>>>,
     /// When each absent executor was first observed to be absent, which is what
     /// separates a link that flapped from a machine that left. Stamped when a
     /// connection goes away and when an acquisition first finds a route with no
@@ -1489,7 +1400,6 @@ pub struct Fleet {
     last_telemetry_bounce_unix_ms: Arc<Mutex<u64>>,
     resident_process_subscribers: Arc<Mutex<ResidentProcessSubscribers>>,
     job_residency_observers: Arc<Mutex<JobResidencyObservers>>,
-    home_grant_observers: Arc<Mutex<Vec<HomeGrantObserver>>>,
     node_scratch_subscribers: Arc<Mutex<Vec<node_scratch::NodeScratchSubscriber>>>,
     /// At most one live work item per question. The single chokepoint fact that
     /// makes duplicate answers unrepresentable rather than merely suppressed;
@@ -1604,7 +1514,6 @@ pub struct Fleet {
     /// orchestrator's adoption to decide (`run::adopted`).
     unbound_results: Arc<Mutex<UnboundResults>>,
     check_adoptions: Arc<Mutex<check_adoptions::CheckAdoptions>>,
-    operator_adoptions: Arc<Mutex<operator_adoptions::OperatorAdoptions>>,
     /// Run batches whose results this process acknowledges only once the
     /// batch's own settlement is done with them, by request id, with each
     /// attempt and machine a result for it arrived from.
@@ -1617,10 +1526,6 @@ pub struct Fleet {
 
     #[cfg(test)]
     result_ack_probe: Arc<Mutex<Option<ResultAckProbe>>>,
-    /// Fired once when a reseat is about to take `connections` and
-    /// `placing`. Kept outside both, which the waiting test holds.
-    #[cfg(test)]
-    reseat_waiting_probe: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
     /// Reauthorization answers awaited, by attempt.
     reauthorizations: Arc<Mutex<HashMap<RequestIdentity, ReauthorizationWaiter>>>,
     /// Requests an unsettled durable row of an earlier runner process still
@@ -1964,7 +1869,6 @@ fn note_slow_section(section: &str, caller: &std::panic::Location<'_>, elapsed: 
 #[derive(Clone)]
 struct ExecutorConnectionState {
     identity: ExecutorIdentity,
-    host_memory_history: Arc<Mutex<host_memory::History>>,
     /// Shared for the reason `snapshot` is: every placement pass copies the
     /// connection table, and each copy would otherwise clone every machine's
     /// capabilities and scratch replicas.
@@ -2231,16 +2135,16 @@ impl Fleet {
     ) -> Result<Vec<rollout::OwnerNotice>, String> {
         let _pass = self.self_update_runtime.pass.lock().unwrap();
         let artifacts = self.executor_artifact_builds.lock().unwrap().clone();
-        let (mut candidates, retained): (Vec<rollout::Candidate>, Vec<_>) = self
+        let mut candidates: Vec<rollout::Candidate> = self
             .lock_connections()
             .values()
             .filter(|entry| !entry.colocated)
             .map(|entry| {
                 let mut candidate = rollout_candidate(entry, now_unix_ms);
                 (candidate.work, candidate.services, candidate.residents) = snapshot_work(entry);
-                (candidate, retained_results(entry))
+                candidate
             })
-            .unzip();
+            .collect();
         let mut pending_residency: HashMap<String, Vec<String>> = HashMap::new();
         for (correlation_id, pending) in self.pending_residency.lock().unwrap().iter() {
             pending_residency
@@ -2248,7 +2152,7 @@ impl Fleet {
                 .or_default()
                 .push(correlation_id.clone());
         }
-        for (candidate, retained) in candidates.iter_mut().zip(&retained) {
+        for candidate in &mut candidates {
             let bound = self.queue.identities_bound_to(&candidate.executor_id);
             // A terminal result remains delivery debt until its durable
             // disposition authorizes ACK, even after the execution queue ends.
@@ -2258,9 +2162,6 @@ impl Fleet {
                     .into_iter()
                     .map(|(identity, _)| identity),
             );
-            // Unless the machine holds that result on disk: its restart
-            // replays it, so the debt survives the update and holds no drain.
-            bound.retain(|identity| !retained.contains(identity));
             join_runner_work(
                 &mut candidate.work,
                 &bound,
@@ -2709,71 +2610,6 @@ impl Fleet {
         let generation = self.attach_executor(sender);
         self.announce_room_for_test(COLOCATED_EXECUTOR_ID, generation);
         generation
-    }
-
-    /// Attach the remote machine `id`, serving `project`, through the Hello
-    /// path a real link takes, and report its first account empty: a machine
-    /// that holds no work. Hands back every frame this runner sends it.
-    pub fn attach_reported_remote_for_test(
-        &self,
-        id: &str,
-        project: &str,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<cairn_common::executor_protocol::ExecutorMessage>
-    {
-        use cairn_common::executor_protocol::{
-            ExecutorAdvertisement, ExecutorCapabilities, ExecutorIdentity,
-        };
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-        let advertisement = ExecutorAdvertisement {
-            identity: ExecutorIdentity {
-                device_id: format!("device-{id}"),
-                executor_id: id.into(),
-                display_name: id.into(),
-            },
-            capabilities: ExecutorCapabilities {
-                os: std::env::consts::OS.into(),
-                arch: std::env::consts::ARCH.into(),
-                logical_cores: 8,
-                concurrency_capacity: None,
-                toolchains: Vec::new(),
-                projects_served: vec![project.into()],
-                fence_unavailable: None,
-                disk_budget_bytes: None,
-                memory_budget_bytes: None,
-                sandbox: None,
-                toolchain_detection: None,
-                build_prerequisites: None,
-                containment: None,
-                page_call_programs: None,
-                github_credential: None,
-                publish_isolation: None,
-                machine_services: Vec::new(),
-                credential_floor_service_residents: false,
-                resident_output_end: false,
-                terminal_command_hold: false,
-                service_bounds: None,
-            },
-            current_load: 0,
-            node_scratches: Vec::new(),
-            observed_at_unix_ms: unix_time_ms(),
-            liveness_observed_at_unix_ms: None,
-            facts_stale_refresh_blocked: None,
-            last_refresh: None,
-        };
-        let generation = self
-            .attach_advertised_executor(
-                listener::ExecutorHello::current(advertisement),
-                sender,
-                false,
-            )
-            .expect("a test machine attaches");
-        self.set_executor_snapshot(id, generation, Default::default(), Default::default());
-        assert_eq!(
-            self.lock_connections().get(id).unwrap().snapshots_received,
-            1
-        );
-        self.announce_room_for_test(id, generation);
-        receiver
     }
 
     /// [`Self::announce_room_for_test`], with the memory room `memory`

@@ -97,15 +97,9 @@ fn procedures_and_automations_are_refused_with_the_service_shape() {
 #[test]
 fn delegation_carries_the_reserved_thread_coordinate() {
     assert!(matches!(
-        delegate("tenets").unwrap(),
+        delegate("plan").unwrap(),
         CairnResource::NodeArtifact { number: 0, exec_seq: 0, ref node_id, name: Some(ref name), .. }
-            if node_id == "design-review" && name == "tenets"
-    ));
-    // A child's session coordinate is its own, never its parent's.
-    assert!(matches!(
-        delegate("latency/terminal/smoke").unwrap(),
-        CairnResource::NodeTerminal { number: 0, exec_seq: 0, ref node_id, .. }
-            if node_id == "design-review:latency"
+            if node_id == "design-review" && name == "plan"
     ));
     assert!(matches!(
         delegate("task/probe/return").unwrap(),
@@ -136,11 +130,9 @@ fn branch_shaped_segments_are_refused_with_a_reason() {
         "diff",
         "changed",
         "rebase",
-        "preview",
         "task/probe/diff",
         "task/probe/changed",
         "task/probe/rebase",
-        "task/probe/preview",
     ] {
         let error = delegate(path).expect_err("branch-shaped segments are refused");
         assert!(error.contains("no branch"), "{path}: {error}");
@@ -196,41 +188,20 @@ fn a_thread_addresses_every_resource_a_node_does() {
             "cairn://p/cairn/1/1/builder",
             "cairn://p/cairn/design-review",
             "node",
-            &["diff", "changed", "rebase", "preview"][..],
+            &["diff", "changed", "rebase"][..],
         ),
         (
             "cairn://p/cairn/1/1/builder/task/probe",
             "cairn://p/cairn/design-review/task/probe",
             "task",
-            &["diff", "changed", "rebase", "preview"][..],
-        ),
-        // Beneath a child thread, every sub-address means what it does
-        // beneath a top-level one.
-        (
-            "cairn://p/cairn/1/1/builder",
-            "cairn://p/cairn/design-review/latency",
-            "node",
-            &["diff", "changed", "rebase", "preview"][..],
-        ),
-        (
-            "cairn://p/cairn/1/1/builder/task/probe",
-            "cairn://p/cairn/design-review/latency/task/probe",
-            "task",
-            &["diff", "changed", "rebase", "preview"][..],
+            &["diff", "changed", "rebase"][..],
         ),
     ] {
         let mut checked = 0;
-        // An artifact name is a task's only: at session level a bare segment
-        // names a child thread (`child_thread_grammar`).
-        let artifacts: &[&str] = if level == "task" {
-            &["return", "notes"]
-        } else {
-            &[]
-        };
         for segment in crate::RESERVED_NODE_SEGMENTS
             .iter()
             .copied()
-            .chain(artifacts.iter().copied())
+            .chain(["return", "notes"])
         {
             // What the parser does with this segment under a node is the
             // specification; a segment it resolves to nothing there is not
@@ -249,16 +220,9 @@ fn a_thread_addresses_every_resource_a_node_does() {
                 );
                 continue;
             }
-            // A thread owns metrics and an issue node does not, so the same
-            // segment names the thread's own collection, not the node's
-            // explanation of its absence.
-            let expected = match segment {
-                "metrics" => crate::ResourceKind::ThreadMetrics,
-                _ => node.kind(),
-            };
             assert_eq!(
                 delegated.expect("a mapped segment delegates").kind(),
-                expected,
+                node.kind(),
                 "a thread {level}'s {segment} must address what a node {level}'s {segment} does"
             );
             checked += 1;
@@ -307,16 +271,6 @@ fn multi_segment_thread_paths_address_what_a_node_does() {
         let delegated = delegate(thread_path)
             .unwrap_or_else(|error| panic!("{thread_path} must delegate: {error}"));
         assert_eq!(delegated.kind(), node.kind(), "{thread_path}");
-        // The same path beneath a child thread: same kind, the child's own
-        // coordinate, and it builds back to the address it came from.
-        let child_uri = format!("cairn://p/cairn/design-review/latency/{thread_path}");
-        let child = delegate_thread_descendant(parse_uri(&child_uri).unwrap())
-            .unwrap_or_else(|error| panic!("{child_uri} must delegate: {error}"));
-        assert_eq!(child.kind(), node.kind(), "{child_uri}");
-        if let Some(node_id) = child.node_id() {
-            assert_eq!(node_id, "design-review:latency", "{child_uri}");
-        }
-        assert_eq!(child.to_uri(), child_uri);
     }
 }
 
@@ -361,179 +315,5 @@ fn the_one_normalizer_answers_what_each_side_used_to_know_alone() {
             kind,
             "{path}"
         );
-    }
-}
-
-/// A second, unreserved segment under a thread is a child thread (tenet
-/// 1510), and everything a thread has beneath its home a child has beneath
-/// its own. This replaced the session-artifact fallback deliberately.
-#[test]
-fn child_thread_grammar() {
-    let child = crate::ThreadHome::nested("design-review", "latency");
-    assert_eq!(
-        delegate("latency").unwrap(),
-        CairnResource::Thread {
-            project: "cairn".into(),
-            home: child.clone(),
-            path: Vec::new(),
-        }
-    );
-    assert_eq!(
-        delegate("latency/db").unwrap(),
-        CairnResource::ThreadDb {
-            project: "cairn".into(),
-            home: child.clone(),
-        }
-    );
-    assert!(matches!(
-        delegate("latency/task/probe").unwrap(),
-        CairnResource::Task { number: 0, exec_seq: 0, ref node_id, ref task_name, .. }
-            if node_id == "design-review:latency" && task_name == "probe"
-    ));
-    assert_eq!(
-        delegate("threads").unwrap(),
-        CairnResource::ThreadChildren {
-            project: "cairn".into(),
-            home: crate::ThreadHome::top("design-review"),
-        }
-    );
-    // One level deep: no grandchildren, no child collection under a child,
-    // and nothing artifact-shaped beneath a child either.
-    for path in [
-        "latency/deeper",
-        "latency/threads",
-        "latency/plan",
-        "latency/deeper/chat",
-    ] {
-        let error = delegate(path).expect_err(path);
-        assert!(error.contains("one level deep"), "{path}: {error}");
-    }
-    // A segment that cannot be a child's name says why.
-    for path in ["Latency", "7", "-x"] {
-        assert!(delegate(path).is_err(), "{path}");
-    }
-    // The child's URI, label and surface never show the session coordinate.
-    let uri = "cairn://p/cairn/design-review/latency/chat";
-    let resolved = delegate_thread_descendant(parse_uri(uri).unwrap()).unwrap();
-    assert_eq!(resolved.to_uri(), uri);
-    let label = resolved.label(&crate::LabelContext::default());
-    assert_eq!(label, "cairn/design-review/latency / chat");
-    // Until the app has a child thread view, a child opens as the read of
-    // its home.
-    assert_eq!(
-        resolved.surface(),
-        crate::Surface::Read {
-            uri: "cairn://p/cairn/design-review/latency".into(),
-        }
-    );
-    assert_eq!(crate::owning_thread_home(&resolved), Some(child));
-}
-
-/// Every reserved word is refused as a child's name, and every segment the
-/// thread grammar answers for is reserved: the list and the grammar cannot
-/// drift apart in either direction.
-#[test]
-fn reserved_thread_segments_cover_every_sub_path() {
-    for reserved in crate::thread_name::RESERVED_THREAD_SEGMENTS {
-        let error = crate::thread_name::validate_child_thread_name(reserved).expect_err(reserved);
-        assert!(error.contains("wakes") && error.contains("chat"), "{error}");
-    }
-    for segment in crate::RESERVED_NODE_SEGMENTS {
-        assert!(
-            crate::thread_name::RESERVED_THREAD_SEGMENTS.contains(segment),
-            "node sub-address `{segment}` is not reserved for child names"
-        );
-    }
-    // Every thread sample's first path segment is a sub-address, never a
-    // child: the round-trip corpus would otherwise read it as one.
-    for sample in crate::samples::every_resource_variant() {
-        let uri = sample.resource.to_uri();
-        let Some(rest) = uri.strip_prefix("cairn://p/cairn/design-review/") else {
-            continue;
-        };
-        let first = rest.split(['/', '?']).next().unwrap();
-        assert!(
-            crate::thread_name::RESERVED_THREAD_SEGMENTS.contains(&first),
-            "{uri}: `{first}` follows a thread home but is not reserved"
-        );
-    }
-    // Every thread-scoped sample also round-trips beneath a child.
-    for sample in crate::samples::every_resource_variant() {
-        let uri = sample.resource.to_uri();
-        let Some(rest) = uri.strip_prefix("cairn://p/cairn/design-review/") else {
-            continue;
-        };
-        let child_uri = format!("cairn://p/cairn/design-review/latency/{rest}");
-        let resolved = delegate_thread_descendant(parse_uri(&child_uri).unwrap());
-        // The one sub-address a child lacks: it has no children of its own.
-        if sample.resource.kind() == ResourceKind::ThreadChildren {
-            assert!(resolved.unwrap_err().contains("one level deep"));
-            continue;
-        }
-        let resolved = resolved.unwrap_or_else(|error| panic!("{child_uri}: {error}"));
-        assert_eq!(resolved.kind(), sample.resource.kind(), "{child_uri}");
-        assert_eq!(resolved.to_uri(), child_uri);
-    }
-    // And the other way: every reserved word still is a sub-address, so no
-    // stale entry quietly forbids a child name. A word is a node keyword, the
-    // first segment of some thread sample, or one the grammar refuses or keeps
-    // by name.
-    const REFUSED_OR_KEPT_BY_NAME: &[&str] = &[
-        "procedures", // retired (tenet 1313), refused with the service shape
-        "automations",
-        "diff", // branch-shaped, refused under a thread
-        "changed",
-        "rebase",
-        "preview",
-        "tenets", // the thread's Tenets facet
-        "arc",    // retired, refused with what replaced it
-        "images", // the thread's attachment scope (parse.rs)
-        "attachments",
-        "question", // a node keyword's singular, never a child
-    ];
-    let sample_firsts: Vec<String> = crate::samples::every_resource_variant()
-        .into_iter()
-        .filter_map(|sample| {
-            sample
-                .resource
-                .to_uri()
-                .strip_prefix("cairn://p/cairn/design-review/")
-                .and_then(|rest| rest.split(['/', '?']).next())
-                .map(str::to_string)
-        })
-        .collect();
-    for reserved in crate::thread_name::RESERVED_THREAD_SEGMENTS {
-        assert!(
-            crate::RESERVED_NODE_SEGMENTS.contains(reserved)
-                || sample_firsts.iter().any(|first| first == reserved)
-                || REFUSED_OR_KEPT_BY_NAME.contains(reserved),
-            "`{reserved}` is reserved for child names but names no thread sub-address"
-        );
-    }
-    assert!(crate::thread_name::validate_child_thread_name("12")
-        .unwrap_err()
-        .contains("numeric"));
-}
-
-/// The session coordinate's codec reads back what it wrote, and nothing it
-/// did not: a malformed coordinate is never quietly its parent.
-#[test]
-fn the_session_coordinate_round_trips_and_refuses_malformed_forms() {
-    use crate::ThreadHome;
-    for home in [
-        ThreadHome::top("general"),
-        ThreadHome::nested("execution", "latency"),
-    ] {
-        assert_eq!(
-            ThreadHome::from_session_coordinate(&home.session_coordinate()),
-            Some(home)
-        );
-    }
-    for bad in ["a:b:c", "a:chat", "a:", ":b", "A:b", "a:7"] {
-        assert_eq!(ThreadHome::from_session_coordinate(bad), None, "{bad}");
-        assert!(matches!(
-            crate::NodeAddress::new(0, 0, bad),
-            crate::NodeAddress::Thread { ref home } if home.child().is_none() && home.parts().0 == bad
-        ));
     }
 }

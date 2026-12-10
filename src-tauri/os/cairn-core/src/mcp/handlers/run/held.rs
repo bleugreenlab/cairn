@@ -264,8 +264,6 @@ pub(crate) struct HeldRow {
     pub(crate) status: String,
     /// The commit it landed as, once it has.
     pub(crate) landed_head: Option<String>,
-    /// When `last_error` was written (Unix seconds).
-    pub(crate) updated_at: i64,
 }
 
 impl HeldRow {
@@ -296,33 +294,6 @@ pub(crate) async fn held_rows(
     rows_with_status(db, project_id, branch, false).await
 }
 
-/// Whether `delta` is a held delta a drain already landed on `branch` here:
-/// `unpublished` from the moment it landed until a push carries it, `landed`
-/// after. Either way its content is on the branch, even when a later commit
-/// changed the same lines so the branch no longer reads as carrying it.
-pub(crate) async fn landed_here(
-    db: &LocalDb,
-    project_id: &str,
-    branch: &str,
-    delta: &str,
-) -> Result<bool, String> {
-    db.query_opt(
-        "SELECT 1 FROM held_publications
-          WHERE project_id = ?1 AND branch = ?2 AND status IN ('unpublished', 'landed')
-            AND delta_commit = ?3
-          LIMIT 1",
-        (
-            project_id.to_string(),
-            branch.to_string(),
-            delta.to_string(),
-        ),
-        |_| Ok(()),
-    )
-    .await
-    .map(|row| row.is_some())
-    .map_err(|error| error.to_string())
-}
-
 /// Everything on the branch a merge must wait for: held deltas, and ones that
 /// landed here but never reached the remote.
 pub(crate) async fn blocking_rows(
@@ -342,7 +313,7 @@ async fn rows_with_status(
     db.query_all(
         "SELECT attempt_id, project_id, store_path, repository_path, branch, job_id, base_commit,
                 delta_commit, commit_message, author_name, author_email, reference, last_error,
-                status, landed_head, run_id, updated_at
+                status, landed_head, run_id
            FROM held_publications
           WHERE project_id = ?1 AND branch = ?2
             AND (status = 'held' OR (?3 AND status = 'unpublished'))
@@ -370,7 +341,6 @@ async fn rows_with_status(
                 status: row.text(13)?,
                 landed_head: row.opt_text(14)?,
                 run_id: row.opt_text(15)?,
-                updated_at: row.i64(16)?,
             })
         },
     )
@@ -391,37 +361,6 @@ async fn settle_row(db: &LocalDb, attempt_id: &str, status: &str, landed_head: O
         // Self-healing: a row left `held` resolves as already landed, or as a
         // conflict, at the next drain.
         log::warn!("held publication {attempt_id} was not marked {status}: {error}");
-    }
-}
-
-/// Settles every row on a branch that landed here but whose push was owed.
-/// Keyed by the `idx_held_publications_branch` prefix, so it never scans.
-pub(crate) const SETTLE_UNPUBLISHED_SQL: &str = "UPDATE held_publications
-    SET status = 'landed', updated_at = ?3
-  WHERE project_id = ?1 AND branch = ?2 AND status = 'unpublished'";
-
-/// Discharge the branch's owed pushes: `branch` was just pushed.
-///
-/// An `unpublished` row's content is on the branch here, and a push publishes
-/// the branch's whole head, so any successful push carries it (a rewrite of
-/// the branch since carries the content, not the commit). Called by
-/// [`crate::orchestrator::base_advance::publish_managed_branch`] while it still
-/// holds the branch's reservation, so no drain can have marked a row
-/// `unpublished` after the pushed head was read.
-pub(crate) async fn settle_unpublished(db: &LocalDb, project_id: &str, branch: &str) {
-    match db
-        .execute(SETTLE_UNPUBLISHED_SQL, (project_id, branch, unix_now()))
-        .await
-    {
-        Ok(0) => {}
-        Ok(settled) => log::info!(
-            "`{branch}` was pushed, settling {settled} held commit(s) that had not reached the \
-             remote"
-        ),
-        // Self-healing: the rows stay blocking until the next push settles them.
-        Err(error) => log::warn!(
-            "`{branch}` was pushed, but its unpublished held commits were not settled: {error}"
-        ),
     }
 }
 
@@ -642,8 +581,7 @@ pub(crate) async fn drain_held_publications(
             Err(PublishFailure::Failed(error)) => {
                 record_retry(&orch.db.local, &row.attempt_id, &error).await;
                 drained.push(Drained::Note(format!(
-                    "⚠️ Held commit {} ({}) still could not be published: {error}. It stays \
-                     held. {RETIRES_HELD}",
+                    "⚠️ Held commit {} ({}) still could not be published: {error}. It stays held.",
                     row.delta_commit,
                     row.origin()
                 )));
@@ -951,8 +889,9 @@ impl PrBarrier {
     pub fn warn_if_held(&self, reply: String) -> String {
         match &self.still_held {
             Ok(rows) if !rows.is_empty() => format!(
-                "{reply}\n\n⚠️ The pull request does not carry all of this branch's committed \
-                 work yet: {}. Merging is refused until it does. {RETIRES_HELD}",
+                "{reply}\n\n⚠️ This branch still holds {} that has not been published to it, so \
+                 the pull request does not carry it yet and merging is refused until it lands. \
+                 Any `write`, or a `run` with a commit_msg, on this branch retries it.",
                 describe_held(rows)
             ),
             _ => reply,
@@ -974,7 +913,8 @@ impl PrBarrier {
         };
         Err(self.prefix(format!(
             "Refusing to merge: the pull request does not carry all of this branch's committed \
-             work yet: {}. {RETIRES_HELD}",
+             work yet: {}. Any `write`, or a `run` with a commit_msg, on this branch retries a \
+             held commit, and patching the PR artifact with action:\"publish\" retries both.",
             describe_held(rows)
         )))
     }
@@ -993,115 +933,38 @@ pub(crate) async fn held_warning(
     (!rows.is_empty()).then(|| {
         format!(
             "⚠️ Committed work this pull request does not carry yet: {}. Merging is refused \
-             until it is published. {RETIRES_HELD}",
+             until it is published. Any `write`, or a `run` with a commit_msg, on this branch \
+             retries a held commit, and action:\"publish\" retries both.",
             describe_held(&rows)
         )
     })
 }
 
-/// What retires a held or unpublished row, said wherever an agent can meet
-/// one, so nobody has to read the database to learn it.
-pub(crate) const RETIRES_HELD: &str = "Any `write`, or a `run` with a commit_msg, on this \
-     branch republishes a held commit and pushes the branch, and any successful push of the \
-     branch settles a commit that has not reached the remote; patching the PR artifact with \
-     action:\"publish\" does both without a new commit.";
-
 /// Name each held commit with its origin and why it is held.
 pub(crate) fn describe_held(rows: &[HeldRow]) -> String {
     rows.iter()
-        .map(|row| describe_row(row, landed_head_on_branch(row)))
+        .map(
+            |row| match (row.status.as_str(), row.landed_head.as_deref()) {
+                ("unpublished", Some(landed)) => format!(
+                    "commit {landed} ({}) is on the branch here but has not reached the remote \
+                 (last attempt: {})",
+                    row.origin(),
+                    row.last_error
+                ),
+                _ => format!(
+                    "commit {} ({}{}) has not been published to the branch (last attempt: {})",
+                    row.delta_commit,
+                    row.origin(),
+                    row.reference
+                        .as_deref()
+                        .map(|reference| format!(", held at `{reference}`"))
+                        .unwrap_or_default(),
+                    row.last_error
+                ),
+            },
+        )
         .collect::<Vec<_>>()
         .join("; ")
-}
-
-/// One row, given whether its `landed_head` is still an ancestor of the
-/// branch head (`None` when that could not be read).
-fn describe_row(row: &HeldRow, on_branch: Option<bool>) -> String {
-    let attempt = last_attempt(row);
-    match (row.status.as_str(), row.landed_head.as_deref()) {
-        ("unpublished", Some(landed)) => {
-            let origin = row.origin();
-            match on_branch {
-                Some(true) => format!(
-                    "commit {landed} ({origin}) is on the branch here but has not reached the \
-                     remote ({attempt})"
-                ),
-                Some(false) => format!(
-                    "commit {landed} ({origin}) landed on the branch here, which has since been \
-                     rewritten, so its content is carried by the branch's current head rather \
-                     than by that commit; the next successful push of the branch settles it \
-                     ({attempt})"
-                ),
-                None => format!(
-                    "commit {landed} ({origin}) landed on the branch here but has not reached \
-                     the remote; the next successful push of the branch settles it ({attempt})"
-                ),
-            }
-        }
-        _ => format!(
-            "commit {} ({}{}) has not been published to the branch ({attempt})",
-            row.delta_commit,
-            row.origin(),
-            row.reference
-                .as_deref()
-                .map(|reference| format!(", held at `{reference}`"))
-                .unwrap_or_default(),
-        ),
-    }
-}
-
-/// The row's stored error, rendered as what happened at its last attempt.
-///
-/// The error was true when written and may be hours old. A refusal by an
-/// in-flight run batch embeds that batch's live hold clause (how long it has
-/// been waiting, and a copy-paste cancel command), which is the one part that
-/// goes stale and misleads: it is cut down to the fact that a committing batch
-/// held the branch then. A batch still holding it is named, live, by the
-/// refusal of the next push.
-fn last_attempt(row: &HeldRow) -> String {
-    use crate::orchestrator::base_advance::{HOLD_CLAUSE_LEAD, HOLD_CLAUSE_RELEASE};
-    let error = row.last_error.as_str();
-    let reason = match error.find(HOLD_CLAUSE_RELEASE) {
-        Some(release) => {
-            let lead = error[..release].rfind(HOLD_CLAUSE_LEAD).unwrap_or(release);
-            format!(
-                "{}a run batch carrying a commit_msg held the branch at the time",
-                &error[..lead]
-            )
-        }
-        None => error.to_string(),
-    };
-    match crate::clock::stamp_millis(row.updated_at.saturating_mul(1000)) {
-        Some(at) => format!("the last attempt, at {at}, was refused: {reason}"),
-        None => format!("the last attempt was refused: {reason}"),
-    }
-}
-
-/// Whether `row`'s `landed_head` is still an ancestor of its branch's ref in
-/// the store's object repository. `None` when either cannot be read.
-fn landed_head_on_branch(row: &HeldRow) -> Option<bool> {
-    let landed = row.landed_head.as_deref()?;
-    let head = super::git_output(
-        &row.repository_path,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{}^{{commit}}", row.branch),
-        ],
-        "read the branch head",
-    )
-    .ok()?;
-    let status = std::process::Command::new("git")
-        .args(["merge-base", "--is-ancestor", landed, &head])
-        .current_dir(&row.repository_path)
-        .status()
-        .ok()?;
-    match status.code() {
-        Some(0) => Some(true),
-        Some(1) => Some(false),
-        _ => None,
-    }
 }
 
 /// A commit barrier for a PR artifact action on `branch`: drain its held
@@ -1138,10 +1001,8 @@ async fn commit_barrier(
     };
     let mut notes = Vec::new();
     // A row that landed here but never reached the remote is carried by any
-    // push of the branch, so one retry covers all of them, and the push itself
-    // settles them. It runs before the drain: a delta the drain lands now is
-    // pushed by its own rungs. Every other landing's push settles them too;
-    // this retry is for a branch nothing has landed on since.
+    // push of the branch, so one retry covers all of them. It runs before the
+    // drain: a delta the drain lands now is pushed by its own rungs.
     let unpublished: Vec<&HeldRow> = pending
         .iter()
         .filter(|row| row.status == "unpublished")
@@ -1156,6 +1017,15 @@ async fn commit_barrier(
         .await
         {
             Ok(()) => {
+                for row in &unpublished {
+                    settle_row(
+                        &orch.db.local,
+                        &row.attempt_id,
+                        "landed",
+                        row.landed_head.as_deref(),
+                    )
+                    .await;
+                }
                 notes.push(format!(
                     "✓ Published `{branch}` with {} commit(s) that had not reached the remote.",
                     unpublished.len()
@@ -1255,123 +1125,7 @@ mod tests {
             last_error: "the lock was held".into(),
             status: "held".into(),
             landed_head: None,
-            updated_at: 1_765_000_000,
         }
-    }
-
-    fn unpublished(landed: &str, error: &str) -> HeldRow {
-        HeldRow {
-            status: "unpublished".into(),
-            landed_head: Some(landed.into()),
-            last_error: error.into(),
-            ..row("delta", "feat: roles")
-        }
-    }
-
-    /// The 8356 row: its push was refused by a run batch that finished hours
-    /// ago. Rendered later, it must not claim that batch is waiting or hand
-    /// out a command to cancel it, and it says what retires it.
-    #[test]
-    fn an_unpublished_row_renders_a_settled_batch_refusal_as_history() {
-        let batch = crate::orchestrator::base_advance::InflightRunBatch {
-            job_id: "job".into(),
-            holder: Some("cairn://p/cairn/8356/1/builder/task/evaluator".into()),
-            request_id: "request".into(),
-            number: Some(11),
-            label: Some("typescript".into()),
-            parked_at_ms: 1_765_000_000_000,
-            detached_because: Some(crate::mcp::handlers::run::detached::INLINE_CAPTURE.to_string()),
-            progress: None,
-        };
-        let refusal = crate::orchestrator::BranchAdmissionRefusal::InFlightBatch {
-            branch: "feature".into(),
-            batch: batch.hold_clause(),
-        }
-        .to_string();
-        assert!(refusal.contains("cancel"), "the live refusal: {refusal}");
-
-        let barrier = PrBarrier {
-            notes: Vec::new(),
-            still_held: Ok(vec![unpublished("02ef58b7", &refusal)]),
-        };
-        let text = barrier.refuse_merge().unwrap_err();
-        for stale in [
-            "cancel",
-            "waiting",
-            "batches/11",
-            "may commit to this branch",
-        ] {
-            assert!(!text.contains(stale), "{stale:?} in: {text}");
-        }
-        assert!(
-            text.contains(
-                "`feature` was not moved and nothing was published: a run batch \
-                           carrying a commit_msg held the branch at the time"
-            ),
-            "{text}"
-        );
-        assert!(text.contains("the last attempt, at "), "{text}");
-        assert!(text.contains("action:\"publish\""), "{text}");
-        let warned = barrier.warn_if_held(String::new());
-        assert!(warned.contains(RETIRES_HELD), "{warned}");
-    }
-
-    /// A row whose landed commit a recompose rewrote off the branch does not
-    /// claim that commit is on the branch. Driven through a real repository,
-    /// since the probe is what decides.
-    #[test]
-    fn an_unpublished_row_rewritten_off_the_branch_is_not_on_the_branch_here() {
-        let repo = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                .args(args)
-                .current_dir(repo.path())
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "git {args:?}: {output:?}");
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
-        };
-        git(&["init", "-q", "-b", "feature"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "landed"]);
-        let landed = git(&["rev-parse", "HEAD"]);
-        let mut row = unpublished(&landed, "the push was rejected");
-        row.repository_path = repo.path().to_path_buf();
-        assert_eq!(landed_head_on_branch(&row), Some(true));
-        assert!(describe_held(std::slice::from_ref(&row)).contains("is on the branch here"));
-
-        // The recompose: the branch is rebuilt beside the landed commit.
-        git(&["reset", "-q", "--hard", "HEAD~1"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "recomposed"]);
-        assert_eq!(landed_head_on_branch(&row), Some(false));
-        let text = describe_held(std::slice::from_ref(&row));
-        assert!(!text.contains("is on the branch here"), "{text}");
-        assert!(text.contains("has since been rewritten"), "{text}");
-        assert!(text.contains("the push was rejected"), "{text}");
-
-        // Unreadable: the claim is withheld too.
-        let text = describe_row(&row, None);
-        assert!(!text.contains("is on the branch here"), "{text}");
-    }
-
-    /// A push settles the branch's owed rows through the branch index alone.
-    #[tokio::test]
-    async fn the_push_settle_is_keyed_by_the_branch_index() {
-        let db = crate::storage::migrated_test_db("held-settle-plan.db").await;
-        let plan = db
-            .query_all(
-                format!("EXPLAIN QUERY PLAN {SETTLE_UNPUBLISHED_SQL}"),
-                ("project", "feature", 1_i64),
-                |row| row.text(3),
-            )
-            .await
-            .unwrap()
-            .join("\n");
-        assert!(
-            plan.contains("idx_held_publications_branch") && !plan.contains("SCAN"),
-            "{plan}"
-        );
     }
 
     /// Held rows from before rows named their run, drained after a merge that

@@ -18,12 +18,9 @@ use futures_util::future::BoxFuture;
 use futures_util::FutureExt;
 use tokio::sync::{watch, Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{error::Elapsed, sleep, timeout};
-use turso::{
-    params::{IntoParams, Params},
-    Builder, Connection, Row,
-};
+use turso::{params::IntoParams, Builder, Connection, Row};
 
-use super::commit_watch::{watch_commit, CommitWatchBounds, ReturnedOn};
+use super::commit_watch::{watch_commit, CommitWatchBounds};
 use super::migration::{is_provisional_version, Migration};
 use super::plan_audit::{self, PlanAudit};
 
@@ -403,7 +400,6 @@ struct HolderShared {
     /// `query` whose [`TrackedRows`] are still alive. What tells a connection
     /// that is executing apart from one parked between statements.
     in_flight: AtomicUsize,
-    commit_pending_since: Mutex<Option<Instant>>,
     /// Set by [`TrackedConnection::exempt_from_plan_audit`] for the rest of
     /// this call.
     plan_audit_exempt: AtomicBool,
@@ -465,7 +461,6 @@ impl Holder {
                 handle: None,
             }),
             in_flight: AtomicUsize::new(0),
-            commit_pending_since: Mutex::new(None),
             plan_audit_exempt: AtomicBool::new(false),
             ad_hoc,
             maintenance,
@@ -526,10 +521,6 @@ impl Holder {
 
     fn plan_audit_exempt(&self) -> bool {
         self.0.plan_audit_exempt.load(Ordering::Relaxed)
-    }
-
-    fn is_ad_hoc(&self) -> bool {
-        self.0.ad_hoc.is_some()
     }
 
     fn start_statement(&self) -> InFlight {
@@ -766,7 +757,8 @@ pub struct LocalDb {
     /// or running TRUNCATE.
     checkpoint_lock: AsyncMutex<()>,
     /// Set only on the process's live database, by
-    /// [`Self::observe_checkpoints`]. Clones and test handles leave it unset and never write a lifecycle line.
+    /// [`Self::observe_checkpoints`]. Clones, team replicas and test handles
+    /// leave it unset and never write a lifecycle line.
     checkpoint_observer: OnceLock<CheckpointObserver>,
     /// Read transactions opened over this handle's life. Lets a test assert
     /// that an operation's transaction count is a constant rather than a
@@ -786,10 +778,11 @@ pub struct LocalDb {
     #[cfg(test)]
     connections_created: AtomicUsize,
     /// Every connection this handle opens runs `PRAGMA synchronous = OFF`, so
-    /// commits and checkpoints skip `fsync`. Set only by [`Self::open_scratch`]
-    /// (and the test opens built on it), for throwaway databases whose
+    /// commits and checkpoints skip `fsync`. Set only by
+    /// [`Self::open_unsynced_for_test`], for throwaway test databases whose
     /// durability across a power loss is meaningless; on a write-saturated
     /// disk-backed temp dir those fsyncs dominated database-backed tests.
+    #[cfg(any(test, feature = "test-utils"))]
     synchronous_off: bool,
     /// [`READ_STATEMENT_BOUND`] outside tests, which shorten it.
     read_bound: Duration,
@@ -844,25 +837,15 @@ impl LocalDb {
         Self::open_local(path, RetryConfig::default(), Some(lineage)).await
     }
 
-    /// Open a scratch database whose connections never `fsync`: one its caller
-    /// creates in a temporary directory and removes before returning, so no
-    /// state in it can outlive a power loss that would need the sync. Every
-    /// database that outlives the call opens with [`open`](Self::open) and keeps
-    /// the engine's default `synchronous = FULL`.
-    pub(crate) async fn open_scratch(path: impl AsRef<Path>) -> DbResult<Self> {
+    /// Open a throwaway test database whose connections never `fsync`.
+    ///
+    /// Production opens keep the engine's default `synchronous = FULL`; only the
+    /// migrated-test-database fixture and its template build come through here.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(super) async fn open_unsynced_for_test(path: impl AsRef<Path>) -> DbResult<Self> {
         let mut db = Self::unconfigured(path, RetryConfig::default()).await?;
         db.synchronous_off = true;
         db.finish_open(None).await
-    }
-
-    /// Open a throwaway test database whose connections never `fsync`, as
-    /// [`open_scratch`](Self::open_scratch) does. A test that needs a bare or
-    /// partly migrated database opens it here; one that needs the full private
-    /// chain takes [`open_migrated_for_test`](Self::open_migrated_for_test)'s
-    /// template copy instead.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn open_unsynced_for_test(path: impl AsRef<Path>) -> DbResult<Self> {
-        Self::open_scratch(path).await
     }
 
     async fn open_local(
@@ -901,6 +884,7 @@ impl LocalDb {
             write_transaction_count: AtomicUsize::new(0),
             #[cfg(test)]
             connections_created: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-utils"))]
             synchronous_off: false,
             read_bound: READ_STATEMENT_BOUND,
             #[cfg(any(test, feature = "test-utils"))]
@@ -998,7 +982,7 @@ impl LocalDb {
     }
 
     /// Whether any history has been evicted. Loaded at initialization, never
-    /// queried by readers. False for a database with no history catalog.
+    /// queried by readers. False includes storeless team replicas.
     pub fn has_evicted_history(&self) -> bool {
         self.history_evicted.load(Ordering::Acquire)
     }
@@ -1018,8 +1002,7 @@ impl LocalDb {
 
     /// Initialization only. A fresh database acquires its capability after
     /// migrations; an existing private database loads its eviction fact once at
-    /// open. The capability is read from the schema (whether `history_tier`
-    /// exists), not inferred from whether a content store is installed.
+    /// open. Content-store availability cannot identify a storeless team schema.
     pub(crate) async fn initialize_history_capability(&self) -> DbResult<()> {
         if self.has_history_catalog() {
             return Ok(());
@@ -1129,7 +1112,6 @@ impl LocalDb {
         self.gate
             .write_slots
             .forget_permits(MAX_IN_FLIGHT_POOLED_WRITES - ceiling);
-        self.gate.write_ceiling.store(ceiling, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -1173,99 +1155,6 @@ impl LocalDb {
     /// Pooled writes waiting for a slot right now.
     pub fn pooled_writes_waiting(&self) -> usize {
         self.gate.lock().waiting.len()
-    }
-
-    /// The write path as it stands: the oldest pooled write holding a
-    /// connection, how many hold one and how many wait for a slot, and the
-    /// logical log's size. [`WritePathSnapshot::stuck`] is the one judgement
-    /// of whether it is stuck.
-    ///
-    /// Only looks, like the slow-commit neighbourhood: it takes the gate's
-    /// lock briefly, never awaits and never opens a connection, so it answers
-    /// while every write slot is taken. It leaves the gate watch's
-    /// once-per-holder bookkeeping alone, which [`Self::overdue_holders`] and
-    /// [`Self::overdue_write_waiters`] both advance.
-    pub fn write_path(&self) -> WritePathSnapshot {
-        self.write_path_at(Instant::now())
-    }
-
-    /// Inject the observation clock without changing holder or waiter state.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn write_path_at_for_test(&self, now: Instant) -> WritePathSnapshot {
-        self.write_path_at(now)
-    }
-
-    fn write_path_at(&self, now: Instant) -> WritePathSnapshot {
-        let (
-            oldest_pooled_write,
-            pooled_writes_held,
-            pooled_writes_waiting,
-            oldest_waiter_age,
-            pooled_write_ages_ms,
-            folds_blocked_since_oldest,
-        ) = {
-            let state = self.gate.lock();
-            let mut held = 0;
-            let mut oldest: Option<&LiveConnection> = None;
-            let mut ages_ms = Vec::new();
-            for live in state
-                .live
-                .values()
-                .filter(|live| live.kind == HolderKind::PooledWrite)
-            {
-                held += 1;
-                ages_ms.push(now.saturating_duration_since(live.since).as_millis() as u64);
-                if oldest.is_none_or(|current| live.since < current.since) {
-                    oldest = Some(live);
-                }
-            }
-            ages_ms.sort_unstable_by(|a, b| b.cmp(a));
-            let oldest_since = oldest.map(|live| live.since);
-            let oldest = oldest.map(|live| HeldPooledWrite {
-                caller: live.caller,
-                statement: live.holder.statement(),
-                age: now.saturating_duration_since(live.since),
-                in_watched_commit: live
-                    .holder
-                    .0
-                    .commit_pending_since
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .is_some(),
-            });
-            let oldest_waiter_age = state
-                .waiting
-                .values()
-                .map(|waiter| now.saturating_duration_since(waiter.since))
-                .max();
-            // While the oldest holder stays live, no pass that closed the gate
-            // after it took its connection could drain: each is one it blocked.
-            let folds_blocked = oldest_since.map_or(0, |since| {
-                state
-                    .blocked_folds
-                    .iter()
-                    .filter(|closed_at| **closed_at >= since)
-                    .count()
-            });
-            (
-                oldest,
-                held,
-                state.waiting.len(),
-                oldest_waiter_age,
-                ages_ms,
-                folds_blocked,
-            )
-        };
-        WritePathSnapshot {
-            oldest_pooled_write,
-            pooled_write_ages_ms,
-            folds_blocked_since_oldest,
-            pooled_writes_held,
-            pooled_writes_waiting,
-            oldest_waiter_age,
-            slots: self.gate.write_ceiling.load(Ordering::Relaxed),
-            logical_log_bytes: self.logical_log_bytes(),
-        }
     }
 
     /// Every connection held longer than `threshold`, each reported once and
@@ -1439,6 +1328,7 @@ impl LocalDb {
             .await?;
         // Per connection in the engine: the sync mode a commit or checkpoint
         // honours is the one on the connection that runs it.
+        #[cfg(any(test, feature = "test-utils"))]
         if self.synchronous_off {
             conn.execute("PRAGMA synchronous = OFF", ()).await?;
         }
@@ -1674,39 +1564,26 @@ impl LocalDb {
         f: impl for<'a> FnOnce(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send + 's,
     ) -> DbCall<'s, T> {
         DbCall::new(holder.clone(), move || async move {
-            let mut body = TxOnce::new(f);
-            self.read_transaction(caller, &holder, &mut body).await?;
-            produced(body.value)
+            #[cfg(any(test, feature = "test-utils"))]
+            self.read_transaction_count.fetch_add(1, Ordering::Relaxed);
+            let started = Instant::now();
+            let outcome = timeout(self.parked_read_limit(&holder), async {
+                let conn = self
+                    .checkout(caller, HolderKind::PooledRead, &holder)
+                    .await?;
+                let attempt = run_read_tx(&conn, self.concurrent_begin(), f).await;
+                // An interrupted connection is retired even when its ROLLBACK
+                // succeeded: what it was doing when the engine stopped it is
+                // not something the next caller should inherit.
+                let interrupted = attempt.result.as_ref().is_err_and(DbError::is_interrupt);
+                if attempt.reusable && !interrupted {
+                    self.release(conn);
+                }
+                attempt.result
+            })
+            .await;
+            self.bounded_read_result(caller, &holder, started, outcome)
         })
-    }
-
-    /// The engine behind [`Self::read`] and [`Self::read_ad_hoc`]: compiled
-    /// once, here, against a [`TxBody`].
-    async fn read_transaction(
-        &self,
-        caller: Caller,
-        holder: &Holder,
-        body: &mut dyn TxBody,
-    ) -> DbResult<()> {
-        #[cfg(any(test, feature = "test-utils"))]
-        self.read_transaction_count.fetch_add(1, Ordering::Relaxed);
-        let started = Instant::now();
-        let outcome = timeout(self.parked_read_limit(holder), async {
-            let conn = self
-                .checkout(caller, HolderKind::PooledRead, holder)
-                .await?;
-            let attempt = run_read_tx(&conn, self.concurrent_begin(), body).await;
-            // An interrupted connection is retired even when its ROLLBACK
-            // succeeded: what it was doing when the engine stopped it is
-            // not something the next caller should inherit.
-            let interrupted = attempt.result.as_ref().is_err_and(DbError::is_interrupt);
-            if attempt.reusable && !interrupted {
-                self.release(conn);
-            }
-            attempt.result
-        })
-        .await;
-        self.bounded_read_result(caller, holder, started, outcome)
     }
 
     #[track_caller]
@@ -1714,7 +1591,14 @@ impl LocalDb {
         &'s self,
         f: impl for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send + 's,
     ) -> DbCall<'s, T> {
-        self.pooled_write(Location::caller(), WriteMode::Concurrent, f)
+        let caller = Location::caller();
+        let holder = Holder::new(caller, None);
+        DbCall::new(holder.clone(), move || async move {
+            #[cfg(any(test, feature = "test-utils"))]
+            self.write_transaction_count.fetch_add(1, Ordering::Relaxed);
+            self.transaction_with_begin(caller, &holder, self.concurrent_begin(), f)
+                .await
+        })
     }
 
     /// Run `f` in one transaction that holds the database's single exclusive
@@ -1735,43 +1619,12 @@ impl LocalDb {
         &'s self,
         f: impl for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send + 's,
     ) -> DbCall<'s, T> {
-        self.pooled_write(Location::caller(), WriteMode::Exclusive, f)
-    }
-
-    fn pooled_write<'s, T: Send + 's>(
-        &'s self,
-        caller: Caller,
-        mode: WriteMode,
-        f: impl for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send + 's,
-    ) -> DbCall<'s, T> {
+        let caller = Location::caller();
         let holder = Holder::new(caller, None);
         DbCall::new(holder.clone(), move || async move {
-            let mut body = TxValue::new(f);
-            self.write_transaction(caller, &holder, mode, &mut body)
-                .await?;
-            produced(body.value)
+            self.transaction_with_begin(caller, &holder, "BEGIN IMMEDIATE", f)
+                .await
         })
-    }
-
-    /// The engine behind every retrying write: [`Self::write`],
-    /// [`Self::exclusive`], [`Self::execute`] and [`Self::execute_script`].
-    async fn write_transaction(
-        &self,
-        caller: Caller,
-        holder: &Holder,
-        mode: WriteMode,
-        body: &mut dyn TxBody,
-    ) -> DbResult<()> {
-        let begin_sql = match mode {
-            WriteMode::Concurrent => {
-                #[cfg(any(test, feature = "test-utils"))]
-                self.write_transaction_count.fetch_add(1, Ordering::Relaxed);
-                self.concurrent_begin()
-            }
-            WriteMode::Exclusive => "BEGIN IMMEDIATE",
-        };
-        self.transaction_with_begin(caller, holder, begin_sql, body)
-            .await
     }
 
     /// Runs one SELECT and collects every mapped row.
@@ -1798,22 +1651,40 @@ impl LocalDb {
     {
         let caller = Location::caller();
         let sql = sql.into();
-        let params = params.into_params();
         let holder = Holder::new(caller, Some(&sql));
         DbCall::new(holder.clone(), move || async move {
-            let mut out = Vec::new();
-            {
-                let out = &mut out;
-                // `move`, so the callback owns `map` rather than holding a
-                // borrow of it across an await, which would demand `F: Sync`.
-                let mut on_row = move |row: &Row| -> DbResult<()> {
-                    out.push(map(row)?);
-                    Ok(())
-                };
-                self.select(caller, &holder, &sql, params, RowsWanted::All, &mut on_row)
+            let started = Instant::now();
+            let outcome = timeout(self.parked_read_limit(&holder), async {
+                let conn = self
+                    .checkout(caller, HolderKind::PooledRead, &holder)
                     .await?;
-            }
-            Ok(out)
+                // `move`, so the body owns `map` rather than holding a borrow
+                // of it across an await, which would demand `F: Sync`.
+                let (conn_ref, sql) = (&conn, &sql);
+                let result: DbResult<Vec<T>> = async move {
+                    if let Some(audit) = conn_ref.plan_audit(caller, sql) {
+                        audit.await;
+                    }
+                    #[cfg(any(test, feature = "test-utils"))]
+                    self.gate.count_read_statement();
+                    let mut rows = conn_ref.conn.query(sql, params).await?;
+                    let mut out = Vec::new();
+                    while let Some(row) = rows.next().await? {
+                        out.push(map(&row)?);
+                    }
+                    Ok(out)
+                }
+                .await;
+                // Returned only on success: a query abandoned part-way through
+                // its rows leaves a statement whose state this layer has no way
+                // to assert on.
+                if result.is_ok() {
+                    self.release(conn);
+                }
+                result
+            })
+            .await;
+            self.bounded_read_result(caller, &holder, started, outcome)
         })
     }
 
@@ -1834,13 +1705,7 @@ impl LocalDb {
         F: Fn(&Row) -> DbResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.select_first(
-            Location::caller(),
-            sql.into(),
-            params.into_params(),
-            map,
-            Ok,
-        )
+        self.select_first(Location::caller(), sql.into(), params, map, Ok)
     }
 
     /// The one SELECT behind [`Self::query_opt`] and the helpers built on it:
@@ -1852,7 +1717,7 @@ impl LocalDb {
         &self,
         caller: Caller,
         sql: String,
-        params: turso::Result<Params>,
+        params: impl IntoParams + Send + 'static,
         map: F,
         finish: fn(Option<T>) -> DbResult<U>,
     ) -> DbCall<'_, U>
@@ -1863,80 +1728,32 @@ impl LocalDb {
     {
         let holder = Holder::new(caller, Some(&sql));
         DbCall::new(holder.clone(), move || async move {
-            let mut first = None;
-            {
-                let first = &mut first;
+            let started = Instant::now();
+            let outcome = timeout(self.parked_read_limit(&holder), async {
+                let conn = self
+                    .checkout(caller, HolderKind::PooledRead, &holder)
+                    .await?;
                 // `move` for the same reason as in `query_all`.
-                let mut on_row = move |row: &Row| -> DbResult<()> {
-                    *first = Some(map(row)?);
-                    Ok(())
-                };
-                self.select(
-                    caller,
-                    &holder,
-                    &sql,
-                    params,
-                    RowsWanted::First,
-                    &mut on_row,
-                )
-                .await?;
-            }
-            finish(first)
-        })
-    }
-
-    /// The engine behind every single-SELECT helper, compiled once here: run
-    /// `sql` on a pooled connection under the read bound and hand each row
-    /// wanted to `on_row`.
-    async fn select(
-        &self,
-        caller: Caller,
-        holder: &Holder,
-        sql: &str,
-        params: turso::Result<Params>,
-        wanted: RowsWanted,
-        on_row: &mut (dyn FnMut(&Row) -> DbResult<()> + Send),
-    ) -> DbResult<()> {
-        let started = Instant::now();
-        let outcome = timeout(self.parked_read_limit(holder), async {
-            let conn = self
-                .checkout(caller, HolderKind::PooledRead, holder)
-                .await?;
-            let result: DbResult<()> = async {
-                if let Some(audit) = conn.plan_audit(caller, sql) {
-                    audit.await;
-                }
-                #[cfg(any(test, feature = "test-utils"))]
-                self.gate.count_read_statement();
-                let watch = may_commit(sql);
-                let mut rows = query_with(&conn.conn, sql, params).await?;
-                loop {
-                    let next = if watch {
-                        watched_commit(rows.next(), &conn.slot).await?
-                    } else {
-                        rows.next().await?
-                    };
-                    let Some(row) = next else {
-                        break;
-                    };
-                    on_row(&row)?;
-                    if wanted == RowsWanted::First {
-                        break;
+                let (conn_ref, sql) = (&conn, &sql);
+                let result: DbResult<Option<T>> = async move {
+                    if let Some(audit) = conn_ref.plan_audit(caller, sql) {
+                        audit.await;
                     }
+                    #[cfg(any(test, feature = "test-utils"))]
+                    self.gate.count_read_statement();
+                    let mut rows = conn_ref.conn.query(sql, params).await?;
+                    rows.next().await?.map(|row| map(&row)).transpose()
                 }
-                Ok(())
-            }
+                .await;
+                if result.is_ok() {
+                    self.release(conn);
+                }
+                result
+            })
             .await;
-            // Returned only on success: a query abandoned part-way through
-            // its rows leaves a statement whose state this layer has no way
-            // to assert on.
-            if result.is_ok() {
-                self.release(conn);
-            }
-            result
+            self.bounded_read_result(caller, &holder, started, outcome)
+                .and_then(finish)
         })
-        .await;
-        self.bounded_read_result(caller, holder, started, outcome)
     }
 
     /// Runs one SELECT and returns the first column of the
@@ -1952,19 +1769,9 @@ impl LocalDb {
         sql: impl Into<String>,
         params: impl IntoParams + Send + 'static,
     ) -> DbCall<'_, Option<String>> {
-        self.query_opt_text_at(Location::caller(), sql.into(), params.into_params())
-    }
-
-    #[inline(never)]
-    fn query_opt_text_at(
-        &self,
-        caller: Caller,
-        sql: String,
-        params: turso::Result<Params>,
-    ) -> DbCall<'_, Option<String>> {
         self.select_first(
-            caller,
-            sql,
+            Location::caller(),
+            sql.into(),
             params,
             |row| row.opt_text(0),
             |value| Ok(value.flatten()),
@@ -1984,19 +1791,9 @@ impl LocalDb {
         sql: impl Into<String>,
         params: impl IntoParams + Send + 'static,
     ) -> DbCall<'_, Option<i64>> {
-        self.query_opt_i64_at(Location::caller(), sql.into(), params.into_params())
-    }
-
-    #[inline(never)]
-    fn query_opt_i64_at(
-        &self,
-        caller: Caller,
-        sql: String,
-        params: turso::Result<Params>,
-    ) -> DbCall<'_, Option<i64>> {
         self.select_first(
-            caller,
-            sql,
+            Location::caller(),
+            sql.into(),
             params,
             |row| row.opt_i64(0),
             |value| Ok(value.flatten()),
@@ -2016,17 +1813,13 @@ impl LocalDb {
         sql: impl Into<String>,
         params: impl IntoParams + Send + 'static,
     ) -> DbCall<'_, Option<String>> {
-        self.query_text_at(Location::caller(), sql.into(), params.into_params())
-    }
-
-    #[inline(never)]
-    fn query_text_at(
-        &self,
-        caller: Caller,
-        sql: String,
-        params: turso::Result<Params>,
-    ) -> DbCall<'_, Option<String>> {
-        self.select_first(caller, sql, params, |row| row.text(0), Ok)
+        self.select_first(
+            Location::caller(),
+            sql.into(),
+            params,
+            |row| row.text(0),
+            Ok,
+        )
     }
 
     /// Runs one SELECT and requires one row.
@@ -2047,13 +1840,9 @@ impl LocalDb {
         F: Fn(&Row) -> DbResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.select_first(
-            Location::caller(),
-            sql.into(),
-            params.into_params(),
-            map,
-            |row| row.ok_or_else(|| DbError::Row("query_one returned no rows".to_string())),
-        )
+        self.select_first(Location::caller(), sql.into(), params, map, |row| {
+            row.ok_or_else(|| DbError::Row("query_one returned no rows".to_string()))
+        })
     }
 
     /// Runs one statement through the retrying write transaction path.
@@ -2064,21 +1853,15 @@ impl LocalDb {
     /// statement, committing the transaction, or exhausting retry attempts.
     #[track_caller]
     pub fn execute(&self, sql: impl Into<String>, params: impl IntoParams) -> DbCall<'_, u64> {
-        self.execute_at(Location::caller(), sql.into(), params.into_params())
-    }
-
-    #[inline(never)]
-    fn execute_at(
-        &self,
-        caller: Caller,
-        sql: String,
-        params: turso::Result<Params>,
-    ) -> DbCall<'_, u64> {
+        let caller = Location::caller();
+        let sql = sql.into();
         let holder = Holder::new(caller, Some(&sql));
+        let params = params.into_params();
         DbCall::new(holder.clone(), move || async move {
             let params = params?;
-            let watch = may_commit(&sql);
-            let mut body = TxValue::new(move |conn: &TrackedConnection| {
+            #[cfg(any(test, feature = "test-utils"))]
+            self.write_transaction_count.fetch_add(1, Ordering::Relaxed);
+            self.transaction_with_begin(caller, &holder, self.concurrent_begin(), move |conn| {
                 let sql = sql.clone();
                 let params = params.clone();
                 Box::pin(async move {
@@ -2090,18 +1873,10 @@ impl LocalDb {
                         .gate
                         .statement_count
                         .fetch_add(1, Ordering::Relaxed);
-                    let running = conn.conn.execute(&sql, params);
-                    let changed = if watch {
-                        watched_commit(running, &conn.slot).await?
-                    } else {
-                        running.await?
-                    };
-                    Ok(changed)
+                    Ok(conn.conn.execute(&sql, params).await?)
                 })
-            });
-            self.write_transaction(caller, &holder, WriteMode::Concurrent, &mut body)
-                .await?;
-            produced(body.value)
+            })
+            .await
         })
     }
 
@@ -2114,15 +1889,14 @@ impl LocalDb {
     /// script, committing the transaction, or exhausting retry attempts.
     #[track_caller]
     pub fn execute_script(&self, sql: impl Into<String>) -> DbCall<'_, ()> {
-        self.execute_script_at(Location::caller(), sql.into())
-    }
-
-    #[inline(never)]
-    fn execute_script_at(&self, caller: Caller, sql: String) -> DbCall<'_, ()> {
+        let caller = Location::caller();
+        let sql = sql.into();
         let holder = Holder::new(caller, Some(&sql));
         DbCall::new(holder.clone(), move || async move {
+            #[cfg(any(test, feature = "test-utils"))]
+            self.write_transaction_count.fetch_add(1, Ordering::Relaxed);
             let schema_change = plan_audit::is_schema_change(&sql);
-            let mut body = TxValue::new(move |conn: &TrackedConnection| {
+            self.transaction_with_begin(caller, &holder, self.concurrent_begin(), move |conn| {
                 let sql = sql.clone();
                 Box::pin(async move {
                     #[cfg(any(test, feature = "test-utils"))]
@@ -2130,12 +1904,11 @@ impl LocalDb {
                         .gate
                         .statement_count
                         .fetch_add(1, Ordering::Relaxed);
-                    watched_commit(conn.conn.execute_batch(&sql), &conn.slot).await?;
+                    conn.conn.execute_batch(&sql).await?;
                     Ok(())
                 })
-            });
-            self.write_transaction(caller, &holder, WriteMode::Concurrent, &mut body)
-                .await?;
+            })
+            .await?;
             if schema_change {
                 self.gate.plan_audit.schema_changed();
             }
@@ -2143,13 +1916,13 @@ impl LocalDb {
         })
     }
 
-    async fn transaction_with_begin(
+    async fn transaction_with_begin<T>(
         &self,
         caller: Caller,
         holder: &Holder,
         begin_sql: &str,
-        body: &mut dyn TxBody,
-    ) -> DbResult<()> {
+        mut f: impl for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>>,
+    ) -> DbResult<T> {
         let started_at = Instant::now();
         let mut backoff = self.retry.initial_backoff;
         let mut last_retryable = None;
@@ -2160,7 +1933,7 @@ impl LocalDb {
                 .checkout(caller, HolderKind::PooledWrite, holder)
                 .await?;
             let outcome = INSIDE_POOLED_WRITE
-                .scope((), run_tx(&conn, begin_sql, &mut *body))
+                .scope((), run_tx(&conn, begin_sql, &mut f))
                 .await;
             // Released between attempts as well as after the last one, so a
             // contended write that retries several times still reuses one warm
@@ -2169,7 +1942,7 @@ impl LocalDb {
                 self.release(conn);
             }
             match outcome.result {
-                Ok(()) => {
+                Ok(value) => {
                     emit_transaction_contention(
                         attempt,
                         backoff_slept,
@@ -2177,7 +1950,7 @@ impl LocalDb {
                         begin_sql,
                     );
                     self.record_mutation();
-                    return Ok(());
+                    return Ok(value);
                 }
                 Err(error) if error.is_retryable() && attempt < self.retry.max_attempts => {
                     last_retryable = Some(error);
@@ -2223,7 +1996,7 @@ impl LocalDb {
                 .await?;
             #[cfg(any(test, feature = "test-utils"))]
             self.gate.statement_count.fetch_add(1, Ordering::Relaxed);
-            let result = watched_commit(conn.conn.execute_batch(sql), &conn.slot).await;
+            let result = conn.conn.execute_batch(sql).await;
             if result.is_ok() {
                 self.release(conn);
                 self.record_mutation();
@@ -2249,7 +2022,7 @@ impl LocalDb {
             if let Some(audit) = conn.plan_audit(caller, sql) {
                 audit.await;
             }
-            let result = consume_on_tracked(&conn, sql).await;
+            let result = consume_on(&conn.conn, sql).await;
             if result.is_ok() {
                 self.release(conn);
             }
@@ -2258,7 +2031,8 @@ impl LocalDb {
     }
 
     /// Size in bytes of this database's logical log (`-log`) sidecar, or zero
-    /// when it has none (an in-memory database).
+    /// when it has none (an in-memory database, or a synced replica, which does
+    /// not journal through MVCC).
     ///
     /// This is the quantity a checkpoint folds back into the main database, and
     /// therefore the one number that says whether checkpointing is keeping up.
@@ -2268,12 +2042,6 @@ impl LocalDb {
         std::fs::metadata(logical_log_path(&self.path))
             .map(|meta| meta.len())
             .unwrap_or(0)
-    }
-
-    /// Where this database's logical log sidecar lives (`storage::log_census`
-    /// decodes it).
-    pub fn logical_log_path(&self) -> PathBuf {
-        logical_log_path(&self.path)
     }
 
     /// Whether a TRUNCATE attempt is still running in the engine, past the
@@ -2289,7 +2057,7 @@ impl LocalDb {
     /// its own (see [`CheckpointObserver`] for the protocol). Idempotent.
     ///
     /// Only the process's live database is observed; its owner calls this once
-    /// at open, before any pass can run. A clone or test handle stays unobserved,
+    /// at open, before any pass can run. A clone or replica stays unobserved,
     /// so its folds never read as the live database's.
     ///
     /// The heartbeat samples the shared active pass rather than any one
@@ -2564,7 +2332,6 @@ impl LocalDb {
         conn.busy_timeout(CHECKPOINT_BUSY_TIMEOUT)?;
         let mut conn = Some(conn);
 
-        let closed_at = Instant::now();
         let (hold, drain) = self.gate.close(drain_budget).await;
         let attempts_started = Instant::now();
         let slow_at = attempts_started + bounds.slow_after;
@@ -2635,9 +2402,6 @@ impl LocalDb {
         } else {
             None
         };
-        if error.is_some() && !drain.drained && maintenance_read.is_none() {
-            self.gate.lock().note_blocked_fold(closed_at);
-        }
         let report = CheckpointReport {
             attempts,
             error,
@@ -2737,9 +2501,6 @@ pub(super) struct ConnectionGate {
     /// waiters in arrival order, so a slot that frees goes to the writer that
     /// has waited longest.
     write_slots: Arc<Semaphore>,
-    /// How many permits `write_slots` was built with, less any a test
-    /// withheld: the semaphore says only how many are free.
-    write_ceiling: AtomicUsize,
 }
 
 #[derive(Debug, Default)]
@@ -2750,22 +2511,6 @@ struct GateState {
     /// Pooled writes waiting for a slot, keyed from the same id space as
     /// `live`. Never counted by a drain: none of them holds a connection.
     waiting: HashMap<u64, WriteWaiter>,
-    /// When each of the most recent checkpoint passes that closed the gate,
-    /// could not drain it, and failed closed it: the folds something blocked.
-    blocked_folds: std::collections::VecDeque<Instant>,
-}
-
-/// How many blocked folds the gate remembers. A blocking holder backs the
-/// failing passes off to one every five minutes, so this spans hours.
-const BLOCKED_FOLDS_KEPT: usize = 64;
-
-impl GateState {
-    fn note_blocked_fold(&mut self, closed_at: Instant) {
-        if self.blocked_folds.len() == BLOCKED_FOLDS_KEPT {
-            self.blocked_folds.pop_front();
-        }
-        self.blocked_folds.push_back(closed_at);
-    }
 }
 
 #[derive(Debug)]
@@ -2781,248 +2526,6 @@ struct WriteWaiter {
 pub struct OverdueWriteWaiter {
     pub caller: Caller,
     pub age: Duration,
-}
-
-/// How long the oldest pooled write may hold its connection before the write
-/// path counts as stuck.
-///
-/// Over the seven days of runner logs from 12-02 to 12-09, no pooled write
-/// outside the two wedges of 12-08 was held this long (four pooled *reads*
-/// were, and reads do not count), while 16 were inside them (cairn/8702).
-pub const WRITE_HELD_STUCK: Duration = Duration::from_secs(60);
-
-/// How long the oldest pooled write may wait for a slot under
-/// [`MAX_IN_FLIGHT_POOLED_WRITES`] before the write path counts as stuck.
-///
-/// In the same seven days the ceiling was reached outside the wedges only on
-/// 12-05, by 39 slow commits each pending under two seconds; no waiter outside
-/// the wedges waited a minute (cairn/8702). Merely having waiters is ordinary
-/// load, so the bound is on the oldest wait, not on the count.
-pub const SLOT_WAIT_STUCK: Duration = Duration::from_secs(30);
-
-/// How long the oldest pooled write must have held its connection, with the
-/// slots full or writers waiting, before the write path counts as wedged:
-/// stuck past the point where the runner restarts itself (cairn/8705).
-///
-/// Any bound up to about 255 s fires in the second wedge of 12-08 at the
-/// moment its slots filled, and no pooled write outside the two wedges of
-/// 12-08 was held even [`WRITE_HELD_STUCK`] in the week around them. It must
-/// sit above [`PASS_WINDOW`], the longest a checkpoint pass can keep the gate
-/// shut, which the assertion below pins.
-pub const WRITE_PATH_WEDGED: Duration = Duration::from_secs(180);
-
-/// How many checkpoint folds an old holder must have blocked for
-/// [`WritePathSnapshot::wedged`]'s second clause: a wedge whose root holds one
-/// slot forever, with free slots and nobody waiting, grows the logical log
-/// without bound and nobody notices (cairn/8704 removed the coupling that made
-/// the other writers queue in both wedges of 12-08).
-///
-/// From the runner logs of 12-02 to 12-09 (cairn/8705): both wedges had
-/// blocked exactly 3 passes when their holder reached [`WRITE_PATH_WEDGED`].
-/// Outside them the longest run of passes that could not quiesce was 3, each
-/// against a different holder, and no holder in any of them was older than
-/// 119 s, so the holder bound alone made no false positive that week. The
-/// count's job is to prove folds are blocked, not to discriminate.
-pub const WEDGED_FOLDS_BLOCKED: usize = 3;
-
-/// The longest one checkpoint pass can keep the connection gate shut: the
-/// production drain ceiling plus [`CHECKPOINT_WEDGE_BACKSTOP`], which covers
-/// every attempt, the gaps between them, and an attempt the engine never
-/// returns from. Derived from both symbols so neither can drift from it.
-pub const PASS_WINDOW: Duration = Duration::from_millis(
-    DrainBudget::PRODUCTION.ceiling.as_millis() as u64
-        + CHECKPOINT_WEDGE_BACKSTOP.as_millis() as u64,
-);
-
-/// A fold cannot age a pooled-write holder: its gate holds back only new
-/// connections, and the drain waits on connections already taken without
-/// blocking them. So the holder clause of [`WritePathSnapshot::wedged`] is
-/// never met by a fold alone. The bound still sits above a whole pass so that
-/// a holder admitted just before a gate closed, and slow for its own reasons,
-/// is not judged by a window a fold set.
-///
-/// Back-to-back passes do not change this. Passes serialise on the database's
-/// checkpoint lock and the periodic loop sleeps at least thirty seconds after
-/// each, but a retention, archival or backfill fold queued on that lock can
-/// close the gate again before a writer parked at the first gate is polled
-/// onto a connection: nothing orders the reopened gate's wakeups ahead of the
-/// next pass. Such a writer holds a write slot and no connection, so two
-/// passes can make waiters, never an old holder.
-const _: () = assert!(
-    PASS_WINDOW.as_millis() < WRITE_PATH_WEDGED.as_millis(),
-    "a checkpoint pass must end well inside the wedge bound"
-);
-
-/// What [`LocalDb::write_path`] saw: who holds the oldest pooled write, how
-/// full the write slots are, and how big the logical log is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WritePathSnapshot {
-    /// The pooled write holding a connection longest, if any does.
-    pub oldest_pooled_write: Option<HeldPooledWrite>,
-    /// Every held pooled write's age in milliseconds, oldest first: the data
-    /// for whether a count of old holders could name a wedge sooner than the
-    /// slots filling does (cairn/8779). At most the ceiling plus any nested
-    /// writes.
-    pub pooled_write_ages_ms: Vec<u64>,
-    /// Checkpoint passes that closed the gate after the oldest pooled write
-    /// took its connection and failed without draining it. While that holder
-    /// is live none of them could drain, so this counts the folds it blocked.
-    pub folds_blocked_since_oldest: usize,
-    /// Pooled writes holding a connection, nested writes (which take no slot)
-    /// included.
-    pub pooled_writes_held: usize,
-    /// Pooled writes waiting for a slot.
-    pub pooled_writes_waiting: usize,
-    /// How long the longest-waiting of those has waited.
-    pub oldest_waiter_age: Option<Duration>,
-    /// The pooled-write ceiling, [`MAX_IN_FLIGHT_POOLED_WRITES`] outside tests.
-    pub slots: usize,
-    pub logical_log_bytes: u64,
-}
-
-/// The oldest pooled write in a [`WritePathSnapshot`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HeldPooledWrite {
-    /// The source line that asked for the write.
-    pub caller: Caller,
-    /// The statement it last issued, as the gate watch names it.
-    pub statement: Arc<str>,
-    pub age: Duration,
-    /// Whether the holder is currently awaiting an engine commit or row step.
-    pub in_watched_commit: bool,
-}
-
-/// Which clause made [`WritePathSnapshot::wedged`] hold, beside the old
-/// holder it always needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WedgeClause {
-    /// Every write slot is taken.
-    SlotsFull,
-    /// Writers wait for a slot.
-    Waiters,
-    /// The holder has blocked [`WEDGED_FOLDS_BLOCKED`] checkpoint folds.
-    FoldsBlocked,
-}
-
-impl WedgeClause {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::SlotsFull => "slots_full",
-            Self::Waiters => "waiters",
-            Self::FoldsBlocked => "folds_blocked",
-        }
-    }
-}
-
-/// Why [`WritePathSnapshot::stuck`] judged the write path stuck.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StuckReason {
-    /// The oldest pooled write has held its connection [`WRITE_HELD_STUCK`].
-    HeldTooLong,
-    /// The oldest slot waiter has waited [`SLOT_WAIT_STUCK`].
-    SlotWaitTooLong,
-}
-
-impl std::fmt::Display for StuckReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::HeldTooLong => write!(
-                f,
-                "a pooled write held its connection {} s or more",
-                WRITE_HELD_STUCK.as_secs()
-            ),
-            Self::SlotWaitTooLong => write!(
-                f,
-                "a pooled write waited {} s or more for a slot",
-                SLOT_WAIT_STUCK.as_secs()
-            ),
-        }
-    }
-}
-
-impl WritePathSnapshot {
-    /// The operator-facing cause shared by health, events and executor state.
-    pub fn stuck_reason_sentence(&self) -> Option<String> {
-        self.stuck()
-            .map(|_| format!("database writes stuck: {}", self.describe()))
-    }
-
-    /// Whether the write path is stuck, and by which bound. The one
-    /// definition: everything that reports a stuck write path asks this.
-    pub fn stuck(&self) -> Option<StuckReason> {
-        if self
-            .oldest_pooled_write
-            .as_ref()
-            .is_some_and(|write| write.age >= WRITE_HELD_STUCK)
-        {
-            return Some(StuckReason::HeldTooLong);
-        }
-        if self
-            .oldest_waiter_age
-            .is_some_and(|age| age >= SLOT_WAIT_STUCK)
-        {
-            return Some(StuckReason::SlotWaitTooLong);
-        }
-        None
-    }
-
-    /// Whether the write path is wedged past where waiting can help: the
-    /// oldest pooled write has held its connection [`WRITE_PATH_WEDGED`], AND
-    /// it is costing the rest of the process something. Either the write
-    /// slots are all taken or writers wait for one, or it has blocked
-    /// [`WEDGED_FOLDS_BLOCKED`] checkpoint folds. A long write alone, with
-    /// slots to spare, nobody behind it and folds still landing, is not a
-    /// wedge (tenet 1511 (b)). The runner restarts itself only once this has
-    /// held for [`SLOT_WAIT_STUCK`] of consecutive observations.
-    pub fn wedged(&self) -> bool {
-        self.wedge_clause().is_some()
-    }
-
-    /// Which clause of [`Self::wedged`] holds, the first that does.
-    pub fn wedge_clause(&self) -> Option<WedgeClause> {
-        let old = self
-            .oldest_pooled_write
-            .as_ref()
-            .is_some_and(|write| write.age >= WRITE_PATH_WEDGED);
-        if !old {
-            None
-        } else if self.pooled_writes_held >= self.slots {
-            Some(WedgeClause::SlotsFull)
-        } else if self.pooled_writes_waiting > 0 {
-            Some(WedgeClause::Waiters)
-        } else if self.folds_blocked_since_oldest >= WEDGED_FOLDS_BLOCKED {
-            Some(WedgeClause::FoldsBlocked)
-        } else {
-            None
-        }
-    }
-
-    /// One sentence naming the oldest writer, the slot counts and the log,
-    /// e.g. `pooled write at queue.rs:1493 (INSERT …) held 61 s; 9 held, 0
-    /// waiting; log 501 MiB`.
-    pub fn describe(&self) -> String {
-        let oldest = match &self.oldest_pooled_write {
-            Some(write) => format!(
-                "pooled write at {}:{} ({}) held {} s",
-                write.caller.file(),
-                write.caller.line(),
-                write.statement,
-                write.age.as_secs()
-            ),
-            None => "no pooled write held".to_owned(),
-        };
-        let waited = self
-            .oldest_waiter_age
-            .map(|age| format!(", oldest waiting {} s", age.as_secs()))
-            .unwrap_or_default();
-        format!(
-            "{oldest}; {} of {} held, {} waiting{waited}; log {} MiB",
-            self.pooled_writes_held,
-            self.slots,
-            self.pooled_writes_waiting,
-            self.logical_log_bytes / (1024 * 1024)
-        )
-    }
 }
 
 tokio::task_local! {
@@ -3137,7 +2640,6 @@ impl ConnectionGate {
             drained: Notify::new(),
             checkpoint_in_engine: Arc::new(AtomicBool::new(false)),
             write_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_POOLED_WRITES)),
-            write_ceiling: AtomicUsize::new(MAX_IN_FLIGHT_POOLED_WRITES),
         }
     }
 
@@ -3490,41 +2992,21 @@ impl TrackedConnection {
         sql: impl AsRef<str>,
         params: impl IntoParams,
     ) -> impl Future<Output = turso::Result<TrackedRows>> + Captures<&'_ ()> {
-        self.query_at(Location::caller(), sql.as_ref(), params.into_params())
-    }
-
-    /// [`Self::query`] past its argument types, so it is compiled once here
-    /// rather than once per `(sql, params)` type pair at each call site; the
-    /// same split serves the other statement methods below.
-    fn query_at(
-        &self,
-        at: Caller,
-        sql: &str,
-        params: turso::Result<Params>,
-    ) -> impl Future<Output = turso::Result<TrackedRows>> + Captures<&'_ ()> {
         #[cfg(any(test, feature = "test-utils"))]
         self.slot.gate.count_read_statement();
-        self.slot.holder.set_statement(at, sql);
-        let refused = self.protected_refusal(sql);
-        let audit = self.plan_audit(at, sql);
+        let at = Location::caller();
+        self.slot.holder.set_statement(at, sql.as_ref());
+        let audit = self.plan_audit(at, sql.as_ref());
         let in_flight = self.slot.holder.start_statement();
-        let watch = may_commit(sql).then(|| RowCommitWatch {
-            gate: Arc::clone(&self.slot.gate),
-            holder: self.slot.holder.clone(),
-        });
-        let sql = sql.to_owned();
+        let running = self.conn.query(sql, params);
         async move {
-            if let Some(refused) = refused {
-                return Err(refused);
-            }
             if let Some(audit) = audit {
                 audit.await;
             }
-            let rows = query_with(&self.conn, &sql, params).await?;
+            let rows = running.await?;
             Ok(TrackedRows {
                 rows,
                 _in_flight: in_flight,
-                watch,
             })
         }
     }
@@ -3537,35 +3019,22 @@ impl TrackedConnection {
         sql: impl AsRef<str>,
         params: impl IntoParams,
     ) -> impl Future<Output = turso::Result<u64>> + Captures<&'_ ()> {
-        self.execute_at(Location::caller(), sql.as_ref(), params.into_params())
-    }
-
-    fn execute_at(
-        &self,
-        at: Caller,
-        sql: &str,
-        params: turso::Result<Params>,
-    ) -> impl Future<Output = turso::Result<u64>> + Captures<&'_ ()> {
         #[cfg(any(test, feature = "test-utils"))]
         self.slot
             .gate
             .statement_count
             .fetch_add(1, Ordering::Relaxed);
-        self.slot.holder.set_statement(at, sql);
-        let refused = self.protected_refusal(sql);
-        let audit = self.plan_audit(at, sql);
+        let at = Location::caller();
+        self.slot.holder.set_statement(at, sql.as_ref());
+        let audit = self.plan_audit(at, sql.as_ref());
         let in_flight = self.slot.holder.start_statement();
-        let watch = may_commit(sql);
-        let sql = sql.to_owned();
+        let commit = is_commit(sql.as_ref());
+        let running = self.conn.execute(sql, params);
         async move {
-            if let Some(refused) = refused {
-                return Err(refused);
-            }
             if let Some(audit) = audit {
                 audit.await;
             }
-            let running = execute_with(&self.conn, &sql, params);
-            let changed = if watch {
+            let changed = if commit {
                 watched_commit(running, &self.slot).await
             } else {
                 running.await
@@ -3583,28 +3052,17 @@ impl TrackedConnection {
         &self,
         sql: impl AsRef<str>,
     ) -> impl Future<Output = turso::Result<turso::Statement>> + Captures<&'_ ()> {
-        self.prepare_at(Location::caller(), sql.as_ref())
-    }
-
-    fn prepare_at(
-        &self,
-        at: Caller,
-        sql: &str,
-    ) -> impl Future<Output = turso::Result<turso::Statement>> + Captures<&'_ ()> {
         #[cfg(any(test, feature = "test-utils"))]
         self.slot.gate.count_read_statement();
-        self.slot.holder.set_statement(at, sql);
-        let refused = self.protected_refusal(sql);
-        let audit = self.plan_audit(at, sql);
-        let sql = sql.to_owned();
+        let at = Location::caller();
+        self.slot.holder.set_statement(at, sql.as_ref());
+        let audit = self.plan_audit(at, sql.as_ref());
+        let preparing = self.conn.prepare(sql);
         async move {
-            if let Some(refused) = refused {
-                return Err(refused);
-            }
             if let Some(audit) = audit {
                 audit.await;
             }
-            self.conn.prepare(&sql).await
+            preparing.await
         }
     }
 
@@ -3617,49 +3075,25 @@ impl TrackedConnection {
         &self,
         sql: impl AsRef<str>,
     ) -> impl Future<Output = turso::Result<()>> + Captures<&'_ ()> {
-        self.execute_batch_at(Location::caller(), sql.as_ref())
-    }
-
-    fn execute_batch_at(
-        &self,
-        at: Caller,
-        sql: &str,
-    ) -> impl Future<Output = turso::Result<()>> + Captures<&'_ ()> {
         #[cfg(any(test, feature = "test-utils"))]
         self.slot
             .gate
             .statement_count
             .fetch_add(1, Ordering::Relaxed);
-        self.slot.holder.set_statement(at, sql);
-        let refused = self.protected_refusal(sql);
-        let schema_change = plan_audit::is_schema_change(sql);
+        self.slot
+            .holder
+            .set_statement(Location::caller(), sql.as_ref());
+        let schema_change = plan_audit::is_schema_change(sql.as_ref());
         let in_flight = self.slot.holder.start_statement();
-        let sql = sql.to_owned();
+        let running = self.conn.execute_batch(sql);
         async move {
-            if let Some(refused) = refused {
-                return Err(refused);
-            }
-            let ran = watched_commit(self.conn.execute_batch(&sql), &self.slot).await;
+            let ran = running.await;
             drop(in_flight);
             if schema_change && ran.is_ok() {
                 self.slot.gate.plan_audit.schema_changed();
             }
             ran
         }
-    }
-
-    /// The refusal for an ad hoc read's statement that names a protected table
-    /// ([`super::PROTECTED_TABLES`]). SQL an agent wrote never reaches their
-    /// rows, whichever resource carried it.
-    fn protected_refusal(&self, sql: &str) -> Option<turso::Error> {
-        if !self.slot.holder.is_ad_hoc() {
-            return None;
-        }
-        super::names_protected_table(sql).map(|table| {
-            turso::Error::Error(format!(
-                "`{table}` is protected: it holds credential material no ad hoc read may reach"
-            ))
-        })
     }
 
     /// Leave every statement for the rest of this database call out of the
@@ -3708,11 +3142,6 @@ impl Deref for TrackedConnection {
     }
 }
 
-struct RowCommitWatch {
-    gate: Arc<ConnectionGate>,
-    holder: Holder,
-}
-
 /// [`turso::Rows`] from a [`TrackedConnection::query`], counting as a running
 /// statement on its connection until dropped. That mirrors the engine, which
 /// keeps a query's root statement active until its rows are reset, so a
@@ -3720,22 +3149,6 @@ struct RowCommitWatch {
 pub struct TrackedRows {
     rows: turso::Rows,
     _in_flight: InFlight,
-    watch: Option<RowCommitWatch>,
-}
-
-impl TrackedRows {
-    /// Fetch the next row. Statements that can drive an engine-internal MVCC
-    /// commit (such as `INSERT ... RETURNING` on an `AUTOINCREMENT` table or
-    /// `SELECT nextval(...)`) run under [`watch_commit`] so a lost wakeup on
-    /// `CommitCoordinator::park` is contained to one tick; plain `SELECT`s
-    /// step directly with no extra allocation.
-    pub async fn next(&mut self) -> turso::Result<Option<Row>> {
-        if let Some(watch) = &self.watch {
-            watched_commit_parts(self.rows.next(), &watch.holder, &watch.gate).await
-        } else {
-            self.rows.next().await
-        }
-    }
 }
 
 impl Deref for TrackedRows {
@@ -3887,22 +3300,6 @@ impl std::fmt::Display for DrainReport {
 async fn consume_on(conn: &Connection, sql: &str) -> DbResult<()> {
     let mut rows = conn.query(sql, ()).await?;
     while rows.next().await?.is_some() {}
-    Ok(())
-}
-
-async fn consume_on_tracked(conn: &TrackedConnection, sql: &str) -> DbResult<()> {
-    let watch = may_commit(sql);
-    let mut rows = conn.conn.query(sql, ()).await?;
-    loop {
-        let next = if watch {
-            watched_commit(rows.next(), &conn.slot).await?
-        } else {
-            rows.next().await?
-        };
-        if next.is_none() {
-            break;
-        }
-    }
     Ok(())
 }
 
@@ -4364,168 +3761,9 @@ pub fn move_db_set(from_base: &Path, to_base: &Path) -> std::io::Result<()> {
 /// returning it would make some later, unrelated caller fail its BEGIN on a
 /// connection it never touched. Retiring it costs one connection; reusing it
 /// costs a bug that reads as random.
-struct TxAttempt {
-    result: DbResult<()>,
+struct TxAttempt<T> {
+    result: DbResult<T>,
     reusable: bool,
-}
-
-/// One transaction attempt's work, as the transaction engines see it.
-///
-/// The engines ([`LocalDb::transaction_with_begin`],
-/// [`LocalDb::read_transaction`], [`run_tx`], [`run_read_tx`]) carry the
-/// retry, backoff, gate, read-bound and task-local machinery. They take this
-/// trait object rather than the caller's closure so that machinery is compiled
-/// once, in this crate: generic over the closure, it was instantiated again at
-/// every call site in every downstream crate, a measured share of cairn-core's
-/// compile time and peak memory (`docs/measurements/check-compile-memory-2026-12.md`).
-/// What stays per call site is [`TxValue`] or [`TxOnce`]: a call of the
-/// closure and a slot for its value.
-///
-/// `run` borrows `self` for as long as its future lives, which is what lets
-/// that future write the value into the slot; a closure could not lend its
-/// own captured state out that way.
-trait TxBody: Send {
-    fn run<'a>(&'a mut self, conn: &'a TrackedConnection) -> BoxFuture<'a, DbResult<()>>;
-
-    /// Drop the value of an attempt whose COMMIT then failed, so it lives no
-    /// longer than the attempt that produced it.
-    fn discard(&mut self);
-}
-
-/// A write's closure and the value of its latest attempt. The closure runs
-/// again on each retry, and each run overwrites the slot.
-struct TxValue<F, T> {
-    f: F,
-    value: Option<T>,
-}
-
-impl<F, T> TxValue<F, T>
-where
-    F: for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send,
-    T: Send,
-{
-    fn new(f: F) -> Self {
-        Self { f, value: None }
-    }
-}
-
-impl<F, T> TxBody for TxValue<F, T>
-where
-    F: for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send,
-    T: Send,
-{
-    fn run<'a>(&'a mut self, conn: &'a TrackedConnection) -> BoxFuture<'a, DbResult<()>> {
-        let running = (self.f)(conn);
-        let value = &mut self.value;
-        Box::pin(async move {
-            *value = Some(running.await?);
-            Ok(())
-        })
-    }
-
-    fn discard(&mut self) {
-        self.value = None;
-    }
-}
-
-/// A read's closure, which runs once, and its value.
-struct TxOnce<F, T> {
-    f: Option<F>,
-    value: Option<T>,
-}
-
-impl<F, T> TxOnce<F, T>
-where
-    F: for<'a> FnOnce(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send,
-    T: Send,
-{
-    fn new(f: F) -> Self {
-        Self {
-            f: Some(f),
-            value: None,
-        }
-    }
-}
-
-impl<F, T> TxBody for TxOnce<F, T>
-where
-    F: for<'a> FnOnce(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send,
-    T: Send,
-{
-    fn run<'a>(&'a mut self, conn: &'a TrackedConnection) -> BoxFuture<'a, DbResult<()>> {
-        let Some(f) = self.f.take() else {
-            return Box::pin(std::future::ready(Err(DbError::internal(
-                "a single-attempt transaction body ran twice",
-            ))));
-        };
-        let running = f(conn);
-        let value = &mut self.value;
-        Box::pin(async move {
-            *value = Some(running.await?);
-            Ok(())
-        })
-    }
-
-    fn discard(&mut self) {
-        self.value = None;
-    }
-}
-
-/// The value a transaction the engine reported as succeeded produced. Always
-/// there: the engine reports success only after a run of the body stored one.
-fn produced<T>(value: Option<T>) -> DbResult<T> {
-    value.ok_or_else(|| DbError::internal("transaction succeeded without producing a value"))
-}
-
-/// How a pooled write opens its transaction.
-#[derive(Clone, Copy)]
-enum WriteMode {
-    /// [`LocalDb::concurrent_begin`], counted in the write-transaction tally.
-    Concurrent,
-    /// `BEGIN IMMEDIATE`; see [`LocalDb::exclusive`].
-    Exclusive,
-}
-
-/// Which rows of a single SELECT reach its row callback.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RowsWanted {
-    All,
-    First,
-}
-
-/// [`Connection::query`] for parameters converted at the call site, which is
-/// what lets every statement path in this file be compiled once instead of
-/// once per parameter type. A conversion error surfaces where the engine
-/// raises it, after the statement prepares, so a call with bad SQL and bad
-/// parameters still reports the SQL.
-async fn query_with(
-    conn: &Connection,
-    sql: &str,
-    params: turso::Result<Params>,
-) -> turso::Result<turso::Rows> {
-    match params {
-        Ok(params) => conn.query(sql, params).await,
-        Err(error) => {
-            conn.prepare(sql).await?;
-            Err(error)
-        }
-    }
-}
-
-/// [`Connection::execute`] for parameters converted at the call site; see
-/// [`query_with`].
-async fn execute_with(
-    conn: &Connection,
-    sql: &str,
-    params: turso::Result<Params>,
-) -> turso::Result<u64> {
-    match params {
-        Ok(params) => conn.execute(sql, params).await,
-        Err(error) => {
-            conn.prepare(sql).await?;
-            Err(error)
-        }
-    }
 }
 
 /// Run the statement that ends a transaction, containing a panic raised inside
@@ -4573,6 +3811,10 @@ async fn end_tx(conn: &TrackedConnection, sql: &'static str) -> DbResult<()> {
 }
 
 /// Whether `sql` ends a transaction by committing it.
+///
+/// The commit watch sees a COMMIT only where this is asked: [`end_tx`] and
+/// [`TrackedConnection::execute`]. A COMMIT run through `prepare` and stepped
+/// by hand would go unwatched, so every commit goes through one of those two.
 fn is_commit(sql: &str) -> bool {
     let sql = sql.trim().trim_end_matches(';').trim_end();
     sql.eq_ignore_ascii_case("COMMIT")
@@ -4581,79 +3823,9 @@ fn is_commit(sql: &str) -> bool {
         || sql.eq_ignore_ascii_case("END TRANSACTION")
 }
 
-fn strip_leading_sql_noise(mut sql: &str) -> &str {
-    loop {
-        sql = sql.trim_start();
-        if let Some(rest) = sql.strip_prefix("--") {
-            sql = match rest.find('\n') {
-                Some(idx) => &rest[idx + 1..],
-                None => "",
-            };
-        } else if let Some(rest) = sql.strip_prefix("/*") {
-            sql = match rest.find("*/") {
-                Some(idx) => &rest[idx + 2..],
-                None => "",
-            };
-        } else {
-            return sql;
-        }
-    }
-}
-
-fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
-    let needle = needle.as_bytes();
-    let haystack = haystack.as_bytes();
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
-}
-
-/// Whether `sql` can drive an engine-internal MVCC `CommitStateMachine`.
-///
-/// Explicit `COMMIT`/`END` statements are not the only ones that enter
-/// `CommitStateMachine` and park on `CommitCoordinator::park`: under Turso MVCC,
-/// every `INSERT` into an `AUTOINCREMENT` table (and every `nextval`/`setval`)
-/// runs an autonomous inner transaction (`op_sequence_commit_inner_tx`) that
-/// updates both its sequence backing table and `sqlite_sequence` before the
-/// outer statement finishes, and any autocommit write commits inline via
-/// `op_auto_commit`. Leaving those statements unwatched allows a single lost
-/// wakeup on `sqlite_sequence` to stall every subsequent `AUTOINCREMENT` insert
-/// in `WaitForDependencies` at 100% CPU across all worker cores.
-///
-/// Plain `SELECT`/`VALUES` queries (without `nextval`/`setval`) and
-/// non-committing transaction control (`BEGIN`, `ROLLBACK`, `SAVEPOINT`,
-/// `RELEASE`, `EXPLAIN`) skip the watch so read hot paths pay no overhead.
-fn may_commit(sql: &str) -> bool {
-    let trimmed = strip_leading_sql_noise(sql);
-    let first_word_end = trimmed
-        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .unwrap_or(trimmed.len());
-    let first = &trimmed[..first_word_end];
-    if first.is_empty() {
-        return false;
-    }
-    if first.eq_ignore_ascii_case("BEGIN")
-        || first.eq_ignore_ascii_case("ROLLBACK")
-        || first.eq_ignore_ascii_case("SAVEPOINT")
-        || first.eq_ignore_ascii_case("RELEASE")
-        || first.eq_ignore_ascii_case("EXPLAIN")
-    {
-        return false;
-    }
-    if first.eq_ignore_ascii_case("SELECT") || first.eq_ignore_ascii_case("VALUES") {
-        return contains_ascii_ignore_case(trimmed, "nextval")
-            || contains_ascii_ignore_case(trimmed, "setval");
-    }
-    true
-}
-
-/// A committing statement run under [`watch_commit`], so a commit (or an
-/// `op_sequence_commit_inner_tx` inside an `AUTOINCREMENT` `INSERT`) that the
-/// engine leaves pending with nothing to wake it is polled again rather than
-/// parked for good, and a slow or re-polled one says so.
+/// A COMMIT run under [`watch_commit`], so a commit the engine leaves pending
+/// with nothing to wake it is polled again rather than parked for good, and a
+/// slow one says so.
 ///
 /// A commit is never cancelled and never given a deadline that returns an
 /// error. Once the engine has appended the commit's log record, a dropped
@@ -4663,79 +3835,45 @@ fn may_commit(sql: &str) -> bool {
 /// Both lines start with `slow commit:` so they can be counted. The first
 /// prints once the commit has been pending [`CommitWatchBounds::slow_after`],
 /// with what the gate can see of the database at that instant; the second
-/// prints when it returns (or whenever it returned on a re-poll tick), naming
-/// the poll it returned on. A commit that returned on a re-poll the engine
-/// never asked for was a lost wakeup that the re-poll contained; one that
-/// returned on an engine wake was a real wait that the re-poll only observed.
-fn watched_commit<T>(
-    commit: impl Future<Output = turso::Result<T>>,
+/// prints when it returns, naming the poll it returned on. A commit that
+/// returned on a re-poll the engine never asked for was a lost wakeup that the
+/// re-poll contained; one that returned on an engine wake was a real wait
+/// that the re-poll only observed.
+async fn watched_commit(
+    commit: impl Future<Output = turso::Result<u64>>,
     slot: &ConnectionSlot,
-) -> impl Future<Output = turso::Result<T>> + Captures<&'_ ()> {
-    watched_commit_parts(commit, &slot.holder, &slot.gate)
-}
-
-struct PendingCommit<'a>(&'a Holder);
-
-impl<'a> PendingCommit<'a> {
-    fn new(holder: &'a Holder) -> Self {
-        *holder
-            .0
-            .commit_pending_since
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-        Self(holder)
-    }
-}
-
-impl Drop for PendingCommit<'_> {
-    fn drop(&mut self) {
-        *self
-            .0
-             .0
-            .commit_pending_since
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
-    }
-}
-
-fn watched_commit_parts<'s, T>(
-    commit: impl Future<Output = turso::Result<T>>,
-    holder: &'s Holder,
-    gate: &'s ConnectionGate,
-) -> impl Future<Output = turso::Result<T>> + Captures<&'s ()> {
-    // Statements and row stepping both await this watch. Build its engine and
-    // timer state off-frame so each caller carries only a pointer, including
-    // in unoptimized builds where Box::pin alone leaves construction inline.
-    off_frame(move || async move {
-        let _pending = PendingCommit::new(holder);
-        let bounds = CommitWatchBounds::PRODUCTION;
-        let (result, watch) = watch_commit(commit, bounds, |pending, repolls| {
-            log::info!(
-                "slow commit: {} pending {} ms, re-polled {repolls} times; {}",
-                holder.statement(),
-                pending.as_millis(),
-                gate.neighbourhood(),
-            );
-        })
-        .await;
-        if watch.elapsed >= bounds.slow_after || watch.returned_on == ReturnedOn::Repoll {
-            let outcome = match &result {
-                Ok(_) => "committed".to_owned(),
-                Err(error) => format!("failed: {error}"),
-            };
-            log::info!(
-                "slow commit: {} returned after {} ms, re-polled {} times, returned on {}; {outcome}",
-                holder.statement(),
-                watch.elapsed.as_millis(),
-                watch.repolls,
-                watch.returned_on,
-            );
-        }
-        result
+) -> turso::Result<u64> {
+    let bounds = CommitWatchBounds::PRODUCTION;
+    let (result, watch) = watch_commit(commit, bounds, |pending, repolls| {
+        log::info!(
+            "slow commit: {} pending {} ms, re-polled {repolls} times; {}",
+            slot.holder.statement(),
+            pending.as_millis(),
+            slot.gate.neighbourhood(),
+        );
     })
+    .await;
+    if watch.elapsed >= bounds.slow_after {
+        let outcome = match &result {
+            Ok(_) => "committed".to_owned(),
+            Err(error) => format!("failed: {error}"),
+        };
+        log::info!(
+            "slow commit: {} returned after {} ms, re-polled {} times, returned on {}; {outcome}",
+            slot.holder.statement(),
+            watch.elapsed.as_millis(),
+            watch.repolls,
+            watch.returned_on,
+        );
+    }
+    result
 }
 
-async fn run_tx(conn: &TrackedConnection, begin_sql: &str, body: &mut dyn TxBody) -> TxAttempt {
+async fn run_tx<T>(
+    conn: &TrackedConnection,
+    begin_sql: &str,
+    f: &mut impl for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>>,
+) -> TxAttempt<T> {
     // A pooled connection can be retried after a rolled-back attempt.
     conn.take_commit_callbacks();
     if let Err(error) = conn.conn.execute(begin_sql, ()).await {
@@ -4748,19 +3886,18 @@ async fn run_tx(conn: &TrackedConnection, begin_sql: &str, body: &mut dyn TxBody
         };
     }
 
-    match body.run(conn).await {
-        Ok(()) => match end_tx(conn, "COMMIT").await {
+    match f(conn).await {
+        Ok(value) => match end_tx(conn, "COMMIT").await {
             Ok(()) => {
                 conn.take_commit_callbacks().fire(&conn.route);
                 TxAttempt {
-                    result: Ok(()),
+                    result: Ok(value),
                     reusable: true,
                 }
             }
             Err(error) => {
                 conn.take_commit_callbacks();
                 let reusable = end_tx(conn, "ROLLBACK").await.is_ok();
-                body.discard();
                 TxAttempt {
                     result: Err(error),
                     reusable,
@@ -4778,11 +3915,11 @@ async fn run_tx(conn: &TrackedConnection, begin_sql: &str, body: &mut dyn TxBody
     }
 }
 
-async fn run_read_tx(
+async fn run_read_tx<T>(
     conn: &TrackedConnection,
     begin_sql: &str,
-    body: &mut dyn TxBody,
-) -> TxAttempt {
+    f: impl for<'a> FnOnce(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>>,
+) -> TxAttempt<T> {
     if let Err(error) = conn.conn.execute(begin_sql, ()).await {
         return TxAttempt {
             result: Err(error.into()),
@@ -4790,8 +3927,8 @@ async fn run_read_tx(
         };
     }
 
-    match body.run(conn).await {
-        Ok(()) => {
+    match f(conn).await {
+        Ok(value) => {
             // A read transaction's teardown cannot invalidate what it already
             // read: the rows came from one consistent snapshot, and rolling a
             // read transaction back discards nothing. So a `ROLLBACK` that
@@ -4807,7 +3944,7 @@ async fn run_read_tx(
                 );
             }
             TxAttempt {
-                result: Ok(()),
+                result: Ok(value),
                 reusable: outcome.is_ok(),
             }
         }
@@ -4976,12 +4113,11 @@ mod tests {
         );
     }
 
-    /// Only test fixtures and scratch databases trade durability for speed: a
-    /// production open keeps the engine's `synchronous = FULL` (2), while every
-    /// connection of a migrated test database or a scratch database, pooled or
-    /// direct, runs with `OFF` (0).
+    /// Only the test fixture trades durability for speed: a production open
+    /// keeps the engine's `synchronous = FULL` (2), while every connection of a
+    /// migrated test database, pooled or direct, runs with `OFF` (0).
     #[tokio::test]
-    async fn only_test_and_scratch_databases_skip_fsync() {
+    async fn only_test_databases_skip_fsync() {
         let dir = tempdir().unwrap();
         let production = LocalDb::open(dir.path().join("production.db"))
             .await
@@ -4999,14 +4135,6 @@ mod tests {
             .unwrap();
         assert_eq!(query_i64(&test, "PRAGMA synchronous").await.unwrap(), 0);
         let direct = test.connect().await.unwrap();
-        let mut rows = direct.query("PRAGMA synchronous", ()).await.unwrap();
-        assert_eq!(rows.next().await.unwrap().unwrap().i64(0).unwrap(), 0);
-
-        let scratch = LocalDb::open_scratch(dir.path().join("scratch.db"))
-            .await
-            .unwrap();
-        assert_eq!(query_i64(&scratch, "PRAGMA synchronous").await.unwrap(), 0);
-        let direct = scratch.connect().await.unwrap();
         let mut rows = direct.query("PRAGMA synchronous", ()).await.unwrap();
         assert_eq!(rows.next().await.unwrap().unwrap().i64(0).unwrap(), 0);
     }
@@ -5450,75 +4578,6 @@ mod tests {
                 .unwrap(),
             16
         );
-    }
-
-    /// The engine's own write-write conflict is what `is_retryable` recognises:
-    /// two concurrent transactions update one row, and the statement that loses
-    /// fails with an error the retry loop repeats. The classifier matches the
-    /// engine's error shape, so an engine bump that changes it fails here.
-    #[tokio::test]
-    async fn a_genuine_write_write_conflict_is_retryable() {
-        let db = test_db().await.unwrap();
-        db.execute("INSERT INTO counters(id, value) VALUES ('conflict', 0)", ())
-            .await
-            .unwrap();
-        let first = db.connect().await.unwrap();
-        let second = db.connect().await.unwrap();
-        first.execute("BEGIN CONCURRENT", ()).await.unwrap();
-        second.execute("BEGIN CONCURRENT", ()).await.unwrap();
-        first
-            .execute("UPDATE counters SET value = 1 WHERE id = 'conflict'", ())
-            .await
-            .unwrap();
-        let lost: DbResult<()> = async {
-            second
-                .execute("UPDATE counters SET value = 2 WHERE id = 'conflict'", ())
-                .await?;
-            first.execute("COMMIT", ()).await?;
-            second.execute("COMMIT", ()).await?;
-            Ok(())
-        }
-        .await;
-        let error = lost.expect_err("two concurrent transactions updated one row");
-        assert!(error.is_retryable(), "{error:?}");
-        let _ = second.execute("ROLLBACK", ()).await;
-    }
-
-    /// An update that writes a row's own value back (`SET x = x`) is still a
-    /// write of that row: it conflicts with a concurrent real update of it, in
-    /// either order. Forwarding a child's question rests on this (the forward
-    /// rewrites the source question's `source_prompt_id` to itself so a
-    /// concurrent answer or second forward cannot also commit), so an engine
-    /// that skipped unchanged rows would silently drop that guard and fails
-    /// here instead.
-    #[tokio::test]
-    async fn an_identity_update_conflicts_with_a_concurrent_update() {
-        let db = test_db().await.unwrap();
-        db.execute("INSERT INTO counters(id, value) VALUES ('identity', 0)", ())
-            .await
-            .unwrap();
-        const IDENTITY: &str = "UPDATE counters SET value = value WHERE id = 'identity'";
-        const REAL: &str = "UPDATE counters SET value = 1 WHERE id = 'identity'";
-        for (first_sql, second_sql) in [(IDENTITY, REAL), (REAL, IDENTITY)] {
-            let first = db.connect().await.unwrap();
-            let second = db.connect().await.unwrap();
-            first.execute("BEGIN CONCURRENT", ()).await.unwrap();
-            second.execute("BEGIN CONCURRENT", ()).await.unwrap();
-            assert_eq!(first.execute(first_sql, ()).await.unwrap(), 1);
-            let lost: DbResult<()> = async {
-                second.execute(second_sql, ()).await?;
-                first.execute("COMMIT", ()).await?;
-                second.execute("COMMIT", ()).await?;
-                Ok(())
-            }
-            .await;
-            let error = lost.expect_err(&format!(
-                "`{first_sql}` and `{second_sql}` both committed on one row"
-            ));
-            assert!(error.is_retryable(), "{error:?}");
-            let _ = second.execute("ROLLBACK", ()).await;
-            let _ = first.execute("ROLLBACK", ()).await;
-        }
     }
 
     #[tokio::test]
@@ -6421,102 +5480,6 @@ mod tests {
         assert!(db.overdue_holders(threshold, Duration::ZERO).is_empty());
     }
 
-    /// Every entry point names the line that called it, though the work
-    /// behind it runs in engines shared by every call site: on the call's
-    /// holder before it is first polled, in the gate's record while it holds
-    /// a connection, and for each statement issued on a tracked connection.
-    #[tokio::test]
-    async fn shared_engines_still_name_their_callers_line() {
-        fn at(line: u32) -> String {
-            format!("{}:{line}", file!())
-        }
-        fn named(label: &str, line: u32) -> bool {
-            label == at(line) || label.starts_with(&format!("{} ", at(line)))
-        }
-
-        let db = Arc::new(test_db().await.unwrap());
-        db.execute_script("CREATE TABLE sites (x INTEGER)")
-            .await
-            .unwrap();
-
-        macro_rules! names_its_line {
-            ($call:expr) => {{
-                let line = line!();
-                let call = $call;
-                let label = call.holder.statement();
-                assert!(named(&label, line), "{label} does not name {}", at(line));
-                call.await.unwrap()
-            }};
-        }
-        names_its_line!(db.execute("INSERT INTO sites VALUES (?1)", [1]));
-        names_its_line!(db.execute_script("INSERT INTO sites VALUES (2)"));
-        names_its_line!(db.query_all("SELECT x FROM sites", (), |row| row.i64(0)));
-        names_its_line!(db.query_opt("SELECT x FROM sites", (), |row| row.i64(0)));
-        names_its_line!(db.query_one("SELECT x FROM sites", (), |row| row.i64(0)));
-        names_its_line!(db.query_text("SELECT 'a'", ()));
-        names_its_line!(db.query_opt_text("SELECT 'a'", ()));
-        names_its_line!(db.query_opt_i64("SELECT 1", ()));
-        names_its_line!(db.exclusive(|_| Box::pin(async { Ok(()) })));
-        names_its_line!(db.read_ad_hoc(ad_hoc(TEST_READ_BOUND), |_| Box::pin(async { Ok(()) })));
-
-        // A write and a read, as the gate records them while they hold a
-        // connection, and the statements their bodies issue.
-        let gate_sees = |db: &LocalDb| {
-            db.overdue_holders(Duration::ZERO, Duration::ZERO)
-                .into_iter()
-                .map(|holder| (holder.caller.file(), holder.caller.line()))
-                .collect::<Vec<_>>()
-        };
-        let inner = db.clone();
-        // A method call's caller is the line naming the method.
-        let write_line = line!() + 2;
-        let seen = db
-            .write(move |conn| {
-                let db = inner.clone();
-                Box::pin(async move {
-                    let holders = gate_sees(&db);
-                    let line = line!() + 1;
-                    let running = conn.execute("INSERT INTO sites VALUES (?1)", [3]);
-                    let label = conn.slot.holder.statement();
-                    assert!(named(&label, line), "{label}");
-                    running.await?;
-                    let line = line!() + 1;
-                    let running = conn.execute_batch("INSERT INTO sites VALUES (4)");
-                    let label = conn.slot.holder.statement();
-                    assert!(named(&label, line), "{label}");
-                    running.await?;
-                    Ok(holders)
-                })
-            })
-            .await
-            .unwrap();
-        assert!(seen.contains(&(file!(), write_line)), "{seen:?}");
-
-        let inner = db.clone();
-        let read_line = line!() + 2;
-        let seen = db
-            .read(move |conn| {
-                let db = inner.clone();
-                Box::pin(async move {
-                    let holders = gate_sees(&db);
-                    let line = line!() + 1;
-                    let running = conn.query("SELECT x FROM sites", ());
-                    let label = conn.slot.holder.statement();
-                    assert!(named(&label, line), "{label}");
-                    drop(running.await?);
-                    let line = line!() + 1;
-                    let running = conn.prepare("SELECT x FROM sites");
-                    let label = conn.slot.holder.statement();
-                    assert!(named(&label, line), "{label}");
-                    running.await?;
-                    Ok(holders)
-                })
-            })
-            .await
-            .unwrap();
-        assert!(seen.contains(&(file!(), read_line)), "{seen:?}");
-    }
-
     #[tokio::test]
     async fn generic_query_rows_preserve_the_caller_and_in_flight_guard() {
         use crate::storage::QueryConn;
@@ -6868,188 +5831,6 @@ mod tests {
         })
     }
 
-    #[tokio::test]
-    async fn watched_commit_snapshot_clears_on_completion_and_cancellation() {
-        let db = Arc::new(test_db().await.unwrap());
-        let observed = db.clone();
-        db.write(move |conn| {
-            let db = observed.clone();
-            Box::pin(async move {
-                assert!(
-                    !db.write_path()
-                        .oldest_pooled_write
-                        .unwrap()
-                        .in_watched_commit
-                );
-                let pending = watched_commit_parts(
-                    std::future::pending::<turso::Result<()>>(),
-                    &conn.slot.holder,
-                    &conn.slot.gate,
-                );
-                let mut pending = Box::pin(pending);
-                assert!(
-                    std::future::poll_fn(|cx| std::task::Poll::Ready(
-                        pending.as_mut().poll(cx).is_pending()
-                    ))
-                    .await
-                );
-                assert!(
-                    db.write_path()
-                        .oldest_pooled_write
-                        .unwrap()
-                        .in_watched_commit
-                );
-                drop(pending);
-                assert!(
-                    !db.write_path()
-                        .oldest_pooled_write
-                        .unwrap()
-                        .in_watched_commit
-                );
-                watched_commit_parts(async { Ok(()) }, &conn.slot.holder, &conn.slot.gate).await?;
-                assert!(
-                    !db.write_path()
-                        .oldest_pooled_write
-                        .unwrap()
-                        .in_watched_commit
-                );
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-    }
-
-    /// The write-path snapshot names the oldest pooled write and counts the
-    /// held and the waiting, without advancing the gate watch's bookkeeping:
-    /// the watch still reports the same holder and waiter afterwards.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_write_path_snapshot_counts_without_marking_anything_reported() {
-        let db = Arc::new(test_db().await.unwrap().with_write_ceiling(2));
-        assert_eq!(
-            db.write_path(),
-            WritePathSnapshot {
-                oldest_pooled_write: None,
-                pooled_write_ages_ms: Vec::new(),
-                folds_blocked_since_oldest: 0,
-                pooled_writes_held: 0,
-                pooled_writes_waiting: 0,
-                oldest_waiter_age: None,
-                slots: 2,
-                logical_log_bytes: db.logical_log_bytes(),
-            }
-        );
-        let release = Arc::new(Semaphore::new(0));
-        let first = parked_write(&db, &release, "w1");
-        until("the first write holds", || live_pooled_writes(&db) == 1).await;
-        sleep(Duration::from_millis(20)).await;
-        let rest = ["w2", "w3"].map(|id| parked_write(&db, &release, id));
-        until("two hold and one waits", || {
-            live_pooled_writes(&db) == 2 && db.pooled_writes_waiting() == 1
-        })
-        .await;
-        sleep(Duration::from_millis(20)).await;
-
-        let snapshot = db.write_path();
-        assert_eq!(snapshot.pooled_writes_held, 2);
-        assert_eq!(snapshot.pooled_write_ages_ms.len(), 2);
-        assert!(snapshot.pooled_write_ages_ms[0] >= snapshot.pooled_write_ages_ms[1]);
-        assert_eq!(snapshot.pooled_writes_waiting, 1);
-        assert_eq!(snapshot.slots, 2);
-        let oldest = snapshot.oldest_pooled_write.clone().expect("a holder");
-        assert!(oldest.caller.file().ends_with("local_db.rs"));
-        assert!(
-            oldest.statement.contains("INSERT INTO counters"),
-            "{oldest:?}"
-        );
-        assert!(oldest.age >= Duration::from_millis(40), "{oldest:?}");
-        assert!(snapshot
-            .oldest_waiter_age
-            .is_some_and(|age| age >= Duration::from_millis(20)));
-        assert!(oldest.age > snapshot.oldest_waiter_age.unwrap());
-        assert_eq!(snapshot.stuck(), None);
-
-        assert!(db
-            .overdue_holders(Duration::ZERO, Duration::from_secs(600))
-            .iter()
-            .any(|holder| holder.kind == HolderKind::PooledWrite));
-        assert_eq!(
-            db.overdue_write_waiters(Duration::ZERO, Duration::from_secs(600))
-                .len(),
-            1
-        );
-
-        release.add_permits(3);
-        first.await.unwrap().unwrap();
-        for writer in rest {
-            writer.await.unwrap().unwrap();
-        }
-        assert_eq!(db.write_path().pooled_writes_held, 0);
-    }
-
-    /// `stuck` judges by the oldest holder's age first, then the oldest
-    /// waiter's, and by nothing else: full slots alone are load, not a stall.
-    #[test]
-    fn the_write_path_is_stuck_only_past_its_bounds() {
-        let holder = |secs: u64| HeldPooledWrite {
-            caller: Location::caller(),
-            statement: Arc::from("queue.rs:1493 INSERT"),
-            age: Duration::from_secs(secs),
-            in_watched_commit: false,
-        };
-        let snapshot = |held: Option<u64>, waited: Option<u64>| WritePathSnapshot {
-            oldest_pooled_write: held.map(holder),
-            pooled_write_ages_ms: held.map(|secs| vec![secs * 1000]).unwrap_or_default(),
-            folds_blocked_since_oldest: 0,
-            pooled_writes_held: 32,
-            pooled_writes_waiting: usize::from(waited.is_some()) * 5,
-            oldest_waiter_age: waited.map(Duration::from_secs),
-            slots: 32,
-            logical_log_bytes: 2 << 30,
-        };
-        assert_eq!(snapshot(Some(59), Some(29)).stuck(), None);
-        assert_eq!(snapshot(None, None).stuck(), None);
-        assert_eq!(
-            snapshot(Some(60), Some(45)).stuck(),
-            Some(StuckReason::HeldTooLong)
-        );
-        assert_eq!(
-            snapshot(Some(10), Some(30)).stuck(),
-            Some(StuckReason::SlotWaitTooLong)
-        );
-        // Wedged needs the holder past its bound AND the slots full or a
-        // waiter: a long write with room beside it is not a wedge.
-        let wedge_bound = WRITE_PATH_WEDGED.as_secs();
-        assert!(snapshot(Some(wedge_bound), None).wedged());
-        assert!(!snapshot(Some(wedge_bound - 1), Some(600)).wedged());
-        let mut roomy = snapshot(Some(600), None);
-        roomy.pooled_writes_held = 1;
-        assert!(!roomy.wedged());
-        roomy.pooled_writes_waiting = 1;
-        assert_eq!(roomy.wedge_clause(), Some(WedgeClause::Waiters));
-        // The second clause: one old holder, free slots, nobody waiting, and
-        // folds it has blocked.
-        roomy.pooled_writes_waiting = 0;
-        roomy.folds_blocked_since_oldest = WEDGED_FOLDS_BLOCKED - 1;
-        assert!(!roomy.wedged());
-        roomy.folds_blocked_since_oldest = WEDGED_FOLDS_BLOCKED;
-        assert_eq!(roomy.wedge_clause(), Some(WedgeClause::FoldsBlocked));
-        let mut young = roomy.clone();
-        young.oldest_pooled_write = Some(holder(wedge_bound - 1));
-        assert!(!young.wedged(), "blocked folds with no old holder");
-        assert_eq!(
-            snapshot(Some(wedge_bound), None).wedge_clause(),
-            Some(WedgeClause::SlotsFull)
-        );
-        let line = snapshot(Some(61), None).describe();
-        assert!(
-            line.contains(
-                "(queue.rs:1493 INSERT) held 61 s; 32 of 32 held, 0 waiting; log 2048 MiB"
-            ),
-            "{line}"
-        );
-    }
-
     /// Past the ceiling a pooled write waits for a slot, holding no connection:
     /// the holders never exceed the ceiling, the waiter is named in a slow
     /// commit's neighbourhood and by the gate watch, no checkpoint drain counts
@@ -7349,115 +6130,6 @@ mod tests {
             .expect("the queued checkpoint did not proceed after the first pass released")
             .unwrap();
         assert!(report.drain.drained, "{report}");
-    }
-
-    /// A pass that cannot drain past a live pooled write is counted against
-    /// that holder, and only against it: three passes blocked by three
-    /// different short holders leave a new holder, however old it grows, with
-    /// nothing blocked and so not wedged (cairn://p/cairn/messages/309661).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_fold_blocked_by_a_holder_is_counted_against_it() {
-        let db = Arc::new(test_db().await.unwrap());
-        let release = Arc::new(Semaphore::new(0));
-        for id in ["short-1", "short-2", "short-3"] {
-            let short = parked_write(&db, &release, id);
-            until("the short write holds", || live_pooled_writes(&db) == 1).await;
-            let report = db
-                .checkpoint(
-                    1,
-                    Duration::ZERO,
-                    DrainBudget::fixed(Duration::from_millis(20)),
-                )
-                .await
-                .unwrap();
-            assert!(!report.drain.drained && !report.succeeded(), "{report}");
-            assert_eq!(db.write_path().folds_blocked_since_oldest, 1);
-            release.add_permits(1);
-            short.await.unwrap().unwrap();
-        }
-        let holder = parked_write(&db, &release, "held");
-        until("the write holds", || live_pooled_writes(&db) == 1).await;
-        let aged = db.write_path_at_for_test(Instant::now() + WRITE_PATH_WEDGED * 2);
-        assert_eq!(aged.folds_blocked_since_oldest, 0);
-        assert!(!aged.wedged(), "{aged:?}");
-        for pass in 1..=WEDGED_FOLDS_BLOCKED {
-            let report = db
-                .checkpoint(
-                    1,
-                    Duration::ZERO,
-                    DrainBudget::fixed(Duration::from_millis(20)),
-                )
-                .await
-                .unwrap();
-            assert!(!report.drain.drained && !report.succeeded(), "{report}");
-            assert_eq!(db.write_path().folds_blocked_since_oldest, pass);
-        }
-        let blocked = db.write_path_at_for_test(Instant::now() + WRITE_PATH_WEDGED * 2);
-        assert_eq!(
-            blocked.wedge_clause(),
-            Some(WedgeClause::FoldsBlocked),
-            "{blocked:?}"
-        );
-        release.add_permits(1);
-        holder.await.unwrap().unwrap();
-    }
-
-    /// A fold parked in the engine for as long as a whole pass can keep the
-    /// gate shut makes writers wait, never an old holder: the writers it holds
-    /// back took a write slot and no connection, so the write path is never
-    /// wedged by a fold alone, however long the fold or the waiting.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_fold_parked_past_the_wedge_bound_never_reads_as_a_wedge() {
-        let db = Arc::new(test_db().await.unwrap().with_write_ceiling(2));
-        let entered = Arc::new(Notify::new());
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let released = Arc::new(Mutex::new(released));
-        let parked: CheckpointAttempt = {
-            let entered = entered.clone();
-            Arc::new(move |_conn| {
-                entered.notify_one();
-                let _ = released.lock().unwrap().recv();
-                Ok(())
-            })
-        };
-        let checkpointing = {
-            let db = db.clone();
-            tokio::spawn(async move {
-                db.checkpoint_bounded(
-                    1,
-                    Duration::ZERO,
-                    DrainBudget::fixed(Duration::from_millis(50)),
-                    AttemptBounds {
-                        slow_after: Duration::from_secs(86_400),
-                        backstop: Duration::from_secs(86_400),
-                    },
-                    parked,
-                )
-                .await
-                .unwrap()
-            })
-        };
-        entered.notified().await;
-
-        let release_writes = Arc::new(Semaphore::new(0));
-        let writers = ["w1", "w2", "w3"].map(|id| parked_write(&db, &release_writes, id));
-        until(
-            "both slots are taken at the gate and a third writer waits",
-            || db.pooled_writes_waiting() == 1,
-        )
-        .await;
-        let snapshot = db.write_path_at_for_test(Instant::now() + PASS_WINDOW + WRITE_PATH_WEDGED);
-        assert_eq!(snapshot.pooled_writes_held, 0, "{snapshot:?}");
-        assert_eq!(snapshot.pooled_writes_waiting, 1, "{snapshot:?}");
-        assert!(snapshot.stuck().is_some(), "the waiter is still named");
-        assert!(!snapshot.wedged(), "{snapshot:?}");
-
-        release.send(()).unwrap();
-        assert!(checkpointing.await.unwrap().succeeded());
-        release_writes.add_permits(3);
-        for writer in writers {
-            writer.await.unwrap().unwrap();
-        }
     }
 
     /// A fold that outlives the slow mark but returns before the backstop keeps
@@ -7933,7 +6605,7 @@ mod tests {
     /// Observation is at the shared checkpoint boundary: an ordinary
     /// `checkpoint` call from anywhere reports a start and end naming its own
     /// call site, nothing follows `stopped`, and an unobserved handle (a clone,
-    /// a test handle) writes nothing.
+    /// a replica) writes nothing.
     #[tokio::test]
     async fn every_pass_on_an_observed_database_reports_its_call_site() {
         let unobserved = test_db().await.unwrap();
@@ -7967,179 +6639,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(lifecycle_events(&db).len(), stopped);
-    }
-
-    #[test]
-    fn may_commit_classifies_committing_and_read_only_statements() {
-        for sql in [
-            "COMMIT",
-            "END TRANSACTION;",
-            "INSERT INTO fact_log (body) VALUES (?1) RETURNING id",
-            "INSERT OR IGNORE INTO queue_placements (id) VALUES (?1)",
-            "  -- comment\n  /* block */ INSERT INTO t VALUES (1)",
-            "REPLACE INTO t VALUES (1)",
-            "UPDATE t SET x = 1",
-            "DELETE FROM t WHERE id = 1 RETURNING id",
-            "WITH cte AS (SELECT 1) INSERT INTO t SELECT * FROM cte",
-            "SELECT nextval('my_seq')",
-            "SELECT SETVAL('__turso_internal_autoincrement_t', 10)",
-            "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT)",
-            "PRAGMA wal_checkpoint(TRUNCATE)",
-        ] {
-            assert!(may_commit(sql), "expected may_commit=true for `{sql}`");
-        }
-
-        for sql in [
-            "",
-            "   -- only a comment",
-            "SELECT id, name FROM issues WHERE id = ?1",
-            "  /* hint */ SELECT COUNT(*) FROM fact_log",
-            "VALUES (1, 2)",
-            "BEGIN",
-            "BEGIN CONCURRENT",
-            "ROLLBACK",
-            "SAVEPOINT sp1",
-            "RELEASE sp1",
-            "EXPLAIN QUERY PLAN INSERT INTO t VALUES (1)",
-        ] {
-            assert!(!may_commit(sql), "expected may_commit=false for `{sql}`");
-        }
-    }
-
-    #[tokio::test]
-    async fn tracked_rows_watches_returning_writes_and_skips_plain_selects() {
-        let db = test_db().await.unwrap();
-        db.execute(
-            "CREATE TABLE watched_auto (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)",
-            (),
-        )
-        .await
-        .unwrap();
-
-        let (select_watched, insert_watched, inserted_id) = db
-            .write(|conn| {
-                Box::pin(async move {
-                    let mut select_rows = conn.query("SELECT id FROM watched_auto", ()).await?;
-                    let select_watched = select_rows.watch.is_some();
-                    assert!(select_rows.next().await?.is_none());
-                    drop(select_rows);
-
-                    let mut insert_rows = conn
-                        .query(
-                            "INSERT INTO watched_auto (body) VALUES (?1) RETURNING id",
-                            ["hello"],
-                        )
-                        .await?;
-                    let insert_watched = insert_rows.watch.is_some();
-                    let row = insert_rows.next().await?.expect("RETURNING id row");
-                    let id = row.i64(0)?;
-                    Ok((select_watched, insert_watched, id))
-                })
-            })
-            .await
-            .unwrap();
-
-        assert!(!select_watched);
-        assert!(insert_watched);
-        assert_eq!(inserted_id, 1);
-    }
-
-    /// Concurrent `INSERT`s across multiple `AUTOINCREMENT` tables share
-    /// `sqlite_sequence` inside `op_sequence_commit_inner_tx`. Mixing
-    /// `TrackedConnection::execute`, `TrackedConnection::query` (`RETURNING id`),
-    /// and `LocalDb::execute` under multi-thread contention must all complete
-    /// promptly without stalling or losing rows.
-    #[test]
-    fn concurrent_autoincrement_inserts_across_tables_complete_under_commit_watch() {
-        let runtime = crate::storage::race_runtime();
-        let db = Arc::new(runtime.block_on(test_db()).unwrap());
-        runtime
-            .block_on(db.execute_batch(
-                "CREATE TABLE auto_a (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);
-                 CREATE TABLE auto_b (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);
-                 CREATE TABLE auto_c (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);",
-            ))
-            .unwrap();
-
-        let workers: Vec<_> = (0..6)
-            .map(|worker| {
-                let db = Arc::clone(&db);
-                let handle = runtime.handle().clone();
-                std::thread::spawn(move || {
-                    handle.block_on(async move {
-                        for iter in 0..25 {
-                            match worker % 3 {
-                                0 => {
-                                    db.write(move |conn| {
-                                        Box::pin(async move {
-                                            conn.execute(
-                                                "INSERT OR IGNORE INTO auto_a (body) VALUES (?1)",
-                                                [format!("a-{worker}-{iter}")],
-                                            )
-                                            .await?;
-                                            Ok(())
-                                        })
-                                    })
-                                    .await
-                                    .unwrap();
-                                }
-                                1 => {
-                                    let id = db
-                                        .write(move |conn| {
-                                            Box::pin(async move {
-                                                let mut rows = conn
-                                                    .query(
-                                                        "INSERT INTO auto_b (body) VALUES (?1) RETURNING id",
-                                                        [format!("b-{worker}-{iter}")],
-                                                    )
-                                                    .await?;
-                                                let row = rows
-                                                    .next()
-                                                    .await?
-                                                    .expect("RETURNING id row");
-                                                row.i64(0)
-                                            })
-                                        })
-                                        .await
-                                        .unwrap();
-                                    assert!(id > 0);
-                                }
-                                _ => {
-                                    db.execute(
-                                        "INSERT INTO auto_c (body) VALUES (?1)",
-                                        [format!("c-{worker}-{iter}")],
-                                    )
-                                    .await
-                                    .unwrap();
-                                }
-                            }
-                        }
-                    });
-                })
-            })
-            .collect();
-
-        for worker in workers {
-            worker.join().unwrap();
-        }
-
-        let counts: (i64, i64, i64) = runtime
-            .block_on(async {
-                let a = db
-                    .query_opt_i64("SELECT COUNT(*) FROM auto_a", ())
-                    .await?
-                    .unwrap();
-                let b = db
-                    .query_opt_i64("SELECT COUNT(*) FROM auto_b", ())
-                    .await?
-                    .unwrap();
-                let c = db
-                    .query_opt_i64("SELECT COUNT(*) FROM auto_c", ())
-                    .await?
-                    .unwrap();
-                Ok::<_, DbError>((a, b, c))
-            })
-            .unwrap();
-        assert_eq!(counts, (50, 50, 50));
     }
 }

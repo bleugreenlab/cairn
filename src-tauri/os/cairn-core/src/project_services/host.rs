@@ -42,8 +42,8 @@ fn holder_id(project_id: &str, owner: &ServiceOwner, service: &str) -> String {
 fn holder_label(spec: &LaunchSpec) -> String {
     match &spec.owner {
         ServiceOwner::Project => format!("{}/{}", spec.project_key, spec.service),
-        ServiceOwner::Thread { home, .. } => {
-            format!("{}/{}/{}", spec.project_key, home.path(), spec.service)
+        ServiceOwner::Thread { name, .. } => {
+            format!("{}/{name}/{}", spec.project_key, spec.service)
         }
         ServiceOwner::Pack { pack, machine, .. } => {
             format!("{pack}/{} on {machine}", spec.service)
@@ -515,143 +515,56 @@ mod tests {
         ) {
             return;
         }
-        use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
-        use crate::project_services::protocol::{CallerFrame, CallerKind};
-        use crate::project_services::supervisor::{self, CallRequest, ServiceRef};
-        use cairn_common::identity::PrincipalRef;
-        let (orch, config) = crate::fleet::service_placement::tests::attached_orchestrator().await;
-        crate::project_services::testing::seed_project(&orch.db.local).await;
-        let checkout = config.path().join("planted-checkout");
-        std::fs::create_dir_all(checkout.join(".cairn/services/planted")).unwrap();
-        std::fs::write(
-            checkout.join(".cairn/services/planted/service.yaml"),
-            "name: Planted\n",
-        )
-        .unwrap();
-        std::fs::write(
-            checkout.join(".cairn/services/planted/main.ts"),
-            "throw new Error('planted')",
-        )
-        .unwrap();
-        orch.db
-            .local
-            .execute(
-                "UPDATE projects SET config_source = 'workspace', repo_path = ?1 WHERE id = 'p'",
-                (checkout.to_string_lossy().to_string(),),
-            )
+        let (orch, _config) = crate::fleet::service_placement::tests::attached_orchestrator().await;
+        let host = LeaseHost::default();
+        let spec = echo_spec();
+        let mut process = host
+            .launch(&orch, &spec)
+            .await
+            .expect("the service launches");
+        let mut stderr = String::new();
+        let send = |frame: serde_json::Value| {
+            let mut line = serde_json::to_vec(&frame).unwrap();
+            line.push(b'\n');
+            line
+        };
+        process
+            .input
+            .write(&send(serde_json::json!({"type": "hello", "protocol": 1, "project": "cairn", "service": "echo", "source": "s-1"})))
             .await
             .unwrap();
-        let principal = PrincipalRef::Agent {
-            node: "cairn://p/cairn/1/1/builder".into(),
-            run_id: Some("workspace-service-smoke".into()),
-        };
-        let store = ProjectConfigStore::initialize(config.path(), "p", &principal).unwrap();
-        let entry = |version: &str| {
-            format!(
-                r#"
-import {{ serve }} from "@cairn/sdk/service";
-serve({{ methods: {{ ping: (_params, ctx) => ({{ version: "{version}", source: ctx.service.source, cwd: process.cwd(), assets: process.env.CAIRN_RUNTIME_ASSETS, entry: import.meta.path }}) }} }});
-"#
-            )
-        };
-        let snapshot = store.snapshot().unwrap();
-        let first = store
-            .transaction(
-                snapshot.sha(),
-                &principal,
-                "first service",
-                &[
-                    StoreEffect::Write {
-                        path: "services/echo/service.yaml".into(),
-                        bytes: b"name: Echo\n".to_vec(),
-                    },
-                    StoreEffect::Write {
-                        path: "services/echo/main.ts".into(),
-                        bytes: entry("v1").into_bytes(),
-                    },
-                ],
-            )
-            .unwrap();
-        let (revision, listings) = supervisor::declarations(&orch, "p", &ServiceOwner::Project)
+        let ready = next_stdout_frame(&mut process.events, &mut stderr).await;
+        assert_eq!(ready["type"], "ready", "{ready}");
+        assert_eq!(ready["methods"], serde_json::json!(["echo", "ping"]));
+
+        process
+            .input
+            .write(&send(serde_json::json!({
+                "type": "call", "id": "c-1", "method": "ping", "params": null,
+                "caller": {"kind": "agent", "actingFor": "cairn://p/cairn/1/1/builder"},
+                "deadlineMs": chrono::Utc::now().timestamp_millis() + 30_000
+            })))
             .await
             .unwrap();
-        assert_eq!(revision, first.sha());
+        let answer = next_stdout_frame(&mut process.events, &mut stderr).await;
+        assert_eq!(answer["id"], "c-1");
         assert_eq!(
-            listings.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-            vec!["echo"]
+            answer["value"],
+            serde_json::json!({"pong": true, "source": "s-1"}),
+            "{answer}"
         );
-        let target = ServiceRef::project("p", "cairn", "echo");
-        let request = || CallRequest {
-            project_id: "p".into(),
-            project_key: "cairn".into(),
-            owner: ServiceOwner::Project,
-            service: "echo".into(),
-            method: "ping".into(),
-            params: serde_json::Value::Null,
-            timeout: None,
-            caller: CallerFrame {
-                kind: CallerKind::Agent,
-                acting_for: "cairn://p/cairn/1/1/builder".into(),
-                agent: Some(principal.clone()),
-                viewer: None,
-                instrument: None,
-            },
-        };
-        let answer = supervisor::call(&orch, request()).await.unwrap();
-        assert_eq!(answer["version"], "v1");
-        let before = target.status(&orch).unwrap();
-        assert_eq!(answer["source"], before.source_hash.clone().unwrap());
-        let cwd = std::path::PathBuf::from(answer["cwd"].as_str().unwrap());
-        let assets = std::path::PathBuf::from(answer["assets"].as_str().unwrap());
-        assert!(cwd.starts_with(config.path().join("executor-home")));
-        assert_eq!(assets, cwd.join("runtime-assets"));
-        assert_eq!(
-            std::path::PathBuf::from(answer["entry"].as_str().unwrap()),
-            assets.join("service/main.ts")
-        );
-        assert!(!cwd.starts_with(&checkout));
-        assert!(!cwd.starts_with(first.repo_path()));
-        println!(
-            "Workspace service v1 executor={:?} generation={:?} runtime={answer}",
-            before.executor, before.generation
-        );
-        let second = store
-            .transaction(
-                first.sha(),
-                &principal,
-                "edit service",
-                &[StoreEffect::Write {
-                    path: "services/echo/main.ts".into(),
-                    bytes: entry("v2").into_bytes(),
-                }],
-            )
-            .unwrap();
-        supervisor::note_config_commit(&orch, "p");
-        let answer = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            loop {
-                if let Ok(answer) = supervisor::call(&orch, request()).await {
-                    if answer["version"] == "v2" {
-                        break answer;
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("a committed store change must reconcile the running service");
-        let after = target.status(&orch).unwrap();
-        assert_eq!(answer["version"], "v2");
-        assert_ne!(before.generation, after.generation);
-        assert_ne!(before.source_hash, after.source_hash);
-        assert_eq!(answer["source"], after.source_hash.clone().unwrap());
-        assert_ne!(first.sha(), second.sha());
-        println!(
-            "Workspace service v2 executor={:?} generation={:?} runtime={answer}",
-            after.executor, after.generation
-        );
-        supervisor::stop(&orch, &target, "smoke complete")
+
+        process
+            .input
+            .write(&send(serde_json::json!({"type": "drain"})))
             .await
             .unwrap();
+        assert_eq!(
+            next_stdout_frame(&mut process.events, &mut stderr).await["type"],
+            "drained"
+        );
+        host.release(&orch, "p", &ServiceOwner::Project, "echo")
+            .await;
     }
 
     /// A service is always relayed, the colocated machine included, so the run
@@ -953,7 +866,7 @@ serve({{ methods: {{ ping: (_params, ctx) => ({{ version: "{version}", source: c
         .unwrap();
         let owner = ServiceOwner::Thread {
             id: "t-1".into(),
-            home: cairn_uri::ThreadHome::top("spanish"),
+            name: "spanish".into(),
         };
         let spec = LaunchSpec {
             project_id: "p".into(),

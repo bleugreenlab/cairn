@@ -178,24 +178,7 @@ fn observed_alias(
 /// resource labels use, so a name in a timeline matches the row it points at.
 /// `None` for anything that does not parse as a home, which then renders raw.
 fn agent_label(node: &str) -> Option<String> {
-    // Delegated, so a child thread's home is read off its address in the one
-    // place that knows the grammar.
-    match cairn_uri::delegate_thread_descendant(parse_uri(node)?).ok()? {
-        CairnResource::Task {
-            project,
-            number,
-            exec_seq,
-            node_id,
-            task_name,
-        } if let cairn_uri::NodeAddress::Thread { home } =
-            cairn_uri::NodeAddress::new(number, exec_seq, &node_id) =>
-        {
-            Some(format!(
-                "{}/{} / {task_name}",
-                project.to_lowercase(),
-                home.path()
-            ))
-        }
+    match parse_uri(node)? {
         CairnResource::Node {
             project,
             number,
@@ -213,8 +196,18 @@ fn agent_label(node: &str) -> Option<String> {
             project.to_lowercase()
         )),
         // A thread has exactly one identifier: its name.
-        delegated => cairn_uri::thread_home_path(&delegated)
-            .map(|(project, home, _)| format!("{}/{}", project.to_lowercase(), home.path())),
+        CairnResource::Thread {
+            project,
+            name,
+            path,
+        } => {
+            let thread = format!("{}/{name}", project.to_lowercase());
+            match path.as_slice() {
+                [task, task_name] if task == "task" => Some(format!("{thread} / {task_name}")),
+                _ => Some(thread),
+            }
+        }
+        _ => None,
     }
 }
 
@@ -250,7 +243,6 @@ mod tests {
             None,
             VerificationStrength::new("allowlisted").unwrap(),
             10,
-            Vec::new(),
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(

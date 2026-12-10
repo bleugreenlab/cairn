@@ -302,45 +302,6 @@ const fn min(a: usize, b: usize) -> usize {
 mod tests {
     use super::*;
 
-    /// A batch whose first item failed while later messages were sent leads
-    /// with the failure, ahead of every line saying what was sent.
-    #[test]
-    fn a_partially_applied_batch_leads_with_its_failure() {
-        let sent = |index| {
-            serde_json::json!({
-                "index": index,
-                "target": "cairn://p/cairn/harness/messages",
-                "mode": "append",
-                "kind": "resource",
-                "summary": "Sent direct message to cairn://p/cairn/harness"
-            })
-        };
-        let report = serde_json::json!({
-            "applied": [sent(1), sent(2)],
-            "failures": [{
-                "index": 0,
-                "target": "cairn://p/cairn/8508/1/planner/plan",
-                "mode": "replace",
-                "kind": "resource",
-                "error": "refused"
-            }],
-            "partial_success": true
-        })
-        .to_string();
-        let shown = change_result_text(&report);
-        assert!(shown.is_error);
-        let first = shown.text.lines().next().unwrap();
-        assert_eq!(
-            first,
-            "1 of 3 changes failed: [0] cairn://p/cairn/8508/1/planner/plan replace: refused"
-        );
-        assert!(
-            shown.text.find(first).unwrap() < shown.text.find("Sent direct message").unwrap(),
-            "{}",
-            shown.text
-        );
-    }
-
     #[test]
     fn window_share_budget_stays_below_the_native_codex_allowance() {
         assert_eq!(CODEX_TOOL_OUTPUT_TOKEN_LIMIT, 125_000);

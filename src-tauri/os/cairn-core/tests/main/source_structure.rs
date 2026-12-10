@@ -54,10 +54,7 @@ fn the_bump_version_request_kind_is_named_nowhere() {
     assert!(!names_it("fn pin_bump_versions_order()"));
     let offenders: Vec<_> = workspace_rust_files()
         .iter()
-        .filter(|(path, source)| {
-            !path.ends_with("tests/main/source_structure.rs")
-                && (source.contains("bump_version") || source.contains("BumpVersion"))
-        })
+        .filter(|(path, _)| !path.ends_with("tests/main/source_structure.rs"))
         .flat_map(|(path, source)| {
             source
                 .lines()
@@ -240,10 +237,9 @@ fn block_in_place_is_reached_only_through_the_handoff_wrapper() {
     ];
     let offenders: Vec<String> = workspace_rust_files()
         .iter()
-        .filter(|(path, source)| {
+        .filter(|(path, _)| {
             let display = path.to_string_lossy().replace('\\', "/");
-            source.contains("block_in_place")
-                && !display.ends_with("cairn-platform/src/runtime_regions.rs")
+            !display.ends_with("cairn-platform/src/runtime_regions.rs")
                 && !display.ends_with("tests/main/source_structure.rs")
         })
         .flat_map(|(path, source)| {
@@ -310,59 +306,25 @@ fn offenders_outside(
     needles: &[&str],
     allowed: &[&str],
 ) -> Vec<String> {
-    Scan::new(files).offenders_outside(needles, allowed)
-}
-
-/// `files` for one or more needle scans, with the set of test-only files among
-/// them worked out at most once, and only when a scan meets a file it has to
-/// rule on: that set costs a pass over every declaring file, while most bans
-/// match no file outside their allowlist at all.
-struct Scan<'a> {
-    files: &'a [(PathBuf, String)],
-    test_only: std::cell::OnceCell<HashSet<PathBuf>>,
-}
-
-impl<'a> Scan<'a> {
-    fn new(files: &'a [(PathBuf, String)]) -> Self {
-        Self {
-            files,
-            test_only: std::cell::OnceCell::new(),
+    let test_only = test_only_module_files(files);
+    let mut offenders = Vec::new();
+    for (path, source) in files {
+        let display = path.to_string_lossy().into_owned();
+        if display.ends_with("tests/main/source_structure.rs")
+            || allowed.iter().any(|allow| display.ends_with(allow))
+            || test_only.contains(path)
+        {
+            continue;
         }
-    }
-
-    /// [`offenders_outside`] over this scan's files.
-    fn offenders_outside(&self, needles: &[&str], allowed: &[&str]) -> Vec<String> {
-        let mut offenders = Vec::new();
-        for (path, source) in self.files {
-            // No line can hold a needle the whole file does not.
-            if !needles.iter().any(|needle| source.contains(needle)) {
-                continue;
-            }
-            let display = path.to_string_lossy().into_owned();
-            if display.ends_with("tests/main/source_structure.rs")
-                || allowed.iter().any(|allow| display.ends_with(allow))
-                || self
-                    .test_only
-                    .get_or_init(|| test_only_module_files(self.files))
-                    .contains(path)
-            {
-                continue;
-            }
-            for (line_number, line) in non_test_lines(source) {
-                for needle in needles {
-                    if line.contains(needle) {
-                        offenders.push(format!("{display}:{line_number} ({needle})"));
-                    }
+        for (line_number, line) in non_test_lines(source) {
+            for needle in needles {
+                if line.contains(needle) {
+                    offenders.push(format!("{display}:{line_number} ({needle})"));
                 }
             }
         }
-        offenders
     }
-
-    /// [`sites_of`] over this scan's files.
-    fn sites_of(&self, needle: &str) -> Vec<String> {
-        self.offenders_outside(&[needle], &[])
-    }
+    offenders
 }
 
 /// Files the compiler builds only under `cfg(test)`, which the bans skip whole
@@ -382,23 +344,15 @@ fn test_only_module_files(files: &[(PathBuf, String)]) -> HashSet<PathBuf> {
     // Each declared file, with every (declaring file, gated) that names it.
     let mut declarations: HashMap<PathBuf, Vec<(&Path, bool)>> = HashMap::new();
     for (path, source) in files {
-        // Most files declare no out-of-line module, and the live lines are a
-        // pass over the whole file, so both wait for a declaration.
-        if !source.contains("mod ") {
-            continue;
-        }
-        let mut live: Option<HashSet<usize>> = None;
+        let live: HashSet<usize> = non_test_lines(source)
+            .into_iter()
+            .map(|(number, _)| number)
+            .collect();
         let lines: Vec<&str> = source.lines().collect();
         for (index, line) in lines.iter().enumerate() {
             let Some(name) = declared_module(line) else {
                 continue;
             };
-            let live = live.get_or_insert_with(|| {
-                non_test_lines(source)
-                    .into_iter()
-                    .map(|(number, _)| number)
-                    .collect()
-            });
             let mut gated = !live.contains(&(index + 1));
             let mut path_attribute = None;
             for attribute in lines[..index]
@@ -546,337 +500,6 @@ fn credential_stores_are_reached_only_through_the_broker() {
     );
 }
 
-/// A child thread parses as `CairnResource::Thread { home: parent, path:
-/// [child, ..] }`, so a raw pattern on the variant reads the parent's home as
-/// the thread and the child's name as a sub-path: the child is refused or
-/// silently becomes its parent (cairn/8796). Outside the grammar crate a thread
-/// address is read only through `cairn_uri::thread_root`, `thread_home_path`
-/// or `owning_thread_home`, which split the child. Construction goes through
-/// `cairn_uri::build_thread_uri` or the parser, so nothing outside cairn-uri
-/// names the variant's fields at all.
-const RAW_THREAD_MATCH: &str = "CairnResource::Thread {";
-/// The one form allowed: it binds no field, so it cannot misread a child, and
-/// an exhaustive match over every variant (read dispatch) has to name it.
-const FIELDLESS_THREAD_MATCH: &str = "CairnResource::Thread { .. }";
-
-fn raw_thread_matches(files: &[(PathBuf, String)]) -> Vec<String> {
-    let test_only = test_only_module_files(files);
-    let mut found = Vec::new();
-    for (path, source) in files {
-        if !source.contains(RAW_THREAD_MATCH)
-            || test_only.contains(path)
-            || path.ends_with("tests/main/source_structure.rs")
-            || path
-                .components()
-                .any(|part| part.as_os_str() == "cairn-uri")
-        {
-            continue;
-        }
-        for (number, line) in non_test_lines(source) {
-            if line
-                .replace(FIELDLESS_THREAD_MATCH, "")
-                .contains(RAW_THREAD_MATCH)
-            {
-                found.push(format!("{}:{number}", path.display()));
-            }
-        }
-    }
-    found
-}
-
-#[test]
-fn thread_addresses_are_read_only_through_the_grammars_child_split() {
-    let offenders = raw_thread_matches(&workspace_rust_files());
-    assert!(
-        offenders.is_empty(),
-        "a raw `{RAW_THREAD_MATCH}` pattern misreads a child thread's address as its \
-         parent's: read it through cairn_uri::thread_root (the thread itself), \
-         cairn_uri::thread_home_path (its home and the path beneath it) or \
-         cairn_uri::owning_thread_home instead (`{FIELDLESS_THREAD_MATCH}`, which \
-         binds no field, is allowed): {offenders:?}"
-    );
-}
-
-/// The ban above must see a live raw match outside cairn-uri and pass over the
-/// grammar crate, test modules and the field-less form, or it passes by
-/// matching nothing.
-#[test]
-fn the_raw_thread_match_detector_sees_live_code_outside_the_grammar() {
-    let live =
-        "fn f(r: CairnResource) {\n    if let CairnResource::Thread { path, .. } = r {}\n    \
-                let _ = matches!(r, CairnResource::Thread { .. });\n}\n";
-    let gated = format!("#[cfg(test)]\nmod tests {{\n{live}}}\n");
-    let files = vec![
-        (
-            PathBuf::from("/w/os/cairn-core/src/live.rs"),
-            live.to_string(),
-        ),
-        (PathBuf::from("/w/os/cairn-core/src/gated.rs"), gated),
-        (
-            PathBuf::from("/w/os/cairn-uri/src/thread.rs"),
-            live.to_string(),
-        ),
-    ];
-    assert_eq!(
-        raw_thread_matches(&files),
-        vec!["/w/os/cairn-core/src/live.rs:2".to_string()]
-    );
-}
-
-/// Every pattern that binds a field is caught, whatever surrounds it, and
-/// only the field-less form passes.
-#[test]
-fn the_raw_thread_match_detector_refuses_every_field_binding_shape() {
-    let scan = |body: &str| {
-        raw_thread_matches(&[(
-            PathBuf::from("/w/os/cairn-core/src/site.rs"),
-            format!("fn f(r: &CairnResource) {{\n{body}\n}}\n"),
-        )])
-    };
-    for binding in [
-        "    if let CairnResource::Thread { home, .. } = r {}",
-        "    if let CairnResource::Thread { path: p, .. } = r {}",
-        "    let _ = matches!(r, CairnResource::Thread { path, .. } if path.is_empty());",
-        "    match r {\n        CairnResource::Thread {\n            project,\n            home,\n            path,\n        } => {}\n        _ => {}\n    }",
-        "    let _ = matches!(r, CairnResource::Thread { .. } | CairnResource::Thread { home, .. });",
-    ] {
-        assert_eq!(scan(binding).len(), 1, "must be caught: {binding}");
-    }
-    for fieldless in [
-        "    let _ = matches!(r, CairnResource::Thread { .. });",
-        "    if let thread @ CairnResource::Thread { .. } = r { let _ = cairn_uri::thread_root(thread); }",
-    ] {
-        assert!(scan(fieldless).is_empty(), "binds no field: {fieldless}");
-    }
-}
-
-/// Every non-test `path:line` in workspace Rust whose line contains `needle`.
-fn sites_of(files: &[(PathBuf, String)], needle: &str) -> Vec<String> {
-    Scan::new(files).sites_of(needle)
-}
-
-/// A stored secret becomes plaintext in one place: the broker, which registers
-/// what it unseals before returning it.
-///
-/// The secret store's only plaintext read demands a `BrokerKey`, so the ban is
-/// on making one and on calling `unseal`: exactly one construction, and every
-/// call, inside `security/broker.rs`. A `use` that names `unseal_slot` elsewhere is
-/// caught too, so an imported free-standing call cannot slip past the `.`
-/// form. `BrokeredSecret::registered` is the carrier's constructor, and a
-/// carrier made outside the broker would look brokered without having been
-/// registered. Each needle must also be found where it belongs, so the test
-/// cannot pass by matching nothing.
-#[test]
-fn secrets_are_unsealed_only_by_the_broker() {
-    let files = workspace_rust_files();
-    let scan = Scan::new(&files);
-    let in_broker = |sites: &[String]| {
-        sites
-            .iter()
-            .filter(|site| site.contains("cairn-core/src/security/broker.rs:"))
-            .count()
-    };
-    for needle in [
-        "BrokerKey::new",
-        ".unseal_slot(",
-        "BrokeredSecret::registered(",
-    ] {
-        let sites = scan.sites_of(needle);
-        let outside: Vec<_> = sites
-            .iter()
-            .filter(|site| !site.contains("cairn-core/src/security/broker.rs:"))
-            .collect();
-        assert!(
-            outside.is_empty(),
-            "{needle} belongs only in the broker, which registers what it unseals: {outside:?}"
-        );
-        assert!(
-            in_broker(&sites) > 0,
-            "{needle} no longer appears in the broker"
-        );
-    }
-    assert_eq!(
-        in_broker(&scan.sites_of("BrokerKey::new")),
-        1,
-        "the broker holds exactly one BrokerKey"
-    );
-    let imports: Vec<String> = scan
-        .sites_of("unseal_slot")
-        .into_iter()
-        .filter(|site| {
-            let Some((path, number)) = site
-                .rsplit_once(" (")
-                .and_then(|(location, _)| location.rsplit_once(':'))
-            else {
-                return false;
-            };
-            let Ok(number) = number.parse::<usize>() else {
-                return false;
-            };
-            files
-                .iter()
-                .find(|(file, _)| file.to_string_lossy() == path)
-                .and_then(|(_, source)| source.lines().nth(number - 1))
-                .is_some_and(|line| {
-                    let line = line.trim_start();
-                    line.starts_with("use ") || line.starts_with("pub use ")
-                })
-        })
-        .collect();
-    assert!(
-        imports.is_empty(),
-        "unseal_slot is called by its method path, never imported: {imports:?}"
-    );
-}
-
-/// One secret store, one AEAD. The store's sealing and its data key's holder
-/// each have a single home, so a second at-rest secret scheme cannot be born
-/// beside them unnoticed. (The legacy stores this replaces are retired family
-/// by family; their needles join this test as each one goes.)
-#[test]
-fn one_secret_store() {
-    assert_only_in(
-        &["XChaCha20Poly1305"],
-        &["cairn-secret-store/src/seal.rs"],
-        "secret store values are sealed in one place",
-    );
-    assert_only_in(
-        &["computer.cairn.secret-store"],
-        &["cairn-secret-store/src/custody/mod.rs"],
-        "the data key's keychain name has one home",
-    );
-    let files = workspace_rust_files();
-    for (home, needle) in [
-        ("cairn-secret-store/src/seal.rs", "XChaCha20Poly1305"),
-        (
-            "cairn-secret-store/src/custody/mod.rs",
-            "computer.cairn.secret-store",
-        ),
-    ] {
-        assert!(
-            files
-                .iter()
-                .any(|(path, source)| path.ends_with(home) && source.contains(needle)),
-            "{needle} no longer appears in {home}"
-        );
-    }
-}
-
-/// The secret store is written from desktop mutation routes, Cairn's own
-/// minting and refresh code, and the migrator, never from an agent's tool
-/// call: `put` records whatever provenance its caller passes, so the origin
-/// restriction is structural.
-#[test]
-fn the_secret_store_is_never_written_from_tool_dispatch() {
-    let files: Vec<_> = workspace_rust_files()
-        .into_iter()
-        .filter(|(path, _)| {
-            let path = path.to_string_lossy();
-            path.contains("cairn-core/src/mcp/handlers/") || path.contains("dispatch_tool")
-        })
-        .collect();
-    assert!(
-        !files.is_empty(),
-        "the tool dispatch handlers moved; update this test"
-    );
-    for needle in ["store::put(", "store::delete(", "secret_store::backend("] {
-        let sites = sites_of(&files, needle);
-        assert!(
-            sites.is_empty(),
-            "tool dispatch must not write the secret store ({needle}): {sites:?}"
-        );
-    }
-}
-
-/// The secret store's escrow and restore acts are the desktop operator's.
-///
-/// Issuing a recovery code, restoring, resetting after a lost key and copying
-/// the store's bytes are named only by the store's crate, the core module that
-/// journals them, and the runner module that gates them on the desktop
-/// operator credential. Nothing an agent's tool call, a resource mutation or a
-/// signed-in admin's invoke reaches can name them.
-#[test]
-fn secret_store_escrow_is_reached_only_from_the_desktop_operator_path() {
-    const HOMES: &[&str] = &[
-        "cairn-secret-store/src/",
-        "cairn-core/src/security/secret_store.rs",
-        "cairn-core/src/security/secret_store_escrow.rs",
-        "cairn-transport/src/routes/invoke/sync_commands/secret_store.rs",
-        // The desktop's Touch ID half, which forwards to the runner's.
-        "src-tauri/src/commands/secret_store.rs",
-    ];
-    let files = workspace_rust_files();
-    for needle in [
-        "issue_recovery_code(",
-        "dismiss_recovery_code(",
-        "snapshot_bytes(",
-        "reset_after_key_loss(",
-        "open_backup(",
-        "escrow::restore(",
-        "escrow::reset(",
-    ] {
-        let sites = sites_of(&files, needle);
-        let outside: Vec<_> = sites
-            .iter()
-            .filter(|site| !HOMES.iter().any(|home| site.contains(home)))
-            .collect();
-        assert!(
-            outside.is_empty(),
-            "{needle} is a desktop operator act, named only in its homes: {outside:?}"
-        );
-        assert!(
-            !sites.is_empty(),
-            "{needle} no longer appears; update this test"
-        );
-    }
-
-    let gate = files
-        .iter()
-        .find(|(path, _)| {
-            path.to_string_lossy()
-                .ends_with("cairn-transport/src/routes/invoke/sync_commands/secret_store.rs")
-        })
-        .map(|(_, source)| source.clone())
-        .expect("the runner's secret store commands moved; update this test");
-    let body = gate
-        .split("pub(super) async fn handle(")
-        .nth(1)
-        .and_then(|rest| rest.split("#[cfg(test)]").next())
-        .expect("the handler is where it was");
-    let arms: Vec<&str> = body.split("\n        \"secret_store_").skip(1).collect();
-    let mut names: Vec<&str> = arms
-        .iter()
-        .map(|arm| arm.split('"').next().unwrap_or_default())
-        .collect();
-    names.sort_unstable();
-    assert_eq!(
-        names,
-        [
-            "issue_recovery_code",
-            "issue_recovery_code_key_prepare",
-            "recovery_code_dismissed",
-            "reset",
-            "reset_key_prepare",
-            "restore",
-            "restore_key_prepare",
-            "status_detail",
-        ],
-        "one arm per command"
-    );
-    for arm in arms {
-        let name = arm.split('"').next().unwrap_or_default();
-        let first_act = arm
-            .lines()
-            .skip(1)
-            .find(|line| !line.trim().starts_with("const "))
-            .unwrap_or_default();
-        assert!(
-            first_act.contains("desktop_operator(identity"),
-            "secret_store_{name} must refuse all but the desktop operator before anything else"
-        );
-    }
-}
-
 /// The GitHub App's private key is signed with in exactly one place.
 ///
 /// This is the structural half of "provider operations are broker-performed".
@@ -958,9 +581,6 @@ fn brokered_plaintext_is_unwrapped_only_where_it_is_injected() {
             // embed and chat requests to the deployment, and held in the
             // keychain (and registered for redaction) by the key registry.
             "cairn-exec/src/deployment.rs",
-            // A peer weight grant's bearer: hashed by the holder's blob server
-            // to check the requests that present it.
-            "cairn-exec/src/blob_server.rs",
             "backends/inference/adapter.rs",
             "orchestrator/inference_keys.rs",
         ],
@@ -1553,23 +1173,6 @@ fn only_the_stored_status_setters_write_operator_notifications_and_job_input_cou
     );
 }
 
-/// A wake owed to a child thread's parent is written only by its setters: the
-/// notification setter that routes a cause to the parent owes it, and the
-/// delivery pass records what became of it. A second writer could owe a cause
-/// twice or drop one owed.
-#[test]
-fn only_the_stored_status_setters_write_parent_wakes() {
-    assert_only_in(
-        &[
-            "INTO parent_wakes",
-            "UPDATE parent_wakes",
-            "DELETE FROM parent_wakes",
-        ],
-        &["stored_status/parent_wakes.rs"],
-        "parent_wakes is written only by cairn_db::stored_status::parent_wakes",
-    );
-}
-
 /// The inputs a notification entry stands on, by the statement that writes
 /// them.
 const NOTIFICATION_INPUT_WRITES: &[&str] = &[
@@ -1636,11 +1239,6 @@ const NOTIFICATION_INPUT_EXCEPTIONS: &[(&str, &str, &str)] = &[
         "mcp/handlers/host_wait_successor.rs",
         "start_turn_for_run",
         "starts a turn: running",
-    ),
-    (
-        "mcp/handlers/planning.rs",
-        "check_forward_conn",
-        "rewrites a source question's source_prompt_id to itself, so a forward conflicts with an answer of it; no state change",
     ),
     (
         "mcp/handlers/permission.rs",
@@ -1810,7 +1408,6 @@ const STORED_STATUS_INPUTS: &[(&str, &[&str], bool, &[&str])] = &[
             "artifact_version_inserted",
             "artifact_confirmed",
             "job_artifacts_removing",
-            "artifact_chain_removing",
             "job_deleted",
         ],
     ),

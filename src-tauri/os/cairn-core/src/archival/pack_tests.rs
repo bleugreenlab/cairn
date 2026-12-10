@@ -125,7 +125,7 @@ fn skipped(report: &PackReport) -> Vec<(&str, &str)> {
 /// archive cannot stand in for.
 async fn db_with_store(name: &str, store: Arc<dyn ContentStore>) -> LocalDb {
     let path = tempfile::tempdir().unwrap().keep().join(name);
-    let db = LocalDb::open_unsynced_for_test(&path).await.unwrap();
+    let db = LocalDb::open(&path).await.unwrap();
     MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
         .run(&db)
         .await

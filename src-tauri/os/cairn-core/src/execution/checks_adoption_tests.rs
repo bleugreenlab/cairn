@@ -82,7 +82,6 @@ pub(super) async fn boot(home: &Path, local: Arc<LocalDb>) -> Orchestrator {
         home.to_path_buf(),
         crate::resource_support::testing::port(),
     )
-    .fixture_compute_budgets()
     .jj_binary_path(crate::jj::tests::jj_bin().unwrap_or_else(|| "jj".into()))
     .build();
     orch.fleet.await_restart_adoptions_loaded().await;
@@ -117,7 +116,6 @@ pub(super) fn result(orch: &Orchestrator) -> crate::fleet::UnboundResult {
         stop: None,
         build_jobs: None,
         unrecorded_cache_checkpoint: None,
-        profile_refusal: None,
         build_job_processes: None,
         operator_environment: None,
     };
@@ -166,7 +164,7 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
         },
         sealed_coordinate: crate::execution::cache::SealedCheckCoordinate::new(
             "original-commit",
-            cairn_config::project_source::ConfigRevision::InTreeCommit("original-commit".into()),
+            "original-commit",
             "original-tree",
             "original-input",
         ),
@@ -181,11 +179,7 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
             base_entries: None,
             base_findings: None,
         },
-        governing_revision: cairn_config::project_source::ConfigRevision::InTreeCommit(
-            "original-commit".into(),
-        ),
-        workspace_policy: None,
-        sealed_workspace_check: None,
+        defined_by_commit: "original-commit".into(),
         configured_check: configured,
         placement: EffectiveCheckPlacement {
             selector: None,
@@ -194,7 +188,6 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
             note: None,
         },
         plan: CheckPlan {
-            workspace_inputs_reusable: true,
             name: "smoke".into(),
             applies: true,
             command: "echo smoke".into(),
@@ -205,9 +198,7 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
             config_error: None,
             verdict_platforms: vec!["linux".into()],
             verdict_runtime: vec![],
-            memory_class: Default::default(),
         },
-        related: None,
         timeout_ms: 1000,
         capture: None,
     }
@@ -229,10 +220,11 @@ fn producer() -> CheckRunProducer {
         tool_use_id: "main-cadence:project-a:smoke:linux".into(),
         node_kind: "main-check".into(),
         owner_job_id: None,
-        seat: crate::fleet::seat::CheckSeat::Cadence {
-            purpose: crate::fleet::purpose::PurposeKey::main_cadence("project-a", "smoke", "linux"),
-            standing_from_unix_ms: 0,
-        },
+        purpose: Some(crate::fleet::purpose::PurposeKey::main_cadence(
+            "project-a",
+            "smoke",
+            "linux",
+        )),
     }
 }
 
@@ -471,13 +463,12 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
     )
     .await
     .unwrap();
-    let claim_hold = HeldConflict::hold(&orch.db.local, 1).await;
     orch.db
         .local
         .execute_script(
             "CREATE TRIGGER fail_claim_commit BEFORE UPDATE OF state ON check_lane_adoption_waiters
          WHEN NEW.state='recorded' BEGIN
-         UPDATE fixture_conflict SET n = n + 1 WHERE id = 1; END;",
+         SELECT RAISE(ABORT,'fixture crash after observation commit (Write-write conflict)'); END;",
         )
         .await
         .unwrap();
@@ -501,7 +492,10 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
         .await
         .expect("the waiter commit must actually be rejected after observation commit")
         .expect("the retry listener stays installed");
-    assert!(failure.contains("Write-write conflict"), "{failure}");
+    assert!(
+        failure.contains("fixture crash after observation commit"),
+        "{failure}"
+    );
     assert!(
         !first.is_finished(),
         "persistence failures must retain the recorder for retry"
@@ -542,7 +536,6 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
     assert_no_release(&mut frames);
 
     let local = orch.db.local.clone();
-    claim_hold.release().await;
     local
         .execute("DROP TRIGGER fail_claim_commit", ())
         .await
@@ -1345,7 +1338,6 @@ fn recording_plan(
     producer: &CheckProducer,
 ) -> serde_json::Value {
     let plan = CheckPlan {
-        workspace_inputs_reusable: true,
         name: name.into(),
         applies: true,
         command: format!("echo {name}"),
@@ -1356,11 +1348,10 @@ fn recording_plan(
         config_error: None,
         verdict_platforms: vec!["linux".into()],
         verdict_runtime: vec![],
-        memory_class: Default::default(),
     };
     let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
         "original-commit",
-        cairn_config::project_source::ConfigRevision::InTreeCommit("original-commit".into()),
+        "original-commit",
         "original-tree",
         input,
     );
@@ -1479,7 +1470,6 @@ async fn shared_manual_grant(
         )
         .await
         .unwrap();
-    crate::projects::library_trust::trust_for_test(&local, "p").await;
     local.execute_script(
         "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
            VALUES('testing','p','testing','active','none',1,1);
@@ -1502,7 +1492,6 @@ async fn shared_manual_grant(
         commit.clone(),
         "second",
         None,
-        crate::execution::selection::RequestedSelection::Full,
     )
     .await
     .expect("the original manual contract is resolved from the real sealed commit");
@@ -1557,14 +1546,7 @@ async fn shared_manual_grant(
     let mut manual = cairn_common::task::spawn(async move {
         manual_orch
             .fleet
-            .submit_pure_verdict_check(
-                &manual_orch,
-                manual_request,
-                manual_item,
-                None,
-                None,
-                crate::fleet::seat::CheckSeat::Ordinary,
-            )
+            .submit_pure_verdict_check(&manual_orch, manual_request, manual_item, None, None, None)
             .await
     });
     let entry_id = loop {
@@ -1650,10 +1632,7 @@ async fn shared_manual_grant(
                 batch_item("second", &cadence_input, "main-cadence:p:second:linux"),
                 None,
                 None,
-                crate::fleet::seat::CheckSeat::Cadence {
-                    purpose: key,
-                    standing_from_unix_ms: 0,
-                },
+                Some(key),
             )
             .await
     });
@@ -1785,22 +1764,18 @@ async fn shared_manual_grant(
     // waits out the pool's busy timeout. Neither trigger can fire before the
     // driver below, since nothing records an observation or finalizes the
     // physical claim until then.
-    let mut observation_hold = None;
     if reject_observation {
-        observation_hold = Some(HeldConflict::hold(&local, 2).await);
         local.execute_script(
             "CREATE TRIGGER reject_second_observation BEFORE INSERT ON check_result_observations
              WHEN NEW.check_name='second' BEGIN
-             UPDATE fixture_conflict SET n = n + 1 WHERE id = 2; END;"
+             SELECT RAISE(ABORT,'fixture rejects second observation (Write-write conflict)'); END;"
         ).await.unwrap();
     }
-    let mut finalization_hold = None;
     if reject_finalization {
-        finalization_hold = Some(HeldConflict::hold(&local, 3).await);
         local.execute_script(
             "CREATE TRIGGER reject_physical_finalization BEFORE UPDATE OF state ON check_lane_adoptions
              WHEN NEW.state='recorded' BEGIN
-             UPDATE fixture_conflict SET n = n + 1 WHERE id = 3; END;"
+             SELECT RAISE(ABORT,'fixture rejects physical finalization (Write-write conflict)'); END;"
         ).await.unwrap();
     }
     let restarted_home = home.path().join("restarted-shared");
@@ -2002,7 +1977,10 @@ async fn shared_manual_grant(
             .await
             .expect("the physical finalization UPDATE must actually be rejected")
             .expect("the finalization retry listener remains installed");
-        assert!(failure.contains("Write-write conflict"), "{failure}");
+        assert!(
+            failure.contains("fixture rejects physical finalization"),
+            "{failure}"
+        );
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
                 let consumers = claims::waiters(&local, REQUEST, ATTEMPT).await.unwrap();
@@ -2031,9 +2009,6 @@ async fn shared_manual_grant(
         );
         assert_eq!(probes.load(Ordering::SeqCst), 0);
         assert_no_release(&mut restarted_frames);
-        if let Some(hold) = finalization_hold.take() {
-            hold.release().await;
-        }
         local
             .execute_script("DROP TRIGGER reject_physical_finalization;")
             .await
@@ -2044,7 +2019,10 @@ async fn shared_manual_grant(
             .await
             .expect("the observation insert must actually fail, not merely run slowly")
             .expect("the recording retry probe remains installed");
-        assert!(failure.contains("Write-write conflict"), "{failure}");
+        assert!(
+            failure.contains("fixture rejects second observation"),
+            "{failure}"
+        );
         assert_eq!(
             local
                 .query_opt(
@@ -2070,9 +2048,6 @@ async fn shared_manual_grant(
             pending.state.as_str(),
             "lost" | "cancelled" | "recorded"
         ));
-        if let Some(hold) = observation_hold.take() {
-            hold.release().await;
-        }
         local
             .execute("DROP TRIGGER reject_second_observation", ())
             .await
@@ -2427,7 +2402,6 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
     // after the wave's miss filter and before the engine's cache phase.
     let configured: CheckCommand = serde_yaml::from_str("command: \"echo smoke\"\n").unwrap();
     let plan = CheckPlan {
-        workspace_inputs_reusable: true,
         name: "smoke".into(),
         applies: true,
         command: "echo smoke".into(),
@@ -2443,7 +2417,6 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
             &configured,
             check_toolchain_identity(),
         ),
-        memory_class: Default::default(),
     };
     record_fresh_check_observation(
         local.clone(),
@@ -2585,7 +2558,7 @@ fn reusable_smoke_observation(input_hash: &str, environment: String) -> FreshChe
         publication_id: None,
         sealed_coordinate: crate::execution::cache::SealedCheckCoordinate::new(
             "commit-source",
-            cairn_config::project_source::ConfigRevision::InTreeCommit("commit-source".into()),
+            "commit-source",
             "tree-source",
             input_hash,
         ),
@@ -2607,9 +2580,7 @@ fn reusable_smoke_observation(input_hash: &str, environment: String) -> FreshChe
         build_jobs: None,
         project_id: "p".into(),
         commit_sha: "commit-source".into(),
-        governing_revision: cairn_config::project_source::ConfigRevision::InTreeCommit(
-            "commit-source".into(),
-        ),
+        defined_by_commit_sha: "commit-source".into(),
         tree_hash: "tree-source".into(),
         check_name: "smoke".into(),
         input_hash: input_hash.into(),
@@ -2670,37 +2641,6 @@ impl Drop for RetryListener {
     }
 }
 
-/// Holds one row of `fixture_conflict` in an open transaction, so a trigger
-/// body that writes that row fails the guarded write with the engine's own
-/// write-write conflict, which the recorders retry, until [`Self::release`].
-/// A `RAISE` reports a constraint failure, which they rightly treat as a
-/// refusal.
-pub(super) struct HeldConflict(cairn_db::storage::TrackedConnection);
-
-impl HeldConflict {
-    pub(super) async fn hold(db: &crate::storage::LocalDb, row: i64) -> Self {
-        db.execute_script(format!(
-            "CREATE TABLE IF NOT EXISTS fixture_conflict(id INTEGER PRIMARY KEY, n INTEGER NOT NULL);
-             INSERT OR IGNORE INTO fixture_conflict(id, n) VALUES ({row}, 0);"
-        ))
-        .await
-        .unwrap();
-        let conn = db.connect().await.unwrap();
-        conn.execute("BEGIN CONCURRENT", ()).await.unwrap();
-        conn.execute(
-            format!("UPDATE fixture_conflict SET n = n + 1 WHERE id = {row}").as_str(),
-            (),
-        )
-        .await
-        .unwrap();
-        Self(conn)
-    }
-
-    pub(super) async fn release(self) {
-        self.0.execute("ROLLBACK", ()).await.unwrap();
-    }
-}
-
 pub(super) fn observe_retry(id: String) -> (RetryListener, mpsc::UnboundedReceiver<String>) {
     let (sender, receiver) = mpsc::unbounded_channel();
     assert!(RECORDING_RETRIES
@@ -2720,7 +2660,7 @@ async fn explicit_turn_end_producer_ignores_a_misleading_requested_stream_label(
         serde_json::from_value(physical.recording_plans[0].clone()).unwrap();
     let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
         "head",
-        cairn_config::project_source::ConfigRevision::InTreeCommit("head".into()),
+        "head",
         "tree",
         "explicit-turn-end-input",
     );
@@ -2730,9 +2670,7 @@ async fn explicit_turn_end_producer_ignores_a_misleading_requested_stream_label(
         "project-a",
         CheckRunCommit {
             evaluated: "head",
-            governing_revision: &cairn_config::project_source::ConfigRevision::InTreeCommit(
-                "head".into(),
-            ),
+            defined_by: "head",
         },
         "tree",
         "job",
@@ -2905,7 +2843,6 @@ async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_
         home.path().to_path_buf(),
         crate::resource_support::testing::port(),
     )
-    .fixture_compute_budgets()
     .jj_binary_path(crate::jj::tests::jj_bin().unwrap_or_else(|| "jj".into()))
     .build();
     second.fleet.await_restart_adoptions_loaded().await;

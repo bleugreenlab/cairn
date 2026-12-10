@@ -276,12 +276,6 @@ pub(crate) fn classify_unavailable(
         // The work ran, partly, and its tree went away under it. Presenting it
         // again would run it twice; the caller is told what happened instead.
         CellUnavailableReason::BuildVolumeLost { .. } => PlacementVerdict::Structural,
-        // The fence the work carries names a residency the machine has since
-        // replaced. Time does not revive it: presented again under the same
-        // fence it meets the same refusal. The run tool acquires the job's
-        // current residency and presents the batch under that fence instead,
-        // which is a new placement rather than a wait.
-        CellUnavailableReason::ResidencySuperseded => PlacementVerdict::Structural,
     }
 }
 

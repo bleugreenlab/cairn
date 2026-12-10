@@ -8,23 +8,14 @@ use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;
 
-/// The `kind` filter's help: the public kinds of `SearchContentType` in its
-/// order. `cairn-common` cannot see that enumeration, so cairn-core's
-/// `the_kind_help_lists_every_public_kind` holds this text to it.
-pub const SEARCH_KIND_VALUES: &str =
-    "comma list of issue, comment, artifact, chat_turn, message, post, tenet, thread_row";
-
 macro_rules! search_description {
     ($scope:literal) => {
         concat!(
             $scope,
-            " The corpus is issues (with their labels), comments, artifacts (every version, one hit \
-             per artifact), messages (directs, issue, thread and board messages, each at its own \
-             cairn://p/KEY/messages/N and found from its sender's and every recipient's scope), \
-             chat turns (one document per indexed transcript event, packed history included), \
-             posts, tenets (with their verdicts) and thread-database rows; docs/search.md lists \
-             what it does not cover and where to look instead. It returns only what a plain read \
-             would: an outside client's grant excludes thread_row (cairn/8011).\n\
+            " The corpus is issues, comments, artifacts, messages, chat turns (one document per \
+             indexed transcript event, packed history included), posts, tenets and thread-database \
+             rows. It returns only what a plain read would: an outside client's grant excludes \
+             thread_row (cairn/8011).\n\
              q= ranks lexically, two lines per hit (uri, kind, time, role, turn span, then an \
              excerpt), and adjacent turns of one conversation merge into one hit. Add &semantic to \
              fuse in the meaning lane (about 1 s slower).\n\
@@ -32,8 +23,8 @@ macro_rules! search_description {
              else (live application state is cairn://db?sql=):\n\
              documents(key, uri, kind, project, issue, node, turn, thread, role, title, body, \
              created_at): key is the unique `type:id` source key; uri opens the document, and \
-             several events of one turn share it, as do an artifact's versions; kind is \
-             issue|comment|artifact|chat_turn|message|post|tenet|thread_row; project and thread are today's names (NULL for a \
+             several events of one turn share it; kind is issue|comment|artifact|message|\
+             chat_turn|post|tenet|thread_row; project and thread are today's names (NULL for a \
              workspace post or a document outside any thread); issue is the issue number; node is \
              `exec/node[/task/T]`; turn is the transcript turn; created_at is epoch seconds.\n\
              thread_rows(key, uri, thread, table_name, row_key, row, created_at): one per row of a \
@@ -65,11 +56,11 @@ macro_rules! search_projections {
             },
             ProjectionSpec {
                 key: "sql",
-                values: "one read-only SELECT/WITH over documents, thread_rows and hits() (literal and unencoded: do not URL-encode it); cut after 5 s",
+                values: "one read-only SELECT/WITH over documents, thread_rows and hits(); cut after 5 s",
             },
             ProjectionSpec {
                 key: "kind",
-                values: SEARCH_KIND_VALUES,
+                values: "comma list of issue, comment, artifact, message, chat_turn, post, tenet, thread_row",
             },
             ProjectionSpec {
                 key: "since",
@@ -89,7 +80,7 @@ macro_rules! search_projections {
             },
             ProjectionSpec {
                 key: "role",
-                values: "assistant|user|tool (chat turns) | user|agent (comments) | agent|operator|system (messages; system is machine notices such as main cadence and started-working lines)",
+                values: "assistant|user|tool (chat turns) | user|agent (comments)",
             },
             ProjectionSpec {
                 key: "in",
@@ -105,7 +96,7 @@ macro_rules! search_projections {
             },
             ProjectionSpec {
                 key: "semantic",
-                values: "flag (bare or =true|false|1|0) with q=: also match by meaning; about 1 s slower",
+                values: "bare flag with q=: also match by meaning; about 1 s slower",
             },
             $($extra,)*
         ]

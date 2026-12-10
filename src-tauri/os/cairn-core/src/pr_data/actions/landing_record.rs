@@ -162,13 +162,6 @@ struct PublicationDetail {
     local: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     issue_generation: Option<i64>,
-    /// Whether the trusted preview policy matched the diff this publication
-    /// lands (`previews::hold::validate`), however the hold was then released:
-    /// evidence, an operator waiver, or a Cairn-unavailable release. The
-    /// adoption denominator reads it; intents journaled before it existed
-    /// omit it, and stay unknown rather than not-required.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    preview_required: Option<bool>,
     /// An operator request's intent: who landed it, in place of a merge
     /// request. The journal writes it as the last key (`merge::journal_detail`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,7 +210,6 @@ fn intent_detail(publication: &Publication) -> Result<String, String> {
         publication: publication.clone(),
         local: None,
         issue_generation: None,
-        preview_required: None,
         subject: None,
     })
     .map_err(|error| format!("the publication intent is unserializable: {error}"))
@@ -231,15 +223,13 @@ fn parse_intent(detail: &str) -> Option<Publication> {
 
 /// Journal that `publication` is about to be pushed. A publication whose
 /// intent was not journaled must not be pushed: it would be a landing no
-/// recovery could find. `preview_required` is what the landing's preview hold
-/// judged of this exact publication's diff.
+/// recovery could find.
 pub(super) async fn journal_publication_intent(
     db: &LocalDb,
     attempt: &MergeAttemptJournal<'_>,
     publication: &Publication,
-    preview_required: bool,
 ) -> Result<(), String> {
-    journal_publication_intent_at(db, attempt, publication, false, preview_required).await
+    journal_publication_intent_at(db, attempt, publication, false).await
 }
 
 async fn journal_publication_intent_at(
@@ -247,7 +237,6 @@ async fn journal_publication_intent_at(
     attempt: &MergeAttemptJournal<'_>,
     publication: &Publication,
     local: bool,
-    preview_required: bool,
 ) -> Result<(), String> {
     // An operator request has no merge request, so no issue generation.
     let generation = match attempt.merge_request_id {
@@ -267,7 +256,6 @@ async fn journal_publication_intent_at(
         publication: publication.clone(),
         local: Some(local),
         issue_generation: generation,
-        preview_required: Some(preview_required),
         subject: None,
     })
     .map_err(|error| error.to_string())?;
@@ -292,10 +280,9 @@ pub(super) async fn begin_landing_publication(
     attempt: &MergeAttemptJournal<'_>,
     publication: Publication,
     local: bool,
-    preview_required: bool,
 ) -> Result<super::default_landing::PublishedLanding, String> {
     let driving = super::default_landing::PublicationInFlight::enter(attempt.attempt_id)?;
-    journal_publication_intent_at(db, attempt, &publication, local, preview_required).await?;
+    journal_publication_intent_at(db, attempt, &publication, local).await?;
     Ok(super::default_landing::PublishedLanding {
         publication,
         attempt_id: attempt.attempt_id.to_string(),
@@ -1007,7 +994,6 @@ async fn settle_publication(
                 orch,
                 &pending.job_id,
                 PrNodeResolution::Merge,
-                super::resolution::HoldWait::Wait,
             )
             .await?;
             settle(
@@ -1500,80 +1486,36 @@ async fn landed_sources_with_children(
     db: &LocalDb,
     mr_id: Option<&str>,
 ) -> Result<Vec<String>, String> {
-    match mr_id {
-        Some(mr_id) => {
-            db.query_all(LANDED_SOURCE_OF_SQL, params![mr_id.to_string()], |row| {
-                row.text(0)
-            })
-            .await
-        }
-        None => {
-            db.query_all(LANDED_SOURCES_SQL, (), |row| row.text(0))
-                .await
-        }
-    }
+    db.query_all(
+        "SELECT m.job_id FROM merge_requests m
+          WHERE m.status = 'merged'
+            AND (?1 IS NULL OR m.id = ?1)
+            AND m.merged_at = (SELECT MAX(l.merged_at) FROM merge_requests l
+                                WHERE l.project_id = m.project_id
+                                  AND l.source_branch = m.source_branch
+                                  AND l.status = 'merged')
+            AND NOT EXISTS (SELECT 1 FROM merge_requests o
+                             WHERE o.project_id = m.project_id
+                               AND o.source_branch = m.source_branch
+                               AND o.status = 'open')
+            AND NOT EXISTS (SELECT 1 FROM jobs own
+                             WHERE own.project_id = m.project_id
+                               AND own.branch = m.source_branch
+                               AND own.status NOT IN ('complete', 'failed', 'cancelled'))
+            AND (EXISTS (SELECT 1 FROM jobs c
+                          WHERE c.project_id = m.project_id
+                            AND c.base_branch = m.source_branch
+                            AND c.status NOT IN ('complete', 'failed', 'cancelled'))
+                 OR EXISTS (SELECT 1 FROM merge_requests c
+                             WHERE c.project_id = m.project_id
+                               AND c.target_branch = m.source_branch
+                               AND c.status = 'open'))",
+        params![mr_id.map(str::to_string)],
+        |row| row.text(0),
+    )
+    .await
     .map_err(|error| format!("landed sources are unreadable: {error}"))
 }
-
-/// A merged request `m` is its source's latest landing, and the source is not
-/// live again under the same name. "Latest" is `merged_at` equal to the
-/// branch's newest merge, spelled as "no merge of the branch is newer" so the
-/// open-request and newer-merge tests share one seek of the branch's few
-/// requests instead of probing the project's open requests by status.
-macro_rules! landed_and_unclaimed_sql {
-    () => {
-        "m.status = 'merged'
-         AND m.merged_at IS NOT NULL
-         AND NOT EXISTS (SELECT 1 FROM merge_requests l INDEXED BY idx_mr_project_source_branch
-                          WHERE l.project_id = m.project_id
-                            AND l.source_branch = m.source_branch
-                            AND (l.status = 'open'
-                                 OR (l.status = 'merged' AND l.merged_at > m.merged_at)))
-         AND NOT EXISTS (SELECT 1 FROM jobs own INDEXED BY idx_jobs_project_branch
-                          WHERE own.project_id = m.project_id
-                            AND own.branch = m.source_branch
-                            AND own.status NOT IN ('complete', 'failed', 'cancelled'))"
-    };
-}
-
-/// The sweep drives from the branches live work references (a live job's base,
-/// an open request's target), a few dozen against thousands of merged
-/// requests, and seeks each branch's requests. Both halves read partial
-/// indexes holding only live rows; their predicates are spelled exactly as the
-/// indexes' so Turso can substitute them.
-const LANDED_SOURCES_SQL: &str = concat!(
-    "SELECT m.job_id
-       FROM (SELECT c.project_id, c.base_branch AS branch
-               FROM jobs c INDEXED BY idx_jobs_live_base_branch
-              WHERE c.base_branch IS NOT NULL
-                AND c.status NOT IN ('complete', 'failed', 'cancelled')
-             UNION
-             SELECT c.project_id, c.target_branch
-               FROM merge_requests c INDEXED BY idx_mr_open_target_branch
-              WHERE c.status = 'open' AND c.target_branch IS NOT NULL) referenced
-      CROSS JOIN merge_requests m INDEXED BY idx_mr_project_source_branch
-         ON m.project_id = referenced.project_id AND m.source_branch = referenced.branch
-      WHERE ",
-    landed_and_unclaimed_sql!()
-);
-
-/// One request's refresh: the row by primary key, then its source's children.
-const LANDED_SOURCE_OF_SQL: &str = concat!(
-    "SELECT m.job_id FROM merge_requests m
-      WHERE m.id = ?1
-        AND (EXISTS (SELECT 1 FROM jobs c INDEXED BY idx_jobs_live_base_branch
-                      WHERE c.project_id = m.project_id
-                        AND c.base_branch = m.source_branch
-                        AND c.base_branch IS NOT NULL
-                        AND c.status NOT IN ('complete', 'failed', 'cancelled'))
-             OR EXISTS (SELECT 1 FROM merge_requests c INDEXED BY idx_mr_open_target_branch
-                         WHERE c.project_id = m.project_id
-                           AND c.target_branch = m.source_branch
-                           AND c.status = 'open'
-                           AND c.target_branch IS NOT NULL))
-        AND ",
-    landed_and_unclaimed_sql!()
-);
 
 async fn reconcile(
     orch: &Orchestrator,
@@ -1694,8 +1636,7 @@ mod tests {
 
     // ── A GitHub the test can still read after handing it over ──
 
-    type Fut<'a> =
-        Pin<Box<dyn Future<Output = Result<HttpResponse, crate::services::HttpError>> + Send + 'a>>;
+    type Fut<'a> = Pin<Box<dyn Future<Output = Result<HttpResponse, String>> + Send + 'a>>;
 
     #[derive(Clone)]
     struct Shared(Arc<MockHttpClient>);
@@ -2001,7 +1942,7 @@ mod tests {
                 source_ref: "refs/heads/feature",
                 policy_json: "{}",
             };
-            journal_publication_intent(&self.db, &attempt, publication, false)
+            journal_publication_intent(&self.db, &attempt, publication)
                 .await
                 .unwrap();
         }
@@ -2764,265 +2705,6 @@ mod tests {
         );
     }
 
-    // ── Landed sources that still have work cut from them ──
-
-    /// The selection as it stood before it was driven from referenced
-    /// branches: every merged request, checked whole. The rewrite must agree
-    /// with it row for row.
-    const LANDED_SOURCES_REFERENCE_SQL: &str = "SELECT m.job_id FROM merge_requests m
-          WHERE m.status = 'merged'
-            AND (?1 IS NULL OR m.id = ?1)
-            AND m.merged_at = (SELECT MAX(l.merged_at) FROM merge_requests l
-                                WHERE l.project_id = m.project_id
-                                  AND l.source_branch = m.source_branch
-                                  AND l.status = 'merged')
-            AND NOT EXISTS (SELECT 1 FROM merge_requests o
-                             WHERE o.project_id = m.project_id
-                               AND o.source_branch = m.source_branch
-                               AND o.status = 'open')
-            AND NOT EXISTS (SELECT 1 FROM jobs own
-                             WHERE own.project_id = m.project_id
-                               AND own.branch = m.source_branch
-                               AND own.status NOT IN ('complete', 'failed', 'cancelled'))
-            AND (EXISTS (SELECT 1 FROM jobs c
-                          WHERE c.project_id = m.project_id
-                            AND c.base_branch = m.source_branch
-                            AND c.status NOT IN ('complete', 'failed', 'cancelled'))
-                 OR EXISTS (SELECT 1 FROM merge_requests c
-                             WHERE c.project_id = m.project_id
-                               AND c.target_branch = m.source_branch
-                               AND c.status = 'open'))";
-
-    /// `(id, status, branch, base_branch)`.
-    type JobRow = (
-        &'static str,
-        &'static str,
-        &'static str,
-        Option<&'static str>,
-    );
-    /// `(id, job_id, source_branch, target_branch, status, merged_at)`.
-    type MrRow = (
-        &'static str,
-        &'static str,
-        &'static str,
-        &'static str,
-        &'static str,
-        Option<i64>,
-    );
-
-    /// One merged source per case, each with its children.
-    const LANDED_SOURCE_JOBS: &[JobRow] = &[
-        // A live child job on the landed source.
-        ("j-landed", "complete", "landed", Some("main")),
-        ("j-landed-kid", "running", "landed-kid", Some("landed")),
-        // An open child request into the landed source.
-        ("j-pr-src", "complete", "pr-src", Some("main")),
-        ("j-pr-kid", "complete", "pr-kid", None),
-        // A name reused by an open request.
-        ("j-reused", "complete", "reused", Some("main")),
-        ("j-reused-again", "complete", "reused", Some("main")),
-        ("j-reused-kid", "running", "reused-kid", Some("reused")),
-        // A name a live job owns again.
-        ("j-owned", "complete", "owned", Some("main")),
-        ("j-owner", "running", "owned", Some("main")),
-        ("j-owned-kid", "running", "owned-kid", Some("owned")),
-        // Landed twice: only the latest landing is selected.
-        ("j-twice-old", "complete", "twice", Some("main")),
-        ("j-twice-new", "complete", "twice", Some("main")),
-        ("j-twice-kid", "waiting", "twice-kid", Some("twice")),
-        // Children all settled: nothing left to re-point.
-        ("j-quiet", "complete", "quiet", Some("main")),
-        ("j-quiet-kid", "cancelled", "quiet-kid", Some("quiet")),
-        ("j-quiet-pr", "complete", "quiet-pr", None),
-    ];
-
-    const LANDED_SOURCE_MRS: &[MrRow] = &[
-        ("m-landed", "j-landed", "landed", "main", "merged", Some(10)),
-        ("m-pr-src", "j-pr-src", "pr-src", "main", "merged", Some(10)),
-        ("m-pr-kid", "j-pr-kid", "pr-kid", "pr-src", "open", None),
-        ("m-reused", "j-reused", "reused", "main", "merged", Some(10)),
-        (
-            "m-reused-again",
-            "j-reused-again",
-            "reused",
-            "main",
-            "open",
-            None,
-        ),
-        ("m-owned", "j-owned", "owned", "main", "merged", Some(10)),
-        (
-            "m-twice-old",
-            "j-twice-old",
-            "twice",
-            "main",
-            "merged",
-            Some(5),
-        ),
-        (
-            "m-twice-new",
-            "j-twice-new",
-            "twice",
-            "main",
-            "merged",
-            Some(20),
-        ),
-        ("m-quiet", "j-quiet", "quiet", "main", "merged", Some(10)),
-        (
-            "m-quiet-pr",
-            "j-quiet-pr",
-            "quiet-pr",
-            "quiet",
-            "closed",
-            None,
-        ),
-    ];
-
-    fn sorted(mut ids: Vec<String>) -> Vec<String> {
-        ids.sort();
-        ids
-    }
-
-    /// Children of either kind select a landed source; a name live again (an
-    /// open request from it, a live job on it) does not; only a branch's
-    /// latest landing is selected; settled children select nothing. The sweep
-    /// and every single-request refresh agree with the whole-table statement
-    /// they replace.
-    #[tokio::test]
-    async fn landed_sources_with_children_select_what_the_whole_table_scan_did() {
-        let fx = fixture("landing-record-landed-sources.db").await;
-        let db = &*fx.db;
-        for (id, status, branch, base) in LANDED_SOURCE_JOBS {
-            db.execute(
-                "INSERT INTO jobs (id, project_id, issue_id, execution_id, status, branch, base_branch,
-                                   created_at, updated_at)
-                 VALUES (?1, 'proj-gh', 'issue-gh', 'exec-gh', ?2, ?3, ?4, 1, 1)",
-                params![
-                    id.to_string(),
-                    status.to_string(),
-                    branch.to_string(),
-                    base.map(str::to_string)
-                ],
-            )
-            .await
-            .unwrap();
-        }
-        for (id, job, source, target, status, merged_at) in LANDED_SOURCE_MRS {
-            db.execute(
-                "INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch,
-                                             target_branch, status, merge_method, opened_at,
-                                             updated_at, is_local, merged_at)
-                 VALUES (?1, ?2, 'proj-gh', 'issue-gh', 'PR', ?3, ?4, ?5, 'squash', 1, 1, 1, ?6)",
-                params![
-                    id.to_string(),
-                    job.to_string(),
-                    source.to_string(),
-                    target.to_string(),
-                    status.to_string(),
-                    *merged_at
-                ],
-            )
-            .await
-            .unwrap();
-        }
-
-        let reference = |mr_id: Option<&str>| {
-            db.query_all(
-                LANDED_SOURCES_REFERENCE_SQL,
-                params![mr_id.map(str::to_string)],
-                |row| row.text(0),
-            )
-        };
-        let swept = sorted(landed_sources_with_children(db, None).await.unwrap());
-        assert_eq!(swept, ["j-landed", "j-pr-src", "j-twice-new"]);
-        assert_eq!(swept, sorted(reference(None).await.unwrap()));
-
-        let every_request = db
-            .query_all("SELECT id FROM merge_requests ORDER BY id", (), |row| {
-                row.text(0)
-            })
-            .await
-            .unwrap();
-        for mr_id in every_request.iter().map(String::as_str).chain(["m-absent"]) {
-            assert_eq!(
-                landed_sources_with_children(db, Some(mr_id)).await.unwrap(),
-                reference(Some(mr_id)).await.unwrap(),
-                "{mr_id}"
-            );
-        }
-        assert_eq!(
-            landed_sources_with_children(db, Some("m-twice-new"))
-                .await
-                .unwrap(),
-            ["j-twice-new"]
-        );
-    }
-
-    /// Neither statement walks `merge_requests` or `jobs`: the sweep reads only
-    /// the live partial indexes and seeks each referenced branch, and a single
-    /// request is read by primary key. `INDEXED BY` makes a lost substitution
-    /// an error; this pins the rest of the plan.
-    #[tokio::test]
-    async fn landed_source_statements_seek_their_indexes() {
-        let db = crate::storage::migrated_test_db("landing-record-landed-plan.db").await;
-        let plan = |sql: &'static str, bind: Option<&str>| {
-            let db = &db;
-            let bind = bind.map(str::to_string);
-            async move {
-                let explain = format!("EXPLAIN QUERY PLAN {sql}");
-                match bind {
-                    Some(id) => db.query_all(explain, params![id], |row| row.text(3)).await,
-                    None => db.query_all(explain, (), |row| row.text(3)).await,
-                }
-                .unwrap()
-            }
-        };
-        let walks = |plan: &[String]| {
-            plan.iter().any(|step| {
-                let step = step.trim();
-                [
-                    "SCAN merge_requests",
-                    "SCAN jobs",
-                    "SCAN m",
-                    "SCAN l",
-                    "SCAN own",
-                ]
-                .iter()
-                .any(|table| step == *table || step.starts_with(&format!("{table} ")))
-                    && !step.contains("USING INDEX idx_jobs_live_base_branch")
-                    && !step.contains("USING INDEX idx_mr_open_target_branch")
-            })
-        };
-
-        let sweep = plan(LANDED_SOURCES_SQL, None).await;
-        assert!(!walks(&sweep), "{sweep:#?}");
-        for step in [
-            "SCAN jobs AS c USING INDEX idx_jobs_live_base_branch",
-            "SCAN merge_requests AS c USING INDEX idx_mr_open_target_branch",
-            "SEARCH m USING INDEX idx_mr_project_source_branch (project_id=? AND source_branch=?)",
-            "SEARCH l USING INDEX idx_mr_project_source_branch (project_id=? AND source_branch=?)",
-            "SEARCH own USING INDEX idx_jobs_project_branch (project_id=? AND branch=?)",
-        ] {
-            assert!(sweep.iter().any(|s| s == step), "{step}: {sweep:#?}");
-        }
-
-        let one = plan(LANDED_SOURCE_OF_SQL, Some("m")).await;
-        assert!(!walks(&one), "{one:#?}");
-        assert!(
-            !one.iter()
-                .any(|step| step.contains("idx_mr_project_status")),
-            "{one:#?}"
-        );
-        for step in [
-            "SEARCH m USING INDEX sqlite_autoindex_merge_requests_1 (id=?)",
-            "SEARCH c USING INDEX idx_jobs_live_base_branch (project_id=? AND base_branch=?)",
-            "SEARCH c USING INDEX idx_mr_open_target_branch (project_id=? AND target_branch=?)",
-            "SEARCH l USING INDEX idx_mr_project_source_branch (project_id=? AND source_branch=?)",
-            "SEARCH own USING INDEX idx_jobs_project_branch (project_id=? AND branch=?)",
-        ] {
-            assert!(one.iter().any(|s| s == step), "{step}: {one:#?}");
-        }
-    }
-
     #[test]
     fn an_unknown_initiating_actor_is_not_attributed() {
         assert_eq!(
@@ -3063,7 +2745,6 @@ mod tests {
             publication: publication(),
             local: None,
             issue_generation: None,
-            preview_required: None,
             subject: None,
         })
         .unwrap();
@@ -3075,143 +2756,6 @@ mod tests {
         assert_eq!(
             parsed.target_before, parsed.expected_old,
             "a legacy intent was prepared on origin's target"
-        );
-    }
-
-    /// The preview adoption query `docs/previews.md` gives devops, verbatim.
-    /// `opened_at` and `merged_at` are unix seconds, `preview_events.at` unix
-    /// milliseconds.
-    const PREVIEW_ADOPTION_SQL: &str = r#"
-SELECT
-  SUM(CASE WHEN r.preview_required = 1 THEN 1 ELSE 0 END) AS required,
-  SUM(CASE WHEN r.preview_required = 1 AND EXISTS (
-        SELECT 1 FROM preview_events p
-         WHERE p.project_id = r.project_id AND p.branch = r.source_branch
-           AND p.kind = 'opened' AND p.source = 'pr_card' AND p.actor = 'operator'
-           AND p.at >= r.opened_at * 1000 AND p.at < r.merged_at * 1000)
-      THEN 1 ELSE 0 END) AS opened_before_merge,
-  SUM(CASE WHEN r.preview_required = 0 THEN 1 ELSE 0 END) AS not_required,
-  SUM(CASE WHEN r.preview_required IS NULL THEN 1 ELSE 0 END) AS unknown
-FROM (
-  SELECT m.project_id, m.source_branch, m.opened_at, m.merged_at,
-         MAX(json_extract(e.detail, '$.previewRequired')) AS preview_required
-    FROM merge_requests m
-    LEFT JOIN merge_attempt_events e
-      ON e.merge_request_id = m.id AND e.state = 'executing'
-     AND e.detail LIKE '{"publication":%'
-     AND json_extract(e.detail, '$.publication.landingCommit') = m.merged_commit
-   WHERE m.status = 'merged' AND m.merged_at >= ?1
-   GROUP BY m.id
-) r;"#;
-
-    /// The denominator is what the hold judged of the landed diff, journaled
-    /// with the publication: a merge needing a preview counts whether or not
-    /// one ever started (a waived or released one never did), one that did
-    /// not is excluded, and a landing journaled before the judgement existed
-    /// (or with no intent at all) stays unknown. Only an operator's card open
-    /// during the pull request's own life is adoption.
-    #[tokio::test]
-    async fn preview_adoption_counts_journaled_requirement_not_preview_existence() {
-        let fx = fixture("landing-preview-adoption.db").await;
-        let (opened_at, merged_at): (i64, i64) = (1_799_990_000, 1_800_000_000);
-        let during = opened_at * 1000 + 1;
-        for (name, landing, required) in [
-            ("req", sha('a'), Some(true)),
-            ("waived", sha('w'), Some(true)),
-            ("stale", sha('s'), Some(true)),
-            ("no", sha('b'), Some(false)),
-            ("legacy", sha('c'), None),
-            ("none", sha('d'), None),
-        ] {
-            fx.db
-                .execute_script(format!(
-                    "INSERT INTO jobs (id, project_id, issue_id, execution_id, status, branch, created_at, updated_at)
-                       VALUES ('job-{name}', 'proj-gh', 'issue-gh', 'exec-gh', 'complete', 'f-{name}', 1, 1);
-                     INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch, target_branch,
-                                                 status, merge_method, opened_at, updated_at, is_local, merged_at, merged_commit)
-                       VALUES ('mr-{name}', 'job-{name}', 'proj-gh', 'issue-gh', 'PR', 'f-{name}', 'main', 'merged',
-                               'squash', {opened_at}, 1, 0, {merged_at}, '{landing}');"
-                ))
-                .await
-                .unwrap();
-            let (mr, job, attempt_id) = (
-                format!("mr-{name}"),
-                format!("job-{name}"),
-                format!("attempt-{name}"),
-            );
-            let attempt = MergeAttemptJournal {
-                attempt_id: &attempt_id,
-                project_id: "proj-gh",
-                merge_request_id: Some(&mr),
-                job_id: &job,
-                target_ref: "refs/heads/main",
-                source_ref: "refs/heads/feature",
-                policy_json: "{}",
-            };
-            let publication = Publication {
-                landing_commit: landing.clone(),
-                source_after: landing,
-                ..publication()
-            };
-            match (name, required) {
-                (_, Some(required)) => {
-                    journal_publication_intent(&fx.db, &attempt, &publication, required)
-                        .await
-                        .unwrap()
-                }
-                ("legacy", None) => journal_merge_attempt_event(
-                    &fx.db,
-                    &attempt,
-                    INTENT_SEQUENCE,
-                    "executing",
-                    &JournalEntry {
-                        detail: Some(intent_detail(&publication).unwrap()),
-                        ..JournalEntry::default()
-                    },
-                )
-                .await
-                .unwrap(),
-                _ => {}
-            }
-        }
-        // `req` and `no` were opened by the operator from the card during
-        // their pull requests; `stale` only by the operator before its pull
-        // request existed (a reused branch name) and by an agent during it;
-        // `waived` never had a preview.
-        for (id, branch, actor, at) in [
-            ("o-req", "f-req", "operator", during),
-            ("o-no", "f-no", "operator", during),
-            ("o-stale-old", "f-stale", "operator", opened_at * 1000 - 1),
-            ("o-stale-agent", "f-stale", "agent", during),
-            ("o-req-after", "f-req", "operator", merged_at * 1000),
-        ] {
-            fx.db
-                .execute(
-                    "INSERT INTO preview_events (id, project_id, branch, kind, actor, source, at)
-                     VALUES (?1, 'proj-gh', ?2, 'opened', ?3, 'pr_card', ?4)",
-                    params![id, branch, actor, at],
-                )
-                .await
-                .unwrap();
-        }
-        let detail = fx
-            .text("SELECT detail FROM merge_attempt_events WHERE attempt_id = 'attempt-req'")
-            .await
-            .unwrap();
-        assert!(detail.starts_with("{\"publication\":"), "{detail}");
-        assert_eq!(parse_intent(&detail).unwrap().landing_commit, sha('a'));
-        let counts = fx
-            .db
-            .query_opt(PREVIEW_ADOPTION_SQL, params![merged_at], |row| {
-                Ok((row.i64(0)?, row.i64(1)?, row.i64(2)?, row.i64(3)?))
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            counts,
-            (3, 1, 1, 2),
-            "(required, opened_before_merge, not_required, unknown)"
         );
     }
 

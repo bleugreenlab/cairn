@@ -63,9 +63,8 @@ pub struct ThreadRecord {
     pub headlines: Vec<HeadlineRow>,
     /// Every live headline, including any past the read.
     pub headlines_live: usize,
-    /// Who reads the thread's headlines (the operator, or a child's parent)
-    /// and how far it has read them.
-    pub headline_reader: super::headlines::ReaderCursor,
+    /// How far the operator has read the thread's headlines, if ever.
+    pub headline_cursor: Option<super::headlines::HeadlineCursor>,
     /// When the record was read, epoch seconds: what the cursor's age is
     /// measured against.
     pub read_at: i64,
@@ -83,7 +82,7 @@ pub async fn load(db: &LocalDb, job_id: &str) -> Result<ThreadRecord, String> {
     let store = super::db_store::open(&owner.thread_id).await?;
     let (intent, journal_open, open_total, journal_recent) = read_store(&store).await?;
     let (headlines, headlines_live) = read_headlines(&store).await?;
-    let headline_reader = super::headlines::reporting_cursor(db, &owner.thread_id).await?;
+    let headline_cursor = super::headlines::cursor(db, &owner.thread_id).await?;
     let tenets = crate::tenets::for_thread(db, &owner.thread_id).await?;
     Ok(ThreadRecord {
         intent,
@@ -92,7 +91,7 @@ pub async fn load(db: &LocalDb, job_id: &str) -> Result<ThreadRecord, String> {
         journal_recent,
         headlines,
         headlines_live,
-        headline_reader,
+        headline_cursor,
         read_at: chrono::Utc::now().timestamp(),
         tenets,
         thread_id: owner.thread_id,

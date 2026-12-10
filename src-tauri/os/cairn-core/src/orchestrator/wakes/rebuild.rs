@@ -273,62 +273,6 @@ impl Containment for StoreContainment<'_> {
     }
 }
 
-/// Whether a boot's build contains a commit: the one answer every waiter on a
-/// deployment shares (rebuild subscriptions, measures and metrics filed ahead
-/// of their issue's deployment).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum BootContainment {
-    Contains {
-        boot_commit: String,
-    },
-    NotContained {
-        boot_commit: String,
-    },
-    /// The build records no source commit, so it contains nothing: whatever
-    /// waits on it waits for a stamped boot that does.
-    Unstamped,
-    /// The store could not answer (an unknown commit, an unreadable store).
-    Unanswered(String),
-}
-
-/// Why an unstamped build contains nothing. Every reply about an unstamped
-/// build composes it with [`STAMPED_BOOT_SOURCE`], so the two facts are said
-/// one way everywhere.
-pub const UNSTAMPED_BUILD_CAUSE: &str =
-    "The running build was made outside Cairn's stamped paths, so it records no source commit";
-
-/// Where a stamped boot comes from.
-pub const STAMPED_BOOT_SOURCE: &str =
-    "a Cairn rebuild request or a hand build with `bun scripts/manual-rebuild.ts`";
-
-/// The sentence a reply still waiting on a stamped boot carries.
-pub fn unstamped_build_wait() -> String {
-    format!("{UNSTAMPED_BUILD_CAUSE}; this waits for the next stamped boot, which comes from {STAMPED_BOOT_SOURCE}.")
-}
-
-pub(crate) async fn boot_containment(
-    boot: &RunnerBoot,
-    containment: &dyn Containment,
-    project: &str,
-    target_commit: &str,
-) -> BootContainment {
-    let Some(boot_commit) = boot.source_commit.as_deref() else {
-        return BootContainment::Unstamped;
-    };
-    match containment
-        .contains(project, target_commit, boot_commit)
-        .await
-    {
-        Ok(true) => BootContainment::Contains {
-            boot_commit: boot_commit.to_string(),
-        },
-        Ok(false) => BootContainment::NotContained {
-            boot_commit: boot_commit.to_string(),
-        },
-        Err(error) => BootContainment::Unanswered(error),
-    }
-}
-
 /// Why a rebuild subscription did not fire on a given boot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RebuildWait {
@@ -345,7 +289,7 @@ pub enum RebuildWait {
 impl RebuildWait {
     fn describe(&self) -> String {
         match self {
-            Self::UnknownBootCommit => unstamped_build_wait(),
+            Self::UnknownBootCommit => "the running build records no source commit, so it cannot contain anything; waiting for a stamped boot".to_string(),
             Self::IssueNotMerged => "the issue has not merged yet; it resolves to its merge commit when it does".to_string(),
             Self::NotContained { boot_commit } => format!("the running build ({}) does not contain it yet", short(boot_commit)),
             Self::AncestryUnavailable(error) => format!("the store could not answer whether the running build contains it ({error}); the next boot asks again"),
@@ -370,7 +314,7 @@ fn short(commit: &str) -> &str {
 }
 
 /// The commit an issue's merge wrote, when it has merged.
-pub(super) async fn issue_merge_commit(
+async fn issue_merge_commit(
     orch: &Orchestrator,
     project: &str,
     number: i32,
@@ -465,11 +409,9 @@ async fn judge(
     clause: &RebuildClause,
     at_subscribe: bool,
 ) -> Result<Result<RebuildFiring, RebuildWait>, String> {
-    // Settled before the issue's merge is read, so an unstamped boot answers
-    // the same whether or not the issue has merged.
-    if boot.source_commit.is_none() {
+    let Some(boot_commit) = boot.source_commit.as_deref() else {
         return Ok(Err(RebuildWait::UnknownBootCommit));
-    }
+    };
     let target_commit = match &clause.target {
         RebuildTarget::Commit(commit) => commit.clone(),
         RebuildTarget::Issue { project, number } => {
@@ -479,21 +421,23 @@ async fn judge(
             }
         }
     };
-    match boot_containment(boot, containment, &clause.project, &target_commit).await {
-        BootContainment::Contains { boot_commit } => Ok(Ok(RebuildFiring {
+    match containment
+        .contains(&clause.project, &target_commit, boot_commit)
+        .await
+    {
+        Ok(true) => Ok(Ok(RebuildFiring {
             target: clause.target.canonical(),
             target_commit,
-            boot_commit,
+            boot_commit: boot_commit.to_string(),
             booted_at: boot.booted_at,
             version: boot.version.clone(),
             build_id: boot.build_id.clone(),
             at_subscribe,
         })),
-        BootContainment::NotContained { boot_commit } => {
-            Ok(Err(RebuildWait::NotContained { boot_commit }))
-        }
-        BootContainment::Unstamped => Ok(Err(RebuildWait::UnknownBootCommit)),
-        BootContainment::Unanswered(error) => Ok(Err(RebuildWait::AncestryUnavailable(error))),
+        Ok(false) => Ok(Err(RebuildWait::NotContained {
+            boot_commit: boot_commit.to_string(),
+        })),
+        Err(error) => Ok(Err(RebuildWait::AncestryUnavailable(error))),
     }
 }
 
@@ -702,11 +646,6 @@ impl RebuildSubscribeOutcome {
         match self {
             Self::FiredNow => format!(
                 "The runner's current boot already contains {target}; the rebuild wake fired now and is queued for turn end"
-            ),
-            // The unstamped wait is a whole sentence, not a clause.
-            Self::Waiting(wait @ RebuildWait::UnknownBootCommit) => format!(
-                "Subscribed to a rebuild containing {target}. {} End your turn; it fires once, at the first runner boot whose source commit contains it",
-                wait.describe()
             ),
             Self::Waiting(wait) => format!(
                 "Subscribed to a rebuild containing {target}: {}. End your turn; it fires once, at the first runner boot whose source commit contains it",

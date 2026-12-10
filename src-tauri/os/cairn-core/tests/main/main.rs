@@ -65,7 +65,6 @@ mod execution_supersession;
 mod execution_supersession_fixtures;
 mod executor_offer_lifecycle;
 mod github_credentials;
-mod issue_channel_delivery;
 mod issue_outcome;
 mod issue_status_resolution;
 mod issues;

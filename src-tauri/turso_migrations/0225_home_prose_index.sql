@@ -26,16 +26,14 @@
 -- discard. Judged by index-only-ness rather than selectivity: the win is the
 -- table fetch and JSON parse that no longer happen per candidate row.
 --
--- The predicate must stay written exactly as
--- `cairn_db::storage::events::columns::PROSE_SHAPE` spells it, modulo that
--- constant's `e.` alias. Turso substitutes a partial index only when the query's
--- WHERE terms imply the index's, so a rewording on either side silently drops
--- Home back to the full corpus scan above while keeping every entry correct.
--- `prose_shape_matches_its_index` (beside `PROSE_SHAPE`) pins the two spellings
--- together, and `home_plan_never_scans_the_event_corpus` (in
--- `resources::home`) asserts the resulting plan on an empty migrated database,
--- since Turso keeps no table statistics and the plan is the only evidence the
--- index is load-bearing.
+-- The predicate must stay written exactly as `resources::home::HOME_PROSE_SHAPE`
+-- spells it, modulo that query's `e.` alias. Turso substitutes a partial index
+-- only when the query's WHERE terms imply the index's, so a rewording on either
+-- side silently drops Home back to the full corpus scan above while keeping
+-- every entry correct. `home_prose_shape_matches_its_index` pins the two
+-- spellings together, and `home_plan_never_scans_the_event_corpus` asserts the
+-- resulting plan, since Turso keeps no table statistics and the plan is the only
+-- evidence the index is load-bearing.
 --
 -- `id` and `turn_id` ride along as trailing columns so the candidate walk is
 -- index-only: the branch needs `turn_id` to reach the turn a candidate belongs
@@ -65,13 +63,10 @@
 -- search index's rules ever move.
 -- `the_prose_predicate_tolerates_a_body_that_is_not_json` is the regression test.
 --
--- Measured once when this migration landed, over a corpus built to the row
+-- Measured with `home_cost_at_reported_scale`, over a corpus built to the row
 -- counts observed on the reported workspace (776 thread runs holding 19,316
 -- assistant and 1,409 user entries, 31,700 direct and 318 thread messages,
--- 36,076 attention pushes, 1.7M events overall). The timing fixture was removed
--- in the cairn/7558 test cull, so these numbers are a record, not a pinned
--- bound; the plan guard above is what still fails if the index stops being
--- used:
+-- 36,076 attention pushes, 1.7M events overall):
 --
 --   one page of Home       before  9.93 s      after  99 ms
 --   the page below it                          after 110 ms

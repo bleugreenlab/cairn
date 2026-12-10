@@ -632,7 +632,7 @@ pub fn error_notification_will_retry(env: &ContractEnv) -> CaseResult {
 
 pub fn mcp_tool_call_items(env: &ContractEnv) -> CaseResult {
     let c = Check("mcp_tool_call_items");
-    let (mcp, log) = env.logged_fixture("mcp-tool-call-items");
+    let mcp = fixture_mcp();
     let client = c.setup(
         env.launch(Some(&mcp), None),
         "starting the app-server with the fixture MCP server",
@@ -684,16 +684,6 @@ pub fn mcp_tool_call_items(env: &ContractEnv) -> CaseResult {
             "never observed an mcpToolCall item/started; the turn carried {kinds:?}; the provider answered {modes:?} offering {offered:?}"
         )));
     }
-    let started = c.some(item("item/started"), "an mcpToolCall item/started")?;
-    let calls = log.named("call");
-    c.that(calls.len() == 1, || {
-        format!("expected one MCP call, got {calls:?}")
-    })?;
-    let metadata_id = calls[0]["params"]["_meta"]["callId"].as_str();
-    let streamed_id = started["id"].as_str();
-    c.that(metadata_id.is_some() && metadata_id == streamed_id, || {
-        format!("MCP metadata callId {metadata_id:?} differs from streamed id {streamed_id:?}: call={} item={started}", calls[0])
-    })?;
     let completed = c.some(item("item/completed"), "an mcpToolCall item/completed")?;
     let (text, is_error, _) = extract_mcp_result(&completed.get("result").cloned());
     c.that(text.contains("pong") && !is_error, || {
@@ -1335,90 +1325,5 @@ pub fn project_config_shared_cwds(env: &ContractEnv) -> CaseResult {
             )?;
         }
     }
-    env.no_egress(c)
-}
-
-pub fn replacement_exclusion(env: &ContractEnv, omit_revert: bool) -> CaseResult {
-    let c = Check("replacement_exclusion");
-    let mcp = fixture_mcp();
-    env.fake.queue([
-        Mode::Reply("ANSWER_KEEP_A".into()),
-        Mode::Reply("ANSWER_DROP_B".into()),
-        Mode::Reply("ANSWER_CORRECTED_C".into()),
-        Mode::Reply("ANSWER_D".into()),
-    ]);
-    let client = c.setup(env.launch(Some(&mcp), None), "starting app-server")?;
-    // Cairn currently omits historyMode. Pin the actual default rather than
-    // inferring it from a reference checkout's enum.
-    let mut session = c.ok(
-        env.open(&client, Open::new().mcp(fixture_mcp())),
-        "opening persisted thread",
-    )?;
-    let id = session.thread_id.clone();
-    let mut stream = env.stream(&client);
-    run_turn(c, &mut stream, &mut session, "KEEP_CANARY_A")?;
-    let (excluded, _) = run_turn(c, &mut stream, &mut session, "DROP_CANARY_B")?;
-    let preceding = env.fake.served();
-    c.that(
-        preceding.last().is_some_and(|r| {
-            r.body.to_string().contains("DROP_CANARY_B")
-                && r.body.to_string().contains("ANSWER_KEEP_A")
-        }),
-        || "B never reached model with retained history".to_string(),
-    )?;
-    if !omit_revert {
-        let reverted = c.ok(
-            client.send_request(
-                "thread/revert",
-                json!({"threadId": id, "beforeTurnId": excluded}),
-            ),
-            "reverting excluded turn",
-        )?;
-        c.that(
-            reverted["thread"]["id"] == id
-                && reverted["thread"]["sessionId"] == id
-                && reverted["thread"]["forkedFromId"].is_null()
-                && reverted["thread"]["historyMode"] == "paginated",
-            || format!("unexpected revert identity/mode: {reverted}"),
-        )?;
-    }
-    run_turn(c, &mut stream, &mut session, "CORRECTED_CANARY_C")?;
-    client.shutdown();
-    c.that(
-        crate::pool_probes::exits_within(&client, Duration::from_secs(10)),
-        || "app-server did not exit".to_string(),
-    )?;
-    let restarted = c.setup(env.launch(Some(&mcp), None), "restarting app-server")?;
-    let mut resumed = c.ok(
-        env.open(&restarted, Open::new().resume(&id).mcp(mcp)),
-        "ordinary resume",
-    )?;
-    c.that(resumed.thread_id == id, || {
-        "ordinary resume changed identity".to_string()
-    })?;
-    let mut stream = env.stream(&restarted);
-    run_turn(c, &mut stream, &mut resumed, "RESTART_CANARY_D")?;
-    let requests = env.fake.served();
-    c.that(requests.len() == 4, || {
-        format!("expected four requests, got {}", requests.len())
-    })?;
-    for request in &requests[2..] {
-        let input = request.body["input"].to_string();
-        c.that(
-            ["KEEP_CANARY_A", "ANSWER_KEEP_A", "CORRECTED_CANARY_C"]
-                .iter()
-                .all(|v| input.contains(v))
-                && !request.body.to_string().contains("DROP_CANARY_B")
-                && !request.body.to_string().contains("ANSWER_DROP_B")
-                && input.matches("CORRECTED_CANARY_C").count() == 1
-                && request.body.get("previous_response_id").is_none(),
-            || format!("replacement input exclusion failed: {}", request.body),
-        )?;
-    }
-    c.that(
-        requests[3].body.to_string().contains("RESTART_CANARY_D")
-            && requests[3].body.to_string().contains("ANSWER_CORRECTED_C"),
-        || "ordinary resume lost corrected exchange".to_string(),
-    )?;
     env.no_egress(c)
 }

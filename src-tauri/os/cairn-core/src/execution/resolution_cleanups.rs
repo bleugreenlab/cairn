@@ -77,14 +77,16 @@ pub(crate) fn retry_delay_ms(attempts: i64) -> i64 {
 }
 
 fn resolution_text(resolution: Resolution) -> &'static str {
-    resolution.status()
+    match resolution {
+        Resolution::Merged => "merged",
+        Resolution::Closed => "closed",
+    }
 }
 
 pub(crate) fn parse_resolution(status: &str) -> Option<Resolution> {
     match status {
         "merged" => Some(Resolution::Merged),
         "closed" => Some(Resolution::Closed),
-        "done" => Some(Resolution::Done),
         _ => None,
     }
 }
@@ -100,9 +102,9 @@ pub(crate) async fn record_issue(
     resolution: Resolution,
 ) -> DbResult<()> {
     conn.execute(
-        concat!("INSERT INTO resolution_cleanups(kind,subject_id,run_id,resolution,resolution_generation,token,recorded_at)
+        "INSERT INTO resolution_cleanups(kind,subject_id,run_id,resolution,resolution_generation,token,recorded_at)
          SELECT 'issue', id, NULL, ?2, resolution_generation, lower(hex(randomblob(16))), unixepoch()
-           FROM issues WHERE id=?1 AND status IN (", cairn_db::resolved_issue_statuses_sql!(), ")
+           FROM issues WHERE id=?1 AND status IN ('merged','closed')
          ON CONFLICT(kind,subject_id) DO UPDATE SET
              resolution=excluded.resolution,
              resolution_generation=excluded.resolution_generation,
@@ -110,7 +112,7 @@ pub(crate) async fn record_issue(
              recorded_at=excluded.recorded_at,
              attempts=0,
              retry_at_ms=NULL,
-             pending_reason=NULL"),
+             pending_reason=NULL",
         params![issue_id, resolution_text(resolution)],
     )
     .await?;

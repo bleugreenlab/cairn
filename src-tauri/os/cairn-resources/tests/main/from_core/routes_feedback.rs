@@ -778,12 +778,12 @@ async fn the_read_filters_and_refuses_unknown_values() {
             .await
         }
     };
-    let all = read(vec![]).await.unwrap();
+    let all = read(vec![]).await;
     assert!(
         all.contains("3 rows; 0 historical unrecorded rows"),
         "{all}"
     );
-    let limited = read(vec![param("limit", "1")]).await.unwrap();
+    let limited = read(vec![param("limit", "1")]).await;
     assert!(
         limited.contains("3 rows; 0 historical unrecorded rows") && limited.contains("Showing 1."),
         "{limited}"
@@ -796,7 +796,7 @@ async fn the_read_filters_and_refuses_unknown_values() {
         1,
         "{limited}"
     );
-    let docs = read(vec![param("thread", DOCS)]).await.unwrap();
+    let docs = read(vec![param("thread", DOCS)]).await;
     assert!(
         docs.contains("1 rows") && docs.contains("→ cairn://p/cairn/docs"),
         "{docs}"
@@ -805,27 +805,22 @@ async fn the_read_filters_and_refuses_unknown_values() {
         param("outcome", "refused"),
         param("since", &(T0 + 50).to_string()),
     ])
-    .await
-    .unwrap();
+    .await;
     assert!(
         refused.contains("1 rows") && refused.contains("(refused side)"),
         "{refused}"
     );
     assert!(read(vec![param("engaged", "unchecked")])
         .await
-        .unwrap()
         .contains("3 rows"));
     assert!(read(vec![param("engaged", "maybe")])
         .await
-        .unwrap_err()
         .starts_with("Unknown engaged 'maybe'"));
     assert!(read(vec![param("verdict", "accepted")])
         .await
-        .unwrap_err()
         .starts_with("Unknown verdict"));
     assert!(read(vec![param("bogus", "1")])
         .await
-        .unwrap_err()
         .starts_with("Unsupported query parameter 'bogus'"));
 }
 

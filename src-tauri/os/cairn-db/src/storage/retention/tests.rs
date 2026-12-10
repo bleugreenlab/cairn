@@ -145,12 +145,11 @@ async fn every_selection_and_delete_seeks() {
         "idx_operator_notifications_prunable",
     )
     .await;
-    assert_seeks(&db, METRIC_READING_WALK, 2, "idx_metric_readings_at").await;
     for walk in [SETTLED_WAIT_WALK, UNSTAMPED_WAIT_WALK] {
         assert_seeks(&db, walk, 3, "idx_agent_waits_settled").await;
         let plan = query_plan(&db, walk, 3).await;
         assert!(
-            !plan.iter().any(|line| crate::storage::plan_has_sort(line)),
+            !plan.iter().any(|line| line.contains("SORTER")),
             "{walk} sorts: {plan:#?}"
         );
     }
@@ -195,7 +194,7 @@ async fn every_selection_and_delete_seeks() {
     .await;
     let plan = query_plan(&db, WATCHDOG_WALK, 3).await;
     assert!(
-        !plan.iter().any(|line| crate::storage::plan_has_sort(line)),
+        !plan.iter().any(|line| line.contains("SORTER")),
         "{plan:#?}"
     );
     for walk in [AD_HOC_RESOURCE_WALK, AD_HOC_DURATION_WALK] {
@@ -644,12 +643,12 @@ async fn arc_versions_beyond_the_newest_five_go_unless_pinned() {
     );
 }
 
-/// The pinned engine checks a self-referencing foreign key through the child
-/// index rather than by scanning the table, so the arc rule no longer needs to
-/// delete versions with enforcement off and can go back to an ordinary write.
-/// If an engine bump brings the scan back, this fails.
+/// The pinned engine checks a self-referencing foreign key by scanning the
+/// table (this is why arc versions are deleted with enforcement off). If an
+/// engine bump makes the check use the index, this fails, and the arc rule can
+/// go back to an ordinary write.
 #[tokio::test]
-async fn the_engine_seeks_self_referencing_children() {
+async fn the_engine_still_scans_for_self_referencing_children() {
     let (_temp, db) = private_db().await;
     let program = db
         .read(|conn| {
@@ -667,13 +666,10 @@ async fn the_engine_seeks_self_referencing_children() {
         .await
         .unwrap();
     assert!(
-        !program
+        program
             .iter()
-            .any(|op| op.starts_with("Rewind") && op.contains("artifacts"))
-            && program
-                .iter()
-                .any(|op| op.contains("idx_artifacts_parent_version")),
-        "the self-reference check scans artifacts again: {program:#?}"
+            .any(|op| op.starts_with("Rewind") && op.contains("artifacts")),
+        "the self-reference check no longer scans artifacts: {program:#?}"
     );
 }
 
@@ -1688,57 +1684,6 @@ async fn only_resolved_notifications_past_the_window_are_evicted() {
 async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
     let (_temp, db) = private_db().await;
     seed_owners(&db).await;
-    // These are the production lifecycle statements, not SELECT-id stand-ins.
-    let terminal_plan = query_plan(&db, super::super::queue_evidence::TERMINAL_JOBS_SQL, 2).await;
-    println!("QUEUE TERMINAL JOBS EXPLAIN: {terminal_plan:?}");
-    // notes_pending lives in payload, so the prune index bounds and orders the
-    // candidates but each candidate needs a table read before it can be pruned.
-    assert!(
-        terminal_plan
-            .iter()
-            .any(|p| p.contains("SEARCH queue_placement_jobs USING INDEX idx_queue_jobs_prune")),
-        "{terminal_plan:?}"
-    );
-    assert!(
-        !terminal_plan
-            .iter()
-            .any(|p| crate::storage::plan_has_sort(p)),
-        "{terminal_plan:?}"
-    );
-    let retirement_plan =
-        query_plan(&db, super::super::queue_evidence::RETIRE_INSERTION_SQL, 3).await;
-    println!("QUEUE RETIRE INSERTION EXPLAIN: {retirement_plan:?}");
-    assert!(
-        retirement_plan
-            .iter()
-            .any(|p| p.contains("idx_queue_jobs_insertion")),
-        "{retirement_plan:?}"
-    );
-    for (sql, binds, expected) in [
-        ("UPDATE queue_placements SET terminal_at=COALESCE(terminal_at,?3) WHERE execution_id=?1 AND membership_id=?2", 3, "idx_queue_placements_membership"),
-        ("SELECT context_version FROM queue_placements WHERE job_id=?1 AND status='applied' ORDER BY sequence DESC LIMIT 1", 1, "COVERING INDEX idx_queue_placements_job"),
-        ("UPDATE queue_placements SET payload=json_set(payload,'$.cost_known_usd',(SELECT json_extract(payload,'$.cost_known_usd') FROM queue_placement_jobs WHERE id=?1),'$.cost_unknown_calls',(SELECT json_extract(payload,'$.cost_unknown_calls') FROM queue_placement_jobs WHERE id=?1)) WHERE job_id=?1", 1, "idx_queue_placements_job"),
-        ("UPDATE queue_placements SET payload=json_set(payload,'$.decide_calls',(SELECT decide_calls FROM queue_placement_jobs WHERE id=?1),'$.input_tokens',(SELECT input_tokens FROM queue_placement_jobs WHERE id=?1),'$.output_tokens',(SELECT output_tokens FROM queue_placement_jobs WHERE id=?1)) WHERE job_id=?1", 1, "idx_queue_placements_job"),
-        ("SELECT json_extract(payload,'$.forecast') FROM queue_placements WHERE execution_id=?1 AND membership_id=?2 AND json_type(payload,'$.forecast') IS NOT NULL ORDER BY sequence DESC LIMIT 1", 2, "idx_queue_placements_membership"),
-        ("SELECT id,owner_key,summary_generation,summary_delivered_generation FROM queue_placement_jobs WHERE kind='rescore' AND summary_generation > 0 AND id > ?1 ORDER BY id LIMIT ?2", 2, "COVERING INDEX idx_queue_jobs_summary_page"),
-        ("SELECT id,owner_key,summary_generation,summary_delivered_generation FROM queue_placement_jobs WHERE kind='rescore' AND summary_generation > 0 AND summary_delivered_generation < summary_generation AND id > ?1 ORDER BY id LIMIT ?2", 2, "COVERING INDEX idx_queue_jobs_summary_pending_page"),
-        ("SELECT payload FROM queue_placement_jobs WHERE id=?1 AND summary_generation=?2", 2, "sqlite_autoindex_queue_placement_jobs_1"),
-    ] {
-        let plan = query_plan(&db, sql, binds).await;
-        println!("QUEUE ACTUAL EXPLAIN {sql}: {plan:?}");
-        assert!(plan.iter().any(|p| p.contains(expected)), "{sql}: {plan:?}");
-        assert!(!plan.iter().any(|p| crate::storage::plan_has_sort(p)), "{sql}: {plan:?}");
-    }
-    for (sql, binds) in [
-        ("SELECT p.id,p.membership_id,p.status,p.reason FROM queue_placements p WHERE p.execution_id=?1 AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1) AND p.scorer<>'demand' ORDER BY p.sequence DESC LIMIT 1", 1),
-        ("SELECT p.reason FROM queue_placements p WHERE p.execution_id=?1 AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1) AND p.status='applied' AND p.scorer<>'demand' ORDER BY p.sequence DESC LIMIT 1", 1),
-        ("UPDATE queue_placements SET payload=json_set(payload,'$.forecast_accounting',json(?2),'$.cost_known_usd',(SELECT json_extract(payload,'$.cost_known_usd') FROM queue_placement_jobs WHERE id=?1),'$.cost_unknown_calls',(SELECT json_extract(payload,'$.cost_unknown_calls') FROM queue_placement_jobs WHERE id=?1)) WHERE execution_id=(SELECT execution_id FROM queue_placement_jobs WHERE id=?1) AND membership_id=(SELECT membership_id FROM queue_placement_jobs WHERE id=?1)", 2),
-    ] {
-        let plan = query_plan(&db, sql, binds).await;
-        println!("QUEUE SCALAR MEMBERSHIP EXPLAIN {sql}: {plan:?}");
-        assert!(plan.iter().any(|p| p.contains("idx_queue_placements_membership")), "{sql}: {plan:?}");
-        assert!(!plan.iter().any(|p| p.starts_with("SCAN") || crate::storage::plan_has_sort(p)), "{sql}: {plan:?}");
-    }
     let (old, recent) = (NOW - 2 * HOUR, NOW - HOUR / 6);
     db.execute_script(format!(
         "INSERT INTO issues (id,project_id,number,title,status,attention,created_at,updated_at,merged_at)
@@ -1763,13 +1708,6 @@ async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
     .await
     .unwrap();
 
-    db.execute_script(
-        "INSERT INTO queue_comparisons(id, execution_id, membership_id, payload) VALUES
-            ('removed-replay','withdrawn-old','','{\"input\":\"sanitized pair\"}'),
-            ('team-replay','in-another-database','','{\"input\":\"team\"}');
-         INSERT INTO queue_position_locks(execution_id,membership_id,actor_json,created_at) VALUES ('withdrawn-old','','{}',1);
-         INSERT INTO queue_placement_jobs(id,execution_id,membership_id,state,payload) VALUES ('retiring','withdrawn-old','','pending','{\"work\":true}');"
-    ).await.unwrap();
     let report = run(&db, UNBOUNDED, &[Eviction::FinishedRunQueueEntries]).await;
 
     assert_eq!(report.rules[0].rows, 3, "{report}");
@@ -1786,292 +1724,6 @@ async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
             "withdrawn-recent"
         ]
     );
-    assert_eq!(
-        db.query_opt_i64(
-            "SELECT terminal_at FROM queue_comparisons WHERE id='removed-replay'",
-            ()
-        )
-        .await
-        .unwrap(),
-        Some(NOW)
-    );
-    assert_eq!(
-        db.query_opt_i64(
-            "SELECT terminal_at FROM queue_comparisons WHERE id='team-replay'",
-            ()
-        )
-        .await
-        .unwrap(),
-        None
-    );
-    assert_eq!(
-        db.query_opt_i64("SELECT count(*) FROM queue_position_locks", ())
-            .await
-            .unwrap(),
-        Some(0)
-    );
-    assert_eq!(
-        db.query_opt_i64(
-            "SELECT count(*) FROM queue_overrides WHERE operation='membership_removed'",
-            ()
-        )
-        .await
-        .unwrap(),
-        Some(1)
-    );
-
-    if db.content_store().is_none() {
-        assert!(db
-            .set_private_content_store(std::sync::Arc::new(
-                super::super::content_store::InMemoryContentStore::new()
-            ))
-            .is_ok());
-    }
-    // A team execution needs no corresponding private execution row. Only its
-    // owning queue authority can establish that this incarnation ended.
-    db.write(|conn| {
-        Box::pin(async move {
-            super::super::queue_evidence::retire_membership_conn(
-                conn,
-                "in-another-database",
-                "",
-                NOW,
-            )
-            .await
-        })
-    })
-    .await
-    .unwrap();
-    db.execute("INSERT INTO queue_overrides(id,execution_id,membership_id,actor_json,operation,comparison_ids_json,created_at) VALUES ('authored','in-another-database','','{}','move','[\"team-replay\"]',1)", ()).await.unwrap();
-    db.execute("INSERT INTO queue_placement_jobs(id,kind,state,completed_at,last_rescore_started_at,decide_calls,payload,progress) VALUES ('throttle','rescore','completed',?1,?1,7,'{\"work\":true}','{\"cursor\":3}')", (NOW,)).await.unwrap();
-    db.execute("INSERT INTO queue_placement_jobs(id,state,completed_at,summary_generation,payload) VALUES ('undelivered','completed',?1,1,'{\"summary\":true}')", (NOW,)).await.unwrap();
-    db.execute(r#"INSERT INTO queue_placement_jobs(id,owner_key,kind,state,completed_at,summary_generation,summary_delivered_generation,payload) VALUES ('carrier','carrier-owner','rescore','completed',?1,1,1,'{"queue_summary":{"text":"placed"},"queue_notes":["premise may have changed"],"work":true}')"#, (NOW,)).await.unwrap();
-    for kind in ["overlap", "premise"] {
-        for membership in ["", "member"] {
-            let id = format!("{kind}:{membership}");
-            db.execute("INSERT INTO queue_placement_jobs(id,kind,execution_id,membership_id,state,completed_at,decide_calls,payload,progress) VALUES (?1,?2,?1,?3,'completed',?4,5,'{\"eligible\":5}','{\"cursor\":2}')", (id.clone(), kind, membership, NOW)).await.unwrap();
-            db.execute("INSERT INTO queue_comparisons(id,job_id,execution_id,membership_id,scorer,payload,terminal_at) VALUES (?1,?1,?1,?2,'overlap','{\"result\":\"same\"}',?3)", (id.clone(), membership, NOW)).await.unwrap();
-            db.execute("INSERT INTO queue_placement_jobs(id,kind,execution_id,membership_id,state,completed_at,summary_generation,payload) VALUES (?1,?2,?1,?3,'completed',?4,1,'{\"eligible\":5}')", (format!("undelivered:{id}"), kind, membership, NOW)).await.unwrap();
-            db.execute("INSERT INTO queue_placement_jobs(id,kind,execution_id,membership_id,state,payload) VALUES (?1,?2,?1,?3,'pending','{\"eligible\":5}')", (format!("pending:{id}"), kind, membership)).await.unwrap();
-        }
-    }
-    let baseline = r#"{"description_hash":"abc123","parent_issue_id":null,"parent_job_id":"owner","parent_thread_id":"thread","recorded_at":1800000000}"#;
-    for (id, pending) in [("measured", 0), ("notes-pending", 1)] {
-        db.execute("INSERT INTO queue_placement_jobs(id,kind,execution_id,state,completed_at,payload,progress) VALUES (?1,'overlap',?1,'completed',?2,json_object('measurement_baseline',json(?3),'floor',0.556,'effective_floor',0.556,'calibration','calibrated','linked',2,'eligible',5,'vectored',4,'unvectored',1,'filing_outcome',json_object('outcome','no_reply','pending',json('true'),'reason','deadline','recorded_at',1800000000),'notes_pending',?4,'active_candidates',json('[1]'),'notified',json('[2]')),'{\"cursor\":3}')", (id, NOW, baseline, pending)).await.unwrap();
-    }
-    db.execute("INSERT INTO queue_placement_jobs(id,kind,state,completed_at,payload) VALUES ('premise:no-issue','premise','completed',?1,json_object('skipped_no_issue',json('true'),'skip_reason','merge_without_issue'))", (NOW,)).await.unwrap();
-    db.execute("INSERT INTO queue_placement_jobs(id,kind,state,completed_at,payload) VALUES ('reported','overlap','completed',?1,json_object('filing_outcome',json_object('outcome','answered','pending',json('false')),'reported_overlaps',json('[1]')))", (NOW,)).await.unwrap();
-    db.execute("INSERT INTO queue_placement_jobs(id,kind,state,completed_at,payload) VALUES ('premise:missing-ref','premise','completed',?1,json_object('skipped',json('true'),'skip_reason','missing_pr_reference'))", (NOW,)).await.unwrap();
-    let future = NOW + 40 * 86400;
-    let changed = super::super::queue_evidence::maintain_page(&db, future, future - 30 * 86400)
-        .await
-        .unwrap();
-    assert!(changed >= 14);
-    assert_eq!(db.query_opt_i64("SELECT json_extract(payload,'$.reported_at_filing') FROM queue_placement_jobs WHERE id='reported' AND json_extract(payload,'$.passive_notice_recorded')=0 AND json_extract(payload,'$.notice_recorded')=1 AND json_type(payload,'$.reported_overlaps') IS NULL", ()).await.unwrap(), Some(1));
-    assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.skip_reason') FROM queue_placement_jobs WHERE id='premise:missing-ref' AND json_extract(payload,'$.skipped')=1 AND operational_payload_pruned_at IS NOT NULL", ()).await.unwrap().as_deref(), Some("missing_pr_reference"));
-    assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.skip_reason') FROM queue_placement_jobs WHERE id='premise:no-issue' AND json_extract(payload,'$.skipped_no_issue')=1 AND operational_payload_pruned_at IS NOT NULL", ()).await.unwrap().as_deref(), Some("merge_without_issue"));
-    assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.measurement_baseline') FROM queue_placement_jobs WHERE id='measured' AND operational_payload_pruned_at IS NOT NULL AND progress='{}' AND json_type(payload,'$.active_candidates') IS NULL AND json_type(payload,'$.notified') IS NULL", ()).await.unwrap().as_deref(), Some(baseline));
-    assert_eq!(db.query_opt_i64("SELECT json_extract(payload,'$.linked') FROM queue_placement_jobs WHERE id='measured' AND json_extract(payload,'$.filing_outcome.outcome')='no_reply' AND json_extract(payload,'$.reported_at_filing')=0 AND json_extract(payload,'$.passive_notice_recorded')=1 AND json_extract(payload,'$.floor')=0.556 AND json_extract(payload,'$.effective_floor')=0.556 AND json_extract(payload,'$.calibration')='calibrated' AND json_extract(payload,'$.notice_recorded')=1 AND json_extract(payload,'$.eligible')=5 AND json_extract(payload,'$.vectored')=4 AND json_extract(payload,'$.unvectored')=1", ()).await.unwrap(), Some(2));
-    assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.filing_outcome.reason') FROM queue_placement_jobs WHERE id='measured' AND json_extract(payload,'$.filing_outcome.pending')=1", ()).await.unwrap().as_deref(), Some("deadline"));
-    assert_eq!(db.query_opt_i64("SELECT json_extract(payload,'$.active_candidates[0]') FROM queue_placement_jobs WHERE id='notes-pending' AND operational_payload_pruned_at IS NULL AND json_extract(progress,'$.cursor')=3", ()).await.unwrap(), Some(1));
-    assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.queue_notes[0]') FROM queue_placement_jobs WHERE id='carrier'", ()).await.unwrap().as_deref(), Some("premise may have changed"));
-    for kind in ["overlap", "premise"] {
-        for membership in ["", "member"] {
-            let id = format!("{kind}:{membership}");
-            assert_eq!(db.query_opt_i64("SELECT decide_calls FROM queue_placement_jobs WHERE id=?1 AND payload='{}' AND progress='{}' AND operational_payload_pruned_at IS NOT NULL", (id.clone(),)).await.unwrap(), Some(5));
-            for prefix in ["pending", "undelivered"] {
-                assert_eq!(db.query_opt_i64("SELECT json_extract(payload,'$.eligible') FROM queue_placement_jobs WHERE id=?1 AND operational_payload_pruned_at IS NULL", (format!("{prefix}:{id}"),)).await.unwrap(), Some(5));
-            }
-            let (payload, hash) = db
-                .query_opt(
-                    "SELECT payload,archive_hash FROM queue_comparisons WHERE id=?1",
-                    (id,),
-                    |row| Ok((row.text(0)?, row.text(1)?)),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(payload, "{}");
-            assert_eq!(
-                super::super::queue_evidence::replay_payload(&db, &payload, Some(&hash))
-                    .await
-                    .unwrap(),
-                r#"{"result":"same"}"#
-            );
-        }
-    }
-    assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.queue_summary.text') FROM queue_placement_jobs WHERE id='carrier' AND json_extract(payload,'$.work') IS NULL", ()).await.unwrap().as_deref(), Some("placed"));
-    assert_eq!(
-        super::super::queue_evidence::maintain_page(&db, future, future - 30 * 86400)
-            .await
-            .unwrap(),
-        0,
-        "retained carrier and pending notes must not be repeatedly selected"
-    );
-    db.execute("UPDATE queue_placement_jobs SET payload=json_set(payload,'$.notes_pending',0) WHERE id='notes-pending'", ()).await.unwrap();
-    assert_eq!(
-        super::super::queue_evidence::maintain_page(&db, future, future - 30 * 86400)
-            .await
-            .unwrap(),
-        1,
-        "reconciled notes release operational evidence for pruning"
-    );
-    assert_eq!(db.query_opt_text("SELECT json_extract(payload,'$.measurement_baseline') FROM queue_placement_jobs WHERE id='notes-pending' AND operational_payload_pruned_at IS NOT NULL AND progress='{}' AND json_type(payload,'$.active_candidates') IS NULL", ()).await.unwrap().as_deref(), Some(baseline));
-    let (payload, hash) = db
-        .query_opt(
-            "SELECT payload,archive_hash FROM queue_comparisons WHERE id='team-replay'",
-            (),
-            |row| Ok((row.text(0)?, row.text(1)?)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(payload, "{}");
-    assert_eq!(
-        super::super::queue_evidence::replay_payload(&db, &payload, Some(&hash))
-            .await
-            .unwrap(),
-        "{\"input\":\"team\"}"
-    );
-    assert_eq!(db.query_opt_i64("SELECT count(*) FROM queue_overrides WHERE id='authored' AND comparison_ids_json='[\"team-replay\"]'", ()).await.unwrap(), Some(1));
-    assert_eq!(db.query_opt_i64("SELECT decide_calls FROM queue_placement_jobs WHERE id='throttle' AND payload='{}' AND progress='{}' AND last_rescore_started_at IS NOT NULL", ()).await.unwrap(), Some(7));
-    assert_eq!(
-        db.query_opt_i64(
-            "SELECT count(*) FROM queue_placement_jobs WHERE id='undelivered' AND payload != '{}'",
-            ()
-        )
-        .await
-        .unwrap(),
-        Some(1)
-    );
-
-    // Real gated executions never acquire a run_queue row. More than a page
-    // of live evidence comes first, so an unchanged page cannot end the walk.
-    db.execute("INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES('gated-resolved-issue','p',40,'Gated','active',1,1)", ()).await.unwrap();
-    for (n, id) in [
-        "gated-live",
-        "gated-resolved",
-        "gated-superseded",
-        "gated-withdrawn",
-        "gated-complete",
-        "gated-failed",
-        "gated-cancelled",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        // Each held execution needs its own canonical issue owner.
-        let issue = if id == "gated-resolved" {
-            "gated-resolved-issue".to_string()
-        } else {
-            let issue = format!("{id}-issue");
-            db.execute("INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at) VALUES(?1,\'p\',?2,\'Gated\',\'active\',1,1)", (issue.clone(), 41 + n as i64)).await.unwrap();
-            issue
-        };
-        db.execute("INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at) VALUES(?1,'r',?2,'p','held',1)", (id, issue)).await.unwrap();
-        db.execute("INSERT INTO execution_gates(id,execution_id,seq,predicate_json,created_at) VALUES(?1,?1,0,'{}',1)", (id,)).await.unwrap();
-    }
-    for table in ["queue_placements", "queue_comparisons"] {
-        for n in 0..40 {
-            db.execute(format!("INSERT INTO {table}(id,execution_id,membership_id,payload) VALUES(?1,'gated-live','','{{}}')"), (format!("gated-live-{n}"),)).await.unwrap();
-        }
-        for id in [
-            "gated-resolved",
-            "gated-superseded",
-            "gated-withdrawn",
-            "gated-complete",
-            "gated-failed",
-            "gated-cancelled",
-            "gated-unknown",
-        ] {
-            db.execute(format!("INSERT INTO {table}(id,execution_id,membership_id,payload) VALUES(?1,?1,'','{{}}')"), (id,)).await.unwrap();
-        }
-    }
-    assert_eq!(
-        count(
-            &db,
-            "SELECT count(*) FROM run_queue WHERE execution_id LIKE 'gated-%'"
-        )
-        .await,
-        0
-    );
-    let mut state = EvictorState::default();
-    let before = run_rules(
-        &db,
-        future,
-        UNBOUNDED,
-        &mut state,
-        &[Eviction::QueueEvidence],
-    )
-    .await;
-    assert!(before.rules[0].finished, "{before:?}");
-    for table in ["queue_placements", "queue_comparisons"] {
-        assert_eq!(db.query_opt_i64(format!("SELECT count(*) FROM {table} WHERE id LIKE 'gated-%' AND terminal_at IS NOT NULL"), ()).await.unwrap(), Some(0));
-    }
-    db.execute(
-        "UPDATE issues SET status='closed',closed_at=?1 WHERE id='gated-resolved-issue'",
-        (NOW,),
-    )
-    .await
-    .unwrap();
-    for lifecycle in ["superseded", "withdrawn"] {
-        db.execute(
-            "UPDATE executions SET lifecycle=?2,completed_at=?3 WHERE id=?1",
-            (format!("gated-{lifecycle}"), lifecycle, NOW),
-        )
-        .await
-        .unwrap();
-    }
-    for status in ["complete", "failed", "cancelled"] {
-        db.execute(
-            "UPDATE executions SET status=?2,completed_at=?3 WHERE id=?1",
-            (format!("gated-{status}"), status, NOW),
-        )
-        .await
-        .unwrap();
-    }
-    let after = run_rules(
-        &db,
-        future,
-        UNBOUNDED,
-        &mut state,
-        &[Eviction::QueueEvidence],
-    )
-    .await;
-    assert!(after.rules[0].finished, "{after:?}");
-    // Budget stops must carry the keyset, including its archive phase, into
-    // the next run_rules call rather than restarting at the live prefix.
-    for n in 0..65 {
-        db.execute("INSERT INTO queue_placements(id,execution_id,membership_id,payload) VALUES(?1,'gated-complete','','{}')", (format!("resume-{n}"),)).await.unwrap();
-    }
-    let tiny = EvictorBudget {
-        pass_rows: 1,
-        ..UNBOUNDED
-    };
-    let first = run_rules(&db, future, tiny, &mut state, &[Eviction::QueueEvidence]).await;
-    assert_eq!(first.end, PassEnd::RowBudget, "{first:?}");
-    let retired = count(&db, "SELECT count(*) FROM queue_placements WHERE id LIKE 'resume-%' AND terminal_at IS NOT NULL").await;
-    assert!(retired > 0 && retired < 65);
-    let second = run_rules(&db, future, tiny, &mut state, &[Eviction::QueueEvidence]).await;
-    assert_eq!(second.end, PassEnd::RowBudget, "{second:?}");
-    assert!(count(&db, "SELECT count(*) FROM queue_placements WHERE id LIKE 'resume-%' AND terminal_at IS NOT NULL").await > retired);
-    let mut finished = false;
-    for _ in 0..12 {
-        let resumed = run_rules(&db, future, tiny, &mut state, &[Eviction::QueueEvidence]).await;
-        if resumed.rules[0].finished {
-            finished = true;
-            break;
-        }
-    }
-    assert!(
-        finished,
-        "small passes must eventually finish retirement and archival"
-    );
-    assert_eq!(count(&db, "SELECT count(*) FROM queue_placements WHERE id LIKE 'resume-%' AND archive_hash IS NOT NULL").await, 65);
-    for table in ["queue_placements", "queue_comparisons"] {
-        assert_eq!(db.query_opt_i64(format!("SELECT count(*) FROM {table} WHERE id LIKE 'gated-%' AND terminal_at=?1 AND archive_hash IS NOT NULL"), (NOW,)).await.unwrap(), Some(6));
-        assert_eq!(db.query_opt_i64(format!("SELECT count(*) FROM {table} WHERE id LIKE 'gated-%' AND terminal_at IS NULL AND archive_hash IS NULL"), ()).await.unwrap(), Some(41));
-    }
 }
 
 #[tokio::test]
@@ -2827,18 +2479,6 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
             )
             .await;
         }
-        // An edge whose request is gone, and the payload only it held. Age
-        // plays no part in this rule.
-        Eviction::UnownedCheckTransports => db
-            .execute_script(
-                "INSERT INTO check_transport_payloads (project_id, digest, byte_len, created_at_ms, payload_json)
-                     VALUES ('p', 'orphan', 2, 1, '[]');
-                 INSERT INTO check_transport_pins (project_id, digest, attached_at_ms) VALUES ('p', 'orphan', 1);
-                 INSERT INTO check_transport_owners (project_id, owner_kind, owner_id, slot, digest)
-                     VALUES ('p', 'request', 'gone', 0, 'orphan');",
-            )
-            .await
-            .unwrap(),
         Eviction::AdHocCommandProfiles => db
             .execute(
                 "INSERT INTO command_resource_profiles (identity_version, command_identity, executor_class, os, arch, toolchain_fingerprint, sample_count, updated_at_unix_ms, confidence_millis)
@@ -2848,20 +2488,6 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
             .await
             .map(drop)
             .unwrap(),
-        Eviction::OldMetricReadings => {
-            seed_owners(db).await;
-            let observed = (NOW - METRIC_READING_AGE_S - DAY_S) * 1_000;
-            db.execute_script(format!(
-                "INSERT INTO metrics (id,project_id,name,owner_name,source_kind,created_by,created_at_ms,updated_at_ms)
-                     VALUES (1,'p','old.metric','gone','push','user',{observed},{observed});
-                 INSERT INTO metric_readings (metric_id,generation,status,at_ms,recorded_at_ms,value)
-                     VALUES (1,1,'ok',{observed},{observed},1.5);
-                 INSERT INTO metric_readings (metric_id,generation,status,at_ms,recorded_at_ms,started_at_ms)
-                     VALUES (1,1,'running',{observed},{observed},{observed});"
-            ))
-            .await
-            .unwrap();
-        }
         Eviction::ResolvedNotifications => db
             .execute(
                 "INSERT INTO operator_notifications (kind, source_id, project_id, at, cause_open, resolved_at)
@@ -2871,9 +2497,6 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
             .await
             .map(drop)
             .unwrap(),
-        Eviction::QueueEvidence => {
-            db.execute("INSERT INTO queue_placement_jobs(id,state,completed_at,payload) VALUES ('old-queue-job','completed',?1,'{\"work\":true}')", (days(8),)).await.unwrap();
-        }
         Eviction::FinishedRunQueueEntries => {
             seed_owners(db).await;
             let old = NOW - 2 * HOUR;
@@ -3194,9 +2817,7 @@ async fn observation_windows_cascade_but_do_not_delete_independent_receipts_or_p
     .unwrap();
     let report = run_observation_retention(&db).await;
     assert!(report.rules[0].error.is_none(), "{report}");
-    // Six observations, write-old's six detail rows, and the three records
-    // that outlive it (the pinned cache verdict and two requests) detached.
-    assert_eq!(report.rules[0].rows, 15, "{report}");
+    assert_eq!(report.rules[0].rows, 6, "{report}");
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM check_result_observations").await,
         12
@@ -3457,314 +3078,4 @@ async fn check_retention_age_and_tie_pages_seek_their_indexes() {
         "idx_check_result_cache_job_check_recency",
     )
     .await;
-}
-
-// --- Bounded parent deletes (cairn/8859). ---
-
-/// Every foreign key in the schema: (child, column, parent, parent column,
-/// on delete).
-async fn foreign_keys(db: &LocalDb) -> Vec<(String, String, String, String, String)> {
-    db.query_all(
-        "SELECT m.name, p.\"from\", p.\"table\", COALESCE(p.\"to\", ''), p.on_delete
-           FROM sqlite_schema m, pragma_foreign_key_list(m.name) p
-          WHERE m.type = 'table' ORDER BY 1, 2",
-        (),
-        |row| {
-            Ok((
-                row.text(0)?,
-                row.text(1)?,
-                row.text(2)?,
-                row.text(3)?,
-                row.text(4)?,
-            ))
-        },
-    )
-    .await
-    .unwrap()
-}
-
-/// Whether `column` alone is a unique key of `table`, so at most one row
-/// references any one parent.
-async fn unique_alone(db: &LocalDb, table: &str, column: &str) -> bool {
-    db.query_one(
-        "SELECT count(*) FROM pragma_index_list(?1) il
-          WHERE il.\"unique\" = 1 AND il.partial = 0
-            AND (SELECT count(*) FROM pragma_index_info(il.name)) = 1
-            AND (SELECT name FROM pragma_index_info(il.name)) = ?2",
-        (table.to_string(), column.to_string()),
-        |row| row.i64(0),
-    )
-    .await
-    .unwrap()
-        > 0
-}
-
-/// With enforcement off nothing but the rule clears a child, so each unchecked
-/// parent names exactly the foreign keys the schema gives it.
-#[tokio::test]
-async fn an_unchecked_parent_names_every_child_in_the_schema() {
-    let (_temp, db) = private_db().await;
-    let keys = foreign_keys(&db).await;
-    for parent in UNCHECKED_PARENTS {
-        let schema: BTreeSet<(String, String)> = keys
-            .iter()
-            .filter(|(.., to, _, _)| to == parent.table)
-            .map(|(child, column, _, to_column, _)| {
-                assert!(
-                    to_column.is_empty() || to_column == parent.key,
-                    "{child}.{column} references {}.{to_column}, not its key {}",
-                    parent.table,
-                    parent.key
-                );
-                (child.clone(), column.clone())
-            })
-            .collect();
-        let named: BTreeSet<(String, String)> = parent
-            .children
-            .iter()
-            .map(|child| (child.table.to_string(), child.column.to_string()))
-            .collect();
-        assert_eq!(named, schema, "{} children", parent.table);
-    }
-}
-
-/// Cascades whose bound is the product's use rather than a unique key.
-const ONE_PER_PARENT_IN_USE: &[(&str, &str, &str)] = &[
-    (
-        "agent_waits",
-        "prompts",
-        "an MCP continuation wait owns the one prompt that answers it",
-    ),
-    (
-        "events",
-        "message_streams",
-        "a stream names one final event; SET NULL on that one row",
-    ),
-];
-
-/// The guard: no table a retention rule deletes from can cascade into an
-/// unbounded number of child rows. Every cascading child is cleared by the
-/// rule itself in pages ([`UncheckedParent`]), holds at most one row per
-/// parent by a unique key, or is listed with the reason its use bounds it. A
-/// migration that gives a retention target a new many-row child fails here
-/// until the rule pages it.
-#[tokio::test]
-async fn every_cascade_from_a_retention_delete_is_paged_or_one_per_parent() {
-    let (_temp, db) = private_db().await;
-    let keys = foreign_keys(&db).await;
-    let targets: BTreeSet<&str> = Eviction::ALL
-        .iter()
-        .flat_map(|rule| rule.tables().iter().copied())
-        .collect();
-    let mut unbounded = Vec::new();
-    for (child, column, parent, _, on_delete) in &keys {
-        if !targets.contains(parent.as_str())
-            || matches!(on_delete.as_str(), "NO ACTION" | "RESTRICT")
-        {
-            continue;
-        }
-        let paged = unchecked_parent(parent).is_some_and(|unchecked| {
-            unchecked
-                .children
-                .iter()
-                .any(|named| named.table == child && named.column == column)
-        });
-        let in_use = ONE_PER_PARENT_IN_USE
-            .iter()
-            .any(|(p, c, _)| p == parent && c == child);
-        if !paged && !in_use && !unique_alone(&db, child, column).await {
-            unbounded.push(format!("{parent} -> {child}.{column} ({on_delete})"));
-        }
-    }
-    assert!(
-        unbounded.is_empty(),
-        "a retention delete cascades into unbounded children; page them in the rule \
-         (UncheckedParent) or state the bound: {unbounded:#?}"
-    );
-}
-
-/// Walks the engine makes on a retention delete that are bounded by what the
-/// walked table can hold, with that bound. Each is a `NO ACTION` key the
-/// engine must check, so the rule keeps enforcement on.
-const BOUNDED_WALKS: &[(&str, &str, &str)] = &[(
-    "check_transport_payloads",
-    "check_transport_owners",
-    "one edge per open request or undelivered wave: tens of rows, ~0 on 12-10; the key \
-     (project_id, digest) does not match idx_check_transport_owners_digest's column order",
-)];
-
-/// The bytecode of `DELETE FROM table WHERE rowid IN (?1)` on `conn`.
-async fn delete_program(conn: &TrackedConnection, table: &str) -> Vec<(String, String)> {
-    let mut rows = conn
-        .query(
-            &format!("EXPLAIN DELETE FROM {table} WHERE rowid IN (?1)"),
-            vec![Value::Integer(1)],
-        )
-        .await
-        .unwrap();
-    let mut ops = Vec::new();
-    while let Some(row) = rows.next().await.unwrap() {
-        ops.push((row.text(1).unwrap(), row.text(7).unwrap()));
-    }
-    ops
-}
-
-/// Every delete the evictor issues, compiled as it issues it (an unchecked
-/// parent with enforcement off), and every foreign-key subprogram it calls,
-/// reaches other rows by seek. The pinned engine walks a child whose key
-/// leads only a composite index (`Rewind check_test_results`) when
-/// enforcement is on; an engine bump that brings such a walk to any rule's
-/// delete fails here.
-#[tokio::test]
-async fn no_retention_delete_walks_a_table() {
-    let (_temp, db) = private_db().await;
-    let targets: BTreeSet<&str> = Eviction::ALL
-        .iter()
-        .flat_map(|rule| rule.tables().iter().copied())
-        .collect();
-    let mut walks = Vec::new();
-    for table in targets {
-        let conn = db.connect().await.unwrap();
-        if unchecked_parent(table).is_some() {
-            conn.execute("PRAGMA foreign_keys = OFF", ()).await.unwrap();
-        }
-        for (op, comment) in delete_program(&conn, table).await {
-            let walked = comment.trim_start_matches("Rewind").trim();
-            let bounded = BOUNDED_WALKS
-                .iter()
-                .any(|(parent, child, _)| *parent == table && *child == walked);
-            if op == "Rewind" && !comment.contains("ephemeral") && !bounded {
-                walks.push(format!("DELETE FROM {table}: {comment}"));
-            }
-        }
-    }
-    assert!(walks.is_empty(), "{walks:#?}");
-}
-
-#[tokio::test]
-async fn an_unchecked_parents_children_are_reached_by_seek() {
-    let (_temp, db) = private_db().await;
-    for parent in UNCHECKED_PARENTS {
-        for child in parent.children {
-            assert_seeks(&db, &child_rows_sql(child), 2, "USING").await;
-        }
-    }
-}
-
-/// An observation owning 20,000 test rows goes over several passes, a
-/// bounded page at a time, and one owning nothing goes after it. No page
-/// writes more than [`OBSERVATION_PAGE_ROWS`] rows, so no statement in it
-/// does; nothing is left dangling, the records that outlive an observation
-/// are detached, and pooled connections keep enforcement on.
-#[tokio::test]
-async fn an_observation_with_20000_test_rows_is_removed_over_several_bounded_passes() {
-    const TESTS: i64 = 20_000;
-    let (_temp, db) = private_db().await;
-    seed_owners(&db).await;
-    insert_retention_observations(
-        &db,
-        vec![
-            ("big".into(), "write".into(), 40, "failed".into()),
-            ("bare".into(), "write".into(), 41, "failed".into()),
-            ("young".into(), "write".into(), 10, "failed".into()),
-        ],
-    )
-    .await;
-    db.execute(
-        "WITH RECURSIVE k(x) AS (SELECT 0 UNION ALL SELECT x + 1 FROM k WHERE x < ?1)
-         INSERT INTO check_test_results (observation_id, test_id, status)
-         SELECT 'big', 'crate::module::test_' || x, 'failed' FROM k",
-        (TESTS - 1,),
-    )
-    .await
-    .unwrap();
-    db.execute_script(
-        "INSERT INTO check_test_results (observation_id, test_id, status)
-             VALUES ('young', 'a', 'failed'), ('young', 'b', 'skipped');
-         INSERT INTO check_deferred_tests (observation_id, test_id) VALUES ('big', 'd1'), ('big', 'd2');
-         INSERT INTO check_audit_findings (observation_id, finding_id, status, rule, table_name, file, statement)
-             VALUES ('big', 'f', 'failed', 'rule', 't', 'f.rs', 's');
-         INSERT INTO check_observation_passes (observation_id, passed, bitmap, durations)
-             VALUES ('big', 1, X'01', X'01');
-         INSERT INTO check_result_commit_aliases
-             (project_id, commit_sha, check_name, environment_fingerprint, result_schema_version,
-              source_observation_id, tree_hash, input_hash, disposition, evaluated_at)
-             VALUES ('p', 'c', 'suite', 'env', 1, 'big', 't', 'i', 'fresh', 1);",
-    )
-    .await
-    .unwrap();
-    insert_retention_cache(&db, "verdict", (OBS_NOW - DAY_S) * 1_000, None, Some("big")).await;
-
-    let budget = EvictorBudget {
-        pass_rows: 3 * OBSERVATION_PAGE_ROWS,
-        ..UNBOUNDED
-    };
-    let mut state = EvictorState::default();
-    let mut passes = 0;
-    let mut removed = 0;
-    loop {
-        passes += 1;
-        assert!(passes <= 40, "retention does not converge");
-        let report = run_rules(
-            &db,
-            OBS_NOW,
-            budget,
-            &mut state,
-            &[Eviction::OldCheckObservations],
-        )
-        .await;
-        let rule = &report.rules[0];
-        assert!(rule.error.is_none(), "{report}");
-        assert!(rule.max_page_rows <= OBSERVATION_PAGE_ROWS, "{report}");
-        removed += rule.rows;
-        if report.end == PassEnd::Complete {
-            break;
-        }
-        assert_eq!(report.end, PassEnd::RowBudget, "{report}");
-    }
-    assert!(passes > 5, "{passes} passes");
-    // The test rows, two deferrals, a finding, a pass set, an alias, the
-    // detached cache verdict, and the two observations.
-    assert_eq!(removed, TESTS as usize + 2 + 1 + 1 + 1 + 1 + 2);
-    assert_eq!(
-        ids(&db, "SELECT id FROM check_result_observations ORDER BY id").await,
-        vec!["young"]
-    );
-    assert_eq!(
-        ids(
-            &db,
-            "SELECT test_id FROM check_test_results ORDER BY test_id"
-        )
-        .await,
-        vec!["a", "b"]
-    );
-    for table in [
-        "check_deferred_tests",
-        "check_audit_findings",
-        "check_observation_passes",
-        "check_result_commit_aliases",
-    ] {
-        let left = db
-            .query_one(format!("SELECT count(*) FROM {table}"), (), |row| {
-                row.i64(0)
-            })
-            .await
-            .unwrap();
-        assert_eq!(left, 0, "{table}");
-    }
-    assert_eq!(
-        count(
-            &db,
-            "SELECT count(*) FROM check_result_cache
-              WHERE source_observation_id IS NULL AND source_observation_evicted = 1"
-        )
-        .await,
-        1
-    );
-    assert!(db
-        .query_all("PRAGMA foreign_key_check", (), |row| row.text(0))
-        .await
-        .unwrap()
-        .is_empty());
-    assert_eq!(count(&db, "PRAGMA foreign_keys").await, 1);
 }

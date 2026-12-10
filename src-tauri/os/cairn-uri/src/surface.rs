@@ -11,7 +11,7 @@
 //! an address to a nearby view that does not show it (a question to its node's
 //! chat), the surface is `Read` instead.
 
-use crate::{CairnResource, NodeAddress, ThreadHome};
+use crate::{CairnResource, NodeAddress};
 
 /// A view an address opens. With the `serde` feature this is the object
 /// `{"surface": <kebab-case variant>, ...fields}`.
@@ -110,17 +110,17 @@ pub enum Surface {
     },
     ThreadChat {
         project: String,
-        home: ThreadHome,
+        name: String,
     },
     /// A thread on its Tenets facet, where its proposals are answered.
     ThreadTenets {
         project: String,
-        home: ThreadHome,
+        name: String,
     },
     /// One thread-owned page, rendered as a facet of the thread.
     ThreadPage {
         project: String,
-        home: ThreadHome,
+        name: String,
         page: String,
     },
     /// Settings, scoped to `project` when the address names one.
@@ -350,9 +350,6 @@ impl CairnResource {
             | Self::ProjectVcsLog { .. }
             | Self::ProjectVcsBlame { .. }
             | Self::ProjectBrowserNetworkRequest { .. }
-            | Self::ProjectPreviews { .. }
-            | Self::ProjectMetrics { .. }
-            | Self::ProjectMetric { .. }
             | Self::ProjectSymbols { .. }
             | Self::ProjectSearch { .. }
             | Self::ProjectReferences { .. }
@@ -404,20 +401,20 @@ impl CairnResource {
             Self::IssueComments { .. }
             | Self::IssueComment { .. }
             | Self::IssueExecutions { .. }
-            | Self::IssueExecution { .. }
-            | Self::IssuePreview { .. } => self.read(),
+            | Self::IssueExecution { .. } => self.read(),
 
             // ---- Threads ----
             // A thread path the resolver leaves undelegated is the thread.
-            Self::Thread { project, home, .. } => thread_chat(project, home.clone()),
-            Self::ThreadChildren { .. }
-            | Self::ThreadQueue { .. }
+            Self::Thread { project, name, .. } => Surface::ThreadChat {
+                project: project.clone(),
+                name: name.clone(),
+            },
+            Self::ThreadQueue { .. }
             | Self::ThreadDb { .. }
             | Self::ThreadDbSchema { .. }
             | Self::ThreadDbTable { .. }
             | Self::ThreadDbRow { .. }
             | Self::ThreadServices { .. }
-            | Self::ThreadMetrics { .. }
             | Self::ThreadService { .. }
             | Self::ThreadServiceStatus { .. }
             | Self::ThreadServiceLog { .. } => self.read(),
@@ -456,7 +453,7 @@ impl CairnResource {
                 node_id,
                 ..
             } => match NodeAddress::new(*number, *exec_seq, node_id) {
-                NodeAddress::Thread { home } => thread_chat(project, home),
+                NodeAddress::Thread { name } => thread_chat(project, name),
                 NodeAddress::Node { .. } => Surface::NodeChat {
                     project: project.clone(),
                     number: *number,
@@ -485,12 +482,10 @@ impl CairnResource {
                 node_id,
                 name,
             } => match NodeAddress::new(*number, *exec_seq, node_id) {
-                NodeAddress::Thread { home }
-                    if name.as_deref() == Some(THREAD_TENETS) && !home.is_child() =>
-                {
+                NodeAddress::Thread { name: thread } if name.as_deref() == Some(THREAD_TENETS) => {
                     Surface::ThreadTenets {
                         project: project.clone(),
-                        home,
+                        name: thread.to_string(),
                     }
                 }
                 NodeAddress::Thread { .. } => self.read(),
@@ -541,10 +536,9 @@ impl CairnResource {
                 node_id,
                 name,
             } => match NodeAddress::new(*number, *exec_seq, node_id) {
-                NodeAddress::Thread { home } if home.is_child() => self.read(),
-                NodeAddress::Thread { home } => Surface::ThreadPage {
+                NodeAddress::Thread { name: thread } => Surface::ThreadPage {
                     project: project.clone(),
-                    home,
+                    name: thread.to_string(),
                     page: name.clone(),
                 },
                 // A page on an issue node is a draft with no view of its own.
@@ -598,7 +592,7 @@ impl CairnResource {
             } => match NodeAddress::new(*number, *exec_seq, node_id) {
                 // A thread's task has no chat view of its own; its thread's
                 // conversation is where it was spawned and where it returns.
-                NodeAddress::Thread { home } => thread_chat(project, home),
+                NodeAddress::Thread { name } => thread_chat(project, name),
                 NodeAddress::Node { .. } => Surface::TaskChat {
                     project: project.clone(),
                     number: *number,
@@ -621,8 +615,6 @@ impl CairnResource {
             | Self::NodeRepl { .. }
             | Self::NodeBrowserNetworkRequest { .. }
             | Self::NodeRebase { .. }
-            | Self::NodePreview { .. }
-            | Self::NodeMetrics { .. }
             | Self::NodeTasks { .. }
             | Self::NodeCalls { .. }
             | Self::NodeWakes { .. }
@@ -655,17 +647,10 @@ impl CairnResource {
     }
 }
 
-/// A thread's chat. A child thread (tenet 1510) has no in-app thread view of
-/// its own yet, so its addresses open as the generic read of its home.
-fn thread_chat(project: &str, home: ThreadHome) -> Surface {
-    if home.is_child() {
-        return Surface::Read {
-            uri: crate::build_thread_uri(project, &home),
-        };
-    }
+fn thread_chat(project: &str, name: &str) -> Surface {
     Surface::ThreadChat {
         project: project.to_string(),
-        home,
+        name: name.to_string(),
     }
 }
 

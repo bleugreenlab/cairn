@@ -105,7 +105,7 @@ const MODELS_DECIDE_INPUT: KeySpec =
 
 const MODELS_DECIDE_QUESTIONS: KeySpec = KeySpec::new(
     "questions",
-    KeyType::Array(&KeyType::Object),
+    KeyType::Array,
     "[{name, instructions, type}] — type choice (with options:[{value, description?}], 1-255) | predicate (yes or no) | score (with levels:[{label, description?}], 2-10, lowest first); names unique, letters, digits, _ and -",
 );
 
@@ -135,7 +135,7 @@ const MODELS_EMBED_MODEL: KeySpec = KeySpec::new(
 
 const MODELS_EMBED_INPUT: KeySpec = KeySpec::new(
     "input",
-    KeyType::Array(&KeyType::Str),
+    KeyType::Array,
     "[string] — the texts to embed, none empty; one vector comes back per text, in order",
 );
 
@@ -177,7 +177,7 @@ const MODELS_COMPLETE_PROMPT: KeySpec = KeySpec::new(
 
 const MODELS_COMPLETE_MESSAGES: KeySpec = KeySpec::new(
     "messages",
-    KeyType::Array(&KeyType::Object),
+    KeyType::Array,
     "[{role: user|assistant, content}] — the conversation so far, ending with a user message; give this or `prompt`, not both",
 );
 
@@ -243,7 +243,7 @@ const MODELS_IMAGE_ORIENTATION: KeySpec =
 
 const MODELS_IMAGE_REFERENCES: KeySpec = KeySpec::new(
     "references",
-    KeyType::Array(&KeyType::Object),
+    KeyType::Array,
     "[{image: cairn://p/PROJECT/ISSUE/images/N, label?}] — stored images to draw from, in this run's project",
 );
 
@@ -353,7 +353,7 @@ pub(crate) const MODELS_CATALOG_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ModelsCatalog,
     uri_template: "cairn://models/catalog",
     name: "Model catalog",
-    description: "Every provider this workspace installed, in the order Settings → Providers lists them: its category, whether an account or host is configured, what model discovery last found (each model led by the provider/model pair that runs it, as a task's models entry or a thread's model, then its name, context window, pricing where the provider reports it with each price in its own unit, what the model takes in and gives out, and the verbs it serves with the wire each rides; or the discovery error), what the provider serves for any model it routes, and any model observed unable to serve a verb it declares, with why. The same catalog is what selection and context-window lookup read, so a model listed here is one an allotment can select.",
+    description: "Every provider this workspace installed, in the order Settings → Providers lists them: its category, whether an account or host is configured, what model discovery last found (id, name, context window, pricing where the provider reports it with each price in its own unit, what the model takes in and gives out, and the verbs it serves with the wire each rides; or the discovery error), what the provider serves for any model it routes, and any model observed unable to serve a verb it declares, with why. The same catalog is what selection and context-window lookup read, so a model listed here is one an allotment can select.",
     read_projections: &[
         ProjectionSpec { key: "format", values: "markdown (default) | json — filtered CatalogListing for providers, or CatalogModel array for models; both include live availability where reported (loaded, loadable with expectedLoadMs, or loading with expectedLoadMs and elapsedMs, in a named pool)" },
         ProjectionSpec { key: "view", values: "providers (default) | models — each model once under its canonical model id when known, otherwise provider/model, with every provider offering it" },
@@ -549,27 +549,15 @@ pub(crate) const MODELS_SELECTION_CONTRACT: ResourceContract = ResourceContract 
     mutations: NO_MUTATIONS,
 };
 
-const MODELS_EMBEDDINGS_ACTION: KeySpec = KeySpec::new(
-    "action",
-    KeyType::Str,
-    "pause | resume — pause holds the history backfill (the turn walk over old history and its deferred retry, and the resource sweep, which carries the issue-text refresh) where it is; new turns, issue and artifact writes, filings and search queries still embed. resume continues from where it stopped. The pause holds across restarts and model switches, and deletes nothing",
-);
-
 pub(crate) const MODELS_EMBEDDINGS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ModelsEmbeddings,
     uri_template: "cairn://models/embeddings",
     name: "Embeddings",
-    description: "The workspace's embedding model and how far its stored vectors are in it, as Settings → Models → Embeddings shows: the model (the `embeddingModel` setting, or the Cairn gateway's Cohere Embed v4 when it is unset), the width each corpus is stored at, the state (running; paused by a provider failure, with when it began, the last error and the next attempt; backfill paused by the operator; complete; or unavailable and why), whether the history backfill is paused, turns embedded out of those eligible (and how many are deferred because their text could not be read yet), resources embedded out of those eligible once the resource sweep has counted them, and whether history before this install is in scope (it is when the model was chosen explicitly or an account is connected). Changing the model is a `cairn://settings` patch of `embeddingModel`; it deletes the old model's vectors and re-embeds history. Patch with action:\"pause\" or \"resume\" to hold or continue the history backfill without changing the model. Interactive embeds (search queries, new turns, filings) always go ahead of the backfill, which keeps at most one request at the provider.",
+    description: "The workspace's embedding model and how far its stored vectors are in it, as Settings → Models → Embeddings shows: the model (the `embeddingModel` setting, or the Cairn gateway's Cohere Embed v4 when it is unset), the width each corpus is stored at, the state (running, paused with when it began, the last error and the next attempt, complete, or unavailable and why), turns embedded out of those eligible (and how many are deferred because their text could not be read yet), resources embedded out of those eligible once the resource sweep has counted them, and whether history before this install is in scope (it is when the model was chosen explicitly or an account is connected). Changing the model is a `cairn://settings` patch of `embeddingModel`; it deletes the old model's vectors and re-embeds history.",
     read_projections: NO_PROJECTIONS,
     related: &[RelatedSpec { label: "providers and the embedding models they offer", kind: ResourceKind::ModelsCatalog, actions: false }],
     cross_actions: NO_CROSS_ACTIONS,
-    mutations: &[MutationSpec {
-        mode: ChangeMode::Patch,
-        required: &[MODELS_EMBEDDINGS_ACTION],
-        optional: &[],
-        label: "pause or resume the history backfill",
-        example: r#"write({changes:[{target:"cairn://models/embeddings",mode:"patch",payload:{action:"pause"}}]})"#,
-    }],
+    mutations: NO_MUTATIONS,
 };
 
 pub(crate) const MODELS_SESSIONS_CONTRACT: ResourceContract = ResourceContract {
@@ -625,7 +613,7 @@ const MODELS_CLIENT_CORRESPOND: KeySpec = KeySpec::new(
 );
 const MODELS_CLIENT_IMPORT: KeySpec = KeySpec::new(
     "import",
-    KeyType::Array(&KeyType::Object),
+    KeyType::Array,
     "[{name, keyHash, remote?}]: clients whose existing keys are kept by hash (lowercase hex SHA-256 of the key, bgllm's scheme), all or none",
 );
 const MODELS_CLIENT_ORIGIN: KeySpec = KeySpec::new(
@@ -643,7 +631,7 @@ pub(crate) const MODELS_CLIENTS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ModelsClients,
     uri_template: "cairn://models/clients",
     name: "Served API clients",
-    description: "Who may call Cairn's served OpenAI-compatible API (/v1/models, chat, completions, responses, embeddings, and the System One decision route /v1/systemone, which takes TypeSafe's request unchanged and reaches Cairn's own deployments that decide over systemone, by the model's real name) from outside: each client's name, where its key came from, the last four characters of a key Cairn minted, whether it is live, whether it may use remote providers (the grant that allows it, or local-only), and when it last made a request. A key hash is never shown. Append {name} to mint a key, shown once; append {import:[...]} to keep existing keys by hash. Minting, importing and granting remote use ask the operator when an agent writes them. Requests are at cairn://models/usage?view=requests; the listener is the servedApi section of cairn://settings.",
+    description: "Who may call Cairn's served OpenAI-compatible API (/v1/models, chat, completions, responses, embeddings) from outside: each client's name, where its key came from, the last four characters of a key Cairn minted, whether it is live, whether it may use remote providers (the grant that allows it, or local-only), and when it last made a request. A key hash is never shown. Append {name} to mint a key, shown once; append {import:[...]} to keep existing keys by hash. Minting, importing and granting remote use ask the operator when an agent writes them. Requests are at cairn://models/usage?view=requests; the listener is the servedApi section of cairn://settings.",
     read_projections: NO_PROJECTIONS,
     related: &[RelatedSpec { label: "each client's requests", kind: ResourceKind::ModelsUsage, actions: false }],
     cross_actions: NO_CROSS_ACTIONS,

@@ -160,17 +160,11 @@ pub(super) async fn dispatch(
                         format!("A measurement belongs to a durable thread home: {error}"),
                     )
                 })?;
-                let (spec, deferred) = resolve_measure(orch, index, item, parsed, project).await?;
+                let spec = resolve_measure(orch, index, item, parsed, project).await?;
                 let due = cairn_core::internal::clock::stamp(spec.due_at)
                     .unwrap_or_else(|| spec.due_at.to_string());
-                let pending = deferred
-                    .map(|deferred| format!(" {}", deferred.describe()))
-                    .unwrap_or_default();
                 if dry_run {
-                    format!(
-                        "Would schedule measurement for {due}: {}.{pending}",
-                        spec.reason
-                    )
+                    format!("Would schedule measurement for {due}: {}", spec.reason)
                 } else {
                     let source = spec.source.clone();
                     let created =
@@ -183,7 +177,7 @@ pub(super) async fn dispatch(
                         .await
                         .map_err(|error| build_failure(index, item, error))?;
                     format!(
-                        "Scheduled measurement {id} for {due}: {reason} — runs on {source} and wakes this thread with the result{issue}; cancel with delete {{unsubscribe:{{kind:\"measure\",ref:\"{id}\"}}}}.{pending}",
+                        "Scheduled measurement {id} for {due}: {reason} — runs on {source} and wakes this thread with the result{issue}; cancel with delete {{unsubscribe:{{kind:\"measure\",ref:\"{id}\"}}}}",
                         id = created.id,
                         reason = created.reason,
                         issue = created
@@ -620,26 +614,14 @@ async fn normalize_checks_filter(
     if filter.kind != "checks" {
         return Ok(filter);
     }
-    if let Some(suite) = filter.suite.as_deref() {
+    if filter.suite.is_some() {
         return Err(build_failure(
             index,
             item,
-            format!(
-                "a checks wake watches a whole node or one check request and has no per-suite form, so it does not accept suite. \
-                 For one suite of another node, wait inline: run({{commands:[{{waitFor:{{kind:\"checks\",ref:\"<node>/checks\",on:\"verdict\",suite:\"{suite}\"}}}}]}}). \
-                 For one suite of your own head, file a check request, whose outcome wakes you: \
-                 write({{changes:[{{target:\"cairn:~/checks\",mode:\"append\",payload:{{suite:\"{suite}\"}}}}]}})"
-            ),
+            "a checks wake watches a whole node and does not accept suite",
         ));
     }
     let home = cairn_uri::build_node_uri(project, number, exec_seq, node_id);
-    if let Some(request) =
-        addressed_check_request(orch, index, item, filter.reference.as_deref(), &home).await?
-    {
-        filter.kind = "condition".to_string();
-        filter.reference = Some(request.uri);
-        return Ok(filter);
-    }
     let reference = filter.reference.as_deref().unwrap_or("cairn:~/checks");
     let target = cairn_core::internal::execution::checks_settlement::resolve_checks_target(
         orch,
@@ -651,40 +633,6 @@ async fn normalize_checks_filter(
     filter.kind = "condition".to_string();
     filter.reference = Some(target.uri);
     Ok(filter)
-}
-
-/// The check request a checks wake's ref names, when it names one
-/// (`cairn://p/<project>/check-requests/<n>`). A request address that names no
-/// request is refused, naming it.
-async fn addressed_check_request(
-    orch: &Orchestrator,
-    index: usize,
-    item: &ChangeItem,
-    reference: Option<&str>,
-    home: &str,
-) -> ResourceMutationResult<
-    Option<cairn_core::internal::execution::checks::requests::AddressedRequest>,
-> {
-    use cairn_core::internal::resource_support::home::{
-        is_home_relative_target, resolve_home_relative_against,
-    };
-    let Some(reference) = reference else {
-        return Ok(None);
-    };
-    let expanded = if is_home_relative_target(reference) {
-        resolve_home_relative_against(home, reference).unwrap_or_else(|| reference.to_string())
-    } else {
-        reference.to_string()
-    };
-    cairn_core::internal::execution::checks::requests::request_at(orch, &expanded)
-        .await
-        .map_err(|error| {
-            build_failure(
-                index,
-                item,
-                format!("Nothing was subscribed: {expanded} names {error}."),
-            )
-        })
 }
 
 /// Compile the agent-facing `kind:"posts"` watch to the fact clause it is:
@@ -978,10 +926,7 @@ async fn resolve_measure(
     item: &ChangeItem,
     parsed: MeasureCreate,
     project: &str,
-) -> ResourceMutationResult<(
-    cairn_core::internal::orchestrator::wakes::measures::MeasureSpec,
-    Option<cairn_core::internal::orchestrator::wakes::measures::DeferredValidation>,
-)> {
+) -> ResourceMutationResult<cairn_core::internal::orchestrator::wakes::measures::MeasureSpec> {
     use cairn_core::internal::orchestrator::wakes::measures;
     let fail = |error: String| build_failure(index, item, error);
     let due_at = measures::parse_due(
@@ -991,6 +936,9 @@ async fn resolve_measure(
     )
     .map_err(fail)?;
     let source = measures::canonical_source(&parsed.source, project).map_err(fail)?;
+    measures::validate_measure_sql(orch, &source, &parsed.sql)
+        .await
+        .map_err(|error| fail(format!("payload.measure.sql is refused: {error}")))?;
     let issue_uri = match parsed.issue.as_deref() {
         Some(issue) => Some(
             measures::validate_measure_issue(orch, issue)
@@ -999,33 +947,13 @@ async fn resolve_measure(
         ),
         None => None,
     };
-    let deferred = measures::validate_measure_filing(
-        orch,
-        &source,
-        &parsed.sql,
-        issue_uri.as_deref(),
-        cairn_core::internal::orchestrator::wakes::current_boot(),
-        &cairn_core::internal::orchestrator::wakes::StoreContainment::new(orch),
-        &measures::StoreMergePatch::new(orch),
-    )
-    .await
-    .map_err(fail)?;
-    let validation = if deferred.is_some() {
-        measures::MeasureValidation::Pending
-    } else {
-        measures::MeasureValidation::Validated
-    };
-    Ok((
-        measures::MeasureSpec {
-            due_at,
-            source,
-            sql: parsed.sql,
-            reason: parsed.reason,
-            issue_uri,
-            validation,
-        },
-        deferred,
-    ))
+    Ok(measures::MeasureSpec {
+        due_at,
+        source,
+        sql: parsed.sql,
+        reason: parsed.reason,
+        issue_uri,
+    })
 }
 
 struct ConditionCreate {
@@ -1199,16 +1127,13 @@ pub(super) fn parse_wake_filter(
 }
 
 /// Subscribe an agent-facing `kind:"checks"` wake: resume this node when the
-/// referenced node's project check lanes stop moving, or when the referenced
-/// check request reaches a terminal state.
+/// referenced node's project check lanes stop moving.
 ///
 /// The elective, turn-boundary half of `run.waitFor {kind:"checks"}`. It is the
 /// only one of the two that can watch the subscriber's OWN node, and that is the
 /// point: a node's turn-end wave is armed by its turn ENDING, so "wake me when
 /// my own lanes settle" is expressible here and structurally impossible as an
-/// inline wait. On a check request it is how anyone but the requester (whose
-/// filing already armed this) follows one, such as a thread following a
-/// request its builder filed.
+/// inline wait.
 #[allow(clippy::too_many_arguments)]
 async fn subscribe_checks_wake(
     orch: &Orchestrator,
@@ -1235,28 +1160,6 @@ async fn subscribe_checks_wake(
     )
     .await?;
     let reference = filter.reference.as_deref().expect("checks alias has a URI");
-    if let Some(request) =
-        addressed_check_request(orch, index, item, Some(reference), reference).await?
-    {
-        use cairn_core::internal::execution::checks::requests::{watch_request, RequestWatch};
-        let (uri, suite) = (&request.uri, &request.row.suite);
-        if dry_run {
-            return Ok(format!(
-                "Would subscribe to check request {uri} ({suite}) settling"
-            ));
-        }
-        return match watch_request(orch, job_id, created_by, &request)
-            .await
-            .map_err(|error| build_failure(index, item, error))?
-        {
-            RequestWatch::Armed => Ok(format!(
-                "Subscribed to check request {uri} ({suite}); end your turn and its outcome wakes you once it settles"
-            )),
-            RequestWatch::AlreadySettled => Ok(format!(
-                "Check request {uri} ({suite}) has already settled; its outcome is queued for you now"
-            )),
-        };
-    }
     let target = cairn_core::internal::execution::checks_settlement::resolve_checks_target(
         orch, reference, None,
     )

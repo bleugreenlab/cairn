@@ -67,13 +67,13 @@ pub(super) async fn retry(orch: &Orchestrator, db: &LocalDb) {
         match prepare(orch, db, &source).await {
             Ok((note, _)) => {
                 if filing_notice_due(orch, &source.project_id, &note, now_ms()) {
-                    let notify = failure_notify(orch, db, &source).await;
+                    let notify = failure_notify(db, &source).await;
                     deliver(orch, db, &source.project_id, &notify, &note).await;
                 }
             }
             Err(error) => {
                 let message = preparation_failed(db, &source, &error).await;
-                let notify = failure_notify(orch, db, &source).await;
+                let notify = failure_notify(db, &source).await;
                 if filing_notice_due(orch, &source.project_id, &message, now_ms()) {
                     deliver(orch, db, &source.project_id, &notify, &message).await;
                 }
@@ -156,7 +156,7 @@ async fn preparation_failed(db: &LocalDb, source: &IncidentSource, error: &str) 
 
 // Routing a preparation error is not classifying the observation. In particular,
 // a current checkout may supply a recipient, never a replacement lane verdict.
-async fn failure_notify(orch: &Orchestrator, db: &LocalDb, source: &IncidentSource) -> String {
+async fn failure_notify(db: &LocalDb, source: &IncidentSource) -> String {
     if let Some(notify) = &source.draft.notify {
         return notify.clone();
     }
@@ -168,44 +168,20 @@ async fn failure_notify(orch: &Orchestrator, db: &LocalDb, source: &IncidentSour
         .await
     {
         let repo = PathBuf::from(repo_path);
-        if let (Some(commit), Some(observation)) =
-            (&source.draft.commit_sha, &source.draft.observation_id)
-        {
-            if let Ok(Some(revision)) = observation_revision(db, observation).await {
-                if let Ok(loaded) = crate::execution::checks::load_checks_contract_at_revision(
-                    db,
-                    &orch.config_dir,
-                    &source.project_id,
-                    &repo,
-                    commit,
-                    &revision,
-                )
-                .await
+        if let Some(commit) = &source.draft.commit_sha {
+            if let Ok(loaded) = load_checks_contract_at_commit_detailed(&repo, commit).await {
+                if let Some(cadence) = loaded
+                    .contract
+                    .checks
+                    .get(&source.draft.check_name)
+                    .and_then(|check| check.main_cadence.as_ref())
                 {
-                    if let Some(cadence) = loaded
-                        .contract
-                        .checks
-                        .get(&source.draft.check_name)
-                        .and_then(|check| check.main_cadence.as_ref())
-                    {
-                        return cadence.notify.clone();
-                    }
+                    return cadence.notify.clone();
                 }
             }
         }
-        let Ok(context) = crate::config::project_source_context::ProjectSourceContext::load(
-            db,
-            &source.project_id,
-        )
-        .await
-        else {
-            return "testing".into();
-        };
-        if context.is_workspace() {
-            return "testing".into();
-        }
         let current = tokio::task::spawn_blocking(move || {
-            crate::config::project_settings::load_checks_contract(&context.source())
+            crate::config::project_settings::load_checks_contract(&repo)
         })
         .await;
         if let Ok(Some(contract)) = current {
@@ -240,59 +216,34 @@ async fn prepare(
         )
         .await
         .map_err(|e| e.to_string())?;
-    // Workspace replay proves its named snapshot is retained even when routing
-    // metadata was captured. InTree retains metadata-only replay when available.
-    let loaded = if let Some(observation) = draft.observation_id.as_deref() {
-        match observation_revision(db, observation).await? {
-            Some(revision)
-                if matches!(revision, ConfigRevision::WorkspaceCommit { .. })
-                    || draft.lane_kind.is_none()
-                    || draft.notify.is_none() =>
-            {
-                Some(
-                    crate::execution::checks::load_checks_contract_at_revision(
-                        db,
-                        &orch.config_dir,
-                        &source.project_id,
-                        Path::new(&repo_path),
-                        draft
-                            .commit_sha
-                            .as_deref()
-                            .ok_or_else(|| "source commit unavailable".to_string())?,
-                        &revision,
-                    )
-                    .await
-                    .map_err(|e| {
-                        format!("cannot read source governing revision's check contract: {e:?}")
-                    })?,
-                )
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let (kind, notify) = if let Some(loaded) = loaded {
-        let check = loaded
-            .contract
-            .checks
-            .get(&draft.check_name)
-            .ok_or_else(|| "source check absent from its immutable contract".to_string())?;
-        let cadence = check.main_cadence.as_ref().ok_or_else(|| {
-            "source check has no main cadence in its immutable contract".to_string()
-        })?;
-        (LaneVerdict::of(check), cadence.notify.clone())
-    } else {
-        match (draft.lane_kind.as_deref(), draft.notify.as_deref()) {
-            (Some(kind), Some(notify)) => (
-                match kind {
-                    "per-test" => LaneVerdict::PerTest,
-                    "exit" => LaneVerdict::Exit,
-                    other => return Err(format!("unknown recorded lane kind {other}")),
-                },
-                notify.to_string(),
-            ),
-            _ => return Err("source governing revision unknown (legacy observation)".into()),
+    let (kind, notify) = match (draft.lane_kind.as_deref(), draft.notify.as_deref()) {
+        (Some(kind), Some(notify)) => (
+            match kind {
+                "per-test" => LaneVerdict::PerTest,
+                "exit" => LaneVerdict::Exit,
+                other => return Err(format!("unknown recorded lane kind {other}")),
+            },
+            notify.to_string(),
+        ),
+        _ => {
+            let loaded = load_checks_contract_at_commit_detailed(
+                Path::new(&repo_path),
+                draft
+                    .commit_sha
+                    .as_deref()
+                    .ok_or_else(|| "source commit unavailable".to_string())?,
+            )
+            .await
+            .map_err(|e| format!("cannot read source commit's check contract: {e:?}"))?;
+            let check = loaded
+                .contract
+                .checks
+                .get(&draft.check_name)
+                .ok_or_else(|| "source check absent from its immutable contract".to_string())?;
+            let cadence = check.main_cadence.as_ref().ok_or_else(|| {
+                "source check has no main cadence in its immutable contract".to_string()
+            })?;
+            (LaneVerdict::of(check), cadence.notify.clone())
         }
     };
     let lane = CadenceLane {
@@ -455,7 +406,6 @@ mod tests {
         )
         .await
         .unwrap();
-        crate::projects::library_trust::trust_for_test(&db, "p").await;
         let state = Arc::new(DbState::new(
             db.clone(),
             Arc::new(SearchIndex::open_or_create(temp.path().join("search.db")).unwrap()),
@@ -498,49 +448,15 @@ mod tests {
         excerpt: Option<&str>,
         at: i64,
     ) {
-        observed_revision(
-            db,
-            id,
-            (commit, tree),
-            host,
-            excerpt,
-            at,
-            Some(&ConfigRevision::InTreeCommit(commit.into())),
-        )
-        .await;
-    }
-
-    async fn observed_revision(
-        db: &LocalDb,
-        id: &str,
-        evaluated: (&str, &str),
-        host: &str,
-        excerpt: Option<&str>,
-        at: i64,
-        revision: Option<&ConfigRevision>,
-    ) {
-        let (commit, tree) = evaluated;
-        let (source, defining, owner, store) = match revision {
-            Some(ConfigRevision::InTreeCommit(sha)) => {
-                (Some("in_tree"), Some(sha.as_str()), None, None)
-            }
-            Some(ConfigRevision::WorkspaceCommit { project_id, sha }) => (
-                Some("workspace"),
-                None,
-                Some(project_id.as_str()),
-                Some(sha.as_str()),
-            ),
-            _ => (None, None, None, None),
-        };
         let failed = excerpt.is_some();
         db.execute(
             "INSERT INTO check_result_observations
              (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
               exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,duration_ms,
-              cadence,output_tail,executor_id,verdict_platform,selection,config_source,defined_by_commit_sha,config_project_id,config_store_sha)
+              cadence,output_tail,executor_id,verdict_platform,selection)
              VALUES(?1,'p',?2,?3,'rust-tests',?1,'env',?4,?5,1,0,1,1,?6,1,
-                    'main','retained log',?7,'linux','full',?8,?9,?10,?11)",
-            params![id,commit,tree,if failed {100} else {0},if failed {"failed"} else {"passed"},at,host,source,defining,owner,store],
+                    'main','retained log',?7,'linux','full')",
+            params![id,commit,tree,if failed {100} else {0},if failed {"failed"} else {"passed"},at,host],
         ).await.unwrap();
         db.execute(
             "INSERT INTO check_test_results(observation_id,test_id,status,failure_excerpt)
@@ -787,58 +703,7 @@ mod tests {
         let (_temp, db, orch, repo) = fixture().await;
         let initial = git(&repo, &["rev-parse", "HEAD"]);
         let initial_tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
-        use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
-        use cairn_common::identity::PrincipalRef;
-        std::fs::create_dir_all(&orch.config_dir).unwrap();
-        let principal = PrincipalRef::Machine {
-            device_id: "replay-test".into(),
-        };
-        let config_store =
-            ProjectConfigStore::initialize(&orch.config_dir, "p", &principal).unwrap();
-        let empty = config_store.snapshot().unwrap();
-        let old = config_store
-            .transaction(
-                empty.sha(),
-                &principal,
-                "original check",
-                &[StoreEffect::Write {
-                    path: "config.yaml".into(),
-                    bytes: std::fs::read(repo.join(".cairn/config.yaml")).unwrap(),
-                }],
-            )
-            .unwrap();
-        db.execute(
-            "UPDATE projects SET config_source='workspace' WHERE id='p'",
-            (),
-        )
-        .await
-        .unwrap();
-        let governing = ConfigRevision::WorkspaceCommit {
-            project_id: "p".into(),
-            sha: old.sha().into(),
-        };
-        observed_revision(
-            &db,
-            "red",
-            (&initial, &initial_tree),
-            "host",
-            Some("assertion failed: old red"),
-            1000,
-            Some(&governing),
-        )
-        .await;
-        // Later HEAD removes the check entirely: replay must still use old SHA.
-        config_store
-            .transaction(
-                old.sha(),
-                &principal,
-                "remove current checks",
-                &[StoreEffect::Write {
-                    path: "config.yaml".into(),
-                    bytes: b"checks: {}\n".to_vec(),
-                }],
-            )
-            .unwrap();
+        observed(&db, "red", &initial, &initial_tree, true, 1000).await;
         assert_eq!(count(&db, "main_incident_evidence").await, 0);
         assert_eq!(
             store::pending_sources(&db, 20, now_ms() / 1000)
@@ -864,16 +729,7 @@ mod tests {
         );
         let tip = git(&repo, &["rev-parse", "HEAD"]);
         let tip_tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
-        observed_revision(
-            &db,
-            "green",
-            (&tip, &tip_tree),
-            "host",
-            None,
-            2000,
-            Some(&governing),
-        )
-        .await;
+        observed(&db, "green", &tip, &tip_tree, false, 2000).await;
         retry(&orch, &db).await;
         let pending = store::pending_sources(&db, 20, now_ms() / 1000)
             .await
@@ -897,44 +753,6 @@ mod tests {
         assert_eq!(count(&db, "executions").await, 0);
         retry(&orch, &db).await;
         assert_eq!(count(&db, "comments").await, 1);
-        for (id, revision) in [
-            ("unknown-source", None),
-            (
-                "missing-source",
-                Some(ConfigRevision::WorkspaceCommit {
-                    project_id: "p".into(),
-                    sha: "f".repeat(40),
-                }),
-            ),
-        ] {
-            observed_revision(
-                &db,
-                id,
-                (&tip, &tip_tree),
-                "host",
-                Some("assertion failed: held"),
-                3000,
-                revision.as_ref(),
-            )
-            .await;
-            let pending = store::pending_sources(&db, 20, now_ms() / 1000)
-                .await
-                .unwrap();
-            let source = pending
-                .iter()
-                .find(|source| source.draft.observation_id.as_deref() == Some(id))
-                .unwrap();
-            let error = prepare(&orch, &db, source).await.unwrap_err();
-            assert!(
-                error.contains(if revision.is_some() {
-                    "cannot read source governing revision"
-                } else {
-                    "unknown"
-                }),
-                "{error}"
-            );
-        }
-        assert_eq!(count(&db, "issues").await, 1);
     }
 
     /// A held timing red is not a failure to file: its source stays

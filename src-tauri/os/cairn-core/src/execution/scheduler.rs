@@ -18,6 +18,7 @@
 //!   no separate marker table or migration.
 
 use cairn_config::library::LibraryRoots;
+use std::path::PathBuf;
 
 use chrono::{DateTime, Datelike, Days, Duration, LocalResult, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
@@ -45,6 +46,8 @@ struct ScheduledRecipe {
     project_id: String,
     /// Owning project key — resolves the issue-creation owning database.
     project_key: String,
+    /// Repo path of the owning project, used to reload the recipe at fire time.
+    project_path: PathBuf,
     schedule_config: ScheduleConfig,
 }
 
@@ -289,17 +292,11 @@ async fn load_scheduled_recipes(orch: &Orchestrator) -> Vec<ScheduledRecipe> {
     }
 
     // Per-project scheduled recipes: one issue + execution per fire.
-    for (project_id, project_key) in load_projects(&orch.db.local).await {
-        // One project whose source cannot be resolved loses its schedules, not
-        // every other project's.
-        let roots = match orch.library_roots_async(Some(&project_id)).await {
-            Ok(roots) => roots,
-            Err(error) => {
-                log::warn!("scheduler: skipping project {project_id}'s scheduled recipes: {error}");
-                continue;
-            }
-        };
-        let Ok(proj_recipes) = config_recipes::list_recipes(&roots) else {
+    for (project_id, project_key, repo_path) in load_projects(&orch.db.local).await {
+        let project_path = PathBuf::from(&repo_path);
+        let Ok(proj_recipes) =
+            config_recipes::list_recipes(&LibraryRoots::at(config_dir, Some(&project_path)))
+        else {
             continue;
         };
         for recipe_result in proj_recipes {
@@ -320,6 +317,7 @@ async fn load_scheduled_recipes(orch: &Orchestrator) -> Vec<ScheduledRecipe> {
                 name: fr.recipe.name,
                 project_id: project_id.clone(),
                 project_key: project_key.clone(),
+                project_path: project_path.clone(),
                 schedule_config,
             });
         }
@@ -339,14 +337,16 @@ fn schedule_config_of(nodes: &[RecipeNode]) -> Option<ScheduleConfig> {
     })
 }
 
-/// Read `(id, key)` for every project in the private database.
-async fn load_projects(db: &LocalDb) -> Vec<(String, String)> {
+/// Read `(id, key, repo_path)` for every project in the private database.
+async fn load_projects(db: &LocalDb) -> Vec<(String, String, String)> {
     db.read(|conn| {
         Box::pin(async move {
-            let mut rows = conn.query("SELECT id, key FROM projects", ()).await?;
+            let mut rows = conn
+                .query("SELECT id, key, repo_path FROM projects", ())
+                .await?;
             let mut projects = Vec::new();
             while let Some(row) = rows.next().await? {
-                projects.push((row.text(0)?, row.text(1)?));
+                projects.push((row.text(0)?, row.text(1)?, row.text(2)?));
             }
             Ok(projects)
         })
@@ -462,27 +462,11 @@ async fn run_scheduler_loop(orch: Orchestrator) {
                 })
                 .map(|due| due.max(now.timestamp()))
                 .and_then(|due| DateTime::<Utc>::from_timestamp(due, 0));
-        // Metrics are admitted here and read by their own tasks, so a slow
-        // query never holds this loop (`wakes::metrics`).
-        let next_metric_due =
-            crate::orchestrator::wakes::metrics::next_metric_wake(&orch, now.timestamp_millis())
-                .await
-                .map(|due| due.max(now.timestamp_millis()))
-                .and_then(DateTime::<Utc>::from_timestamp_millis);
-        // Success criteria are judged in this same loop, by their deadlines
-        // (`issues::criteria`).
-        let next_criterion_due =
-            crate::issues::criteria::next_criterion_due(&orch, now.timestamp_millis())
-                .await
-                .map(|due| due.max(now.timestamp_millis()))
-                .and_then(DateTime::<Utc>::from_timestamp_millis);
         let soonest = next_fires
             .iter()
             .map(|(_, fire)| *fire)
             .chain(next_wake_due)
             .chain(next_measure_due)
-            .chain(next_metric_due)
-            .chain(next_criterion_due)
             .chain(provider_holds.iter().filter_map(|hold| {
                 hold.next_due_at()
                     .and_then(|at| DateTime::<Utc>::from_timestamp(at, 0))
@@ -498,9 +482,6 @@ async fn run_scheduler_loop(orch: Orchestrator) {
         let supply_changed = orch.supply_changed();
         let supply_woke = tokio::select! {
             _ = tokio::time::sleep(sleep_dur) => false,
-            // A metric defined or changed, an evaluation finished, or a
-            // budget freed: recompute rather than wait out the sleep.
-            _ = crate::orchestrator::wakes::metrics::scheduler_wake().notified() => false,
             _ = supply_changed.notified() => {
                 // One account change is usually several writes (a sign-in
                 // then its first usage reading), so they settle first and
@@ -598,21 +579,6 @@ async fn fire_due(
             retry_delay = MAX_SLEEP;
         }
     }
-    let now_ms = wake.timestamp_millis();
-    if crate::orchestrator::wakes::metrics::next_metric_wake(orch, now_ms)
-        .await
-        .is_some_and(|due| due <= now_ms)
-        && !crate::orchestrator::wakes::metrics::fire_due_metrics(orch, now_ms).await
-    {
-        retry_delay = MAX_SLEEP;
-    }
-    if crate::issues::criteria::next_criterion_due(orch, now_ms)
-        .await
-        .is_some_and(|due| due <= now_ms)
-        && !crate::issues::criteria::fire_due_criteria(orch, now_ms).await
-    {
-        retry_delay = MAX_SLEEP;
-    }
     for hold in provider_holds {
         if hold.due_at(wake.timestamp()).is_none() {
             continue;
@@ -640,8 +606,10 @@ async fn fire_scheduled_recipe(
     // Re-verify the recipe still schedules — it may have been edited during the
     // bounded sleep. A recipe whose trigger changed (or which vanished) is
     // silently dropped this cycle; the next load reflects the edit.
-    let roots = orch.library_roots_async(Some(&recipe.project_id)).await?;
-    match config_recipes::get_recipe(&roots, &recipe.id) {
+    match config_recipes::get_recipe(
+        &LibraryRoots::at(&orch.config_dir, Some(&recipe.project_path)),
+        &recipe.id,
+    ) {
         Ok(Some(fr)) if fr.recipe.trigger == RecipeTrigger::Schedule => {}
         Ok(_) => return Ok(()),
         Err(e) => return Err(format!("failed to reload recipe '{}': {e}", recipe.id)),
@@ -919,7 +887,7 @@ edges:
     const BUILD_AGENT_MD: &str =
         "---\nname: Build\ndescription: builds\ntools: mcp__cairn__read\nmodels: [md]\n---\nDo work.\n";
 
-    fn orchestrator_with_config(db: LocalDb, config_dir: std::path::PathBuf) -> Orchestrator {
+    fn orchestrator_with_config(db: LocalDb, config_dir: PathBuf) -> Orchestrator {
         use crate::db::DbState;
         use crate::orchestrator::OrchestratorBuilder;
         use crate::services::testing::TestServicesBuilder;
@@ -987,6 +955,7 @@ edges:
             name: id.to_string(),
             project_id: project_id.to_string(),
             project_key: key.to_string(),
+            project_path: PathBuf::new(),
             schedule_config: daily_config(),
         }
     }
@@ -1135,6 +1104,7 @@ edges:
             name: "Nightly".to_string(),
             project_id: "p".to_string(),
             project_key: "proj".to_string(),
+            project_path: project_dir.clone(),
             schedule_config: daily_config(),
         };
 

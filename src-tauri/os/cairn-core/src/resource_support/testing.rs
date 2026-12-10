@@ -73,7 +73,7 @@ impl ResourcePort for Tripwire {
         _: &Orchestrator,
         _: &McpCallbackRequest,
         _: &mut [ChangeItem],
-    ) -> (Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>) {
+    ) -> Result<Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>> {
         tripped("normalize_payloads")
     }
     async fn dispatch_change(
@@ -148,7 +148,7 @@ impl ResourcePort for Tripwire {
         &self,
         _: &Orchestrator,
         _: &str,
-        _: &cairn_uri::ThreadHome,
+        _: &str,
     ) -> Result<Option<Arc<LocalDb>>, String> {
         tripped("open_thread_store")
     }
@@ -184,17 +184,6 @@ impl ResourcePort for Tripwire {
         _: &WorkObserver,
     ) -> Result<ThreadSeed, String> {
         tripped("compose_thread_seed_with_policy")
-    }
-    async fn compose_replacement_seed(
-        &self,
-        _: &LocalDb,
-        _: &DbJob,
-        _: &crate::resource_support::values::ReplacementCut,
-        _: i64,
-        _: SeedPolicy,
-        _: &WorkObserver,
-    ) -> Result<String, String> {
-        tripped("compose_replacement_seed")
     }
     async fn reseed_verbatim_baseline_bytes(
         &self,

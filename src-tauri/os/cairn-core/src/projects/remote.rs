@@ -105,7 +105,6 @@ pub async fn find_project_by_remote_full_name(
 
 pub async fn pull_project_on_default_branch_push(
     db: &LocalDb,
-    home: &Path,
     git: &dyn GitClient,
     repo_full_name: &str,
     git_ref: &str,
@@ -123,17 +122,8 @@ pub async fn pull_project_on_default_branch_push(
         .default_branch
         .as_deref()
         .unwrap_or(event_default_branch);
-    let config =
-        crate::config::project_source_context::ProjectSourceContext::load_in(db, home, &project.id)
-            .await
-            .map_err(|error| {
-                CairnError::Internal(format!(
-                    "the config source of project {}, which may name its default branch, could not be selected: {error}",
-                    project.id
-                ))
-            })?;
     let default_branch = crate::config::project_settings::effective_default_branch(
-        Some(&config.source()),
+        Some(Path::new(&project.repo_path)),
         Some(stored_default),
     );
 
@@ -318,7 +308,6 @@ mod tests {
 
         let outcome = pull_project_on_default_branch_push(
             &db,
-            Path::new("/nonexistent-cairn-home"),
             &git,
             "acme/workspace",
             "refs/heads/feature",
@@ -355,7 +344,6 @@ mod tests {
 
         let outcome = pull_project_on_default_branch_push(
             &db,
-            Path::new("/nonexistent-cairn-home"),
             &git,
             "acme/workspace",
             "refs/heads/main",
@@ -402,7 +390,6 @@ mod tests {
 
         let outcome = pull_project_on_default_branch_push(
             &db,
-            Path::new("/nonexistent-cairn-home"),
             &git,
             "acme/workspace",
             "refs/heads/main",
@@ -439,7 +426,6 @@ mod tests {
 
         let outcome = pull_project_on_default_branch_push(
             &db,
-            Path::new("/nonexistent-cairn-home"),
             &git,
             "acme/workspace",
             "refs/heads/main",
@@ -485,7 +471,6 @@ mod tests {
 
         let outcome = pull_project_on_default_branch_push(
             &db,
-            Path::new("/nonexistent-cairn-home"),
             &git,
             "acme/workspace",
             "refs/heads/main",
@@ -514,7 +499,6 @@ mod tests {
 
         let outcome = pull_project_on_default_branch_push(
             &db,
-            Path::new("/nonexistent-cairn-home"),
             &git,
             "acme/workspace",
             "refs/heads/main",

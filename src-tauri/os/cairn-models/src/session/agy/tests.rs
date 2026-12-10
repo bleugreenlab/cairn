@@ -112,58 +112,8 @@ impl ChildProcess for MockChild {
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        // A killed process exits, as a real one does.
-        Ok(self
-            .killed
-            .load(Ordering::SeqCst)
-            .then(std::process::ExitStatus::default))
+        Ok(None)
     }
-}
-
-/// cairn/8733: a handshake request agy never answered is a typed timeout,
-/// carrying whether the process was reaped; an exit is not a timeout, and a
-/// refusal agy wrote to stderr outranks the timeout's shape.
-#[test]
-fn a_handshake_timeout_is_typed_and_a_refusal_still_wins() {
-    let text = "Antigravity ACP `session/resume` timed out after 30s";
-    let resume = AgyStart::Resume {
-        conversation_id: "conv".to_string(),
-    };
-    for reaped in [true, false] {
-        assert_eq!(
-            classify_open_error(
-                "session/resume",
-                &resume,
-                AcpRpcError::Timeout(text.to_string()),
-                "",
-                reaped
-            ),
-            SessionError::HandshakeTimeout {
-                text: text.to_string(),
-                process_reaped: reaped,
-            }
-        );
-    }
-    assert!(matches!(
-        classify_open_error(
-            "session/new",
-            &AgyStart::New,
-            AcpRpcError::Closed("Antigravity exited while answering `session/new`".to_string()),
-            "",
-            true
-        ),
-        SessionError::Protocol(_)
-    ));
-    assert!(matches!(
-        classify_open_error(
-            "session/new",
-            &AgyStart::New,
-            AcpRpcError::Timeout(text.to_string()),
-            "Authentication required",
-            true
-        ),
-        SessionError::ProviderRefused { .. }
-    ));
 }
 
 type ServerHandlerFn =
@@ -404,12 +354,7 @@ fn warmup_runs_on_new_resume_and_fork_suppresses_updates_and_delivers_turn_one()
                     "session/new" | "session/resume" | "session/fork" => {
                         send_json(
                             &mut w,
-                            &json!({"jsonrpc": "2.0", "id": id, "result": {
-                                "sessionId": open_id,
-                                "_meta": {"antigravity": {"tier": {
-                                    "id": "g1-ultra-lite-tier", "name": "Google AI Ultra"
-                                }}}
-                            }}),
+                            &json!({"jsonrpc": "2.0", "id": id, "result": {"sessionId": open_id}}),
                         );
                     }
                     "session/set_config_option" => {
@@ -589,10 +534,6 @@ fn warmup_runs_on_new_resume_and_fork_suppresses_updates_and_delivers_turn_one()
             "warm-up updates must be suppressed: {events:?}"
         );
         assert!(events.iter().any(|ev| matches!(ev, SessionEvent::Started { backend_session_id: Some(id), .. } if id == expected_session_id)));
-        assert!(events.iter().any(|ev| matches!(ev,
-            SessionEvent::SubscriptionTier { provider, id: Some(id), name: Some(name) }
-            if provider == AGY_PROVIDER && id == "g1-ultra-lite-tier" && name == "Google AI Ultra"
-        )));
         assert!(events
             .iter()
             .any(|ev| matches!(ev, SessionEvent::ThinkingDelta { text } if text == "thinking")));

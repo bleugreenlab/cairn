@@ -27,8 +27,7 @@ const SUMMARY_CHARS: usize = 160;
 pub(super) const PLACE_COLUMNS: &str =
     "j.id, j.node_name, j.uri_segment, parent.uri_segment, e.seq,
     i.number, i.status, i.updated_at, th.name,
-    (parent.parent_job_id IS NOT NULL AND COALESCE(parent.agent_config_id, '') <> 'workflow'),
-    (SELECT thp.name FROM threads thp WHERE thp.id = th.parent_thread_id)";
+    (parent.parent_job_id IS NOT NULL AND COALESCE(parent.agent_config_id, '') <> 'workflow')";
 pub(super) const PLACE_JOINS: &str = "LEFT JOIN jobs parent ON parent.id = j.parent_job_id
     LEFT JOIN executions e ON e.id = j.execution_id
     LEFT JOIN issues i ON i.id = j.issue_id
@@ -49,8 +48,7 @@ pub(super) struct JobPlace {
     issue_status: Option<String>,
     #[cfg(test)]
     issue_updated_at: Option<i64>,
-    /// The thread's home, from its name and its parent's.
-    thread_home: Option<cairn_uri::ThreadHome>,
+    thread_name: Option<String>,
     /// The job's parent is itself a task, so the joined columns name only one
     /// of the generations its address carries.
     nested: bool,
@@ -72,12 +70,7 @@ impl JobPlace {
             issue_status: row.opt_text(at + 6)?,
             #[cfg(test)]
             issue_updated_at: row.opt_i64(at + 7)?,
-            thread_home: row
-                .opt_text(at + 8)?
-                .map(|name| -> Result<_, DbError> {
-                    Ok(cairn_db::lineage::thread_home(name, row.opt_text(at + 10)?))
-                })
-                .transpose()?,
+            thread_name: row.opt_text(at + 8)?,
             nested: row.opt_i64(at + 9)?.unwrap_or(0) != 0,
             home: None,
         })
@@ -111,7 +104,7 @@ impl JobPlace {
                 self.parent_segment.as_deref(),
             );
         }
-        match (&self.thread_home, &self.parent_segment, &self.segment) {
+        match (&self.thread_name, &self.parent_segment, &self.segment) {
             (Some(thread), Some(_), Some(segment)) => {
                 uri::build_thread_task_uri(project_key, thread, segment)
             }
@@ -154,8 +147,7 @@ impl JobPlace {
             .as_deref()
             .or(self.segment.as_deref())
             .unwrap_or("agent");
-        let thread_name = self.thread_home.as_ref().map(|home| home.path());
-        match (self.issue_number, &thread_name) {
+        match (self.issue_number, &self.thread_name) {
             (Some(number), _) => format!("#{number} {who}"),
             (None, Some(thread)) if self.parent_segment.is_some() => {
                 format!("{who} in thread {thread}")
@@ -169,7 +161,7 @@ impl JobPlace {
 #[cfg(test)]
 pub(super) fn issue_resolved_at(status: Option<&str>, updated_at: Option<i64>) -> Option<i64> {
     match status {
-        Some("merged" | "closed" | "done") => updated_at,
+        Some("merged" | "closed") => updated_at,
         _ => None,
     }
 }
@@ -496,14 +488,6 @@ pub(super) fn failure_entry(
         (Some("budget_spent"), _) => "; its automatic continuations are spent".to_string(),
         (Some("dispatch_failed"), _) => "; its automatic continuation did not start".to_string(),
         (Some("liveness_unknown"), _) => "; whether its provider is alive is unknown".to_string(),
-        (Some(cairn_db::stored_status::notifications::CAUSE_PARENT_UNREACHABLE), reason) => {
-            format!(
-                "{}; its parent thread could not be told",
-                reason
-                    .map(|reason| format!(": {reason}"))
-                    .unwrap_or_default()
-            )
-        }
         (_, Some(reason)) => format!(": {reason}"),
         _ => String::new(),
     };

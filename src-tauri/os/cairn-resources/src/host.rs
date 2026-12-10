@@ -46,26 +46,12 @@ impl ResourcePort for ResourcesHost {
         crate::produce_cairn_resource(orch, request, uri).await
     }
 
-    async fn plan_file_changes(
-        &self,
-        orch: &Orchestrator,
-        request: &McpCallbackRequest,
-        changes: &[ChangeItem],
-        preview: bool,
-        refused: &[usize],
-    ) -> Result<
-        Option<cairn_core::internal::resource_support::values::ResourceFilePlan>,
-        ResourceMutationFailure,
-    > {
-        crate::mutations::library_plan::plan(orch, request, changes, preview, refused).await
-    }
-
     async fn normalize_payloads(
         &self,
         orch: &Orchestrator,
         request: &McpCallbackRequest,
         items: &mut [ChangeItem],
-    ) -> (Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>) {
+    ) -> Result<Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>> {
         crate::mutations::normalize_resource_payloads(orch, request, items).await
     }
 
@@ -225,9 +211,9 @@ impl ResourcePort for ResourcesHost {
         &self,
         orch: &Orchestrator,
         project: &str,
-        home: &cairn_uri::ThreadHome,
+        name: &str,
     ) -> Result<Option<Arc<LocalDb>>, String> {
-        crate::open_thread_store(orch, project, home).await
+        crate::open_thread_store(orch, project, name).await
     }
 
     async fn configured_conversations(&self, orch: &Orchestrator) -> Vec<ConversationRow> {
@@ -266,42 +252,6 @@ impl ResourcePort for ResourcesHost {
         observer: &WorkObserver,
     ) -> Result<ThreadSeed, String> {
         crate::compose_thread_seed_with_policy(db, job_id, now, policy, observer).await
-    }
-
-    async fn compose_replacement_seed(
-        &self,
-        db: &LocalDb,
-        job: &DbJob,
-        cut: &cairn_core::internal::resource_support::values::ReplacementCut,
-        now: i64,
-        policy: SeedPolicy,
-        observer: &WorkObserver,
-    ) -> Result<String, String> {
-        use cairn_core::internal::resource_support::values::ReplacementBoundary;
-        let source = match &cut.boundary {
-            ReplacementBoundary::Before {
-                event_id,
-                item_ordinal,
-                cut_at,
-            } => crate::thread_seed::ReplacementSourceCut::Before {
-                boundary: crate::transcript::EventItemBoundary {
-                    event_id,
-                    item_ordinal: usize::try_from(*item_ordinal)
-                        .map_err(|_| "a replacement cut has a negative item ordinal".to_string())?,
-                },
-                cut_at: *cut_at,
-            },
-            ReplacementBoundary::ActiveTip { revision } => {
-                crate::thread_seed::ReplacementSourceCut::ActiveTip {
-                    revision: *revision,
-                }
-            }
-        };
-        if cut.thread {
-            crate::compose_replacement_thread_seed(db, &job.id, source, now, policy, observer).await
-        } else {
-            crate::compose_replacement_node_seed(db, job, source, policy.budget_tokens).await
-        }
     }
 
     async fn reseed_verbatim_baseline_bytes(

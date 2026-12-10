@@ -8,11 +8,6 @@ license = "BUSL-1.1"
 # A pure library with no storage of its own: the host persists the inventory.
 # It reaches only the models facet's vocabulary (for `VerbKind`), so an
 # application outside Cairn can host it.
-[features]
-# `render::fetch_helpers`, for tests elsewhere that run the rendered fetch
-# against real servers.
-test-utils = []
-
 [dependencies]
 cairn-models-types = { path = "../cairn-models-types" }
 serde = { version = "1.0", features = ["derive"] }

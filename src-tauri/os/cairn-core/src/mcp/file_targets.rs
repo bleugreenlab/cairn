@@ -2,8 +2,6 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use cairn_common::path_suffix::ends_in_path;
-
 /// The `file:` URI scheme prefix for logical project and explicit host targets.
 const FILE_URI_SCHEME: &str = "file:";
 
@@ -286,7 +284,7 @@ fn suggest_similar_paths(root_path: &Path, missing_uri: &str) -> Vec<String> {
     // "missing a directory prefix" case and almost always the intended file, so
     // surface those first; then prefer shallower, shorter paths.
     candidates.sort_by_key(|rel| {
-        let is_suffix = rel == entered || ends_in_path(rel, entered);
+        let is_suffix = rel == entered || rel.ends_with(&format!("/{entered}"));
         (!is_suffix, rel.matches('/').count(), rel.len())
     });
     candidates.truncate(MAX_PATH_SUGGESTIONS);
@@ -304,12 +302,14 @@ pub(crate) fn did_you_mean_block(root_path: &Path, missing_uri: &str) -> String 
         .strip_prefix(FILE_URI_SCHEME)
         .unwrap_or(missing_uri);
     let suggestions = suggest_similar_paths(root_path, missing_uri);
+    let tail = format!("/{entered}");
     let mut suffixes = suggestions
         .iter()
-        .filter_map(|uri| uri.strip_prefix(FILE_URI_SCHEME))
-        .filter(|path| ends_in_path(path, entered));
-    if let (Some(path), None) = (suffixes.next(), suffixes.next()) {
-        return format!("\n{UNIQUE_SUFFIX_LINE}{path}");
+        .filter(|uri| uri.ends_with(&tail) && !entered.contains(".."));
+    if let (Some(only), None) = (suffixes.next(), suffixes.next()) {
+        if let Some(path) = only.strip_prefix(FILE_URI_SCHEME) {
+            return format!("\n{UNIQUE_SUFFIX_LINE}{path}");
+        }
     }
     if suggestions.is_empty() {
         return String::new();

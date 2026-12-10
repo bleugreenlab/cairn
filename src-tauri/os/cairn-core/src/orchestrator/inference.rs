@@ -69,43 +69,8 @@ fn parse_bodies<T: serde::de::DeserializeOwned>(
         .collect()
 }
 
-/// The deployments in the order their rows were first written.
-async fn deployments_created(db: &LocalDb) -> Result<Vec<DeploymentId>, String> {
-    db.query_all(
-        format!("SELECT id FROM {DEPLOYMENTS} ORDER BY created_at, id"),
-        (),
-        |row| Ok(DeploymentId::from(row.text(0)?)),
-    )
-    .await
-    .map_err(|error| format!("read {DEPLOYMENTS}: {error}"))
-}
-
-/// The stored inventory, each deployment on a port of its own among those
-/// sharing its machines: of two stored on one port, the one written later is
-/// read on a free one ([`Inventory::separate_shared_ports`]), the same one
-/// every time, until [`store_separated_ports`] writes it so.
+/// The stored inventory.
 pub async fn load_inventory(db: &LocalDb) -> Result<Inventory, String> {
-    let mut inventory = load_stored(db).await?;
-    inventory.separate_shared_ports(&deployments_created(db).await?);
-    Ok(inventory)
-}
-
-/// Write the ports [`load_inventory`] reads deployments that shared one on,
-/// once, when the orchestrator starts: a record that collides is fixed in the
-/// store rather than left to fail at its start. Says what moved.
-pub async fn store_separated_ports(db: &LocalDb) -> Result<Vec<String>, String> {
-    let _held = INVENTORY.lock().await;
-    let stored = load_stored(db).await?;
-    let mut next = stored.clone();
-    let moved = next.separate_shared_ports(&deployments_created(db).await?);
-    if !moved.is_empty() {
-        save_rows(db, diff_rows(&stored, &next), now_ms()).await?;
-    }
-    Ok(moved)
-}
-
-/// The inventory exactly as its rows hold it.
-async fn load_stored(db: &LocalDb) -> Result<Inventory, String> {
     let mut inventory = Inventory::default();
     for model in parse_bodies(MODELS, load_bodies(db, MODELS).await?) {
         inventory.insert_model(model);
@@ -433,7 +398,6 @@ fn authored(current: &Inventory, authoring: &Authoring) -> Result<Inventory, Vec
                 &remove.machines,
                 &mut problems,
             );
-            next.fill_unset_ports(current);
             problems.extend(next.problems().into_iter().map(Refusal::Invalid));
             next
         }
@@ -773,82 +737,6 @@ machines:
             .await;
         assert!(result.is_err());
         assert_eq!(load_inventory(&db).await.unwrap(), current);
-    }
-
-    /// bginf-studio on 12-06: oMLX deployments all recorded on :8000, as
-    /// verification wrote them before ports were chosen per machine.
-    #[tokio::test]
-    async fn stored_deployments_sharing_a_port_are_separated_the_later_written_moving() {
-        let db = seeded("inference-shared-ports").await;
-        adopt(&db, RecordSource::Bginf).await.unwrap();
-        for (id, written) in [("zz-first", 10), ("aa-second", 20), ("mm-third", 30)] {
-            let body = format!(
-                r#"{{"id":"{id}","source":"cairn","profile":"qwen3-embed-4b","machines":["fedora"],"head":"fedora","apiPort":8090,"apiPath":"/v1","healthPath":"/health"}}"#
-            );
-            db.execute(
-                "INSERT INTO inference_deployments (id, source, body_json, created_at, updated_at)
-                 VALUES (?1, 'cairn', ?2, ?3, ?3)",
-                params![id, body, written],
-            )
-            .await
-            .unwrap();
-        }
-        let port = |inventory: &Inventory, id: &str| {
-            inventory.deployments[&DeploymentId::from(id)].api_port
-        };
-        // qwen3-embed-4b, written first (by the seed), keeps 8090.
-        let read = load_inventory(&db).await.unwrap();
-        assert_eq!(
-            ["qwen3-embed-4b", "zz-first", "aa-second", "mm-third"].map(|id| port(&read, id)),
-            [8090, 8000, 8001, 8002],
-            "the later written moves, never by id, to its engine's default first"
-        );
-        assert_eq!(read.problems(), vec![]);
-        assert_eq!(
-            load_inventory(&db).await.unwrap(),
-            read,
-            "read the same every time"
-        );
-
-        let moved = store_separated_ports(&db).await.unwrap();
-        assert_eq!(moved.len(), 3, "{moved:?}");
-        assert_eq!(load_stored(&db).await.unwrap(), read, "stored as read");
-        assert!(store_separated_ports(&db).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_deployment_upserted_without_a_port_is_given_one_and_keeps_it() {
-        let db = seeded("inference-upsert-port").await;
-        adopt(&db, RecordSource::Bginf).await.unwrap();
-        let upsert = |id: &str| {
-            Authoring::Patch {
-            upsert: Some(format!(
-                "deployments:\n  - {{id: {id}, profile: qwen3-embed-4b, machines: [fedora], head: fedora, apiPath: /v1, healthPath: /health}}\n"
-            )),
-            remove: Removals::default(),
-        }
-        };
-        write_inventory(&db, &upsert("second")).await.unwrap();
-        let port =
-            |inventory: &Inventory| inventory.deployments[&DeploymentId::from("second")].api_port;
-        assert_eq!(port(&load_inventory(&db).await.unwrap()), 8000);
-        // Written again without its port, it keeps it.
-        write_inventory(&db, &upsert("second")).await.unwrap();
-        assert_eq!(port(&load_inventory(&db).await.unwrap()), 8000);
-        // One written onto a port taken on its machine is refused.
-        let refused = write_inventory(
-            &db,
-            &Authoring::Patch {
-                upsert: Some("deployments:\n  - {id: third, profile: qwen3-embed-4b, machines: [fedora], head: fedora, apiPort: 8090, apiPath: /v1, healthPath: /health}\n".into()),
-                remove: Removals::default(),
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            refused.contains("deployment third listens on port 8090, as deployment qwen3-embed-4b does, and both run on fedora"),
-            "{refused}"
-        );
     }
 
     #[tokio::test]

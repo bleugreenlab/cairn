@@ -1,6 +1,6 @@
 //! The two lists the plan audit is held to: the tables whose rows carry a blob
-//! large enough that walking them is a defect, and every trigger the migrations
-//! create.
+//! large enough that walking them is a defect, and every trigger either lineage
+//! creates.
 //!
 //! Both are audited against `sqlite_master` the way `TABLE_RETENTION` is
 //! (`plan_audit::tests`): an entry naming nothing fails, and so does a trigger
@@ -56,9 +56,9 @@ pub const WIDE_ROW_TABLES: &[WideRowTable] = &[
         "cached per-target check verdicts",
     ),
     wide(
-        "session_skyline_cache_chunks",
+        "session_skyline_cache",
         &["bars_json"],
-        "128 of a session's rendered skyline bars per row",
+        "a session's rendered skyline bars",
     ),
     wide("artifacts", &["data"], "artifact bodies"),
     wide(
@@ -105,11 +105,6 @@ pub const WIDE_ROW_TABLES: &[WideRowTable] = &[
         "rendered code maps (cairn/5585 census)",
     ),
     wide(
-        "check_transport_payloads",
-        &["payload_json"],
-        "a write wave's launch transport, up to ~3 MB with the executor bundle (cairn/8783)",
-    ),
-    wide(
         "effect_outbox",
         &["payload_json"],
         "effect payloads; building an index over them took 39 s on the 10-30 clone",
@@ -121,7 +116,7 @@ pub fn wide_row_table(table: &str) -> Option<&'static WideRowTable> {
     WIDE_ROW_TABLES.iter().find(|entry| entry.table == table)
 }
 
-/// A trigger the migrations create, and why its body is keyed to the row that
+/// A trigger either lineage creates, and why its body is keyed to the row that
 /// fired it. The trigger sweep (`every_trigger_body_seeks`) is what holds the
 /// reason true.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,24 +146,13 @@ const DISJOINT: &str =
     "probes the sibling table by its (observation_id, test_id) key, which a unique index serves";
 const TOOL_ANALYTICS: &str = "upserts the invocation's hour bucket by its id and reads runs and jobs by primary key; the zero-count delete is scoped to that bucket (cairn/5907)";
 
-/// Every trigger the migrations create.
+/// Every trigger in either lineage, private and team alike.
 pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
-    trigger("check_result_cache_config_revision_insert", "check_result_cache", ROW_CHECK),
-    trigger("check_result_cache_config_revision_update", "check_result_cache", ROW_CHECK),
-    trigger("check_result_observations_config_revision_insert", "check_result_observations", ROW_CHECK),
-    trigger("check_result_observations_config_revision_update", "check_result_observations", ROW_CHECK),
-    trigger("check_result_workspace_aliases_immutable", "check_result_workspace_aliases", IMMUTABLE),
-    trigger("check_result_workspace_aliases_source", "check_result_workspace_aliases",
-        "probes the source observation by its id primary key before validating source and coordinate"),
-    trigger("check_result_commit_aliases_source", "check_result_commit_aliases",
-        "probes the source observation by its id primary key to reject known Workspace evidence"),
     trigger("branch_conflict_episode_consumed", "attention_pushes",
         "updates the consumed or reverted conflict episode by its unique message_key index"),
     trigger("check_requests_number", "check_requests", ADDRESS_NUMBER),
     trigger("check_result_observations_number", "check_result_observations", ADDRESS_NUMBER),
     trigger("messages_number", "messages", ADDRESS_NUMBER),
-    trigger("merge_requests_prose_hold_resolved", "merge_requests",
-        "updates the resolved row itself by its id primary key; reads no table"),
     trigger("run_batch_requests_number", "run_batch_requests", ADDRESS_NUMBER),
     trigger("operator_messages_number", "operator_messages", ADDRESS_NUMBER),
     trigger("requests_number", "requests", ADDRESS_NUMBER),
@@ -178,18 +162,8 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
     trigger("main_incident_source_enqueue", "check_result_observations",
         "enqueues one prospective main source by its (project_id,event_key) primary key; reads no table"),
     trigger("main_incidents_immutable", "main_incidents", IMMUTABLE),
-    trigger("message_replacements_terminal_stage", "message_replacements", IMMUTABLE),
-    trigger("message_replacements_immutable_identity", "message_replacements", IMMUTABLE),
-    trigger("message_replacements_immutable_terminal_metadata", "message_replacements", IMMUTABLE),
-    trigger("operator_deliveries_immutable_source", "operator_deliveries", IMMUTABLE),
-    trigger("queued_operator_invalidates_replacement", "queued_messages",
-        "upserts the job's job_history_revisions row by its job_id primary key, then fails the job's one reserved replacement through the message_replacements_one_reserved partial unique index"),
     trigger("resolution_cleanups_cancelled_turn", "turns",
         "records one calls entry by resolution_cleanups' (kind,subject_id) primary key; reads no table"),
-    trigger("wake_subscriptions_one_shots_end_with_resolution", "issues",
-        "reads the issue's jobs by idx_jobs_issue_id; deletes their one-shots by idx_wake_subscriptions_job's job_id prefix"),
-    trigger("wake_subscriptions_one_shots_end_with_fence", "executions",
-        "reads the execution's jobs by idx_jobs_execution_id; deletes their one-shots by idx_wake_subscriptions_job's job_id prefix"),
     trigger("publications_settled_immutable", "publications", IMMUTABLE),
     trigger("publications_identity_immutable", "publications", IMMUTABLE),
     trigger("publication_legs_terminal_immutable", "publication_legs", IMMUTABLE),
@@ -208,42 +182,6 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
     ),
     trigger("authorization_events_no_update", "authorization_events", IMMUTABLE),
     trigger("authorization_events_no_delete", "authorization_events", IMMUTABLE),
-    trigger(
-        "secret_store_escrow_events_no_update",
-        "secret_store_escrow_events",
-        IMMUTABLE,
-    ),
-    trigger(
-        "secret_store_escrow_events_no_delete",
-        "secret_store_escrow_events",
-        IMMUTABLE,
-    ),
-    trigger("security_keys_material_immutable", "security_keys", ROW_CHECK),
-    trigger("security_keys_state_forward", "security_keys", ROW_CHECK),
-    trigger("security_keys_counter_monotonic", "security_keys", ROW_CHECK),
-    trigger("security_keys_tombstones_kept", "security_keys", ROW_CHECK),
-    trigger("security_key_events_no_update", "security_key_events", IMMUTABLE),
-    trigger("security_key_events_no_delete", "security_key_events", IMMUTABLE),
-    trigger("security_key_ceremonies_settle_once", "security_key_ceremonies", ROW_CHECK),
-    trigger("security_key_ceremonies_consumed_in_time", "security_key_ceremonies", ROW_CHECK),
-    trigger(
-        "security_key_proofs_settle_consumed",
-        "security_key_proofs",
-        "reads the proof's ceremony by primary key before refusing a proof of any other challenge",
-    ),
-    trigger("security_key_proofs_no_update", "security_key_proofs", IMMUTABLE),
-    trigger("security_key_proofs_kept", "security_key_proofs", IMMUTABLE),
-    trigger(
-        "security_key_effect_claims_claim_consumed",
-        "security_key_effect_claims",
-        "reads the claim's ceremony by primary key before refusing a claim of any other challenge",
-    ),
-    trigger(
-        "security_key_effect_claims_settle_once",
-        "security_key_effect_claims",
-        ROW_CHECK,
-    ),
-    trigger("security_key_effect_claims_kept", "security_key_effect_claims", IMMUTABLE),
     trigger("request_attempt_members_no_update", "request_attempt_members", IMMUTABLE),
     trigger("request_attempt_members_no_delete", "request_attempt_members", IMMUTABLE),
     trigger("request_attempt_inputs_immutable", "request_attempts", ROW_CHECK),
@@ -270,10 +208,6 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
     trigger("search_messages_insert", "messages", SEARCH_OUTBOX),
     trigger("search_messages_update", "messages", SEARCH_OUTBOX),
     trigger("search_messages_delete", "messages", SEARCH_OUTBOX),
-    trigger("search_issue_labels_insert", "issue_labels", SEARCH_OUTBOX),
-    trigger("search_issue_labels_delete", "issue_labels", SEARCH_OUTBOX),
-    trigger("search_labels_rename", "labels",
-        "queues one search_outbox row per issue carrying the renamed label, seeking idx_issue_labels_label_id"),
     trigger("search_tenets_insert", "tenets", SEARCH_OUTBOX),
     trigger("search_tenets_update", "tenets", SEARCH_OUTBOX),
     trigger("search_tenets_delete", "tenets", SEARCH_OUTBOX),

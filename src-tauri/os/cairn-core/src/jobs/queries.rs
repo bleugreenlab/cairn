@@ -208,15 +208,14 @@ pub async fn job_id_for_node_coordinate_conn(
     let mut generations = task_name.map(cairn_uri::task_path_segments);
     let task_name = generations.as_mut().and_then(Iterator::next);
     let later: Vec<&str> = generations.into_iter().flatten().collect();
-    if let cairn_uri::NodeAddress::Thread { home } =
+    if let cairn_uri::NodeAddress::Thread { name } =
         cairn_uri::NodeAddress::new(number, exec_seq, node_id)
     {
         return match task_name {
-            None => crate::threads::session_job_id_by_home_conn(conn, project_key, &home).await,
+            None => crate::threads::session_job_id_by_name_conn(conn, project_key, name).await,
             Some(task) => {
                 let first =
-                    crate::threads::task_job_id_by_home_conn(conn, project_key, &home, task)
-                        .await?;
+                    crate::threads::task_job_id_by_name_conn(conn, project_key, name, task).await?;
                 descend_task_path(conn, first, &later).await
             }
         };
@@ -682,22 +681,6 @@ pub(crate) const JOB_HEAD_JOIN_SQL: &str = "LEFT JOIN turns ht ON ht.id = COALES
     (SELECT t.id FROM turns t WHERE t.job_id = j.id
      ORDER BY t.created_at DESC, t.sequence DESC LIMIT 1)
 )";
-/// Resolve a job's head across session rotations, preferring its explicit pointer.
-pub async fn get_head_turn_for_job(db: &LocalDb, job_id: &str) -> Result<Option<Turn>, DbError> {
-    db.query_opt(
-        format!(
-            "SELECT ht.id, ht.session_id, ht.run_id, ht.job_id, ht.sequence,
-                    ht.predecessor_id, ht.state, ht.yield_reason, ht.end_reason,
-                    ht.start_reason, ht.created_at, ht.started_at, ht.ended_at, ht.updated_at
-             FROM jobs j {JOB_HEAD_JOIN_SQL}
-             WHERE j.id = ?1 AND ht.id IS NOT NULL"
-        ),
-        (job_id.to_string(),),
-        crate::turns::queries::turn_from_row,
-    )
-    .await
-}
-
 pub(crate) const JOB_PENDING_PROMPT_SQL: &str = "EXISTS (
     SELECT 1 FROM prompts p WHERE p.turn_id = j.current_turn_id
     AND p.response IS NULL AND p.withdrawn_at IS NULL
@@ -801,8 +784,7 @@ pub(crate) fn live_agent_census_sql() -> String {
                COALESCE(t.name, i.title, j.node_name, j.uri_segment),
                root.execution_id, e.seq, root.uri_segment, homes.path,
                COALESCE(j.current_session_id, homes.head_session),
-               homes.head_state, homes.prompt, homes.permission,
-               (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id)
+               homes.head_state, homes.prompt, homes.permission
           FROM homes JOIN jobs j ON j.id = homes.id
           JOIN jobs root ON root.id = homes.ancestor_id
           LEFT JOIN issues i ON i.id = COALESCE(j.issue_id, root.issue_id)
@@ -823,20 +805,17 @@ async fn live_agent_census_db(db: &LocalDb) -> Result<Vec<LiveAgentEntry>, Cairn
         use cairn_uri::{build_job_base_uri, build_thread_task_uri, build_thread_uri};
         let project_key = row.text(2)?;
         let issue_number = row.opt_i64(4)?.map(|n| n as i32);
-        let thread_home = match row.opt_text(6)? {
-            Some(name) => Some(cairn_db::lineage::thread_home(name, row.opt_text(16)?)),
-            None => None,
-        };
+        let thread_name = row.opt_text(6)?;
         let node_segment = row.opt_text(10)?;
         let path = row.text(11)?;
         let exec_seq = row.opt_i64(9)?.map(|n| n as i32);
-        let base = if let Some(home) = thread_home.as_ref() {
+        let base = if let Some(name) = thread_name.as_deref() {
             if node_segment.as_deref() == Some("thread") {
-                Some(build_thread_uri(&project_key, home))
+                Some(build_thread_uri(&project_key, name))
             } else {
                 node_segment
                     .as_deref()
-                    .map(|seg| build_thread_task_uri(&project_key, home, seg))
+                    .map(|seg| build_thread_task_uri(&project_key, name, seg))
             }
         } else {
             match (issue_number, exec_seq, node_segment.as_deref()) {
@@ -858,12 +837,8 @@ async fn live_agent_census_db(db: &LocalDb) -> Result<Vec<LiveAgentEntry>, Cairn
             issue_id: row.opt_text(3)?,
             issue_number,
             thread_id: row.opt_text(5)?,
-            node: thread_home
-                .as_ref()
-                .map(|home| home.path())
-                .or(node_segment)
-                .unwrap_or_default(),
-            thread_name: thread_home.as_ref().map(|home| home.path()),
+            node: thread_name.clone().or(node_segment).unwrap_or_default(),
+            thread_name,
             execution_id: row.opt_text(8)?,
             exec_seq,
             task: path.strip_prefix("/task/").map(str::to_string),
@@ -1016,9 +991,8 @@ pub async fn thread_status_indicators(
 }
 
 /// Request authority stays private even when the threads being projected live
-/// in a team replica. Each contribution names its owning thread at filing;
-/// count each open card once per owner rather than once per rationale or
-/// member identity.
+/// in a team replica. Contributions are routed at filing; count each open card
+/// once per destination rather than once per rationale or member identity.
 async fn thread_pending_request_counts(
     db: &LocalDb,
     private_db: &LocalDb,
@@ -1029,11 +1003,11 @@ async fn thread_pending_request_counts(
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT rr.owner_uri, COUNT(DISTINCT r.cohort_id)
+                        "SELECT rr.wake_destination, COUNT(DISTINCT r.cohort_id)
              FROM request_requesters rr JOIN requests r ON r.id=rr.request_id
              JOIN request_cohorts c ON c.id=r.cohort_id
              WHERE rr.active=1 AND r.state='open' AND c.state='open'
-             GROUP BY rr.owner_uri",
+             GROUP BY rr.wake_destination",
                         (),
                     )
                     .await?;
@@ -1051,16 +1025,12 @@ async fn thread_pending_request_counts(
         let pending = pending.clone();
         Box::pin(async move {
             let mut rows = conn.query(
-                "SELECT t.id, p.key, t.name, (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id)
-                   FROM threads t JOIN projects p ON p.id = t.project_id
+                "SELECT t.id, p.key, t.name FROM threads t JOIN projects p ON p.id = t.project_id
                  WHERE p.id = ?1", params![project_id.as_str()],
             ).await?;
             let mut counts = HashMap::new();
             while let Some(row) = rows.next().await? {
-                let uri = cairn_uri::build_thread_uri(
-                    &row.text(1)?,
-                    &cairn_db::lineage::thread_home(row.text(2)?, row.opt_text(3)?),
-                );
+                let uri = cairn_uri::build_thread_uri(&row.text(1)?, &row.text(2)?);
                 counts.insert(row.text(0)?, pending.get(&uri).copied().unwrap_or_default());
             }
             Ok(counts)
@@ -2023,70 +1993,6 @@ mod tests {
     async fn test_db() -> LocalDb {
         let path = tempfile::tempdir().unwrap().keep().join("node-status.db");
         LocalDb::open_migrated_for_test(path).await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn job_head_survives_session_sequence_reset() {
-        let db = stored_threads_fixture().await;
-        db.execute_script(
-            "INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
-               VALUES ('old-session', 'j-run', 'claude', 'open', 1, 1, 1),
-                      ('current-session', 'j-run', 'claude', 'open', 2, 2, 2);
-             INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
-               VALUES ('old-head', 'old-session', 'j-run', 283, 'complete', 'initial', 1, 1),
-                      ('current-first', 'current-session', 'j-run', 1, 'complete', 'initial', 2, 2),
-                      ('running-head', 'current-session', 'j-run', 2, 'running', 'initial', 3, 3);
-             UPDATE jobs SET current_session_id = 'current-session', current_turn_id = 'running-head'
-               WHERE id = 'j-run';",
-        )
-        .await
-        .unwrap();
-        let head = super::get_head_turn_for_job(&db, "j-run")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(head.id, "running-head");
-        assert_eq!(head.sequence, 2);
-        assert_eq!(head.state, crate::models::TurnState::Running);
-
-        // Without a pointer, recency still outranks session-local sequence.
-        db.execute(
-            "UPDATE jobs SET current_turn_id = NULL WHERE id = 'j-run'",
-            (),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            super::get_head_turn_for_job(&db, "j-run")
-                .await
-                .unwrap()
-                .unwrap()
-                .id,
-            "running-head"
-        );
-        // An explicit pointer wins over recency.
-        db.execute(
-            "UPDATE jobs SET current_turn_id = 'old-head' WHERE id = 'j-run'",
-            (),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            super::get_head_turn_for_job(&db, "j-run")
-                .await
-                .unwrap()
-                .unwrap()
-                .id,
-            "old-head"
-        );
-        assert!(super::get_head_turn_for_job(&db, "j-other")
-            .await
-            .unwrap()
-            .is_none());
-        assert!(super::get_head_turn_for_job(&db, "missing")
-            .await
-            .unwrap()
-            .is_none());
     }
 
     // ── Per-thread unread transcript counts ────────────────────────────────

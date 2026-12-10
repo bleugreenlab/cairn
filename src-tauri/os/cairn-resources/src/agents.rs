@@ -7,32 +7,55 @@
 //! (the project is untrusted) is listed with why. An explicit project
 //! collection is project-only.
 
-use cairn_config::library::{self, LibraryKind, Listed};
+use cairn_config::library::{self, LibraryKind, LibraryRoots, Listed};
+use std::path::PathBuf;
 
-use crate::library_scope::LibraryScope;
 use cairn_core::config::agents::{self as config_agents, FileAgent};
+use cairn_core::internal::mcp::handlers::skills_resources::{
+    current_run_project, project_path_by_key,
+};
 use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::library_listing::{
     links, origin_lines, render_collection,
 };
 
+/// Resolve the project key + repo path for the requested scope. Mirrors recipes.
+async fn resolve_scope(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    explicit_project: Option<&str>,
+) -> Result<(Option<String>, Option<PathBuf>), String> {
+    if let Some(project) = explicit_project {
+        let path = project_path_by_key(orch, project).await?;
+        Ok((Some(cairn_uri::canonical_project(project)), Some(path)))
+    } else {
+        match current_run_project(orch, request).await {
+            Some((key, path)) => Ok((Some(key), path)),
+            None => Ok((None, None)),
+        }
+    }
+}
+
 /// Render the agents collection (workspace + project, project shadows workspace by id).
 pub(crate) async fn read_agents_collection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     explicit_project: Option<&str>,
-) -> Result<String, String> {
-    let scope = LibraryScope::resolve(orch, request, explicit_project).await?;
-    let rows = match config_agents::list_agent_rows(&scope.roots) {
-        Ok(rows) => rows,
-        Err(e) => return Err(format!("Error listing agents: {e}")),
+) -> String {
+    let (project_key, project_path) = match resolve_scope(orch, request, explicit_project).await {
+        Ok(scope) => scope,
+        Err(e) => return e,
     };
-    Ok(render_rows(
-        rows,
-        scope.project_key(),
-        explicit_project.is_some(),
-    ))
+
+    let rows = match config_agents::list_agent_rows(&LibraryRoots::at(
+        &orch.config_dir,
+        project_path.as_deref(),
+    )) {
+        Ok(rows) => rows,
+        Err(e) => return format!("Error listing agents: {e}"),
+    };
+    render_rows(rows, project_key.as_deref(), explicit_project.is_some())
 }
 
 fn render_rows(
@@ -58,22 +81,29 @@ pub(crate) async fn read_agent(
     request: &McpCallbackRequest,
     agent_id: &str,
     explicit_project: Option<&str>,
-) -> Result<String, String> {
-    let scope = LibraryScope::resolve(orch, request, explicit_project).await?;
-    let resolved = match config_agents::resolve_agent(&scope.roots, agent_id) {
+) -> String {
+    let (_, project_path) = match resolve_scope(orch, request, explicit_project).await {
+        Ok(scope) => scope,
+        Err(e) => return e,
+    };
+
+    let resolved = match config_agents::resolve_agent(
+        &LibraryRoots::at(&orch.config_dir, project_path.as_deref()),
+        agent_id,
+    ) {
         Ok(resolved) => resolved,
-        Err(error) if error.is_not_found() => return Err(not_found(agent_id, explicit_project)),
+        Err(error) if error.is_not_found() => return not_found(agent_id, explicit_project),
         // Untrusted, colliding or unreadable: the refusal names
         // the definition and what the operator does about it.
-        Err(error) => return Err(format!("{error}\n")),
+        Err(error) => return format!("{error}\n"),
     };
 
     // Explicit project scope is project-only: never resolve a shared workspace
     // agent behind an explicit project URI.
     if explicit_project.is_some() && !resolved.origin.is_project() {
-        return Err(not_found(agent_id, explicit_project));
+        return not_found(agent_id, explicit_project);
     }
-    Ok(render_agent(&resolved))
+    render_agent(&resolved)
 }
 
 pub(crate) fn render_agent(resolved: &library::Resolved<FileAgent>) -> String {

@@ -20,9 +20,6 @@ pub struct DbProject {
     pub config: Option<String>,
     pub hidden: i32,
     pub is_workspace: i32,
-    /// The stored `projects.config_source` text, decoded by the core source
-    /// context, which refuses a value it does not know.
-    pub config_source: String,
 }
 
 #[derive(Debug)]

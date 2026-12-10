@@ -277,7 +277,7 @@ impl LibraryItem for FileRecipe {
 /// against the directory's entries rather than by joining `id` into a path, so
 /// the filesystem's own case folding never decides which file an id names, and
 /// the resolved file's stem is the recipe's canonical id on every platform.
-pub fn recipe_file_in(dir: &Path, id: &str) -> Result<Option<PathBuf>, String> {
+fn recipe_file_in(dir: &Path, id: &str) -> Result<Option<PathBuf>, String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Ok(None);
     };

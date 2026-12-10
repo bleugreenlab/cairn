@@ -335,9 +335,6 @@ pub fn compact_job(
         drop(guard);
         return idle(identity_override);
     }
-    // Revalidated under the lock: nothing may be torn down for a reset whose
-    // successor launch would refuse.
-    crate::execution::jobs::replacement::refuse_unproven_correction_context(&db, job_id)?;
 
     refuse_claimed_turns(orch, &live)?;
 
@@ -448,9 +445,6 @@ fn refuse_before_teardown(
     db: &Arc<LocalDb>,
     job_id: &str,
 ) -> Result<(), String> {
-    // Before the generic digest preview below, which would compose a seed this
-    // context cannot safely use.
-    crate::execution::jobs::replacement::refuse_unproven_correction_context(db, job_id)?;
     if crate::threads::is_dormant_thread_session_sync(db, job_id) {
         return Err(crate::threads::dormant_thread_refusal());
     }
@@ -925,80 +919,6 @@ mod tests {
         );
         drop(claim);
         drop(guard);
-    }
-
-    /// A cold Compact of a job whose current session holds a correction's
-    /// context no model has answered refuses before touching anything: its
-    /// successor could not carry that context safely, and a teardown without a
-    /// successor strands the job.
-    #[tokio::test]
-    async fn compact_refuses_an_unproven_correction_context_before_touching_live_work() {
-        let db = seeded(
-            "compact-unproven-correction.db",
-            "INSERT INTO runs(id, job_id, session_id, status, created_at, updated_at)
-               VALUES ('r1', 'job', 's1', 'live', 1, 1);
-             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
-               VALUES ('t1', 's1', 'r1', 'job', 1, 'running', 'follow_up', 1, 1);
-             UPDATE jobs SET current_turn_id = 't1' WHERE id = 'job';
-             INSERT INTO job_history_revisions(job_id, revision) VALUES ('job', 1);
-             INSERT INTO message_replacements (
-                 id, job_id, idempotency_key, request_payload, expected_history_revision,
-                 send_generation, target_delivery_id, target_revision, captured_turn_id,
-                 old_session_id, replacement_payload, cut_event_id, cut_item_ordinal,
-                 continuation, stage, new_session_id, new_turn_id, new_run_id,
-                 replacement_event_id, installed_revision, created_at
-             ) VALUES ('op', 'job', 'k', '{}', 0, 0, 'd', 0, 't0', 's0', '{}', 'e0', 0,
-                       '{}', 'installed', 's1', 't1', 'r1', 'e1', 1, 1);",
-        )
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let db = Arc::new(db);
-        let state = Arc::new(crate::db::DbState::new(
-            db.clone(),
-            Arc::new(
-                crate::storage::SearchIndex::open_or_create(root.path().join("search.db")).unwrap(),
-            ),
-        ));
-        let orch = Orchestrator::builder(
-            state,
-            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
-            root.path().to_path_buf(),
-            crate::resource_support::testing::port(),
-        )
-        .build();
-        orch.process_state
-            .register_process(
-                "r1".into(),
-                crate::agent_process::process::RunHandle::test_handle(Some("s1"), Some("job")),
-            )
-            .unwrap();
-        // Head, session, the live turn and run, the history revision, and
-        // everything a teardown or a successor would add.
-        const SNAPSHOT: &str =
-            "SELECT j.current_session_id || '|' || j.current_turn_id || '|' || t.state
-                || '|' || r.status || '|' || COALESCE(r.exit_reason, '-') || '|' || h.revision
-                || '|' || (SELECT COUNT(*) FROM sessions WHERE job_id = j.id)
-                || '|' || (SELECT COUNT(*) FROM runs WHERE job_id = j.id)
-                || '|' || (SELECT COUNT(*) FROM turns WHERE job_id = j.id)
-                || '|' || (SELECT COUNT(*) FROM events WHERE event_type = 'system:operator_compact')
-              FROM jobs j JOIN turns t ON t.id = j.current_turn_id JOIN runs r ON r.id = t.run_id
-              JOIN job_history_revisions h ON h.job_id = j.id WHERE j.id = ?1";
-        let before = db_text(&db, SNAPSHOT, "job").unwrap();
-        assert_eq!(before.as_deref(), Some("s1|t1|running|live|-|1|1|1|1|0"));
-        assert!(!live_work_for_job(&orch, "job").unwrap().is_empty());
-
-        let result = compact_job(&orch, "job", None, ColdCompact::Confirmed);
-
-        assert_eq!(
-            result.err().as_deref(),
-            Some(crate::execution::jobs::replacement::UNPROVEN_COMPACT_REFUSAL)
-        );
-        assert_eq!(db_text(&db, SNAPSHOT, "job").unwrap(), before);
-        assert_eq!(
-            orch.process_state.find_process_by_session("s1").as_deref(),
-            Some("r1"),
-            "the live process is not stopped"
-        );
     }
 
     /// A warm process parked between turns serves nothing: Compact on it is

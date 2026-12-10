@@ -93,7 +93,7 @@ use rand::{Rng, SeedableRng};
 
 use crate::storage::events::history::{archived_run_sql, EventFilter, HistoryReader, HotRow};
 
-use super::embedder::{Corpus, Embed, EmbedFailure, Lane, Purpose};
+use super::embedder::{Corpus, Embed, EmbedFailure, Purpose};
 use super::space::{Reconciled, SpaceKeeper, Trigger};
 use super::turns::{gate_wait, install_boundary, REJECTED_PAUSE_SECS};
 use super::vibe_axes::{
@@ -465,12 +465,7 @@ async fn recompute(
         }
 
         match embedder
-            .embed(
-                Lane::Background,
-                Corpus::Resources,
-                Purpose::Document,
-                texts,
-            )
+            .embed(Corpus::Resources, Purpose::Document, texts)
             .await
         {
             Ok(reply) => {
@@ -1149,7 +1144,7 @@ mod tests {
             "{plan}"
         );
         assert!(
-            !plan.contains("SCAN events") && !crate::storage::plan_has_sort(&plan),
+            !plan.contains("SCAN events") && !plan.contains("TEMP B-TREE"),
             "{plan}"
         );
     }

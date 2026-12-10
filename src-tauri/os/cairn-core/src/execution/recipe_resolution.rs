@@ -372,6 +372,7 @@ fn settle(
 /// Resolve the recipe an execution create for `issue` starts in `project_id`.
 pub(crate) async fn resolve_execution_recipe(
     orch: &Orchestrator,
+    db: &LocalDb,
     project_id: &str,
     issue: &IssueFacts,
     named: Option<&str>,
@@ -392,7 +393,9 @@ pub(crate) async fn resolve_execution_recipe(
             description: recipe.description,
         })
         .collect();
-    let named = crate::execution::recipe::resolve_filed_recipe_id(orch, project_id, named).await?;
+    let named =
+        crate::execution::recipe::resolve_filed_recipe_id(&orch.config_dir, db, project_id, named)
+            .await?;
     let verdict = match orch.recipe_chooser() {
         Some(installed) => Some((
             installed
@@ -406,17 +409,24 @@ pub(crate) async fn resolve_execution_recipe(
         )),
         None => None,
     };
-    let source = match named {
+    let project_path = match named {
         Some(_) => None,
-        None => Some(crate::execution::recipe::project_source_for_recipe(orch, project_id).await?),
+        None => crate::execution::recipe::project_repo_path(db, project_id)
+            .await?
+            .map(std::path::PathBuf::from),
     };
     let default = orch.get_settings().default_recipe;
     settle(named, candidates, verdict, default, |id| {
-        let source = source
-            .as_ref()
-            .ok_or_else(|| format!("project {project_id} has no resolved config source"))?;
-        crate::execution::recipe::get_selected_recipe(&orch.config_dir, source, id)
-            .map(|recipe| recipe.id)
+        let project_path = project_path
+            .as_deref()
+            .ok_or_else(|| format!("project {project_id} has no checkout"))?;
+        crate::execution::recipe::get_selected_recipe(
+            &orch.config_dir,
+            project_path,
+            project_id,
+            id,
+        )
+        .map(|recipe| recipe.id)
     })
 }
 
@@ -432,9 +442,7 @@ pub(crate) async fn issue_facts(db: &LocalDb, issue_id: &str) -> Result<IssueFac
                     "SELECT i.title, i.description, i.parent_issue_id,
                             (SELECT p.key FROM threads t JOIN projects p ON p.id = t.project_id
                               WHERE t.id = i.parent_thread_id),
-                            (SELECT t.name FROM threads t WHERE t.id = i.parent_thread_id),
-                            (SELECT tp.name FROM threads t JOIN threads tp ON tp.id = t.parent_thread_id
-                              WHERE t.id = i.parent_thread_id)
+                            (SELECT t.name FROM threads t WHERE t.id = i.parent_thread_id)
                        FROM issues i WHERE i.id = ?1",
                     params![issue_id.as_str()],
                 )
@@ -448,10 +456,7 @@ pub(crate) async fn issue_facts(db: &LocalDb, issue_id: &str) -> Result<IssueFac
             let description = row.opt_text(1)?.filter(|text| !text.is_empty());
             let parent_issue = row.opt_text(2)?;
             let thread = match (row.opt_text(3)?, row.opt_text(4)?) {
-                (Some(key), Some(name)) => Some(cairn_uri::build_thread_uri(
-                    &key,
-                    &cairn_db::lineage::thread_home(name, row.opt_text(5)?),
-                )),
+                (Some(key), Some(name)) => Some(cairn_uri::build_thread_uri(&key, &name)),
                 _ => None,
             };
             drop(rows);
@@ -544,12 +549,9 @@ impl ResolutionCreator {
         }
         match crate::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request).await {
             Ok(home) => Self {
-                kind: match cairn_uri::parse_uri(&home)
-                    .as_ref()
-                    .and_then(cairn_uri::thread_home_path)
-                {
-                    Some(_) => CreatorKind::Thread,
-                    None => CreatorKind::Agent,
+                kind: match cairn_uri::parse_uri(&home) {
+                    Some(cairn_uri::CairnResource::Thread { .. }) => CreatorKind::Thread,
+                    _ => CreatorKind::Agent,
                 },
                 uri: Some(home),
             },
@@ -667,24 +669,16 @@ pub(crate) async fn record_resolution(
     .map_err(|error| format!("Failed to record the recipe resolution: {error}"))
 }
 
-/// The execution read's `## resolution` block: the recipe and what decided
-/// it, who filed it, what the recipe ends in, the model each agent step would
-/// pick when it was filed, and every live edit to an agent since. Empty for an
-/// execution created before resolutions were recorded, or by the composer.
-/// The issue-filing reply is one sentence, so this is where its reader finds
-/// the rest.
+/// The execution read's `## resolution` block: the recipe line the create
+/// reply showed, who filed it, and every live edit to an agent since. Empty
+/// for an execution created before resolutions were recorded, or by the
+/// composer.
 pub async fn resolution_block(
     conn: &crate::storage::TrackedConnection,
     execution_id: &str,
 ) -> String {
     use crate::storage::RowExt;
-    let line = match stored_resolution_line(conn, execution_id).await {
-        Some(line) => Some(match filed_shape(conn, execution_id).await {
-            Some(shape) => format!("{line}\n{shape}"),
-            None => line,
-        }),
-        None => None,
-    };
+    let line = stored_resolution_line(conn, execution_id).await;
     let mut edits = Vec::new();
     if let Ok(mut rows) = conn
         .query(
@@ -726,58 +720,6 @@ pub async fn resolution_block(
         block.push('\n');
     }
     block
-}
-
-/// What the recipe ends in (`recipe_end_line`) and, one line per agent step,
-/// the model it would pick when the execution was filed, from the stored
-/// preview. `None` when the snapshot cannot be read.
-async fn filed_shape(
-    conn: &crate::storage::TrackedConnection,
-    execution_id: &str,
-) -> Option<String> {
-    use crate::storage::RowExt;
-    let mut rows = conn
-        .query(
-            "SELECT e.snapshot, p.key,
-                    (SELECT r.preview FROM recipe_resolutions r WHERE r.execution_id = e.id)
-               FROM executions e JOIN issues i ON i.id = e.issue_id
-               JOIN projects p ON p.id = i.project_id
-              WHERE e.id = ?1",
-            params![execution_id],
-        )
-        .await
-        .ok()?;
-    let row = rows.next().await.ok()??;
-    let snapshot = crate::config::snapshot_migrate::load(&row.opt_text(0).ok()??).ok()?;
-    let key = row.text(1).ok()?;
-    let preview: Vec<serde_json::Value> = row
-        .opt_text(2)
-        .ok()
-        .flatten()
-        .and_then(|preview| serde_json::from_str(&preview).ok())
-        .unwrap_or_default();
-    let mut lines = vec![recipe_end_line(&snapshot.recipe, &key)];
-    for step in preview {
-        let Some(node) = step.get("node").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let name = snapshot
-            .recipe
-            .nodes
-            .iter()
-            .find(|candidate| candidate.id == node)
-            .map_or(node, |candidate| candidate.name.as_str());
-        let pick = match (
-            step.get("model").and_then(serde_json::Value::as_str),
-            step.get("error").and_then(serde_json::Value::as_str),
-        ) {
-            (Some(model), _) => model.to_string(),
-            (None, Some(error)) => format!("could not launch ({error})"),
-            (None, None) => "no prediction".to_string(),
-        };
-        lines.push(format!("{name} at filing: {pick}"));
-    }
-    Some(lines.join("\n"))
 }
 
 async fn stored_resolution_line(

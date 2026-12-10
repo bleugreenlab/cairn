@@ -1,6 +1,5 @@
 use super::profile_reads::{Lookup, Writing};
 use super::{ResourceReservation, ResourceReservationSource};
-use crate::execution::selection::MemoryClass;
 use crate::storage::LocalDb;
 #[cfg(test)]
 use cairn_common::executor_protocol::BuildJobProcesses;
@@ -412,7 +411,16 @@ impl ResolvedResourceProfile {
         memory_budget_bytes: Option<u64>,
         slot_width: u32,
     ) {
-        let (slot, measured) = self.measured_figure(memory_budget_bytes, slot_width);
+        let slot = self
+            .process_evidence
+            .slot_tree
+            .filter(|tree| tree.jobs == slot_width);
+        let own_tree_peak = match slot {
+            Some(tree) => Some(tree.tree_bytes),
+            None => self.reservation.measured_peak_bytes,
+        };
+        let measured =
+            measured_peak_bytes(own_tree_peak, &self.process_evidence, memory_budget_bytes);
         self.reservation.measured_peak_bytes = measured;
         self.reservation.test_phase = self.process_evidence.test_phase;
         let Some(tree) = slot else {
@@ -439,137 +447,6 @@ impl ResolvedResourceProfile {
         if let MemoryFit::Exceeds(ceiling) = &mut self.memory_fit {
             ceiling.killed_here = self.rationale.memory_kill;
         }
-    }
-
-    /// Stamp a caller-stated reservation with what the work was measured to
-    /// hold, as [`Self::charge_measured_peak`] figures it. The caller's
-    /// memory, source and test phase stand: a statement is not replaced by a
-    /// slot price, and a test phase measured here never steps a stated charge
-    /// down. But a statement does not hide a measurement either (tenet 946): a
-    /// compile stated at 4 GiB whose `rustc` was measured at 23 GiB is charged
-    /// the measurement wherever its reservation is, by the executor's own
-    /// admission, a shared host's ledger, and the commitment inventory that
-    /// ledger is rebuilt from after a runner restart. A figure the caller
-    /// stated is never lowered.
-    pub(super) fn stamp_measured_peak(
-        &mut self,
-        memory_budget_bytes: Option<u64>,
-        slot_width: u32,
-    ) {
-        let (_, measured) = self.measured_figure(memory_budget_bytes, slot_width);
-        self.reservation.measured_peak_bytes = self.reservation.measured_peak_bytes.max(measured);
-    }
-
-    /// Charge work that nothing of itself has measured the single process its
-    /// class prior holds, when that is more than it is charged already, up to
-    /// `share_ceiling_bytes`: the machine's single-request share, which is
-    /// where every prior stops (cairn/8490).
-    ///
-    /// Placement judged such work on that process ([`ProcessEvidence::demand`]
-    /// with [`ProcessDemandBasis::ClassPrior`]) and then charged it the
-    /// cold-start floor, so an agent's first `cargo test` placed on an
-    /// estimated 39 GiB rustc was charged 2 GiB and a workspace lane was
-    /// admitted beside it on a machine with room for one. The estimate and the
-    /// charge are one number now.
-    ///
-    /// Only where the work has no evidence of its own: a class prior arises
-    /// only for an identity no platform measured a process of, and a profile
-    /// here, the fleet's borrowed tree peak of this identity, or a caller's
-    /// statement each speaks for the work instead, however small (cairn/7870).
-    /// The share keeps a prior from refusing a machine: it defers to larger
-    /// ones and the first run here measures the work.
-    pub(super) fn charge_class_prior(&mut self, share_ceiling_bytes: Option<u64>) {
-        let Some(demand) = self
-            .process_evidence
-            .demand
-            .as_ref()
-            .filter(|demand| demand.basis.is_class_prior() && demand.peak_bytes > 0)
-        else {
-            return;
-        };
-        let own_evidence = self.reservation.source != ResourceReservationSource::Unmeasured
-            || self.rationale.sample_count > 0
-            || self.rationale.fallback == Some(ReservationFallback::FleetPrior);
-        if own_evidence {
-            return;
-        }
-        let process_bytes = demand.demand_bytes();
-        let charged_bytes =
-            share_ceiling_bytes.map_or(process_bytes, |share| process_bytes.min(share));
-        if charged_bytes <= self.reservation.memory_charge_bytes() {
-            return;
-        }
-        self.reservation.memory_bytes = charged_bytes;
-        self.rationale.class_prior = Some(cairn_common::executor_protocol::ClassPriorCharge {
-            process_bytes,
-            charged_bytes,
-            suite: demand.suite.clone(),
-            measured_on: demand.measured_on.as_deref().map(|context| {
-                context
-                    .rsplit_once(':')
-                    .map_or(context, |(_, executor)| executor)
-                    .to_string()
-            }),
-        });
-    }
-
-    /// What this work's memory figure stands on, in the words a waiting
-    /// request's account gives beside the memory it needs: its own
-    /// measurement, its submitter's statement, a class prior and whose (the
-    /// narrow class's, or the heavy class's for a Rust compile nothing proves
-    /// narrow), or nothing at all.
-    pub(super) fn memory_basis(&self) -> String {
-        if let Some(charge) = &self.rationale.class_prior {
-            let suite = charge.suite.as_deref().unwrap_or("its class");
-            let prior = if is_narrow_suite(suite) {
-                "the narrow class prior"
-            } else if self
-                .process_evidence
-                .demand
-                .as_ref()
-                .and_then(|demand| demand.name.as_deref())
-                == Some(RUST_COMPILER_PROCESS)
-            {
-                "the heavy class prior"
-            } else {
-                "its class prior"
-            };
-            return format!(
-                "priced on {prior} ({suite}'s peak); nothing of this command was measured"
-            );
-        }
-        if self.reservation.source == ResourceReservationSource::Declared {
-            "priced on the reservation its submitter stated".to_string()
-        } else if self.reservation.source == ResourceReservationSource::Learned
-            || self.reservation.measured_peak_bytes.is_some()
-        {
-            "priced on its own measurement".to_string()
-        } else {
-            "priced on the cold-start floor; nothing of this command was measured".to_string()
-        }
-    }
-
-    /// The slot tree this machine measured at `slot_width`, if any, and the
-    /// most the work was measured to hold here: that tree, or else the
-    /// reservation's own peak, against the largest single process measured
-    /// ([`measured_peak_bytes`]).
-    fn measured_figure(
-        &self,
-        memory_budget_bytes: Option<u64>,
-        slot_width: u32,
-    ) -> (Option<SlotTree>, Option<u64>) {
-        let slot = self
-            .process_evidence
-            .slot_tree
-            .filter(|tree| tree.jobs == slot_width);
-        let own_tree_peak = match slot {
-            Some(tree) => Some(tree.tree_bytes),
-            None => self.reservation.measured_peak_bytes,
-        };
-        (
-            slot,
-            measured_peak_bytes(own_tree_peak, &self.process_evidence, memory_budget_bytes),
-        )
     }
 }
 
@@ -944,97 +821,6 @@ pub(super) fn ad_hoc_identity(
     })
 }
 
-/// What marks the narrow half of a configured check's split profile, on both
-/// its identity key and its suite.
-const NARROW_CLASS_SUFFIX: &str = ":narrow";
-
-/// The narrow identity of a configured check (`narrowMemoryClass` in
-/// docs/checks.md): its own key and suite, marked. Keyed on the class, never on
-/// what a run selects, so every narrow run of the check shares one profile.
-pub(crate) fn narrow_identity(identity: &CommandResourceIdentity) -> CommandResourceIdentity {
-    let heavy = heavy_identity(identity);
-    CommandResourceIdentity {
-        key: format!("{}{NARROW_CLASS_SUFFIX}", heavy.key),
-        suite: heavy
-            .suite
-            .map(|suite| format!("{suite}{NARROW_CLASS_SUFFIX}")),
-        ..heavy
-    }
-}
-
-/// The check's own identity, which its heavy runs are placed and learned by.
-fn heavy_identity(identity: &CommandResourceIdentity) -> CommandResourceIdentity {
-    let unmarked = |value: &str| {
-        value
-            .strip_suffix(NARROW_CLASS_SUFFIX)
-            .unwrap_or(value)
-            .to_string()
-    };
-    CommandResourceIdentity {
-        key: unmarked(&identity.key),
-        suite: identity.suite.as_deref().map(unmarked),
-        ..identity.clone()
-    }
-}
-
-/// The identity a configured check's completed run teaches: the class its
-/// runner declared compiling, whichever class placement chose. A run placed
-/// narrow that widened teaches the heavy profile, so the narrow one is never
-/// raised by a whole-workspace compile, and a heavy-placed run the runner kept
-/// narrow teaches the narrow one. A run that declares nothing is heavy. An
-/// identity with no suite is an agent's ad-hoc command and is never remapped.
-pub(super) fn learning_identity(
-    placed: &CommandResourceIdentity,
-    declared: Option<MemoryClass>,
-) -> CommandResourceIdentity {
-    if placed.suite.is_none() {
-        return placed.clone();
-    }
-    match declared {
-        Some(MemoryClass::Narrow) => narrow_identity(placed),
-        Some(MemoryClass::Heavy) | None => heavy_identity(placed),
-    }
-}
-
-/// The identity and suite a completed item teaches, from the ones it was
-/// placed under and the result `output` it returned.
-pub(super) fn learned_as(
-    project_id: &str,
-    placed: Option<&CommandResourceIdentity>,
-    placed_suite: Option<&str>,
-    class: CellCommandClass,
-    output: &str,
-) -> (Option<CommandResourceIdentity>, Option<String>) {
-    match placed {
-        Some(placed) if placed.suite.is_some() => {
-            let identity = learning_identity(
-                placed,
-                crate::execution::check_parsers::declared_memory_class(output),
-            );
-            let suite = suite_key(project_id, Some(&identity), class);
-            (Some(identity), suite)
-        }
-        _ => (placed.cloned(), placed_suite.map(str::to_owned)),
-    }
-}
-
-/// The class suite an agent's ad hoc compile of `class` is placed and learned
-/// under when its selection provably avoids the heavy crates
-/// (`narrow_compile`): `class:<class>:narrow`, so neither the class's
-/// cairn-core compiles nor its narrow ones stand in for the other.
-pub(super) fn narrow_class_suite_key(project_id: &str, class: CellCommandClass) -> String {
-    format!(
-        "{project_id}/{CLASS_SUITE_PREFIX}{}{NARROW_CLASS_SUFFIX}",
-        class.as_str()
-    )
-}
-
-/// Whether a suite, keyed or as a reader names it, is a narrow class's: a
-/// configured check's narrow half or an ad hoc compile's narrow class suite.
-fn is_narrow_suite(suite: &str) -> bool {
-    suite.ends_with(NARROW_CLASS_SUFFIX)
-}
-
 /// What marks a suite keyed by command class rather than by a check's name.
 const CLASS_SUITE_PREFIX: &str = "class:";
 
@@ -1083,16 +869,6 @@ fn suite_display(suite_key: &str) -> String {
 /// that placement defers small machines on rather than refusing them. Only
 /// when the project has measured no rustc anywhere is a Rust compile left
 /// without a number, and then `unmeasured_compile` says so.
-///
-/// An ad hoc compile placed under a narrow class suite
-/// ([`narrow_class_suite_key`]) and measured nowhere stands on narrow
-/// compiles instead: the larger of its class suite's peak and the largest
-/// named process any of the project's narrow suites measured (a configured
-/// check's `:narrow` half, such as `rust-tests:narrow`, or another class's
-/// narrow suite). Only when no narrow compile has measured anything does it
-/// fall to the project's largest rustc like any other compile, so a narrow
-/// class is never priced below what was measured of it and never priced on
-/// nothing.
 pub(super) async fn resolve_process_demand(
     db: Arc<LocalDb>,
     identity: Option<&CommandResourceIdentity>,
@@ -1164,24 +940,10 @@ pub(super) async fn resolve_process_demand(
             });
         demand = ProcessDemand::max(own_elsewhere, suite_elsewhere);
     }
-    let project_id = suite_key
-        .and_then(|key| key.split_once('/'))
-        .map(|(project_id, _)| project_id);
-    let narrow_class = class_suite && suite_key.is_some_and(is_narrow_suite);
-    if narrow_class && measured_nowhere && class.compiles_rust() {
-        if let Some(project_id) = project_id {
-            let narrow = memory_lookup(
-                load_class_prior(db.clone(), project_id, context, PriorScope::Narrow).await,
-                "narrow_class_prior",
-                &mut unreadable_memory,
-            );
-            demand = ProcessDemand::max(demand, narrow);
-        }
-    }
     if demand.is_none() && class.compiles_rust() {
-        if let Some(project_id) = project_id {
+        if let Some((project_id, _)) = suite_key.and_then(|key| key.split_once('/')) {
             demand = memory_lookup(
-                load_class_prior(db, project_id, context, PriorScope::Heavy).await,
+                load_class_prior(db, project_id, context).await,
                 "class_prior",
                 &mut unreadable_memory,
             );
@@ -1512,34 +1274,19 @@ fn suite_kills_from_row(
     })
 }
 
-/// Which of the project's suites a class prior is drawn from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PriorScope {
-    /// Every suite, by its rustc: the price of a compile nothing proves
-    /// narrow, whatever it builds.
-    Heavy,
-    /// Only the narrow suites (`…:narrow`), by their largest named process,
-    /// whichever process that was: what a provably narrow compile has been
-    /// measured to hold.
-    Narrow,
-}
-
 /// The class prior for a Rust compile of `project_id` that nothing has
 /// measured on any platform: the largest rustc any of the project's suites
-/// measured, or lost to the kernel, on any machine, or under
-/// [`PriorScope::Narrow`] the largest named process of its narrow suites. A
-/// largest rather than a typical number, because what it guards against is a
-/// kill.
+/// measured, or lost to the kernel, on any machine. A largest rather than a
+/// typical number, because what it guards against is a kill.
 async fn load_class_prior(
     db: Arc<LocalDb>,
     project_id: &str,
     context: &ProfileContext,
-    scope: PriorScope,
 ) -> Result<Option<ProcessDemand>, String> {
     let lookup = Lookup::new(
         &db,
         format!(
-            "class_prior\u{1f}{scope:?}\u{1f}{project_id}\u{1f}{}",
+            "class_prior\u{1f}{project_id}\u{1f}{}",
             context.lookup_key()
         ),
     );
@@ -1553,41 +1300,17 @@ async fn load_class_prior(
             let prefix = prefix.clone();
             let context = context.clone();
             Box::pin(async move {
-                let mut rows = match scope {
-                    PriorScope::Heavy => {
-                        conn.query(
-                            "SELECT suite_key, executor_class, os, arch, upper_process_peak_bytes,
-                                process_peak_name
-                             FROM suite_memory_evidence
-                             WHERE substr(suite_key, 1, ?2) = ?1 AND process_peak_name = ?3
-                               AND upper_process_peak_bytes IS NOT NULL
-                             ORDER BY upper_process_peak_bytes DESC
-                             LIMIT 1",
-                            params![prefix.clone(), prefix.len() as i64, RUST_COMPILER_PROCESS],
-                        )
-                        .await?
-                    }
-                    PriorScope::Narrow => {
-                        conn.query(
-                            "SELECT suite_key, executor_class, os, arch, upper_process_peak_bytes,
-                                process_peak_name
-                             FROM suite_memory_evidence
-                             WHERE substr(suite_key, 1, ?2) = ?1
-                               AND substr(suite_key, length(suite_key) - ?4 + 1) = ?3
-                               AND process_peak_name IS NOT NULL
-                               AND upper_process_peak_bytes IS NOT NULL
-                             ORDER BY upper_process_peak_bytes DESC
-                             LIMIT 1",
-                            params![
-                                prefix.clone(),
-                                prefix.len() as i64,
-                                NARROW_CLASS_SUFFIX,
-                                NARROW_CLASS_SUFFIX.len() as i64
-                            ],
-                        )
-                        .await?
-                    }
-                };
+                let mut rows = conn
+                    .query(
+                        "SELECT suite_key, executor_class, os, arch, upper_process_peak_bytes
+                     FROM suite_memory_evidence
+                     WHERE substr(suite_key, 1, ?2) = ?1 AND process_peak_name = ?3
+                       AND upper_process_peak_bytes IS NOT NULL
+                     ORDER BY upper_process_peak_bytes DESC
+                     LIMIT 1",
+                        params![prefix.clone(), prefix.len() as i64, RUST_COMPILER_PROCESS],
+                    )
+                    .await?;
                 let Some(row) = rows.next().await? else {
                     return Ok(None);
                 };
@@ -1596,7 +1319,7 @@ async fn load_class_prior(
                 let arch = row.get::<String>(3)?;
                 Ok(Some(ProcessDemand {
                     peak_bytes: row.get::<i64>(4)?.max(0) as u64,
-                    name: row.get::<Option<String>>(5)?,
+                    name: Some(RUST_COMPILER_PROCESS.to_string()),
                     suite: Some(suite_display(&suite_key)),
                     measured_on: Some(row.get::<String>(1)?),
                     kills_here: None,
@@ -1657,7 +1380,7 @@ pub(super) async fn observe_suite(
     if kind == CompletionKind::SelectedNothing {
         return;
     }
-    let peak_source = PeakSource::of(metadata, class, kind, source);
+    let peak_source = PeakSource::of(metadata, kind, source);
     let mut peak = metadata
         .peak_process
         .as_ref()
@@ -2093,16 +1816,10 @@ struct PeakSource {
 }
 
 impl PeakSource {
-    fn of(
-        metadata: &CellExecutionMeta,
-        class: CellCommandClass,
-        kind: CompletionKind,
-        source: CompletedSource,
-    ) -> Self {
+    fn of(metadata: &CellExecutionMeta, kind: CompletionKind, source: CompletedSource) -> Self {
         Self {
             tree_committed_at_unix_ms: source.committed_at_unix_ms,
-            built_from_nothing: source.began_on_the_cell
-                && built_from_nothing(metadata, class, kind),
+            built_from_nothing: source.began_on_the_cell && built_from_nothing(metadata, kind),
             killed: matches!(metadata.stop, Some(CommandStop::OomKilled { .. })),
         }
     }
@@ -2122,20 +1839,9 @@ impl PeakSource {
 /// largest process is the largest its source holds: the executor says no
 /// retained cell had done this work class, the cell was not cloned from a
 /// sibling's build products, the compile ran to its end (the run succeeded,
-/// or its tests started), and, for a Rust compile, it ran enough build jobs
-/// to be the work rather than a fragment of it, the bar a clean run clears
-/// to release kills.
-///
-/// The job floor is a Rust compile's alone: cargo's incremental build can
-/// rebuild a crate or two on an otherwise cold cell and so measure a
-/// fragment. Other work (a formatter, a typecheck, a test runner, the
-/// frontend bundle) may never run eight processes past the census floor at
-/// all, and held to it could never lower a peak a since-fixed run once set.
-fn built_from_nothing(
-    metadata: &CellExecutionMeta,
-    class: CellCommandClass,
-    kind: CompletionKind,
-) -> bool {
+/// or its tests started), and it ran enough build jobs to be the work rather
+/// than a fragment of it, the bar a clean run clears to release kills.
+fn built_from_nothing(metadata: &CellExecutionMeta, kind: CompletionKind) -> bool {
     let unprepared = matches!(
         metadata.warmth,
         Some(ExecutionWarmth::Cold | ExecutionWarmth::RepositoryOnly)
@@ -2150,11 +1856,12 @@ fn built_from_nothing(
         })
     );
     let compiled_through = kind == CompletionKind::Succeeded || metadata.test_phase.is_some();
-    let whole_work = !class.compiles_rust()
-        || metadata
+    unprepared
+        && !cloned
+        && compiled_through
+        && metadata
             .build_job_processes
-            .is_some_and(|jobs| jobs.speaks_for_a_typical_job());
-    unprepared && !cloned && compiled_through && whole_work
+            .is_some_and(|jobs| jobs.speaks_for_a_typical_job())
 }
 
 /// One completion's largest process, as the supersession rule reads it.
@@ -2857,7 +2564,6 @@ pub(super) fn declared_rationale(
         fallback: Some(ReservationFallback::CallerDeclared),
         memory_kill: None,
         slot_price: None,
-        class_prior: None,
         unreadable_memory: Vec::new(),
     }
 }
@@ -2917,7 +2623,6 @@ fn profile_rationale(
         fallback,
         memory_kill: profile.and_then(|profile| profile.memory_kill),
         slot_price: None,
-        class_prior: None,
         unreadable_memory: Vec::new(),
     }
 }
@@ -3202,7 +2907,6 @@ impl CompletionKind {
 pub(super) async fn observe_completed(
     db: Arc<LocalDb>,
     identity: Option<&CommandResourceIdentity>,
-    class: CellCommandClass,
     context: &ProfileContext,
     metadata: &CellExecutionMeta,
     kind: CompletionKind,
@@ -3278,7 +2982,7 @@ pub(super) async fn observe_completed(
         // inflates its working set. It falls only when runs built from
         // nothing on newer source show the code shrank.
         metadata.peak_process.as_ref(),
-        PeakSource::of(metadata, class, kind, source),
+        PeakSource::of(metadata, kind, source),
     )
     .await;
 }
@@ -3998,7 +3702,6 @@ mod process_peak_tests {
         observe_completed(
             db.clone(),
             Some(&id),
-            CellCommandClass::CargoTest,
             &here,
             &completed(8 * GIB, 1),
             CompletionKind::Succeeded,
@@ -4401,73 +4104,6 @@ mod process_peak_tests {
         assert_eq!(killed_large.reservation.memory_bytes, 95 * GIB);
     }
 
-    /// A caller-stated reservation keeps its memory, source and test phase,
-    /// and is charged the largest process measured of the work: never a class
-    /// prior, and never lowered below a peak it stated.
-    #[test]
-    fn a_stated_reservation_is_charged_its_measured_process() {
-        let spark = context("bginf-sp1:bginf-sp1");
-        let stated = ResourceReservation {
-            memory_bytes: 4 * GIB,
-            source: ResourceReservationSource::Declared,
-            ..ResourceReservation::default()
-        };
-        let resolved = |basis, test_phase| ResolvedResourceProfile {
-            reservation: stated.clone(),
-            learned_estimate: None,
-            rationale: declared_rationale(&spark, stated.clone()),
-            duration: unmeasured_duration(
-                CellCommandClass::CargoTest,
-                &spark,
-                None,
-                ExecutionWarmth::default(),
-                DurationFallback::NoCommandIdentity,
-            ),
-            memory_fit: MemoryFit::Unknown,
-            process_evidence: ProcessEvidence {
-                demand: Some(ProcessDemand {
-                    peak_bytes: 23 * GIB,
-                    name: Some("rustc".into()),
-                    suite: None,
-                    measured_on: Some("refuge:refuge".into()),
-                    kills_here: None,
-                    basis,
-                }),
-                slot_tree: Some(SlotTree {
-                    jobs: 10,
-                    tree_bytes: 30 * GIB,
-                }),
-                test_phase,
-                ..ProcessEvidence::default()
-            },
-        };
-        let phase = TestPhaseEvidence {
-            peak_bytes: GIB,
-            bytes_per_concurrent_test: GIB / 8,
-        };
-        let mut measured = resolved(ProcessDemandBasis::ThisPlatform, Some(phase));
-        measured.stamp_measured_peak(Some(100 * GIB), 10);
-        assert_eq!(measured.reservation.memory_bytes, 4 * GIB);
-        assert_eq!(
-            measured.reservation.source,
-            ResourceReservationSource::Declared
-        );
-        assert_eq!(measured.reservation.test_phase, None);
-        assert_eq!(measured.rationale.slot_price, None);
-        // The slot tree measured here (30 GiB) is above the process with
-        // headroom, and is the figure.
-        assert_eq!(measured.reservation.memory_charge_bytes(), 30 * GIB);
-
-        let mut prior = resolved(ProcessDemandBasis::ClassPrior { platform: None }, None);
-        prior.stamp_measured_peak(Some(100 * GIB), 8);
-        assert_eq!(prior.reservation.measured_peak_bytes, None);
-
-        let mut higher = resolved(ProcessDemandBasis::ThisPlatform, None);
-        higher.reservation.measured_peak_bytes = Some(80 * GIB);
-        higher.stamp_measured_peak(Some(100 * GIB), 10);
-        assert_eq!(higher.reservation.measured_peak_bytes, Some(80 * GIB));
-    }
-
     /// A completion teaches its identity and its suite the largest single
     /// process, which only rises: a warm run after the cold compile does not
     /// lower it.
@@ -4504,7 +4140,6 @@ mod process_peak_tests {
             observe_completed(
                 db.clone(),
                 Some(&id),
-                CellCommandClass::CargoTest,
                 &fedora,
                 &meta,
                 CompletionKind::Succeeded,
@@ -4690,7 +4325,6 @@ mod process_peak_tests {
             observe_completed(
                 db.clone(),
                 Some(id),
-                CellCommandClass::CargoTest,
                 &spark,
                 &completed(peak, 2),
                 CompletionKind::Succeeded,
@@ -4807,7 +4441,6 @@ mod process_peak_tests {
         observe_completed(
             db.clone(),
             Some(&small),
-            CellCommandClass::CargoTest,
             &fedora,
             &completed(GIB, 2),
             CompletionKind::Succeeded,
@@ -4826,99 +4459,6 @@ mod process_peak_tests {
             .demand
             .map(|demand| demand.peak_bytes),
             Some(GIB)
-        );
-    }
-
-    /// cairn/8582: an unmeasured ad hoc compile proved narrow stands on what
-    /// narrow compiles measured, never on cairn-core's rustc once one has; a
-    /// compile not proved narrow keeps the heavy class; and a command that
-    /// measured itself ignores both.
-    #[tokio::test]
-    async fn an_unmeasured_narrow_compile_stands_on_narrow_compiles() {
-        let db = Arc::new(crate::storage::migrated_test_db("process-peak-narrow.db").await);
-        let fedora = context("fedora:fedora");
-        let class = CellCommandClass::CargoTest;
-        let heavy_suite = suite_key("cairn", None, class).unwrap();
-        let narrow_suite = narrow_class_suite_key("cairn", class);
-        assert_eq!(narrow_suite, "cairn/class:cargoTest:narrow");
-        let observe = |suite: String, peak: u64| {
-            let (db, fedora) = (db.clone(), fedora.clone());
-            async move {
-                observe_suite(
-                    db,
-                    Some(&suite),
-                    class,
-                    &fedora,
-                    &completed(peak, 1),
-                    CompletionKind::Succeeded,
-                    MachineAdmission::default(),
-                    CompletedSource::default(),
-                )
-                .await;
-            }
-        };
-        let resolve = |command: &str, suite: String| {
-            let (db, fedora) = (db.clone(), fedora.clone());
-            let identity = ad_hoc_identity("cairn", command, class).unwrap();
-            async move {
-                let demand =
-                    resolve_process_demand(db, Some(&identity), Some(&suite), class, &fedora)
-                        .await
-                        .demand
-                        .expect("a compile is priced on something");
-                (demand.peak_bytes, demand.suite, demand.basis)
-            }
-        };
-        let prior = ProcessDemandBasis::ClassPrior { platform: None };
-        observe(heavy_suite.clone(), 30 * GIB).await;
-
-        // No narrow compile has measured anything: the heavy prior stands.
-        assert_eq!(
-            resolve("cargo test -p cairn-common", narrow_suite.clone()).await,
-            (30 * GIB, Some("class:cargoTest".into()), prior.clone())
-        );
-
-        // The configured check's narrow half measured: that is the prior.
-        observe("cairn/rust-tests:narrow".into(), 5 * GIB).await;
-        assert_eq!(
-            resolve(
-                "bun run test:rust -p cairn-config --test x",
-                narrow_suite.clone()
-            )
-            .await,
-            (5 * GIB, Some("rust-tests:narrow".into()), prior.clone())
-        );
-        // Not proved narrow: cairn-core's figure.
-        assert_eq!(
-            resolve("cargo test -p cairn-core", heavy_suite.clone())
-                .await
-                .0,
-            30 * GIB
-        );
-
-        // A larger narrow compile raises the narrow prior, never past it.
-        observe(narrow_suite.clone(), 6 * GIB).await;
-        assert_eq!(
-            resolve("cargo test -p cairn-common", narrow_suite.clone())
-                .await
-                .0,
-            6 * GIB
-        );
-
-        // Measured once, the command speaks for itself.
-        observe_completed(
-            db.clone(),
-            Some(&ad_hoc_identity("cairn", "cargo test -p cairn-common", class).unwrap()),
-            CellCommandClass::CargoTest,
-            &fedora,
-            &completed(GIB, 2),
-            CompletionKind::Succeeded,
-            CompletedSource::default(),
-        )
-        .await;
-        assert_eq!(
-            resolve("cargo test -p cairn-common", narrow_suite).await,
-            (GIB, None, ProcessDemandBasis::ThisPlatform)
         );
     }
 
@@ -5004,7 +4544,6 @@ mod process_peak_tests {
                 observe_completed(
                     db,
                     Some(&identity),
-                    CellCommandClass::CargoTest,
                     &fedora,
                     &completed(peak, 2),
                     CompletionKind::Succeeded,
@@ -5072,7 +4611,6 @@ mod process_peak_tests {
         observe_completed(
             db.clone(),
             Some(&small),
-            CellCommandClass::CargoTest,
             &fedora,
             &completed(2 * GIB / 5, 2),
             CompletionKind::Succeeded,
@@ -5501,7 +5039,6 @@ mod process_peak_tests {
             observe_completed(
                 db.clone(),
                 Some(&id),
-                CellCommandClass::CargoTest,
                 &host,
                 &unnamed,
                 CompletionKind::Succeeded,
@@ -5556,22 +5093,11 @@ mod process_peak_tests {
         meta: &CellExecutionMeta,
         source: CompletedSource,
     ) {
-        learn_as(db, machine, id, CellCommandClass::CargoTest, meta, source).await;
-    }
-
-    async fn learn_as(
-        db: &Arc<LocalDb>,
-        machine: &ProfileContext,
-        id: &CommandResourceIdentity,
-        class: CellCommandClass,
-        meta: &CellExecutionMeta,
-        source: CompletedSource,
-    ) {
-        let suite = suite_key("cairn", Some(id), class);
+        let suite = suite_key("cairn", Some(id), CellCommandClass::CargoTest);
         observe_suite(
             db.clone(),
             suite.as_deref(),
-            class,
+            CellCommandClass::CargoTest,
             machine,
             meta,
             CompletionKind::Succeeded,
@@ -5582,7 +5108,6 @@ mod process_peak_tests {
         observe_completed(
             db.clone(),
             Some(id),
-            class,
             machine,
             meta,
             CompletionKind::Succeeded,
@@ -5669,11 +5194,8 @@ mod process_peak_tests {
     fn only_a_whole_compile_on_a_fresh_cell_is_built_from_nothing() {
         use cairn_common::executor_protocol::CellOrigin;
         let cold = from_nothing(4 * GIB, 1);
-        let built_as = |class, meta: &CellExecutionMeta, kind, source| {
-            PeakSource::of(meta, class, kind, source).built_from_nothing
-        };
         let built = |meta: &CellExecutionMeta, kind, source| {
-            built_as(CellCommandClass::CargoTest, meta, kind, source)
+            PeakSource::of(meta, kind, source).built_from_nothing
         };
         assert!(built(&cold, CompletionKind::Succeeded, dated(1)));
         assert!(
@@ -5736,126 +5258,9 @@ mod process_peak_tests {
                 largest_bytes: GIB,
                 typical_bytes: GIB,
             }),
-            ..cold.clone()
-        };
-        assert!(!built(&fragment, CompletionKind::Succeeded, dated(1)));
-
-        // Only a Rust compile is held to the job floor: an incremental cargo
-        // build can measure a fragment of an otherwise cold cell, where a
-        // formatter or the frontend bundle may never run eight job processes.
-        let censusless = CellExecutionMeta {
-            build_job_processes: None,
             ..cold
         };
-        for class in [
-            CellCommandClass::CargoCheck,
-            CellCommandClass::CargoTest,
-            CellCommandClass::CargoClippy,
-            CellCommandClass::ReleaseBuild,
-        ] {
-            for meta in [&fragment, &censusless] {
-                assert!(
-                    !built_as(class, meta, CompletionKind::Succeeded, dated(1)),
-                    "{class:?} is held to the job floor"
-                );
-            }
-        }
-        for class in [
-            CellCommandClass::Other,
-            CellCommandClass::Build,
-            CellCommandClass::Typecheck,
-            CellCommandClass::Vitest,
-        ] {
-            for meta in [&fragment, &censusless] {
-                assert!(
-                    built_as(class, meta, CompletionKind::Succeeded, dated(1)),
-                    "{class:?} is not held to the job floor"
-                );
-            }
-            assert!(
-                !built_as(class, &warm, CompletionKind::Succeeded, dated(1)),
-                "{class:?} must still be cold"
-            );
-            assert!(
-                !built_as(class, &cloned, CompletionKind::Succeeded, dated(1)),
-                "{class:?} must still be uncloned"
-            );
-            assert!(
-                !built_as(class, &censusless, CompletionKind::Failed, dated(1)),
-                "{class:?} must still run to its end"
-            );
-        }
-    }
-
-    /// cairn/8620: rust-fmt's `rustfmt --check` once peaked near 20 GiB on a
-    /// quadratic diff, and its fixed run peaks near 105 MiB, a single process
-    /// below the census floor. Work that is not a Rust compile supersedes its
-    /// peak after the streak of cold runs on newer source, in the suite's
-    /// rows and the identity's alike; a Rust compile that measured only a
-    /// fragment of its job processes still cannot.
-    #[tokio::test]
-    async fn only_a_rust_compile_is_held_to_the_job_floor_to_lower_a_peak() {
-        let db = Arc::new(crate::storage::migrated_test_db("process-peak-class-floor.db").await);
-        let fedora = context("fedora:fedora");
-        let fixed = 105 << 20;
-        let cold = |peak, census, at| CellExecutionMeta {
-            warmth: Some(ExecutionWarmth::Cold),
-            build_job_processes: census,
-            ..completed(peak, at)
-        };
-        let fragment = Some(BuildJobProcesses {
-            processes: BuildJobProcesses::TYPICAL_FROM_PROCESSES - 1,
-            largest_bytes: fixed.max(BuildJobProcesses::FLOOR_BYTES),
-            typical_bytes: BuildJobProcesses::FLOOR_BYTES,
-        });
-        for (class, check, census, settles_at) in [
-            (CellCommandClass::Other, "rust-fmt", None, fixed),
-            (
-                CellCommandClass::CargoTest,
-                "rust-tests",
-                fragment,
-                20 * GIB,
-            ),
-        ] {
-            let id = CommandResourceIdentity {
-                version: 1,
-                key: format!("{check}-floor"),
-                suite: Some(check.into()),
-            };
-            let source = |at| dated(DAY_MS + at);
-            learn_as(
-                &db,
-                &fedora,
-                &id,
-                class,
-                &cold(20 * GIB, census, 1),
-                source(0),
-            )
-            .await;
-            for at in 2..2 + u64::from(PEAK_SUPERSEDED_AFTER) {
-                learn_as(
-                    &db,
-                    &fedora,
-                    &id,
-                    class,
-                    &cold(fixed, census, at),
-                    source(at),
-                )
-                .await;
-            }
-            let suite = suite_key("cairn", Some(&id), class);
-            for (rows, identity, suite) in [
-                ("identity", Some(&id), None),
-                ("suite", None, suite.as_deref()),
-            ] {
-                let judged = resolve_process_demand(db.clone(), identity, suite, class, &fedora)
-                    .await
-                    .demand
-                    .unwrap()
-                    .peak_bytes;
-                assert_eq!(judged, settles_at, "{check}'s {rows} rows");
-            }
-        }
+        assert!(!built(&fragment, CompletionKind::Succeeded, dated(1)));
     }
 
     /// cairn/6262's acceptance: a suite whose largest process fell is offered
@@ -6038,7 +5443,6 @@ mod process_peak_tests {
         observe_completed(
             db.clone(),
             Some(id),
-            CellCommandClass::CargoTest,
             machine,
             &meta,
             CompletionKind::Failed,
@@ -6204,64 +5608,6 @@ mod process_peak_tests {
 }
 
 #[cfg(test)]
-mod memory_class_tests {
-    use super::*;
-
-    fn heavy() -> CommandResourceIdentity {
-        CommandResourceIdentity {
-            version: 1,
-            key: "abc123".into(),
-            suite: Some("rust-tests".into()),
-        }
-    }
-
-    #[test]
-    fn a_run_teaches_the_class_its_runner_declared_not_the_one_it_was_placed_by() {
-        let narrow = narrow_identity(&heavy());
-        assert_eq!(narrow.key, "abc123:narrow");
-        assert_eq!(narrow.suite.as_deref(), Some("rust-tests:narrow"));
-        assert_eq!(narrow_identity(&narrow), narrow, "marking is idempotent");
-        assert_eq!(heavy_identity(&narrow), heavy());
-
-        for placed in [heavy(), narrow.clone()] {
-            assert_eq!(
-                learning_identity(&placed, Some(MemoryClass::Narrow)),
-                narrow
-            );
-            // A narrow-placed run that widened, and a run that declares
-            // nothing, teach the heavy profile.
-            assert_eq!(
-                learning_identity(&placed, Some(MemoryClass::Heavy)),
-                heavy()
-            );
-            assert_eq!(learning_identity(&placed, None), heavy());
-        }
-
-        // An agent's ad-hoc command has no suite and is never remapped.
-        let ad_hoc = CommandResourceIdentity {
-            suite: None,
-            ..heavy()
-        };
-        assert_eq!(
-            learning_identity(&ad_hoc, Some(MemoryClass::Narrow)),
-            ad_hoc
-        );
-
-        let output = "CAIRN_CHECK_RESULT_JSON={\"schemaVersion\":1,\"memoryClass\":\"narrow\"}";
-        assert_eq!(
-            learned_as(
-                "p",
-                Some(&heavy()),
-                Some("p/rust-tests"),
-                CellCommandClass::CargoTest,
-                output
-            ),
-            (Some(narrow), Some("p/rust-tests:narrow".to_string()))
-        );
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use cairn_common::executor_protocol::ExecutionMeasurementQuality;
@@ -6295,9 +5641,7 @@ mod tests {
             machine_services: Vec::new(),
             credential_floor_service_residents: false,
             resident_output_end: false,
-            terminal_command_hold: false,
             service_bounds: None,
-            fence_unavailable: None,
         }
     }
 
@@ -6874,7 +6218,6 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
-            CellCommandClass::CargoTest,
             &context,
             &metadata,
             CompletionKind::Succeeded,
@@ -6884,7 +6227,6 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
-            CellCommandClass::CargoTest,
             &context,
             &metadata,
             CompletionKind::Succeeded,
@@ -7365,7 +6707,6 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
-            CellCommandClass::CargoTest,
             &context,
             &killed,
             CompletionKind::Failed,
@@ -7598,7 +6939,6 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
-                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(ExecutionWarmth::Cold), finished, 300_000),
                 CompletionKind::Succeeded,
@@ -7608,7 +6948,6 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
-                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(ExecutionWarmth::PreparedWarmSlot), finished, 20_000),
                 CompletionKind::Succeeded,
@@ -7663,7 +7002,6 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
-                CellCommandClass::CargoTest,
                 &here,
                 &completion(Some(ExecutionWarmth::Cold), finished, 50_000),
                 CompletionKind::Succeeded,
@@ -7734,7 +7072,6 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
-                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(ExecutionWarmth::Cold), finished, 60_000),
                 CompletionKind::Succeeded,
@@ -7745,7 +7082,6 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
-            CellCommandClass::CargoTest,
             &context,
             &completion(Some(ExecutionWarmth::Cold), 3, 2_400_000),
             CompletionKind::Succeeded,
@@ -7765,7 +7101,6 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
-                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(ExecutionWarmth::Cold), finished, 55_000),
                 CompletionKind::Succeeded,
@@ -7838,7 +7173,6 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
-                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(ExecutionWarmth::Cold), finished, 1_000),
                 CompletionKind::Succeeded,
@@ -7865,7 +7199,6 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
-            CellCommandClass::CargoTest,
             &context,
             &completion(
                 Some(ExecutionWarmth::Cold),
@@ -7917,7 +7250,6 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
-                CellCommandClass::CargoTest,
                 &context,
                 &completion(None, finished, 42_000),
                 CompletionKind::Succeeded,
@@ -8080,7 +7412,6 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
-                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(warmth), finished, 400_000),
                 CompletionKind::Succeeded,
@@ -8099,7 +7430,6 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
-                CellCommandClass::CargoTest,
                 &context,
                 &failed,
                 CompletionKind::Failed,
@@ -8153,7 +7483,6 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
-                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(warmth), finished, 400_000),
                 CompletionKind::Succeeded,
@@ -8187,7 +7516,6 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
-                CellCommandClass::CargoTest,
                 &context,
                 &no_op,
                 CompletionKind::SelectedNothing,
@@ -8212,7 +7540,6 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
-                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(warmth), finished, 400_000),
                 CompletionKind::Succeeded,
@@ -8225,7 +7552,6 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
-            CellCommandClass::CargoTest,
             &context,
             &under_load,
             CompletionKind::Failed,
@@ -8245,7 +7571,6 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
-            CellCommandClass::CargoTest,
             &context,
             &loaded(completion(Some(warmth), 5, 800_000)),
             CompletionKind::Succeeded,
@@ -8295,7 +7620,6 @@ mod tests {
                 observe_completed(
                     db.clone(),
                     Some(&identity),
-                    CellCommandClass::CargoTest,
                     context,
                     &under_stall(completion(Some(warmth), finished, 10_000), 0, stall),
                     CompletionKind::Succeeded,
@@ -8345,7 +7669,6 @@ mod tests {
         observe_completed(
             db.clone(),
             Some(&identity),
-            CellCommandClass::CargoTest,
             &measuring,
             &under_stall(completion(Some(warmth), 4, 20_000), 2, Some(230)),
             CompletionKind::Succeeded,
@@ -8381,7 +7704,6 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
-                CellCommandClass::CargoTest,
                 &context,
                 &meta,
                 CompletionKind::Succeeded,
@@ -8438,7 +7760,6 @@ mod tests {
             observe_completed(
                 db.clone(),
                 Some(&identity),
-                CellCommandClass::CargoTest,
                 &context,
                 &completion(Some(warmth), finished, 30_000),
                 CompletionKind::Succeeded,

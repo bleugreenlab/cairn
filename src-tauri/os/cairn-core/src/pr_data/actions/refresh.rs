@@ -11,8 +11,8 @@ use crate::pr_data::helpers::{
     compute_checks_status, fetch_checks_via_api, fetch_pr_via_api, local_pr_files, ParsedPrDetails,
 };
 use crate::pr_data::publication::{
-    classify_heads, probe_unbound_publication, publication_summary, short_commit, DiscoveredPr,
-    HeadComparison, HeadDivergence, Publication, UNVERIFIED_VERDICT_NOTE,
+    classify_heads, probe_unbound_publication, publication_summary, DiscoveredPr, HeadComparison,
+    Publication, UNVERIFIED_VERDICT_NOTE,
 };
 use crate::security::broker::github::installation_authority;
 use crate::storage::{DbError, LocalDb, RowExt};
@@ -71,112 +71,6 @@ fn published_mergeable(
         _ if conflicts.tip_conflicted() => MergeableState::Conflicting,
         _ => github,
     }
-}
-
-/// The store pair a refresh probes for an open pull request, or why it has none.
-#[derive(Debug, PartialEq, Eq)]
-enum ProbePair {
-    /// The pull request holds the branch head, so a probe of it against the
-    /// store's base is a verdict on the change under review.
-    PullRequest { source: String, base: String },
-    /// The pull request lags or departs from the branch. The branch head is
-    /// probed for its own history only; the divergence decides mergeability.
-    Branch { head: String, base: String },
-    /// No exact pair can be named, and which side is missing.
-    Unreadable(String),
-}
-
-fn probe_pair(
-    heads: &HeadComparison,
-    store_base: Option<String>,
-    source_branch: &str,
-    target_branch: &str,
-) -> ProbePair {
-    match (heads, store_base) {
-        (HeadComparison::Equal(source), Some(base)) => ProbePair::PullRequest {
-            source: source.clone(),
-            base,
-        },
-        (HeadComparison::Divergent(divergence), Some(base)) => ProbePair::Branch {
-            head: divergence.branch_head.clone(),
-            base,
-        },
-        (HeadComparison::Unknown, _) => ProbePair::Unreadable(format!(
-            "source and base pair not readable: GitHub reported no head for this pull \
-             request, or the branch store could not read `{source_branch}`"
-        )),
-        (_, None) => ProbePair::Unreadable(format!(
-            "source and base pair not readable: the branch store holds no readable \
-             `{target_branch}` bookmark to probe against"
-        )),
-    }
-}
-
-/// The mergeability and conflict state an exact-pair probe publishes.
-///
-/// GitHub's `base.sha` is the base GitHub last synchronized the pull request
-/// against, and it moves only when the pull request does. Once anything else
-/// lands on the target it lags the store's base for every open pull request, so
-/// requiring the two to agree before probing left every such pull request
-/// UNKNOWN until its branch was pushed again. The probe reads the base a merge
-/// would actually meet, so a conclusive probe is the answer whichever base
-/// GitHub last saw. GitHub's bit stands in for an inconclusive probe only when
-/// it judged that same base; inconclusive evidence never gates Merge on its own.
-fn settle_exact_pair(
-    provider: MergeableState,
-    provider_base: Option<&str>,
-    base: &str,
-    target_branch: &str,
-    probe: &super::conflict_probe::CachedProbe,
-) -> (MergeableState, SourceConflicts) {
-    use super::conflict_probe::ProbeOutcome;
-    let conflicts = probe.source_conflicts();
-    if probe.outcome == ProbeOutcome::Conflicting {
-        return (MergeableState::Conflicting, conflicts);
-    }
-    if provider_base == Some(base) {
-        return (provider, conflicts);
-    }
-    match probe.outcome {
-        ProbeOutcome::Clean => (MergeableState::Mergeable, conflicts),
-        // A native store failure already names its own cause.
-        _ if conflicts.unknown().is_some() => (provider, conflicts),
-        _ => (
-            provider,
-            SourceConflicts::Unknown(provider_base_reason(
-                provider_base,
-                base,
-                target_branch,
-                probe.detail.as_deref(),
-            )),
-        ),
-    }
-}
-
-fn provider_base_reason(
-    provider_base: Option<&str>,
-    base: &str,
-    target_branch: &str,
-    detail: Option<&str>,
-) -> String {
-    let judged = match provider_base {
-        Some(sha) => format!("judged this pull request against {}", short_commit(sha)),
-        None => "reported no base for this pull request".to_string(),
-    };
-    format!(
-        "provider base unknown: GitHub {judged}, not `{target_branch}` at {}, and the store's \
-         own probe of that pair did not conclude ({})",
-        short_commit(base),
-        detail.unwrap_or("no detail was recorded"),
-    )
-}
-
-fn heads_differ_reason(divergence: &HeadDivergence, source_branch: &str) -> String {
-    format!(
-        "provider heads differ: the pull request holds {}, while `{source_branch}` holds {}",
-        short_commit(&divergence.pr_head),
-        short_commit(&divergence.branch_head),
-    )
 }
 
 /// The persisted PR projection a refresh can move.
@@ -945,19 +839,6 @@ impl PrSnapshot {
     fn is_expired(&self, now: i64) -> bool {
         self.expires_at.is_some_and(|expires_at| now >= expires_at)
     }
-
-    /// Why this snapshot publishes UNKNOWN mergeability, when Cairn knows: the
-    /// pull request holds a different head than the branch, or the store could
-    /// not judge the pair. `None` when GitHub itself has not computed its answer.
-    pub(crate) fn mergeability_unknown_reason(&self) -> Option<String> {
-        if self.cache.mergeable != MergeableState::Unknown {
-            return None;
-        }
-        if let (Some(divergence), Some((source, _))) = (self.heads.divergence(), &self.branches) {
-            return Some(heads_differ_reason(divergence, source));
-        }
-        self.conflict.unknown().map(str::to_string)
-    }
 }
 
 /// The one place a PR projection is produced.
@@ -1026,16 +907,7 @@ pub async fn pr_snapshot_for_job(
                     _ => None,
                 };
                 if let Some(resolution) = resolution {
-                    // A read never waits out another resolution's settlement
-                    // of the same issue; that resolution finishes the job.
-                    if let Err(error) = resolve_recorded_pr_node(
-                        orch,
-                        job_id,
-                        resolution,
-                        super::resolution::HoldWait::IfFree,
-                    )
-                    .await
-                    {
+                    if let Err(error) = resolve_recorded_pr_node(orch, job_id, resolution).await {
                         log::warn!("Recorded PR settlement pending for {job_id}: {error}");
                     }
                 }
@@ -1140,76 +1012,61 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     let (heads, conflict) = match branches.as_ref() {
         Some((source_branch, target_branch)) if matches!(pr_details.state, PrState::Open) => {
             let heads = compare_heads(&view, source_branch, &pr_details.head_sha);
-            let pair = probe_pair(
-                &heads,
-                view.bookmark_commit(target_branch),
-                source_branch,
-                target_branch,
-            );
-            let conflict = match pair {
-                ProbePair::PullRequest { source, base } => {
+            let conflict = match (&heads, view.bookmark_commit(target_branch)) {
+                (HeadComparison::Equal(source), Some(base))
+                    if pr_details.base_sha.as_deref() == Some(base.as_str()) => {
                     match super::conflict_probe::cached_probe(
                         &db,
                         &mr_context.project_id,
                         source_branch,
-                        &source,
+                        source,
                         &base,
                         &view,
                     )
                     .await
                     {
                         Ok(probe) => {
-                            // GitHub's own conflict report is evidence about this
-                            // pair only when GitHub judged the same base.
-                            let provider_conflicting = pr_details.base_sha.as_deref()
-                                == Some(base.as_str())
-                                && pr_details.mergeable == MergeableState::Conflicting;
-                            let (mergeable, conflicts) = settle_exact_pair(
-                                pr_details.mergeable.clone(),
-                                pr_details.base_sha.as_deref(),
-                                &base,
-                                target_branch,
-                                &probe,
-                            );
-                            pr_details.mergeable = mergeable;
                             conflict_observation = Some(ConflictObservation {
                                 project_id: mr_context.project_id.clone(),
                                 repo_path: repo_path.clone(),
                                 branch: source_branch.clone(),
                                 target: target_branch.clone(),
-                                source,
-                                base,
-                                probe,
-                                provider_conflicting,
+                                source: source.clone(),
+                                base: base.clone(),
+                                probe: probe.clone(),
+                                provider_conflicting: pr_details.mergeable
+                                    == MergeableState::Conflicting,
                                 ticket: observation_ticket.unwrap_or(0),
                                 verified: tokio::sync::OnceCell::new(),
                                 #[cfg(test)]
                                 verification_runs: std::sync::atomic::AtomicUsize::new(0),
                             });
-                            conflicts
+                            // Inconclusive prospective evidence cannot gate Merge.
+                            // Native unreadability is still downgraded below.
+                            if probe.outcome == super::conflict_probe::ProbeOutcome::Conflicting {
+                                pr_details.mergeable = MergeableState::Conflicting;
+                            }
+                            probe.source_conflicts()
                         }
                         Err(error) => SourceConflicts::Unknown(error),
                     }
                 }
-                ProbePair::Branch { head, base } => {
+                (HeadComparison::Divergent(divergence), Some(base)) => {
                     // This report describes the local branch, not the stale PR.
                     // Preserve its native-history detail without settling any
                     // observation about a pull request with different subjects.
                     match super::conflict_probe::cached_probe(
-                        &db,
-                        &mr_context.project_id,
-                        source_branch,
-                        &head,
-                        &base,
-                        &view,
-                    )
-                    .await
-                    {
+                        &db, &mr_context.project_id, source_branch,
+                        &divergence.branch_head, &base, &view,
+                    ).await {
                         Ok(probe) => probe.source_conflicts(),
                         Err(error) => SourceConflicts::Unknown(error),
                     }
                 }
-                ProbePair::Unreadable(reason) => SourceConflicts::Unknown(reason),
+                _ => SourceConflicts::Unknown(
+                    "The exact source and base pair is not readable, the provider base is unknown, or the provider heads differ."
+                        .into(),
+                ),
             };
             (heads, conflict)
         }
@@ -2316,7 +2173,6 @@ mod tests {
             config,
             crate::resource_support::testing::port(),
         )
-        .fixture_compute_budgets()
         .jj_binary_path(jj_binary)
         .build();
         assert_eq!(
@@ -2534,12 +2390,6 @@ mod tests {
             refresh_pr_for_job(&orch, "job-u").await.unwrap().mergeable,
             MergeableState::Unknown
         );
-        let reason = pr_snapshot_for_job(&orch, "job-u", None)
-            .await
-            .unwrap()
-            .mergeability_unknown_reason()
-            .unwrap();
-        assert!(reason.starts_with("provider heads differ:"), "{reason}");
         assert_eq!(
             orch.db
                 .local
@@ -2560,86 +2410,8 @@ mod tests {
         );
     }
 
-    /// Advance the store's `main` by one empty commit, the shape every open pull
-    /// request meets when another one lands: GitHub's `base.sha` still names the
-    /// old tip, because it moves only when the pull request itself does.
-    fn advance_store_main(orch: &Orchestrator, store: &std::path::Path) -> String {
-        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        jj.run(
-            store,
-            &[
-                "new",
-                "main",
-                "-m",
-                "landed elsewhere",
-                "--ignore-working-copy",
-            ],
-            "advance main",
-        )
-        .unwrap();
-        jj.run(
-            store,
-            &[
-                "bookmark",
-                "set",
-                "main",
-                "-r",
-                "@",
-                "--ignore-working-copy",
-            ],
-            "advance main bookmark",
-        )
-        .unwrap();
-        crate::jj::bookmark_commit_checked(&jj.pin_settled_read(store).unwrap(), store, "main")
-            .unwrap()
-            .unwrap()
-    }
-
-    /// The condition behind the stuck cards: GitHub reports the pull request
-    /// MERGEABLE against a base the store's `main` has moved past. The refresh
-    /// must still probe the exact pair the merge would meet and publish its real
-    /// answer, clean or conflicting, rather than UNKNOWN.
-    async fn refresh_with_lagging_provider_base(overlap: bool) -> MergeableState {
-        let (_repo, orch, store, source, provider_base) =
-            conflict_refresh_fixture_with_provider_state(true, false, overlap, false, false).await;
-        let base = advance_store_main(&orch, &store);
-        assert_ne!(base, provider_base);
-        let mergeable = refresh_pr_for_job(&orch, "job-u").await.unwrap().mergeable;
-        let probed = orch
-            .db
-            .local
-            .query_opt_text(
-                "SELECT base_head FROM pr_conflict_probes WHERE source_head=?1",
-                params![source],
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            probed,
-            Some(base),
-            "the store's own base is the pair probed"
-        );
-        mergeable
-    }
-
     #[tokio::test]
-    async fn a_lagging_provider_base_publishes_the_store_probes_clean_answer() {
-        assert_eq!(
-            refresh_with_lagging_provider_base(false).await,
-            MergeableState::Mergeable
-        );
-    }
-
-    #[tokio::test]
-    async fn a_lagging_provider_base_publishes_the_store_probes_conflict() {
-        assert_eq!(
-            refresh_with_lagging_provider_base(true).await,
-            MergeableState::Conflicting
-        );
-    }
-
-    #[tokio::test]
-    async fn a_provider_conflict_against_another_base_is_not_observed() {
+    async fn provider_refresh_divergent_base_does_not_observe_a_conflict() {
         let (_repo, orch, store, source, _) = conflict_refresh_fixture(true, false, true).await;
         let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         jj.run(
@@ -2656,11 +2428,9 @@ mod tests {
             "move store base away from provider",
         )
         .unwrap();
-        // GitHub's "dirty" judged a base the store no longer holds; the store's
-        // probe of the pair a merge would meet is clean, and that is the answer.
         assert_eq!(
             refresh_pr_for_job(&orch, "job-u").await.unwrap().mergeable,
-            MergeableState::Mergeable
+            MergeableState::Unknown
         );
         assert_eq!(
             orch.db
@@ -2668,8 +2438,7 @@ mod tests {
                 .query_opt_i64("SELECT count(*) FROM branch_conflict_episodes", ())
                 .await
                 .unwrap(),
-            Some(0),
-            "a provider conflict about another base is not evidence about this pair"
+            Some(0)
         );
         assert_eq!(
             orch.db
@@ -2677,7 +2446,7 @@ mod tests {
                 .query_opt_i64("SELECT count(*) FROM pr_conflict_probes", ())
                 .await
                 .unwrap(),
-            Some(1)
+            Some(0)
         );
     }
 
@@ -3658,111 +3427,6 @@ mod tests {
         assert_eq!(
             published_mergeable(MergeableState::Mergeable, false, &unknown),
             MergeableState::Unknown
-        );
-    }
-
-    /// Each way a refresh can fail to judge a pair says which one it is.
-    #[test]
-    fn each_unjudged_pair_names_its_own_cause() {
-        use super::super::conflict_probe::{CachedProbe, ProbeOutcome};
-        let (src, tgt) = ("agent/x", "main");
-        // (a) The store cannot name the source or the base.
-        let ProbePair::Unreadable(no_source) =
-            probe_pair(&HeadComparison::Unknown, Some("b".into()), src, tgt)
-        else {
-            panic!("an unknown head has no pair")
-        };
-        assert!(
-            no_source.starts_with("source and base pair not readable:"),
-            "{no_source}"
-        );
-        assert!(no_source.contains("`agent/x`"), "{no_source}");
-        let ProbePair::Unreadable(no_base) =
-            probe_pair(&HeadComparison::Equal("s".into()), None, src, tgt)
-        else {
-            panic!("a missing base has no pair")
-        };
-        assert!(
-            no_base.starts_with("source and base pair not readable:"),
-            "{no_base}"
-        );
-        assert!(no_base.contains("`main` bookmark"), "{no_base}");
-        // An agreed head is probed against the store's base, whatever GitHub's base.
-        assert_eq!(
-            probe_pair(
-                &HeadComparison::Equal("s".into()),
-                Some("b".into()),
-                src,
-                tgt
-            ),
-            ProbePair::PullRequest {
-                source: "s".into(),
-                base: "b".into()
-            }
-        );
-
-        // (b) GitHub judged another base and the store's probe did not conclude.
-        let inconclusive = CachedProbe::unknown("merge-tree timed out".into());
-        for provider_base in [Some("0123456789abcdef"), None] {
-            let (mergeable, conflicts) = settle_exact_pair(
-                MergeableState::Mergeable,
-                provider_base,
-                "fedcba9876543210",
-                tgt,
-                &inconclusive,
-            );
-            let reason = conflicts.unknown().unwrap();
-            assert!(reason.starts_with("provider base unknown:"), "{reason}");
-            assert!(reason.contains("merge-tree timed out"), "{reason}");
-            assert_eq!(
-                published_mergeable(mergeable, false, &conflicts),
-                MergeableState::Unknown,
-                "GitHub's bit about another base is not a verdict on this pair"
-            );
-        }
-        // The same inconclusive probe with GitHub on the same base keeps its bit.
-        let (mergeable, conflicts) = settle_exact_pair(
-            MergeableState::Mergeable,
-            Some("b"),
-            "b",
-            tgt,
-            &inconclusive,
-        );
-        assert!(conflicts.unknown().is_none());
-        assert_eq!(mergeable, MergeableState::Mergeable);
-        // A conclusive probe is the answer whichever base GitHub last saw.
-        let mut clean = CachedProbe::unknown(String::new());
-        clean.outcome = ProbeOutcome::Clean;
-        assert_eq!(
-            settle_exact_pair(MergeableState::Conflicting, Some("old"), "b", tgt, &clean).0,
-            MergeableState::Mergeable
-        );
-        let mut conflicting = CachedProbe::unknown(String::new());
-        conflicting.outcome = ProbeOutcome::Conflicting;
-        assert_eq!(
-            settle_exact_pair(
-                MergeableState::Mergeable,
-                Some("old"),
-                "b",
-                tgt,
-                &conflicting
-            )
-            .0,
-            MergeableState::Conflicting
-        );
-
-        // (c) The pull request holds another head than the branch.
-        let reason = heads_differ_reason(
-            &HeadDivergence {
-                pr_head: "aaaaaaaaaaaaaaaa".into(),
-                branch_head: "bbbbbbbbbbbbbbbb".into(),
-                pr_is_behind: true,
-            },
-            src,
-        );
-        assert_eq!(
-            reason,
-            "provider heads differ: the pull request holds aaaaaaaaaaaa, while `agent/x` holds bbbbbbbbbbbb"
         );
     }
 

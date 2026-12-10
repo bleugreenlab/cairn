@@ -28,10 +28,8 @@ members = [
   "os/cairn-procmem",
   "os/cairn-resources",
   "os/cairn-sandbox",
-  "os/cairn-secret-store",
   "os/cairn-session",
   "os/cairn-speech-wire",
-  "os/cairn-storage",
   "os/cairn-symbols",
   "os/cairn-tls",
   "os/cairn-tokenize",
@@ -41,7 +39,6 @@ members = [
   "os/cairn-vcs",
   "os/cairn-web",
   "os/cairn-workflow",
-  "os/cairn-workspace-hack",
 ]
 resolver = "2"
 

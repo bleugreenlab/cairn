@@ -11,33 +11,6 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
-/// The `success` key (or a spelling with only its meaning) of an issue
-/// create or patch, parsed; `None` when the payload names none.
-fn parse_success(
-    index: usize,
-    item: &ChangeItem,
-    payload: &serde_json::Value,
-) -> ResourceMutationResult<
-    Option<
-        cairn_core::issues::criteria::payload::Parsed<
-            Vec<cairn_core::issues::criteria::CriterionEdit>,
-        >,
-    >,
-> {
-    let Some(map) = payload.as_object() else {
-        return Ok(None);
-    };
-    cairn_core::issues::criteria::payload::take_success(map)
-        .map_err(|error| build_failure(index, item, error))
-}
-
-fn with_criteria_adjustments(summary: String, adjusted: &[String]) -> String {
-    if adjusted.is_empty() {
-        return summary;
-    }
-    format!("{summary}\nAdjusted: {}", adjusted.join("; "))
-}
-
 pub(super) async fn dispatch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -50,7 +23,6 @@ pub(super) async fn dispatch(
     let summary = match (resource, item.mode) {
         (CairnResource::ProjectIssues { project }, ChangeMode::Append) => {
             let payload = append_payload(index, item)?;
-            let endorse = parse_endorse(index, item, payload)?;
             let title = payload_trimmed_non_empty_str(payload, "title", &[]).ok_or_else(|| {
                 build_failure(
                     index,
@@ -91,21 +63,7 @@ pub(super) async fn dispatch(
             };
             let mut execution = parse_create_execution_spec(index, item, payload)?;
             let labels = parse_string_array_field(index, item, payload, "labels", &[])?;
-            let success = parse_success(index, item, payload)?;
-            if let Some(success) = &success {
-                cairn_core::issues::criteria::precheck_create(orch, project, &success.value)
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?;
-            }
-            let mut adjustments = Vec::new();
             if let Some(spec) = execution.as_mut() {
-                adjustments =
-                    cairn_core::internal::execution::gates::authoring::adjust_report_resolutions(
-                        orch,
-                        &mut spec.after,
-                        "payload.execution.after",
-                    )
-                    .await;
                 spec.principal =
                     cairn_core::internal::execution::gates::cancellation::filing_actor(
                         orch, request,
@@ -117,7 +75,7 @@ pub(super) async fn dispatch(
                 )
                 .await;
             }
-            let summary = if dry_run {
+            if dry_run {
                 match &execution {
                     Some(spec) => {
                         let resolution = issues::preview_create_recipe(
@@ -181,67 +139,13 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                let mut data = serde_json::json!({
+                *applied_data = Some(serde_json::json!({
                     "projectKey": outcome.project_key,
                     "number": outcome.number,
                     "uri": outcome.uri,
-                });
-                if let Some(execution) = &outcome.execution {
-                    data["execution"] = execution.clone();
-                }
-                *applied_data = Some(data);
-                let mut summary = outcome.summary;
-                if endorse.is_some() {
-                    let result =
-                        match endorsement_issue(orch, &outcome.project_key, outcome.number).await {
-                            Ok(issue) => cairn_core::issues::endorsement::set(
-                                orch, request, &issue, endorse, None,
-                            )
-                            .await
-                            .map_err(|error| error.to_string()),
-                            Err(error) => Err(error),
-                        };
-                    if let Err(refusal) = result {
-                        summary.push_str(&format!("\nnot endorsed: {refusal}"));
-                    }
-                }
-                summary
-            };
-            // Checked before the create, so what is left to fail here is the
-            // database; the issue stands either way and the reply says so.
-            let summary = match success {
-                None => summary,
-                Some(success) => {
-                    let number = applied_data
-                        .as_ref()
-                        .and_then(|data| data.get("number"))
-                        .and_then(serde_json::Value::as_i64)
-                        .map(|number| number as i32);
-                    let lines = match number {
-                        _ if dry_run => success
-                            .value
-                            .iter()
-                            .map(|edit| format!("Would file a criterion on {}", edit.metric()))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        Some(number) => cairn_core::issues::criteria::apply(
-                            orch,
-                            request,
-                            project,
-                            number,
-                            success.value,
-                            false,
-                        )
-                        .await
-                        .map(|lines| lines.join("\n"))
-                        .unwrap_or_else(|error| format!("success criteria not filed: {error}")),
-                        None => "success criteria not filed: the new issue's number is unknown"
-                            .to_string(),
-                    };
-                    with_criteria_adjustments(format!("{summary}\n{lines}"), &success.adjusted)
-                }
-            };
-            cairn_common::adjustment::with_summary(summary, &adjustments)
+                }));
+                outcome.summary
+            }
         }
         (
             CairnResource::IssueComment {
@@ -313,15 +217,7 @@ pub(super) async fn dispatch(
                 }
             }
             let labels = parse_string_array_field(index, item, payload, "labels", &[])?;
-            let endorse = parse_endorse(index, item, payload)?;
-            let reason = match payload.get("reason") {
-                None => None,
-                Some(value) => Some(value.as_str().ok_or_else(|| {
-                    build_failure(index, item, "payload.reason must be a string")
-                })?),
-            };
             let mut text_edit = parse_issue_text_edit(index, item, payload)?;
-            let success = parse_success(index, item, payload)?;
             // `status` is the resolution the UI's IssueMenu sets. Only the two
             // settable resolutions are accepted here: `backlog` is a derived
             // state, not a value a user sets, so it is rejected like any other.
@@ -331,13 +227,11 @@ pub(super) async fn dispatch(
                     let status = value.as_str().ok_or_else(|| {
                         build_failure(index, item, "payload.status must be a string")
                     })?;
-                    if !matches!(status, "merged" | "closed" | "done") {
+                    if !matches!(status, "merged" | "closed") {
                         return Err(build_failure(
                             index,
                             item,
-                            format!(
-                                "Invalid status '{status}'. Allowed values: merged, closed, done"
-                            ),
+                            format!("Invalid status '{status}'. Allowed values: merged, closed"),
                         ));
                     }
                     Some(status.to_string())
@@ -368,27 +262,6 @@ pub(super) async fn dispatch(
                     }
                 }
             };
-            // `done` on an issue whose report still waits on its gate confirms
-            // that report first, as the caller, so the resolution records it;
-            // a caller who may not confirm is refused with who may.
-            let confirmed_report = match status.as_deref() {
-                Some("done") => confirm_report_for_done(orch, request, project, *number, dry_run)
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?,
-                _ => None,
-            }
-            .map(|report| {
-                format!(
-                    "{} {} ({}); the confirmation resolves the issue done.",
-                    if dry_run {
-                        "Would confirm report"
-                    } else {
-                        "Confirmed report"
-                    },
-                    report.title,
-                    report.artifact_uri
-                )
-            });
             if dry_run {
                 let mut details = Vec::new();
                 let mut adjustments = Vec::new();
@@ -396,9 +269,7 @@ pub(super) async fn dispatch(
                     let edited = issues::check_issue_text_edit(orch, project, *number, edit)
                         .await
                         .map_err(|error| build_failure(index, item, error))?;
-                    for (field, _) in &edited.edits {
-                        details.push(format!("{} edited in place", field.key()));
-                    }
+                    details.push(format!("{} edited in place", edited.field.key()));
                     adjustments.extend(edited.adjustment);
                 }
                 if let Some(status) = status.as_deref() {
@@ -409,7 +280,7 @@ pub(super) async fn dispatch(
                     Some(None) => details.push("parent=cleared".to_string()),
                     Some(Some(uri)) => details.push(format!("parent={uri}")),
                 }
-                let mut summary = if details.is_empty() {
+                let summary = if details.is_empty() {
                     format!("Would patch issue {project}/{number}")
                 } else {
                     format!(
@@ -417,48 +288,8 @@ pub(super) async fn dispatch(
                         details.join(", ")
                     )
                 };
-                if let Some(line) = &confirmed_report {
-                    summary = format!("{line}\n{summary}");
-                }
-                if let Some(success) = success {
-                    let lines = cairn_core::issues::criteria::apply(
-                        orch,
-                        request,
-                        project,
-                        *number,
-                        success.value,
-                        true,
-                    )
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?;
-                    summary = with_criteria_adjustments(
-                        format!("{summary}\n{}", lines.join("\n")),
-                        &success.adjusted,
-                    );
-                }
                 cairn_common::adjustment::with_summary(summary, &adjustments)
             } else {
-                // Criteria first: a patch that also resolves the issue freezes
-                // what it just filed, never the other way round.
-                let criteria = match success {
-                    Some(success) => {
-                        let lines = cairn_core::issues::criteria::apply(
-                            orch,
-                            request,
-                            project,
-                            *number,
-                            success.value,
-                            false,
-                        )
-                        .await
-                        .map_err(|error| build_failure(index, item, error))?;
-                        Some(with_criteria_adjustments(
-                            lines.join("\n"),
-                            &success.adjusted,
-                        ))
-                    }
-                    None => None,
-                };
                 let title = payload_str(payload, "title", &[]).map(ToOwned::to_owned);
                 let description = match payload_str(payload, "description", &[]) {
                     Some(description) => Some(
@@ -487,58 +318,22 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
                 }
-                let has_fields = title.is_some()
-                    || description.is_some()
-                    || labels.is_some()
-                    || status.is_some()
-                    || parent.is_some()
-                    || text_edit.is_some();
-                let mut reply = if has_fields
-                    || (endorse.is_none() && reason.is_none() && criteria.is_none())
-                {
-                    issues::update_issue_by_project_number(
-                        orch,
-                        request,
-                        project,
-                        *number,
-                        issues::IssuePatchFields {
-                            title,
-                            description,
-                            labels,
-                            status,
-                            parent,
-                            text_edit,
-                        },
-                    )
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?
-                } else {
-                    String::new()
-                };
-                if endorse.is_some() || reason.is_some() {
-                    let endorsement = async {
-                        let issue = endorsement_issue(orch, project, *number).await?;
-                        cairn_core::issues::endorsement::set(orch, request, &issue, endorse, reason)
-                            .await
-                            .map_err(|error| error.to_string())
-                    }
-                    .await;
-                    let line = match endorsement {
-                        Ok(line) => line,
-                        Err(error) if has_fields => format!("not endorsed: {error}"),
-                        Err(error) => return Err(build_failure(index, item, error)),
-                    };
-                    if !reply.is_empty() {
-                        reply.push('\n');
-                    }
-                    reply.push_str(&line);
-                }
-                if let Some(criteria) = criteria {
-                    if !reply.is_empty() {
-                        reply.push('\n');
-                    }
-                    reply.push_str(&criteria);
-                }
+                let mut reply = issues::update_issue_by_project_number(
+                    orch,
+                    request,
+                    project,
+                    *number,
+                    issues::IssuePatchFields {
+                        title,
+                        description,
+                        labels,
+                        status,
+                        parent,
+                        text_edit,
+                    },
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
                 // `confirm` is a retired key the dispatcher still accepts; the
                 // reply says it was ignored rather than drop it without a word.
                 if payload.get("confirm").is_some() {
@@ -546,10 +341,7 @@ pub(super) async fn dispatch(
                         "\n`confirm` is no longer needed: a resolution stops live work on the first call. It was ignored.",
                     );
                 }
-                match confirmed_report {
-                    Some(line) => format!("{line}\n{reply}"),
-                    None => reply,
-                }
+                reply
             }
         }
         (CairnResource::Issue { project, number }, ChangeMode::Delete) => {
@@ -592,67 +384,6 @@ pub(super) async fn dispatch(
         _ => return Ok(None),
     };
     Ok(Some(summary))
-}
-
-const COMMENTS_APPEND: &str =
-    "a new comment is an append to the issue itself; /comments holds the stored ones";
-
-/// An append to an issue's `/comments` asks for a new comment, which is an
-/// append to the issue: the issue it means and the `Adjusted:` line saying so,
-/// or `None` for any other write.
-pub(super) fn comments_append_as_issue(
-    index: usize,
-    item: &ChangeItem,
-    resource: &CairnResource,
-) -> Option<(CairnResource, cairn_common::adjustment::Adjustment)> {
-    let CairnResource::IssueComments { project, number } = resource else {
-        return None;
-    };
-    if item.mode != ChangeMode::Append {
-        return None;
-    }
-    let issue = CairnResource::Issue {
-        project: project.clone(),
-        number: *number,
-    };
-    let note = cairn_common::adjustment::Adjustment::new(
-        format!("changes[{index}].target"),
-        format!("`{}`", resource.to_uri()),
-        format!("`{}`", issue.to_uri()),
-        COMMENTS_APPEND,
-    );
-    Some((issue, note))
-}
-
-async fn endorsement_issue(
-    orch: &Orchestrator,
-    project: &str,
-    number: i32,
-) -> Result<cairn_core::models::Issue, String> {
-    let db = orch.db.for_project(project).await;
-    let id = cairn_core::issues::relations::issue_id_for_project_number(&db, project, number)
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("Issue {project}/{number} not found"))?;
-    cairn_core::issues::crud::get(&db, &id)
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("Issue {project}/{number} not found"))
-}
-
-fn parse_endorse(
-    index: usize,
-    item: &ChangeItem,
-    payload: &serde_json::Value,
-) -> ResourceMutationResult<Option<bool>> {
-    payload
-        .get("endorse")
-        .map(|value| {
-            value
-                .as_bool()
-                .ok_or_else(|| build_failure(index, item, "endorse takes true or false"))
-        })
-        .transpose()
 }
 
 fn parse_string_array_field(
@@ -790,74 +521,6 @@ async fn resolve_issue_comment_id(
 /// create+start spec. Absent or null -> None (create only). `true` is an
 /// empty spec: start, with Cairn choosing the recipe. Otherwise it must be an
 /// object whose `recipe`, if set, is a string.
-/// Confirm the report waiting on `project/number`'s gate, as the run this
-/// request authenticated as, ahead of resolving the issue done. `None` when no
-/// report waits. A resource write never carries operator authority, so outside
-/// a run the confirmation is refused and names who may confirm.
-async fn confirm_report_for_done(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    project: &str,
-    number: i32,
-    dry_run: bool,
-) -> Result<Option<cairn_core::internal::execution::report_resolution::PendingReport>, String> {
-    use cairn_core::internal::execution::checkpoints::Confirmer;
-    let db = orch.db.for_project(project).await;
-    let Some(issue_id) =
-        cairn_core::issues::relations::issue_id_for_project_number(&db, project, number)
-            .await
-            .map_err(|error| error.to_string())?
-    else {
-        return Ok(None);
-    };
-    let confirmer = match request.run_id.as_deref().filter(|run| !run.is_empty()) {
-        Some(run_id) => Confirmer::AgentRun(run_id.to_string()),
-        None => Confirmer::Unproven("resource write from outside a run"),
-    };
-    cairn_core::internal::execution::report_resolution::confirm_pending_report(
-        orch, &issue_id, &confirmer, dry_run,
-    )
-    .await
-    .map_err(|error| error.to_string())
-}
-
-/// The keys inside an issue filing's `execution` the contract does not declare,
-/// refused: one dropped silently would start the work without the gate, branch
-/// or overrides the caller meant. `place` is left to its own refusal.
-fn unknown_execution_keys_refusal(
-    execution: &serde_json::Map<String, serde_json::Value>,
-) -> Option<String> {
-    let declared: Vec<&str> =
-        cairn_core::internal::resource_support::payload_keys::candidate_specs(
-            cairn_uri::ResourceKind::ProjectIssues,
-            ChangeMode::Append,
-        )
-        .iter()
-        .flat_map(|spec| spec.optional.iter())
-        .filter(|spec| spec.key == "execution")
-        .filter_map(|spec| spec.nested.as_ref())
-        .flat_map(|nested| nested.keys.iter())
-        .flat_map(|spec| std::iter::once(spec.key).chain(spec.aliases.iter().copied()))
-        .collect();
-    let unknown: Vec<String> = execution
-        .keys()
-        .filter(|key| key.as_str() != "place" && !declared.contains(&key.as_str()))
-        .map(
-            |key| match cairn_common::adjustment::nearest(key, &declared) {
-                Some(meant) => format!("`{key}` (did you mean `{meant}`?)"),
-                None => format!("`{key}`"),
-            },
-        )
-        .collect();
-    (!unknown.is_empty()).then(|| {
-        format!(
-            "payload.execution has no key {}; it takes {}. Nothing was applied.",
-            unknown.join(", "),
-            declared.join(", ")
-        )
-    })
-}
-
 fn parse_create_execution_spec(
     index: usize,
     item: &ChangeItem,
@@ -902,9 +565,6 @@ fn parse_create_execution_spec(
             item,
             super::executions::RETIRED_EXECUTION_BACKEND.replace("payload.", "payload.execution."),
         ));
-    }
-    if let Some(refusal) = unknown_execution_keys_refusal(obj) {
-        return Err(build_failure(index, item, refusal));
     }
     Ok(Some(issues::CreateExecutionSpec {
         principal: None,
@@ -980,150 +640,6 @@ mod tests {
             std::sync::Arc::new(crate::ResourcesHost),
         )
         .build()
-    }
-
-    #[tokio::test]
-    async fn create_and_patch_endorsement_grammar() {
-        for mode in [ChangeMode::Append, ChangeMode::Patch] {
-            let item = ChangeItem {
-                target: "cairn://p/proj/issues".into(),
-                mode,
-                payload: Some(serde_json::json!({"endorse": null})),
-            };
-            let error = parse_endorse(0, &item, item.payload.as_ref().unwrap()).unwrap_err();
-            assert!(error.error.contains("endorse takes true or false"));
-        }
-        let db = cairn_core::internal::storage::migrated_test_db("endorsement-dispatch.db").await;
-        db.execute_script(
-            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id,workspace_id,name,key,repo_path,next_issue_number,created_at,updated_at)
-               VALUES('p','w','Project','proj','/tmp/repo',1,1,1);
-             INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
-               VALUES('thread','p','general','active','none',1,1),('other','p','other','active','none',1,1);
-             INSERT INTO jobs(id,project_id,thread_id,node_name,status,uri_segment,created_at,updated_at)
-               VALUES('session','p','thread','Thread','running','thread',1,1);
-             INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
-               VALUES('run','p','session','live',1,1);"
-        ).await.unwrap();
-        let orch = test_orchestrator(db);
-        let request = McpCallbackRequest {
-            answer_bound_ms: None,
-            thread_id: None,
-            cwd: "/tmp/repo".into(),
-            run_id: Some("run".into()),
-            tool: "write".into(),
-            payload: serde_json::Value::Null,
-            tool_use_id: None,
-            origin: None,
-        };
-        for (number, parent) in [
-            (1, Some("cairn://p/proj/general")),
-            (2, Some("cairn://p/proj/other")),
-        ] {
-            let mut payload = serde_json::json!({"title":"Target","endorse":true});
-            if let Some(parent) = parent {
-                payload["parent"] = serde_json::json!(parent);
-            }
-            let item = ChangeItem {
-                target: "cairn://p/proj/issues".into(),
-                mode: ChangeMode::Append,
-                payload: Some(payload),
-            };
-            let mut data = None;
-            let reply = dispatch(
-                &orch,
-                &request,
-                0,
-                &item,
-                false,
-                &CairnResource::ProjectIssues {
-                    project: "proj".into(),
-                },
-                &mut data,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(data.unwrap()["number"], number);
-            assert_eq!(
-                reply.matches("not endorsed:").count(),
-                usize::from(number == 1),
-                "{reply}"
-            );
-            let issue = endorsement_issue(&orch, "proj", number).await.unwrap();
-            let active = orch.db.local.query_all(
-                "SELECT issue_id FROM issue_endorsements WHERE issue_id=?1 AND ended_at IS NULL",
-                [issue.id.clone()], |row| row.text(0),
-            ).await.unwrap();
-            assert_eq!(active.len(), usize::from(number == 2));
-        }
-        let own_resource = CairnResource::Issue {
-            project: "proj".into(),
-            number: 1,
-        };
-        for mixed in [false, true] {
-            let payload = if mixed {
-                serde_json::json!({"title":"Renamed own work","endorse":true})
-            } else {
-                serde_json::json!({"endorse":true})
-            };
-            let item = ChangeItem {
-                target: "cairn://p/proj/1".into(),
-                mode: ChangeMode::Patch,
-                payload: Some(payload),
-            };
-            let result = dispatch(&orch, &request, 0, &item, false, &own_resource, &mut None).await;
-            if mixed {
-                let reply = result.unwrap().unwrap();
-                assert_eq!(reply.matches("not endorsed:").count(), 1, "{reply}");
-                let issue = endorsement_issue(&orch, "proj", 1).await.unwrap();
-                assert_eq!(issue.title, "Renamed own work");
-            } else {
-                assert!(result.is_err());
-            }
-        }
-        let resource = CairnResource::Issue {
-            project: "proj".into(),
-            number: 2,
-        };
-        for (payload, expected) in [
-            (serde_json::json!({"endorse":true}), "already endorsed"),
-            (serde_json::json!({"reason":"important"}), "reason"),
-            (
-                serde_json::json!({"status":"closed","endorse":true}),
-                "there is no work left to endorse",
-            ),
-            (
-                serde_json::json!({"endorse":false}),
-                "its endorsements were already released",
-            ),
-        ] {
-            let item = ChangeItem {
-                target: "cairn://p/proj/2".into(),
-                mode: ChangeMode::Patch,
-                payload: Some(payload),
-            };
-            let result = dispatch(&orch, &request, 0, &item, false, &resource, &mut None).await;
-            let text = result.unwrap().unwrap();
-            assert!(text.contains(expected), "{text}");
-            if expected == "there is no work left to endorse" {
-                assert_eq!(text.matches("not endorsed:").count(), 1, "{text}");
-                let issue = endorsement_issue(&orch, "proj", 2).await.unwrap();
-                assert_eq!(issue.status.to_string(), "closed");
-            }
-        }
-        let issue = endorsement_issue(&orch, "proj", 2).await.unwrap();
-        assert!(orch
-            .db
-            .local
-            .query_all(
-                "SELECT issue_id FROM issue_endorsements WHERE issue_id=?1 AND ended_at IS NULL",
-                [issue.id.clone()],
-                |row| row.text(0),
-            )
-            .await
-            .unwrap()
-            .is_empty());
     }
 
     #[tokio::test]

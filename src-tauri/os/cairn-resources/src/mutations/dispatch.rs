@@ -32,7 +32,6 @@ mod issues;
 mod labels;
 mod mcp;
 mod messages;
-mod metrics;
 mod models;
 mod models_accounts;
 mod nodes;
@@ -41,7 +40,6 @@ mod operator;
 mod packs;
 mod pages;
 mod posts;
-mod previews;
 mod progress;
 mod projects;
 mod prompts;
@@ -69,10 +67,6 @@ mod wakes;
 #[cfg(test)]
 mod camp_mutation_tests;
 #[cfg(test)]
-mod child_thread_address_tests;
-#[cfg(test)]
-mod child_thread_reporting_tests;
-#[cfg(test)]
 mod issue_mutation_tests;
 #[cfg(test)]
 mod models_account_tests;
@@ -98,8 +92,8 @@ use cairn_platform::stack::off_frame;
 use cairn_uri::CairnResource;
 use cairn_uri::ResourceKind;
 
-/// Who a resource write acts for: the verified desktop operator, or the run's
-/// job and that job's home URI.
+/// Who a resource write acts for: the operator, for a write no run makes, or
+/// the run's job and that job's home URI.
 pub(super) enum Writer {
     Operator,
     Run { job_id: String, home: String },
@@ -119,34 +113,20 @@ pub(super) async fn writer(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> Result<Writer, String> {
-    if request.is_desktop_operator() {
+    if request.run_id.as_deref().is_none_or(str::is_empty) {
         return Ok(Writer::Operator);
     }
-    if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
-        return Err("This write requires the desktop operator or an authenticated run".into());
-    }
-    let agent =
-        cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
+    let (context, _) =
+        cairn_core::internal::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
             .await?;
+    let home =
+        cairn_core::internal::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request)
+            .await
+            .unwrap_or_else(|_| format!("run {}", context.run_id));
     Ok(Writer::Run {
-        job_id: agent.job_id,
-        home: agent.home,
+        job_id: context.job_id,
+        home,
     })
-}
-
-/// Who a pull-request merge or close journals as its actor: the verified
-/// desktop operator, or the authenticated run's home. `None` when the request
-/// is neither; the CLI's `_cairn_origin` stamp is never evidence of the
-/// operator, since an agent's own shell runs the CLI too.
-pub(super) async fn resolution_attribution(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-) -> Option<cairn_core::pr_data::actions::PrResolutionAttribution> {
-    use cairn_core::pr_data::actions::PrResolutionAttribution;
-    match writer(orch, request).await.ok()? {
-        Writer::Operator => Some(PrResolutionAttribution::operator_ui()),
-        Writer::Run { home, .. } => Some(PrResolutionAttribution::agent(home)),
-    }
 }
 
 fn append_payload(index: usize, item: &ChangeItem) -> ResourceMutationResult<&serde_json::Value> {
@@ -273,7 +253,7 @@ fn unknown_payload_keys<'a>(
 /// Rejecting unknown keys is what keeps a caller error from becoming phantom
 /// success: before this, a mistyped or unsupported key was silently dropped and
 /// the write reported as delivered (CAIRN #4136).
-pub(super) fn gate_resource_change(
+fn gate_resource_change(
     index: usize,
     item: &ChangeItem,
     resource: &CairnResource,
@@ -299,6 +279,11 @@ pub(super) fn gate_resource_change(
         if let Some(refusal) =
             cairn_core::tenets::operator_only_policy_refusal(item.payload.as_ref())
         {
+            return Err(build_failure(index, item, refusal));
+        }
+    }
+    if kind == ResourceKind::ProjectSettings {
+        if let Some(refusal) = super::projects::checks_settings_refusal(item.payload.as_ref()) {
             return Err(build_failure(index, item, refusal));
         }
     }
@@ -360,51 +345,25 @@ pub(super) fn gate_resource_change(
     if candidates.len() > 1 {
         error.push_str(&render_alternatives(&candidates, spec));
     }
-    if missing.len() == spec.required.len() && !missing.is_empty() {
-        error.push_str(&render_other_modes(kind, item.mode));
-    }
     Err(build_failure(index, item, error))
-}
-
-/// The resource's mutations under every other mode. Named after a refusal whose
-/// payload carries none of the quoted mutation's required keys, since such a
-/// payload was most likely meant for one of these (`{action:"stop"}` appended
-/// to a node is the node's stop patch).
-fn render_other_modes(kind: ResourceKind, mode: ChangeMode) -> String {
-    let Some(contract) = contract_for(kind) else {
-        return String::new();
-    };
-    let mut out = String::new();
-    for spec in contract.mutations.iter().filter(|spec| spec.mode != mode) {
-        if out.is_empty() {
-            out.push_str(" Other mutations on this resource:");
-        }
-        out.push_str(&format!(
-            "\n- {} (mode={}): {}",
-            spec.label,
-            mode_name(spec.mode),
-            spec.example
-        ));
-    }
-    out
 }
 
 use cairn_common::adjustment::Adjustment;
 
-/// Resolve every resource payload to the one form it can mean, before a batch
-/// performs any effects. An item that has no such form is left as sent and
-/// returned as its failure, so the write refuses that item alone.
+/// Resolve every resource payload before a batch can perform any effects.
+/// Work on a copy so a refused batch cannot leave partially normalized input.
 pub(crate) async fn normalize_resource_payloads(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     items: &mut [ChangeItem],
-) -> (
+) -> Result<
     Vec<(usize, Adjustment)>,
     Vec<cairn_core::internal::resource_support::values::ResourceMutationFailure>,
-) {
+> {
+    let mut normalized = items.to_vec();
     let mut adjustments = Vec::new();
     let mut failures = Vec::new();
-    for (index, item) in items.iter_mut().enumerate() {
+    for (index, item) in normalized.iter_mut().enumerate() {
         if item.target.starts_with("file:") {
             continue;
         }
@@ -412,16 +371,17 @@ pub(crate) async fn normalize_resource_payloads(
             Ok(resource) => resource,
             Err(_) => continue,
         };
-        let mut normalized = item.clone();
-        match normalize_payload_keys(index, &mut normalized, resource.kind()) {
-            Ok(changes) => {
-                *item = normalized;
-                adjustments.extend(changes.into_iter().map(|a| (index, a)));
-            }
+        match normalize_payload_keys(index, item, resource.kind()) {
+            Ok(changes) => adjustments.extend(changes.into_iter().map(|a| (index, a))),
             Err(error) => failures.push(build_failure(index, item, error)),
         }
     }
-    (adjustments, failures)
+    if failures.is_empty() {
+        items.clone_from_slice(&normalized);
+        Ok(adjustments)
+    } else {
+        Err(failures)
+    }
 }
 
 /// Every resource whose writes choose a model through `models`, the allotment.
@@ -513,15 +473,6 @@ pub async fn dispatch_resource_change_under_store(
     let resource = target_resource_for_request(orch, request, item)
         .await
         .map_err(|e| build_failure(index, item, e))?;
-    let (resource, readdressed) = match issues::comments_append_as_issue(index, item, &resource) {
-        Some((issue, note)) => (issue, Some(note)),
-        None => (resource, None),
-    };
-    // An artifact `replace` is carried out as the create it means, so it meets
-    // the gate and the writer as that create.
-    let replaced_item = artifacts::replace_as_new_version(index, item, &resource)?;
-    let replaced = replaced_item.is_some();
-    let item = replaced_item.as_ref().unwrap_or(item);
     if let Some(refusal) = tenets::retired_shape_refusal(&resource, item) {
         return Err(build_failure(index, item, refusal));
     }
@@ -529,11 +480,6 @@ pub async fn dispatch_resource_change_under_store(
         return Err(build_failure(index, item, refusal));
     }
     gate_resource_change(index, item, &resource)?;
-    if !dry_run {
-        super::library_plan::refuse_direct(orch, request, &resource, item)
-            .await
-            .map_err(|error| build_failure(index, item, error))?;
-    }
 
     // Optional structured echo of the post-mutation state, surfaced to UI
     // renderers via the change result. Set by the issue, todos, and pack arms,
@@ -638,14 +584,6 @@ pub async fn dispatch_resource_change_under_store(
     {
         summary
     } else if let Some(summary) =
-        off_frame(|| previews::dispatch(orch, request, index, item, dry_run, &resource)).await?
-    {
-        summary
-    } else if let Some(summary) =
-        off_frame(|| metrics::dispatch(orch, request, index, item, dry_run, &resource)).await?
-    {
-        summary
-    } else if let Some(summary) =
         off_frame(|| executions::dispatch(orch, request, index, item, dry_run, &resource)).await?
     {
         summary
@@ -746,7 +684,6 @@ pub async fn dispatch_resource_change_under_store(
                 resource,
                 held_store,
                 deferred_pr_sync,
-                replaced,
             )
         })
     }
@@ -850,15 +787,10 @@ pub async fn dispatch_resource_change_under_store(
             cairn_core::browsers::BridgeFormat::Markdown,
             cairn_web::Mode::Full,
         )
-        .await
-        .unwrap_or_else(|error| error);
+        .await;
         format!("{summary}\n\n{page}")
     } else {
         summary
-    };
-    let summary = match readdressed {
-        Some(note) => cairn_common::adjustment::with_summary(summary, &[note]),
-        None => summary,
     };
 
     if !dry_run {

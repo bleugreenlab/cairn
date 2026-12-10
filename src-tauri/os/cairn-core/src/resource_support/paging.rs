@@ -112,24 +112,6 @@ pub fn sql_offset(offset: usize) -> i64 {
     i64::try_from(offset).unwrap_or(i64::MAX)
 }
 
-/// The first record of a tail read: `offset=-N` names the last `n` of `total`
-/// records, all of them when `n` exceeds `total`. A file's line window and a
-/// chat digest's turn window count back the same way.
-pub fn tail_start(n: u64, total: usize) -> usize {
-    total.saturating_sub(usize::try_from(n).unwrap_or(usize::MAX))
-}
-
-/// The forward page that reads the last `n` of `total` records, as its
-/// `(offset, limit)`. A `limit` beside the tail takes the first `limit` of
-/// those records, as it does beside a file's `offset=-N`. The limit is at
-/// least one, which every record renderer accepts; an empty collection's
-/// page is empty either way.
-pub fn tail_window(n: u64, total: usize, limit: Option<usize>) -> (usize, usize) {
-    let start = tail_start(n, total);
-    let span = total - start;
-    (start, limit.map_or(span, |limit| limit.min(span)).max(1))
-}
-
 /// Who interprets `offset`/`limit` on a read of `kind`.
 pub fn paging(kind: ResourceKind) -> Paging {
     use ResourceKind as K;
@@ -145,7 +127,6 @@ pub fn paging(kind: ResourceKind) -> Paging {
         | K::ProjectIssues
         | K::ProjectCheckResults
         | K::ProjectVcsLog
-        | K::ProjectVcsBlame
         | K::ProjectEvents
         | K::WorkspaceEvents
         | K::NodeEras
@@ -175,9 +156,6 @@ pub fn paging(kind: ResourceKind) -> Paging {
         | K::Operator
         | K::ModelsClientMessages
         | K::NodeProgress
-        | K::ProjectMetrics
-        | K::ProjectMetric
-        | K::ThreadMetrics
         | K::ProjectPublicationLegLog => Paging::Limit,
         K::Logs
         | K::Request
@@ -237,23 +215,6 @@ pub fn grep_offset_is_line_window(kind: cairn_uri::ResourceKind) -> bool {
 mod tests {
     use super::*;
     use cairn_common::contract::RESOURCE_CONTRACTS;
-
-    #[test]
-    fn a_tail_window_counts_back_from_the_end_and_limit_takes_its_first_records() {
-        assert_eq!(tail_window(3, 23, None), (20, 3));
-        assert_eq!(tail_window(90, 23, None), (0, 23), "more than all is all");
-        assert_eq!(
-            tail_window(5, 23, Some(2)),
-            (18, 2),
-            "first 2 of the last 5"
-        );
-        assert_eq!(tail_window(3, 23, Some(50)), (20, 3));
-        assert_eq!(
-            tail_window(3, 0, None),
-            (0, 1),
-            "an empty page, not a refusal"
-        );
-    }
 
     /// The classification and the advertised contract say the same thing for
     /// every kind: a kind that declares neither key is unclassified, a record

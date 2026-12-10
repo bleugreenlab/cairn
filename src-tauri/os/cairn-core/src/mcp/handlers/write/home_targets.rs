@@ -25,7 +25,7 @@ use crate::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::home::is_home_relative_target;
 use crate::resource_support::home::resolve_change_target_against_home;
-use cairn_uri::{canonicalize_uri_identity, parse_uri};
+use cairn_uri::{canonicalize_uri_identity, parse_uri, CairnResource};
 
 /// A rename of the run's own thread, sitting earlier in the same batch.
 #[derive(Clone)]
@@ -38,8 +38,7 @@ struct HomeRename {
 /// stable across that rename, so a later `cairn:@` item must not depend on the
 /// rename landing in a partial batch.
 fn rename_dependency(shorthand: &str, rename: &Option<HomeRename>) -> Option<HomeRename> {
-    cairn_uri::home_relative_suffix(shorthand)
-        .is_some()
+    (shorthand == "cairn:~" || shorthand.starts_with("cairn:~/"))
         .then(|| rename.clone())
         .flatten()
 }
@@ -146,27 +145,22 @@ fn renamed_home(home_uri: &str, item: &ChangeItem) -> Option<RenamedHome> {
     // URI's own text, because parsing canonicalizes the project segment's case
     // while the home URI carries the project key as the database spells it — and
     // an uppercase-keyed project would otherwise never match its own thread.
-    let parsed = parse_uri(home_uri)?;
-    let (_, home, _) = cairn_uri::thread_home_path(&parsed)?;
-    let path = home.path();
+    let CairnResource::Thread { name, .. } = parse_uri(home_uri)? else {
+        return None;
+    };
     let (key, rest) = home_uri.strip_prefix("cairn://p/")?.split_once('/')?;
     // Whatever hung beneath the thread in the home URI still hangs beneath it.
-    let beneath = rest.strip_prefix(path.as_str())?;
-    let thread_uri = format!("cairn://p/{key}/{path}");
+    let beneath = rest.strip_prefix(name.as_str())?;
+    let thread_uri = format!("cairn://p/{key}/{name}");
     if canonicalize_uri_identity(&item.target) != canonicalize_uri_identity(&thread_uri) {
         return None;
     }
     let new_name = item.payload.as_ref()?.get("name")?.as_str()?.trim();
-    if new_name.is_empty() || new_name == home.own_name() {
+    if new_name.is_empty() || new_name == name {
         return None;
     }
-    // A child renames its own leaf; its parent segment stays.
-    let renamed = match home.parts() {
-        (_, None) => new_name.to_string(),
-        (parent, Some(_)) => format!("{parent}/{new_name}"),
-    };
     Some(RenamedHome {
-        home_uri: format!("cairn://p/{key}/{renamed}{beneath}"),
+        home_uri: format!("cairn://p/{key}/{new_name}{beneath}"),
         new_name: new_name.to_string(),
     })
 }
@@ -239,7 +233,6 @@ mod tests {
             new_name: "execution".to_string(),
         });
         assert!(rename_dependency("cairn:~/db/intent/1", &rename).is_some());
-        assert!(rename_dependency("cairn:~?status=active", &rename).is_some());
         assert!(rename_dependency("cairn:@/messages", &rename).is_none());
     }
 

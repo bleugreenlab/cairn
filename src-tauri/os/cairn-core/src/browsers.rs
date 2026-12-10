@@ -921,13 +921,13 @@ pub struct BridgeResponse {
 /// [`BrowserCommand::EndRenderPriming`] on drop, so the off-screen render hold is
 /// released on every exit path of [`dispatch_browser_bridge`] — a leaked Begin
 /// would keep a hidden webview rendering off-screen indefinitely.
-pub(crate) struct RenderPrimingGuard<'a> {
+struct RenderPrimingGuard<'a> {
     tx: &'a BrowserCommandTx,
     id: String,
 }
 
 impl<'a> RenderPrimingGuard<'a> {
-    pub(crate) fn begin(tx: &'a BrowserCommandTx, id: &str) -> Self {
+    fn begin(tx: &'a BrowserCommandTx, id: &str) -> Self {
         let _ = tx.send(BrowserCommand::BeginRenderPriming { id: id.to_string() });
         Self {
             tx,
@@ -995,146 +995,6 @@ pub async fn dispatch_browser_bridge(
 
     serde_json::from_str::<BridgeResponse>(&payload)
         .map_err(|error| format!("invalid bridge response from page: {error}"))
-}
-
-/// Await the reply the host publishes on the reqId-keyed broadcast for
-/// `request_id`, from a subscription the caller made before sending.
-async fn await_host_reply(
-    rx: &mut tokio::sync::broadcast::Receiver<(String, String)>,
-    request_id: &str,
-    timeout: Duration,
-) -> Option<Result<String, String>> {
-    tokio::time::timeout(timeout, async {
-        loop {
-            match rx.recv().await {
-                Ok((resp_id, payload)) if resp_id == request_id => return Ok(payload),
-                Ok(_) => continue,
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return Err("browser reply channel closed".to_string()),
-            }
-        }
-    })
-    .await
-    .ok()
-}
-
-/// Send an `OpenForRead` and await the host's ack, so the caller knows the
-/// webview is registered and (for a fresh create) its loading flag is set
-/// before it samples readiness, primes, bridges or captures: a bare `Open`
-/// only queues the main-thread creation. An id with no live webview creates
-/// one, offscreen and hidden, loading `url`. Best-effort: returns on ack, on
-/// `ack_timeout`, or at once when no webview layer is wired (headless/server).
-pub async fn open_webview_for_read(
-    orch: &Orchestrator,
-    id: &str,
-    label: &str,
-    url: Option<String>,
-    ack_timeout: Duration,
-) {
-    let Some(tx) = &orch.browser_command_tx else {
-        return;
-    };
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let mut rx = orch.browser_bridge_responses.subscribe();
-    if tx
-        .send(BrowserCommand::OpenForRead {
-            id: id.to_string(),
-            label: label.to_string(),
-            url,
-            request_id: request_id.clone(),
-        })
-        .is_err()
-    {
-        return;
-    }
-    let _ = await_host_reply(&mut rx, &request_id, ack_timeout).await;
-}
-
-/// Await the next navigation event for `browser_id` up to `timeout`, draining a
-/// subscription the caller created BEFORE the triggering action (so a fast nav
-/// cannot race the awaiter). Returns the new url, or `None` on timeout/channel
-/// close. When `require_finished`, only a `Finished`-phase event resolves it
-/// (waitForLoad); otherwise the first Started OR Finished resolves it (click
-/// nav-confirmation / waitForNavigation).
-pub async fn await_browser_nav(
-    rx: &mut tokio::sync::broadcast::Receiver<BrowserNavEvent>,
-    browser_id: &str,
-    timeout: Duration,
-    require_finished: bool,
-) -> Option<String> {
-    tokio::time::timeout(timeout, async {
-        loop {
-            match rx.recv().await {
-                Ok(event)
-                    if event.browser_id == browser_id
-                        && (!require_finished || event.phase == NavPhase::Finished) =>
-                {
-                    return Some(event.url)
-                }
-                Ok(_) => continue,
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return None,
-            }
-        }
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-/// The host's reply to a [`BrowserCommand::Capture`], parsed from the
-/// reqId-keyed payload string. `data_b64` carries the PNG on success.
-#[derive(Debug, Clone, Default, Deserialize)]
-struct CaptureReply {
-    #[serde(default)]
-    ok: bool,
-    #[serde(default, rename = "dataB64")]
-    data_b64: Option<String>,
-    #[serde(default)]
-    error: Option<String>,
-}
-
-/// Request a native screenshot of a live browser webview and await the matching
-/// reply (keyed by a freshly generated request id). The producer is the host's
-/// snapshot completion handler rather than the page content script, so it works
-/// on `about:blank`, on pages where the content script is blocked, and on a
-/// hidden webview (the host realizes it off-screen for the snapshot). Returns
-/// the base64 PNG. Errors cleanly when no webview layer is wired.
-pub async fn capture_browser_png(
-    orch: &Orchestrator,
-    browser_id: &str,
-    timeout: Duration,
-) -> Result<String, String> {
-    let tx = orch
-        .browser_command_tx
-        .as_ref()
-        .ok_or_else(|| "no live webview on this host (headless/server)".to_string())?;
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let mut rx = orch.browser_bridge_responses.subscribe();
-    tx.send(BrowserCommand::Capture {
-        id: browser_id.to_string(),
-        request_id: request_id.clone(),
-    })
-    .map_err(|error| format!("failed to dispatch capture command: {error}"))?;
-
-    let payload = await_host_reply(&mut rx, &request_id, timeout)
-        .await
-        .ok_or_else(|| {
-            "browser capture timed out waiting for the host snapshot (is the webview live?)"
-                .to_string()
-        })??;
-
-    let reply: CaptureReply = serde_json::from_str(&payload)
-        .map_err(|error| format!("invalid capture reply from host: {error}"))?;
-    if reply.ok {
-        reply
-            .data_b64
-            .ok_or_else(|| "capture reply was ok but carried no image data".to_string())
-    } else {
-        Err(reply
-            .error
-            .unwrap_or_else(|| "unknown capture error".to_string()))
-    }
 }
 
 /// How long past its render budget a rendered fetch waits for the desktop: the

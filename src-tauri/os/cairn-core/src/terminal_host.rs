@@ -393,7 +393,6 @@ async fn superseded_fence_loss(
 pub fn schedule_terminal_lifecycle_recovery(orch: Orchestrator) {
     start_owner_recovery_clock();
     crate::execution::resolution_cleanups::observe_job_residencies(&orch);
-    crate::orchestrator::base_advance::observe_home_grants(&orch);
     cairn_common::task::spawn(async move {
         let mut liveness = ProcessLossWatch::default();
         loop {
@@ -436,14 +435,6 @@ pub(crate) enum ProcessLoss {
     },
     /// The cell no longer lists the process at all.
     ProcessAbsent { executor: String },
-    /// The executor retired the environment the process ran in, for the
-    /// reason it recorded on the residency. The process may not have exited,
-    /// but nothing reaches it any more: the residency takes no renewal, input
-    /// or exit report.
-    EnvironmentRetired {
-        executor: String,
-        diagnostic: String,
-    },
     /// The executor says the process is no longer running, but that exit never
     /// reached the terminal.
     ExitUndelivered {
@@ -478,13 +469,6 @@ impl ProcessLoss {
                     "process lost: executor {executor} no longer reports this terminal's process"
                 )
             }
-            Self::EnvironmentRetired {
-                executor,
-                diagnostic,
-            } => format!(
-                "process lost: executor {executor} retired this terminal's environment: \
-                 {diagnostic}"
-            ),
             Self::ExitUndelivered {
                 executor,
                 exit_code,
@@ -523,7 +507,6 @@ impl ProcessLoss {
             | Self::EnvironmentReplaced { executor }
             | Self::GenerationSuperseded { executor, .. }
             | Self::ProcessAbsent { executor }
-            | Self::EnvironmentRetired { executor, .. }
             | Self::ExitUndelivered { executor, .. } => Some(executor),
             Self::LeaseGone { executor } => executor.as_deref(),
         }
@@ -591,24 +574,8 @@ pub(crate) fn judge_terminal_process(
         *incarnation == terminal.incarnation_id && cell.cell_epoch == terminal.cell_epoch
     }) {
         let executor = cell_executor_name(cell);
-        // A retirement ends every process in the environment, and says why
-        // better than anything the process's own record still shows. Only an
-        // exit the executor already recorded is more specific.
-        let retired = |executor: String| {
-            cell.residency
-                .as_ref()
-                .and_then(|residency| residency.retirement.clone())
-                .map(|diagnostic| {
-                    TerminalLiveness::Lost(ProcessLoss::EnvironmentRetired {
-                        executor,
-                        diagnostic,
-                    })
-                })
-        };
         let Some(process) = cell.occupancy.processes.get(&terminal.session_id) else {
-            return retired(executor.clone()).unwrap_or(TerminalLiveness::Lost(
-                ProcessLoss::ProcessAbsent { executor },
-            ));
+            return TerminalLiveness::Lost(ProcessLoss::ProcessAbsent { executor });
         };
         if process.generation > terminal.process_generation {
             return TerminalLiveness::Lost(ProcessLoss::GenerationSuperseded {
@@ -623,17 +590,16 @@ pub(crate) fn judge_terminal_process(
         }
         return match &process.status {
             ResidentProcessStatus::Starting | ResidentProcessStatus::Running { .. } => {
-                retired(executor).unwrap_or(TerminalLiveness::Alive)
+                TerminalLiveness::Alive
             }
             // A death the executor attributes to losing itself, inside the
             // epoch the terminal is fenced to, reaches the terminal's own
             // handler, which hands it to recovery to be started again.
-            // Settling it here would take that restart away, unless the
-            // environment it would restart in was retired.
+            // Settling it here would take that restart away.
             ResidentProcessStatus::Exited {
                 executor_lost: true,
                 ..
-            } => retired(executor).unwrap_or(TerminalLiveness::Unknown),
+            } => TerminalLiveness::Unknown,
             ResidentProcessStatus::Exited { exit_code, .. } => {
                 TerminalLiveness::Lost(ProcessLoss::ExitUndelivered {
                     executor,
@@ -715,22 +681,12 @@ pub(crate) fn confirm_suspected_loss(
             },
         }),
         // The executor the fleet routed to holds no such environment at all.
-        // A retirement already seen keeps its cause: the husk was swept.
         ResidencyResult::Failed {
             kind: ResidencyFailureKind::NotFound,
             ..
-        } => Some(match suspected {
-            ProcessLoss::EnvironmentRetired { .. } => suspected.clone(),
-            _ => ProcessLoss::LeaseGone {
-                executor: suspected.executor().map(ToOwned::to_owned),
-            },
+        } => Some(ProcessLoss::LeaseGone {
+            executor: suspected.executor().map(ToOwned::to_owned),
         }),
-        // A retired residency refuses renewal as no longer active, which is
-        // the retirement the suspicion read, still in force.
-        ResidencyResult::Failed {
-            kind: ResidencyFailureKind::InvalidState,
-            ..
-        } if matches!(suspected, ProcessLoss::EnvironmentRetired { .. }) => Some(suspected.clone()),
         // Unreachable, not active, refused for admission: none of these says
         // anything about whether the process runs.
         _ => None,

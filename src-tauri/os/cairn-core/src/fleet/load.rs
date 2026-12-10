@@ -177,26 +177,6 @@ impl LiveUsageIndex {
         self.gap
     }
 
-    pub(super) fn unmatched_resident_bytes(
-        &self,
-        now: u64,
-        max_age: u64,
-        associated: &std::collections::HashSet<LiveUsageSubject>,
-    ) -> Option<u64> {
-        if self.gap().is_some() || now.saturating_sub(self.measured_at_unix_ms) > max_age {
-            return None;
-        }
-        self.by_subject
-            .iter()
-            .filter(|(subject, _)| !associated.contains(*subject))
-            .try_fold(0_u64, |sum, (_, sample)| {
-                if now.saturating_sub(sample.measured_at_unix_ms) > max_age {
-                    return None;
-                }
-                sum.checked_add(sample.resident_bytes?)
-            })
-    }
-
     pub fn get(&self, subject: &LiveUsageSubject) -> Option<LiveUsageSample> {
         self.by_subject.get(subject).copied()
     }

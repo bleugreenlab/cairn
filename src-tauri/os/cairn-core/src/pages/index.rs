@@ -15,13 +15,8 @@ pub struct PageSummary {
     pub name: String,
     pub title: String,
     pub description: Option<String>,
-    /// The owning thread's address beneath the project, `name` or
-    /// `parent/child`, for display.
     pub thread_name: String,
     pub thread_id: String,
-    /// The owning thread's home, for building addresses.
-    #[serde(skip)]
-    pub(crate) thread_home: cairn_uri::ThreadHome,
     pub version: i32,
     /// ISO 8601.
     pub updated_at: String,
@@ -35,20 +30,6 @@ pub struct PageSummary {
     #[serde(skip)]
     pub(crate) artifact_id: String,
 }
-
-/// One page version as the index reads it: output name, version, data,
-/// updated at, thread id, thread name, artifact id, and the thread's parent's
-/// name when it is a child thread.
-type PageIndexRow = (
-    String,
-    i32,
-    String,
-    i64,
-    String,
-    String,
-    String,
-    Option<String>,
-);
 
 /// Narrowings of the index.
 #[derive(Debug, Clone, Default)]
@@ -72,15 +53,13 @@ pub async fn list_project_pages(
     filter: &PageIndexFilter,
 ) -> Result<Vec<PageSummary>, String> {
     let project_id = project_id.to_string();
-    let rows: Vec<PageIndexRow> = db
+    let rows: Vec<(String, i32, String, i64, String, String, String)> = db
         .query_all(
             format!(
-                "SELECT a.output_name, a.version, a.data, a.updated_at, t.id, t.name, a.id,
-                        parent.name
+                "SELECT a.output_name, a.version, a.data, a.updated_at, t.id, t.name, a.id
                  FROM artifacts a
                  JOIN jobs j ON j.id = a.job_id
                  JOIN threads t ON t.id = j.thread_id
-                 LEFT JOIN threads parent ON parent.id = t.parent_thread_id
                  WHERE t.project_id = ?1 AND {}
                    AND a.artifact_type = '{PAGE_ARTIFACT_TYPE}' AND a.output_name LIKE 'pages/%'
                  ORDER BY t.id, a.output_name, a.version DESC, a.created_at DESC",
@@ -96,7 +75,6 @@ pub async fn list_project_pages(
                     row.text(4)?,
                     row.text(5)?,
                     row.text(6)?,
-                    row.opt_text(7)?,
                 ))
             },
         )
@@ -123,9 +101,7 @@ pub async fn list_project_pages(
         .filter(|s| !s.is_empty());
     let mut pages = Vec::new();
     let mut previous: Option<(String, String)> = None;
-    for (output, version, data, updated_at, thread_id, thread_name, artifact_id, parent) in rows {
-        let thread_home = cairn_db::lineage::thread_home(thread_name, parent);
-        let thread_name = thread_home.path();
+    for (output, version, data, updated_at, thread_id, thread_name, artifact_id) in rows {
         let key = (thread_id.clone(), output.clone());
         // Rows arrive newest-first per (thread, name): only the first counts.
         if previous.as_ref() == Some(&key) {
@@ -165,20 +141,13 @@ pub async fn list_project_pages(
         pages.push((
             updated_at,
             PageSummary {
-                uri: cairn_uri::build_node_page_uri(
-                    &project_key,
-                    0,
-                    0,
-                    &thread_home.session_coordinate(),
-                    &name,
-                ),
+                uri: cairn_uri::build_node_page_uri(&project_key, 0, 0, &thread_name, &name),
                 badge: super::data::PageBadge::declaration(&data),
                 artifact_id,
                 name,
                 title,
                 description,
                 thread_name,
-                thread_home,
                 thread_id,
                 version,
                 updated_at: chrono::DateTime::from_timestamp(updated_at, 0)

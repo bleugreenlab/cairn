@@ -138,18 +138,6 @@ pub fn rotation_hook(secret_id: &SecretId, category: Option<SecretCategory>) -> 
             revocation_suffices: false,
         };
     }
-    if id.starts_with("secret-slot:") {
-        return RotationHook {
-            provider: "secret-slot",
-            configured_at: "a secret_slot request card, filed again with rotate: true",
-            guidance:
-                "Issue a new credential at the service the slot's consumer reaches (the storage \
-                 endpoint or the MCP server the slot is bound to), revoke the disclosed one \
-                 there, and store the replacement on a Replace card. The slot keeps its \
-                 reference and its consumer reads the new generation on its next use.",
-            revocation_suffices: false,
-        };
-    }
     if id == "account-device" {
         return RotationHook {
             provider: "cairn-cloud",
@@ -263,11 +251,6 @@ mod tests {
                 server_id: "codex-pool-0".to_string(),
                 serial: 1,
             },
-            CredentialSource::SecretSlot {
-                scope: "ws".to_string(),
-                name: "s3.cairn".to_string(),
-                field: "secretAccessKey".to_string(),
-            },
         ];
         // The exhaustiveness check: adding a variant to `CredentialSource`
         // without adding it above stops compiling here.
@@ -283,8 +266,7 @@ mod tests {
                 | CredentialSource::ModelBackend { .. }
                 | CredentialSource::AccountDevice
                 | CredentialSource::RunMcpBearer { .. }
-                | CredentialSource::CodexPoolMcpBearer { .. }
-                | CredentialSource::SecretSlot { .. } => {}
+                | CredentialSource::CodexPoolMcpBearer { .. } => {}
             }
         }
         all

@@ -139,10 +139,8 @@ impl Execution {
 
 enum Write {
     Describe(Description),
-    /// An item started: retain its callback time even without a machine snapshot.
-    Look {
-        started_ms: i64,
-    },
+    /// An item started: look at the machine's report now.
+    Look,
     End {
         end: End,
         detail: Option<String>,
@@ -257,9 +255,7 @@ impl Ledger {
 
     /// An item of the batch started on its machine.
     pub(crate) fn look(&self) {
-        self.send(Write::Look {
-            started_ms: chrono::Utc::now().timestamp_millis(),
-        });
+        self.send(Write::Look);
     }
 
     pub(crate) fn note_refusal(&self, detail: &str) {
@@ -316,14 +312,7 @@ async fn write_ledger(
                         log::warn!("run batch {id}: could not record what it became: {error}");
                     }
                 }
-                Some(Write::Look { started_ms }) => {
-                    sampler.look(&orch, &db, &id).await;
-                    // Resident commands need not appear in the fleet snapshot,
-                    // and short commands can disappear before it is sampled.
-                    if let Err(error) = record_start(&db, &id, started_ms).await {
-                        log::warn!("run batch {id}: could not record its first item start: {error}");
-                    }
-                }
+                Some(Write::Look) => sampler.look(&orch, &db, &id).await,
                 Some(Write::End { end: kind, detail, output_bytes, at_ms }) => {
                     sampler.look(&orch, &db, &id).await;
                     sampler.flush(&db, &id).await;
@@ -441,23 +430,11 @@ async fn describe(db: &LocalDb, id: &str, description: &Description) -> Result<(
     .map_err(|error| error.to_string())
 }
 
-/// The item-start callback is sufficient evidence of execution, even when
-/// the machine's sampled process inventory has no entry for this batch.
-async fn record_start(db: &LocalDb, id: &str, started_ms: i64) -> Result<(), String> {
-    db.execute(
-        "UPDATE run_batch_requests SET started_ms=?2 WHERE request_id=?1 AND started_ms IS NULL",
-        params![id, started_ms],
-    )
-    .await
-    .map(drop)
-    .map_err(|error| error.to_string())
-}
-
-/// Where the command runs now. Peaks only rise; the earliest start wins.
+/// Where the command runs now. Peaks only rise, and the first start stands.
 async fn record_execution(db: &LocalDb, id: &str, execution: &Execution) -> Result<(), String> {
     db.execute(
         "UPDATE run_batch_requests SET attempt_id=?2, executor_id=?3, machine=?4, generation=?5, \
-         cell_id=COALESCE(?6, cell_id), pid=COALESCE(?7, pid), started_ms=CASE WHEN ?8 > 0 THEN MIN(COALESCE(started_ms, ?8), ?8) ELSE started_ms END, \
+         cell_id=COALESCE(?6, cell_id), pid=COALESCE(?7, pid), started_ms=COALESCE(started_ms, ?8), \
          peak_cpu_milli=CASE WHEN ?9 IS NULL THEN peak_cpu_milli \
                              WHEN peak_cpu_milli IS NULL OR ?9 > peak_cpu_milli THEN ?9 \
                              ELSE peak_cpu_milli END, \
@@ -561,83 +538,6 @@ pub mod testing {
 pub(crate) mod tests {
 
     use super::*;
-    use crate::storage::RowExt;
-
-    #[tokio::test]
-    async fn item_callbacks_record_the_first_start_without_a_machine_snapshot() {
-        let orch = super::super::host_batch_testing::env().await;
-        let db = orch.db.local.clone();
-        testing::seed(&db, "resident", "tool", "job-1", "run-1", "p", 100).await;
-        assert!(orch.fleet.executing_command("resident").is_none());
-        let (tx, rx) = mpsc::unbounded_channel();
-        tx.send(Write::Look { started_ms: 200 }).unwrap();
-        tx.send(Write::Look { started_ms: 300 }).unwrap();
-        tx.send(Write::End {
-            end: End::Answered,
-            detail: None,
-            output_bytes: None,
-            at_ms: 400,
-        })
-        .unwrap();
-        drop(tx);
-        write_ledger(orch.clone(), db.clone(), "resident".into(), rx).await;
-        let row = db
-            .query_one(
-                "SELECT started_ms, executor_id, ended_ms FROM run_batch_requests WHERE request_id='resident'",
-                (),
-                |row| Ok((row.i64(0)?, row.opt_text(1)?, row.i64(2)?)),
-            )
-            .await
-            .unwrap();
-        assert_eq!(row, (200, None, 400));
-        for sampled_start in [150, 250, 0] {
-            record_execution(
-                &db,
-                "resident",
-                &Execution {
-                    started_ms: sampled_start,
-                    ..Execution::default()
-                },
-            )
-            .await
-            .unwrap();
-            let started_ms = db
-                .query_one(
-                    "SELECT started_ms FROM run_batch_requests WHERE request_id='resident'",
-                    (),
-                    |row| row.i64(0),
-                )
-                .await
-                .unwrap();
-            assert_eq!(started_ms, 150);
-        }
-
-        testing::seed(&db, "sampled", "tool", "job-1", "run-1", "p", 100).await;
-        record_execution(
-            &db,
-            "sampled",
-            &Execution {
-                started_ms: 150,
-                ..Execution::default()
-            },
-        )
-        .await
-        .unwrap();
-        let (tx, rx) = mpsc::unbounded_channel();
-        tx.send(Write::Look { started_ms: 200 }).unwrap();
-        drop(tx);
-        write_ledger(orch, db.clone(), "sampled".into(), rx).await;
-        let started_ms = db
-            .query_one(
-                "SELECT started_ms FROM run_batch_requests WHERE request_id='sampled'",
-                (),
-                |row| row.i64(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(started_ms, 150);
-    }
-
     #[test]
     fn a_declared_timeout_sums_in_order_and_takes_the_longest_together() {
         assert_eq!(declared_timeout_ms(&[Some(10), Some(20)], true), Some(30));

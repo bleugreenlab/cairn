@@ -89,13 +89,6 @@ pub(crate) const NODE_PAGE_CONTRACT: ResourceContract = ResourceContract {
             label: "revise a page (files merge per path, null deletes one; other keys replace)",
             example: "write({changes:[{target:\"cairn:~/pages/release-board\",mode:\"patch\",payload:{files:{\"chart.js\":\"...\",\"old.js\":null},promoted:true}}]})",
         },
-        MutationSpec {
-            mode: ChangeMode::Delete,
-            required: &[],
-            optional: &[],
-            label: "delete the page (removes every version and its call log, and closes its tab; the name can be written again from version 1)",
-            example: "write({changes:[{target:\"cairn:~/pages/release-board\",mode:\"delete\"}]})",
-        },
     ],
 };
 

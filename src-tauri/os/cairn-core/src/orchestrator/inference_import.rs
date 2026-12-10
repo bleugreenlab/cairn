@@ -580,7 +580,7 @@ mod tests {
             service: "vllm-dspark".into(),
             env_files: vec![".env.dspark.example".into()],
             env: pairs(&[
-                ("VLLM_HOST", "{host}"),
+                ("VLLM_HOST", "0.0.0.0"),
                 ("VLLM_PORT", "{port}"),
                 ("SERVED_MODEL_NAME", "{servedName}"),
                 ("DSPARK_MODEL", "{model}"),

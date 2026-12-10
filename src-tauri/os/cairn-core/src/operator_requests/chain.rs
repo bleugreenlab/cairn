@@ -18,7 +18,7 @@ use cairn_db::storage::requests as store;
 use serde_json::json;
 
 use super::registry::{self, ActorFacts, RequestConsumer};
-use super::{consumer, now, publish};
+use super::{consumer, now, refresh_facts_for};
 use crate::orchestrator::Orchestrator;
 
 /// What a chain past its window says. The chained request stays open, so the
@@ -148,8 +148,6 @@ async fn file_child(orch: &Orchestrator, chain: &store::RequestChain) -> Result<
             run_id: String::new(),
             principal: cairn_common::identity::PrincipalRef::Machine { device_id: install },
             wake_destination: String::new(),
-            owner_uri: String::new(),
-            answered_by_call: false,
             rationale: format!(
                 "{label} landed {}; its acceptance chains into a rebuild of exactly that commit",
                 chain.commit
@@ -201,12 +199,9 @@ async fn accept_child(
             request.state.as_str()
         )));
     }
-    let published = publish(orch, &request, adapter.as_ref())
+    refresh_facts_for(orch, &request, adapter.as_ref())
         .await
         .map_err(Stop::Refuse)?;
-    if let Some(why) = published.unavailable {
-        return Err(Stop::Refuse(why));
-    }
     let request = store::get_request(db, child)
         .await
         .map_err(read)?
@@ -260,22 +255,18 @@ async fn accept_child(
             None,
         )),
         facts_version: shown.version,
-        shown_facts_version: None,
-        rebound: vec![],
         revision: request.revision,
         candidate_commit: Some(chain.commit.clone()),
         base_commit: facts.base_commit.clone(),
         policy_project_id: facts.policy_project_id.clone(),
         drain: None,
         fenced_command: None,
-        secret_slot: None,
         chained_from: Some(ChainedFrom {
             parent_attempt_id: parent.attempt_id.clone(),
             parent_authorization_event_id: chain_parent_event(orch, &chain.parent_attempt_id)
                 .await?,
             parent_binding_digest: parent.binding.digest.clone(),
         }),
-        carried_from: None,
         operator: parent.operator.clone(),
         appearance: parent.appearance.clone(),
         accepted_at: now(),

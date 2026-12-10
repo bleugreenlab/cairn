@@ -585,7 +585,7 @@ async fn the_hot_statements_stay_on_their_indexes() {
     let plan_uses = |plan: &str, index: &str| {
         assert!(plan.contains(index), "expected {index}, got {plan}");
         assert!(!plan.contains("SCAN"), "a scan: {plan}");
-        assert!(!crate::storage::plan_has_sort(plan), "a sort: {plan}");
+        assert!(!plan.contains("SORTER"), "a sort: {plan}");
     };
     let filter = EventFilter::default();
 
@@ -711,7 +711,7 @@ async fn the_hot_statements_stay_on_their_indexes() {
             by_id.contains("SEARCH")
                 && !by_id.contains("SCAN")
                 && !by_id.contains("idx_events_run")
-                && !crate::storage::plan_has_sort(&by_id),
+                && !by_id.contains("SORTER"),
             "{by_id}"
         );
         let mut scopes = runs;
@@ -723,9 +723,7 @@ async fn the_hot_statements_stay_on_their_indexes() {
     }
     let locate = query_plan(&db, statements::LOCATE_EVENT, vec![text("event")]).await;
     assert!(
-        locate.contains("SEARCH")
-            && !locate.contains("SCAN")
-            && !crate::storage::plan_has_sort(&locate),
+        locate.contains("SEARCH") && !locate.contains("SCAN") && !locate.contains("SORTER"),
         "{locate}"
     );
 
@@ -1353,7 +1351,7 @@ async fn filtered_window_keeps_the_run_sequence_plan() {
     let plan_uses = |plan: &str, index: &str| {
         assert!(plan.contains(index), "expected {index}, got {plan}");
         assert!(!plan.contains("SCAN"), "a scan: {plan}");
-        assert!(!crate::storage::plan_has_sort(plan), "a sort: {plan}");
+        assert!(!plan.contains("SORTER"), "a sort: {plan}");
     };
     plan_uses(
         &query_plan(
@@ -1556,9 +1554,7 @@ async fn rowid_lookup_seeks_the_hot_rowid_not_the_whole_run() {
     .await;
     assert!(plan.contains("SEARCH") && plan.contains("rowid"), "{plan}");
     assert!(
-        !plan.contains("SCAN")
-            && !plan.contains("idx_events_run")
-            && !crate::storage::plan_has_sort(&plan),
+        !plan.contains("SCAN") && !plan.contains("idx_events_run") && !plan.contains("SORTER"),
         "{plan}"
     );
 }
@@ -2073,7 +2069,7 @@ async fn matching_selector_applies_quarantine_before_the_predicate() {
 async fn history_capability_initialization_fails_closed_on_a_broken_catalog() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("broken-catalog.db");
-    let db = LocalDb::open_unsynced_for_test(&path).await.unwrap();
+    let db = LocalDb::open(&path).await.unwrap();
     db.execute_batch("CREATE TABLE history_tier(execution_id TEXT PRIMARY KEY)")
         .await
         .unwrap();
@@ -2181,7 +2177,7 @@ async fn cached_prefix_and_chronological_statements_keep_keyed_access() {
     .await;
     assert!(
         chat.contains("SEARCH")
-            && chat.contains("idx_events_run_")
+            && chat.contains("idx_events_run_id")
             && !chat.contains("SCAN")
             && !chat.contains("idx_events_type_run"),
         "{chat}"

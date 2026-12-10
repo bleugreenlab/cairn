@@ -162,10 +162,7 @@ mod tests {
     use super::*;
     use crate::runs::watchdog_ledger::{
         arm_watchdog, claim_watchdog_recovery, finish_watchdog_recovery, get_watchdog_lease,
-        heartbeat_watchdog, refresh_watchdog_progress, NewWatchdogLease, WatchdogIdentity,
-        WatchdogLeaseState, WatchdogPhase, WatchdogProgressWriter,
-        WATCHDOG_PROGRESS_DEADLINE_MARGIN_SECS, WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS,
-        WATCHDOG_SHORTEST_PHASE_SECS,
+        heartbeat_watchdog, NewWatchdogLease, WatchdogIdentity, WatchdogLeaseState, WatchdogPhase,
     };
 
     struct CountingRecovery {
@@ -336,64 +333,6 @@ mod tests {
         .unwrap();
         assert_eq!(report.claimed, 0);
         assert_eq!(recovery.calls.load(Ordering::SeqCst), 0);
-    }
-
-    /// Coalesced progress writes leave a progressing turn's durable deadline
-    /// ahead of every sweep, even with its heartbeat discounted entirely; once
-    /// the worker stops, the same lease is recovered.
-    #[tokio::test]
-    async fn coalesced_progress_keeps_a_progressing_lease_and_releases_a_stopped_one() {
-        let (db, identity) = fixture("boot-a").await;
-        let recovery = CountingRecovery {
-            calls: AtomicUsize::new(0),
-            db: db.clone(),
-        };
-        let phase = WatchdogPhase::PostToolContinuation;
-        let mut writer = WatchdogProgressWriter::default();
-        let mut last_write = 0;
-        // A post-tool turn progressing every second, from the fixture's arming.
-        for now in 100..=164 {
-            let deadline = now + WATCHDOG_SHORTEST_PHASE_SECS;
-            let due = writer
-                .refresh(&identity, phase, deadline, now, || Ok::<_, ()>(true))
-                .is_some();
-            if due {
-                assert!(
-                    refresh_watchdog_progress(&db, &identity, phase, deadline, now, now)
-                        .await
-                        .unwrap()
-                );
-                last_write = now;
-            }
-            // Heartbeat grace 0 isolates the deadline: the sweep would act on
-            // the deadline alone.
-            let report =
-                reconcile_watchdog_leases(&db, ReconcileScope::Periodic, now, 0, &recovery)
-                    .await
-                    .unwrap();
-            assert_eq!(report.claimed, 0, "swept a progressing lease at {now}");
-            let lease = get_watchdog_lease(&db, "run", "session", "provider-turn")
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(lease.phase_deadline_at - now >= WATCHDOG_PROGRESS_DEADLINE_MARGIN_SECS);
-        }
-        // The run ends with the last durable write as old as coalescing lets
-        // one get (writes at 100, 113, ..., 152; the next is due at 165).
-        assert_eq!(164 - last_write, WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS - 1);
-
-        // The worker stops: no progress, no heartbeat since arming at 100.
-        let report = reconcile_watchdog_leases(
-            &db,
-            ReconcileScope::Periodic,
-            300,
-            DEFAULT_HEARTBEAT_GRACE_SECS,
-            &recovery,
-        )
-        .await
-        .unwrap();
-        assert_eq!(report.recovered, 1);
-        assert_eq!(recovery.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

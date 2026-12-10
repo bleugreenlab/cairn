@@ -17,7 +17,7 @@
 //!
 //! A batch no machine has been handed yet is `parked`: its row names what it
 //! waits for and holds no branch, and it becomes `running` when it is
-//! granted a machine ([`bind_granted`]). A parked row never claims work that exists
+//! admitted ([`mark_admitted`]). A parked row never claims work that exists
 //! nowhere.
 //!
 //! A runner restart does not settle it. Only the batch's report, or evidence
@@ -79,9 +79,8 @@ pub struct DetachedBatch {
     /// The batch's normalized payload, compared by the reissue refusal.
     pub identity: Option<String>,
     pub commits: bool,
-    /// Branch commit authority, derived by the canonical predicate when read
-    /// and ended by [`Self::published_ms`]. The stored cache is not authority
-    /// for legacy rows.
+    /// Branch commit authority, derived by the canonical predicate when read.
+    /// The stored cache is not authority for legacy rows.
     pub holds_branch: bool,
     pub state: DetachedState,
     pub verdict: Option<String>,
@@ -100,11 +99,6 @@ pub struct DetachedBatch {
     pub waiting_on: Option<String>,
     /// What a lost batch's machine reported after it was settled lost.
     pub late_report: Option<LateReport>,
-    /// When its commit barrier finished ([`release_published`]): its commit
-    /// is published, or it had none to publish. From then on it holds no
-    /// branch, though its call may still be waiting inline for the write
-    /// checks that commit fired.
-    pub published_ms: Option<i64>,
     /// The number its ledger row took within its job: its `batches/{n}`
     /// handle. `None` for a batch received before the ledger existed.
     pub number: Option<u64>,
@@ -133,10 +127,9 @@ pub struct LateReport {
 const COLUMNS: &str = "request_id,job_id,run_id,label,identity,commits,holds_branch,state,verdict,output,commit_id,reason,lost_evidence,created_ms,settled_ms,notified_ms,settlement_json,waiting_on,late_report";
 
 /// [`COLUMNS`] and the batch's number from its ledger row, for every read.
-const SELECT_COLUMNS: &str = "request_id,job_id,run_id,label,identity,commits,holds_branch,state,verdict,output,commit_id,reason,lost_evidence,created_ms,settled_ms,notified_ms,settlement_json,waiting_on,late_report,(SELECT r.number FROM run_batch_requests r WHERE r.request_id=run_batch_detached.request_id),published_ms";
+const SELECT_COLUMNS: &str = "request_id,job_id,run_id,label,identity,commits,holds_branch,state,verdict,output,commit_id,reason,lost_evidence,created_ms,settled_ms,notified_ms,settlement_json,waiting_on,late_report,(SELECT r.number FROM run_batch_requests r WHERE r.request_id=run_batch_detached.request_id)";
 
 fn from_row(row: &cairn_db::turso::Row) -> DbResult<DetachedBatch> {
-    let published_ms = row.opt_i64(20)?;
     Ok(DetachedBatch {
         request_id: row.text(0)?,
         job_id: row.text(1)?,
@@ -146,12 +139,10 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<DetachedBatch> {
         commits: row.i64(5)? != 0,
         // Host batches cannot carry commit authority. Ignore legacy cached
         // hold bits, including commitless home batches recorded as holding.
-        // A published batch has nothing left to move on its branch.
         holds_branch: super::super::durable_suspend::run_batch_holds_branch(
             row.i64(5)? != 0,
             false,
-        ) && published_ms.is_none()
-            && DetachedState::parse(&row.text(7)?) == DetachedState::Running,
+        ),
         state: DetachedState::parse(&row.text(7)?),
         verdict: row.opt_text(8)?,
         output: row.opt_text(9)?,
@@ -171,7 +162,6 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<DetachedBatch> {
             .opt_text(18)?
             .and_then(|json| serde_json::from_str(&json).ok()),
         number: row.opt_i64(19)?.and_then(|n| u64::try_from(n).ok()),
-        published_ms,
     })
 }
 
@@ -584,9 +574,6 @@ pub enum BatchProgress {
         delta_bytes: Option<u64>,
         since_ms: i64,
     },
-    /// Its result is published and its branch released; its call is still
-    /// waiting inline for the write checks its commit fired.
-    AwaitingWriteChecks { since_ms: i64 },
 }
 
 impl BatchProgress {
@@ -605,7 +592,6 @@ impl BatchProgress {
             Self::Placed { on } => format!("placed on {on}"),
             Self::InRunner => "received".to_string(),
             Self::Settling | Self::Publishing { .. } => "publishing".to_string(),
-            Self::AwaitingWriteChecks { .. } => "published, awaiting write checks".to_string(),
         }
     }
 }
@@ -702,17 +688,8 @@ impl BatchProgress {
             Self::Settling => {
                 "publishing its result now; a commit it carries is being written".to_string()
             }
-            Self::AwaitingWriteChecks { since_ms } => published_phrase(*since_ms),
         }
     }
-}
-
-/// A batch whose barrier finished at `since_ms`, as every surface says it.
-fn published_phrase(since_ms: i64) -> String {
-    let since = chrono::DateTime::from_timestamp_millis(since_ms)
-        .map(|time| time.format("%H:%M:%S UTC").to_string())
-        .unwrap_or_else(|| "unknown".into());
-    format!("published its result at {since} and holds no branch; its call is waiting for the write checks its commit fired")
 }
 
 /// The longest preparation detail a progress line quotes: a setup command
@@ -814,11 +791,6 @@ pub enum LiveState {
     Publishing {
         phase: String,
     },
-    /// Its barrier finished at `since_ms` ([`DetachedBatch::published_ms`]):
-    /// nothing of it is left to publish, and its call waits for write checks.
-    Published {
-        since_ms: i64,
-    },
     /// Not yet handed to the fleet; `waiting` is what it waits for.
     Parked {
         waiting: String,
@@ -867,9 +839,6 @@ impl LiveState {
     fn headline(&self) -> String {
         match self {
             Self::Publishing { phase } => phase.clone(),
-            Self::Published { .. } => {
-                "published; its call is waiting for its write checks".to_string()
-            }
             Self::Parked { waiting } => format!("parked, {waiting}"),
             Self::Preparing { on } => format!("preparing on `{on}`"),
             Self::Placed { on } => format!("running on `{on}`"),
@@ -887,10 +856,6 @@ impl LiveState {
         match self {
             Self::Parked { waiting } => format!("it has not started: it is {waiting}, and it holds no branch until a machine has it"),
             Self::Publishing { phase } => format!("it is {phase}; its branch releases when the result settles"),
-            Self::Published { since_ms } => format!(
-                "it {}. Its result returns on that call; writers on its branch are not held by it",
-                published_phrase(*since_ms)
-            ),
             Self::Preparing { on } => format!("`{on}` is preparing it; none of its commands has started yet"),
             Self::Placed { on } => format!("it is running on `{on}`"),
             Self::Unplaced { wait } => format!("no machine has taken it: it is {wait}"),
@@ -909,9 +874,6 @@ impl LiveState {
 /// one.
 pub fn live_state(orch: &Orchestrator, batch: &DetachedBatch) -> LiveState {
     let request_id = batch.request_id.as_str();
-    if let Some(since_ms) = batch.published_ms {
-        return LiveState::Published { since_ms };
-    }
     if let Some(progress) = live_publication(request_id).or_else(|| {
         orch.fleet
             .observed_publication(request_id)
@@ -1222,14 +1184,6 @@ pub(crate) fn steered_answer_text(handle: &str, from: &str) -> String {
     )
 }
 
-/// [`steered_answer_text`] for a batch no machine has yet: it keeps its place
-/// in the queue rather than running.
-pub(crate) fn steered_unplaced_answer_text(handle: &str, from: &str, waiting: &str) -> String {
-    format!(
-        "This batch has not started yet: it is {waiting}. This call answered early so an escalated message from {from} could reach you; it follows this result. Nothing was cancelled, and the batch keeps its place in the queue. When it settles, Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands and its whole lifecycle. Do not re-run it; cancel it there if the message means you no longer need it."
-    )
-}
-
 /// What a call answers with when its batch finished after a sibling call
 /// suspended its turn and its carrier ended the call with it. Nobody reads this
 /// reply; the result itself went to the job as a notice.
@@ -1450,23 +1404,6 @@ pub(crate) async fn insert_converted(
     reason: &str,
     now_ms: i64,
 ) -> DbResult<()> {
-    insert_converted_as(c, wait_id, job_id, run_id, condition, reason, now_ms, None).await
-}
-
-/// [`insert_converted`] for a batch whose stage is known: `waiting_on` names
-/// what a batch no machine has yet waits for, and its row is written parked,
-/// for its live control to admit ([`super::BatchControl::adopt_converted_row`]).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn insert_converted_as(
-    c: &cairn_db::storage::TrackedConnection,
-    wait_id: &str,
-    job_id: &str,
-    run_id: &str,
-    condition: &crate::mcp::handlers::durable_suspend::Condition,
-    reason: &str,
-    now_ms: i64,
-    waiting_on: Option<&str>,
-) -> DbResult<()> {
     let crate::mcp::handlers::durable_suspend::Condition::RunBatch {
         request_id,
         commits,
@@ -1482,10 +1419,10 @@ pub(crate) async fn insert_converted_as(
         .as_ref()
         .and_then(|settlement| serde_json::to_string(settlement).ok());
     c.execute(
-        "INSERT OR IGNORE INTO run_batch_detached(request_id,job_id,run_id,label,identity,commits,holds_branch,state,reason,created_ms,settlement_json,waiting_on)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?12 IS NULL THEN 'running' ELSE 'parked' END,?8,?9,
+        "INSERT OR IGNORE INTO run_batch_detached(request_id,job_id,run_id,label,identity,commits,holds_branch,state,reason,created_ms,settlement_json)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,'running',?8,?9,
            COALESCE((SELECT json_extract(condition_json,'$.settlement')
-             FROM agent_waits WHERE id=?11),?10),?12)",
+             FROM agent_waits WHERE id=?11),?10))",
         params![
             request_id.as_str(),
             job_id,
@@ -1497,8 +1434,7 @@ pub(crate) async fn insert_converted_as(
             reason,
             now_ms,
             settlement,
-            wait_id,
-            waiting_on
+            wait_id
         ],
     )
     .await?;
@@ -1798,46 +1734,6 @@ pub async fn for_job(db: &LocalDb, job_id: &str) -> Result<Vec<DetachedBatch>, S
     .map_err(|error| error.to_string())
 }
 
-/// Record the bound execution metadata and hold in the same durable operation.
-/// A restart must never see running authority with the provisional base.
-/// Cancel notes can be patched concurrently without the runner's record gate;
-/// their durable provenance wins over the replacement snapshot.
-pub(crate) async fn bind_granted(
-    db: &LocalDb,
-    request_id: &str,
-    holds_branch: bool,
-    settlement_json: &str,
-) -> Result<bool, String> {
-    db.execute(
-        "UPDATE run_batch_detached SET state='running',holds_branch=?2,waiting_on=NULL,settlement_json=json_set(?3,'$.cancelled',json(COALESCE(json_extract(settlement_json,'$.cancelled'),json_extract(?3,'$.cancelled'),'null')),'$.late_cancel',COALESCE(json_extract(settlement_json,'$.late_cancel'),json_extract(?3,'$.late_cancel'))) WHERE request_id=?1 AND state IN ('parked','running')",
-        (request_id.to_owned(), holds_branch as i64, settlement_json.to_owned()),
-    ).await
-        .map(|changed| changed > 0)
-        .map_err(|error| format!("bind detached run batch: {error}"))
-}
-
-/// Withdraw a candidate that never reached Granted. The completed database
-/// write is observed before this runs, so it cannot race a late COMMIT.
-pub(crate) async fn discard_granted(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    request_id: &str,
-    settlement_json: &str,
-) -> Result<(), String> {
-    let changed = db.execute(
-        "UPDATE run_batch_detached SET state='parked',holds_branch=0,waiting_on='waiting to be placed',settlement_json=json_set(?2,'$.cancelled',json(COALESCE(json_extract(settlement_json,'$.cancelled'),json_extract(?2,'$.cancelled'),'null')),'$.late_cancel',COALESCE(json_extract(settlement_json,'$.late_cancel'),json_extract(?2,'$.late_cancel'))) WHERE request_id=?1 AND state='running' AND published_ms IS NULL",
-        (request_id.to_owned(), settlement_json.to_owned()),
-    ).await.map_err(|error| format!("Could not withdraw durable grant: {error}"))?;
-    if changed > 0 {
-        if let Some(batch) = load(db, request_id).await? {
-            if batch.commits {
-                crate::orchestrator::base_advance::on_branch_hold_released(orch, &batch.job_id);
-            }
-        }
-    }
-    Ok(())
-}
-
 /// A parked batch has been submitted to the fleet. Its state changes without
 /// changing commit authority's hold. `false` when the row was not parked.
 pub(crate) async fn mark_admitted(
@@ -1860,63 +1756,6 @@ pub(crate) async fn mark_admitted(
     })
     .await
     .map_err(|error| format!("admit detached run batch: {error}"))
-}
-
-/// The batch's commit barrier has finished: its commit is published, or it had
-/// none to publish. Nothing it still does can move its branch, so its hold ends
-/// here rather than when its call answers, which for a committing batch is
-/// after the inline wait for its write checks (up to two minutes). A fixer
-/// commit from that wave publishes through its own branch preparation, never
-/// under this batch's hold. The row itself stays unsettled until the call
-/// answers. `true` when this call released it.
-pub(crate) async fn release_published(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    request_id: &str,
-) -> Result<bool, String> {
-    let now = chrono::Utc::now().timestamp_millis();
-    let id = request_id.to_string();
-    let released = db
-        .write(|c| {
-            let id = id.clone();
-            Box::pin(async move {
-                let changed = c
-                    .execute(
-                        "UPDATE run_batch_detached SET published_ms=?2,holds_branch=0 WHERE request_id=?1 AND state IN ('parked','running') AND published_ms IS NULL",
-                        params![id.clone(), now],
-                    )
-                    .await?;
-                if changed == 0 {
-                    return Ok(None);
-                }
-                let mut rows = c
-                    .query(
-                        "SELECT job_id, commits FROM run_batch_detached WHERE request_id=?1",
-                        params![id],
-                    )
-                    .await?;
-                Ok(match rows.next().await? {
-                    Some(row) => Some((row.text(0)?, row.i64(1)? != 0)),
-                    None => None,
-                })
-            })
-        })
-        .await
-        .map_err(|error| format!("release published run batch: {error}"))?;
-    let Some((job_id, commits)) = released else {
-        return Ok(false);
-    };
-    if let Some(control) = live_control(request_id) {
-        *control
-            .publication
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) =
-            Some(BatchProgress::AwaitingWriteChecks { since_ms: now });
-    }
-    if commits {
-        crate::orchestrator::base_advance::on_branch_hold_released(orch, &job_id);
-    }
-    Ok(true)
 }
 
 /// Restate what a parked batch waits for.
@@ -2044,7 +1883,7 @@ async fn finish(
     request_id: &str,
     finish: Finish<'_>,
     notify: bool,
-) -> Result<Option<(DetachedBatch, bool)>, String> {
+) -> Result<Option<DetachedBatch>, String> {
     let parked = matches!(finish, Finish::Parked { .. });
     let (state, verdict, output, commit, evidence) = match finish {
         Finish::Settled {
@@ -2088,18 +1927,6 @@ async fn finish(
             evidence.clone(),
         );
         Box::pin(async move {
-            // Terminal rows correctly derive no current hold. Remember the
-            // authority this transition discharges inside the same transaction,
-            // so its release is neither lost nor emitted for an ungranted row.
-            let mut before = c.query(
-                &format!("SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE request_id=?1"),
-                params![id.clone()],
-            ).await?;
-            let held_branch = match before.next().await? {
-                Some(row) => from_row(&row)?.holds_branch,
-                None => return Ok(None),
-            };
-            drop(before);
             let now = chrono::Utc::now().timestamp_millis();
             let changed = c
                 .execute(
@@ -2131,7 +1958,7 @@ async fn finish(
                 .await?;
                 batch.notified_ms = Some(now);
             }
-            Ok(Some((batch, held_branch)))
+            Ok(Some(batch))
         })
     })
     .await
@@ -2153,13 +1980,11 @@ async fn end(
     how: Finish<'_>,
     notify: bool,
 ) -> Result<Option<DetachedBatch>, String> {
-    let Some((batch, held_branch)) = finish(db, request_id, how, notify).await? else {
-        return Ok(None);
-    };
-    if held_branch {
+    let ended = finish(db, request_id, how, notify).await?;
+    if let Some(batch) = ended.as_ref().filter(|batch| batch.holds_branch) {
         crate::orchestrator::base_advance::on_branch_hold_released(orch, &batch.job_id);
     }
-    Ok(Some(batch))
+    Ok(ended)
 }
 
 /// Settle a running batch as lost, naming the evidence that it can no longer
@@ -2484,7 +2309,6 @@ pub mod testing {
             settlement: None,
             waiting_on: None,
             late_report: None,
-            published_ms: None,
             number: None,
         }
     }
@@ -2618,42 +2442,6 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // A binder may have snapshotted the settlement before either cancel
-        // note landed. Both its atomic replacement and a withdrawn grant's
-        // restoration must retain the independently recorded provenance.
-        let stale = serde_json::to_string(&row.settlement).unwrap();
-        note_on_settlement(
-            db,
-            "cancel-attribution",
-            SettlementNote::LateCancel("first late cancel".into()),
-        )
-        .await
-        .unwrap();
-        assert!(bind_granted(db, "cancel-attribution", true, &stale)
-            .await
-            .unwrap());
-        let bound = load(db, "cancel-attribution").await.unwrap().unwrap();
-        assert_eq!(
-            bound.settlement.as_ref().unwrap().cancelled.as_ref(),
-            Some(&first)
-        );
-        assert_eq!(
-            bound.settlement.as_ref().unwrap().late_cancel.as_deref(),
-            Some("first late cancel")
-        );
-        discard_granted(&orch, db, "cancel-attribution", &stale)
-            .await
-            .unwrap();
-        let restored = load(db, "cancel-attribution").await.unwrap().unwrap();
-        assert_eq!(restored.state, DetachedState::Parked);
-        assert_eq!(
-            restored.settlement.as_ref().unwrap().cancelled.as_ref(),
-            Some(&first)
-        );
-        assert_eq!(
-            restored.settlement.as_ref().unwrap().late_cancel.as_deref(),
-            Some("first late cancel")
-        );
         let bare: Vec<Option<String>> = db
             .query_all(
                 "SELECT settlement_json FROM run_batch_detached WHERE request_id='captured'",
@@ -2726,7 +2514,7 @@ mod tests {
         // The row may have been inserted before comparison, or only after
         // settlement completed and the call's transport closed.
         record_snapshot(db, "req-1", &attribution).await.unwrap();
-        let (settled, _) = finish(
+        let settled = finish(
             db,
             "req-1",
             Finish::Settled {
@@ -2902,52 +2690,7 @@ mod tests {
                 let mut held = running(request);
                 held.commits = true;
                 insert(db, &held).await.unwrap();
-                assert!(load(db, request).await.unwrap().unwrap().holds_branch);
             }
-            let mut published = running("req-published");
-            published.commits = true;
-            insert(db, &published).await.unwrap();
-            db.execute(
-                "UPDATE run_batch_detached SET published_ms=1 WHERE request_id='req-published'",
-                (),
-            )
-            .await
-            .unwrap();
-            let (terminal, released) = finish(
-                db,
-                "req-published",
-                Finish::Lost {
-                    evidence: "gone after publication",
-                },
-                false,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert!(!released, "publication already discharged the branch hold");
-            assert!(!terminal.holds_branch);
-            assert!(finish(
-                db,
-                "req-published",
-                Finish::Lost {
-                    evidence: "repeated report"
-                },
-                false,
-            )
-            .await
-            .unwrap()
-            .is_none());
-            let mut queued = running("req-ungranted");
-            queued.commits = true;
-            queued.state = DetachedState::Parked;
-            insert(db, &queued).await.unwrap();
-            assert!(
-                !load(db, "req-ungranted")
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .holds_branch
-            );
             let pending = || async {
                 crate::orchestrator::conflict_session::list_pending_replay_requests(db)
                     .await
@@ -2973,8 +2716,6 @@ mod tests {
                         .unwrap()
                         .is_some());
                     }
-                    let request = if settled { "req-settled" } else { "req-lost" };
-                    assert!(!load(db, request).await.unwrap().unwrap().holds_branch);
                 }
             };
 
@@ -3245,14 +2986,10 @@ mod tests {
     }
     /// The ending functions, enumerated from the source: a detached row leaves
     /// `parked` or `running` in exactly one production statement, inside
-    /// [`finish`]. Grant binding and legacy admission move rows to `running`;
-    /// withdrawing an unsent grant restores `parked` without ending the batch;
-    /// `finish` is called only by [`end`]; the branch-hold release is called
-    /// by `end`, by withdrawal of an unsent grant, and by [`release_published`],
-    /// which ends the hold of a
-    /// batch whose commit is published without ending the batch, and only
-    /// for a row it moved to published itself; and every way a batch ends
-    /// reaches `end`. No other
+    /// [`finish`]; the only other state write is [`mark_admitted`] moving a
+    /// parked row to `running`, which ends nothing;
+    /// `finish` is called only by [`end`]; `end` is the only caller of the
+    /// branch-hold release; and every way a batch ends reaches `end`. No other
     /// production module of the run path, or the durable-suspend resolution
     /// that converts waits into these rows, writes a row's state. A new ending
     /// that bypassed `end` would leave the branch held until some unrelated
@@ -3283,30 +3020,19 @@ mod tests {
         }
         let own = production(include_str!("detached.rs"));
         let state_write = "UPDATE run_batch_detached SET state";
-        assert_eq!(own.matches(state_write).count(), 4);
+        assert_eq!(own.matches(state_write).count(), 2);
         assert!(body(&own, "async fn finish(").contains(state_write));
         let admission = body(&own, "pub(crate) async fn mark_admitted(");
         assert!(
             admission.contains("SET state='running',") && admission.contains("AND state='parked'"),
-            "legacy admission only admits a parked row"
-        );
-        let binding = body(&own, "pub(crate) async fn bind_granted(");
-        assert!(binding.contains("SET state='running',") && binding.contains("settlement_json="));
-        let rollback = body(&own, "pub(crate) async fn discard_granted(");
-        assert!(
-            rollback.contains("SET state='parked',") && rollback.contains("AND state='running'")
+            "the one state write outside `finish` only admits a parked row"
         );
         let release = "base_advance::on_branch_hold_released";
         assert!(body(&own, "async fn end(").contains(release));
-        let published = body(&own, "pub(crate) async fn release_published(");
-        assert!(
-            published.contains(release) && published.contains("AND published_ms IS NULL"),
-            "publication releases a hold once, for the row it moved"
-        );
         assert_eq!(
             own.matches(&format!("{release}(")).count(),
-            3,
-            "only ending, publication, and withdrawal release a detached batch's hold"
+            1,
+            "only `end` releases a detached batch's hold"
         );
         // The definition and the one call, in `end`.
         assert_eq!(

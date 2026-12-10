@@ -11,15 +11,10 @@
 //! result records its tree's whole finding set (`lintFindings.tree` in
 //! `target_results_json`), so the main cadence's lint row over a main tip, or
 //! any other lane's row over a tree with the same lint inputs, is that tree's
-//! baseline. The base is keyed by its lint input key under the definition that
-//! governs the base, exactly as the base's row was recorded, so a docs-only
-//! merge that the cadence never re-ran still finds the row its inputs share,
-//! and a branch that edits the lint configuration still subtracts what the base
-//! recorded. For InTree that is the base commit's own contract. For Workspace
-//! it is the definition the caller's lane was sealed with ([`BaselineGoverning`]),
-//! with the Workspace effective-input projection folded in as every Workspace
-//! lane's key is; the store is never consulted here, so a publication landing
-//! after the seal cannot change the key.
+//! baseline. The base is keyed by its lint input key under the base's OWN
+//! contract, exactly as the base's row was recorded, so a docs-only merge that
+//! the cadence never re-ran still finds the row its inputs share, and a branch
+//! that edits the lint configuration still subtracts what the base recorded.
 //!
 //! The transport is a file, `CAIRN_CHECK_LINT_BASELINE`, written from the
 //! `*_CONTENT` variable like the other check transports. It is shipped only
@@ -36,13 +31,9 @@
 //! that ships no set keys exactly as it did before the set existed, which is
 //! what lets the lookup below name a base's own whole-tree row.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use cairn_config::project_source::ConfigRevision;
-
-use crate::config::project_settings::{CheckCommand, ExecutionProjectPolicy};
 use crate::execution::checks::{check_input_hash, checks_contract_at_commit};
 use crate::execution::inputs::{ResolvedInputs, TreeBlobs, TreeSnapshot};
 use crate::jj::{logical_tree_hash, tree_entries, JjEnv};
@@ -75,54 +66,8 @@ pub(crate) struct LintBaselineTransport {
     pub(crate) missing: Option<String>,
 }
 
-/// Which definition keys the base's row, taken from the caller's one retained
-/// contract load and never re-read from the configuration store.
-#[derive(Debug, Clone)]
-pub(crate) enum BaselineGoverning {
-    /// Each commit declares its own checks, so the base's are read from the base.
-    InTree,
-    /// The lane's sealed store revision governs every commit, the base included.
-    Workspace(Box<SealedWorkspaceBaseline>),
-}
-
-/// The definitions a Workspace lane was sealed with.
-#[derive(Debug, Clone)]
-pub(crate) struct SealedWorkspaceBaseline {
-    revision: ConfigRevision,
-    checks: HashMap<String, CheckCommand>,
-    extra_inputs: HashMap<String, Vec<String>>,
-    policy: ExecutionProjectPolicy,
-}
-
-impl BaselineGoverning {
-    /// From one loaded contract's parts: its governing revision selects the
-    /// source, and a Workspace revision always arrives with its sealed policy.
-    pub(crate) fn sealed(
-        revision: &ConfigRevision,
-        checks: &HashMap<String, CheckCommand>,
-        extra_inputs: &HashMap<String, Vec<String>>,
-        policy: Option<&ExecutionProjectPolicy>,
-    ) -> Self {
-        match revision {
-            ConfigRevision::WorkspaceCommit { .. } => {
-                Self::Workspace(Box::new(SealedWorkspaceBaseline {
-                    revision: revision.clone(),
-                    checks: checks.clone(),
-                    extra_inputs: extra_inputs.clone(),
-                    policy: policy
-                        .expect("a Workspace contract seals its preparation")
-                        .clone(),
-                }))
-            }
-            ConfigRevision::InTreeCommit(_) | ConfigRevision::InTreeCheckout => Self::InTree,
-        }
-    }
-}
-
 /// Where the base lives and how a reader names it.
 pub(crate) struct LintBaselineSource<'a> {
-    /// The definition the caller's lane is governed by.
-    pub(crate) governing: &'a BaselineGoverning,
     pub(crate) jj: &'a JjEnv,
     /// The object database the base's contract is read from.
     pub(crate) object_repository: &'a Path,
@@ -194,43 +139,13 @@ pub(crate) fn lint_baseline(
         Ok(tree) => transport.tree = tree,
         Err(error) => return missing(transport, format!("the base tree is unreadable: {error}")),
     }
-    let base_contract;
-    let (checks, extra_inputs, workspace_policy) = match source.governing {
-        BaselineGoverning::InTree => {
-            // The project's selected source, as every InTree reader takes it; an
-            // InTree context opens no store, so nothing here reads a HEAD.
-            let context =
-                match crate::config::project_source_context::ProjectSourceContext::load_blocking(
-                    &db, project_id,
-                ) {
-                    Ok(context) => context,
-                    Err(error) => return missing(transport, error),
-                };
-            if context.is_workspace() {
-                return missing(
-                    transport,
-                    "the lane was sealed under InTree but the project now selects Workspace"
-                        .to_string(),
-                );
-            }
-            let Some(contract) =
-                checks_contract_at_commit(&context.source(), source.object_repository, source.base)
-            else {
-                return missing(
-                    transport,
-                    "the base declares no readable checks contract".to_string(),
-                );
-            };
-            base_contract = contract.contract;
-            (&base_contract.checks, &base_contract.extra_inputs, None)
-        }
-        BaselineGoverning::Workspace(sealed) => {
-            if let Err(error) = sealed.revision.validate_for_project(project_id) {
-                return missing(transport, error);
-            }
-            (&sealed.checks, &sealed.extra_inputs, Some(&sealed.policy))
-        }
+    let Some(contract) = checks_contract_at_commit(source.object_repository, source.base) else {
+        return missing(
+            transport,
+            "the base declares no readable checks contract".to_string(),
+        );
     };
+    let checks = contract.contract.checks;
     let Some(check) = checks.get(check_name) else {
         return missing(
             transport,
@@ -243,34 +158,24 @@ pub(crate) fn lint_baseline(
         repository: source.repository,
     };
     let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
-    let inputs = ResolvedInputs::resolve(checks, extra_inputs, &snapshot);
+    let inputs = ResolvedInputs::resolve(&checks, &contract.contract.extra_inputs, &snapshot);
     // The base's row was recorded by a run of the base itself, against a change
     // this lookup does not know. A base-subtracting check is not base-relative,
     // so its key never reads the change, and that run shipped no finding set,
     // so its key folds none: the lookup names it with an unknown change, which
     // folds neither.
-    let input_hash = check_input_hash(
+    transport.input_hash = check_input_hash(
         check,
         inputs.for_check(check_name),
         entries.as_deref(),
         &transport.tree,
         crate::execution::checks::CheckChange::unknown(check_name),
     );
-    transport.input_hash = match workspace_policy {
-        Some(policy) => crate::execution::check_identity::workspace_input_hash(
-            &input_hash,
-            check,
-            policy,
-            extra_inputs,
-        ),
-        None => input_hash,
-    };
     match crate::execution::cache::latest_lint_tree_findings(
         db,
         project_id,
         check_name,
         &transport.input_hash,
-        workspace_policy.is_some(),
     ) {
         Ok(Some(fingerprints)) => {
             transport.fingerprints = Some(fingerprints);

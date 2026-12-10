@@ -511,26 +511,17 @@ fn pool_of(payload: &Value, key: &str) -> Result<(String, bool), String> {
     Ok((pool.to_string(), all))
 }
 
-async fn actor(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    named: Option<&str>,
-) -> Result<String, String> {
-    if request.is_desktop_operator() {
-        return Ok(named
+async fn actor(orch: &Orchestrator, request: &McpCallbackRequest, named: Option<&str>) -> String {
+    match cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
+        .await
+    {
+        Ok(agent) => agent.home,
+        Err(_) => named
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .unwrap_or("operator")
-            .to_string());
+            .to_string(),
     }
-    if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
-        return Err(
-            "Inference changes require the desktop operator or an authenticated run".into(),
-        );
-    }
-    cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
-        .await
-        .map(|agent| agent.home)
 }
 
 pub(super) async fn dispatch(
@@ -589,7 +580,7 @@ pub(super) async fn dispatch(
             if dry_run {
                 return Ok(Some(format!("Would patch pool {}", patch.pool)));
             }
-            let actor = actor(orch, request, None).await.map_err(fail)?;
+            let actor = actor(orch, request, None).await;
             patch_pool(orch, patch, &actor)
                 .await
                 .map(Some)
@@ -607,9 +598,7 @@ pub(super) async fn dispatch(
             if dry_run {
                 return Ok(Some(format!("Would request {model}")));
             }
-            let requester = actor(orch, request, payload_str(payload, "requester", &[]))
-                .await
-                .map_err(fail)?;
+            let requester = actor(orch, request, payload_str(payload, "requester", &[])).await;
             let inventory =
                 cairn_core::internal::orchestrator::inference_route::served_inventory(orch)
                     .await
@@ -647,7 +636,7 @@ pub(super) async fn dispatch(
             let project = run_project(orch, request, payload_str(payload, "project", &[]))
                 .await
                 .map_err(fail)?;
-            let by = actor(orch, request, None).await.map_err(fail)?;
+            let by = actor(orch, request, None).await;
             let view = cairn_core::internal::orchestrator::inference_run::start(
                 orch,
                 model,
@@ -680,48 +669,11 @@ pub(super) async fn dispatch(
             if dry_run {
                 return Ok(Some(format!("Would cancel run {id}")));
             }
-            let by = actor(orch, request, None).await.map_err(fail)?;
+            let by = actor(orch, request, None).await;
             cairn_core::internal::orchestrator::inference_run::cancel(orch, *id, &by)
                 .await
                 .map(Some)
                 .map_err(fail)
-        }
-        (CairnResource::InferenceVerification { id }, ChangeMode::Patch) => {
-            match item
-                .payload
-                .as_ref()
-                .and_then(|payload| payload_str(payload, "action", &[]))
-            {
-                Some("cancel") => {}
-                _ => return Err(fail("payload.action must be \"cancel\"".into())),
-            }
-            if dry_run {
-                return Ok(Some(format!("Would cancel verification {id}")));
-            }
-            let by = actor(orch, request, None).await.map_err(fail)?;
-            let row = inference_verify::load_verification(&orch.db.local, id)
-                .await
-                .map_err(fail)?
-                .ok_or_else(|| {
-                    fail(format!(
-                        "there is no verification {id}; cairn://inference/verifications lists them"
-                    ))
-                })?;
-            if !inference_verify::may_cancel(&orch.db.local, &row, &by)
-                .await
-                .map_err(fail)?
-            {
-                return Err(fail(format!(
-                    "verification {id} was requested by {}; only they, the requester of the run or generation it verifies for, or the operator may cancel it",
-                    row.requested_by
-                )));
-            }
-            let live = inference_verify::Live::new(orch.clone()).map_err(fail)?;
-            let said =
-                inference_verify::cancel(&orch.db.local, &live, id, &format!("cancelled by {by}"))
-                    .await
-                    .map_err(fail)?;
-            Ok(Some(said))
         }
         (CairnResource::InferenceRequests, ChangeMode::Patch) => {
             let payload = item
@@ -739,7 +691,7 @@ pub(super) async fn dispatch(
             if dry_run {
                 return Ok(Some(format!("Would cancel request #{id}")));
             }
-            let by = actor(orch, request, None).await.map_err(fail)?;
+            let by = actor(orch, request, None).await;
             models::cancel(orch, id, &by).await.map(Some).map_err(fail)
         }
         (CairnResource::InferenceDeployment { id }, ChangeMode::Patch) => {
@@ -763,7 +715,7 @@ pub(super) async fn dispatch(
                     if start { "start" } else { "stop" }
                 )));
             }
-            let by = actor(orch, request, None).await.map_err(fail)?;
+            let by = actor(orch, request, None).await;
             if start {
                 models::start_by_hand(orch, id, &by).await
             } else {
@@ -850,7 +802,7 @@ pub(super) async fn dispatch(
                     "model {name} has no container profile that suits pool {pool}; import one at cairn://inference/profiles, or generate one from Settings > Inference"
                 )));
             }
-            let requester = actor(orch, request, None).await.map_err(fail)?;
+            let requester = actor(orch, request, None).await;
             let count = profiles.len();
             let plan = inference_verify::spawn(orch, profiles, detected, &requester, all, None)
                 .await
@@ -941,14 +893,10 @@ pub(super) async fn dispatch(
             let generated = generation::stamp_operator_answers(orch, &agent.job_id, generated)
                 .await
                 .map_err(fail)?;
-            let written =
+            let (said, data) =
                 generation::write_generated(&orch.db.local, &agent.home, &agent.job_id, &generated)
-                    .await;
-            // A new revision ends the last one's trial engine before its own
-            // verification can claim the pool, and a refused last candidate
-            // ends the generation.
-            generation::trial::settle(orch).await;
-            let (said, data) = written.map_err(fail)?;
+                    .await
+                    .map_err(fail)?;
             let mut data = data;
             if let Some(id) = data
                 .get("generation")
@@ -1010,7 +958,10 @@ pub(super) async fn dispatch(
                 generation::record_outcome(&orch.db.local, &agent.job_id, id, outcome)
                     .await
                     .map_err(fail)?;
-            generation::ended_here(orch, &ended).await;
+            generation::withdraw_questions(orch, &ended.job_id).await;
+            refresh_offers(orch);
+            orch.notifier.emit_change("inference_generations");
+            cairn_core::internal::orchestrator::inference_run::spawn_reconcile(orch);
             *applied_data =
                 Some(serde_json::json!({ "generation": ended.id, "state": ended.state }));
             Ok(Some(said))
@@ -1043,7 +994,7 @@ pub(super) async fn dispatch(
                 }
             }
             let detected = detected_pool(orch, &pool).map_err(fail)?;
-            let requester = actor(orch, request, None).await.map_err(fail)?;
+            let requester = actor(orch, request, None).await;
             let plan = inference_verify::spawn(
                 orch,
                 vec![cairn_inference::InferenceProfileId::from(id.as_str())],
@@ -1074,40 +1025,6 @@ mod tests {
             mode,
             payload: Some(payload),
         }
-    }
-
-    #[tokio::test]
-    async fn actor_propagates_auth_errors_and_only_desktop_may_name_the_actor() {
-        use super::super::thread_adoption_tests::{add_thread, request, thread_run};
-        use cairn_common::protocol::DispatchOrigin;
-        let env =
-            cairn_core::internal::execution::gates::sweep::testing::env("inference-origin.db")
-                .await;
-        add_thread(&env, "actor-thread", "actor").await;
-        thread_run(&env, "actor-run", Some("actor-thread"), None).await;
-        for run in [None, Some(""), Some("missing-run")] {
-            assert!(actor(&env.orch, &request(run), Some("operator"))
-                .await
-                .is_err());
-        }
-        let mut call = request(Some("actor-run"));
-        assert_eq!(
-            actor(&env.orch, &call, Some("forged")).await.unwrap(),
-            "cairn://p/prj/actor"
-        );
-        call.origin = Some(DispatchOrigin::UnverifiedLocal);
-        assert!(actor(&env.orch, &call, Some("forged")).await.is_err());
-        call = request(None);
-        call.origin = Some(DispatchOrigin::DesktopOperator);
-        assert_eq!(actor(&env.orch, &call, None).await.unwrap(), "operator");
-        assert_eq!(
-            actor(&env.orch, &call, Some("  ")).await.unwrap(),
-            "operator"
-        );
-        assert_eq!(
-            actor(&env.orch, &call, Some(" named ")).await.unwrap(),
-            "named"
-        );
     }
 
     #[test]

@@ -7,8 +7,6 @@
 //! runs every test in its own process, so the image has to live on disk to be
 //! shared at all: the first fixture a run needs replays the chain once into
 //! `temp_dir()`, and every later fixture — in any process — copies that image.
-//! Processes that need it before it exists wait on a per-chain lock file while
-//! one of them builds it.
 //!
 //! The image lives under the process temp dir, which the Rust test runner's seal
 //! points at per-run scratch it deletes afterwards, so nothing crosses runs
@@ -50,27 +48,16 @@ impl LocalDb {
     ///
     /// Either way the handle carries a [`FileContentStore`] at `<path>.archive`,
     /// as every production private database does, so archival under test takes
-    /// the one offloaded path. Tests that install their own archive use
-    /// [`Self::open_migrated_without_archive_for_test`] instead.
+    /// the one offloaded path. A test that needs a storeless handle opens with
+    /// `LocalDb::open` and runs the chain itself.
     pub async fn open_migrated_for_test(path: impl AsRef<Path>) -> DbResult<Self> {
-        let path = path.as_ref();
-        let db = Self::open_migrated_without_archive_for_test(path).await?;
-        install_test_archive(&db, path);
-        Ok(db)
-    }
-
-    /// Open a migrated, unsynced test database without installing a content store.
-    ///
-    /// Absent databases copy the same template as [`Self::open_migrated_for_test`].
-    /// Existing databases are migrated in place, preserving their data, including
-    /// persisted archive-use state, for tests that install their own archive.
-    pub async fn open_migrated_without_archive_for_test(path: impl AsRef<Path>) -> DbResult<Self> {
         let path = path.as_ref();
         if db_set_paths(path).iter().any(|member| member.exists()) {
             let db = Self::open_unsynced_for_test(path).await?;
             MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
                 .run(&db)
                 .await?;
+            install_test_archive(&db, path);
             return Ok(db);
         }
         let template = TEMPLATE.get_or_try_init(published_template).await?;
@@ -85,7 +72,9 @@ impl LocalDb {
                 })?;
             }
         }
-        Self::open_unsynced_for_test(path).await
+        let db = Self::open_unsynced_for_test(path).await?;
+        install_test_archive(&db, path);
+        Ok(db)
     }
 }
 
@@ -96,51 +85,13 @@ fn install_test_archive(db: &LocalDb, path: &Path) {
 }
 
 /// Find this chain's template under the temp dir, or build and publish it.
+///
+/// Publication is an atomic directory rename, so a reader sees either no
+/// template or a complete one. Processes that start together may each build
+/// one; the first rename wins and the others discard theirs.
 async fn published_template() -> DbResult<PathBuf> {
     let root = std::env::temp_dir().join("cairn-test-db-templates");
-    publish_template(
-        &root,
-        &chain_fingerprint(TURSO_MIGRATIONS),
-        |path| async move {
-            // Unsynced is safe here too: copies read the image back through the
-            // page cache on this host, and publication's rename is what makes it
-            // visible, not durability.
-            let db = LocalDb::open_unsynced_for_test(path).await?;
-            MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
-                .run(&db)
-                .await?;
-            // Fold the logical log into the main file so every copy opens without
-            // replaying it. A pass that loses still leaves a valid three-file set,
-            // which the copy carries whole.
-            db.checkpoint(
-                3,
-                Duration::from_millis(10),
-                crate::storage::DrainBudget::fixed(Duration::from_secs(1)),
-            )
-            .await?;
-            Ok(())
-        },
-    )
-    .await
-}
-
-/// The template at `root/<fingerprint>/template.db`, built by `build` (which
-/// writes the database at the path it is given) when none is published yet.
-///
-/// Builders take an exclusive lock on `root/<fingerprint>.lock` first, so of
-/// the test processes that start together on a fresh temp dir one replays the
-/// chain while the rest wait and then copy its image, rather than each
-/// replaying it and discarding all but one. The lock file sits beside the
-/// published directory, never in it, and the OS releases the lock when its
-/// holder exits, so a builder that dies leaves the next one free to start.
-/// Publication is an atomic directory rename, so a reader that skips the lock
-/// sees either no template or a complete one.
-async fn publish_template<F, Fut>(root: &Path, fingerprint: &str, build: F) -> DbResult<PathBuf>
-where
-    F: FnOnce(PathBuf) -> Fut,
-    Fut: std::future::Future<Output = DbResult<()>>,
-{
-    let published = root.join(fingerprint);
+    let published = root.join(chain_fingerprint(TURSO_MIGRATIONS));
     let template = published.join(TEMPLATE_FILE);
     if template.exists() {
         return Ok(template);
@@ -149,30 +100,29 @@ where
     let io = |what: &str, error: std::io::Error| {
         DbError::internal(format!("test template {what}: {error}"))
     };
-    std::fs::create_dir_all(root).map_err(|e| io("root", e))?;
-    let lock_path = root.join(format!("{fingerprint}.lock"));
-    // Held until this function returns; dropping the file releases the lock.
-    let _builder = tokio::task::spawn_blocking(move || {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)?;
-        file.lock()?;
-        Ok::<_, std::io::Error>(file)
-    })
-    .await
-    .map_err(|error| DbError::internal(format!("test template lock: {error}")))?
-    .map_err(|e| io("lock", e))?;
-    if template.exists() {
-        return Ok(template);
-    }
-
+    std::fs::create_dir_all(&root).map_err(|e| io("root", e))?;
     let staging = tempfile::Builder::new()
         .prefix("building-")
-        .tempdir_in(root)
+        .tempdir_in(&root)
         .map_err(|e| io("staging dir", e))?;
-    build(staging.path().join(TEMPLATE_FILE)).await?;
+    {
+        // Unsynced is safe here too: copies read the image back through the
+        // page cache on this host, and publication's rename is what makes it
+        // visible, not durability.
+        let db = LocalDb::open_unsynced_for_test(staging.path().join(TEMPLATE_FILE)).await?;
+        MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
+            .run(&db)
+            .await?;
+        // Fold the logical log into the main file so every copy opens without
+        // replaying it. A pass that loses still leaves a valid three-file set,
+        // which the copy carries whole.
+        db.checkpoint(
+            3,
+            Duration::from_millis(10),
+            crate::storage::DrainBudget::fixed(Duration::from_secs(1)),
+        )
+        .await?;
+    }
 
     let staged = staging.keep();
     if std::fs::rename(&staged, &published).is_err() {
@@ -256,45 +206,6 @@ mod tests {
             .await
             .unwrap();
         assert!(in_second.is_empty(), "{in_second:?}");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_callers_build_one_template() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-
-        let root = tempfile::tempdir().unwrap();
-        let builds = Arc::new(AtomicUsize::new(0));
-        let callers: Vec<_> = (0..8)
-            .map(|_| {
-                let root = root.path().to_path_buf();
-                let builds = builds.clone();
-                tokio::spawn(async move {
-                    publish_template(&root, "chain", |path| async move {
-                        builds.fetch_add(1, Ordering::SeqCst);
-                        // Long enough that every caller arrives mid-build.
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                        std::fs::write(path, b"image")
-                            .map_err(|error| DbError::internal(format!("write template: {error}")))
-                    })
-                    .await
-                })
-            })
-            .collect();
-
-        let expected = root.path().join("chain").join(TEMPLATE_FILE);
-        for caller in callers {
-            let template = caller.await.unwrap().unwrap();
-            assert_eq!(template, expected);
-            assert_eq!(std::fs::read(&template).unwrap(), b"image");
-        }
-        assert_eq!(builds.load(Ordering::SeqCst), 1);
-        let mut entries: Vec<String> = std::fs::read_dir(root.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        entries.sort();
-        assert_eq!(entries, ["chain", "chain.lock"], "no staging dir is left");
     }
 
     #[tokio::test]

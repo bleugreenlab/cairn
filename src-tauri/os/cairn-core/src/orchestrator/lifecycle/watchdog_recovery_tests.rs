@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 #[tokio::test(flavor = "multi_thread")]
 async fn post_tool_hang_interrupts_only_the_lease_and_rearms_the_goal() {
     let db = migrated_test_db("post-tool-goal-continuation").await;
-    db.execute_batch(
+    db.execute_script(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
            VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
@@ -211,7 +211,7 @@ async fn post_tool_hang_interrupts_only_the_lease_and_rearms_the_goal() {
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_goal_read_after_acknowledged_interrupt_preserves_the_session() {
     let db = migrated_test_db("post-tool-goal-read-failure").await;
-    db.execute_batch(
+    db.execute_script(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
            VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
@@ -368,7 +368,7 @@ async fn failed_goal_read_after_acknowledged_interrupt_preserves_the_session() {
 
 async fn active_watchdog_fixture(name: &str) -> (Orchestrator, WatchdogIdentity) {
     let db = migrated_test_db(name).await;
-    db.execute_batch(
+    db.execute_script(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
            VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
@@ -552,7 +552,7 @@ async fn undetermined_reservation_is_visible_and_preserves_the_session() {
 #[tokio::test(flavor = "multi_thread")]
 async fn complete_turn_with_open_session_and_blocked_job_reconciles_once() {
     let db = migrated_test_db("terminal-watchdog-ownership").await;
-    db.execute_batch(
+    db.execute_script(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
            VALUES ('job', 'project', 'blocked', 'session', 'turn', 1, 1);
@@ -738,7 +738,7 @@ async fn lease_claimed_after_its_turn_completed_kills_nothing() {
     };
 
     let db = migrated_test_db("watchdog-claim-after-completion").await;
-    db.execute_batch(
+    db.execute_script(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
            VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
@@ -911,7 +911,7 @@ async fn recovery_kill_keeps_the_jobs_background_terminals() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_provider_still_serving_the_turn_is_killed_under_a_settled_cairn_turn() {
     let db = migrated_test_db("watchdog-provider-serves-settled-turn").await;
-    db.execute_batch(
+    db.execute_script(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
            VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
@@ -1093,7 +1093,7 @@ fn register_codex_process_aborting_on_interrupt(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watchdog_kill_whose_abort_lands_first_is_not_mistaken_for_a_completion() {
     let db = migrated_test_db("watchdog-specimen-4634").await;
-    db.execute_batch(
+    db.execute_script(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
            VALUES('project','w','Cairn','cairn','/tmp',1,1);
@@ -1262,146 +1262,4 @@ async fn a_watchdog_kill_whose_abort_lands_first_is_not_mistaken_for_a_completio
             .unwrap(),
         Some(1)
     );
-}
-
-async fn outage_acceptance_fixture(
-    name: &str,
-    inherited: bool,
-) -> (Orchestrator, WatchdogIdentity) {
-    let (mut orch, identity) = active_watchdog_fixture(name).await;
-    orch.boot_at = if inherited { 250 } else { 50 };
-    orch.db
-        .local
-        .execute(
-            "UPDATE codex_watchdog_leases SET runner_boot_id=?1 WHERE run_id='run'",
-            ("50",),
-        )
-        .await
-        .unwrap();
-    if inherited {
-        orch.process_state.processes.lock().unwrap().remove("run");
-    }
-    orch.db.local.execute_script(
-        r#"INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
-           VALUES('open','run','session','turn',1,100,'assistant',
-             '{"eventType":"assistant","isError":false,"toolUses":[{"id":"queued-call","name":"mcp__cairn__run","input":{"commands":[{"command":"echo hello"}],"commit_msg":"possible write"}},{"id":"write-call","name":"mcp__cairn__write","input":{"changes":[{"target":"file:result","mode":"replace","payload":{"content":"value"}}]}}]}',100);
-           INSERT INTO run_batch_requests(request_id,tool_use_id,job_id,run_id,session_id,turn_id,project_id,commits,received_ms,incarnation)
-           VALUES('queued-request','queued-call','job','run','session','turn','project',1,100000,'previous-runner');"#
-    ).await.unwrap();
-    (orch, identity)
-}
-
-async fn recovery_answer(orch: &Orchestrator, tool_use_id: &str) -> serde_json::Value {
-    let data = orch.db.local.query_opt(
-        "SELECT data FROM events WHERE run_id='run' AND event_type='tool_result' AND json_extract(data,'$.toolUseId')=?1",
-        (tool_use_id.to_string(),), |row| row.text(0),
-    ).await.unwrap().expect("the open call must be answered");
-    serde_json::from_str(&data).unwrap()
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn previous_boot_outage_recovery_answers_calls_without_spending_provider_budget() {
-    let (orch, identity) = outage_acceptance_fixture("runner-outage-attribution", true).await;
-    // Even an already exhausted provider budget cannot block runner recovery.
-    for index in 0..3 {
-        append_watchdog_lifecycle(
-            &orch.db.local,
-            NewWatchdogLifecycle {
-                id: format!("prior-provider-reservation-{index}"),
-                identity: identity.clone(),
-                kind: WatchdogLifecycleKind::SuccessorReserved,
-                phase: None,
-                reason: None,
-                details: None,
-                successor_run_id: None,
-                successor_turn_id: None,
-                created_at: 200 + index,
-            },
-        )
-        .await
-        .unwrap();
-    }
-    // This deliberately minimal fixture has no project to launch a successor;
-    // the killing and call-settlement boundaries precede that launch.
-    let _ = recover_provider_watchdog(&orch, &identity, 300);
-    let reasons = orch.db.local.query_opt(
-        "SELECT r.exit_reason,t.end_reason FROM runs r JOIN turns t ON t.run_id=r.id WHERE r.id='run'",
-        (), |row| Ok((row.text(0)?,row.text(1)?)),
-    ).await.unwrap().unwrap();
-    assert_eq!(
-        reasons,
-        (
-            "runner_outage_recovery".into(),
-            "runner_outage_recovery".into()
-        )
-    );
-    let lifecycle = list_watchdog_lifecycle(&orch.db.local, &identity)
-        .await
-        .unwrap();
-    assert_eq!(
-        lifecycle
-            .iter()
-            .filter(|row| row.kind == WatchdogLifecycleKind::SuccessorReserved)
-            .count(),
-        3
-    );
-    assert!(lifecycle.iter().any(|row| row.kind
-        == WatchdogLifecycleKind::TerminalizationSucceeded
-        && row.reason.as_deref() == Some("runner_outage_recovery")));
-    let answer = recovery_answer(&orch, "queued-call").await;
-    let text = answer["toolResult"].as_str().unwrap();
-    assert!(
-        text.contains("runner was interrupted sometime after"),
-        "{text}"
-    );
-    assert!(text.contains("1970-01-01 00:01:40 UTC"));
-    assert!(text.contains("1970-01-01 00:04:10 UTC"));
-    assert!(text.contains("never placed"));
-    assert!(!text.contains("provider"));
-    assert_eq!(answer["raw"]["effect"], "none");
-    assert_eq!(answer["raw"]["exit_reason"], "runner_outage_recovery");
-    let write = recovery_answer(&orch, "write-call").await;
-    assert_eq!(
-        write["raw"]["effect"], "unknown",
-        "an outage can lose a commit before the write ledger records it"
-    );
-    assert!(!write["toolResult"]
-        .as_str()
-        .unwrap()
-        .contains("Nothing was committed"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn same_boot_provider_silence_recovery_still_spends_provider_budget() {
-    let (orch, identity) = outage_acceptance_fixture("same-boot-provider-attribution", false).await;
-    let _ = recover_provider_watchdog(&orch, &identity, 300);
-    let reasons = orch.db.local.query_opt(
-        "SELECT r.exit_reason,t.end_reason FROM runs r JOIN turns t ON t.run_id=r.id WHERE r.id='run'",
-        (), |row| Ok((row.text(0)?,row.text(1)?)),
-    ).await.unwrap().unwrap();
-    assert_eq!(
-        reasons,
-        (
-            "provider_silence_recovery".into(),
-            "watchdog_recovery".into()
-        )
-    );
-    let lifecycle = list_watchdog_lifecycle(&orch.db.local, &identity)
-        .await
-        .unwrap();
-    assert_eq!(
-        lifecycle
-            .iter()
-            .filter(|row| row.kind == WatchdogLifecycleKind::SuccessorReserved)
-            .count(),
-        1
-    );
-    assert!(lifecycle.iter().any(|row| row.kind
-        == WatchdogLifecycleKind::TerminalizationSucceeded
-        && row.reason.as_deref() == Some("provider_silence_recovery")));
-    let answer = recovery_answer(&orch, "queued-call").await;
-    assert!(answer["toolResult"]
-        .as_str()
-        .unwrap()
-        .contains("provider-silence recovery"));
 }

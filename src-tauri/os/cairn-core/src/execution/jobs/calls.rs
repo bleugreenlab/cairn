@@ -1,5 +1,6 @@
 use super::*;
 use crate::models::{ConfirmPolicy, OutputSchemaInfo};
+use cairn_config::library::LibraryRoots;
 
 // ============================================================================
 // create_call_run
@@ -50,14 +51,23 @@ pub(crate) fn prepare_call_run(
         .clone()
         .or_else(|| parent_job.execution_id.clone());
 
+    let project_path = run_db(load_project_path(orch.db.clone(), project_id.clone()))?;
+
     // ---- Load agent config from files (mirrors create_child_task) --------
-    // The same source the call's snapshot entry is resolved from below.
-    let roots = orch.library_roots(Some(&project_id))?;
+    // The same root the call's snapshot entry is resolved from below.
+    let config_dir = orch.config_dir.clone();
     let mut agent_config: AgentConfig = {
-        let file_agent = match config_agents::get_agent(&roots, &input.subagent_type) {
+        let file_agent = match config_agents::get_agent(
+            &LibraryRoots::at(&config_dir, project_path.as_deref()),
+            &input.subagent_type,
+        ) {
             Ok(Some(agent)) => agent,
             Ok(None) => {
-                let agents = config_agents::list_agents(&roots).unwrap_or_default();
+                let agents = config_agents::list_agents(&LibraryRoots::at(
+                    &config_dir,
+                    project_path.as_deref(),
+                ))
+                .unwrap_or_default();
                 let mut found = None;
                 for result in agents {
                     if let ConfigResult::Ok(agent) = result {
@@ -155,6 +165,7 @@ pub(crate) fn prepare_call_run(
             task_index: input.task_index,
             now,
         },
+        project_path.as_deref(),
     ))?;
 
     orch.store_job_selection(&job_id, &record)?;
@@ -243,11 +254,6 @@ pub(crate) fn start_call_run(
         is_ephemeral_call: true,
         server_instance_key: None,
     })?;
-    let needs_network = backend.launch_needs_host_network(
-        orch,
-        None,
-        prepared.selected_model.as_ref().map(Model::as_str),
-    );
     // Stateless HTTP has no resident runtime to reconstruct and must not acquire
     // a durable-DB failure mode merely because its independent API stream claim
     // is non-zero.
@@ -258,16 +264,10 @@ pub(crate) fn start_call_run(
     //
     // Both start without a durable row, so the in-memory launch claim is what
     // keeps the stale-run sweep off the run until its process registers.
-    //
-    // Except while this machine has no network: then a call that needs it
-    // takes the durable queue with a claim that adds no process (the
-    // provisional key is not persisted), so it waits through restarts and
-    // shows as a network wait, and recovery's promotion starts it.
-    let undurable = capability.class == crate::backends::RuntimeClass::StatelessHttp
+    if capability.class == crate::backends::RuntimeClass::StatelessHttp
         || (capability.class == crate::backends::RuntimeClass::MultiplexedServer
-            && capability.claim.server_instance_key.is_none());
-    let held_for_network = needs_network && orch.host_network.offline_hold().is_some();
-    if undurable && !held_for_network {
+            && capability.claim.server_instance_key.is_none())
+    {
         let launch = orch.claim_job_launch(&prepared.job_id, &prepared.run_id);
         if orch.startup_readiness.is_ready() {
             return start_call_run_now(orch, prepared);
@@ -279,17 +279,8 @@ pub(crate) fn start_call_run(
         orch.spawn_blocking_detached(move || {
             let orch = task_orch;
             orch.startup_readiness.wait_ready_blocking();
-            // Readiness follows the route's reconciliation, which this call
-            // was deferred before: confirmed offline, it re-enters admission
-            // and is queued durably for the network rather than started.
-            let offline = needs_network && orch.host_network.offline_hold().is_some();
             if super::private_lane::run_settled(&orch, &prepared.run_id) != Some(true) {
-                let started = if offline {
-                    start_call_run(&orch, &prepared)
-                } else {
-                    start_call_run_now(&orch, &prepared)
-                };
-                if let Err(e) = started {
+                if let Err(e) = start_call_run_now(&orch, &prepared) {
                     log::error!("deferred call {} failed to start: {e}", prepared.run_id);
                     crate::orchestrator::lifecycle::fail_run(
                         &orch,
@@ -330,24 +321,11 @@ pub(crate) fn start_call_run(
                     workspace_key: crate::storage::CALL_ADMISSION_WORKSPACE.into(),
                     resource_lane: lane,
                     launch_key: crate::storage::call_launch_key(&run_id),
-                    resource_claim: if undurable {
-                        // A network hold only: the call's runtime is charged
-                        // where it always was, when it starts.
-                        crate::storage::RuntimeResourceClaim {
-                            resident_process_units: 0,
-                            server_instance_key: None,
-                            logical_stream_units: claim.logical_stream_units,
-                            estimated_memory_bytes: None,
-                            requires_network: true,
-                        }
-                    } else {
-                        crate::storage::RuntimeResourceClaim {
-                            resident_process_units: claim.resident_process_units,
-                            server_instance_key: claim.server_instance_key,
-                            logical_stream_units: claim.logical_stream_units,
-                            estimated_memory_bytes: claim.estimated_memory_bytes,
-                            requires_network: needs_network,
-                        }
+                    resource_claim: crate::storage::RuntimeResourceClaim {
+                        resident_process_units: claim.resident_process_units,
+                        server_instance_key: claim.server_instance_key,
+                        logical_stream_units: claim.logical_stream_units,
+                        estimated_memory_bytes: claim.estimated_memory_bytes,
                     },
                     urgent: false,
                     now,
@@ -482,7 +460,6 @@ fn lease_next_call(
     let owner = call_lease_owner(orch);
     let budget = call_lane_budget(orch, concurrency);
     let floor = orch.process_floor_refusal();
-    let offline = orch.host_network.offline_hold();
     let now = budget.measured_at;
     let decision = run_db(async move {
         crate::storage::lease_next_admission_within(
@@ -497,7 +474,6 @@ fn lease_next_call(
             None,
             crate::storage::MemoryPriority::YieldsTo(super::private_lane::WORKSPACE),
             floor.as_ref(),
-            offline.as_ref(),
         )
         .await
         .map_err(|e| e.to_string())
@@ -565,41 +541,6 @@ fn start_leased_call(
             .map_err(|e| e.to_string())
         })
     };
-    // As for an ordinary launch: a lease that lost the race with an outage of
-    // this machine's route goes back to the queue carrying its wait, and is
-    // promoted here only if the route returned during that write.
-    if lease.resource_claim.requires_network {
-        if let Some(hold) = orch.host_network.offline_hold() {
-            let returned = run_db({
-                let db = orch.db.local.clone();
-                let (id, owner, episode) = (
-                    lease.request_id.clone(),
-                    owner.clone(),
-                    hold.episode_id.clone(),
-                );
-                let generation = lease.lease_generation;
-                async move {
-                    crate::storage::host_network::return_lease_for_host_network(
-                        &db,
-                        &id,
-                        &owner,
-                        generation,
-                        &episode,
-                        chrono::Utc::now().timestamp(),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())
-                }
-            })?;
-            if !returned {
-                return Err("runtime admission lease was replaced before call start".into());
-            }
-            if orch.host_network.offline_hold().is_none() {
-                promote_queued_call_lanes(orch);
-            }
-            return Ok(());
-        }
-    }
     // As for an ordinary launch: a lease that lost the race with the
     // fresh-pipe floor goes back to the queue, never to a failed run.
     if lease.resource_claim.spawns_dedicated_process() {
@@ -1403,7 +1344,8 @@ pub fn restart_call(orch: &Orchestrator, call_job_id: &str) -> Result<(), String
         return Ok(());
     }
 
-    let mut agent_config = load_agent_config(orch, &job)?
+    let project_path = run_db(load_project_path(orch.db.clone(), job.project_id.clone()))?;
+    let mut agent_config = load_agent_config(orch, &job, project_path.as_deref())?
         .ok_or_else(|| format!("Could not reconstruct agent config for call {call_job_id}"))?;
     let selected_model = job.model.as_deref().map(Model::new);
     // CAIRN-2550: the original call may have been rerouted to OpenRouter by the
@@ -2547,7 +2489,7 @@ mod restart_call_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_parked_call_claim_folds_every_trigger_and_its_rerun_claims_what_they_enqueued() {
         use crate::execution::jobs::parked_writes::{
-            hold_the_only_write_slot, spawn_write, spawned_writes_waiting, until, waiting_from,
+            hold_the_only_write_slot, until, waiting_from,
         };
         let (orch, db) = orch_with_db().await;
         seed_call_project(&db).await;
@@ -2568,12 +2510,19 @@ mod restart_call_tests {
             waiting_from(&db, "runtime_admission.rs") == 1
         })
         .await;
-        let enqueue = spawn_write(
-            &db,
-            "UPDATE runtime_admission_requests SET resource_lane='claude-cli' WHERE request_id='call-admission:late'",
-        );
+        let enqueue = {
+            let db = db.clone();
+            cairn_common::task::spawn(async move {
+                db.execute(
+                    "UPDATE runtime_admission_requests SET resource_lane='claude-cli' WHERE request_id='call-admission:late'",
+                    (),
+                )
+                .await
+                .unwrap();
+            })
+        };
         until("the enqueue waits behind the claim", || {
-            spawned_writes_waiting(&db) == 1 && waiting_from(&db, "runtime_admission.rs") == 1
+            db.pooled_writes_waiting() == 2
         })
         .await;
         let triggers: Vec<_> = (0..10)
@@ -2600,7 +2549,7 @@ mod restart_call_tests {
             "cancelled",
             "the rerun claimed the call enqueued mid-pass"
         );
-        assert_eq!(waiting_from(&db, "runtime_admission.rs"), 0);
+        assert_eq!(db.pooled_writes_waiting(), 0);
     }
 
     /// Records, as each call's backend start begins, whether its lease is
@@ -2692,7 +2641,6 @@ mod restart_call_tests {
             hold_the_only_write_slot, until, waiting_from,
         };
         let (mut orch, db) = orch_with_db().await;
-        crate::execution::jobs::parked_writes::journal_startup_writes_landed(&orch);
         orch.measure_pipe_floor_for_test();
         seed_call_project(&db).await;
         seed_call_admission(&db, "call-run", "starting", "queued", None, 1).await;

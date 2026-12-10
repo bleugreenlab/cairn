@@ -370,64 +370,6 @@ impl Gate {
         .then_some(claim)
     }
 
-    /// The passed verification `deployment` was kept loaded from, when it is
-    /// the one claim of `profile`'s current revision as its open generation
-    /// wrote it, on that generation's pool: the trial engine the profile card
-    /// awaiting the operator's confirmation runs on. It holds whether or not
-    /// the agent has written that profile yet, since the engine is handed over
-    /// at the pass, before the agent writes it. A new revision, an edit to the
-    /// profile or the generation's ending each end it.
-    pub fn trial_of(
-        &self,
-        profile: &InferenceProfile,
-        deployment: &Deployment,
-    ) -> Option<&VerificationRow> {
-        let id = profile.id.as_str();
-        let owned = self.owned.get(id).filter(|owned| owned.active)?;
-        let current = digest(profile);
-        if owned.profile_digest != current || owned.surface_digest != surface_of(profile) {
-            return None;
-        }
-        let generation = self.generations.get(&owned.generation)?;
-        if !generation.is_open() || !drafted(generation, owned) {
-            return None;
-        }
-        let pass = self.verification(generation.verification_id.as_deref()?)?;
-        (pass.outcome == "passed"
-            && pass.profile == id
-            && pass.profile_digest == current
-            && pass.pool == generation.pool
-            && pass.deployment == deployment.id.as_str())
-        .then_some(pass)
-    }
-
-    /// The open generation whose trial `deployment` is ([`Self::trial_of`]),
-    /// while its profile is not promoted as it stands.
-    pub fn trial_generation(&self, inventory: &Inventory, deployment: &Deployment) -> Option<&str> {
-        let profile = inventory.profiles.get(&deployment.profile)?;
-        self.unpromoted(profile)?;
-        let pass = self.trial_of(profile, deployment)?;
-        self.generations
-            .values()
-            .find(|generation| generation.verification_id.as_deref() == Some(pass.id.as_str()))
-            .map(|generation| generation.id.as_str())
-    }
-
-    /// The generation that owns the unpromoted draft `deployment` runs, if
-    /// any. Placement reserves such a deployment for that generation's trial
-    /// even once the gate refuses it, so an engine a trial left loaded is
-    /// never chosen by anyone else in the time before it is stopped.
-    pub fn draft_owner(&self, inventory: &Inventory, deployment: &Deployment) -> Option<&str> {
-        let profile = inventory.profiles.get(&deployment.profile)?;
-        if !self.governs(profile) {
-            return None;
-        }
-        self.unpromoted(profile)?;
-        self.owned
-            .get(profile.id.as_str())
-            .map(|owned| owned.generation.as_str())
-    }
-
     /// The running verification `deployment` belongs to, when it is the claim
     /// re-verify `m` admitted of its candidate `profile` as it stands, on the
     /// re-verify's pool. A governed profile's candidate must still be exactly
@@ -463,15 +405,11 @@ impl Gate {
             return None;
         }
         let why = self.unpromoted(profile)?;
-        if self
-            .admitted_claim(profile, deployment)
-            .or_else(|| self.trial_of(profile, deployment))
-            .is_some()
-        {
+        if self.admitted_claim(profile, deployment).is_some() {
             return None;
         }
         Some(format!(
-            "{why}. A generated profile starts only once the operator confirmed the profile of a verification pass of it as it stands, or as its own generation's verification, or as the trial that pass kept loaded while its profile awaits confirmation"
+            "{why}. A generated profile starts only once the operator confirmed the profile of a verification pass of it as it stands, or as its own generation's verification"
         ))
     }
 
@@ -615,28 +553,20 @@ impl Gate {
                 generation.id, generation.pool
             ));
         }
-        // A revision gets one verification. One that failed for the
-        // infrastructure said nothing about it, so it is verified again
-        // unchanged; the claim's own compare-and-set holds the same rule.
         if let Some(claimed) = generation.verification_id.as_deref() {
-            match self.verification(claimed) {
+            return match self.verification(claimed) {
                 Some(row) if row.outcome == "running" => {
-                    return Ok(Admission::Replay(Box::new(row.clone())))
+                    Ok(Admission::Replay(Box::new(row.clone())))
                 }
-                Some(row) if row.infrastructure_failure() => {}
-                Some(row) => {
-                    return refuse(format!(
-                        "revision {} already had its one verification, {claimed}, which {} because of the profile; write a revised draft",
-                        owned.revision, row.outcome
-                    ))
-                }
-                None => {
-                    return refuse(format!(
-                        "revision {} already had its one verification, {claimed}",
-                        owned.revision
-                    ))
-                }
-            }
+                Some(row) => refuse(format!(
+                    "revision {} already had its one verification, {claimed}, which {}",
+                    owned.revision, row.outcome
+                )),
+                None => refuse(format!(
+                    "revision {} already had its one verification, {claimed}",
+                    owned.revision
+                )),
+            };
         }
         Ok(Admission::Draft(Binding {
             generation: generation.id.clone(),
@@ -1064,7 +994,6 @@ requirements: {{machines: 1}}
             generation_id: None,
             run_id: None,
             created_deployment: false,
-            cause: None,
         }
     }
 
@@ -1250,71 +1179,6 @@ requirements: {{machines: 1}}
         )
         .start_refusal(&records, &claim)
         .is_some());
-    }
-
-    #[test]
-    fn a_passed_trial_stays_startable_only_while_its_generation_awaits_confirmation_of_it() {
-        let draft = profile("d", "one", Some("run"));
-        let row = owned(&draft, 1);
-        let trial = deployment("verify-d-box", "d");
-        let other = deployment("d-box", "d");
-        let records = inventory(&[&draft], &[trial.clone(), other.clone()]);
-        let mut awaiting = generation(&row, Some("v"));
-        awaiting.profile_confirmed_at = None;
-        awaiting.profile_verification_id = None;
-        awaiting.profile_artifact_id = None;
-        let passed = gate(
-            std::slice::from_ref(&row),
-            vec![awaiting.clone()],
-            vec![verification("v", &draft, "passed")],
-        );
-        assert_eq!(
-            passed.trial_of(&draft, &trial).map(|pass| pass.id.as_str()),
-            Some("v")
-        );
-        assert_eq!(passed.start_refusal(&records, &trial), None);
-        assert_eq!(passed.trial_generation(&records, &trial), Some("g"));
-        // Another deployment of the same draft is not its trial.
-        assert!(passed.trial_of(&draft, &other).is_none());
-        assert!(passed.start_refusal(&records, &other).is_some());
-
-        // A failed pass keeps nothing.
-        let failed = gate(
-            std::slice::from_ref(&row),
-            vec![awaiting.clone()],
-            vec![verification("v", &draft, "failed")],
-        );
-        assert!(failed.trial_of(&draft, &trial).is_none());
-        assert!(failed.start_refusal(&records, &trial).is_some());
-
-        // A new draft revision ends it.
-        let mut revised = awaiting.clone();
-        revised.draft_revision = 2;
-        assert!(gate(
-            std::slice::from_ref(&row),
-            vec![revised],
-            vec![verification("v", &draft, "passed")]
-        )
-        .trial_of(&draft, &trial)
-        .is_none());
-
-        // So does an edit to the profile's surface.
-        let edited = profile("d", "two", Some("run"));
-        assert!(passed.trial_of(&edited, &trial).is_none());
-        assert!(passed
-            .start_refusal(&inventory(&[&edited], std::slice::from_ref(&trial)), &trial)
-            .is_some());
-
-        // And the generation's ending.
-        let mut ended = awaiting;
-        ended.state = "cancelled".into();
-        assert!(gate(
-            std::slice::from_ref(&row),
-            vec![ended],
-            vec![verification("v", &draft, "passed")]
-        )
-        .trial_of(&draft, &trial)
-        .is_none());
     }
 
     #[test]

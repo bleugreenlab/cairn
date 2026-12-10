@@ -666,18 +666,28 @@ async fn sender_thread(
     orch: &Orchestrator,
     home: &str,
 ) -> Result<Option<(std::sync::Arc<LocalDb>, String)>, String> {
-    let Some((project, home)) = cairn_uri::parse_uri(home)
-        .as_ref()
-        .and_then(cairn_uri::thread_root)
+    let Some(cairn_uri::CairnResource::Thread {
+        project,
+        name,
+        path,
+    }) = cairn_uri::parse_uri(home)
     else {
         return Ok(None);
     };
+    if !path.is_empty() {
+        return Ok(None);
+    }
     let project = cairn_uri::canonical_project(&project);
     let db = orch.db.for_project(&project).await;
-    let thread_id = crate::threads::thread_id_by_home(&db, &project, &home)
+    let thread_id = db
+        .query_opt_text(
+            "SELECT t.id FROM threads t JOIN projects p ON p.id = t.project_id
+              WHERE LOWER(p.key) = ?1 AND t.name = ?2",
+            params![project.clone(), name.clone()],
+        )
         .await
         .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("{project} has no thread named {}", home.path()))?;
+        .ok_or_else(|| format!("{project} has no thread named {name}"))?;
     Ok(Some((db, thread_id)))
 }
 

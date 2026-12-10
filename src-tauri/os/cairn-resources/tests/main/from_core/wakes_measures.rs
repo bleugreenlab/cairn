@@ -60,15 +60,6 @@ async fn fixture(name: &str) -> (Arc<DbState>, String) {
 }
 
 async fn file(db: &LocalDb, sql: &str, issue: Option<&str>) -> WakeMeasure {
-    file_as(db, sql, issue, MeasureValidation::Validated).await
-}
-
-async fn file_as(
-    db: &LocalDb,
-    sql: &str,
-    issue: Option<&str>,
-    validation: MeasureValidation,
-) -> WakeMeasure {
     let now = chrono::Utc::now().timestamp();
     create_wake_measure(
         db,
@@ -79,7 +70,6 @@ async fn file_as(
             sql: sql.to_string(),
             reason: "adoption of samples".to_string(),
             issue_uri: issue.map(str::to_string),
-            validation,
         },
         "agent",
     )
@@ -202,59 +192,4 @@ async fn due_measures_deliver_rows_or_their_error_and_fire_once() {
         );
     }
     assert_eq!(next_measure_due(&db.local).await.unwrap(), None);
-}
-
-/// A measurement filed ahead of its issue's deployment whose due time comes
-/// before any boot validates it runs anyway: the rows when the schema has
-/// arrived, the error when it has not.
-#[tokio::test]
-async fn a_due_unvalidated_measure_runs_and_delivers_its_rows_or_error() {
-    let (db, job_id) = fixture("measure-unvalidated-fire.db").await;
-    let orch = orchestrator_over(db.clone());
-    let arrived = file_as(
-        &db.local,
-        "SELECT label, done_at FROM samples ORDER BY id",
-        Some("cairn://p/p/7"),
-        MeasureValidation::Pending,
-    )
-    .await;
-    let absent = file_as(
-        &db.local,
-        "SELECT id FROM not_yet_deployed",
-        Some("cairn://p/p/7"),
-        MeasureValidation::Pending,
-    )
-    .await;
-    db.local
-        .execute("ALTER TABLE samples ADD COLUMN done_at INTEGER", ())
-        .await
-        .unwrap();
-
-    fire_due_measures(&orch, arrived.due_at.max(absent.due_at))
-        .await
-        .unwrap();
-    let pushes = delivered(&db.local, &job_id).await;
-    assert_eq!(pushes.len(), 2, "{pushes:?}");
-    let rows = pushes.iter().find(|p| p.contains("done_at")).unwrap();
-    assert!(rows.contains("alpha"), "{rows}");
-    let error = pushes
-        .iter()
-        .find(|p| p.contains("not_yet_deployed"))
-        .unwrap();
-    assert!(error.contains("The query failed"), "{error}");
-
-    let outcomes: Vec<_> = list_wake_measures(&db.local, "thread")
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|listed| (listed.id, listed.outcome))
-        .collect();
-    assert!(
-        outcomes.contains(&(arrived.id, Some("rows".into()))),
-        "{outcomes:?}"
-    );
-    assert!(
-        outcomes.contains(&(absent.id, Some("error".into()))),
-        "{outcomes:?}"
-    );
 }

@@ -42,7 +42,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cairn_config::project_source::ConfigRevision;
 use cairn_db::turso::params;
 use serde_json::Value;
 
@@ -51,8 +50,7 @@ use crate::execution::cache::{
     get_reusable_check_result, CheckResultCacheEntry, ReusableCheckLookup,
 };
 use crate::execution::check_identity::{
-    verdict_environment_names, verdict_platforms, workspace_input_hash, workspace_inputs_reusable,
-    CHECK_RESULT_SCHEMA_VERSION,
+    verdict_environment_names, verdict_platforms, CHECK_RESULT_SCHEMA_VERSION,
 };
 use crate::execution::check_parsers::ParsedCheckResult;
 use crate::execution::checks::{
@@ -71,7 +69,7 @@ use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 /// one of these bears no `issue_resolution` value at all, which is why an
 /// omitted `resolution` field means "resolved, either way" rather than "any
 /// status whatsoever".
-pub(crate) const GATE_RESOLUTIONS: &[&str] = &["merged", "closed", "done"];
+pub(crate) const GATE_RESOLUTIONS: &[&str] = &["merged", "closed"];
 /// Pull-request states. `open` is not terminal; the other two are.
 pub(crate) const GATE_PR_STATES: &[&str] = &["open", "merged", "closed"];
 /// The verdicts a check observation can carry.
@@ -219,7 +217,6 @@ impl Default for GateVocabulary {
                 Arc::new(ClockFact),
                 Arc::new(TenetVerdictFact),
                 Arc::new(RequestFact),
-                Arc::new(CriterionFact),
             ],
         }
     }
@@ -429,7 +426,6 @@ fn terminal_resolution(status: &IssueStatus) -> Option<&'static str> {
     match status {
         IssueStatus::Merged => Some("merged"),
         IssueStatus::Closed => Some("closed"),
-        IssueStatus::Done => Some("done"),
         _ => None,
     }
 }
@@ -498,16 +494,6 @@ impl GateFact for IssueResolutionFact {
             // A resolution is a one-way door: an issue that closed without
             // merging can never become merged, so a gate on `merged` will never
             // be satisfied and the filing thread should hear about it now.
-            // `done` is worded apart: the work succeeded, but as a report, so
-            // the waiter learns that no code landed rather than that it failed.
-            IssueResolutionState::Resolved {
-                matched: false,
-                actual: "done",
-            } => Some(format!(
-                "{uri} was resolved done with no code landed; a resolution is terminal, so it \
-                 can never become {}",
-                field_phrase(clause, "resolution", "resolved")
-            )),
             IssueResolutionState::Resolved {
                 matched: false,
                 actual,
@@ -1108,239 +1094,6 @@ fn not_before(clause: &TriggerClause) -> Result<i64, String> {
 }
 
 // ---------------------------------------------------------------------------
-// criterion
-// ---------------------------------------------------------------------------
-
-/// What a criterion gate can wait for. `answered` is any verdict, not enough
-/// data included.
-pub(crate) const GATE_CRITERION_OUTCOMES: &[&str] = &["met", "missed", "answered"];
-
-/// `{fact: "criterion", issue: "cairn://p/CAIRN/8614", metric?: NAME, outcome: "met"}`
-///
-/// An issue's success criteria (cairn/8651). With `metric`, the clause
-/// follows that one criterion's verdict; without it, `met` holds when every
-/// live criterion is met, `missed` when any is missed, and `answered` when
-/// every criterion that was not dropped has a verdict. Level-resolved: the
-/// verdict is stored, so this is a read of the issue's criteria.
-#[derive(Debug, Clone, Copy)]
-pub struct CriterionFact;
-
-const CRITERION_FIELDS: &[(&str, FieldKind)] = &[
-    ("issue", FieldKind::Scalar),
-    ("metric", FieldKind::Scalar),
-    ("outcome", FieldKind::Scalar),
-];
-
-/// An issue's live criteria as a gate sees them.
-enum CriteriaEvidence {
-    /// The issue is gone from a project this database holds.
-    Missing,
-    /// This host cannot see the issue's project.
-    Unreachable,
-    Present {
-        states: Vec<cairn_db::storage::criteria::CriterionState>,
-        resolved: bool,
-    },
-}
-
-async fn criteria_evidence(
-    ctx: &GateContext<'_>,
-    clause: &TriggerClause,
-) -> DbResult<CriteriaEvidence> {
-    let uri = issue_uri(clause).map_err(DbError::Row)?;
-    let metric = clause_str(clause, "metric").map(str::to_string);
-    ctx.db_for_issue(&uri)
-        .await
-        .read(move |conn| {
-            let (uri, metric) = (uri.clone(), metric.clone());
-            Box::pin(async move {
-                let Some(issue) = resolve_issue_uri(conn, &uri).await? else {
-                    return Ok(if project_present(conn, &uri).await? {
-                        CriteriaEvidence::Missing
-                    } else {
-                        CriteriaEvidence::Unreachable
-                    });
-                };
-                let states =
-                    cairn_db::storage::criteria::issue_criteria_conn(conn, &issue.issue_id)
-                        .await?
-                        .into_iter()
-                        .filter(|criterion| {
-                            metric
-                                .as_deref()
-                                .is_none_or(|metric| criterion.metric_name == metric)
-                        })
-                        .map(|criterion| criterion.state)
-                        .collect();
-                Ok(CriteriaEvidence::Present {
-                    states,
-                    resolved: terminal_resolution(&issue.status).is_some(),
-                })
-            })
-        })
-        .await
-}
-
-/// The verdict a clause reads from `states`, and why it can never come true
-/// when that is so.
-fn criterion_outcome(
-    outcome: &str,
-    states: &[cairn_db::storage::criteria::CriterionState],
-    resolved: bool,
-) -> (GateOutcome, Option<&'static str>) {
-    use cairn_db::storage::criteria::CriterionState as S;
-    let all = |f: fn(&S) -> bool| !states.is_empty() && states.iter().all(f);
-    let any = |f: fn(&S) -> bool| states.iter().any(f);
-    let settled = all(|state| state.is_terminal());
-    if states.is_empty() {
-        // No criterion yet: one may still be filed until the issue resolves.
-        return if resolved {
-            (
-                GateOutcome::Refuted,
-                Some("carries no success criterion, and a resolved issue takes none"),
-            )
-        } else {
-            (GateOutcome::NoEvidence, None)
-        };
-    }
-    if all(|state| *state == S::Dropped) {
-        return (
-            GateOutcome::Refuted,
-            Some("had every success criterion dropped, so none will be judged"),
-        );
-    }
-    match outcome {
-        "met" => {
-            if all(|state| *state == S::Met) {
-                (GateOutcome::Satisfied, None)
-            } else if any(|state| matches!(state, S::Missed | S::Insufficient | S::Dropped)) {
-                (GateOutcome::Refuted, Some("has a success criterion that was missed, answered not enough data, or dropped"))
-            } else {
-                (GateOutcome::NoEvidence, None)
-            }
-        }
-        "missed" => {
-            if any(|state| *state == S::Missed) {
-                (GateOutcome::Satisfied, None)
-            } else if settled {
-                (
-                    GateOutcome::Refuted,
-                    Some("has every success criterion answered or dropped, none missed"),
-                )
-            } else {
-                (GateOutcome::NoEvidence, None)
-            }
-        }
-        _ => {
-            let answered = states
-                .iter()
-                .filter(|state| **state != S::Dropped)
-                .all(|state| state.is_answered());
-            if answered {
-                (GateOutcome::Satisfied, None)
-            } else {
-                (GateOutcome::NoEvidence, None)
-            }
-        }
-    }
-}
-
-/// [`criterion_outcome`] as `(outcome, foreclosed)`, for the criteria tests.
-#[cfg(test)]
-pub(crate) fn criterion_outcome_for_tests(
-    outcome: &str,
-    states: &[cairn_db::storage::criteria::CriterionState],
-    resolved: bool,
-) -> (GateOutcome, bool) {
-    let (gate, why) = criterion_outcome(outcome, states, resolved);
-    (gate, why.is_some())
-}
-
-#[async_trait]
-impl GateFact for CriterionFact {
-    fn fact(&self) -> &'static str {
-        "criterion"
-    }
-
-    fn fields(&self) -> &'static [(&'static str, FieldKind)] {
-        CRITERION_FIELDS
-    }
-
-    fn example(&self) -> TriggerClause {
-        BTreeMap::from([
-            ("fact".into(), Value::String(self.fact().into())),
-            ("issue".into(), Value::String("cairn://p/CAIRN/123".into())),
-            ("outcome".into(), Value::String("answered".into())),
-        ])
-    }
-
-    fn validate(&self, clause: &TriggerClause) -> Result<(), String> {
-        issue_uri(clause)?;
-        if let Some(metric) = clause.get("metric") {
-            let name = metric
-                .as_str()
-                .ok_or_else(|| "metric is a metric name".to_string())?;
-            if let Some(refusal) = cairn_db::storage::metrics::metric_name_refusal(name) {
-                return Err(refusal);
-            }
-        }
-        match clause.get("outcome") {
-            Some(Value::String(outcome)) if GATE_CRITERION_OUTCOMES.contains(&outcome.as_str()) => {
-                Ok(())
-            }
-            _ => Err(format!(
-                "a criterion gate needs outcome: one of {}",
-                GATE_CRITERION_OUTCOMES.join(", ")
-            )),
-        }
-    }
-
-    async fn resolve(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<GateOutcome> {
-        let outcome = clause_str(clause, "outcome").unwrap_or("answered");
-        Ok(match criteria_evidence(ctx, clause).await? {
-            CriteriaEvidence::Missing | CriteriaEvidence::Unreachable => GateOutcome::NoEvidence,
-            CriteriaEvidence::Present { states, resolved } => {
-                criterion_outcome(outcome, &states, resolved).0
-            }
-        })
-    }
-
-    async fn foreclosed(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<Option<String>> {
-        let uri = issue_uri(clause).map_err(DbError::Row)?;
-        let outcome = clause_str(clause, "outcome").unwrap_or("answered");
-        Ok(match criteria_evidence(ctx, clause).await? {
-            CriteriaEvidence::Missing => Some(format!("{uri} no longer exists")),
-            CriteriaEvidence::Unreachable => None,
-            CriteriaEvidence::Present { states, resolved } => {
-                criterion_outcome(outcome, &states, resolved).1.map(|why| {
-                    match clause_str(clause, "metric") {
-                        Some(metric) => format!("{uri} (criterion on {metric}) {why}"),
-                        None => format!("{uri} {why}"),
-                    }
-                })
-            }
-        })
-    }
-
-    fn render(&self, clause: &TriggerClause) -> String {
-        let issue = clause_str(clause, "issue").unwrap_or("?");
-        let outcome = clause_str(clause, "outcome").unwrap_or("answered");
-        match clause_str(clause, "metric") {
-            Some(metric) => format!("criterion {metric} on {issue} {outcome}"),
-            None => format!("success criteria of {issue} {outcome}"),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // tenet_verdict
 // ---------------------------------------------------------------------------
 
@@ -1619,18 +1372,11 @@ impl GateFact for CheckVerdictFact {
 pub(crate) struct CheckVerdictCoordinate {
     pub project_id: String,
     pub check_name: String,
-    /// Computed from the definition that governs the gated ref. This is how the
-    /// definition participates without its revision being compared directly: an
-    /// InTree verdict produced under a sibling branch's definition hashes
-    /// differently, and a Workspace verdict produced under different effective
-    /// inputs (the check, setup, requires, populate, runner declarations) folds
-    /// a different projection, so neither matches.
+    /// Computed from the GATED REF'S OWN check definition. This is how
+    /// `defined_by_commit_sha` participates without being compared directly: a
+    /// verdict produced under a sibling branch's definition of the check hashes
+    /// differently and simply does not match.
     pub input_hash: String,
-    /// The configuration revision that governs the gated ref. It selects which
-    /// provenance family may answer, never an equal store revision: a Workspace
-    /// verdict reused across store revisions with the same projection is still
-    /// evidence about this ref.
-    pub governing_revision: ConfigRevision,
     pub verdict_platforms: Vec<String>,
     pub verdict_environment_hash: String,
 }
@@ -1652,10 +1398,9 @@ pub(crate) struct CheckVerdictCoordinate {
 /// `input_hash` IS the content identity: [`check_result_key`] hashes the
 /// check's impact-matched tree entries, its command, platform, and toolchain,
 /// falling back to whole-tree keying for a check that declares no inputs. It is
-/// computed here from the definition governing the gated ref (its own commit's
-/// for InTree, the selected store revision's for Workspace), which is how the
-/// definition participates — a verdict produced under another definition of the
-/// check hashes differently and cannot match.
+/// computed here from the GATED REF'S OWN definition, which is how
+/// `defined_by_commit_sha` participates — a verdict produced under a sibling
+/// branch's definition of the check hashes differently and cannot match.
 /// Matching it survives a rebase, and also survives a commit that touched none
 /// of the check's inputs, which is the whole reason input-hash keying exists.
 ///
@@ -1685,7 +1430,6 @@ pub(crate) fn check_verdict_evidence(
             implementation_identity: cairn_checkenv::implementation_identity(),
             verdict_environment_hash: &coordinate.verdict_environment_hash,
             result_schema_version: CHECK_RESULT_SCHEMA_VERSION as i64,
-            governing_revision: &coordinate.governing_revision,
         },
     )?
     else {
@@ -1750,7 +1494,6 @@ async fn check_verdict_coordinate(
 ) -> Option<CheckVerdictCoordinate> {
     let (project_id, repository, branch, integration_target) =
         gated_ref(ctx, issue_uri).await.ok().flatten()?;
-    let source_db = ctx.db_for_issue(issue_uri).await;
     let repository = PathBuf::from(repository);
     let jj_binary_path = ctx.orch().jj_binary_path.clone();
     let config_dir = ctx.orch().config_dir.clone();
@@ -1769,9 +1512,6 @@ async fn check_verdict_coordinate(
     let commit = cairn_vcs::resolve_coordinate(&coordinate_repository, &branch)
         .await
         .ok()?;
-    // The loader resolves the project's selected source once and is where the
-    // execution gate lives: a project whose checks may not execute declares
-    // none here. Revision, contract and policy all come from that one read.
     let CommitChecksContract {
         contract:
             ChecksContract {
@@ -1779,26 +1519,9 @@ async fn check_verdict_coordinate(
                 extra_inputs,
                 ..
             },
-        governing_revision,
-        workspace_policy,
         ..
-    } = load_checks_contract_at_commit(
-        &source_db,
-        &ctx.orch().config_dir,
-        &project_id,
-        &repository,
-        &commit,
-    )
-    .await?;
+    } = load_checks_contract_at_commit(&repository, &commit).await?;
     let check = checks.get(check_name)?;
-    // A Workspace lane that populates mutable checkout content records no
-    // reusable verdict, so nothing in the store can answer for this ref.
-    if workspace_policy
-        .as_ref()
-        .is_some_and(|policy| !workspace_inputs_reusable(policy))
-    {
-        return None;
-    }
 
     let jj = JjEnv::resolve(&jj_binary_path, &config_dir);
     let tree_hash = crate::jj::logical_tree_hash(&jj, &repository, &commit).ok()?;
@@ -1808,13 +1531,6 @@ async fn check_verdict_coordinate(
         repository: &repository,
     };
     let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
-    // A Workspace verdict answers only for code whose runner honours the sealed
-    // declarations; this ref's evaluated tree is asked, as its lanes were.
-    if workspace_policy.is_some()
-        && crate::execution::inputs::workspace_runner_support(&snapshot).is_err()
-    {
-        return None;
-    }
     let inputs = ResolvedInputs::resolve(&checks, &extra_inputs, &snapshot);
     // A base-relative verdict answers for its tree measured against one change,
     // so the coordinate names the change the branch's own cadences measure: its
@@ -1854,16 +1570,9 @@ async fn check_verdict_coordinate(
                     project_id.clone(),
                 );
                 let db = ctx.db_for_issue(issue_uri).await;
-                let governing = crate::execution::lint_baseline::BaselineGoverning::sealed(
-                    &governing_revision,
-                    &checks,
-                    &extra_inputs,
-                    workspace_policy.as_ref(),
-                );
                 base_findings = tokio::task::spawn_blocking(move || {
                     crate::execution::lint_baseline::lint_baseline_for(
                         &crate::execution::lint_baseline::LintBaselineSource {
-                            governing: &governing,
                             jj: &jj,
                             object_repository: &object_repository,
                             repository: &repository,
@@ -1904,17 +1613,11 @@ async fn check_verdict_coordinate(
             basis,
         },
     );
-    // The same fold the write, review and status paths key Workspace lanes by.
-    let input_hash = match &workspace_policy {
-        Some(policy) => workspace_input_hash(&input_hash, check, policy, &extra_inputs),
-        None => input_hash,
-    };
     let expected_toolchain = cairn_checkenv::expected_toolchain_identity_in(&repository);
     Some(CheckVerdictCoordinate {
         project_id,
         check_name: check_name.to_string(),
         input_hash,
-        governing_revision,
         verdict_platforms: verdict_platforms(check),
         verdict_environment_hash: cairn_checkenv::verdict_environment_with_runtime(
             &cairn_checkenv::verdict_environment_hash(verdict_environment_names(check), |name| {
@@ -1991,7 +1694,7 @@ pub(crate) mod test_support {
             publication_id: None,
             sealed_coordinate: SealedCheckCoordinate::new(
                 "commit-gated",
-                ConfigRevision::InTreeCommit("commit-gated".to_string()),
+                "commit-gated",
                 tree,
                 input,
             ),
@@ -2013,7 +1716,7 @@ pub(crate) mod test_support {
             build_jobs: None,
             project_id: project_id.to_string(),
             commit_sha: "commit-gated".to_string(),
-            governing_revision: ConfigRevision::InTreeCommit("commit-gated".to_string()),
+            defined_by_commit_sha: "commit-gated".to_string(),
             tree_hash: tree.to_string(),
             check_name: "rust-fmt".to_string(),
             input_hash: input.to_string(),
@@ -2655,7 +2358,7 @@ mod tests {
     fn reseal(mut observation: FreshCheckObservationWrite) -> FreshCheckObservationWrite {
         observation.sealed_coordinate = SealedCheckCoordinate::new(
             observation.commit_sha.clone(),
-            observation.governing_revision.clone(),
+            observation.defined_by_commit_sha.clone(),
             observation.tree_hash.clone(),
             observation.input_hash.clone(),
         );
@@ -2667,7 +2370,6 @@ mod tests {
             project_id: "p1".to_string(),
             check_name: "rust-fmt".to_string(),
             input_hash: input.to_string(),
-            governing_revision: ConfigRevision::InTreeCommit("commit-gated".to_string()),
             verdict_platforms: vec!["linux".to_string()],
             verdict_environment_hash: ENVIRONMENT.to_string(),
         }
@@ -2790,7 +2492,7 @@ mod tests {
         let mut later = observation("obs-elsewhere", INPUT);
         later.tree_hash = "tree-doc-only-commit".to_string();
         later.commit_sha = "commit-doc-only".to_string();
-        later.governing_revision = ConfigRevision::InTreeCommit("commit-doc-only".to_string());
+        later.defined_by_commit_sha = "commit-doc-only".to_string();
         later.ran_at = 900;
         record_fresh_check_observation(db.clone(), reseal(later)).unwrap();
 

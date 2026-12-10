@@ -154,20 +154,16 @@ async fn drain_pending_scoped(
 ) -> DbResult<Vec<IncidentLink>> {
     let pending = db
         .query_all(
-            concat!(
-                "SELECT e.project_id, e.fingerprint, e.event_key FROM main_incident_evidence e
+            "SELECT e.project_id, e.fingerprint, e.event_key FROM main_incident_evidence e
              WHERE e.filed_at IS NULL AND (?1 IS NULL OR e.project_id=?1)
              ORDER BY e.attempts, CASE WHEN
                  EXISTS (SELECT 1 FROM main_incidents m JOIN issues i ON i.id=m.issue_id
                      WHERE m.project_id=e.project_id AND m.fingerprint=e.fingerprint
-                     AND i.closed_at IS NULL AND i.merged_at IS NULL AND i.done_at IS NULL
-                     AND i.status NOT IN (",
-                cairn_db::resolved_issue_statuses_sql!(),
-                "))
+                     AND i.closed_at IS NULL AND i.merged_at IS NULL
+                     AND i.status NOT IN ('closed','merged'))
                  OR json_extract(e.draft_json, '$.existing_issue_uri') IS NOT NULL
                  THEN 0 ELSE 1 END,
-                 e.created_at, e.project_id, e.fingerprint, e.event_key LIMIT 100"
-            ),
+                 e.created_at, e.project_id, e.fingerprint, e.event_key LIMIT 100",
             params![project_id],
             |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
         )
@@ -249,8 +245,7 @@ async fn linked_target_conn(
              JOIN issues i ON i.id=m.issue_id AND i.project_id=m.project_id
              WHERE m.project_id=?1 AND m.fingerprint=?2
              AND ((i.closed_at IS NOT NULL AND ?3<=i.closed_at)
-                  OR (i.merged_at IS NOT NULL AND ?3<=i.merged_at)
-                  OR (i.done_at IS NOT NULL AND ?3<=i.done_at))
+                  OR (i.merged_at IS NOT NULL AND ?3<=i.merged_at))
              ORDER BY m.generation LIMIT 1",
                 params![project_id, fingerprint, observed_at],
             )
@@ -295,16 +290,12 @@ async fn open_identity_incident_conn(
     }
     let mut rows = conn
         .query(
-            concat!(
-                "SELECT m.issue_id, m.fingerprint, m.signature FROM main_incidents m
+            "SELECT m.issue_id, m.fingerprint, m.signature FROM main_incidents m
              JOIN issues i ON i.id=m.issue_id AND i.project_id=m.project_id
              WHERE m.project_id=?1 AND m.class=?2 AND m.identity=?3
-               AND i.status NOT IN (",
-                cairn_db::resolved_issue_statuses_sql!(),
-                ")
-               AND i.closed_at IS NULL AND i.merged_at IS NULL AND i.done_at IS NULL
-             ORDER BY i.number, m.created_at DESC, m.generation DESC LIMIT 1"
-            ),
+               AND i.status NOT IN ('closed','merged')
+               AND i.closed_at IS NULL AND i.merged_at IS NULL
+             ORDER BY i.number, m.created_at DESC, m.generation DESC LIMIT 1",
             params![project_id, class, identity],
         )
         .await?;
@@ -428,23 +419,19 @@ async fn legacy_infrastructure_owner_conn(
     }
     let mut rows = conn
         .query(
-            concat!(
-                "SELECT DISTINCT i.id,i.number FROM main_incidents m
+            "SELECT DISTINCT i.id,i.number FROM main_incidents m
          JOIN issues i ON i.id=m.issue_id AND i.project_id=m.project_id
          WHERE m.project_id=?1 AND m.class='infrastructure' AND m.identity=?2
            AND m.signature NOT LIKE 'infra-shape-v1:%'
-           AND i.status NOT IN (",
-                cairn_db::resolved_issue_statuses_sql!(),
-                ")
-           AND i.closed_at IS NULL AND i.merged_at IS NULL AND i.done_at IS NULL
+           AND i.status NOT IN ('closed','merged')
+           AND i.closed_at IS NULL AND i.merged_at IS NULL
            AND NOT EXISTS (
                SELECT 1 FROM main_incidents s
                WHERE s.project_id=m.project_id AND s.issue_id=m.issue_id
                  AND s.class=m.class AND s.identity=m.identity
                  AND s.signature LIKE 'infra-shape-v1:%'
            )
-         ORDER BY i.number,i.id LIMIT 1"
-            ),
+         ORDER BY i.number,i.id LIMIT 1",
             params![project_id, draft.identity.as_str()],
         )
         .await?;
@@ -605,18 +592,9 @@ async fn file_conn(
     }
     let issue_uri = relations::issue_uri_for_id(conn, &issue_id).await?;
     let comment_id = ids::mint_child(&issue_id);
-    let content = if created {
-        match draft.observation_id.as_deref() {
-            Some(observation) => format!("Initial incident evidence is recorded in the issue description.\n\nObservation: `{observation}`"),
-            None => "Initial incident evidence is recorded in the issue description.".into(),
-        }
-    } else {
-        match draft.observation_id.as_deref() {
-            Some(observation) => {
-                format!("{}{change}\n\nObservation: `{}`", draft.body, observation)
-            }
-            None => format!("{}{change}", draft.body),
-        }
+    let content = match draft.observation_id.as_deref() {
+        Some(observation) => format!("{}{change}\n\nObservation: `{}`", draft.body, observation),
+        None => format!("{}{change}", draft.body),
     };
     comments::insert_conn(conn, &comment_id, &issue_id, &content, "agent", now).await?;
     conn.execute(
@@ -646,7 +624,7 @@ async fn issue_accepts_evidence(
 ) -> DbResult<bool> {
     let mut rows = conn
         .query(
-            "SELECT status, COALESCE(closed_at, done_at), merged_at FROM issues WHERE id=?1 AND project_id=?2",
+            "SELECT status, closed_at, merged_at FROM issues WHERE id=?1 AND project_id=?2",
             params![id, project_id],
         )
         .await?;
@@ -657,7 +635,7 @@ async fn issue_accepts_evidence(
     let merged_at = row.opt_i64(2)?;
     let open = closed_at.is_none()
         && merged_at.is_none()
-        && !matches!(row.text(0)?.as_str(), "closed" | "merged" | "done");
+        && !matches!(row.text(0)?.as_str(), "closed" | "merged");
     // A delayed observation predating resolution adds history, not recurrence.
     // Missing time is not evidence that a new event preceded the fix.
     let historical = observed_at

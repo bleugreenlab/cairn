@@ -227,8 +227,7 @@ fn unresumed_push_key(node_uri: &str) -> String {
 /// task is its parent node's problem, and a job's execution must be the issue's
 /// canonical one: a superseded execution can leave a job Pending indefinitely,
 /// and telling the parent about work its own re-run replaced would be false.
-const CANDIDATE_SQL: &str = concat!(
-    "SELECT j.id, j.status, i.id, p.key, i.number, e.seq, j.uri_segment
+const CANDIDATE_SQL: &str = "SELECT j.id, j.status, i.id, p.key, i.number, e.seq, j.uri_segment
        FROM jobs j
        JOIN issues i ON i.id = j.issue_id
        JOIN projects p ON p.id = i.project_id
@@ -238,10 +237,7 @@ const CANDIDATE_SQL: &str = concat!(
         AND j.status NOT IN ('failed', 'cancelled', 'complete')
         AND e.lifecycle = 'canonical'
         AND (i.parent_issue_id IS NOT NULL OR i.parent_thread_id IS NOT NULL)
-        AND i.status NOT IN (",
-    cairn_db::resolved_issue_statuses_sql!(),
-    ", 'failed')"
-);
+        AND i.status NOT IN ('merged', 'closed', 'failed')";
 
 /// The job's latest work turn, not counting a refused launch: the same reading
 /// `restart_resume_note` makes when it decides what a later launch owes the

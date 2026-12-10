@@ -1,10 +1,31 @@
-use crate::library_scope::LibraryScope;
 use cairn_common::query::QueryParam;
+use cairn_config::library::LibraryRoots;
 use cairn_core::config::{routes as cfg, ConfigResult};
-use cairn_core::internal::mcp::types::McpCallbackRequest;
+use cairn_core::internal::mcp::{
+    handlers::skills_resources::{current_run_project, project_path_by_key},
+    types::McpCallbackRequest,
+};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::routes::{RouteDefinition, RouteNodeConfig, RouteSink};
 use cairn_uri::*;
+use std::path::PathBuf;
+async fn scope(
+    o: &Orchestrator,
+    r: &McpCallbackRequest,
+    p: Option<&str>,
+) -> Result<(Option<String>, Option<PathBuf>), String> {
+    if let Some(k) = p {
+        Ok((
+            Some(cairn_uri::canonical_project(k)),
+            Some(project_path_by_key(o, k).await?),
+        ))
+    } else {
+        Ok(match current_run_project(o, r).await {
+            Some((k, p)) => (Some(k), p),
+            None => (None, None),
+        })
+    }
+}
 async fn scope_key(o: &Orchestrator, p: Option<&str>) -> Result<String, String> {
     let Some(p) = p else {
         return Ok("workspace".into());
@@ -47,22 +68,25 @@ pub(crate) async fn collection(
     r: &McpCallbackRequest,
     p: Option<&str>,
     params: &[QueryParam],
-) -> Result<String, String> {
-    let LibraryScope { source, roots } = LibraryScope::resolve(o, r, p).await?;
-    let k = source.map(|source| source.project_key);
+) -> String {
+    let (k, path) = match scope(o, r, p).await {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let roots = LibraryRoots::at(&o.config_dir, path.as_deref());
     let rows = match if p.is_some() {
         cfg::list_project_routes(&roots)
     } else {
         cfg::list_route_rows(&roots)
     } {
         Ok(x) => x,
-        Err(e) => return Err(e),
+        Err(e) => return e,
     };
     if params
         .iter()
         .any(|q| q.key == "projection" && q.value == "graph")
     {
-        return Ok(graph(o, k.as_deref(), cairn_config::library::active(rows)).await);
+        return graph(o, k.as_deref(), cairn_config::library::active(rows)).await;
     }
     let mut out = format!(
         "# Routes — {} context\n\n",
@@ -98,7 +122,7 @@ pub(crate) async fn collection(
             }
         }
     }
-    Ok(out)
+    out
 }
 async fn graph(
     o: &Orchestrator,
@@ -180,9 +204,12 @@ pub(crate) async fn member(
     r: &McpCallbackRequest,
     id: &str,
     p: Option<&str>,
-) -> Result<String, String> {
-    let LibraryScope { source, roots } = LibraryScope::resolve(o, r, p).await?;
-    let k = source.map(|source| source.project_key);
+) -> String {
+    let (k, path) = match scope(o, r, p).await {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let roots = LibraryRoots::at(&o.config_dir, path.as_deref());
     let route = if p.is_some() {
         cfg::get_project_route(&roots, id)
     } else {
@@ -195,24 +222,27 @@ pub(crate) async fn member(
             } else {
                 build_route_history_uri(id)
             };
-            Ok(format!("# Route {} — {}\n\n{}\n\n- enabled: {}\n- sink: {}\n- triggers: {}\n- responses: {}\n- history: [{}]({})\n\n## definition\n\n{}\n",id,v.definition.name,v.definition.description,v.definition.enabled,sink_kinds(&v.definition),v.definition.triggers().count(),v.definition.responses().count(),h,h,serde_yaml::to_string(&v.definition).map_err(|error| error.to_string())?))
+            format!("# Route {} — {}\n\n{}\n\n- enabled: {}\n- sink: {}\n- triggers: {}\n- responses: {}\n- history: [{}]({})\n\n## definition\n\n{}\n",id,v.definition.name,v.definition.description,v.definition.enabled,sink_kinds(&v.definition),v.definition.triggers().count(),v.definition.responses().count(),h,h,serde_yaml::to_string(&v.definition).unwrap_or_default())
         }
-        Ok(_) => Err(format!("Route not found: {id}")),
-        Err(e) => Err(e),
+        Ok(_) => format!("Route not found: {id}"),
+        Err(e) => e,
     }
 }
-pub(crate) async fn history(o: &Orchestrator, id: &str, p: Option<&str>) -> Result<String, String> {
-    if p.is_some() {
-        let scope = LibraryScope::for_project(o, p).await?;
-        match cfg::get_project_route(&scope.roots, id) {
+pub(crate) async fn history(o: &Orchestrator, id: &str, p: Option<&str>) -> String {
+    if let Some(project) = p {
+        let path = match project_path_by_key(o, project).await {
+            Ok(path) => path,
+            Err(error) => return error,
+        };
+        match cfg::get_project_route(&LibraryRoots::at(&o.config_dir, Some(&path)), id) {
             Ok(Some(_)) => {}
-            Ok(None) => return Err(format!("Route not found: {id}")),
-            Err(error) => return Err(error),
+            Ok(None) => return format!("Route not found: {id}"),
+            Err(error) => return error,
         }
     }
     let sk = match scope_key(o, p).await {
         Ok(x) => x,
-        Err(e) => return Err(e),
+        Err(e) => return e,
     };
     match cairn_db::storage::list_route_firings(&o.db.local, &sk, id, 200).await {
         Ok(v) => {
@@ -226,28 +256,26 @@ pub(crate) async fn history(o: &Orchestrator, id: &str, p: Option<&str>) -> Resu
                     q.seq, u, q.status, q.trigger_source, q.created_at
                 ));
             }
-            Ok(s)
+            s
         }
-        Err(e) => Err(e.to_string()),
+        Err(e) => e.to_string(),
     }
 }
-pub(crate) async fn entry(
-    o: &Orchestrator,
-    id: &str,
-    seq: i64,
-    p: Option<&str>,
-) -> Result<String, String> {
-    if p.is_some() {
-        let scope = LibraryScope::for_project(o, p).await?;
-        match cfg::get_project_route(&scope.roots, id) {
+pub(crate) async fn entry(o: &Orchestrator, id: &str, seq: i64, p: Option<&str>) -> String {
+    if let Some(project) = p {
+        let path = match project_path_by_key(o, project).await {
+            Ok(path) => path,
+            Err(error) => return error,
+        };
+        match cfg::get_project_route(&LibraryRoots::at(&o.config_dir, Some(&path)), id) {
             Ok(Some(_)) => {}
-            Ok(None) => return Err(format!("Route not found: {id}")),
-            Err(error) => return Err(error),
+            Ok(None) => return format!("Route not found: {id}"),
+            Err(error) => return error,
         }
     }
     let sk = match scope_key(o, p).await {
         Ok(x) => x,
-        Err(e) => return Err(e),
+        Err(e) => return e,
     };
-    match cairn_db::storage::get_route_firing(&o.db.local,&sk,id,seq).await{Ok(Some(q))=>Ok(format!("# Route history entry #{} — {}\n\n- status: {}\n- trigger: {}\n- fact identity: {}\n- sink: {}\n- sink ref: {}\n- drop reason: {}\n- error: {}\n\n## transforms\n\n{}\n",q.seq,q.route_id,q.status,q.trigger_source,q.fact_identity,q.sink_kind,q.sink_ref.unwrap_or_default(),q.drop_reason.unwrap_or_default(),q.error.unwrap_or_default(),q.transforms_json.unwrap_or_else(||"[]".into()))),Ok(None)=>Err(format!("Route history entry not found: {id}/{seq}")),Err(e)=>Err(e.to_string())}
+    match cairn_db::storage::get_route_firing(&o.db.local,&sk,id,seq).await{Ok(Some(q))=>format!("# Route history entry #{} — {}\n\n- status: {}\n- trigger: {}\n- fact identity: {}\n- sink: {}\n- sink ref: {}\n- drop reason: {}\n- error: {}\n\n## transforms\n\n{}\n",q.seq,q.route_id,q.status,q.trigger_source,q.fact_identity,q.sink_kind,q.sink_ref.unwrap_or_default(),q.drop_reason.unwrap_or_default(),q.error.unwrap_or_default(),q.transforms_json.unwrap_or_else(||"[]".into())),Ok(None)=>format!("Route history entry not found: {id}/{seq}"),Err(e)=>e.to_string()}
 }

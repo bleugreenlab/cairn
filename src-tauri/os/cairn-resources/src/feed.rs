@@ -43,9 +43,8 @@ pub async fn resolve_feed_home(
     let project_id =
         cairn_core::internal::mcp::handlers::run_context::project_id_by_key(local, project).await?;
     let (kind, id) = match (NodeAddress::new(number, exec_seq, node_id), task_name) {
-        (NodeAddress::Thread { home }, None) => {
-            let name = home.path();
-            let thread_id = cairn_core::threads::thread_id_by_home(routed, project, &home)
+        (NodeAddress::Thread { name }, None) => {
+            let thread_id = cairn_core::threads::thread_id_by_name(routed, project, name)
                 .await
                 .map_err(|error| format!("Failed to resolve thread '{name}': {error}"))?
                 .ok_or_else(|| format!("Thread '{name}' not found in {project}"))?;
@@ -154,7 +153,7 @@ pub(super) async fn read_home_feed(
     task_name: Option<&str>,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> Result<String, String> {
+) -> String {
     let NodeCoordinate {
         project,
         number,
@@ -163,7 +162,7 @@ pub(super) async fn read_home_feed(
     } = node;
     let (limit, json) = match options(params, limits) {
         Ok(options) => options,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let routed = orch.db.for_project(project).await;
     let home = match resolve_feed_home(
@@ -178,20 +177,20 @@ pub(super) async fn read_home_feed(
     .await
     {
         Ok(home) => home,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     // Fail closed: a page whose issuance did not commit is never rendered, so a
     // token an agent can see always has a server record of what it showed.
     let page = match orch.db.local.issue_feed_page(&home, limit).await {
         Ok(page) => page,
-        Err(error) => return Err(format!("Failed to read feed: {error}")),
+        Err(error) => return format!("Failed to read feed: {error}"),
     };
     let uri = build_home_feed_uri(project, number, exec_seq, node_id, task_name);
-    Ok(if json {
+    if json {
         render_json(&uri, &page)
     } else {
         render_markdown(&orch.db.local, Some(orch), &uri, &page).await
-    })
+    }
 }
 
 #[cfg(test)]
@@ -241,7 +240,6 @@ mod tests {
             None,
             VerificationStrength::new("strong").unwrap(),
             900,
-            vec![cairn_common::identity::ProofAlgorithm::Ed25519],
         )
         .unwrap();
         let evidence = AppearanceEvidence::new(

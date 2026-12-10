@@ -80,7 +80,7 @@ fn gate_write_targets(
 ) -> Result<Vec<GatedChange>, Vec<String>> {
     let home = address.home_uri();
     let owner_project = canonical_project(&address.project);
-    let thread = address.thread_home();
+    let thread = address.thread_name().unwrap_or_default();
     let declared: Vec<&str> = scopes
         .iter()
         .filter_map(|scope| own_thread_table(scope))
@@ -138,7 +138,7 @@ fn gate_write_targets(
             }
         };
         if canonical_project(&row_target.project) != owner_project
-            || Some(&row_target.home) != thread.as_ref()
+            || row_target.thread != thread
             || !declared.contains(&row_target.table.as_str())
         {
             refusals.push(manifest_refusal(target));

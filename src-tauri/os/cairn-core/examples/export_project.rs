@@ -11,6 +11,9 @@
 //! production-copy probe has passed, a cairn-sized project belongs on a clone
 //! rather than the live instance.
 //!
+//! Private projects only: a team project's rows live in its team replica, which
+//! only the running app has open and routed.
+//!
 //! Usage:
 //!   cargo run -p cairn-core --example export_project --features internal-api -- \
 //!     <path-to-cairn.db> <project-key> <absolute-destination-dir>
@@ -39,7 +42,7 @@ impl log::Log for Stderr {
 
 #[tokio::main]
 async fn main() {
-    cairn_checkenv::install_checkout_identity(env!("CARGO_MANIFEST_DIR"));
+    cairn_build_id::install();
     let _ = log::set_logger(&Stderr).map(|()| log::set_max_level(log::LevelFilter::Info));
     let args: Vec<String> = std::env::args().collect();
     let [_, db_path, project_key, destination] = args.as_slice() else {
@@ -58,7 +61,14 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    match export_project(db, project_key.clone(), PathBuf::from(destination)).await {
+    match export_project(
+        db.clone(),
+        db,
+        project_key.clone(),
+        PathBuf::from(destination),
+    )
+    .await
+    {
         Ok(report) => println!("{}", report.summary(project_key)),
         Err(error) => {
             eprintln!("export failed: {error}");

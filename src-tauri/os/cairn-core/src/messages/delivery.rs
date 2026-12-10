@@ -27,11 +27,6 @@ use cairn_db::turso::params;
 pub enum ThreadSender<'a> {
     /// A person's own word: the wake marks the turn as the operator's.
     Operator { name: &'a str },
-    AuthenticatedOperator {
-        name: &'a str,
-        principal: &'a cairn_common::identity::PrincipalRef,
-        source: Option<&'a cairn_db::operator_deliveries::OperatorSource>,
-    },
     /// Another agent's run; a peer mute on that run governs it.
     Peer { run_id: &'a str, name: &'a str },
     /// A local process nobody verified, which must not pass as the operator.
@@ -77,10 +72,9 @@ impl<'a> ThreadSender<'a> {
 
     fn name(self) -> String {
         match self {
-            Self::Operator { name }
-            | Self::AuthenticatedOperator { name, .. }
-            | Self::Peer { name, .. }
-            | Self::System { name, .. } => name.to_string(),
+            Self::Operator { name } | Self::Peer { name, .. } | Self::System { name, .. } => {
+                name.to_string()
+            }
             Self::Client { uri, .. } => uri.to_string(),
             Self::Unverified => crate::messages::render::UNVERIFIED_LOCAL_SENDER.to_string(),
             Self::Route { route_id, .. } => format!("route:{route_id}"),
@@ -117,43 +111,20 @@ pub async fn append_thread_message(
         ));
     }
     let job_id = crate::threads::ensure_thread_session(db, thread_id).await?;
-    // A person's word is operator input, verified or not; an agent's, a
-    // route's, the system's or an enrolled client's is not.
-    let operator_author = match sender {
-        ThreadSender::AuthenticatedOperator {
-            principal, source, ..
-        } => Some(Some((principal, source))),
-        ThreadSender::Operator { .. } | ThreadSender::Unverified => Some(None),
-        _ => None,
-    };
-    let message = if let Some(author) = operator_author {
-        crate::messages::db::insert_operator_thread_message(
-            db,
-            thread_id,
-            &job_id,
-            sender_name,
-            content,
-            author,
-        )
-        .await?
-    } else {
-        crate::messages::db::insert_message_stamped(
-            db,
-            &crate::models::ChannelType::Thread,
-            Some(thread_id),
-            sender.run_id(),
-            sender_name,
-            content,
-            sender.client_stamp(),
-        )?
-    };
+    let message = crate::messages::db::insert_message_stamped(
+        db,
+        &crate::models::ChannelType::Thread,
+        Some(thread_id),
+        sender.run_id(),
+        sender_name,
+        content,
+        sender.client_stamp(),
+    )?;
     use crate::orchestrator::wakes::{WakeDelivery, WakeEvent, WakeSource};
     // Only the operator's own word gets a user wake, which marks its turn as
     // the operator's; everything else is a peer wake.
     let (source, detail_uri) = match sender {
-        ThreadSender::Operator { .. } | ThreadSender::AuthenticatedOperator { .. } => {
-            (WakeSource::User, Some(message.id.clone()))
-        }
+        ThreadSender::Operator { .. } => (WakeSource::User, Some(message.id.clone())),
         ThreadSender::Peer { run_id, .. } => (
             WakeSource::Peer {
                 reference: Some(run_id.to_string()),
@@ -184,10 +155,6 @@ pub async fn append_thread_message(
                 subscriber_job_id: job_id,
                 sender_name: Some(sender_name.to_string()),
                 message: content.to_string(),
-                // The operator's message is named by its user wake; one nobody
-                // verified rides a peer wake and is named here instead.
-                input_message_id: matches!(sender, ThreadSender::Unverified)
-                    .then(|| message.id.clone()),
             },
             urgency,
             muted: crate::orchestrator::wakes::MutedDelivery::Drop,
@@ -504,25 +471,39 @@ impl HeadTurnRow {
 }
 
 async fn head_turn_row(db: &LocalDb, job_id: &str) -> Result<Option<HeadTurnRow>, String> {
-    // Delivery must tolerate historical and future yield reasons, so decode
-    // its raw fields rather than the strictly typed full Turn.
-    db.query_opt(
-        format!(
-            "SELECT ht.id, ht.state, ht.yield_reason, ht.run_id
-             FROM jobs j {}
-             WHERE j.id = ?1 AND ht.id IS NOT NULL",
-            crate::jobs::queries::JOB_HEAD_JOIN_SQL
-        ),
-        (job_id.to_string(),),
-        |row| {
-            Ok(HeadTurnRow {
+    let job_id = job_id.to_string();
+    db.read(|conn| {
+        let job_id = job_id.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT t.id, t.state, t.yield_reason, t.run_id
+                     FROM jobs j
+                     LEFT JOIN turns current ON current.id = j.current_turn_id
+                     JOIN turns t ON t.id = COALESCE(
+                         current.id,
+                         (SELECT fallback.id
+                            FROM turns fallback
+                           WHERE fallback.job_id = j.id
+                           ORDER BY fallback.created_at DESC, fallback.sequence DESC
+                           LIMIT 1)
+                     )
+                     WHERE j.id = ?1
+                     LIMIT 1",
+                    params![job_id.as_str()],
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return Ok(None);
+            };
+            Ok(Some(HeadTurnRow {
                 id: row.text(0)?,
                 state: row.text(1)?,
                 yield_reason: row.opt_text(2)?,
                 run_id: row.opt_text(3)?,
-            })
-        },
-    )
+            }))
+        })
+    })
     .await
     .map_err(|e| e.to_string())
 }
@@ -1141,9 +1122,7 @@ pub fn enqueue_direct_push_with_operator_trigger(
             Boundary::Event,
             &crate::orchestrator::attention_push::direct_push_key(
                 &message_id,
-                operator_message_id
-                    .as_deref()
-                    .map(crate::orchestrator::attention_push::DirectTrigger::Operator),
+                operator_message_id.as_deref(),
             ),
         )
         .await
@@ -1720,17 +1699,14 @@ pub enum NudgeOutcome {
     /// Content at `interrupt` reached a turn in the middle of its own calls
     /// (`calls`, by tool name or wait label). It is delivered at the turn's
     /// next tool boundary, once they have returned. For an escalated direct
-    /// message, each open `run` call whose batch is bound for a machine,
-    /// queued or running, was answered early with its batch's handle;
-    /// `detached` holds those batches' addresses, and each carries on where it
-    /// was and reports to the job as a notice. `kept` names each open `run`
-    /// call that could not be answered early and why. Every other call returns
-    /// in its own time, and a call that parks instead is steered when its park
-    /// lands. Nothing was cancelled.
+    /// message, each open `run` call whose batch runs on a machine was
+    /// answered early with its batch's handle; `detached` holds those batches'
+    /// addresses, and each keeps running and reports to the job as a notice.
+    /// Every other call returns in its own time, and a call that parks instead
+    /// is steered when its park lands. Nothing was cancelled.
     Steered {
         calls: Vec<String>,
         detached: Vec<String>,
-        kept: Vec<UnsteeredCall>,
     },
     /// A continuation was dispatched; it takes the content as it starts.
     Resumed,
@@ -1741,39 +1717,6 @@ pub enum NudgeOutcome {
     Held(Hold),
     /// The job was not resumed for some other reason, named in the sentence.
     Declined(String),
-}
-
-/// An open `run` call an escalated message could not answer early, as its
-/// sender is told: which call, why, and how long it has waited.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnsteeredCall {
-    /// The batch's label, or `run` when it has none.
-    pub label: String,
-    /// Why the call keeps waiting, as a clause.
-    pub why: String,
-    /// Its batch is still waiting for a machine rather than running.
-    pub queued: bool,
-    /// When the call arrived, in unix milliseconds.
-    pub since_ms: i64,
-}
-
-impl UnsteeredCall {
-    /// One clause naming the call, how long it has been queued or running as
-    /// of `now_ms`, and why it was not answered early.
-    pub fn describe(&self, now_ms: i64) -> String {
-        let elapsed = crate::execution::checks_status::human_duration(
-            u64::try_from(now_ms.saturating_sub(self.since_ms)).unwrap_or(0),
-        );
-        let stage = if self.queued {
-            "queued for a machine"
-        } else {
-            "running"
-        };
-        format!(
-            "a `run` call (`{}`) whose batch has been {stage} for {elapsed}, which was not answered early because {}",
-            self.label, self.why
-        )
-    }
 }
 
 /// Nudge a job after a pending row has been durably persisted according to the
@@ -1914,17 +1857,12 @@ fn nudge_unobserved(
         if !calls.is_empty() {
             // An escalated direct message answers the turn's open `run`
             // calls early so it reaches the tool boundary that carries the
-            // message; their batches carry on detached, queued or running.
-            // Every other call, and any other sender's interrupt, returns in
-            // its own time.
-            let steering = message
+            // message; their batches keep running detached. Every other
+            // call, and any other sender's interrupt, returns in its own time.
+            let detached = message
                 .map(|message| crate::mcp::handlers::run::steer_open_calls(orch, &run_id, message))
                 .unwrap_or_default();
-            return Ok(NudgeOutcome::Steered {
-                calls,
-                detached: steering.detached,
-                kept: steering.kept,
-            });
+            return Ok(NudgeOutcome::Steered { calls, detached });
         }
         crate::orchestrator::lifecycle::interrupt_turn_for_message(orch, &run_id)?;
 
@@ -1968,7 +1906,6 @@ fn nudge_unobserved(
                 return Ok(NudgeOutcome::Steered {
                     calls,
                     detached: Vec::new(),
-                    kept: Vec::new(),
                 });
             }
             if let Some(labels) = crate::mcp::handlers::durable_suspend::steer_parked_waits(
@@ -2108,14 +2045,6 @@ pub fn steer_park_for_waiting_escalation(orch: &Orchestrator, run_id: &str) {
     }
 }
 
-/// A recipient's (`?1`) undelivered escalated directs, oldest first. The
-/// pending predicate is spelled as `idx_attention_pushes_supersede` spells its
-/// own, so the read seeks the recipient's live backlog and never its history.
-const WAITING_ESCALATION_SQL: &str = "SELECT key FROM attention_pushes
-     WHERE recipient = ?1 AND wake = 'interrupt' AND key LIKE 'direct:%'
-       AND delivered_event_id IS NULL AND retired_at IS NULL
-     ORDER BY created_at, rowid";
-
 /// The oldest escalated direct message still undelivered to `job_id`, as the
 /// wait it ends names it: its sender's home when the sender is an agent, else
 /// the sender's name.
@@ -2129,7 +2058,13 @@ async fn waiting_escalation(
             let job_id = job_id.clone();
             Box::pin(async move {
                 let mut rows = conn
-                    .query(WAITING_ESCALATION_SQL, params![job_id.as_str()])
+                    .query(
+                        "SELECT key FROM attention_pushes
+                         WHERE recipient = ?1 AND wake = 'interrupt' AND key LIKE 'direct:%'
+                           AND delivered_event_id IS NULL AND retired_at IS NULL
+                         ORDER BY created_at, rowid",
+                        params![job_id.as_str()],
+                    )
                     .await?;
                 let mut keys = Vec::new();
                 while let Some(row) = rows.next().await? {
@@ -2199,31 +2134,6 @@ mod tests {
 
     async fn migrated_db() -> LocalDb {
         crate::storage::migrated_test_db("delivery-flush.db").await
-    }
-
-    /// Every parked job's resume asks this, so it must cost the recipient's
-    /// live backlog, not every push it was ever sent: a seek of the partial
-    /// index over active pending rows. Its order is not that index's, so it
-    /// sorts that small set.
-    #[tokio::test]
-    async fn waiting_escalation_seeks_only_the_live_backlog() {
-        let db = migrated_db().await;
-        let plan = crate::storage::query_plan(
-            &db,
-            WAITING_ESCALATION_SQL,
-            vec![cairn_db::turso::Value::Text("r".into())],
-        )
-        .await;
-        assert!(
-            plan.contains(
-                "SEARCH attention_pushes USING INDEX idx_attention_pushes_supersede (recipient=?"
-            ),
-            "waiting_escalation must seek the partial index over active pending rows:\n{plan}"
-        );
-        assert!(
-            !plan.lines().any(|step| step.starts_with("SCAN ")),
-            "waiting_escalation must never walk attention_pushes:\n{plan}"
-        );
     }
 
     /// Delivering to a thread rouses its session, so the orchestrator needs a
@@ -2325,355 +2235,6 @@ mod tests {
             .await,
             1
         );
-    }
-
-    /// A person's thread message nobody verified, whether a plain operator
-    /// sender or an unverified local one, ends the operator's edit of an
-    /// earlier message in the transaction that accepts it, waits as later input
-    /// only while a live push carries it, and once carried takes the
-    /// latest-input position without earning an edit of its own. Another
-    /// agent's message does none of this, and a later trusted message is
-    /// editable again: nothing sticks.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_unverified_persons_thread_message_ends_an_earlier_edit_without_earning_one() {
-        use cairn_db::operator_deliveries::{
-            author_principal, by_id_conn, latest_conn, record_push_event_conn, OperatorSource,
-        };
-        use cairn_db::push_keys::{input_message_id_from_key, operator_message_id_from_key};
-        use cairn_db::storage::message_replacements::{
-            editable_target_conn, later_operator_input_conn, reserve_conn, ReserveOutcome,
-            ReserveRequest,
-        };
-
-        let orch = test_orchestrator(migrated_db().await);
-        let db = orch.db.local.clone();
-        seed_thread_session_run(&db).await;
-        db.execute_script(
-            "INSERT INTO jobs (id, project_id, node_name, uri_segment, status, created_at, updated_at)
-               VALUES ('job-peer','proj-1','peer','peer','running',1,1);
-             INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at)
-               VALUES ('run-peer','proj-1','job-peer','live',1,1);
-             INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
-               VALUES ('sess-thread','job-thread','claude','open',1,1,1);
-             UPDATE jobs SET current_session_id='sess-thread' WHERE id='job-thread';",
-        )
-        .await
-        .unwrap();
-        // Parked on its own work, the thread takes no turn for a message, so
-        // each push waits for this test to carry it.
-        set_head_turn(&db, "job-thread", "yielded", Some("dependency_wait")).await;
-        let principal = cairn_common::identity::PrincipalRef::Machine {
-            device_id: "fixture".into(),
-        };
-        let send = |sender: ThreadSender<'static>, text: &'static str| {
-            let (orch, db) = (orch.clone(), db.clone());
-            async move {
-                append_thread_message(&orch, &db, "thread-1", sender, text, DeliveryUrgency::Steer)
-                    .await
-                    .unwrap()
-            }
-        };
-        // The thread's push naming `message_id`, read through the key parser.
-        let push_for = |message_id: String| {
-            let db = db.clone();
-            async move {
-                db.read(move |conn| {
-                    let message_id = message_id.clone();
-                    Box::pin(async move {
-                        let mut rows = conn
-                            .query(
-                                "SELECT id, key FROM attention_pushes WHERE recipient = 'job-thread'",
-                                (),
-                            )
-                            .await?;
-                        while let Some(row) = rows.next().await? {
-                            let key = row.text(1)?;
-                            if input_message_id_from_key(&key) == Some(message_id.as_str()) {
-                                return Ok((row.text(0)?, key));
-                            }
-                        }
-                        panic!("no push names {message_id}")
-                    })
-                })
-                .await
-                .unwrap()
-            }
-        };
-        // Carry a message's push at a user event, as a turn does.
-        let carry = |message_id: String, event: &'static str, sequence: i64| {
-            let db = db.clone();
-            async move {
-                let (push_id, _) = push_for(message_id).await;
-                db.execute_script(format!(
-                    "INSERT INTO events (id, run_id, sequence, timestamp, event_type, data, created_at)
-                     VALUES ('{event}', 'run-1', {sequence}, {sequence}, 'user', '{{}}', {sequence});"
-                ))
-                .await
-                .unwrap();
-                crate::orchestrator::attention_push::stamp_delivered(
-                    &db,
-                    std::slice::from_ref(&push_id),
-                    event,
-                )
-                .await
-                .unwrap();
-                db.write(move |conn| {
-                    let push_id = push_id.clone();
-                    Box::pin(async move { record_push_event_conn(conn, &push_id, event, 0).await })
-                })
-                .await
-                .unwrap();
-            }
-        };
-        // What the operator is offered, through the public read that applies
-        // ownership and a complete source to the journal's candidate.
-        let offered = || {
-            let (orch, principal) = (orch.clone(), principal.clone());
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    crate::messages::replacement::get_editable_operator_delivery(
-                        &orch,
-                        "job-thread",
-                        &principal,
-                    )
-                })
-                .await
-                .unwrap()
-                .unwrap()
-                .map(|editable| editable.delivery_id)
-            }
-        };
-        // The operator's edit of `delivery_id` through the public replace: its
-        // refusal code, and how many reservations exist afterwards.
-        let replace = |delivery_id: String, key: &'static str| {
-            let (orch, db, principal) = (orch.clone(), db.clone(), principal.clone());
-            async move {
-                let outcome = tokio::task::spawn_blocking(move || {
-                    crate::messages::replacement::replace_operator_delivery(
-                        &orch,
-                        crate::messages::replacement::ReplaceRequest {
-                            actor: principal,
-                            job_id: "job-thread".into(),
-                            delivery_id,
-                            expected_revision: 0,
-                            expected_history_revision: 0,
-                            idempotency_key: key.into(),
-                            source: "fixed".into(),
-                        },
-                    )
-                })
-                .await
-                .unwrap()
-                .unwrap();
-                let reserved = db
-                    .query_one(
-                        "SELECT COUNT(*) FROM message_replacements WHERE stage = 'reserved'",
-                        (),
-                        |row| row.i64(0),
-                    )
-                    .await
-                    .unwrap();
-                (outcome.failure_code, reserved)
-            }
-        };
-        // (latest ledger row, waiting later input, the journal's edit-window
-        // candidate, before ownership and source are applied)
-        let state = || {
-            let db = db.clone();
-            async move {
-                db.read(|conn| {
-                    Box::pin(async move {
-                        Ok((
-                            latest_conn(conn, "job-thread").await?.map(|d| d.id),
-                            later_operator_input_conn(conn, "job-thread").await?,
-                            editable_target_conn(conn, "job-thread")
-                                .await?
-                                .map(|t| t.delivery.id),
-                        ))
-                    })
-                })
-                .await
-                .unwrap()
-            }
-        };
-        let reserve = |operation_id: &'static str| {
-            let db = db.clone();
-            async move {
-                db.write(move |conn| {
-                    Box::pin(async move {
-                        let target = editable_target_conn(conn, "job-thread")
-                            .await?
-                            .expect("an editable target");
-                        let outcome = reserve_conn(
-                            conn,
-                            &ReserveRequest {
-                                operation_id: operation_id.into(),
-                                job_id: "job-thread".into(),
-                                idempotency_key: operation_id.into(),
-                                request_payload: "a".into(),
-                                expected_history_revision: target.history.revision,
-                                target_delivery_id: target.delivery.id,
-                                target_revision: 0,
-                                captured_turn_id: "t".into(),
-                                captured_run_id: Some("run-1".into()),
-                                old_session_id: "s".into(),
-                                replacement_payload: "{\"text\":\"fixed\"}".into(),
-                                created_at: 5,
-                            },
-                        )
-                        .await?;
-                        assert!(
-                            matches!(outcome, ReserveOutcome::Reserved(_)),
-                            "{outcome:?}"
-                        );
-                        Ok(())
-                    })
-                })
-                .await
-                .unwrap()
-            }
-        };
-        let stage = |operation_id: &'static str| {
-            let db = db.clone();
-            async move {
-                db.query_text(
-                    "SELECT stage || ':' || coalesce(failure_code, '') FROM message_replacements WHERE id = ?1",
-                    (operation_id,),
-                )
-                .await
-                .unwrap()
-                .unwrap()
-            }
-        };
-        let marking = |message_id: String| {
-            let db = db.clone();
-            async move {
-                db.query_text(
-                    "SELECT coalesce(operator_job_id || ' ' || operator_author_provenance || ' ' || operator_source_payload, 'unmarked')
-                     FROM messages WHERE id = ?1",
-                    (message_id,),
-                )
-                .await
-                .unwrap()
-                .unwrap()
-            }
-        };
-        let unverified = r#"job-thread {"kind":"unverified"} {}"#;
-        let trusted = |text: &'static str| {
-            let (orch, db, principal) = (orch.clone(), db.clone(), principal.clone());
-            async move {
-                let source = OperatorSource {
-                    text: text.into(),
-                    generated: String::new(),
-                    attachment_uris: Vec::new(),
-                };
-                append_thread_message(
-                    &orch,
-                    &db,
-                    "thread-1",
-                    ThreadSender::AuthenticatedOperator {
-                        name: "external",
-                        principal: &principal,
-                        source: Some(&source),
-                    },
-                    text,
-                    DeliveryUrgency::Steer,
-                )
-                .await
-                .unwrap()
-            }
-        };
-
-        let a = trusted("fix the typo").await;
-        carry(a.clone(), "ev-a", 1).await;
-        assert_eq!(state().await, (Some(a.clone()), false, Some(a.clone())));
-        assert_eq!(offered().await, Some(a.clone()));
-
-        // A dismissed push never reached the model, so it holds nothing open.
-        for (sender, text) in [
-            (ThreadSender::Operator { name: "external" }, "never mind"),
-            (ThreadSender::Unverified, "automated aside"),
-        ] {
-            let dismissed = send(sender, text).await;
-            assert_eq!(marking(dismissed.clone()).await, unverified);
-            assert_eq!(state().await, (Some(a.clone()), true, None), "{text}");
-            let (push_id, _) = push_for(dismissed).await;
-            crate::orchestrator::attention_push::delete_pending_by_id(&db, &push_id)
-                .await
-                .unwrap();
-            assert_eq!(
-                state().await,
-                (Some(a.clone()), false, Some(a.clone())),
-                "{text}"
-            );
-            assert_eq!(offered().await, Some(a.clone()), "{text}");
-        }
-
-        // Another agent's message: unmarked, and the edit stands.
-        reserve("op-1").await;
-        let peer = send(
-            ThreadSender::Peer {
-                run_id: "run-peer",
-                name: "peer",
-            },
-            "automated note",
-        )
-        .await;
-        assert_eq!(stage("op-1").await, "reserved:");
-        assert_eq!(marking(peer).await, "unmarked");
-
-        // An unverified sender: the edit fails in the accepting transaction,
-        // and its push names it without making it the operator's.
-        let u = send(ThreadSender::Unverified, "ship it").await;
-        assert_eq!(stage("op-1").await, "failed:send_conflict");
-        assert_eq!(marking(u.clone()).await, unverified);
-        let (_, key) = push_for(u.clone()).await;
-        assert_eq!(operator_message_id_from_key(&key), None, "{key}");
-        assert_eq!(state().await, (Some(a.clone()), true, None));
-        carry(u.clone(), "ev-u", 2).await;
-        // The journal's candidate is now U, the latest input; the operator is
-        // offered nothing, and an edit of it is refused without reserving.
-        assert_eq!(state().await, (Some(u.clone()), false, Some(u.clone())));
-        assert_eq!(offered().await, None);
-        assert_eq!(
-            replace(u.clone(), "edit-u").await,
-            (Some("not_owner".to_string()), 0)
-        );
-        let delivered = db
-            .read(move |conn| {
-                let u = u.clone();
-                Box::pin(async move { Ok(by_id_conn(conn, &u).await?.unwrap()) })
-            })
-            .await
-            .unwrap();
-        // The two facts an edit requires, absent: it is nobody's, and it
-        // carries no authored text to replace.
-        assert_eq!(author_principal(&delivered.author_provenance), None);
-        assert_eq!(
-            crate::messages::replacement::editable_text(&delivered.source_payload),
-            None
-        );
-
-        // A plain operator sender, the same once carried.
-        let b = send(
-            ThreadSender::Operator { name: "external" },
-            "and one more thing",
-        )
-        .await;
-        assert_eq!(state().await, (Some(delivered.id.clone()), true, None));
-        carry(b.clone(), "ev-b", 3).await;
-        assert_eq!(state().await, (Some(b.clone()), false, Some(b.clone())));
-        assert_eq!(offered().await, None);
-        assert_eq!(
-            replace(b, "edit-b").await,
-            (Some("not_owner".to_string()), 0)
-        );
-
-        // The operator's next message is editable: nothing stayed blocked.
-        let c = trusted("one last fix").await;
-        carry(c.clone(), "ev-c", 4).await;
-        assert_eq!(state().await, (Some(c.clone()), false, Some(c.clone())));
-        assert_eq!(offered().await, Some(c));
     }
 
     /// A prompt to a closed thread fails whole: no message row, no session, no
@@ -3186,7 +2747,6 @@ mod tests {
             NudgeOutcome::Steered {
                 calls: vec!["run".into()],
                 detached: Vec::new(),
-                kept: Vec::new(),
             }
         );
     }
@@ -3215,7 +2775,6 @@ mod tests {
             NudgeOutcome::Steered {
                 calls: vec!["write".into()],
                 detached: Vec::new(),
-                kept: Vec::new(),
             }
         );
         assert_eq!(head_state(&db).await, "running", "the turn keeps its call");

@@ -25,30 +25,14 @@ pub struct Deployment {
     pub machines: Vec<MachineName>,
     /// The machine whose address serves the API; one of `machines`.
     pub head: MachineName,
-    /// The port its API listens on, unique among the deployments sharing any
-    /// of its machines. Written as 0, or left out, it is chosen when the
-    /// record is written ([`crate::Inventory::fill_unset_ports`]) and kept
-    /// from then on.
-    #[serde(default)]
     pub api_port: u16,
     /// The API base's path, such as `/v1`.
     pub api_path: String,
     /// The health check's path, such as `/v1/models`.
     pub health_path: String,
-    /// Held in reserve for its model: chosen only while none of the model's
-    /// other deployments can serve it, and given up for them again as soon
-    /// as one can. For a model whose deployments are interchangeable, such
-    /// as one embedder's same weights on a slower machine.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub standby: bool,
 }
 
 impl Deployment {
-    /// Whether it and `other` occupy a machine in common.
-    pub fn shares_a_machine(&self, other: &Deployment) -> bool {
-        self.machines.iter().any(|m| other.machines.contains(m))
-    }
-
     /// The OpenAI-compatible API base, given the head machine's address.
     pub fn api_base(&self, address: &str) -> String {
         format!("{}{}", origin(address, self.api_port), self.api_path)
@@ -57,11 +41,6 @@ impl Deployment {
     /// The health URL, given the head machine's address.
     pub fn health_url(&self, address: &str) -> String {
         format!("{}{}", origin(address, self.api_port), self.health_path)
-    }
-
-    /// `path` on its API's origin, given the head machine's address.
-    pub fn url(&self, address: &str, path: &str) -> String {
-        format!("{}{path}", origin(address, self.api_port))
     }
 
     /// The engine's Prometheus metrics, given the head machine's address.
@@ -96,7 +75,6 @@ mod tests {
             api_port: 8001,
             api_path: "/v1".into(),
             health_path: "/v1/models".into(),
-            standby: false,
         };
         assert_eq!(
             deployment.api_base("192.0.2.40"),

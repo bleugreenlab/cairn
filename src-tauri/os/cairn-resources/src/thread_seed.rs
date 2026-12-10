@@ -48,11 +48,9 @@ use cairn_core::threads::record::{HeadlineRow, Intent, JournalRow, ThreadRecord}
 use super::common::{job_status_icon, read_resource};
 use super::transcript::DigestCoordinate;
 use super::transcript::{
-    format_transcript_digest_with, group_turn_blocks, load_job_events_ordered, prefix_rows_before,
-    source_rows_through_end, DigestMeta, EventItemBoundary, EventRow, TurnBlock,
+    format_transcript_digest_with, group_turn_blocks, load_job_events_ordered, DigestMeta,
+    EventRow, TurnBlock,
 };
-use cairn_core::transcripts::history::{load_job_history_reporting, HistoryMode};
-use cairn_db::storage::message_replacements::HistoryReplacement;
 use cairn_models::continuation::DigestOptions;
 
 /// How many turns survive verbatim. Compaction is worth doing hard or not at
@@ -157,14 +155,9 @@ pub(crate) async fn compose_thread_seed_with_policy(
     // below: either would keep a transaction open for as long as a long
     // session takes to read and render, which blocks the checkpoint
     // (tenet 1260).
-    let ActiveSource {
-        ids,
-        events,
-        replacements,
-    } = load_active_source(db, job_id).await.map_err(|error| {
+    let events = load_job_events_ordered(db, job_id).await.map_err(|error| {
         format!("Cannot compose a thread seed: its transcript could not be read: {error}")
     })?;
-    let history_revision = current_revision(&replacements);
     if events.is_empty() {
         return Err(
             "Cannot compose a thread seed: this job has no resumable transcript.".to_string(),
@@ -200,39 +193,22 @@ pub(crate) async fn compose_thread_seed_with_policy(
     let camps = camp_lines(db, thread_id.as_deref(), &coordinates.project_key).await;
     // The thread's own store is a second database, opened and counted after
     // every main read has released.
-    let place = match thread_id.as_deref() {
-        Some(id) => crate::child_threads::section(db, id).await,
-        None => String::new(),
-    };
     let store = format!(
-        "{place}{camps}{}{}",
+        "{camps}{}{}",
         thread_store_census(thread_id, now).await,
         open_questions_census(db, job_id, &coordinates.base_uri, now).await
     );
     let chat_uri = format!("{}/chat", coordinates.base_uri);
 
-    let blocks = group_turn_blocks(&events);
-    let audit_ids = audit_order_if_needed(db, job_id, &replacements).await?;
-    let reuse = CacheReuse {
-        ids: &ids,
-        blocks: &blocks,
-        replacements: &replacements,
-        audit_ids: audit_ids.as_deref(),
-    };
-
     let marks = compaction::unconsumed_marks(db, job_id, &source_session_id)
         .await
         .map_err(|error| format!("Failed to load thread compaction marks: {error}"))?;
-    let prior_toc = compaction::applied_entries(db, job_id, &source_session_id)
+    let mut prior_entries = compaction::applied_entries(db, job_id, &source_session_id)
         .await
         .map_err(|error| format!("Failed to load the prior thread fold boundaries: {error}"))?;
-    let toc_limit = reuse.limit(prior_toc.history_revision)?;
-    let mut prior_entries: Vec<TocEntry> = prior_toc
-        .entries
-        .into_iter()
-        .filter(|entry| block_before(entry.end_block, toc_limit))
-        .collect();
-    let existing_eras = reusable_eras(db, job_id, &reuse, usize::MAX).await?;
+    let existing_eras = cairn_core::threads::eras::list_eras(db, job_id, i64::MAX, 0)
+        .await
+        .map_err(|error| format!("Failed to load thread eras: {error}"))?;
     let era_end = existing_eras.iter().map(|era| era.end_block).max();
     if let Some(end) = era_end {
         prior_entries.push(TocEntry {
@@ -252,6 +228,7 @@ pub(crate) async fn compose_thread_seed_with_policy(
         .map(|child| child.uri.clone())
         .collect();
 
+    let blocks = group_turn_blocks(&events);
     let mentions = Mentions::index(
         &blocks,
         open_children
@@ -301,34 +278,34 @@ pub(crate) async fn compose_thread_seed_with_policy(
     };
 
     let record = render_record(db, job_id, now).await;
-    let pending = cairn_attention::push::pending_queue_placement_text(db, job_id)
-        .await
-        .map_err(|error| format!("Failed to read pending queue placement: {error}"))?;
-    let mut queue_summary = if pending.is_empty() {
-        String::new()
-    } else {
-        format!("## Queue placement update (pending delivery)\n\n{pending}\n\n")
-    };
-    // The durable push retains full text. A seed carries only a bounded preview,
-    // reserved ahead of history so neither composition nor budget pressure can
-    // turn a preview into a delivery receipt.
-    queue_summary.truncate(seed_cut(
-        &queue_summary,
-        (policy.budget_tokens / 4).min(512),
-    ));
-    let generated_budget = policy.budget_tokens;
-    let policy = SeedPolicy {
-        budget_tokens: policy
-            .budget_tokens
-            .saturating_sub(if queue_summary.is_empty() {
-                0
-            } else {
-                seed_tokens(&queue_summary)
-            }),
-        ..policy
-    };
     let census = render_children(&children, now);
-    let era_text = render_era_section(&existing_eras, policy.inline_eras, &chat_uri);
+
+    let mut era_text = String::from("## Eras\n\n");
+    let inline_count = policy.inline_eras.min(existing_eras.len());
+    if existing_eras.len() > inline_count {
+        era_text.push_str(&format!(
+            "_{} older eras → `cairn:~/eras`._\n\n",
+            existing_eras.len() - inline_count
+        ));
+    }
+    for era in existing_eras.iter().take(inline_count).rev() {
+        let range_uri = format!(
+            "{chat_uri}?offset={}&limit={}",
+            era.start_block,
+            era.end_block - era.start_block + 1
+        );
+        era_text.push_str(&format!(
+            "- **Era {}.** {} → {}\n",
+            era.seq,
+            era.summary.trim(),
+            range_uri
+        ));
+    }
+    if existing_eras.is_empty() {
+        era_text.push_str(NO_HISTORY_NOTICE);
+        era_text.push('\n');
+    }
+    era_text.push('\n');
 
     let framing_tokens = seed_tokens(&census) + seed_tokens(&store) + seed_tokens(&era_text);
     let verbatim_budget = policy.budget_tokens.saturating_sub(framing_tokens);
@@ -467,12 +444,10 @@ pub(crate) async fn compose_thread_seed_with_policy(
         .collect();
     let dropped = render_blocks(&blocks, &dropped_indices, &chat_uri, &meta);
 
-    let mut generated = format!("{queue_summary}{body}");
-    generated.truncate(seed_cut(&generated, generated_budget));
     let mut content = String::new();
     content.push_str(record.text.trim());
     content.push_str("\n\n");
-    content.push_str(&generated);
+    content.push_str(&body);
 
     let consumed_child_issue_ids = minted_eras
         .iter()
@@ -498,509 +473,7 @@ pub(crate) async fn compose_thread_seed_with_policy(
         record_bytes: record.text.len() as i64,
         record_sections: record.sections,
         eras_through_seq,
-        history_revision,
     })
-}
-
-/// A job's active history in canonical source order, with the replacements it
-/// was projected through. `ids` is index-aligned with `events`.
-struct ActiveSource {
-    ids: Vec<String>,
-    events: Vec<EventRow>,
-    replacements: Vec<HistoryReplacement>,
-}
-
-async fn load_active_source(db: &LocalDb, job_id: &str) -> DbResult<ActiveSource> {
-    let history = load_job_history_reporting(db, job_id, HistoryMode::Active).await?;
-    Ok(ActiveSource {
-        ids: history
-            .events
-            .iter()
-            .map(|event| event.id.clone())
-            .collect(),
-        events: history.events.into_iter().map(EventRow::from).collect(),
-        replacements: history.replacements,
-    })
-}
-
-/// The `## Eras` section: the newest `inline` eras in full, oldest first, after
-/// one line addressing the rest.
-fn render_era_section(
-    eras: &[cairn_core::threads::eras::ThreadEra],
-    inline: usize,
-    chat_uri: &str,
-) -> String {
-    let mut era_text = String::from("## Eras\n\n");
-    let inline_count = inline.min(eras.len());
-    if eras.len() > inline_count {
-        era_text.push_str(&format!(
-            "_{} older eras → `cairn:~/eras`._\n\n",
-            eras.len() - inline_count
-        ));
-    }
-    for era in eras.iter().take(inline_count).rev() {
-        let range_uri = format!(
-            "{chat_uri}?offset={}&limit={}",
-            era.start_block,
-            era.end_block - era.start_block + 1
-        );
-        era_text.push_str(&format!(
-            "- **Era {}.** {} → {}\n",
-            era.seq,
-            era.summary.trim(),
-            range_uri
-        ));
-    }
-    if eras.is_empty() {
-        era_text.push_str(NO_HISTORY_NOTICE);
-        era_text.push('\n');
-    }
-    era_text.push('\n');
-    era_text
-}
-
-const REPLACEMENT_SEED_NOTICE: &str = "_This session was rebuilt to replace an operator message. The history below ends just before that message; the corrected message follows this seed as your next input, and nothing from the exchange it replaced is carried here._";
-
-const REPLACEMENT_RECORD_NOTICE: &str = "_The thread's record (intent, journal, headlines and tenets) is live state that may hold writes made during the replaced exchange, so this seed does not carry it. Read `cairn:~/db/intent/1` and `cairn:~/db/journal` before relying on it._";
-
-const REPLACEMENT_EMPTY_PREFIX_NOTICE: &str =
-    "## Recent\n\n_No conversation preceded the replaced message._\n";
-
-const REPLACEMENT_REBUILT_SEED_NOTICE: &str = "_This session was rebuilt from the active history after an operator message was replaced, because no reply showed the previous session had received it. The history below includes the corrected message and everything since; your next input follows this seed._";
-
-/// Where a replacement seed's source ends: strictly before the replaced
-/// delivery, or the end of one complete read of active history at an installed
-/// revision.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum ReplacementSourceCut<'a> {
-    Before {
-        boundary: EventItemBoundary<'a>,
-        cut_at: i64,
-    },
-    ActiveTip {
-        revision: i64,
-    },
-}
-
-impl ReplacementSourceCut<'_> {
-    fn seed_notice(&self) -> &'static str {
-        match self {
-            Self::Before { .. } => REPLACEMENT_SEED_NOTICE,
-            Self::ActiveTip { .. } => REPLACEMENT_REBUILT_SEED_NOTICE,
-        }
-    }
-}
-
-/// Compose the seed a thread's replacement session starts from, ending strictly
-/// before `boundary`.
-///
-/// Pure: nothing is persisted, so the replacement owner can store the exact text
-/// it launches and recover with it. Everything rendered is either derived from
-/// the safe prefix or proven to predate the cut:
-///
-/// - the verbatim turns and their table of contents come from the exact prefix
-///   the cold-resume digest uses ([`prefix_rows_before`]), so a later tool
-///   result never pairs backward into a retained call;
-/// - an era is carried only if it was folded from blocks that are complete
-///   before the cut and that no later replacement rewrote;
-/// - the children census names only children created before `cut_at`; a child
-///   the replaced exchange created is an effect, reported separately;
-/// - the thread record, store census and queue placement are mutable live state
-///   with no proof of what they held at the cut, so they are not carried.
-///
-/// Missing or unverifiable source fails rather than resuming from the tip.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn compose_replacement_thread_seed(
-    db: &LocalDb,
-    job_id: &str,
-    cut: ReplacementSourceCut<'_>,
-    now: i64,
-    policy: SeedPolicy,
-    observer: &WorkObserver,
-) -> Result<String, String> {
-    let ReplacementPrefix {
-        prefix,
-        source:
-            ActiveSource {
-                ids,
-                events: active,
-                replacements,
-            },
-        cut_inside_last,
-        cut_at,
-    } = load_replacement_prefix(db, job_id, cut).await?;
-    let active_blocks = group_turn_blocks(&active);
-    let prefix_blocks = group_turn_blocks(&prefix);
-    let complete_blocks =
-        prefix_blocks.len() - usize::from(cut_inside_last && !prefix_blocks.is_empty());
-    let audit_ids = audit_order_if_needed(db, job_id, &replacements).await?;
-    let reuse = CacheReuse {
-        ids: &ids,
-        blocks: &active_blocks,
-        replacements: &replacements,
-        audit_ids: audit_ids.as_deref(),
-    };
-    let eras = reusable_eras(db, job_id, &reuse, complete_blocks).await?;
-
-    let job = job_id.to_owned();
-    let (coordinates, thread_id) = read_resource(db, move |conn| {
-        Box::pin(async move {
-            let coordinates = node_coordinates(conn, &job).await.ok_or_else(|| {
-                "Cannot compose a replacement seed: the node has no addressable coordinates."
-                    .to_string()
-            })?;
-            Ok((coordinates, job_thread_id(conn, &job).await))
-        })
-    })
-    .await?;
-    let mut children = load_children(db, thread_id.as_deref(), observer)
-        .await
-        .map_err(|error| format!("Failed to resolve this thread's children: {error}"))?;
-    let later = children_created_since(db, thread_id.as_deref(), cut_at).await?;
-    children.retain(|child| !later.contains(&child.uri));
-
-    let chat_uri = format!("{}/chat", coordinates.base_uri);
-    let meta = DigestMeta {
-        label: &coordinates.label,
-        project: &coordinates.project_key,
-        coordinate: coordinates.digest_coordinate(),
-        status: &coordinates.status,
-    };
-    let budget = policy.budget_tokens;
-    let era_text = render_era_section(&eras, policy.inline_eras, &chat_uri);
-    let mut census = render_children(&children, now);
-    if seed_tokens(&census) + seed_tokens(&era_text) > budget / 2 {
-        census = collapsed_census(&children, &coordinates.base_uri, budget / 4);
-    }
-    let framing = format!("{census}{era_text}");
-    let body = if conversation_is_empty(&prefix) {
-        format!("{framing}{REPLACEMENT_EMPTY_PREFIX_NOTICE}")
-    } else {
-        compose_node_body(budget, &framing, &prefix_blocks, &chat_uri, &meta)
-    };
-    Ok(format!(
-        "## Replacement\n\n{}\n\n## Record\n\n{REPLACEMENT_RECORD_NOTICE}\n\n{body}",
-        cut.seed_notice()
-    ))
-}
-
-/// The seed body a non-thread node's replacement session starts from.
-///
-/// The ordinary node seed's shape over the exact prefix: the newest prefix
-/// turns verbatim and a table of contents addressing the earlier ones, whose
-/// chat positions are unchanged by the replacement. Its working documents are
-/// the issue, todos and only the artifacts left untouched since before
-/// `cut_at`; one the replaced exchange wrote is an effect, reported
-/// separately. Held to
-/// `budget_tokens` exactly as a node reseed is, so a long history stays
-/// editable rather than refusing a seed it cannot carry whole.
-pub(crate) async fn compose_replacement_node_seed(
-    db: &LocalDb,
-    job: &cairn_core::db_records::DbJob,
-    cut: ReplacementSourceCut<'_>,
-    budget_tokens: usize,
-) -> Result<String, String> {
-    let ReplacementPrefix { prefix, cut_at, .. } =
-        load_replacement_prefix(db, &job.id, cut).await?;
-    let job_id = job.id.clone();
-    let (coordinates, artifacts) = read_resource(db, move |conn| {
-        Box::pin(async move {
-            let coordinates = node_coordinates(conn, &job_id).await.ok_or_else(|| {
-                "Cannot compose a replacement seed: the node has no addressable coordinates."
-                    .to_string()
-            })?;
-            let artifacts = artifact_names(conn, &job_id, Some(cut_at))
-                .await
-                .map_err(|error| format!("Failed to list this node's artifacts: {error}"))?;
-            Ok((coordinates, artifacts))
-        })
-    })
-    .await?;
-    let meta = DigestMeta {
-        label: &coordinates.label,
-        project: &coordinates.project_key,
-        coordinate: coordinates.digest_coordinate(),
-        status: &coordinates.status,
-    };
-    let home = coordinates.base_uri.clone();
-    let documents = render_working_documents(Some(&coordinates), &home, &artifacts);
-    let blocks = group_turn_blocks(&prefix);
-    let body = if conversation_is_empty(&prefix) {
-        format!("{documents}{REPLACEMENT_EMPTY_PREFIX_NOTICE}")
-    } else {
-        compose_node_body(
-            budget_tokens,
-            &documents,
-            &blocks,
-            &format!("{home}/chat"),
-            &meta,
-        )
-    };
-    Ok(format!("## Replacement\n\n{}\n\n{body}", cut.seed_notice()))
-}
-
-/// Whether nothing the provider received precedes the replaced message: the
-/// prefix is empty or holds only launch bookkeeping, by the same rule that
-/// makes the message its conversation's start.
-fn conversation_is_empty(prefix: &[EventRow]) -> bool {
-    prefix
-        .iter()
-        .all(|row| cairn_core::messages::replacement::is_launch_bookkeeping_type(&row.event_type))
-}
-
-/// The exact prefix a replacement seed is composed from, and the active history
-/// it was cut from.
-struct ReplacementPrefix {
-    prefix: Vec<EventRow>,
-    source: ActiveSource,
-    /// The cut falls inside the turn the prefix ends in, so that turn's block is
-    /// shorter than any cached span folded over it.
-    cut_inside_last: bool,
-    /// When the source ends (epoch seconds): artifacts and children created
-    /// after it are not part of the history the seed carries.
-    cut_at: i64,
-}
-
-async fn load_replacement_prefix(
-    db: &LocalDb,
-    job_id: &str,
-    cut: ReplacementSourceCut<'_>,
-) -> Result<ReplacementPrefix, String> {
-    let history = load_job_history_reporting(db, job_id, HistoryMode::Active)
-        .await
-        .map_err(|error| {
-            format!("Cannot compose a replacement seed: its transcript could not be read: {error}")
-        })?;
-    let (prefix, cut_inside_last, cut_at) = match cut {
-        ReplacementSourceCut::Before { boundary, cut_at } => {
-            let boundary_turn = history
-                .events
-                .iter()
-                .find(|event| event.id == boundary.event_id)
-                .map(|event| event.turn_id.clone())
-                .ok_or(
-                    "Cannot compose a replacement seed: the replaced message is not in active history",
-                )?;
-            let prefix = prefix_rows_before(&history.events, &history.reconstruction, boundary)
-                .map_err(|error| format!("Cannot compose a replacement seed: {error}"))?;
-            let cut_inside_last = boundary_turn.is_none()
-                || prefix
-                    .last()
-                    .is_some_and(|row| row.turn_id.is_none() || row.turn_id == boundary_turn);
-            (prefix, cut_inside_last, cut_at)
-        }
-        ReplacementSourceCut::ActiveTip { revision } => {
-            let read = history
-                .replacements
-                .last()
-                .map_or(0, |change| change.revision);
-            if read != revision {
-                return Err(format!(
-                    "Cannot compose a replacement seed: active history is at revision {read}, not the {revision} this launch read"
-                ));
-            }
-            let rows = source_rows_through_end(&history.events, &history.reconstruction)
-                .map_err(|error| format!("Cannot compose a replacement seed: {error}"))?;
-            let cut_at = history
-                .events
-                .last()
-                .map_or(i64::MIN, |event| event.created_at);
-            (rows, false, cut_at)
-        }
-    };
-    Ok(ReplacementPrefix {
-        prefix,
-        source: ActiveSource {
-            ids: history
-                .events
-                .iter()
-                .map(|event| event.id.clone())
-                .collect(),
-            events: history.events.into_iter().map(EventRow::from).collect(),
-            replacements: history.replacements,
-        },
-        cut_inside_last,
-        cut_at,
-    })
-}
-
-/// The addresses of a thread's children created at or after `cut_at`.
-async fn children_created_since(
-    db: &LocalDb,
-    thread_id: Option<&str>,
-    cut_at: i64,
-) -> Result<HashSet<String>, String> {
-    let Some(thread_id) = thread_id else {
-        return Ok(HashSet::new());
-    };
-    db.query_all(
-        "SELECT p.key, child.number FROM issues child
-           JOIN projects p ON p.id = child.project_id
-          WHERE child.parent_thread_id = ?1 AND child.created_at >= ?2",
-        params![thread_id.to_string(), cut_at],
-        |row| {
-            Ok(cairn_uri::build_issue_uri(
-                &row.text(0)?,
-                row.i64(1)? as i32,
-            ))
-        },
-    )
-    .await
-    .map(|uris| uris.into_iter().collect())
-    .map_err(|error| format!("Failed to read this thread's newer children: {error}"))
-}
-
-fn current_revision(replacements: &[HistoryReplacement]) -> i64 {
-    replacements.last().map_or(0, |change| change.revision)
-}
-
-/// Decides which cached, block-indexed thread context (eras and a prior table of
-/// contents) may be reused against the active history now being composed.
-///
-/// Cached material records the history revision it was composed from. A
-/// replacement installed after that revision leaves every block before its cut
-/// unchanged and rewrites the rest, so material composed earlier is reusable
-/// only where it ends before the first block any later replacement touched. The
-/// block holding the event just before that position is counted as touched:
-/// a cut inside a turn shortens the block it falls in.
-///
-/// A replacement whose context boundary precedes its cut also abandoned rows
-/// before the corrected slot. Those rows are absent from active history, so
-/// `audit_ids` (the physical order, loaded only when such a replacement exists)
-/// locates the active row that preceded the boundary.
-struct CacheReuse<'a, 'b> {
-    ids: &'a [String],
-    blocks: &'a [TurnBlock<'b>],
-    replacements: &'a [HistoryReplacement],
-    audit_ids: Option<&'a [String]>,
-}
-
-/// The job's physical event order, when some installed replacement abandoned
-/// context before its cut; `None` otherwise, at no cost.
-async fn audit_order_if_needed(
-    db: &LocalDb,
-    job_id: &str,
-    replacements: &[HistoryReplacement],
-) -> Result<Option<Vec<String>>, String> {
-    if replacements
-        .iter()
-        .all(|change| change.context_event_id == change.cut_event_id)
-    {
-        return Ok(None);
-    }
-    let audit = load_job_history_reporting(db, job_id, HistoryMode::Audit)
-        .await
-        .map_err(|error| format!("Failed to read audit history for cached context: {error}"))?;
-    Ok(Some(
-        audit.events.into_iter().map(|event| event.id).collect(),
-    ))
-}
-
-impl CacheReuse<'_, '_> {
-    /// The first block material composed at `revision` may not cover.
-    fn limit(&self, revision: i64) -> Result<usize, String> {
-        let later: Vec<&HistoryReplacement> = self
-            .replacements
-            .iter()
-            .filter(|change| change.revision > revision)
-            .collect();
-        if later.is_empty() {
-            return Ok(usize::MAX);
-        }
-        // Each later replacement places its corrected message (or, inside a
-        // bundled delivery, the items it retained) where its cut was, and a
-        // replacement of that correction takes the same place. The earliest
-        // such row is where the oldest unseen change begins.
-        let position = self
-            .ids
-            .iter()
-            .position(|id| {
-                later.iter().any(|change| {
-                    *id == change.replacement_event_id
-                        || id
-                            .strip_prefix(change.cut_event_id.as_str())
-                            .is_some_and(|rest| rest.starts_with(":item:"))
-                })
-            })
-            .ok_or_else(|| {
-                "a replacement's position is absent from active history, so cached thread \
-                 context cannot be checked against it"
-                    .to_string()
-            })?;
-        let mut limit = match position.checked_sub(1) {
-            Some(previous) => block_index_of(self.blocks, previous),
-            None => 0,
-        };
-        for change in later
-            .iter()
-            .filter(|change| change.context_event_id != change.cut_event_id)
-        {
-            let audit = self.audit_ids.ok_or_else(|| {
-                "an earlier context boundary needs the audit order to be located".to_string()
-            })?;
-            let boundary = audit
-                .iter()
-                .position(|id| *id == change.context_event_id)
-                .ok_or("a replacement's context boundary is absent from audit history")?;
-            let active: HashMap<&str, usize> = self
-                .ids
-                .iter()
-                .enumerate()
-                .map(|(index, id)| (id.as_str(), index))
-                .collect();
-            let preceding = audit[..boundary]
-                .iter()
-                .rev()
-                .find_map(|id| active.get(id.as_str()).copied());
-            limit = limit.min(preceding.map_or(0, |at| block_index_of(self.blocks, at)));
-        }
-        Ok(limit)
-    }
-}
-
-/// The block holding event `position`. Blocks partition the events in order.
-fn block_index_of(blocks: &[TurnBlock<'_>], position: usize) -> usize {
-    let mut end = 0;
-    for (index, block) in blocks.iter().enumerate() {
-        end += block.events.len();
-        if position < end {
-            return index;
-        }
-    }
-    blocks.len()
-}
-
-fn block_before(end_block: i64, limit: usize) -> bool {
-    usize::try_from(end_block).is_ok_and(|end| end < limit)
-}
-
-/// Persisted eras that may still stand for their span, newest sequence first.
-///
-/// The kept eras are a run from the oldest: once one era reaches a changed
-/// block, it and every later one are left out, because a seed folds onward from
-/// the last kept era's end. `limit` further bounds them to the blocks the caller
-/// is composing from.
-/// Discarded eras stay persisted as the audit record of what was folded.
-async fn reusable_eras(
-    db: &LocalDb,
-    job_id: &str,
-    reuse: &CacheReuse<'_, '_>,
-    limit: usize,
-) -> Result<Vec<cairn_core::threads::eras::ThreadEra>, String> {
-    let mut eras = cairn_core::threads::eras::list_eras(db, job_id, i64::MAX, 0)
-        .await
-        .map_err(|error| format!("Failed to load thread eras: {error}"))?;
-    eras.reverse();
-    let mut kept = Vec::with_capacity(eras.len());
-    for era in eras {
-        let bound = reuse.limit(era.history_revision)?.min(limit);
-        if !block_before(era.end_block, bound) {
-            break;
-        }
-        kept.push(era);
-    }
-    kept.reverse();
-    Ok(kept)
 }
 
 /// What each turn weighs as era source: the tokens of its raw event payloads,
@@ -1637,9 +1110,7 @@ fn collapsed_eras(count: usize) -> String {
 /// child that vanishes from the census is a child the thread does not know it
 /// has.
 fn collapsed_census(children: &[ChildStatus], thread_uri: &str, budget: usize) -> String {
-    let (mut open, mut terminal): (Vec<_>, Vec<_>) =
-        children.iter().partition(|child| child.is_open());
-    most_recently_active_first(&mut open);
+    let (open, mut terminal): (Vec<_>, Vec<_>) = children.iter().partition(|child| child.is_open());
     terminal.sort_by_key(|child| std::cmp::Reverse(child.resolved_at.unwrap_or(0)));
     let lines: Vec<String> = open
         .into_iter()
@@ -1670,7 +1141,7 @@ fn render_collapsed_census(lines: &[String], take: usize, thread_uri: &str) -> S
     }
     if take < lines.len() {
         out.push_str(&format!(
-            "- _… and {} more children → `{thread_uri}?children=all`._\n",
+            "- _… and {} more children → `{thread_uri}`._\n",
             lines.len() - take
         ));
     }
@@ -1961,13 +1432,16 @@ fn journal_line(row: &JournalRow) -> String {
 /// The live headlines, newest first. Live lines past the read are counted on
 /// one line with the query that lists them.
 fn render_headlines(record: &ThreadRecord) -> String {
-    let reader = &record.headline_reader;
-    let read_through = format!("{}\n", reader.read_through_line(record.read_at));
+    let cursor = record.headline_cursor.as_ref();
+    let read_through = format!(
+        "{}\n",
+        cairn_core::threads::headlines::read_through_line(cursor, record.read_at)
+    );
     if record.headlines.is_empty() && record.headlines_live == 0 {
-        // Past lines may all have expired; how far the reader read them still
-        // says whether it knows.
+        // Past lines may all have expired; how far he read them still says
+        // whether he knows.
         let mut out = format!("{HEADLINES_EMPTY_NOTICE}\n");
-        if reader.cursor.is_some() {
+        if cursor.is_some() {
             out.push_str(&read_through);
         }
         return out;
@@ -1977,7 +1451,7 @@ fn render_headlines(record: &ThreadRecord) -> String {
         record
             .headlines
             .iter()
-            .map(|row| headline_line(row, reader)),
+            .map(|row| headline_line(row, cursor)),
     );
     let hidden = record.headlines_live.saturating_sub(record.headlines.len());
     if hidden > 0 {
@@ -1987,14 +1461,14 @@ fn render_headlines(record: &ThreadRecord) -> String {
 }
 
 /// `- #3 · new — line (link) · expires in 5h`, on one line: `new` until the
-/// reader's cursor (the operator's, or a child's parent's) passes the line,
-/// then `seen`; the expiry only within [`HEADLINE_EXPIRY_NOTICE_SECS`].
+/// operator's cursor passes the line, then `seen`; the expiry only within
+/// [`HEADLINE_EXPIRY_NOTICE_SECS`].
 fn headline_line(
     row: &HeadlineRow,
-    reader: &cairn_core::threads::headlines::ReaderCursor,
+    cursor: Option<&cairn_core::threads::headlines::HeadlineCursor>,
 ) -> String {
     let text = row.line.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mark = if reader.has_seen(row.id) {
+    let mark = if cursor.is_some_and(|cursor| cursor.has_seen(row.id)) {
         "seen"
     } else {
         "new"
@@ -2119,12 +1593,8 @@ async fn relevance_rank(
 
     let open_children = db
         .query_all(
-            concat!(
-                "SELECT number FROM issues
-             WHERE parent_thread_id = ?1 AND status NOT IN (",
-                cairn_db::resolved_issue_statuses_sql!(),
-                ")"
-            ),
+            "SELECT number FROM issues
+             WHERE parent_thread_id = ?1 AND status NOT IN ('merged','closed')",
             params![input.thread_id],
             |row| row.i64(0),
         )
@@ -2736,8 +2206,6 @@ struct NodeCoordinates {
     /// The owning thread, when this job is one. Threads have no issue number,
     /// so this is what the seed header names instead of an issue coordinate.
     thread_name: Option<String>,
-    /// The thread's home, when the node is a thread's session or task.
-    thread_home: Option<cairn_uri::ThreadHome>,
     number: i32,
     exec_seq: i32,
     label: String,
@@ -2774,8 +2242,7 @@ async fn node_coordinates(
     let mut rows = conn
         .query(
             "SELECT p.key, i.number, COALESCE(e.seq, 1),
-                    COALESCE(j.node_name, j.uri_segment), j.status, t.name,
-                    (SELECT tp.name FROM threads tp WHERE tp.id = t.parent_thread_id)
+                    COALESCE(j.node_name, j.uri_segment), j.status, t.name
              FROM jobs j
              LEFT JOIN issues i ON i.id = j.issue_id
              LEFT JOIN jobs parent ON j.parent_job_id = parent.id
@@ -2788,15 +2255,10 @@ async fn node_coordinates(
         .await
         .ok()?;
     let row = rows.next().await.ok()??;
-    let thread_home = match row.opt_text(5).ok()? {
-        Some(name) => Some(cairn_db::lineage::thread_home(name, row.opt_text(6).ok()?)),
-        None => None,
-    };
     Some(NodeCoordinates {
         base_uri,
         project_key: row.text(0).ok()?,
-        thread_name: thread_home.as_ref().map(|home| home.path()),
-        thread_home,
+        thread_name: row.opt_text(5).ok()?,
         number: row.opt_i64(1).ok()?.unwrap_or_default() as i32,
         exec_seq: row.opt_i64(2).ok()?.unwrap_or_default() as i32,
         label: row
@@ -2827,8 +2289,7 @@ async fn node_coordinates(
 
 const CHILDREN_SQL: &str = "SELECT child.id, p.key, child.number, child.title, child.status,
             parent_project.key, parent.number,
-            COALESCE(child.merged_at, child.closed_at, child.done_at, child.completed_at),
-            child.done_title
+            COALESCE(child.merged_at, child.closed_at, child.completed_at)
        FROM issues child INDEXED BY idx_issues_parent_thread_id
        JOIN projects p ON p.id = child.project_id
        LEFT JOIN issues parent ON parent.id = child.parent_issue_id
@@ -2843,7 +2304,7 @@ const CHILDREN_SQL: &str = "SELECT child.id, p.key, child.number, child.title, c
 /// A node whose job reads `running` but has no run yet is projected as
 /// `not_launched`: it is claimed and nothing is executing it, whether its launch
 /// is still being prepared or a restart cut it off before any run existed.
-const CHILD_NODES_SQL: &str = concat!("SELECT child.id, COALESCE(j.node_name, j.uri_segment),
+const CHILD_NODES_SQL: &str = "SELECT child.id, COALESCE(j.node_name, j.uri_segment),
             CASE WHEN j.status = 'running'
                        AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id)
                  THEN 'not_launched' ELSE j.status END,
@@ -2852,7 +2313,7 @@ const CHILD_NODES_SQL: &str = concat!("SELECT child.id, COALESCE(j.node_name, j.
        CROSS JOIN jobs j INDEXED BY idx_jobs_issue_id ON j.issue_id = child.id
        CROSS JOIN executions e INDEXED BY idx_executions_hold_facts ON e.id = j.execution_id
       WHERE child.parent_thread_id = ?1
-        AND child.status NOT IN (", cairn_db::resolved_issue_statuses_sql!(), ")
+        AND child.status NOT IN ('merged', 'closed')
         AND j.parent_job_id IS NULL
         AND e.seq = (SELECT MAX(latest.seq) FROM executions latest
                       WHERE latest.issue_id = child.id)
@@ -2861,37 +2322,29 @@ const CHILD_NODES_SQL: &str = concat!("SELECT child.id, COALESCE(j.node_name, j.
                        AND COALESCE(latest.recipe_node_id, latest.uri_segment, latest.node_name, latest.id)
                          = COALESCE(j.recipe_node_id, j.uri_segment, j.node_name, j.id)
                      ORDER BY latest.created_at DESC, latest.rowid DESC LIMIT 1)
-      ORDER BY j.created_at ASC");
+      ORDER BY j.created_at ASC";
 
 /// Oldest first, so the last write per child is its newest pull request. A
 /// non-positive number is a phantom binding, not a pull request.
-const CHILD_PRS_SQL: &str = concat!(
-    "SELECT child.id, m.github_pr_number, m.status
+const CHILD_PRS_SQL: &str = "SELECT child.id, m.github_pr_number, m.status
        FROM issues child INDEXED BY idx_issues_parent_thread_id
        JOIN merge_requests m ON m.issue_id = child.id
       WHERE child.parent_thread_id = ?1
-        AND child.status NOT IN (",
-    cairn_db::resolved_issue_statuses_sql!(),
-    ")
+        AND child.status NOT IN ('merged', 'closed')
         AND m.github_pr_number > 0
-      ORDER BY m.opened_at ASC"
-);
+      ORDER BY m.opened_at ASC";
 
 const CHILD_QUESTIONS_SQL: &str = concat!(
-    concat!(
-        "SELECT child.id, COUNT(*)
+    "SELECT child.id, COUNT(*)
        FROM issues child INDEXED BY idx_issues_parent_thread_id
        JOIN runs r INDEXED BY idx_runs_issue_id ON r.issue_id = child.id
        JOIN prompts p INDEXED BY idx_prompts_run_id ON p.run_id = r.id
        JOIN jobs j ON j.id = COALESCE(p.job_id, r.job_id)
        LEFT JOIN turns pt ON pt.id = p.turn_id
       WHERE child.parent_thread_id = ?1
-        AND child.status NOT IN (",
-        cairn_db::resolved_issue_statuses_sql!(),
-        ")
+        AND child.status NOT IN ('merged', 'closed')
         AND p.answered_at IS NULL
-        AND "
-    ),
+        AND ",
     cairn_db::pending_question_sql!(),
     "
       GROUP BY child.id"
@@ -3007,17 +2460,13 @@ async fn open_questions_census(db: &LocalDb, job_id: &str, base_uri: &str, now: 
 /// one before it, so each child ends with one current verdict per check. Read
 /// from `idx_check_result_observations_job` alone; an observation's row
 /// carries its output tail.
-const CHILD_CHECKS_SQL: &str = concat!(
-    "SELECT child.id, o.check_name, o.verdict
+const CHILD_CHECKS_SQL: &str = "SELECT child.id, o.check_name, o.verdict
        FROM issues child INDEXED BY idx_issues_parent_thread_id
        JOIN jobs j ON j.issue_id = child.id
        JOIN check_result_observations o ON o.job_id = j.id
       WHERE child.parent_thread_id = ?1
-        AND child.status NOT IN (",
-    cairn_db::resolved_issue_statuses_sql!(),
-    ")
-      ORDER BY o.ran_at ASC"
-);
+        AND child.status NOT IN ('merged', 'closed')
+      ORDER BY o.ran_at ASC";
 
 /// The hot half of the child activity statements: run `r`'s last-written
 /// event's timestamp.
@@ -3050,30 +2499,22 @@ const CHILD_ACTIVITY_SQL: &str = concat!(
                 WHERE m.run_id = r.id AND h.evicted_at IS NOT NULL),
               ",
     child_run_newest_event!(),
-    concat!(
-        ")
+    ")
        FROM issues child INDEXED BY idx_issues_parent_thread_id
        JOIN runs r ON r.issue_id = child.id
       WHERE child.parent_thread_id = ?1
-        AND child.status NOT IN (",
-        cairn_db::resolved_issue_statuses_sql!(),
-        ")"
-    )
+        AND child.status NOT IN ('merged', 'closed')"
 );
 
 /// [`CHILD_ACTIVITY_SQL`] on a database with no history catalog.
 const CHILD_ACTIVITY_HOT_SQL: &str = concat!(
     "SELECT child.id, ",
     child_run_newest_event!(),
-    concat!(
-        "
+    "
        FROM issues child INDEXED BY idx_issues_parent_thread_id
        JOIN runs r ON r.issue_id = child.id
       WHERE child.parent_thread_id = ?1
-        AND child.status NOT IN (",
-        cairn_db::resolved_issue_statuses_sql!(),
-        ")"
-    )
+        AND child.status NOT IN ('merged', 'closed')"
 );
 
 /// The child activity statement this database can run: a team replica has no
@@ -3142,9 +2583,6 @@ struct ChildStatus {
     /// When the child reached its resolution, which is what orders resolved
     /// children. Its facets above are read only while it is not merged or closed.
     resolved_at: Option<i64>,
-    /// The title of the report a `done` child resolved with, so the census
-    /// says what the work produced without a read.
-    done_report: Option<String>,
     /// One gate-census line per held execution (`exec N — held, waiting on
     /// ...`). A child whose only execution is held derives Backlog and has no
     /// nodes, so without these it would read exactly like a child nobody
@@ -3234,7 +2672,7 @@ impl CensusApproval {
 
 /// Statuses that end an issue. A child in one of these is history: its turns may
 /// be compacted into a chapter, and its census line carries no live detail.
-const TERMINAL_ISSUE_STATUSES: [&str; 4] = ["merged", "closed", "done", "failed"];
+const TERMINAL_ISSUE_STATUSES: [&str; 3] = ["merged", "closed", "failed"];
 
 impl ChildStatus {
     /// Whether this child is live work rather than history. A failed child
@@ -3244,13 +2682,6 @@ impl ChildStatus {
     fn is_open(&self) -> bool {
         !TERMINAL_ISSUE_STATUSES.contains(&self.status.as_str())
             || (self.status == "failed" && !self.held.is_empty())
-    }
-
-    /// Whether the child's resolution ended its work (merged, closed, done).
-    /// Narrower than `!is_open`: a failed child is history to a seed but still
-    /// something a reader of the thread's root has to act on.
-    fn is_resolved(&self) -> bool {
-        matches!(self.status.as_str(), "merged" | "closed" | "done")
     }
 
     /// The one line that addresses a child: where it lives, where it stands,
@@ -3284,13 +2715,8 @@ impl ChildStatus {
         } else {
             format!(" · {}", self.failures.join(" · "))
         };
-        let report = self
-            .done_report
-            .as_deref()
-            .map(|title| format!(" · report: {}", one_line(title)))
-            .unwrap_or_default();
         format!(
-            "- `{}` **{}**{held}{awaiting}{blocked} · {}{report}{failure}\n",
+            "- `{}` **{}**{held}{awaiting}{blocked} · {}{failure}\n",
             self.uri,
             self.status,
             one_line(&self.title)
@@ -3394,16 +2820,28 @@ fn render_children(children: &[ChildStatus], now: i64) -> String {
         return out;
     }
 
-    let (mut open, mut terminal): (Vec<_>, Vec<_>) =
-        children.iter().partition(|child| child.is_open());
-    most_recently_active_first(&mut open);
+    let (open, mut terminal): (Vec<_>, Vec<_>) = children.iter().partition(|child| child.is_open());
     terminal.sort_by_key(|child| std::cmp::Reverse(child.resolved_at.unwrap_or(0)));
 
     for child in open
         .into_iter()
         .chain(terminal.iter().take(CENSUS_TERMINAL_CHILDREN).copied())
     {
-        out.push_str(&census_entry(child, now, child.is_open()));
+        out.push_str(&child.census_line());
+        if child.is_open() {
+            let detail = child.detail_line(now);
+            if !detail.is_empty() {
+                out.push_str(&format!("  {detail}\n"));
+            }
+            // The one census facet that is an action for the reader: the
+            // address to confirm, so approving is a copy rather than a read.
+            for approval in child.approvals.iter().filter(|a| a.approver.is_none()) {
+                out.push_str(&format!("  confirm {}\n", approval.artifact_uri));
+            }
+            for line in child.held.iter().chain(&child.wont_start) {
+                out.push_str(&format!("  {line}\n"));
+            }
+        }
     }
     if terminal.len() > CENSUS_TERMINAL_CHILDREN {
         out.push_str(&format!(
@@ -3412,151 +2850,6 @@ fn render_children(children: &[ChildStatus], now: i64) -> String {
         ));
     }
     out.push('\n');
-    out
-}
-
-/// A child's address line, and with `detail` the live-state block beneath it.
-fn census_entry(child: &ChildStatus, now: i64, detail: bool) -> String {
-    let mut out = child.census_line();
-    if !detail {
-        return out;
-    }
-    let facets = child.detail_line(now);
-    if !facets.is_empty() {
-        out.push_str(&format!("  {facets}\n"));
-    }
-    // The one census facet that is an action for the reader: the address to
-    // confirm, so approving is a copy rather than a read.
-    for approval in child.approvals.iter().filter(|a| a.approver.is_none()) {
-        out.push_str(&format!("  confirm {}\n", approval.artifact_uri));
-    }
-    for line in child.held.iter().chain(&child.wont_start) {
-        out.push_str(&format!("  {line}\n"));
-    }
-    out
-}
-
-/// Live children in the order a reader picks one up: the work that moved last
-/// first. The sort is stable, so children with no recorded activity keep issue
-/// order after every child that has some.
-fn most_recently_active_first(children: &mut [&ChildStatus]) {
-    children.sort_by_key(|child| std::cmp::Reverse(child.last_activity_at));
-}
-
-/// Which of a thread's children its root read lists: the `children` query key
-/// on `cairn://p/{project}/{name}`. Both the children census and the child
-/// branch table follow it, so the two sections always describe one set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum ChildSelection {
-    /// Unresolved children only; resolved ones fold into a count line.
-    #[default]
-    Live,
-    Resolved,
-    All,
-}
-
-impl ChildSelection {
-    pub(crate) fn from_query(value: Option<&str>) -> Result<Self, String> {
-        match value {
-            None | Some("live") => Ok(Self::Live),
-            Some("resolved") => Ok(Self::Resolved),
-            Some("all") => Ok(Self::All),
-            Some(other) => Err(format!(
-                "Unsupported value for a thread read's `children` key: '{other}'. Use live (the default), resolved, or all."
-            )),
-        }
-    }
-
-    /// The same selection as a predicate over an `issues` row aliased `i`.
-    pub(crate) fn issue_predicate(self) -> &'static str {
-        match self {
-            Self::Live => concat!(
-                "i.status NOT IN (",
-                cairn_db::resolved_issue_statuses_sql!(),
-                ")"
-            ),
-            Self::Resolved => concat!(
-                "i.status IN (",
-                cairn_db::resolved_issue_statuses_sql!(),
-                ")"
-            ),
-            Self::All => "1 = 1",
-        }
-    }
-}
-
-/// The `## Children` section of a thread's root read, from the same census a
-/// rebuilt thread session is seeded with.
-///
-/// The root is a jumping-off point, not a history: by default it lists the
-/// unresolved children with their live detail, most recently active first, and
-/// counts the resolved ones on one line whose address lists them. A long-lived
-/// thread's resolved children outnumber its live ones by hundreds.
-pub(crate) async fn render_root_children(
-    db: &LocalDb,
-    thread_id: &str,
-    thread_uri: &str,
-    selection: ChildSelection,
-    observer: &WorkObserver,
-    now: i64,
-) -> String {
-    match load_children(db, Some(thread_id), observer).await {
-        Ok(children) => render_root_census(&children, thread_uri, selection, now),
-        Err(error) => format!("\n## Children\n\nChildren unknown: {error}\n"),
-    }
-}
-
-fn render_root_census(
-    children: &[ChildStatus],
-    thread_uri: &str,
-    selection: ChildSelection,
-    now: i64,
-) -> String {
-    let mut out = String::from("\n## Children\n\n");
-    if children.is_empty() {
-        out.push_str("None.\n");
-        return out;
-    }
-    let (mut live, mut resolved): (Vec<_>, Vec<_>) =
-        children.iter().partition(|child| !child.is_resolved());
-    most_recently_active_first(&mut live);
-    resolved.sort_by_key(|child| std::cmp::Reverse(child.resolved_at.unwrap_or(0)));
-
-    if selection == ChildSelection::Resolved {
-        out.push_str(&format!(
-            "_Resolved children (merged, closed or done), most recently resolved first. Live ones: `{thread_uri}`._\n\n"
-        ));
-    } else {
-        if live.is_empty() {
-            out.push_str("No live children.\n");
-        }
-        for child in &live {
-            out.push_str(&census_entry(child, now, true));
-        }
-    }
-    match selection {
-        ChildSelection::Live => {
-            if !resolved.is_empty() {
-                let noun = if resolved.len() == 1 {
-                    "child"
-                } else {
-                    "children"
-                };
-                out.push_str(&format!(
-                    "\n_{} resolved {noun} (merged, closed or done) → `{thread_uri}?children=resolved`; every child → `{thread_uri}?children=all`._\n",
-                    resolved.len()
-                ));
-            }
-        }
-        ChildSelection::Resolved | ChildSelection::All => {
-            if resolved.is_empty() {
-                out.push_str("No resolved children.\n");
-            }
-            for child in &resolved {
-                out.push_str(&child.census_line());
-            }
-        }
-    }
     out
 }
 
@@ -3598,16 +2891,14 @@ async fn load_children(
             row.text(4)?,
             approver,
             row.opt_i64(7)?,
-            row.opt_text(8)?,
         )))
     })
     .await?;
-    for (id, uri, title, status, approver, resolved_at, done_report) in enumerated {
+    for (id, uri, title, status, approver, resolved_at) in enumerated {
         if let Some(approver) = approver {
             approvers.insert(id.clone(), approver);
         }
         at.insert(id, children.len());
-        let done_report = done_report.filter(|_| status == "done");
         children.push(ChildStatus {
             uri,
             title,
@@ -3619,7 +2910,6 @@ async fn load_children(
             unanswered_questions: 0,
             last_activity_at: None,
             resolved_at,
-            done_report,
             held: Vec::new(),
             wont_start: Vec::new(),
             approvals: Vec::new(),
@@ -3631,7 +2921,7 @@ async fn load_children(
     // history line already says the child is done.
     let unresolved: Vec<String> = at
         .iter()
-        .filter(|(_, index)| !children[**index].is_resolved())
+        .filter(|(_, index)| !matches!(children[**index].status.as_str(), "merged" | "closed"))
         .map(|(id, _)| id.clone())
         .collect();
     if unresolved.is_empty() {
@@ -3870,7 +3160,7 @@ pub(crate) async fn compose_node_seed(
     let (coordinates, artifacts) = read_resource(db, move |conn| {
         Box::pin(async move {
             let coordinates = node_coordinates(conn, &job_id).await;
-            let artifacts = artifact_names(conn, &job_id, None)
+            let artifacts = artifact_names(conn, &job_id)
                 .await
                 .map_err(|error| format!("Failed to list this node's artifacts: {error}"))?;
             Ok((coordinates, artifacts))
@@ -4032,10 +3322,10 @@ fn render_working_documents(
     out.push_str(WORKING_DOCUMENTS_NOTICE);
     out.push_str("\n\n");
     if let Some(coordinates) = coordinates {
-        match coordinates.thread_home.as_ref() {
-            Some(home) => out.push_str(&format!(
+        match coordinates.thread_name.as_deref() {
+            Some(name) => out.push_str(&format!(
                 "- Thread: `{}`\n",
-                cairn_uri::build_thread_uri(&coordinates.project_key, home)
+                cairn_uri::build_thread_uri(&coordinates.project_key, name)
             )),
             None if coordinates.number > 0 => out.push_str(&format!(
                 "- Issue: `{}`\n",
@@ -4052,22 +3342,16 @@ fn render_working_documents(
     out
 }
 
-/// The names of a node's artifacts. With `unchanged_since`, only those whose
-/// every version was written and last updated before it: a document revised
-/// after a replacement's cut may carry the replaced exchange's content.
 async fn artifact_names(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
-    unchanged_since: Option<i64>,
 ) -> Result<Vec<String>, String> {
     let mut rows = conn
         .query(
-            "SELECT output_name FROM artifacts
+            "SELECT DISTINCT output_name FROM artifacts
              WHERE job_id = ?1 AND output_name IS NOT NULL AND output_name != ''
-             GROUP BY output_name
-             HAVING ?2 IS NULL OR MAX(MAX(created_at, updated_at)) < ?2
              ORDER BY output_name",
-            params![job_id, unchanged_since],
+            params![job_id],
         )
         .await
         .map_err(|error| error.to_string())?;
@@ -4302,7 +3586,7 @@ mod tests {
             journal_recent: Vec::new(),
             headlines: Vec::new(),
             headlines_live: 0,
-            headline_reader: cairn_core::threads::headlines::ReaderCursor::operator_unread(),
+            headline_cursor: None,
             read_at: 0,
             tenets,
             thread_id: "thread".into(),
@@ -5118,9 +4402,7 @@ mod tests {
                 "a missing output waits on its agent, not the operator: {entries:#?}"
             );
         }
-        let summary = crate::node::read_node(&orch, "prj", 24, 1, "planner", false)
-            .await
-            .unwrap();
+        let summary = crate::node::read_node(&orch, "prj", 24, 1, "planner", false).await;
         assert!(summary.starts_with("# planner [◼]\n"), "{summary}");
         assert!(
             summary.contains("Blocked: its turn ended without `plan` "),
@@ -5687,280 +4969,26 @@ mod tests {
         );
     }
 
-    /// Overwrite one fixture event's text with a canary.
-    async fn set_event_text(db: &LocalDb, id: &str, text: &str) {
-        db.execute(
-            "UPDATE events SET data = ?2 WHERE id = ?1",
-            params![id, serde_json::json!({ "content": text }).to_string()],
-        )
-        .await
-        .unwrap();
-    }
-
-    /// Persist, at history revision 0 and from a session the job has left, a
-    /// generation minting the given eras and carrying the given chapters.
-    async fn cache_before_replacement(
-        db: &LocalDb,
-        eras: &[(i64, i64, &str)],
-        entries: Vec<TocEntry>,
-    ) {
-        compaction::persist_generation(
-            db,
-            THREAD_JOB,
-            &compaction::AppliedCompaction {
-                trigger: compaction::CompactionTrigger::Expiry,
-                source_session_id: "sess-0".into(),
-                entries,
-                seed_bytes: 0,
-                source_bytes: 0,
-                candidate_bytes: 0,
-                compacted_through_block: None,
-                recency_start_block: 0,
-                consumed_child_issue_ids: Vec::new(),
-                minted_eras: eras
-                    .iter()
-                    .map(|(start, end, summary)| compaction::EraMint {
-                        start_block: *start,
-                        end_block: *end,
-                        started_at: start * 10,
-                        ended_at: end * 10,
-                        summary: (*summary).into(),
-                        children: Vec::new(),
-                    })
-                    .collect(),
-                record_bytes: 0,
-                record_sections: RecordSections::default(),
-                prefix_bytes: None,
-                eras_through_seq: None,
-                history_revision: 0,
-            },
-            1,
-        )
-        .await
-        .unwrap();
-    }
-
-    /// Install revision 1: the operator replaced turn 10's message, abandoning
-    /// turns 10–14, and the corrected message runs in its own turn.
-    async fn install_turn_ten_replacement(db: &LocalDb) {
-        let abandoned: Vec<String> = (10..=14)
-            .flat_map(|turn| [format!("ev-{turn}-user"), format!("ev-{turn}-assistant")])
-            .collect();
-        // The successor installation creates: its own session, run and turn,
-        // with the corrected event in that run.
-        db.execute_script(
-            "INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
-               VALUES ('sess-fix','job-thread','claude','open',2,200,200);
-             INSERT INTO runs(id, job_id, issue_id, status, created_at, updated_at)
-               VALUES ('run-fix','job-thread','i-thread','running',200,200);
-             INSERT INTO turns(id, session_id, run_id, job_id, sequence, created_at, updated_at)
-               VALUES ('turn-fix','sess-fix','run-fix','job-thread',1,200,200);",
-        )
-        .await
-        .unwrap();
-        db.execute(
-            "INSERT INTO events(id, run_id, sequence, timestamp, event_type, data, created_at, turn_id)
-             VALUES ('ev-fix','run-fix',1,200,'user',?1,200,'turn-fix')",
-            params![serde_json::json!({ "content": "CORRECTED_MESSAGE" }).to_string()],
-        )
-        .await
-        .unwrap();
-        db.execute(
-            "INSERT INTO message_replacements (
-                 id, job_id, idempotency_key, request_payload, expected_history_revision,
-                 send_generation, target_delivery_id, target_revision, captured_turn_id,
-                 old_session_id, replacement_payload, cut_event_id, cut_item_ordinal,
-                 abandoned_event_ids, continuation, stage, new_session_id, new_turn_id,
-                 new_run_id, replacement_event_id, installed_revision, created_at
-             ) VALUES ('op-1','job-thread','key','{}',0,0,'q-10',0,'turn-14','sess-1','{}',
-                       'ev-10-user',0,?1,'{}','installed','sess-fix','turn-fix',
-                       'run-fix','ev-fix',1,200)",
-            params![serde_json::to_string(&abandoned).unwrap()],
-        )
-        .await
-        .unwrap();
-    }
-
-    fn chapter(overview: &str, start: i64, end: i64) -> TocEntry {
-        TocEntry {
-            source: EntrySource::Interstitial,
-            overview: overview.into(),
-            content_uri: format!("cairn://p/prj/platform/chat?offset={start}"),
-            child_issue_id: None,
-            start_block: start,
-            end_block: end,
-            start_turn_id: None,
-            end_turn_id: None,
-        }
-    }
-
-    /// A replacement rewrites history from its cut on, so an era or chapter
-    /// composed before it is reused only where it ends before the first changed
-    /// turn. The superseded era stays persisted as audit; the seed never shows
-    /// it, the abandoned turn, or the chapter that summarized it.
+    /// Paging the transcript load changes how it is read, never what is read:
+    /// the composed seed is byte-identical at three rows a page and unpaged.
     #[tokio::test]
-    async fn a_thread_seed_never_reuses_cached_context_that_spans_a_replaced_message() {
-        let db = thread_fixture("thread-seed-replaced-cache.db").await;
-        set_event_text(&db, "ev-10-user", "CANARY_TYPO").await;
-        set_event_text(&db, "ev-11-assistant", "CANARY_ABANDONED_ANSWER").await;
-        cache_before_replacement(
-            &db,
-            &[(0, 3, "EARLY_ERA_SAFE"), (4, 11, "CANARY_STALE_ERA")],
-            vec![
-                chapter("SAFE_CHAPTER", 4, 6),
-                chapter("CANARY_CHAPTER", 5, 11),
-            ],
-        )
-        .await;
-        install_turn_ten_replacement(&db).await;
-
-        let seed = compose_thread_seed_with_policy(
-            &db,
-            THREAD_JOB,
-            NOW,
-            SeedPolicy {
-                budget_tokens: 20_000,
-                inline_eras: 3,
-            },
-            &WorkObserver::nothing(),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(seed.history_revision, 1);
-        assert!(seed.content.contains("EARLY_ERA_SAFE"), "{}", seed.content);
-        assert!(
-            seed.content.contains("CORRECTED_MESSAGE"),
-            "{}",
-            seed.content
-        );
-        for canary in ["CANARY_TYPO", "CANARY_ABANDONED_ANSWER", "CANARY_STALE_ERA"] {
-            assert!(!seed.content.contains(canary), "{canary}: {}", seed.content);
-        }
-        assert!(seed
-            .entries
-            .iter()
-            .any(|entry| entry.overview == "SAFE_CHAPTER"));
-        assert!(!seed
-            .entries
-            .iter()
-            .any(|entry| entry.overview.contains("CANARY")));
-        let audit = cairn_core::threads::eras::list_eras(&db, THREAD_JOB, 10, 0)
+    async fn a_thread_seed_is_byte_identical_whatever_the_transcript_page_size() {
+        use super::super::transcript::PAGE_ROWS_OVERRIDE;
+        let db = thread_fixture("thread-seed-paged.db").await;
+        mark_done_child(&db).await;
+        let paged = PAGE_ROWS_OVERRIDE
+            .scope(3, compose_thread_seed(&db, THREAD_JOB, NOW))
             .await
             .unwrap();
-        assert_eq!(audit.len(), 2, "superseded eras remain the audit record");
-    }
-
-    /// The replacement seed ends strictly before the replaced message and
-    /// carries nothing the replaced exchange could have written: not an era
-    /// folded over the cut, not the mutable record, not a child it created.
-    #[tokio::test]
-    async fn a_thread_replacement_seed_carries_only_the_prefix_and_pre_cut_context() {
-        let db = thread_fixture("thread-replacement-seed.db").await;
-        set_event_text(&db, "ev-10-user", "CANARY_TYPO").await;
-        set_event_text(&db, "ev-12-assistant", "CANARY_ABANDONED_ANSWER").await;
-        write_intent(&db.thread_id, "CANARY_INTENT written by the replaced turn").await;
-        cache_before_replacement(
-            &db,
-            &[(0, 3, "EARLY_ERA_SAFE"), (4, 10, "CANARY_ERA_OVER_CUT")],
-            Vec::new(),
-        )
-        .await;
-        db.execute(
-            "INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at, parent_thread_id)
-             VALUES ('i-late','p',30,'CANARY_CHILD','active','none',105,105,?1)",
-            params![db.thread_id.as_str()],
-        )
-        .await
-        .unwrap();
-
-        let seed = compose_replacement_thread_seed(
-            &db,
-            THREAD_JOB,
-            ReplacementSourceCut::Before {
-                boundary: EventItemBoundary {
-                    event_id: "ev-10-user",
-                    item_ordinal: 0,
-                },
-                cut_at: 100,
-            },
-            NOW,
-            SeedPolicy {
-                budget_tokens: 20_000,
-                inline_eras: 3,
-            },
-            &WorkObserver::nothing(),
-        )
-        .await
-        .unwrap();
-
-        assert!(seed.starts_with("## Replacement"), "{seed}");
-        assert!(seed.contains("recent turn 9"), "{seed}");
-        assert!(seed.contains("EARLY_ERA_SAFE"), "{seed}");
-        assert!(
-            seed.contains("Running panel for the executor fleet"),
-            "{seed}"
-        );
-        for canary in [
-            "CANARY_TYPO",
-            "CANARY_ABANDONED_ANSWER",
-            "CANARY_ERA_OVER_CUT",
-            "CANARY_INTENT",
-            "CANARY_CHILD",
-            "recent turn 11",
-        ] {
-            assert!(!seed.contains(canary), "{canary}: {seed}");
-        }
-    }
-
-    /// Rebuilding a correction's unproven context reads the whole active
-    /// history at its installed revision: the correction once with what
-    /// preceded it, nothing it replaced, no mutable record. A read at another
-    /// revision is refused rather than composed.
-    #[tokio::test]
-    async fn a_thread_rebuilt_through_its_active_tip_carries_the_correction_once() {
-        let db = thread_fixture("thread-replacement-active-tip.db").await;
-        set_event_text(&db, "ev-10-user", "CANARY_TYPO").await;
-        set_event_text(&db, "ev-11-assistant", "CANARY_ABANDONED_ANSWER").await;
-        write_intent(&db.thread_id, "CANARY_INTENT written by the replaced turn").await;
-        install_turn_ten_replacement(&db).await;
-        let policy = || SeedPolicy {
-            budget_tokens: 20_000,
-            inline_eras: 3,
-        };
-
-        let seed = compose_replacement_thread_seed(
-            &db,
-            THREAD_JOB,
-            ReplacementSourceCut::ActiveTip { revision: 1 },
-            NOW,
-            policy(),
-            &WorkObserver::nothing(),
-        )
-        .await
-        .unwrap();
-
-        assert!(seed.contains(REPLACEMENT_REBUILT_SEED_NOTICE), "{seed}");
-        assert_eq!(seed.matches("CORRECTED_MESSAGE").count(), 1, "{seed}");
-        assert!(seed.contains("recent turn 9"), "{seed}");
-        for canary in ["CANARY_TYPO", "CANARY_ABANDONED_ANSWER", "CANARY_INTENT"] {
-            assert!(!seed.contains(canary), "{canary}: {seed}");
-        }
-        let stale = compose_replacement_thread_seed(
-            &db,
-            THREAD_JOB,
-            ReplacementSourceCut::ActiveTip { revision: 0 },
-            NOW,
-            policy(),
-            &WorkObserver::nothing(),
-        )
-        .await;
-        assert!(
-            stale
-                .as_ref()
-                .is_err_and(|error| error.contains("revision")),
-            "{stale:?}"
-        );
+        let unpaged = PAGE_ROWS_OVERRIDE
+            .scope(usize::MAX, compose_thread_seed(&db, THREAD_JOB, NOW))
+            .await
+            .unwrap();
+        assert_eq!(paged.content, unpaged.content);
+        assert_eq!(paged.entries, unpaged.entries);
+        assert_eq!(paged.source_bytes, unpaged.source_bytes);
+        assert_eq!(paged.candidate_bytes, unpaged.candidate_bytes);
+        assert_eq!(db.live_connections(), 0);
     }
 
     #[tokio::test]
@@ -6004,7 +5032,6 @@ mod tests {
                 record_sections: first.record_sections,
                 prefix_bytes: None,
                 eras_through_seq: first.eras_through_seq,
-                history_revision: first.history_revision,
             },
             1_000,
         )
@@ -6024,322 +5051,6 @@ mod tests {
         );
     }
 
-    /// The incident's path end to end through real publication: a placement
-    /// delivered once is never re-announced by a restart, a re-application at
-    /// the same position, or an unrelated note; only a changed position is.
-    /// The unrelated note is itself a passive carrier obligation: it mints no
-    /// push or source row and wakes nothing, the seed previews it without
-    /// consuming it, and only a durable carrying event spends it, which a
-    /// reverted delivery gives back for redelivery.
-    #[tokio::test]
-    async fn delivered_placement_is_not_republished_across_boots_or_unrelated_notes() {
-        use cairn_attention::push::{self, Boundary, PushReceipt, Wake};
-        use cairn_core::internal::db::DbState;
-        use cairn_core::internal::execution::placement::{passive, projection::Owner};
-        use cairn_core::internal::execution::queue;
-        use cairn_core::internal::orchestrator::{
-            attention_delivery, Orchestrator, OrchestratorBuilder,
-        };
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::SearchIndex;
-        use std::sync::Arc;
-
-        let fixture = thread_fixture("thread-seed-placement-once.db").await;
-        let thread_id = fixture.thread_id.clone();
-        let owner = Owner {
-            project_id: "p".into(),
-            thread_id: Some(thread_id.clone()),
-        };
-        let db = Arc::new(fixture.db);
-        let dir = tempfile::tempdir().unwrap();
-        let search = Arc::new(SearchIndex::open_or_create(dir.path().join("search")).unwrap());
-        let (effect_tx, mut effects) = tokio::sync::mpsc::unbounded_channel();
-        // A boot is a fresh orchestrator over the same durable state. Installing
-        // fixture settings must not schedule work outside the publication under test.
-        let boot = |effect_tx: Option<tokio::sync::mpsc::UnboundedSender<_>>| {
-            let orch = OrchestratorBuilder::new(
-                Arc::new(DbState::new(db.clone(), search.clone())),
-                Arc::new(TestServicesBuilder::new().build()),
-                dir.path().join("config"),
-                Arc::new(crate::ResourcesHost),
-            )
-            .effect_tx(effect_tx)
-            .build();
-            orch.store_settings_unchecked_for_test(cairn_core::models::UpdateSettings {
-                max_concurrent_executions: Some(1),
-                ..Default::default()
-            });
-            orch
-        };
-        // One seat: x0 runs, x1 is queued 1, x2 is queued 2.
-        for n in 30..=32 {
-            let x = n - 30;
-            db.execute_script(format!(
-                "INSERT INTO issues(id,project_id,number,title,status,attention,created_at,updated_at,parent_thread_id)
-                   VALUES('i-x{x}','p',{n},'Queued work {x}','active','none',1,1,'{thread_id}');
-                 INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
-                   VALUES('x{x}','recipe','i-x{x}','p','running',{n},1);
-                 INSERT INTO jobs(id,execution_id,issue_id,project_id,status,hold_standing,created_at,updated_at)
-                   VALUES('j-x{x}','x{x}','i-x{x}','p','pending','queue',1,1);"
-            ))
-            .await
-            .unwrap();
-        }
-        let mut orch = boot(Some(effect_tx.clone()));
-        let state = queue::read(&orch).await.unwrap();
-        assert_eq!(state.item("x2").and_then(|item| item.in_line()), Some(2));
-        let carrier = format!("rescore:{}", owner.key());
-        db.execute(
-            "INSERT INTO queue_placement_jobs
-             (id,project_id,owner_key,kind,state,summary_generation,created_at,updated_at,payload)
-             VALUES(?1,'p',?2,'rescore','completed',1,1,1,?3)",
-            params![
-                carrier.as_str(),
-                owner.key(),
-                serde_json::json!({"queue_summary":{"items":{"x2":{"reference":"prj/32","position":2}}}})
-                    .to_string()
-            ],
-        )
-        .await
-        .unwrap();
-
-        let bump = || async {
-            db.execute(
-                "UPDATE queue_placement_jobs SET summary_generation=summary_generation+1 WHERE id=?1",
-                params![carrier.as_str()],
-            )
-            .await
-            .unwrap();
-        };
-        let settled = || async {
-            db.query_one(
-                "SELECT summary_delivered_generation=summary_generation FROM queue_placement_jobs WHERE id=?1",
-                params![carrier.as_str()],
-                |row| row.i64(0),
-            )
-            .await
-            .unwrap()
-                == 1
-        };
-        let pending = || async {
-            push::pending_queue_placement_text(&db, THREAD_JOB)
-                .await
-                .unwrap()
-        };
-        let push_count = || async {
-            db.query_one("SELECT COUNT(*) FROM attention_pushes", (), |row| {
-                row.i64(0)
-            })
-            .await
-            .unwrap()
-        };
-        // The thread's own source rows. Runs are scoped to the thread job so
-        // the first boot's settlement of the queued jobs cannot race them.
-        let source_counts = || async {
-            let mut counts = Vec::new();
-            for sql in [
-                "SELECT COUNT(*) FROM messages",
-                "SELECT COUNT(*) FROM turns",
-                "SELECT COUNT(*) FROM runs WHERE job_id='job-thread'",
-                "SELECT COUNT(*) FROM delivery_receipts",
-                "SELECT COUNT(*) FROM wake_subscriptions",
-            ] {
-                counts.push(db.query_one(sql, (), |row| row.i64(0)).await.unwrap());
-            }
-            counts
-        };
-        // Carry the one pending summary on a durable event, as a boundary
-        // does, and return the rendered boundary text it carried.
-        let carry = |orch: &Orchestrator, event_id: &'static str, sequence: i64| {
-            let db = db.clone();
-            let orch = orch.clone();
-            async move {
-                let pushes = push::list_pending_live(&db, THREAD_JOB).await.unwrap();
-                assert_eq!(pushes.len(), 1, "exactly one summary is owed");
-                let content = attention_delivery::render_pushes_resolved(&orch, &pushes)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    push::list_pending_live(&db, THREAD_JOB)
-                        .await
-                        .unwrap()
-                        .len(),
-                    1,
-                    "rendering the boundary spent the obligation"
-                );
-                let receipt = PushReceipt::from(&pushes[0]);
-                let data = serde_json::json!({ "content": content }).to_string();
-                db.write(move |conn| {
-                    let receipt = receipt.clone();
-                    let data = data.clone();
-                    Box::pin(async move {
-                        conn.execute(
-                            "INSERT INTO events(id,run_id,sequence,timestamp,event_type,data,created_at,turn_id)
-                             VALUES(?1,'run-1',?2,?3,'attention:briefing',?4,?3,'turn-14')",
-                            params![event_id, sequence, NOW, data],
-                        )
-                        .await?;
-                        assert_eq!(
-                            push::stamp_delivered_conn(conn, &[receipt], event_id).await?,
-                            1
-                        );
-                        Ok(())
-                    })
-                })
-                .await
-                .unwrap();
-                content
-            }
-        };
-        let publish = |orch: &Orchestrator| {
-            let orch = orch.clone();
-            let owner = owner.clone();
-            async move {
-                passive::publish_summary_for_owner(&orch, &owner)
-                    .await
-                    .unwrap()
-            }
-        };
-
-        // Placement at 2 is published once and stamped delivered.
-        assert_eq!(publish(&orch).await, 1);
-        assert_eq!(pending().await, "prj/32: queued 2");
-        carry(&orch, "placement-carry", 2001).await;
-        assert_eq!(publish(&orch).await, 0);
-        assert!(settled().await);
-
-        // Boot: nothing is owed again, and the carrier stays acknowledged.
-        orch = boot(Some(effect_tx.clone()));
-        assert_eq!(publish(&orch).await, 0);
-        assert!(pending().await.is_empty());
-        assert!(settled().await);
-
-        // A re-application at the unchanged position leaves only already
-        // delivered placements: the empty summary settles, never stays owed.
-        bump().await;
-        assert_eq!(publish(&orch).await, 0);
-        assert!(pending().await.is_empty());
-        assert!(
-            settled().await,
-            "placement-only carrier regressed to pending"
-        );
-        assert_eq!(passive::publish_pending_summaries(&orch).await.unwrap(), 0);
-        assert!(settled().await);
-
-        // An unrelated note advances the generation as a carrier obligation:
-        // the worker mints no push and no source row, and wakes nothing.
-        let before = source_counts().await;
-        let pushes_before = push_count().await;
-        let note = "prj/21: premise may have changed: see PR #42.";
-        let owner_for_write = owner.clone();
-        db.write(move |conn| {
-            let owner = owner_for_write.clone();
-            Box::pin(async move { passive::queue_note(conn, &owner, note, NOW).await })
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            push_count().await,
-            pushes_before,
-            "the worker records a carrier obligation, not an attention push"
-        );
-        assert_eq!(source_counts().await, before);
-        assert!(effects.try_recv().is_err());
-
-        // After a boot only the note is new, published once as a passive
-        // summary that waits for the next event boundary.
-        orch = boot(Some(effect_tx.clone()));
-        assert_eq!(publish(&orch).await, 1);
-        assert_eq!(publish(&orch).await, 0);
-        let pushes = push::list_pending_live(&db, THREAD_JOB).await.unwrap();
-        assert_eq!(pushes.len(), 1);
-        assert_eq!(pushes[0].wake, Wake::Passive);
-        assert_eq!(pushes[0].boundary, Boundary::Event);
-        assert!(pushes[0].key.starts_with(push::QUEUE_PLACEMENT_PREFIX));
-        assert_eq!(
-            db.query_one(
-                "SELECT COUNT(*) FROM attention_pushes WHERE key NOT LIKE ?1",
-                params![format!("{}%", push::QUEUE_PLACEMENT_PREFIX)],
-                |row| row.i64(0),
-            )
-            .await
-            .unwrap(),
-            0,
-            "no other push kind may accompany the summary"
-        );
-        assert!(!push::has_pending_waking_live(&db, THREAD_JOB)
-            .await
-            .unwrap());
-        let summary: push::QueuePlacementSummary =
-            serde_json::from_str(&pushes[0].content_ref).unwrap();
-        assert_eq!(summary.text, note, "a delivered placement was replayed");
-        // The seed previews the owed note without consuming it.
-        for _ in 0..2 {
-            let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
-            assert!(seed.content.contains(note), "{}", seed.content);
-            assert_eq!(pending().await, note);
-        }
-        let carried = carry(&orch, "note-carry", 2002).await;
-        assert!(carried.contains(note), "{carried}");
-        assert!(pending().await.is_empty());
-        assert!(db
-            .query_one("SELECT data FROM events WHERE id='note-carry'", (), |row| {
-                row.text(0)
-            })
-            .await
-            .unwrap()
-            .contains(note));
-        assert_eq!(
-            db.query_one(
-                "SELECT COUNT(*) FROM attention_pushes WHERE delivered_event_id='note-carry'",
-                (),
-                |row| row.i64(0)
-            )
-            .await
-            .unwrap(),
-            1
-        );
-        assert_eq!(publish(&orch).await, 0);
-        assert!(settled().await);
-
-        // Reverting the carrying event owes the note again without a new
-        // publication, and a later boundary redelivers it.
-        push::revert_delivery(&db, "note-carry").await.unwrap();
-        assert_eq!(publish(&orch).await, 0);
-        assert_eq!(pending().await, note);
-        let recarried = carry(&orch, "note-recarry", 2003).await;
-        assert!(recarried.contains(note), "{recarried}");
-        assert_eq!(publish(&orch).await, 0);
-        assert!(settled().await);
-        assert_eq!(source_counts().await, before);
-        assert!(effects.try_recv().is_err());
-
-        // The issue ahead merges, so x2 really moves to 1: told exactly once.
-        db.execute_script(
-            "UPDATE issues SET status='merged',completed_at=5000,merged_at=5000 WHERE id='i-x1';",
-        )
-        .await
-        .unwrap();
-        let state = queue::read(&orch).await.unwrap();
-        assert_eq!(state.item("x2").and_then(|item| item.in_line()), Some(1));
-        bump().await;
-        assert_eq!(publish(&orch).await, 1);
-        let moved = pending().await;
-        assert_eq!(moved.matches("prj/32: queued 1").count(), 1, "{moved}");
-        assert!(!moved.contains("queued 2"), "{moved}");
-        assert!(!moved.contains("prj/31"), "{moved}");
-        carry(&orch, "moved-carry", 2004).await;
-
-        // Notes still replay on later generations (a separate follow-up), so
-        // the last boot keeps the generation: the moved placement is not owed.
-        orch = boot(Some(effect_tx.clone()));
-        assert_eq!(publish(&orch).await, 0);
-        assert!(pending().await.is_empty());
-        assert!(settled().await);
-        assert_eq!(source_counts().await, before);
-        assert!(effects.try_recv().is_err());
-    }
-
     #[tokio::test]
     async fn a_seed_whose_rotation_failed_recomposes_identically_while_still_warm() {
         // The end-to-end shape of the retry guarantee: persistence happens
@@ -6350,22 +5061,7 @@ mod tests {
         // live prefix until the one-hour expiry.
         let db = thread_fixture("thread-seed-retry-while-warm.db").await;
         mark_done_child(&db).await;
-        let placement = cairn_attention::push::QueuePlacementSummary {
-            job_id: "rescore:thread".into(),
-            placements: Default::default(),
-            generation: 1,
-            text: "Queue placement: cairn/24 moved to queued 2.".into(),
-        };
-        cairn_core::internal::orchestrator::attention_delivery::testing::seed_queue_summary(
-            &db,
-            THREAD_JOB,
-            "thread-owner",
-            &placement,
-        )
-        .await
-        .unwrap();
         let first = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
-        assert!(first.content.contains(&placement.text));
         compaction::persist_generation(
             &db,
             THREAD_JOB,
@@ -6384,7 +5080,6 @@ mod tests {
                 record_sections: first.record_sections,
                 prefix_bytes: None,
                 eras_through_seq: first.eras_through_seq,
-                history_revision: first.history_revision,
             },
             1_000,
         )
@@ -6406,13 +5101,6 @@ mod tests {
             "the prefix the trigger prices changed without a rotation"
         );
         assert_eq!(retry.content, first.content);
-        assert_eq!(
-            cairn_attention::push::pending_queue_placement_text(&db, THREAD_JOB)
-                .await
-                .unwrap(),
-            placement.text,
-            "persisting a seed for a failed rotation cannot acknowledge its placement update",
-        );
     }
 
     #[tokio::test]
@@ -6601,7 +5289,6 @@ mod tests {
             measured_by: Some("logprobs".into()),
             evaluated_at: at,
             dismissal: None,
-            matched_terms: Vec::new(),
         });
         view
     }
@@ -6907,9 +5594,7 @@ mod tests {
             "activity: each run's newest event is one seek of its sequence: {activity:#?}"
         );
         assert!(
-            !activity
-                .iter()
-                .any(|step| cairn_core::internal::storage::plan_has_sort(step)),
+            !activity.iter().any(|step| step.contains("SORTER")),
             "activity: ordering down to the newest event needs no sort: {activity:#?}"
         );
         let nodes = census_plan(&db, CHILD_NODES_SQL).await;
@@ -7114,44 +5799,23 @@ mod tests {
             .is_empty());
     }
 
-    /// A node's replacement seed is the ordinary budgeted node shape over the
-    /// exact prefix, and points only at documents no later write has touched.
     #[tokio::test]
-    async fn a_node_replacement_seed_ends_before_the_cut_and_omits_revised_documents() {
-        let db = node_fixture("node-replacement-seed.db", 6, "body", true).await;
-        db.execute_script(
-            "INSERT INTO artifacts(id, job_id, artifact_type, schema_version, data, version, output_name, created_at, updated_at, confirmed)
-               VALUES ('a-notes','job-node','notes',1,'{}',1,'notes',1,55,1);",
+    async fn a_node_seed_is_byte_identical_whatever_the_transcript_page_size() {
+        use super::super::transcript::PAGE_ROWS_OVERRIDE;
+        let db = node_fixture(
+            "node-seed-paged.db",
+            40,
+            &"analysis of the parser module and its callers ".repeat(30),
+            true,
         )
-        .await
-        .unwrap();
-
-        let seed = compose_replacement_node_seed(
-            &db,
-            &node_job(&db).await,
-            ReplacementSourceCut::Before {
-                boundary: EventItemBoundary {
-                    event_id: "ev-5-user",
-                    item_ordinal: 0,
-                },
-                cut_at: 50,
-            },
-            SeedPolicy::default().budget_tokens,
-        )
-        .await
-        .unwrap();
-
-        assert!(seed.starts_with("## Replacement"), "{seed}");
-        assert!(seed.contains("Reply 4."), "{seed}");
-        assert!(seed.contains("Artifact `plan`"), "{seed}");
-        for absent in [
-            "Step 5:",
-            "Reply 5.",
-            "NEWEST_TURN_MARKER",
-            "Artifact `notes`",
-        ] {
-            assert!(!seed.contains(absent), "{absent}: {seed}");
-        }
+        .await;
+        let budget = SeedPolicy::default().budget_tokens;
+        let paged = PAGE_ROWS_OVERRIDE.scope(3, node_seed(&db, budget)).await;
+        let unpaged = PAGE_ROWS_OVERRIDE
+            .scope(usize::MAX, node_seed(&db, budget))
+            .await;
+        assert_eq!(paged, unpaged);
+        assert_eq!(db.live_connections(), 0);
     }
 
     #[tokio::test]

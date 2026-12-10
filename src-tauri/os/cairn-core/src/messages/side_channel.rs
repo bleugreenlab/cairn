@@ -284,7 +284,7 @@ pub(crate) async fn record_issue_comment_side_channel_for_intent_async(
         issue_id,
         source,
         content,
-        exclude_job_id.as_slice(),
+        exclude_job_id,
         IssueSideChannelKind::Comment,
         intent_id,
     )
@@ -296,7 +296,7 @@ async fn record_issue_side_channel_async(
     issue_id: &str,
     source: &str,
     content: &str,
-    exclude_job_ids: &[&str],
+    exclude_job_id: Option<&str>,
     kind: IssueSideChannelKind,
     intent_id: Option<&str>,
 ) -> Result<usize, String> {
@@ -322,7 +322,7 @@ async fn record_issue_side_channel_async(
     let normalized_source = if source == "user" { "user" } else { "agent" };
     let mut delivered = 0usize;
     for job_id in job_ids {
-        if exclude_job_ids.contains(&job_id.as_str()) {
+        if exclude_job_id == Some(job_id.as_str()) {
             continue;
         }
         let notice = SideChannelNotice {
@@ -360,36 +360,33 @@ async fn record_issue_message_side_channel_async(
     issue_id: &str,
     source: &str,
     content: &str,
-    exclude_job_ids: &[&str],
+    exclude_job_id: Option<&str>,
 ) -> Result<usize, String> {
     record_issue_side_channel_async(
         orch,
         issue_id,
         source,
         content,
-        exclude_job_ids,
+        exclude_job_id,
         IssueSideChannelKind::Message,
         None,
     )
     .await
 }
 
-/// Leave a notice of an issue message for each of the issue's running agents
-/// but `exclude_job_ids` (its sender, and the agent it was delivered to
-/// directly), and return how many were left.
 pub(crate) async fn record_issue_message_side_channel_by_issue_number(
     orch: &Orchestrator,
     project_key: &str,
     issue_number: i32,
     source: &str,
     content: &str,
-    exclude_job_ids: &[&str],
+    exclude_job_id: Option<&str>,
 ) -> Result<usize, String> {
     let Some(issue_id) = issue_id_for_key_number(&orch.db.local, project_key, issue_number).await?
     else {
         return Ok(0);
     };
-    record_issue_message_side_channel_async(orch, &issue_id, source, content, exclude_job_ids).await
+    record_issue_message_side_channel_async(orch, &issue_id, source, content, exclude_job_id).await
 }
 
 pub async fn peek_pending_side_channel_for_job_async(
@@ -749,7 +746,7 @@ mod tests {
             "issue-1",
             "agent",
             "message for siblings",
-            &["job-a"],
+            Some("job-a"),
         )
         .await
         .unwrap();

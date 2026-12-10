@@ -192,7 +192,6 @@ fn operator_approval() -> cairn_core::internal::mcp::handlers::permission::Opera
         Some(CredentialRef::new("desktop_operator_credential").unwrap()),
         VerificationStrength::new("local_shared_secret").unwrap(),
         1,
-        Vec::new(),
     )
     .unwrap();
     let evidence = AppearanceEvidence::new(
@@ -233,7 +232,6 @@ fn parent_answer(
         None,
         VerificationStrength::new("session-bound").unwrap(),
         1,
-        Vec::new(),
     )
     .unwrap();
     let evidence = AppearanceEvidence::new(

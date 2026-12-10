@@ -744,15 +744,7 @@ fn view_ctes(scope: &Scope, names: &Names, grant: &SearchGrant, hits: &[String])
         format!(
             "__names(p, t) AS (SELECT {}, {})",
             sql_literal(&json(&names.projects)),
-            // A thread's address path beneath its project, rendered by its
-            // home: `name`, or `parent/child` for a child thread.
-            sql_literal(&json(
-                &names
-                    .threads
-                    .iter()
-                    .map(|(id, home)| (id.clone(), home.path()))
-                    .collect::<std::collections::HashMap<_, _>>()
-            ))
+            sql_literal(&json(&names.threads))
         ),
         format!(
             "documents AS (SELECT d.key AS key, {uri} AS uri, d.kind AS kind, {project} AS project, \
@@ -1104,45 +1096,8 @@ async fn hydrate(
     Ok(())
 }
 
-/// Run one `?sql=` read in `scope`. When the statement as sent fails and is
-/// URL-encoded, its decoding is tried, and run with an `Adjusted:` note when
-/// that is valid; otherwise the first failure is returned, saying `sql=` takes
-/// literal SQL when the value carried `%XX` escapes. A statement cut at its
-/// bound is never retried.
+/// Run one `?sql=` read in `scope`.
 pub(super) async fn run(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    scope: &Scope,
-    grant: &SearchGrant,
-    sql: &str,
-    params: &[QueryParam],
-    started: Instant,
-) -> Result<RecordPage, String> {
-    use crate::resource_support::sql_policy;
-    let error = match run_statement(orch, request, scope, grant, sql, params, started).await {
-        Ok(page) => return Ok(page),
-        Err(error) if error.starts_with(SQL_CUT_PREFIX) => return Err(error),
-        Err(error) => error,
-    };
-    if let Some(decoded) = sql_policy::url_decoded_sql(sql) {
-        if let Ok(mut page) =
-            run_statement(orch, request, scope, grant, &decoded, params, started).await
-        {
-            let rows = page.body.trim_end_matches('\n').len();
-            page.body.truncate(rows);
-            page.body.push_str(&format!(
-                "\n\n{}\n",
-                sql_policy::url_decoded_sql_adjustment()
-            ));
-            return Ok(page);
-        }
-    }
-    Err(sql_policy::with_encoding_hint(error, sql))
-}
-
-const SQL_CUT_PREFIX: &str = "SQL stopped after ";
-
-async fn run_statement(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     scope: &Scope,
@@ -1212,7 +1167,7 @@ async fn run_statement(
         Ok(page) => page,
         Err(DbError::ReadBoundExceeded { bound, elapsed, .. }) => {
             return Err(format!(
-                "{SQL_CUT_PREFIX}{elapsed:.1?}: /search?sql= reads are bounded at {bound:?}. \
+                "SQL stopped after {elapsed:.1?}: /search?sql= reads are bounded at {bound:?}. \
                  Narrow it: push text matching and dates into hits('query', \
                  'kind=...&since=...'), filter on an indexed column (project, issue, thread, \
                  created_at), or read EXPLAIN QUERY PLAN <statement> to see whether it scans."

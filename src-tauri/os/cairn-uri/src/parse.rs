@@ -3,7 +3,7 @@
 use super::build::{canonical_project, decode_path_segment};
 use super::types::{
     fold_task_path, is_reserved_node_segment, AttachmentRef, AttachmentScopeRef, CairnResource,
-    ThreadHome, DEFAULT_BROWSER_SLUG, PROJECT_SCOPE,
+    DEFAULT_BROWSER_SLUG, PROJECT_SCOPE,
 };
 use crate::thread_name::validate_thread_name;
 
@@ -387,6 +387,49 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         ["labels", label_id] => Some(CairnResource::Label {
             label_id: (*label_id).to_string(),
         }),
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "eras"] => {
+            Some(CairnResource::NodeEras {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "eras", era_seq] => {
+            Some(CairnResource::NodeEra {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                era_seq: parse_positive_i32(era_seq)?,
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "pages"] => {
+            Some(CairnResource::NodePages {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "pages", name] => {
+            Some(CairnResource::NodePage {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                name: (*name).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "pages", name, "log"] => {
+            Some(CairnResource::NodePageLog {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                name: (*name).to_string(),
+            })
+        }
         ["recipes"] => Some(CairnResource::Recipes),
         ["recipes", recipe_id] => Some(CairnResource::Recipe {
             recipe_id: (*recipe_id).to_string(),
@@ -671,19 +714,6 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         [PROJECT_SCOPE, project, "issues"] => Some(CairnResource::ProjectIssues {
             project: canonical_project(project),
         }),
-        [PROJECT_SCOPE, project, "previews"] => Some(CairnResource::ProjectPreviews {
-            project: canonical_project(project),
-        }),
-        // Must precede the thread arm below: a literal `metrics` segment names
-        // the project's metrics collection, not a thread of that name. A
-        // metric name is one opaque segment; its dots are not path structure.
-        [PROJECT_SCOPE, project, "metrics"] => Some(CairnResource::ProjectMetrics {
-            project: canonical_project(project),
-        }),
-        [PROJECT_SCOPE, project, "metrics", name] => Some(CairnResource::ProjectMetric {
-            project: canonical_project(project),
-            name: (*name).to_string(),
-        }),
         [PROJECT_SCOPE, project, "threads"] => Some(CairnResource::ProjectThreads {
             project: canonical_project(project),
         }),
@@ -728,7 +758,7 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         [PROJECT_SCOPE, project, name, "attachments"] if validate_thread_name(name).is_ok() => {
             Some(CairnResource::ProjectAttachments {
                 project: canonical_project(project),
-                scope: AttachmentScopeRef::Thread(ThreadHome::top(*name)),
+                scope: AttachmentScopeRef::Thread((*name).to_string()),
             })
         }
         [PROJECT_SCOPE, project, name, "attachments", ordinal]
@@ -737,7 +767,7 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             Some(CairnResource::ProjectAttachment {
                 project: canonical_project(project),
                 reference: AttachmentRef::Scoped {
-                    scope: AttachmentScopeRef::Thread(ThreadHome::top(*name)),
+                    scope: AttachmentScopeRef::Thread((*name).to_string()),
                     ordinal: parse_positive_i32(ordinal)?,
                 },
             })
@@ -745,55 +775,14 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         [PROJECT_SCOPE, project, name, "images"] if validate_thread_name(name).is_ok() => {
             Some(CairnResource::ProjectImages {
                 project: canonical_project(project),
-                scope: AttachmentScopeRef::Thread(ThreadHome::top(*name)),
+                scope: AttachmentScopeRef::Thread((*name).to_string()),
             })
         }
         [PROJECT_SCOPE, project, name, "images", ordinal] if validate_thread_name(name).is_ok() => {
             Some(CairnResource::ProjectImage {
                 project: canonical_project(project),
                 reference: AttachmentRef::Scoped {
-                    scope: AttachmentScopeRef::Thread(ThreadHome::top(*name)),
-                    ordinal: parse_positive_i32(ordinal)?,
-                },
-            })
-        }
-        // A child thread's attachment scope (tenet 1510), typed like its
-        // parent's: the child segment must validate as a child thread name, so
-        // a reserved sub-address (`task`, `db`, ...) never reads as a scope.
-        [PROJECT_SCOPE, project, name, child, "attachments"]
-            if ThreadHome::parse_child(name, child).is_ok() =>
-        {
-            Some(CairnResource::ProjectAttachments {
-                project: canonical_project(project),
-                scope: AttachmentScopeRef::Thread(ThreadHome::nested(*name, *child)),
-            })
-        }
-        [PROJECT_SCOPE, project, name, child, "attachments", ordinal]
-            if ThreadHome::parse_child(name, child).is_ok() =>
-        {
-            Some(CairnResource::ProjectAttachment {
-                project: canonical_project(project),
-                reference: AttachmentRef::Scoped {
-                    scope: AttachmentScopeRef::Thread(ThreadHome::nested(*name, *child)),
-                    ordinal: parse_positive_i32(ordinal)?,
-                },
-            })
-        }
-        [PROJECT_SCOPE, project, name, child, "images"]
-            if ThreadHome::parse_child(name, child).is_ok() =>
-        {
-            Some(CairnResource::ProjectImages {
-                project: canonical_project(project),
-                scope: AttachmentScopeRef::Thread(ThreadHome::nested(*name, *child)),
-            })
-        }
-        [PROJECT_SCOPE, project, name, child, "images", ordinal]
-            if ThreadHome::parse_child(name, child).is_ok() =>
-        {
-            Some(CairnResource::ProjectImage {
-                project: canonical_project(project),
-                reference: AttachmentRef::Scoped {
-                    scope: AttachmentScopeRef::Thread(ThreadHome::nested(*name, *child)),
+                    scope: AttachmentScopeRef::Thread((*name).to_string()),
                     ordinal: parse_positive_i32(ordinal)?,
                 },
             })
@@ -818,7 +807,7 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         [PROJECT_SCOPE, project, name, rest @ ..] if validate_thread_name(name).is_ok() => {
             Some(CairnResource::Thread {
                 project: canonical_project(project),
-                home: ThreadHome::top(*name),
+                name: (*name).to_string(),
                 path: rest.iter().map(|segment| (*segment).to_string()).collect(),
             })
         }
@@ -827,10 +816,6 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             number: parse_positive_i32(number)?,
         }),
         [PROJECT_SCOPE, project, number, "changed"] => Some(CairnResource::Changed {
-            project: canonical_project(project),
-            number: parse_positive_i32(number)?,
-        }),
-        [PROJECT_SCOPE, project, number, "preview"] => Some(CairnResource::IssuePreview {
             project: canonical_project(project),
             number: parse_positive_i32(number)?,
         }),
@@ -904,53 +889,6 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             exec_seq: parse_positive_i32(exec_seq)?,
             node_id: (*node_id).to_string(),
         }),
-        // Node arms bind `number` and `exec_seq` with `?`, which refuses the
-        // WHOLE address when either is not a number, so every one of them must
-        // follow the thread arm: above it, `{thread}/task/{name}/eras` reached
-        // the `eras` arm first and was refused instead of reaching the thread.
-        [PROJECT_SCOPE, project, number, exec_seq, node_id, "eras"] => {
-            Some(CairnResource::NodeEras {
-                project: canonical_project(project),
-                number: parse_positive_i32(number)?,
-                exec_seq: parse_positive_i32(exec_seq)?,
-                node_id: (*node_id).to_string(),
-            })
-        }
-        [PROJECT_SCOPE, project, number, exec_seq, node_id, "eras", era_seq] => {
-            Some(CairnResource::NodeEra {
-                project: canonical_project(project),
-                number: parse_positive_i32(number)?,
-                exec_seq: parse_positive_i32(exec_seq)?,
-                node_id: (*node_id).to_string(),
-                era_seq: parse_positive_i32(era_seq)?,
-            })
-        }
-        [PROJECT_SCOPE, project, number, exec_seq, node_id, "pages"] => {
-            Some(CairnResource::NodePages {
-                project: canonical_project(project),
-                number: parse_positive_i32(number)?,
-                exec_seq: parse_positive_i32(exec_seq)?,
-                node_id: (*node_id).to_string(),
-            })
-        }
-        [PROJECT_SCOPE, project, number, exec_seq, node_id, "pages", name] => {
-            Some(CairnResource::NodePage {
-                project: canonical_project(project),
-                number: parse_positive_i32(number)?,
-                exec_seq: parse_positive_i32(exec_seq)?,
-                node_id: (*node_id).to_string(),
-                name: (*name).to_string(),
-            })
-        }
-        [PROJECT_SCOPE, project, number, exec_seq, node_id, "pages", name, "log"] => {
-            Some(CairnResource::NodePageLog {
-                project: canonical_project(project),
-                number: parse_positive_i32(number)?,
-                exec_seq: parse_positive_i32(exec_seq)?,
-                node_id: (*node_id).to_string(),
-                name: (*name).to_string(),
-            })
-        }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "chat"] => {
             Some(CairnResource::NodeChat {
                 project: canonical_project(project),
@@ -1005,25 +943,6 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "rebase"] => {
             Some(CairnResource::NodeRebase {
-                project: canonical_project(project),
-                number: parse_positive_i32(number)?,
-                exec_seq: parse_positive_i32(exec_seq)?,
-                node_id: (*node_id).to_string(),
-            })
-        }
-        [PROJECT_SCOPE, project, number, exec_seq, node_id, "preview"] => {
-            Some(CairnResource::NodePreview {
-                project: canonical_project(project),
-                number: parse_positive_i32(number)?,
-                exec_seq: parse_positive_i32(exec_seq)?,
-                node_id: (*node_id).to_string(),
-            })
-        }
-        // An issue node owns no metrics, and neither does its task: both
-        // forms fold to the node, whose read explains where metrics live.
-        [PROJECT_SCOPE, project, number, exec_seq, node_id, "metrics"]
-        | [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", _, "metrics"] => {
-            Some(CairnResource::NodeMetrics {
                 project: canonical_project(project),
                 number: parse_positive_i32(number)?,
                 exec_seq: parse_positive_i32(exec_seq)?,
@@ -1492,19 +1411,4 @@ fn is_camp_slug(segment: &str) -> bool {
         && segment
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-}
-
-/// Recognize a transcript event across node, task, and thread homes.
-/// Thread descendants use the same node-family coordinates as dispatch.
-pub fn parse_transcript_event_uri(uri: &str) -> Option<CairnResource> {
-    let resource = crate::delegate_thread_descendant(parse_uri(uri)?).ok()?;
-    match resource {
-        CairnResource::NodeChatEvent {
-            run_seq, event_seq, ..
-        }
-        | CairnResource::TaskChatEvent {
-            run_seq, event_seq, ..
-        } if run_seq > 0 && event_seq >= 0 => Some(resource),
-        _ => None,
-    }
 }

@@ -188,16 +188,6 @@ pub fn classify(scope: &AuthorityScope, owned_by_actor: bool) -> AuthorityPolicy
             AuthorityPolicy::RequiresApproval(AuthorityReason::ApiClientCorrespondence)
         }
 
-        // ── Secret slots ─────────────────────────────────────────────
-        // Forbidden to every generic path: no evaluation, approval card or
-        // grant write ever answers for a slot. A slot use is decided only by
-        // `authorization::slot_use`, which does not read this classification;
-        // it matches the standing grant the operator's supply minted, bound to
-        // one consumer, audience and generation.
-        (AuthorityPlace::SecretSlot { .. }, _) => {
-            AuthorityPolicy::Forbidden(AuthorityReason::SecretSlotUse)
-        }
-
         // ── Everything else ─────────────────────────────────────────────
         // Ordinary work stays direct: project reads, writes, and runs; project
         // settings and project MCP configuration under the project's own
@@ -224,31 +214,6 @@ fn names_stored_object(canonical_uri: &str) -> bool {
 mod tests {
     use super::*;
     use cairn_common::authorization::ToolKind;
-
-    #[test]
-    fn a_secret_slot_is_forbidden_to_every_generic_path() {
-        for action in [
-            AuthorityAction::Run,
-            AuthorityAction::Read,
-            AuthorityAction::Write,
-        ] {
-            let scope = AuthorityScope::new(
-                AuthorityPlace::SecretSlot {
-                    workspace_id: "default".into(),
-                    slot_ref: format!("secret-store/sl_{}", "0a".repeat(16)),
-                    scope: "ws".into(),
-                    name: "s3.cairn".into(),
-                },
-                action,
-            );
-            for owned in [false, true] {
-                assert_eq!(
-                    classify(&scope, owned),
-                    AuthorityPolicy::Forbidden(AuthorityReason::SecretSlotUse)
-                );
-            }
-        }
-    }
 
     #[test]
     fn removing_a_stored_object_requires_approval_whoever_owns_it() {

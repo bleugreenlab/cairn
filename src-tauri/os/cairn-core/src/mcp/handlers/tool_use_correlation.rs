@@ -86,63 +86,22 @@ where
 ///
 /// The brief retry covers the race between callback delivery and assistant-event
 /// persistence.
-///
-/// A transcript that cannot be read claims nothing: [`Claim::None`] is what
-/// these callers already refuse on. A caller that must tell an unreadable
-/// transcript from an empty one uses [`try_claim_tool_use_id`].
 pub async fn claim_tool_use_id<P>(db: &LocalDb, run_id: &str, turn_id: &str, matches: P) -> Claim
 where
     P: Fn(&str, &serde_json::Value) -> bool,
 {
-    try_claim_tool_use_id(db, run_id, turn_id, matches)
-        .await
-        .unwrap_or_else(|error| {
-            log::warn!("could not read run {run_id}'s transcript to claim its tool call: {error}");
-            Claim::None
-        })
-}
-
-/// [`claim_tool_use_id`], with a failed read reported rather than claiming
-/// nothing.
-pub async fn try_claim_tool_use_id<P>(
-    db: &LocalDb,
-    run_id: &str,
-    turn_id: &str,
-    matches: P,
-) -> DbResult<Claim>
-where
-    P: Fn(&str, &serde_json::Value) -> bool,
-{
     for _ in 0..20 {
-        match try_claim_available_tool_use_id(db, run_id, turn_id, &matches).await? {
+        let spoken_for = spoken_for_ids(db, run_id).await;
+        let rows = assistant_events(db, run_id, Some(turn_id)).await;
+        match claim_from_events(&rows, &spoken_for, &matches) {
             // Only absence is a race worth retrying: the assistant event carrying
             // the call may not be persisted at the instant the callback fires.
             Claim::None => {}
-            settled => return Ok(settled),
+            settled => return settled,
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    Ok(Claim::None)
-}
-
-/// Inspect only the currently available transcript; a carried provider key must
-/// not wait for the assistant stream to catch up with its callback.
-///
-/// Both reads must succeed. Without the answered ids an already-answered
-/// earlier invocation with the same input looks open, and claiming it would
-/// answer this call with that one's result.
-pub async fn try_claim_available_tool_use_id<P>(
-    db: &LocalDb,
-    run_id: &str,
-    turn_id: &str,
-    matches: P,
-) -> DbResult<Claim>
-where
-    P: Fn(&str, &serde_json::Value) -> bool,
-{
-    let spoken_for = spoken_for_ids(db, run_id).await?;
-    let rows = assistant_events(db, run_id, turn_id).await?;
-    Ok(claim_from_events(&rows, &spoken_for, matches))
+    Claim::None
 }
 
 /// Provider ids that can no longer be claimed: invocations of this run already
@@ -154,13 +113,14 @@ where
 /// already-finished twin look like a live rival. Widening cannot over-exclude:
 /// candidates come from this turn's assistant events, and an answered invocation
 /// is never the live call regardless of which turn recorded it.
-async fn spoken_for_ids(db: &LocalDb, run_id: &str) -> DbResult<HashSet<String>> {
+async fn spoken_for_ids(db: &LocalDb, run_id: &str) -> HashSet<String> {
     ids_closed_by(
         db,
         run_id,
         "SELECT tool_use_id FROM agent_waits WHERE run_id = ?1",
     )
     .await
+    .unwrap_or_default()
 }
 
 /// Provider ids of this run a host-restart settlement must not answer: those
@@ -216,16 +176,17 @@ async fn ids_closed_by(
     .await
 }
 
-/// The newest assistant events of one turn of a run.
-async fn assistant_events(db: &LocalDb, run_id: &str, turn_id: &str) -> DbResult<Vec<String>> {
-    let (run_id, turn_id) = (run_id.to_string(), turn_id.to_string());
+/// The newest assistant events of a run, scoped to one turn when given one.
+async fn assistant_events(db: &LocalDb, run_id: &str, turn_id: Option<&str>) -> Vec<String> {
+    let (run_id, turn_id) = (run_id.to_string(), turn_id.map(str::to_string));
     db.read(|conn| {
         let (run_id, turn_id) = (run_id.clone(), turn_id.clone());
         Box::pin(async move {
             let mut rows = conn
                 .query(
                     "SELECT data FROM events
-                     WHERE run_id = ?1 AND event_type = 'assistant' AND turn_id = ?2
+                     WHERE run_id = ?1 AND event_type = 'assistant'
+                       AND (?2 IS NULL OR turn_id = ?2)
                      ORDER BY sequence DESC LIMIT 8",
                     cairn_db::turso::params![run_id, turn_id],
                 )
@@ -238,6 +199,7 @@ async fn assistant_events(db: &LocalDb, run_id: &str, turn_id: &str) -> DbResult
         })
     })
     .await
+    .unwrap_or_default()
 }
 
 /// The input a turn's assistant recorded for one provider tool invocation, by

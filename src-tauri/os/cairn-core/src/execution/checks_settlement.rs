@@ -15,8 +15,8 @@
 //! includes them and NAMES them, rather than implying a verdict is still coming.
 
 use crate::execution::checks_status::{
-    format_status_annotation, main_only_notice, main_only_rollup, node_check_statuses,
-    node_retirement, NodeCheckState, NodeCheckStatus, RetiredNode,
+    format_status_annotation, node_check_statuses, node_retirement, NodeCheckState,
+    NodeCheckStatus, RetiredNode,
 };
 use crate::messages::delivery::HeadTurn;
 use crate::orchestrator::Orchestrator;
@@ -153,10 +153,6 @@ pub(crate) struct ChecksSnapshot {
     pub(crate) statuses: Vec<NodeCheckStatus>,
     pub(crate) settlement: Settlement,
     pub(crate) terminal_reason: Option<String>,
-    /// The terminal state of the node's current review wave (`completed`,
-    /// `cancelled`, `withdrawn`, `skipped`, `failed`, ...); `None` while it is
-    /// moving or when the node never had one.
-    pub(crate) wave_state: Option<String>,
     /// Set once the node's issue has resolved and its branch retired. Its lanes
     /// are then the ones recorded for its last planned head, and nothing will
     /// move them again.
@@ -229,26 +225,6 @@ impl ChecksSnapshot {
             )
         } else {
             format!("This node was {outcome}; these are the verdicts recorded for its last head, {head}.")
-        })
-    }
-
-    /// One sentence on how the node's review wave ended when it ended without
-    /// answering for its head: cancelled (a merge, a newer commit, a user),
-    /// withdrawn before it ran, skipped because nothing applied, or failed.
-    /// `None` for a wave that completed, one still moving, or no wave at all.
-    pub(crate) fn wave_ending(&self) -> Option<String> {
-        let state = self.wave_state.as_deref()?;
-        let verb = match state {
-            "completed" | "cache_covered" => return None,
-            "cancelled" => "was cancelled".to_string(),
-            "withdrawn" => "was withdrawn before it ran".to_string(),
-            "skipped" => "was skipped".to_string(),
-            "failed" => "failed".to_string(),
-            other => format!("ended {}", other.replace('_', " ")),
-        };
-        Some(match self.terminal_reason.as_deref() {
-            Some(reason) if reason != state => format!("The review wave {verb}: {reason}."),
-            _ => format!("The review wave {verb}."),
         })
     }
 
@@ -338,16 +314,8 @@ impl ChecksSnapshot {
         }
     }
 
-    /// A one-line tally of the watched lanes, for the resume's headline. A node
-    /// that retired with no lanes on record says so in their place.
+    /// A one-line tally of the watched lanes, for the resume's headline.
     pub(crate) fn tally(&self) -> String {
-        if let Some(retired) = self
-            .retired
-            .as_ref()
-            .filter(|retired| retired.head.is_none())
-        {
-            return format!("{} before any review wave recorded a plan", retired.outcome);
-        }
         let count = |state: NodeCheckState| {
             self.statuses
                 .iter()
@@ -374,93 +342,39 @@ impl ChecksSnapshot {
         parts.join(", ")
     }
 
-    /// The watched lanes as the resume inlines them, in the order a reader
-    /// acts on them: lanes that need attention (failed, unverified, running,
-    /// no verdict), then passed lanes, one line each with their detail; then
-    /// the lanes that did not run, one line per reason.
+    /// Every watched lane on one line each, the way the resume inlines them.
     ///
     /// Deliberately terse next to the `/checks` resource's own render: a resume
     /// carries the shape of the answer and the URI to read for the rest, not a
-    /// suite's output. Not-run lanes whose only account is their reason are
-    /// rolled up by it, so a remedy shared by a dozen main-only lanes is said
-    /// once; one that says anything more keeps its own line.
+    /// suite's output.
     pub(crate) fn lane_lines(&self) -> Vec<String> {
-        let mut attention = Vec::new();
-        let mut passed = Vec::new();
-        let mut not_run = Vec::new();
-        let mut main_only: Vec<&str> = Vec::new();
-        let mut excluded: Vec<&str> = Vec::new();
-        for status in &self.statuses {
-            let annotation = format_status_annotation(status);
-            if status.state == NodeCheckState::NotApplicable && status.base_attribution.is_none() {
-                let main_notice = main_only_notice(&status.name);
-                match annotation.as_deref() {
-                    Some(notice) if status.when == "main" && notice == main_notice => {
-                        main_only.push(&status.name);
-                        continue;
+        self.statuses
+            .iter()
+            .map(|status| {
+                let state = if self.settlement.is_settled() {
+                    status.state.settled_label()
+                } else {
+                    match status.state {
+                        NodeCheckState::Pending => "pending",
+                        state => state.settled_label(),
                     }
-                    None if status.when != "handoff" => {
-                        excluded.push(&status.name);
-                        continue;
-                    }
-                    _ => {}
+                };
+                let line = match format_status_annotation(status) {
+                    Some(annotation) => format!("- {} [{state}] {annotation}", status.name),
+                    None => format!("- {} [{state}]", status.name),
+                };
+                // The buckets themselves are on `/checks`; the resume carries
+                // only the headline of what the base's rows observed.
+                match &status.base_attribution {
+                    Some(attribution) => format!(
+                        "{line}; against base `{}`: {}",
+                        attribution.base.get(..12).unwrap_or(&attribution.base),
+                        attribution.headline()
+                    ),
+                    None => line,
                 }
-            }
-            let line = self.lane_line(status, annotation);
-            match status.state {
-                NodeCheckState::Passed => passed.push(line),
-                NodeCheckState::NotApplicable | NodeCheckState::Unsupported => not_run.push(line),
-                NodeCheckState::Failed
-                | NodeCheckState::Unverified
-                | NodeCheckState::Running
-                | NodeCheckState::Pending => attention.push(line),
-            }
-        }
-        if !main_only.is_empty() {
-            not_run.insert(0, format!("- {}", main_only_rollup(&main_only)));
-        }
-        if !excluded.is_empty() {
-            let at = usize::from(!main_only.is_empty());
-            not_run.insert(
-                at,
-                format!(
-                    "- not applicable to this diff ({}): {}",
-                    excluded.len(),
-                    excluded.join(", ")
-                ),
-            );
-        }
-        attention.extend(passed);
-        attention.extend(not_run);
-        attention
-    }
-
-    /// One lane on its own line: name, state, annotation, and the citation of
-    /// the observation its verdict came from.
-    fn lane_line(&self, status: &NodeCheckStatus, annotation: Option<String>) -> String {
-        let state = if self.settlement.is_settled() {
-            status.state.settled_label()
-        } else {
-            match status.state {
-                NodeCheckState::Pending => "pending",
-                state => state.settled_label(),
-            }
-        };
-        let citation = status.citation_suffix();
-        let line = match annotation {
-            Some(annotation) => format!("- {} [{state}] {annotation}{citation}", status.name),
-            None => format!("- {} [{state}]{citation}", status.name),
-        };
-        // The buckets themselves are on `/checks`; the resume carries only the
-        // headline of what the base's rows observed.
-        match &status.base_attribution {
-            Some(attribution) => format!(
-                "{line}; against base `{}`: {}",
-                attribution.base.get(..12).unwrap_or(&attribution.base),
-                attribution.headline()
-            ),
-            None => line,
-        }
+            })
+            .collect()
     }
 }
 
@@ -509,19 +423,6 @@ pub(crate) async fn node_checks_settlement(
                 .cloned()
                 .collect();
             if matched.is_empty() {
-                // A retired node lists only the lanes its last wave planned,
-                // so a suite its head declared can be missing from them. That
-                // is not a misspelling: nothing was recorded for it.
-                if retired
-                    .as_ref()
-                    .and_then(|retired| retired.plan.as_ref())
-                    .is_some_and(|plan| plan.checks.contains_key(suite))
-                {
-                    return Err(format!(
-                        "'{suite}' was configured at this node's last head, but its last review \
-                         wave did not plan it, so nothing was recorded for it"
-                    ));
-                }
                 let configured = statuses
                     .iter()
                     .map(|status| status.name.as_str())
@@ -549,15 +450,18 @@ pub(crate) async fn node_checks_settlement(
         .await
         .map_err(|error| error.to_string())?;
     let attempt = crate::execution::checks_turn_end::current_turn_end_attempt(&db, job_id).await?;
-    let durable_moving = attempt
-        .as_ref()
-        .is_some_and(|attempt| durable_moving_state(&attempt.state));
-    let wave_state = attempt
-        .as_ref()
-        .filter(|attempt| !durable_moving_state(&attempt.state))
-        .map(|attempt| attempt.state.clone());
+    let durable_moving = attempt.as_ref().is_some_and(|attempt| {
+        matches!(
+            attempt.state.as_str(),
+            "requested" | "claimed" | "runtime_started" | "submitted"
+        )
+    });
     let terminal_reason = attempt.as_ref().and_then(|attempt| {
-        (!durable_moving_state(&attempt.state)).then(|| {
+        (!matches!(
+            attempt.state.as_str(),
+            "requested" | "claimed" | "runtime_started" | "submitted"
+        ))
+        .then(|| {
             attempt
                 .reason
                 .clone()
@@ -575,19 +479,8 @@ pub(crate) async fn node_checks_settlement(
         statuses,
         settlement,
         terminal_reason,
-        wave_state,
         retired: retired.as_ref().map(Retirement::from),
     })
-}
-
-/// The attempt states in which a review wave is still expected to move its
-/// lanes. `deferred` is not among them: a deferred wave is waiting on the
-/// node's own work, which the turn reading already holds open.
-fn durable_moving_state(state: &str) -> bool {
-    matches!(
-        state,
-        "requested" | "claimed" | "runtime_started" | "submitted"
-    )
 }
 
 /// Whether a settled reading leaves a review lane without a verdict: a lane a
@@ -766,7 +659,6 @@ mod tests {
     fn lane(name: &str, state: NodeCheckState) -> NodeCheckStatus {
         NodeCheckStatus {
             observation_id: None,
-            citation: None,
             job_id: "job".to_string(),
             request_id: None,
             name: name.to_string(),
@@ -933,7 +825,6 @@ mod tests {
             statuses,
             settlement,
             terminal_reason: None,
-            wave_state: None,
             retired: None,
         }
     }
@@ -1042,7 +933,6 @@ mod tests {
                 statuses,
                 settlement,
                 terminal_reason: None,
-                wave_state: None,
                 retired: None,
             }
         };

@@ -1091,80 +1091,6 @@ mod tests {
     use cairn_models::wire::codex_app_server::{
         Notification, AUTH_TOKENS_REFRESH_METHOD, SUPPORTED_SERVER_REQUESTS,
     };
-    // Keep: exercises the real router and reader, not an older-run SQL surrogate.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn same_thread_retired_output_cannot_become_corrected_output() {
-        use cairn_models::codex::thread_router::{Scoped, ThreadRouter};
-
-        let (db, orch) = persistent_codex_turn("codex-same-thread-output", "").await;
-        let client = Arc::new(AppServerClient::for_test_scripted(
-            vec![],
-            Arc::new(Mutex::new(Vec::new())),
-        ));
-        let router = ThreadRouter::new(client.clone(), |_, _| Scoped::Passed);
-        let old_reader = router.route("native-thread");
-        let corrected_reader = router.route("native-thread");
-        assert!(old_reader.recv().is_err(), "old reader route was replaced");
-        let item = |turn: &str, text: &str| {
-            json!({
-                "method": "item/completed",
-                "params": {"threadId": "native-thread", "turnId": turn,
-                    "item": {"id": text, "type": "agentMessage", "text": text}}
-            })
-        };
-        // All frames arrive after the new reader owns this same thread.
-        router.deliver(json!({"method":"turn/started", "params":{
-            "threadId":"native-thread", "turn":{"id":"p1"}
-        }}));
-        router.deliver(json!({"method":"turn/started", "params":{
-            "threadId":"native-thread", "turn":{"id":"abandoned-provider-turn"}
-        }}));
-        router.deliver(item("abandoned-provider-turn", "ABANDONED_OUTPUT"));
-        let mut anonymous = item("p1", "ABANDONED_ANONYMOUS");
-        anonymous["params"]
-            .as_object_mut()
-            .unwrap()
-            .remove("turnId");
-        router.deliver(anonymous);
-        router.deliver(item("p1", "CORRECTED_OUTPUT"));
-        router.close();
-        CodexBackend::reader_thread_app_server(
-            &orch,
-            &orch.services.emitter,
-            "r",
-            Some("s".into()),
-            corrected_reader,
-            client,
-            Arc::new(Mutex::new(Some("p1".into()))),
-            None,
-            "codex".into(),
-            db.clone(),
-            None,
-        );
-        assert_eq!(
-            db.query_opt_i64(
-                "SELECT COUNT(*) FROM events WHERE run_id='r' AND turn_id='t'
-             AND event_type='assistant' AND data LIKE '%CORRECTED_OUTPUT%'",
-                ()
-            )
-            .await
-            .unwrap(),
-            Some(1),
-            "matching corrected output must survive"
-        );
-        assert_eq!(
-            db.query_opt_i64(
-                "SELECT COUNT(*) FROM events WHERE event_type='assistant'
-             AND data LIKE '%ABANDONED_%'",
-                ()
-            )
-            .await
-            .unwrap(),
-            Some(0),
-            "old same-thread item must not prove corrected input consumption"
-        );
-    }
-
     #[test]
     fn every_supported_server_request_routes_to_a_real_handler() {
         for method in SUPPORTED_SERVER_REQUESTS {
@@ -2181,20 +2107,10 @@ mod tests {
                     callback();
                 }
             }
-            if event == "provider-usage-updated" {
-                let Some(phase) = payload
-                    .pointer("/snapshot/raw/retirementMarker")
-                    .and_then(Value::as_str)
-                else {
-                    return Ok(());
-                };
-                self.events
-                    .lock()
-                    .unwrap()
-                    .push(format!("retirement-marker:{phase}"));
+            if event == "tool-output-delta" && payload["toolUseId"] == "retirement-marker" {
                 let callback = self.on_marker.lock().unwrap().take();
                 if let Some(mut callback) = callback {
-                    callback(phase);
+                    callback(payload["delta"].as_str().unwrap());
                     *self.on_marker.lock().unwrap() = Some(callback);
                 }
             }
@@ -2530,12 +2446,9 @@ mod tests {
                     }}
                 })
             };
-            // Account-scoped barriers remain observable after turn ownership retires;
-            // anonymous tool output is correctly rejected by the content guard.
             let marker = |phase: &str| {
-                json!({"method":"account/rateLimits/updated",
-                "params":{"rateLimits":{"primary":{"usedPercent":0,"windowDurationMins":300},
-                    "retirementMarker":phase}}})
+                json!({"method":"item/commandExecution/outputDelta",
+                "params":{"itemId":"retirement-marker","delta":phase}})
             };
             let mut notifications = vec![
                 json!({"method":"turn/started","params":{"turn":{"id":"p1"}}}),
@@ -2579,27 +2492,6 @@ mod tests {
                 "codex".into(),
                 db.clone(),
                 None,
-            );
-            let mut expected_markers = vec!["retirement-marker:retire"];
-            if successor {
-                expected_markers.push(if stale_stop {
-                    "retirement-marker:already-attached"
-                } else {
-                    "retirement-marker:attach"
-                });
-            }
-            expected_markers.push("retirement-marker:verify");
-            let actual_markers: Vec<_> = emitter
-                .events
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|event| event.starts_with("retirement-marker:"))
-                .cloned()
-                .collect();
-            assert_eq!(
-                actual_markers, expected_markers,
-                "all retirement barriers must execute"
             );
             assert_eq!(db.query_opt_i64(
                 "SELECT COUNT(*) FROM events WHERE turn_id='t' AND event_type LIKE 'result:%' AND input_tokens=120", ()

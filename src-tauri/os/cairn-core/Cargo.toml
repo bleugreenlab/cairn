@@ -10,8 +10,6 @@ homepage = "https://cairn.computer"
 keywords = ["agent", "orchestration", "mcp"]
 
 [dependencies]
-num-bigint = "0.4"
-num-rational = "0.4"
 cairn-attention = { path = "../cairn-attention" }
 cairn-workflow = { path = "../cairn-workflow" }
 cairn-session = { path = "../cairn-session" }
@@ -71,10 +69,6 @@ chacha20poly1305 = "0.10"
 # `seal` adds libsodium's `crypto_box_seal_open`, the relay's sealed-v2 body.
 crypto_box = { version = "0.9", features = ["seal"] }
 sha2 = "0.10"
-p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
-# The sealing key id the relay echoes (`ingress::seal`).
-hex = "0.4"
 hostname = "0.4"
 whoami = "1"
 axum = { version = "0.8", features = ["ws"] }
@@ -94,7 +88,6 @@ cairn-tokenize = { path = "../cairn-tokenize" }
 # extraction and HTML to markdown, shared by web reads and the browser read.
 cairn-web = { path = "../cairn-web" }
 cairn-sandbox = { path = "../cairn-sandbox" }
-cairn-secret-store = { path = "../cairn-secret-store" }
 ignore = "0.4"
 globset = "0.4"
 # The line merge the ordered-set landing merge re-runs around merged lists.
@@ -166,13 +159,11 @@ keyring = { version = "3", features = ["async-secret-service", "crypto-rust", "a
 libc = "0.2"
 
 [dev-dependencies]
-# Test binaries install the fixed test identity. Examples compute the real one
-# from their checkout (`install_checkout_identity`): never cairn-build-id here,
-# since every test target takes a dev-dependency and it reruns on every edit.
+# Examples install the real identity; test binaries install the fixed test one.
+cairn-build-id = { path = "../cairn-build-id" }
 cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }
 cairn-procmem = { path = "../cairn-procmem", features = ["test-utils"] }
 cairn-common = { path = "../cairn-common", features = ["test-utils"] }
-cairn-secret-store = { path = "../cairn-secret-store", features = ["test-utils"] }
 cairn-config = { path = "../cairn-config", features = ["test-utils"] }
 cairn-vcs = { path = "../cairn-vcs", features = ["test-utils"] }
 cairn-platform = { path = "../cairn-platform", features = ["test-utils"] }
@@ -212,10 +203,6 @@ required-features = ["internal-api"]
 
 [[example]]
 name = "tenet_evidence_dry_run"
-required-features = ["internal-api"]
-
-[[example]]
-name = "tenet_retirement_replay"
 required-features = ["internal-api"]
 
 [[example]]

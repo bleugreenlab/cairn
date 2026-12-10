@@ -393,11 +393,7 @@ pub(super) fn no_start(reason: &cairn_common::executor_protocol::CellUnavailable
         | CellUnavailableReason::Checkout
         | CellUnavailableReason::Preparation
         | CellUnavailableReason::PreparationCommandNotFound { .. } => Substrate(Shape::Preparation),
-        // Nothing ran, and the environment the work was fenced to is gone:
-        // the same account as a slot retired before the work started.
-        CellUnavailableReason::SlotUnhealthy | CellUnavailableReason::ResidencySuperseded => {
-            Substrate(Shape::EnvironmentRetired)
-        }
+        CellUnavailableReason::SlotUnhealthy => Substrate(Shape::EnvironmentRetired),
         CellUnavailableReason::BuildVolumeAbsent { .. } => Substrate(Shape::BuildVolumeAbsent),
         CellUnavailableReason::BuildVolumeLost { .. } => Substrate(Shape::BuildVolumeLost),
         // The environment was ready and the command still could not be launched,
@@ -508,7 +504,6 @@ pub(super) fn transient_placement_refusal(
         | Reason::Held { .. }
         | Reason::ProvisioningTurn { .. }
         | Reason::CadenceTurn { .. }
-        | Reason::WaitingForRoom { .. }
         | Reason::PeerProtocol { .. } => true,
         Reason::Declined { reason, .. } => {
             use cairn_common::executor_protocol::DeclineReason;
@@ -540,7 +535,6 @@ pub(super) fn transient_placement_refusal(
         | Reason::GithubCredentialMissing { .. }
         | Reason::PreparationRefused { .. }
         | Reason::BuildPrerequisitesMissing { .. }
-        | Reason::FenceUnavailable { .. }
         | Reason::AbsenceExpired { .. } => false,
     }
 }

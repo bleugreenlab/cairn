@@ -777,7 +777,7 @@ async fn merged_missing_heads(
         for db in orch.db.all_dbs().await {
             let jobs = db.query_all(
                 "SELECT p.repo_path, j.status, i.status,
-                        COALESCE(i.merged_at, i.closed_at, i.done_at, i.updated_at),
+                        COALESCE(i.merged_at, i.closed_at, i.updated_at),
                         j.branch = p.default_branch,
                         EXISTS(SELECT 1 FROM runs r WHERE r.job_id = j.id AND r.status IN ('starting', 'live'))
                  FROM jobs j JOIN projects p ON p.id = j.project_id
@@ -800,7 +800,7 @@ async fn merged_missing_heads(
             let prs = db
                 .query_all(
                     "SELECT p.repo_path, m.status, m.github_state,
-                        i.status, COALESCE(i.merged_at, i.closed_at, i.done_at, i.updated_at),
+                        i.status, COALESCE(i.merged_at, i.closed_at, i.updated_at),
                         COALESCE(m.merged_at, m.closed_at, m.updated_at),
                         m.source_branch = p.default_branch
                  FROM merge_requests m JOIN projects p ON p.id = m.project_id
@@ -1348,12 +1348,7 @@ async fn announce(
                     let project_id = project_id.clone();
                     let name = name.clone();
                     Box::pin(async move {
-                        crate::threads::thread_id_by_home_conn(
-                            conn,
-                            &project_id,
-                            &cairn_uri::ThreadHome::top(name.as_str()),
-                        )
-                        .await
+                        crate::threads::thread_id_by_name_conn(conn, &project_id, &name).await
                     })
                 })
                 .await

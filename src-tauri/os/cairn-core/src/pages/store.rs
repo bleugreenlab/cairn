@@ -77,9 +77,9 @@ impl PageAddress {
         build_node_uri(&self.project, self.number, self.exec_seq, &self.node_id)
     }
 
-    pub(crate) fn thread_home(&self) -> Option<cairn_uri::ThreadHome> {
+    pub(crate) fn thread_name(&self) -> Option<&str> {
         match NodeAddress::new(self.number, self.exec_seq, &self.node_id) {
-            NodeAddress::Thread { home } => Some(home),
+            NodeAddress::Thread { name } => Some(name),
             NodeAddress::Node { .. } => None,
         }
     }
@@ -143,9 +143,9 @@ async fn resolve_owner_conn(
     conn: &cairn_db::storage::TrackedConnection,
     address: &PageAddress,
 ) -> DbResult<Result<PageOwner, String>> {
-    match address.thread_home() {
+    match address.thread_name() {
         Some(thread) => {
-            match crate::threads::thread_id_for_coordinate_conn(conn, &address.project, &thread)
+            match crate::threads::thread_id_for_coordinate_conn(conn, &address.project, thread)
                 .await
             {
                 Ok(thread_id) => Ok(Ok(PageOwner::Thread { thread_id })),
@@ -362,7 +362,7 @@ fn not_the_owner(address: &PageAddress) -> String {
 /// adopted it, so it declares no writes and no badge (which counts rows of
 /// that database).
 fn refuse_draft_thread_db(address: &PageAddress, page: &Value) -> Result<(), String> {
-    if address.thread_home().is_some() {
+    if address.thread_name().is_some() {
         return Ok(());
     }
     if !super::data::write_scopes(page).is_empty() {
@@ -463,116 +463,6 @@ async fn store_conn(
     }))
 }
 
-/// Every version of the page at `address`, newest first, as (artifact id,
-/// job id), when `writer` may delete it.
-async fn page_versions_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    address: &PageAddress,
-    writer: &PageWriter,
-) -> DbResult<Result<Vec<(String, String)>, String>> {
-    let owner = match resolve_owner_conn(conn, address).await? {
-        Ok(owner) => owner,
-        Err(message) => return Ok(Err(message)),
-    };
-    if !may_write_conn(conn, &owner, writer).await? {
-        return Ok(Err(not_the_owner(address)));
-    }
-    let (clause, scope) = owner.scope();
-    let mut rows = conn
-        .query(
-            &format!(
-                "SELECT a.id, a.job_id FROM artifacts a JOIN jobs j ON j.id = a.job_id
-                 WHERE {clause} AND a.artifact_type = '{PAGE_ARTIFACT_TYPE}' AND a.output_name = ?2
-                 ORDER BY a.version DESC, a.created_at DESC"
-            ),
-            params![scope, output_name(&address.name)],
-        )
-        .await?;
-    let mut versions = Vec::new();
-    while let Some(row) = rows.next().await? {
-        versions.push((row.text(0)?, row.text(1)?));
-    }
-    if versions.is_empty() {
-        return Ok(Err(format!(
-            "There is no page `{}` at {}",
-            address.name,
-            address.uri()
-        )));
-    }
-    Ok(Ok(versions))
-}
-
-/// Delete the page at `address`: every version and its call log, so nothing is
-/// left under the name and a later write starts again at version 1. Only the
-/// page's writer may delete it, by the same rule as a write. A dry run checks
-/// the same and removes nothing.
-pub async fn delete_page(
-    orch: &Orchestrator,
-    address: &PageAddress,
-    writer: &PageWriter,
-    dry_run: bool,
-) -> Result<String, String> {
-    validate_page_name(&address.name)?;
-    let db = orch.db.for_project(&address.project).await;
-    let uri = address.uri();
-    let (address_in, writer_in) = (address.clone(), writer.clone());
-    let versions = if dry_run {
-        db.read(move |conn| {
-            let (address, writer) = (address_in.clone(), writer_in.clone());
-            Box::pin(async move { page_versions_conn(conn, &address, &writer).await })
-        })
-        .await
-    } else {
-        db.write(move |conn| {
-            let (address, writer) = (address_in.clone(), writer_in.clone());
-            Box::pin(async move {
-                let versions = match page_versions_conn(conn, &address, &writer).await? {
-                    Ok(versions) => versions,
-                    Err(message) => return Ok(Err(message)),
-                };
-                let output = output_name(&address.name);
-                let jobs: std::collections::BTreeSet<&str> =
-                    versions.iter().map(|(_, job)| job.as_str()).collect();
-                for job_id in jobs {
-                    let _ = cairn_db::stored_status::executions::artifact_chain_removing(
-                        conn, job_id, &output,
-                    )
-                    .await?;
-                }
-                // Newest first: each version names the one before it as its
-                // parent, so a child always goes before the row it references.
-                for (id, _) in &versions {
-                    conn.execute("DELETE FROM artifacts WHERE id = ?1", params![id.as_str()])
-                        .await?;
-                }
-                Ok(Ok(versions))
-            })
-        })
-        .await
-    }
-    .map_err(|error| format!("Failed to delete page: {error}"))??;
-    let count = versions.len();
-    let noun = if count == 1 { "version" } else { "versions" };
-    if dry_run {
-        return Ok(format!(
-            "Would delete page {uri}: its {count} {noun} and its call log"
-        ));
-    }
-    if let Err(error) = super::log::delete(&orch.db.local, &uri).await {
-        log::warn!("page {uri} was deleted but its call log was not: {error}");
-    }
-    let mut announced = std::collections::HashSet::new();
-    for (id, job_id) in &versions {
-        if announced.insert(job_id.as_str()) {
-            orch.notifier.artifact_deleted(&db, job_id, id).await;
-        }
-    }
-    log::info!("Page deleted: uri={uri}, versions={count}");
-    Ok(format!(
-        "Deleted page {uri}: removed its {count} {noun} and its call log, and its tab closes."
-    ))
-}
-
 /// Write (`create`) or revise (`patch`) the page at `address`, appending a
 /// version. A dry run composes and validates against the stored page and
 /// writes nothing.
@@ -618,7 +508,7 @@ pub async fn write_page(
 
     // Thread pages have no producing node branch. A node draft is an artifact
     // version too, and uses the same logical-store provenance as other outputs.
-    let written_at_commit = if address.thread_home().is_none() {
+    let written_at_commit = if address.thread_name().is_none() {
         let (address_in, writer_in) = (address.clone(), writer.clone());
         let job_id = db
             .read(move |conn| {

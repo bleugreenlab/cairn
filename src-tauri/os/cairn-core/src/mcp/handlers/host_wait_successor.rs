@@ -264,7 +264,7 @@ pub(crate) async fn ensure_host_wait_successor_conn(
         let mut rows = conn
             .query(
                 "SELECT id FROM turns WHERE job_id = ?1 AND state IN ('pending', 'running') \
-                 ORDER BY created_at DESC, sequence DESC LIMIT 1",
+                 ORDER BY sequence DESC LIMIT 1",
                 params![job_id.as_str()],
             )
             .await?;
@@ -407,16 +407,6 @@ fn start_inline_host_wait_successor_locked(
     let _guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // A wait raised while a slow-path resume re-dispatches its verb names that
-    // answer's still-pending successor as its turn. A pending turn has never
-    // started, so no provider process serves it, whatever owner the wait
-    // captured from the warm process it yielded (one whose last turn was
-    // durably suspended still carries that turn's retired accounting). The
-    // resume drives the successor once the verb returns: the answer is the
-    // re-dispatched call's to take, and there is nothing to start or unwind.
-    if is_pending_host_wait_successor(db, predecessor_turn_id)? {
-        return Ok((None, Ok(())));
-    }
     let valid = owner.is_some_and(|owner| {
         owner.run_id() == run_id
             && owner.turn_id() == predecessor_turn_id
@@ -504,25 +494,6 @@ fn start_inline_host_wait_successor_locked(
             kind.label()
         )),
     ))
-}
-
-/// Whether `turn_id` is a host-wait successor that has not started: the turn a
-/// slow-path resume continues its job in.
-fn is_pending_host_wait_successor(db: &LocalDb, turn_id: &str) -> Result<bool, String> {
-    let start_reason = crate::storage::run_db_blocking(|| async {
-        db.query_opt(
-            "SELECT start_reason FROM turns WHERE id = ?1 AND state = 'pending'",
-            params![turn_id],
-            |row| row.text(0),
-        )
-        .await
-        .map_err(|error| error.to_string())
-    })?;
-    Ok(start_reason.is_some_and(|reason| {
-        [HostWaitKind::Permission, HostWaitKind::Question]
-            .iter()
-            .any(|kind| reason == kind.start_reason().to_string())
-    }))
 }
 
 /// The caller holds this job's launch authority. Only an unadmitted pending

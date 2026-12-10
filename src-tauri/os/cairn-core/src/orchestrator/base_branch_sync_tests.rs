@@ -43,21 +43,6 @@ fn at(seconds: i64) -> DateTime<Utc> {
 }
 
 fn test_orchestrator(db: LocalDb, git: Arc<dyn GitClient>) -> Orchestrator {
-    test_orchestrator_builder(db, git).build()
-}
-
-/// An orchestrator over real git and jj whose automatic computations run
-/// under the fixture budget.
-fn real_jj_orchestrator(db: LocalDb) -> Orchestrator {
-    test_orchestrator_builder(db, Arc::new(crate::services::RealGitClient))
-        .fixture_compute_budgets()
-        .build()
-}
-
-fn test_orchestrator_builder(
-    db: LocalDb,
-    git: Arc<dyn GitClient>,
-) -> crate::orchestrator::OrchestratorBuilder {
     let config_dir = tempfile::tempdir().unwrap().keep();
     let db_state = Arc::new(DbState::new(
         Arc::new(db),
@@ -71,6 +56,7 @@ fn test_orchestrator_builder(
         config_dir,
         crate::resource_support::testing::port(),
     )
+    .build()
 }
 
 async fn seed_project(db: &LocalDb, id: &str, repo_path: &str) {
@@ -604,7 +590,7 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
 
     let db = crate::storage::migrated_test_db("base-branch-parent-e2e.db").await;
     seed_project(&db, "proj-parent", &repo_path).await;
-    let orch = real_jj_orchestrator(db);
+    let orch = test_orchestrator(db, Arc::new(crate::services::RealGitClient));
     let db = orch.db.local.clone();
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
@@ -723,10 +709,12 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
 
     // A demand for the child carries it onto the advanced parent.
     use crate::orchestrator::base_advance::preparation::{prepare_branch, PreparationRequest};
-    let request = PreparationRequest::for_run("proj-parent", CHILD, Some("child".to_string()));
-    let prepared = prepare_branch(&orch, request)
-        .await
-        .unwrap_or_else(|refusal| panic!("the child's preparation was refused: {refusal}"));
+    let prepared = prepare_branch(
+        &orch,
+        PreparationRequest::for_run("proj-parent", CHILD, Some("child".to_string())),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("the child's preparation was refused: {refusal}"));
     assert!(prepared.advanced, "the child was carried onto the new tip");
     assert_eq!(prepared.base_commit, landed);
     let tip = crate::jj::bookmark_commit(&jj, &store, CHILD).unwrap();
@@ -774,7 +762,7 @@ impl PublishedParent {
 
         let db = crate::storage::migrated_test_db(db_name).await;
         seed_project(&db, "proj-parent", &repo_path).await;
-        let orch = real_jj_orchestrator(db);
+        let orch = test_orchestrator(db, Arc::new(crate::services::RealGitClient));
         let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
         crate::jj::ensure_project_store(&jj, &store, Path::new(&repo_path)).unwrap();
@@ -910,15 +898,17 @@ async fn a_prepared_replay_of_a_published_parent_is_published_over_its_old_tip()
     use crate::orchestrator::base_advance::preparation::{
         prepare_branch, PreparationPurpose, PreparationRequest,
     };
-    let request = PreparationRequest::new(
-        "proj-parent",
-        PARENT,
-        Some("parent".to_string()),
-        PreparationPurpose::OwnerCommit,
-    );
-    let prepared = prepare_branch(&f.orch, request)
-        .await
-        .unwrap_or_else(|refusal| panic!("the parent's preparation was refused: {refusal}"));
+    let prepared = prepare_branch(
+        &f.orch,
+        PreparationRequest::new(
+            "proj-parent",
+            PARENT,
+            Some("parent".to_string()),
+            PreparationPurpose::OwnerCommit,
+        ),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("the parent's preparation was refused: {refusal}"));
     assert!(prepared.advanced, "the parent was carried onto main");
     f.publish()
         .await
@@ -980,11 +970,12 @@ async fn a_carried_parent_is_published_while_an_open_child_pr_targets_it() {
             Some(expected_base.as_str()),
             "the default sync must install the outside advance before the carry: {sync:?}"
         );
-        let request =
-            PreparationRequest::for_check("proj-parent", PARENT, Some("parent".to_string()));
-        let prepared = prepare_branch(&f.orch, request)
-            .await
-            .unwrap_or_else(|refusal| panic!("the parent's preparation was refused: {refusal}"));
+        let prepared = prepare_branch(
+            &f.orch,
+            PreparationRequest::for_check("proj-parent", PARENT, Some("parent".to_string())),
+        )
+        .await
+        .unwrap_or_else(|refusal| panic!("the parent's preparation was refused: {refusal}"));
         assert_eq!(prepared.base_commit, expected_base);
         assert!(
             prepared.advanced,

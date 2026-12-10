@@ -21,6 +21,7 @@ pub fn runtime(orch: &Orchestrator) -> WorkflowRuntime {
         Arc::new(CoreWorkflowHost(orch.clone())),
         orch.db.local.clone(),
         orch.services.emitter.clone(),
+        orch.config_dir.clone(),
         orch.effect_tx.clone(),
         orch.effect_permits.clone(),
     )
@@ -86,18 +87,6 @@ impl WorkflowHost for CoreWorkflowHost {
     }
     fn claimed_launch_job_ids(&self) -> HashSet<String> {
         self.0.claimed_launch_job_ids()
-    }
-    fn project_default_branches(
-        &self,
-    ) -> Arc<dyn cairn_workflow::advancement::ProjectDefaultBranches> {
-        crate::execution::creation::project_default_branches(&self.0.config_dir)
-    }
-    fn project_library_roots(
-        &self,
-        db: &LocalDb,
-        project_id: &str,
-    ) -> Result<cairn_config::library::LibraryRoots, String> {
-        crate::config::library_roots::load_blocking(db, &self.0.config_dir, Some(project_id))
     }
     fn resolve_coordinate(&self, repository: &Path, branch: &str) -> Result<String, String> {
         // DAG reduction calls this synchronously while advancing a checkpoint
@@ -168,28 +157,6 @@ impl WorkflowHost for CoreWorkflowHost {
     }
     fn projection_changed(&self, execution_id: &str, outcome: &RecomputeOutcome) {
         publish_projection(&self.0, execution_id, outcome);
-    }
-    /// A sweep may have completed an execution whose report confirmation is
-    /// waiting to resolve its issue done, with or without a job edge. The drain
-    /// is one indexed read when nothing is recorded; the gate sweep's passes
-    /// catch every other path that completes an execution.
-    fn execution_swept(&self, execution_id: &str) {
-        let orch = self.0.clone();
-        let execution_id = execution_id.to_string();
-        self.0.spawn_detached(async move {
-            if let Err(error) =
-                crate::execution::report_resolution::drain(&orch, &execution_id).await
-            {
-                log::warn!("Resolving the report of execution {execution_id} done failed: {error}");
-            }
-        });
-    }
-    fn action_run_stopped(&self, action_run_id: &str) {
-        let orch = self.0.clone();
-        let action_run_id = action_run_id.to_string();
-        self.0.spawn_detached(async move {
-            crate::execution::actions::action_run_stopped(&orch, &action_run_id).await;
-        });
     }
     fn condition_evaluated(
         &self,
@@ -425,17 +392,17 @@ fn publish_projection(orch: &Orchestrator, execution_id: &str, outcome: &Recompu
     // CAIRN-2483 review-readiness hook: when a job of an issue stops working, the
     // whole child issue may have just gone quiescent. Evaluate review readiness for
     // each such issue — this is the edge that usually fires LAST for a planbuild
-    // child (the review agent completing). The evaluator is fully gated and
-    // deduped, so re-evaluation is a cheap idempotent no-op when nothing settled.
+    // child (the review agent completing), and it generalizes to any recipe shape
+    // (e.g. a build-only child settling after its builder terminalizes and the pr
+    // action completes). The evaluator is fully gated and deduped, so
+    // re-evaluation is a cheap idempotent no-op when nothing settled.
     //
-    // This hook is the covering edge for JOBS: the PR-open edge needs a PR, which
-    // a plan gate does not have, and the turn-end check cadence runs only for
-    // branches that ship one (CAIRN-3334), which a planner's does not. When
-    // `settles_for_review` omitted `Blocked`, a planbuild child's plan gate
-    // matched no edge at all and its coordinator was never told (CAIRN-3347).
-    // It does not cover action runs: a build child's `pr` action reaching its
-    // open-PR gate changes no job status, so that edge is the action run's own
-    // (`execution::actions::action_run_stopped`).
+    // This hook is the COVERING edge, and it has to be: every other edge covers
+    // strictly less. The PR-open edge needs a PR, which a plan gate does not have,
+    // and the turn-end check cadence runs only for branches that ship one
+    // (CAIRN-3334), which a planner's does not. When `settles_for_review` omitted `Blocked`, a planbuild
+    // child's plan gate matched no edge at all and its coordinator was never told
+    // (CAIRN-3347).
     let review_issue_ids: std::collections::HashSet<String> = changes
         .iter()
         .filter(|change| change.settles_for_review())

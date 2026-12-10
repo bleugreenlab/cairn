@@ -16,15 +16,11 @@ pub(crate) mod conflict_probe;
 mod context;
 pub mod create_pr;
 mod default_landing;
-pub mod forge_wait;
 mod human_approval;
 mod landing_record;
 mod merge;
 pub(crate) mod merge_metrics;
-mod opening;
 mod pin_bump;
-mod readiness;
-pub use opening::resolve_artifact_pr_context;
 pub mod refresh;
 pub mod resolution;
 mod store_merge;
@@ -47,7 +43,7 @@ pub use context::{
 pub use create_pr::prose_edit_seam;
 pub use create_pr::{
     complete_deferred_pr_sync, ensure_pr_artifact_writable, publish_pr_branch_for_job,
-    sync_create_pr_artifact_for_job, DeferredPrSync, DeferredPrSyncOutcome, GatedAct, PrGate,
+    sync_create_pr_artifact_for_job, DeferredPrSync, DeferredPrSyncOutcome, GatedAct,
     DEFERRED_PR_SYNC_PENDING,
 };
 pub use default_landing::reconcile_approved_merges;
@@ -64,7 +60,6 @@ pub use merge::{
     parse_merge_precondition, reconcile_after_merge, CheckoutReconciliation, MergePrecondition,
     MergeReply,
 };
-pub use readiness::{landing_readiness, LandingReadiness};
 pub use refresh::{
     close_pr_for_job, close_pr_with_assessment, refresh_pr_for_job, refresh_pr_for_job_live,
     render_live_pr_section,

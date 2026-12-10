@@ -89,10 +89,7 @@ pub async fn open_general_thread(orch: &Orchestrator, project: &str) -> Result<b
 
 /// `cairn://p/{project}/general`.
 pub fn general_thread_uri(project: &str) -> String {
-    cairn_uri::build_thread_uri(
-        &cairn_uri::canonical_project(project),
-        &cairn_uri::ThreadHome::top(GENERAL_THREAD_NAME),
-    )
+    cairn_uri::build_thread_uri(&cairn_uri::canonical_project(project), GENERAL_THREAD_NAME)
 }
 
 #[cfg(test)]

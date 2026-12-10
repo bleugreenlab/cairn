@@ -23,25 +23,6 @@ const HOME_PREFIX: &str = "cairn:~";
 /// The project-anchored shorthand, also resolved live by the host.
 const PROJECT_PREFIX: &str = "cairn:@";
 
-/// The suffix beneath the authenticated run's home. A query may address the
-/// home itself without introducing a path segment.
-pub fn home_relative_suffix(uri: &str) -> Option<&str> {
-    let suffix = uri.strip_prefix(HOME_PREFIX)?;
-    if let Some(path) = suffix.strip_prefix('/') {
-        Some(path)
-    } else if suffix.is_empty() || suffix.starts_with('?') {
-        Some(suffix)
-    } else {
-        None
-    }
-}
-
-/// The suffix beneath the run's project, including the accepted slashless form.
-pub fn project_relative_suffix(uri: &str) -> Option<&str> {
-    let suffix = uri.strip_prefix(PROJECT_PREFIX)?;
-    Some(suffix.strip_prefix('/').unwrap_or(suffix))
-}
-
 /// The segments of a canonical `cairn://` URI, with any `?query` discarded.
 ///
 /// The root yields an empty vector. A target that is not canonical — a `file:`
@@ -126,7 +107,11 @@ pub fn resolve_relative(base: &str, input: &str) -> Result<String, String> {
     }
     // The host resolves home shorthand against the authenticated run; a client
     // that expanded it textually would answer with a stale home.
-    if home_relative_suffix(input).is_some() || project_relative_suffix(input).is_some() {
+    if input == HOME_PREFIX
+        || input.starts_with("cairn:~/")
+        || input == PROJECT_PREFIX
+        || input.starts_with(PROJECT_PREFIX)
+    {
         return Ok(input.to_string());
     }
 

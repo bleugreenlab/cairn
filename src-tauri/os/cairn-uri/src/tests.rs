@@ -198,7 +198,7 @@ fn the_thread_coordinate_renders_as_a_thread_address() {
     // sub-resources hang off.
     assert_eq!(
         build_job_base_uri("cairn", 0, 0, "probe", Some("thread-ux")),
-        build_thread_task_uri("cairn", &ThreadHome::top("thread-ux"), "probe")
+        build_thread_task_uri("cairn", "thread-ux", "probe")
     );
     // An ordinary node coordinate is untouched.
     assert_eq!(
@@ -225,9 +225,7 @@ fn thread_coordinate_is_unspellable() {
     }
     assert_eq!(
         NodeAddress::new(0, 0, "thread-ux"),
-        NodeAddress::Thread {
-            home: ThreadHome::top("thread-ux")
-        }
+        NodeAddress::Thread { name: "thread-ux" }
     );
 }
 
@@ -417,7 +415,7 @@ fn parses_and_builds_the_home_feed() {
         parse_uri("cairn://p/cairn/design-review/feed"),
         Some(CairnResource::Thread {
             project: "cairn".into(),
-            home: ThreadHome::top("design-review"),
+            name: "design-review".into(),
             path: vec!["feed".to_string()],
         })
     );
@@ -1157,7 +1155,7 @@ fn parses_first_class_thread_resources() {
             resource,
             CairnResource::Thread {
                 project: "cairn".into(),
-                home: ThreadHome::top("design-review"),
+                name: "design-review".into(),
                 path: path.into_iter().map(str::to_string).collect(),
             }
         );
@@ -2147,7 +2145,7 @@ fn attachment_addresses_round_trip_at_every_scope() {
         CairnResource::ProjectAttachment {
             project: "cairn".into(),
             reference: AttachmentRef::Scoped {
-                scope: AttachmentScopeRef::Thread(ThreadHome::top("roadmap-2")),
+                scope: AttachmentScopeRef::Thread("roadmap-2".into()),
                 ordinal: 1,
             },
         }
@@ -2285,7 +2283,6 @@ fn project_parser_literals_are_reserved_thread_names() {
         "images",
         "issues",
         "messages",
-        "metrics",
         "publish",
         "recipes",
         "references",
@@ -2304,55 +2301,6 @@ fn project_parser_literals_are_reserved_thread_names() {
             "project parser literal must be reserved for thread names: {literal}"
         );
     }
-}
-
-#[test]
-fn metrics_addresses_parse_at_project_thread_and_node_level() {
-    let uri = "cairn://p/cairn/metrics/execution.queue-wait-p95";
-    let metric = parse_uri(uri).unwrap();
-    assert_eq!(
-        metric,
-        CairnResource::ProjectMetric {
-            project: "cairn".into(),
-            name: "execution.queue-wait-p95".into(),
-        }
-    );
-    assert_eq!(metric.to_uri(), uri);
-    assert_eq!(
-        parse_uri("cairn://p/cairn/metrics").unwrap().kind(),
-        ResourceKind::ProjectMetrics
-    );
-
-    for uri in [
-        "cairn://p/cairn/harness/metrics",
-        "cairn://p/cairn/harness/task/x/metrics",
-    ] {
-        let thread = crate::delegate_thread_descendant(parse_uri(uri).unwrap()).unwrap();
-        assert_eq!(
-            thread,
-            CairnResource::ThreadMetrics {
-                project: "cairn".into(),
-                home: crate::types::ThreadHome::top("harness"),
-            },
-            "{uri}"
-        );
-    }
-
-    let node = CairnResource::NodeMetrics {
-        project: "cairn".into(),
-        number: 1,
-        exec_seq: 1,
-        node_id: "builder".into(),
-    };
-    for uri in [
-        "cairn://p/cairn/1/1/builder/metrics",
-        "cairn://p/cairn/1/1/builder/task/t/metrics",
-    ] {
-        assert_eq!(parse_uri(uri).unwrap(), node, "{uri}");
-    }
-    assert_eq!(node.to_uri(), "cairn://p/cairn/1/1/builder/metrics");
-
-    assert!(crate::thread_name::validate_thread_name("metrics").is_err());
 }
 
 #[test]
@@ -2672,45 +2620,4 @@ fn reporter_uris_name_the_machine_notice_senders() {
     ] {
         assert_eq!(parse_uri(uri), None, "{uri}");
     }
-}
-
-#[test]
-fn transcript_event_addresses_round_trip_across_job_homes() {
-    for home in [
-        "cairn://p/cairn/42/1/builder",
-        "cairn://p/cairn/42/1/builder/task/check",
-        "cairn://p/cairn/research",
-        "cairn://p/cairn/research/task/check",
-        "cairn://p/cairn/research/task/check/task/nested",
-    ] {
-        assert!(build_transcript_event_uri(home, 0, 14).is_none());
-        assert!(build_transcript_event_uri(home, 2, -1).is_none());
-        let zero_event = build_transcript_event_uri(home, 1, 0).unwrap();
-        assert!(parse_transcript_event_uri(&zero_event).is_some());
-        let uri = build_transcript_event_uri(home, 2, 14).unwrap();
-        let event = parse_transcript_event_uri(&uri).unwrap();
-        assert_eq!(event.to_uri(), uri);
-        assert!(matches!(
-            event,
-            CairnResource::NodeChatEvent {
-                run_seq: 2,
-                event_seq: 14,
-                ..
-            } | CairnResource::TaskChatEvent {
-                run_seq: 2,
-                event_seq: 14,
-                ..
-            }
-        ));
-        for foreign in [
-            uri.replace("/cairn/", "/other/"),
-            uri.replace("/chat/2/", "/chat/3/"),
-            uri.replace("/chat/", "/task/foreign/chat/"),
-        ] {
-            assert_ne!(parse_transcript_event_uri(&foreign), Some(event.clone()));
-        }
-    }
-    assert!(build_transcript_event_uri("cairn://p/cairn", 1, 14).is_none());
-    assert!(parse_transcript_event_uri("cairn://p/cairn/research/chat").is_none());
-    assert!(parse_transcript_event_uri("cairn://p/cairn/research/chat/turn/14").is_none());
 }

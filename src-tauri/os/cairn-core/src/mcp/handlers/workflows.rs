@@ -11,7 +11,7 @@ use crate::execution::delegation::{spawn_workflow_packets, SpawnWorkflowPacketsI
 use crate::execution::jobs::CallBranchPolicy;
 use crate::mcp::handlers::comments_artifacts::validate_against_schema;
 use crate::mcp::handlers::run::{claim_batch_tool_use_id, RunItem};
-use crate::mcp::handlers::skills_resources::{current_run_source, project_source_by_key};
+use crate::mcp::handlers::skills_resources::{current_run_project, project_path_by_key};
 use crate::mcp::handlers::tool_use_correlation::Claim;
 use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
@@ -44,18 +44,17 @@ pub(crate) async fn invoke_workflow(
     workflow_id: String,
     item: &RunItem,
 ) -> String {
-    let source = match project.as_deref() {
-        Some(key) => match project_source_by_key(orch, key).await {
-            Ok(source) => Some(source),
+    let project_path = match project.as_deref() {
+        Some(key) => match project_path_by_key(orch, key).await {
+            Ok(path) => Some(path),
             Err(e) => return format!("Project `{key}` not found: {e}"),
         },
-        None => match current_run_source(orch, request).await {
-            Ok(source) => source,
-            Err(e) => return format!("Could not resolve this project's config source: {e}"),
-        },
+        None => current_run_project(orch, request)
+            .await
+            .and_then(|(_, path)| path),
     };
 
-    let roots = crate::config::library_roots::roots(&orch.config_dir, source.as_ref());
+    let roots = cairn_config::library::LibraryRoots::at(&orch.config_dir, project_path.as_deref());
     let workflow = match get_workflow(&roots, &workflow_id) {
         Ok(Some(workflow)) => workflow,
         Ok(None) => return format!("Workflow not found: {workflow_id}"),
@@ -108,12 +107,12 @@ pub(crate) async fn invoke_workflow(
 /// The provider `run` call this workflow invocation came from, which the
 /// completion resume binds the workflow's synthetic `tool_result` to.
 ///
-/// A carried provider tool-use id is taken as given: the Cairn-native tool loop
-/// (`backends::http_loop`) sets its own, and the MCP shim carries the provider's
-/// from `tools/call` `_meta` (`claudecode/toolUseId` or Codex's `callId`).
-/// Without one the id is correlated from the current turn's transcript, exactly
-/// as a suspending run batch, a `waitFor`, and a blocking task/question append
-/// do.
+/// The MCP `tools/call` transport carries no provider tool-use id, so
+/// `cairn-cmd` sends `tool_use_id: None` for every tool; only the Cairn-native
+/// tool loop (`backends::http_loop`), which dispatches tools itself, populates
+/// it. For every MCP-hosted agent the id therefore has to be correlated from the
+/// current turn's transcript, exactly as a suspending run batch, a `waitFor`,
+/// and a blocking task/question append do.
 ///
 /// `None` is a real answer, not a failure to paper over. Inventing an id is
 /// strictly worse than having none: the resume writes an answer addressed to a

@@ -85,7 +85,6 @@ mod cli_parse_tests {
                     suites,
                     branch,
                     retry,
-                    full,
                     os,
                     executor,
                 },
@@ -96,7 +95,6 @@ mod cli_parse_tests {
         assert_eq!(suites, ["rust-tests"]);
         assert_eq!(branch, None);
         assert!(!retry);
-        assert!(!full);
         assert_eq!(os, None);
         assert_eq!(executor, None);
 
@@ -408,11 +406,6 @@ enum CheckCommand {
         /// Force a fresh execution even when an exact reusable verdict exists.
         #[arg(long)]
         retry: bool,
-        /// Run the whole suite. Without it, a branch revision runs the change's
-        /// related selection (what its review lane runs), and a revision its
-        /// integration target already contains runs the whole suite.
-        #[arg(long)]
-        full: bool,
         /// Run the lane on a machine of this platform. The suite must count this
         /// platform's verdict (`verdictPlatforms`), or the request is refused.
         /// Without this flag or `--executor`, a shell inside a batch pinned to a
@@ -481,7 +474,6 @@ async fn async_main() -> Result<()> {
                     suites,
                     branch,
                     retry,
-                    full,
                     os,
                     executor,
                 },
@@ -490,7 +482,6 @@ async fn async_main() -> Result<()> {
                 suites.clone(),
                 branch.clone(),
                 *retry,
-                *full,
                 os.clone(),
                 executor.clone(),
             )

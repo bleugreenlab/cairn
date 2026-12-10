@@ -222,10 +222,6 @@ impl crate::embeddings::resources::ResourceSource for Orchestrator {
         self.db.all_dbs().await
     }
 
-    fn issue_sender(&self) -> Option<crate::embeddings::worker::EmbedSender> {
-        self.embed_tx.lock().ok()?.clone()
-    }
-
     fn skills(&self) -> Vec<crate::embeddings::resources::ResourceTarget> {
         crate::config::skills::list_skills(&LibraryRoots::workspace(&self.config_dir))
             .unwrap_or_default()
@@ -315,20 +311,7 @@ impl Orchestrator {
             || self.account_manager.get_jwt().ok().flatten().is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) fn start_test_embed_worker(&self, embedder: Arc<dyn Embed>) {
-        let (tx, rx) = crate::embeddings::worker::EmbedSender::channel();
-        *self.embed_tx.lock().unwrap() = Some(tx);
-        crate::embeddings::spawn_embed_worker(
-            rx,
-            embedder,
-            self.db.clone(),
-            None,
-            self.services.emitter.clone(),
-        );
-    }
-
-    /// Embed `issue`'s sanitized title and full description for recall, as the agent `write` path does
+    /// Embed `issue`'s description for recall, as the agent `write` path does
     /// when it creates or patches one. `db` is the database that owns it.
     pub async fn enqueue_issue_embed(
         &self,
@@ -345,10 +328,7 @@ impl Orchestrator {
         match key {
             Ok(Some(key)) => self.enqueue_resource_embed(
                 &cairn_uri::build_issue_uri(&key, issue.number),
-                crate::embeddings::resources::issue_embed_text(
-                    &issue.title,
-                    Some(&issue.description),
-                ),
+                crate::embeddings::resources::issue_embed_text(Some(&issue.description)),
             ),
             Ok(None) => {}
             Err(error) => log::warn!(
@@ -372,25 +352,6 @@ impl Orchestrator {
             |health| self.embedding_unavailable_reason(&selection.value, health.configured),
         )
         .await
-    }
-
-    /// Pause or resume the history backfill (the turn sweep's backward walk
-    /// and deferred retry, and the resource sweep) without touching the
-    /// model or its vectors, and answer with the status as it now stands.
-    /// The one control `cairn://models/embeddings` and Settings both use.
-    pub async fn set_embedding_backfill_paused(
-        &self,
-        paused: bool,
-    ) -> Result<crate::embeddings::status::EmbeddingStatus, String> {
-        self.space_keeper()
-            .set_backfill_paused(paused)
-            .await
-            .map_err(|error| format!("recording the backfill pause failed: {error}"))?;
-        log::info!(
-            "embeddings: history backfill {} by the operator",
-            if paused { "paused" } else { "resumed" }
-        );
-        Ok(self.embedding_status().await)
     }
 
     /// Why `selection` cannot be embedded with: the gateway's missing token,
@@ -520,14 +481,7 @@ impl Orchestrator {
         let orch = self.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = CancelOnDrop(cancel.clone());
-        // Someone is waiting on a direct embed, so the workspace's background
-        // embedding holds back until it settles, whichever model it names.
-        let slot = self
-            .embed_gate
-            .admit(crate::embeddings::Lane::Interactive)
-            .await;
         tokio::task::spawn_blocking(move || {
-            let _slot = slot;
             orch.embed_cancellable(&scope, &model, &request, &requirements, Some(&cancel))
                 .map(|(embeddings, admitted)| {
                     let retention = admitted
@@ -1268,18 +1222,13 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn without_a_device_token_embedding_is_off_not_failing() {
-        use crate::embeddings::{Corpus, EmbedFailure, Lane};
+        use crate::embeddings::{Corpus, EmbedFailure};
         let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let embedder = orch.embedder();
         assert!(!embedder.ready());
         assert_eq!(
             embedder
-                .embed(
-                    Lane::Interactive,
-                    Corpus::Resources,
-                    Purpose::Document,
-                    vec!["x".into()]
-                )
+                .embed(Corpus::Resources, Purpose::Document, vec!["x".into()])
                 .await,
             Err(EmbedFailure::Unconfigured)
         );

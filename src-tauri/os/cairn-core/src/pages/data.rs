@@ -159,7 +159,7 @@ pub(crate) enum DeclaredService {
     /// `cairn://p/<project>/<thread>/services/<name>`.
     Thread {
         project: String,
-        home: cairn_uri::ThreadHome,
+        thread: String,
         service: String,
     },
 }
@@ -183,12 +183,12 @@ impl DeclaredService {
         match cairn_uri::delegate_thread_descendant(resource).map_err(|_| refusal())? {
             cairn_uri::CairnResource::ThreadService {
                 project,
-                home,
+                name,
                 service,
             } if crate::project_services::declaration::is_valid_service_id(&service) => {
                 Ok(Self::Thread {
                     project,
-                    home,
+                    thread: name,
                     service,
                 })
             }
@@ -203,9 +203,9 @@ impl DeclaredService {
             Self::Project(id) => id.clone(),
             Self::Thread {
                 project,
-                home,
+                thread,
                 service,
-            } => cairn_uri::build_thread_service_uri(project, home, service),
+            } => cairn_uri::build_thread_service_uri(project, thread, service),
         }
     }
 }

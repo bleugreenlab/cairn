@@ -217,20 +217,3 @@ fn mixed_author_lines_run_as_separate_turns() {
 fn interrupt_context_mixed_siblings() {
     pass(cases::interrupt_context_mixed_siblings());
 }
-
-#[test]
-fn replacement_exclusion() {
-    pass(cases::replacement_exclusion(&env(), false));
-}
-
-#[test]
-fn negative_replacement_exclusion_checkpoint_omitted() {
-    let result = cases::replacement_exclusion(&env(), true);
-    assert!(
-        result.as_ref().is_err_and(|failure| failure
-            .detail
-            .contains("replacement input exclusion failed")),
-        "negative must reach the outbound exclusion oracle, not fail during setup: {result:?}"
-    );
-    red("replacement_exclusion", result);
-}

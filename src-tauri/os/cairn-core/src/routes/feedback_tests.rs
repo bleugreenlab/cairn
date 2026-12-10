@@ -114,38 +114,3 @@ fn a_citation_carries_its_revision() {
     );
     assert_eq!(citation_revision("devops (native)"), None);
 }
-
-/// A route's options, sinks and deliveries name a child thread by its own
-/// address (`cairn://p/P/parent/child`, what `chartered_options` builds from
-/// the child's home), and each counts as a thread, as its parent does.
-#[test]
-fn a_child_threads_address_is_a_thread_to_route_to() {
-    const PARENT: &str = "cairn://p/cairn/execution";
-    const CHILD: &str = "cairn://p/cairn/execution/latency";
-    for thread in [PARENT, CHILD] {
-        assert!(names_thread(thread), "{thread}");
-        assert!(
-            crate::routes::decision::is_message_target(thread),
-            "{thread}"
-        );
-        assert!(
-            routing_question(&json!({"options": [{"address": thread}]})),
-            "{thread}"
-        );
-    }
-    for beneath in [
-        "cairn://p/cairn/execution/latency/task/probe",
-        "cairn://p/cairn/execution/chat",
-    ] {
-        assert!(!names_thread(beneath), "{beneath}");
-        assert!(
-            !crate::routes::decision::is_message_target(beneath),
-            "{beneath}"
-        );
-    }
-    let fired = [
-        post_firing("[]", "fired", None, CHILD),
-        post_firing("[]", "fired", None, PARENT),
-    ];
-    assert_eq!(delivered_threads(&fired), vec![CHILD, PARENT]);
-}

@@ -148,30 +148,6 @@ pub fn family(model_id: &str) -> Option<Family> {
         ));
     }
 
-    // Nemotron-3-Embed: the 8B gives "a dense embedding vector of dimension
-    // 4096", the 1B "a 2048-dimensional embedding vector"; both cards say "Add
-    // the `query: ` prefix for queries and the `passage: ` prefix for
-    // documents", and on the OpenAI-compatible endpoint "manually prefix them
-    // with query: or passage:". Their only shorter width is slicing the vector
-    // and re-normalizing it, which is truncation (tenet 1163), so each is
-    // offered at its native width alone. Nemotron-3.5 is a different family
-    // and is not claimed.
-    // https://huggingface.co/nvidia/Nemotron-3-Embed-8B-BF16
-    // https://huggingface.co/nvidia/Nemotron-3-Embed-1B-BF16
-    let nemotron = |native| {
-        family_of(
-            Some(native),
-            EmbeddingWidths::NativeOnly,
-            prefix("passage: ", "query: "),
-        )
-    };
-    if starts("nemotron-3-embed-8b") {
-        return Some(nemotron(4096));
-    }
-    if starts("nemotron-3-embed-1b") {
-        return Some(nemotron(2048));
-    }
-
     // EmbeddingGemma: 768, "with smaller options available (512, 256, or 128)
     // via Matryoshka"; retrieval prompts `task: search result | query: ` and
     // `title: none | text: `.

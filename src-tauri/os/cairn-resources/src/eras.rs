@@ -95,39 +95,15 @@ fn one_line(summary: &str) -> String {
     format!("{truncated}\u{2026}")
 }
 
-/// The label an era folded before a later message replacement carries. Such an
-/// era is audit history: its summary may describe replaced turns and its turn
-/// range counts the pre-replacement transcript. Seeds never reuse it past the
-/// replaced turn; this read shows it unchanged rather than hiding it.
-const SUPERSEDED_ERA_LABEL: &str =
-    "audit: folded before a message replacement; may describe replaced turns, and its range counts the transcript as it was then";
-
-/// Whether `era` was folded from an older active-history revision than the
-/// job's current one.
-fn predates_replacement(era: &ThreadEra, current_revision: i64) -> bool {
-    era.history_revision < current_revision
-}
-
-fn render_era_line(era: &ThreadEra, member_uri: &str, chat_uri: &str, superseded: bool) -> String {
-    let label = if superseded {
-        format!(" \u{b7} _{SUPERSEDED_ERA_LABEL}_")
-    } else {
-        String::new()
-    };
+fn render_era_line(era: &ThreadEra, member_uri: &str, chat_uri: &str) -> String {
     format!(
-        "- [era {}]({}) \u{b7} {}{label} \u{b7} {} \u{2014} {}\n",
+        "- [era {}]({}) \u{b7} {} \u{b7} {} \u{2014} {}\n",
         era.seq,
         member_uri,
         turn_range(era),
         one_line(&era.summary),
         range_uri(chat_uri, era)
     )
-}
-
-async fn current_revision(db: &LocalDb, job_id: &str) -> Result<i64, String> {
-    cairn_db::storage::message_replacements::installed_revision(db, job_id)
-        .await
-        .map_err(|error| format!("Error reading history revision: {error}"))
 }
 
 fn render_child_line(child: &EraChild) -> String {
@@ -165,7 +141,7 @@ pub(crate) async fn render_node_eras(
     job_id: &str,
     limit: Option<usize>,
     offset: i64,
-) -> Result<String, String> {
+) -> String {
     match render_node_eras_page(db, node_id, collection_uri, chat_uri, job_id, limit, offset).await
     {
         Ok(page) => {
@@ -178,9 +154,9 @@ pub(crate) async fn render_node_eras(
                     "\n_Continue: {collection_uri}?offset={next_offset}&limit={limit}_\n"
                 ));
             }
-            Ok(out)
+            out
         }
-        Err(error) => Err(error),
+        Err(error) => error,
     }
 }
 
@@ -201,7 +177,6 @@ async fn render_node_eras_page(
     let list = eras::list_eras(db, job_id, sql_limit(limit), offset)
         .await
         .map_err(|error| format!("Error listing eras: {error}"))?;
-    let revision = current_revision(db, job_id).await?;
 
     let mut out = format!("# Eras \u{2014} {node_id}\n\n{total} era(s)\n\n");
     let prelude_lines = out.lines().count();
@@ -214,12 +189,7 @@ async fn render_node_eras_page(
     }
     for era in &list {
         let member_uri = format!("{collection_uri}/{}", era.seq);
-        out.push_str(&render_era_line(
-            era,
-            &member_uri,
-            chat_uri,
-            predates_replacement(era, revision),
-        ));
+        out.push_str(&render_era_line(era, &member_uri, chat_uri));
     }
     Ok(RecordPage {
         body: out,
@@ -243,15 +213,15 @@ pub(crate) async fn render_node_era(
     chat_uri: &str,
     job_id: &str,
     era_seq: i32,
-) -> Result<String, String> {
+) -> String {
     let era = match eras::get_era(db, job_id, era_seq).await {
         Ok(Some(era)) => era,
-        Ok(None) => return Err(format!("Era not found at {node_id}/eras/{era_seq}")),
-        Err(error) => return Err(format!("Error loading era: {error}")),
+        Ok(None) => return format!("Era not found at {node_id}/eras/{era_seq}"),
+        Err(error) => return format!("Error loading era: {error}"),
     };
     let children = match eras::era_children(db, job_id, era_seq).await {
         Ok(children) => children,
-        Err(error) => return Err(format!("Error loading era children: {error}")),
+        Err(error) => return format!("Error loading era children: {error}"),
     };
 
     let mut out = format!(
@@ -259,9 +229,6 @@ pub(crate) async fn render_node_era(
         era.seq,
         turn_range(&era)
     );
-    if predates_replacement(&era, current_revision(db, job_id).await?) {
-        out.push_str(&format!("_{SUPERSEDED_ERA_LABEL}._\n\n"));
-    }
     out.push_str(era.summary.trim());
     out.push_str("\n\n");
     if !children.is_empty() {
@@ -276,7 +243,7 @@ pub(crate) async fn render_node_era(
     if let Some(model) = &era.summary_model {
         out.push_str(&format!("- summarized by: {model}\n"));
     }
-    Ok(out)
+    out
 }
 
 pub(crate) async fn read_node_eras_collection(
@@ -287,16 +254,16 @@ pub(crate) async fn read_node_eras_collection(
     node_id: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> Result<String, String> {
+) -> String {
     let (limit, offset) = match parse_query(params, limits) {
         Ok(pair) => pair,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let db = orch.db.for_project(project).await;
     let (job_id, chat_uri) = match resolve_eras_owner(&db, project, number, exec_seq, node_id).await
     {
         Ok(owner) => owner,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let collection_uri = build_node_eras_uri(project, number, exec_seq, node_id);
     render_node_eras(
@@ -361,7 +328,7 @@ pub(crate) async fn read_node_era(
     exec_seq: i32,
     node_id: &str,
     era_seq: i32,
-) -> Result<String, String> {
+) -> String {
     let db = orch.db.for_project(project).await;
     let job_id = match cairn_core::internal::resource_support::node_owner::resolve_node_or_task_job_id_for_read(
         &db, project, number, exec_seq, node_id, None,
@@ -369,11 +336,11 @@ pub(crate) async fn read_node_era(
     .await
     {
         Ok(job_id) => job_id,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let chat_uri = match resolve_chat_uri(&db, node_id, &job_id).await {
         Ok(chat_uri) => chat_uri,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     let member_uri = build_node_era_uri(project, number, exec_seq, node_id, era_seq);
     render_node_era(&db, node_id, &member_uri, &chat_uri, &job_id, era_seq).await
@@ -388,35 +355,6 @@ mod tests {
             key: key.to_string(),
             value: value.to_string(),
         }
-    }
-
-    /// An era folded before the job's current replacement revision says it is
-    /// audit history; a current one renders exactly as before.
-    #[test]
-    fn an_era_older_than_a_replacement_is_labelled_audit() {
-        let era = ThreadEra {
-            seq: 2,
-            start_block: 4,
-            end_block: 9,
-            started_at: 1,
-            ended_at: 2,
-            summary: "Folded span".into(),
-            summary_status: "fallback".into(),
-            summary_model: None,
-            minted_generation: 1,
-            created_at: 3,
-            summarized_at: None,
-            history_revision: 0,
-        };
-        assert!(predates_replacement(&era, 1));
-        assert!(!predates_replacement(&era, 0));
-        let labelled = render_era_line(&era, "m", "c", true);
-        assert!(labelled.contains(SUPERSEDED_ERA_LABEL), "{labelled}");
-        assert!(labelled.contains("Folded span"), "{labelled}");
-        assert_eq!(
-            render_era_line(&era, "m", "c", false),
-            "- [era 2](m) \u{b7} turns 5\u{2013}10 \u{b7} Folded span \u{2014} c?offset=4&limit=6\n"
-        );
     }
 
     #[test]

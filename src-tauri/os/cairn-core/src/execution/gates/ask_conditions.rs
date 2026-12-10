@@ -56,9 +56,6 @@ pub(crate) struct AssessedUntil {
     pub(crate) predicates: Vec<String>,
     pub(crate) rendered: String,
     pub(crate) standing: UntilStanding,
-    /// Clauses filed other than as written (a `merged` clause on a
-    /// report-ending issue reads `done`), for the writer's reply.
-    pub(crate) adjustments: Vec<cairn_common::adjustment::Adjustment>,
 }
 
 impl AssessedUntil {
@@ -86,11 +83,10 @@ pub(crate) async fn assess_until(
     until: Option<&Value>,
     key: &str,
 ) -> Result<Option<AssessedUntil>, String> {
-    let mut clauses = parse_after(until, key)?;
+    let clauses = parse_after(until, key)?;
     if clauses.is_empty() {
         return Ok(None);
     }
-    let adjustments = super::authoring::adjust_report_resolutions(orch, &mut clauses, key).await;
     let predicates = canonical_predicates(&clauses, key)?;
     let clauses: Vec<TriggerClause> = predicates
         .iter()
@@ -126,7 +122,6 @@ pub(crate) async fn assess_until(
         rendered: render_until(&vocabulary, &clauses),
         predicates,
         standing,
-        adjustments,
     }))
 }
 
@@ -300,11 +295,10 @@ pub async fn defer(
             ))
         }
     }
-    let adjustments = assessed.adjustments.clone();
     if dry_run {
-        return Ok(cairn_common::adjustment::with_summary(
-            format!("Would defer {} until {rendered}", approval.artifact_uri),
-            &adjustments,
+        return Ok(format!(
+            "Would defer {} until {rendered}",
+            approval.artifact_uri
         ));
     }
 
@@ -363,13 +357,10 @@ pub async fn defer(
     announce(orch, &approval.job_id, project_id.as_deref(), "insert");
     // A clock deferral moves the sweep's next due instant.
     super::sweep::notify_gate_evidence_changed();
-    Ok(cairn_common::adjustment::with_summary(
-        format!(
-            "Deferred {} until {rendered}; the approver is woken once when that comes true or \
-             can no longer come true",
-            approval.artifact_uri
-        ),
-        &adjustments,
+    Ok(format!(
+        "Deferred {} until {rendered}; the approver is woken once when that comes true or can no \
+         longer come true",
+        approval.artifact_uri
     ))
 }
 
@@ -1055,132 +1046,6 @@ mod tests {
         );
     }
 
-    /// Give issue `number` a canonical execution running a report-ending
-    /// recipe: one agent whose terminal artifact is a gated report, no `pr`.
-    async fn runs_report(env: &Env, number: i32) {
-        use crate::models::{
-            ExecutionSnapshot, RecipeFile, RecipeSnapshot, TriggerContext, TriggerType,
-        };
-        let recipe = RecipeFile::from_yaml(crate::execution::report_resolution::REPORT_RECIPE_YAML)
-            .unwrap()
-            .into_recipe(None, Some("p".to_string()));
-        let snapshot = ExecutionSnapshot::new(
-            RecipeSnapshot {
-                id: recipe.id.clone(),
-                name: recipe.name.clone(),
-                description: recipe.description.clone(),
-                trigger: recipe.trigger.clone(),
-                nodes: recipe.nodes.clone(),
-                edges: recipe.edges.clone(),
-            },
-            Default::default(),
-            Default::default(),
-            TriggerContext {
-                issue_id: Some(format!("i{number}")),
-                project_id: "p".to_string(),
-                trigger_type: TriggerType::Manual,
-                event_payload: None,
-                initiated_via: None,
-            },
-        );
-        env.db
-            .execute(
-                "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot, lifecycle)
-                   VALUES(?1, 'report', ?2, 'p', 'running', 1, 1, ?3, 'canonical')",
-                (
-                    format!("report-{number}"),
-                    format!("i{number}"),
-                    snapshot.to_json().unwrap(),
-                ),
-            )
-            .await
-            .unwrap();
-    }
-
-    async fn fired_reasons(env: &Env) -> Vec<Option<String>> {
-        env.db
-            .query_all(
-                "SELECT fired_reason FROM ask_conditions ORDER BY fired_at IS NULL, created_at, id",
-                (),
-                |row| row.opt_text(0),
-            )
-            .await
-            .unwrap()
-    }
-
-    /// Agents name `merged` out of habit; on an issue whose recipe ends in a
-    /// report that could only ever foreclose, so it is filed as `done` and the
-    /// reply says so. The deferral then fires when the report resolves it.
-    #[tokio::test]
-    async fn a_merged_deferral_on_a_report_ending_issue_is_filed_as_done() {
-        let env = env("ask-conditions-report-done.db").await;
-        runs_report(&env, 1).await;
-        pending_plan(&env, "i2", 2).await;
-        let reply = defer_on(&env, "i2", merged(1)).await.unwrap();
-        assert!(
-            reply
-                .contains("Adjusted: `payload.defer.until[0].resolution` `merged` \u{2192} `done`"),
-            "{reply}"
-        );
-        let stored = env
-            .db
-            .query_all("SELECT until_json FROM ask_conditions", (), |row| {
-                row.text(0)
-            })
-            .await
-            .unwrap();
-        assert!(stored[0].contains(r#""resolution":"done""#), "{stored:?}");
-
-        resolve_issue(&env, 1, "done").await;
-        let fired = sweep_at(&env.orch, now()).await.unwrap();
-        assert_eq!(fired.asks.fired.len(), 1, "{fired:?}");
-        assert_eq!(fired.asks.fired[0].1, "satisfied");
-    }
-
-    /// `done` is a resolution: an omitted `resolution` and an explicit `done`
-    /// are both satisfied by it, while `merged` on an issue that could have
-    /// merged but resolved done is foreclosed, saying no code landed.
-    #[tokio::test]
-    async fn a_done_resolution_satisfies_done_and_omitted_and_forecloses_merged() {
-        for (case, until, kind) in [
-            (
-                "omitted",
-                json!([{"fact": "issue_resolution", "issue": "cairn://p/prj/1"}]),
-                "satisfied",
-            ),
-            (
-                "done",
-                json!([{"fact": "issue_resolution", "issue": "cairn://p/prj/1", "resolution": "done"}]),
-                "satisfied",
-            ),
-            ("merged", merged(1), "foreclosed"),
-        ] {
-            let env = env(&format!("ask-conditions-done-{case}.db")).await;
-            pending_plan(&env, "i2", 2).await;
-            let reply = defer_on(&env, "i2", until).await.unwrap();
-            assert!(!reply.contains("Adjusted:"), "{case}: {reply}");
-            resolve_issue(&env, 1, "done").await;
-            sweep_at(&env.orch, now()).await.unwrap();
-            assert_eq!(
-                fired_kinds(&env).await,
-                vec![Some(kind.to_string())],
-                "{case}"
-            );
-            assert_eq!(
-                wake_messages(&env).await.len(),
-                1,
-                "{case}: wakes its owner"
-            );
-            if kind == "foreclosed" {
-                let reason = fired_reasons(&env).await.remove(0).unwrap_or_default();
-                assert!(
-                    reason.contains("resolved done with no code landed"),
-                    "{reason}"
-                );
-            }
-        }
-    }
-
     async fn review(env: &Env) -> Option<crate::execution::approvals::ReviewState> {
         env.db
             .read(|conn| {
@@ -1335,7 +1200,7 @@ mod tests {
         defer_on(
             &env,
             "i2",
-            json!([{"fact": "issue_resolution", "issue": "cairn://p/prj/1", "resolution": "abandoned"}]),
+            json!([{"fact": "issue_resolution", "issue": "cairn://p/prj/1", "resolution": "done"}]),
         )
         .await
         .unwrap_err();

@@ -76,7 +76,6 @@ async fn lifecycle(db: &LocalDb, id: &str, context: &Context) -> RequestLifecycl
     )
 }
 
-#[cfg(test)]
 #[tokio::test]
 async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
     let db = fixture("lifecycle-happy.db").await;
@@ -190,7 +189,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
             "UPDATE run_batch_detached SET state=?1, waiting_on='waiting for room', lost_evidence='machine enrolment gone' WHERE request_id=?2",
             (state, REQUEST),
         ).await.unwrap();
-        let request_page = read_request(&orch, "prj", REQUEST, false).await.unwrap();
+        let request_page = read_request(&orch, "prj", REQUEST, false).await;
         let batch_page = super::super::node::read_node_batches(
             &orch,
             &db,
@@ -201,8 +200,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
             None,
             Some(REQUEST),
         )
-        .await
-        .unwrap();
+        .await;
         let expected = if matches!(state, "parked" | "running") {
             format!(
                 "{adjusted}{request_page}{}",
@@ -252,8 +250,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         None,
         Some(REQUEST),
     )
-    .await
-    .unwrap_err();
+    .await;
     assert!(
         redirect.contains("belongs to a different job"),
         "{redirect}"
@@ -291,9 +288,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
     .unwrap();
     let home = "cairn://p/prj/builder";
     let collection =
-        super::super::node::read_node_batches(&orch, &db, "prj", 0, 0, "builder", None, None)
-            .await
-            .unwrap();
+        super::super::node::read_node_batches(&orch, &db, "prj", 0, 0, "builder", None, None).await;
     assert!(
         collection.contains(&format!("`{home}/batches/3` 'rebuild uri-wasm'")),
         "{collection}"
@@ -309,8 +304,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
             None,
             Some(segment),
         )
-        .await
-        .unwrap();
+        .await;
         assert!(
             page.starts_with(&format!("# Request `{request}`")),
             "batches/{segment}: {page}"
@@ -332,7 +326,6 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         async move {
             let request = cairn_core::internal::mcp::types::McpCallbackRequest {
                 tool: "write".into(),
-                origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
                 ..Default::default()
             };
             crate::mutations::dispatch_resource_change(&orch, &request, 0, &item, true)
@@ -372,7 +365,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
                 since_ms: 2_900_000,
             },
         );
-        let request_page = read_request(&orch, "prj", REQUEST, false).await.unwrap();
+        let request_page = read_request(&orch, "prj", REQUEST, false).await;
         let batch_page = super::super::node::read_node_batches(
             &orch,
             &db,
@@ -383,8 +376,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
             None,
             Some(REQUEST),
         )
-        .await
-        .unwrap();
+        .await;
         assert!(
             batch_page.starts_with(&format!("{adjusted}{request_page}")),
             "{batch_page}"
@@ -443,8 +435,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
             None,
             Some("1"),
         )
-        .await
-        .unwrap();
+        .await;
         for expected in [
             "is preparing it; none of its commands has started yet",
             "since 00:48:20 UTC",
@@ -458,8 +449,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         assert!(!batch_page.contains("per-item progress"), "{batch_page}");
         let collection =
             super::super::node::read_node_batches(&orch, &db, "prj", 0, 0, "builder", None, None)
-                .await
-                .unwrap();
+                .await;
         assert!(collection.contains("preparing on `"), "{collection}");
         orch.fleet.apply_executor_snapshot(
             cairn_config::fleet::COLOCATED_EXECUTOR_ID,
@@ -472,7 +462,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         r#"INSERT INTO agent_waits (id, job_id, run_id, session_id, predecessor_turn_id, tool_use_id, condition_json, state, resolution_json, created_at)
            VALUES ('wait-delivery', 'job', 'run', 'sess', 'turn', 'toolu_happy', '{{"kind":"run_batch","request_id":"{REQUEST}","commits":true,"settlement":{{"late_cancel":"cancel arrived while publishing"}}}}', 'resolving', 'durable result', 1000);"#
     )).await.unwrap();
-    let project_page = read_request(&orch, "prj", REQUEST, false).await.unwrap();
+    let project_page = read_request(&orch, "prj", REQUEST, false).await;
     let batch_page = super::super::node::read_node_batches(
         &orch,
         &db,
@@ -483,8 +473,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         None,
         Some(REQUEST),
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(batch_page, format!("{adjusted}{project_page}"));
     assert!(
         batch_page.contains("result is being delivered"),
@@ -507,7 +496,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         )
         .await
         .unwrap();
-        let project_page = read_request(&orch, "prj", REQUEST, false).await.unwrap();
+        let project_page = read_request(&orch, "prj", REQUEST, false).await;
         let batch_page = super::super::node::read_node_batches(
             &orch,
             &db,
@@ -518,8 +507,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
             None,
             Some(REQUEST),
         )
-        .await
-        .unwrap();
+        .await;
         assert_eq!(
             batch_page,
             format!(

@@ -398,13 +398,11 @@ impl ParkClaim {
         }
     }
 
-    /// What the call is answered with. `waiting` is what its batch waits for
-    /// when no machine has it yet.
-    fn result_for(&self, condition: &Condition, waiting: Option<&str>) -> String {
+    fn result_for(&self, condition: &Condition) -> String {
         match (self, condition) {
             (Self::TimedWaits { result }, _) => result.clone(),
             (Self::Escalation(message), Condition::RunBatch { request_id, .. }) => {
-                detached_by_message_result(message, request_id, waiting)
+                detached_by_message_result(message, request_id)
             }
             (Self::Escalation(message), _) => superseded_by_message_result(message),
         }
@@ -507,40 +505,22 @@ pub const STEERED_WHILE_RUNNING: &str =
     "its call was answered early to deliver an escalated message while the batch ran";
 
 /// The result a parked `run` call returns when an escalated message steers its
-/// turn: the batch carries on where it was (still waiting for a machine when
-/// `waiting` says so), and its result reaches the job as a notice.
+/// turn: the batch keeps running, and its result reaches the job as a notice.
 pub(crate) fn detached_by_message_result(
     message: &crate::messages::delivery::DirectMessageRef,
     request_id: &str,
-    waiting: Option<&str>,
 ) -> String {
     let handle = super::run::detached::handle_uri(request_id);
-    let stands = match waiting {
-        Some(waiting) => format!(
-            "Its batch has not started yet: it is {waiting}, and it keeps its place in the queue."
-        ),
-        None => "Its batch keeps running.".to_string(),
-    };
     serde_json::json!({
         "outcome": DETACHED_FOR_MESSAGE_OUTCOME,
         "from": message.from,
         "messageId": message.message_id,
         "batch": handle,
         "note": format!(
-            "This call answered early so an escalated message could reach you. {stands} Nothing was cancelled. Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands now. Do not re-run it; cancel it there if the message means you no longer need it."
+            "This call answered early so an escalated message could reach you. Its batch keeps running and nothing was cancelled. Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands now. Do not re-run it; cancel it there if the message means you no longer need it."
         ),
     })
     .to_string()
-}
-
-/// What a parked run batch waits for while no machine has it, as its live
-/// control in this process says. `None` for any other condition, a batch
-/// already placed, or one whose task is not running here.
-fn unplaced_wait(condition: &Condition) -> Option<String> {
-    let Condition::RunBatch { request_id, .. } = condition else {
-        return None;
-    };
-    super::run::detached::live_control(request_id)?.unplaced_wait()
 }
 
 /// Whether a stored resolution is a `run` call answered early for a message,
@@ -606,15 +586,6 @@ pub(crate) fn steer_parked_waits(
         Ok(runtime) => {
             let (orch, db) = (orch.clone(), db.clone());
             cairn_common::task::spawn_on(&runtime, async move {
-                // A batch still running here takes its new detached row, so
-                // a parked one is admitted by its own placement.
-                for (record, _) in &records {
-                    if let Condition::RunBatch { request_id, .. } = &record.condition {
-                        if let Some(control) = super::run::detached::live_control(request_id) {
-                            control.adopt_converted_row(db.clone()).await;
-                        }
-                    }
-                }
                 // In order, so every sibling but the last stands down and the
                 // last one out drives the turn's single resume.
                 for (record, result) in records {
@@ -654,11 +625,7 @@ async fn claim_parked_waits(
                 if state != "pending" {
                     continue;
                 }
-                let waiting = match claim {
-                    ParkClaim::Escalation(_) => unplaced_wait(&record.condition),
-                    ParkClaim::TimedWaits { .. } => None,
-                };
-                let result = claim.result_for(&record.condition, waiting.as_deref());
+                let result = claim.result_for(&record.condition);
                 let changed = c
                     .execute(
                         "UPDATE agent_waits SET state='resolving',resolution_json=?2,resolving_at=?3,resume_cause='addressed' WHERE id=?1 AND state='pending'",
@@ -677,7 +644,7 @@ async fn claim_parked_waits(
                 )
                 .await?;
                 // A no-op for every condition but a run batch.
-                super::run::detached::insert_converted_as(
+                super::run::detached::insert_converted(
                     c,
                     &record.id,
                     &record.job_id,
@@ -685,7 +652,6 @@ async fn claim_parked_waits(
                     &record.condition,
                     STEERED_WHILE_RUNNING,
                     now,
-                    waiting.as_deref(),
                 )
                 .await?;
                 claimed.push((record, result));
@@ -851,12 +817,9 @@ pub(crate) async fn await_inner_wait_release(db: &LocalDb, record: &Record) {
     }
 }
 
-/// Whether a batch has branch commit authority. The durable hold begins only
-/// when a machine grants it, not while it queues; readers also check the
-/// batch's bound/running state. The hold defers base advance, regeneration,
-/// teardown, landing and other batches' publication, never a file `write`,
-/// whose commit the batch's delta is merged onto at publication. A commitless batch never holds the branch:
-/// its checkout is aligned at entry and guarded by the executor's
+/// A committing batch holds from capture of its immutable base through
+/// settlement, including while queued. A commitless batch never holds the
+/// branch: its checkout is aligned at entry and guarded by the executor's
 /// residency operation lock through all commands. Logical writes do not edit
 /// that checkout, and terminal refresh is deferred while its home is occupied.
 pub(crate) fn run_batch_holds_branch(commits: bool, host: bool) -> bool {
@@ -1886,24 +1849,6 @@ pub(crate) async fn abandon_job_waits_for_operator_compact(
     Ok(abandoned)
 }
 
-/// Abandon every active suspension of `job_id` for `cause`, as supersession and
-/// operator compaction do, reporting how many this call abandoned.
-#[cfg(test)]
-pub(crate) async fn abandon_job_waits_for_test(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    job_id: &str,
-    cause: AbandonCause,
-) -> Result<usize, String> {
-    let mut abandoned = 0;
-    for wait in active_waits_for_job(db, job_id).await? {
-        if abandon(orch, db, &wait, cause).await? {
-            abandoned += 1;
-        }
-    }
-    Ok(abandoned)
-}
-
 /// Abandon one suspension: record the decision, answer its call, close the row.
 ///
 /// The order is the crash contract, and each step covers a different way a host
@@ -1960,25 +1905,7 @@ async fn finish_abandonment(
     call: &SuspendedCall,
     cause: AbandonCause,
 ) -> Result<(), String> {
-    // A request wait's call will never carry the outcome now, so the outcome
-    // goes back to waking the node, before the call is told it does. Under
-    // every cause alike: no detached row carries a request's outcome later.
-    let request = match &call.condition {
-        Some(Condition::OperatorRequest {
-            request_id,
-            settled_attempts,
-        }) => Some(
-            crate::operator_requests::wait::hand_back(
-                orch,
-                &call.run_id,
-                request_id,
-                settled_attempts,
-            )
-            .await?,
-        ),
-        _ => None,
-    };
-    deliver_abandonment(orch, db, call, cause, request).await;
+    deliver_abandonment(orch, db, call, cause).await;
     let cancelled = cancel_abandoned(db, &call.id, cause).await;
     if matches!(
         call.condition,
@@ -2117,8 +2044,6 @@ async fn deliver_abandonment(
     db: &LocalDb,
     call: &SuspendedCall,
     cause: AbandonCause,
-    // A request wait's address, once its outcome was handed back to a wake.
-    request: Option<Option<String>>,
 ) {
     match claim_result_delivery(db, &call.id).await {
         Ok(true) => {}
@@ -2139,17 +2064,6 @@ async fn deliver_abandonment(
             "error": format!(
                 "This call's wait ended before its batch finished, but the batch keeps running. Cairn delivers its result to this job as a notice, and `{}` shows it now. Do not re-run it.",
                 super::run::detached::handle_for(orch, request_id).await
-            ),
-        })
-        .to_string(),
-        _ if request.is_some() => serde_json::json!({
-            "outcome": ABANDONED_OUTCOME,
-            "error": crate::operator_requests::wait::abandoned_text(
-                request.as_ref().and_then(Option::as_deref),
-                match cause {
-                    AbandonCause::Superseded => "This call's turn was replaced before the request settled, so its wait was abandoned.",
-                    AbandonCause::OperatorCompact => "The operator compacted this session before the request settled, so its wait was abandoned.",
-                },
             ),
         })
         .to_string(),
@@ -2314,41 +2228,20 @@ pub async fn cancel_run_waits_conn(
         )
         .await?;
     let mut batches = Vec::new();
-    let mut requests = Vec::new();
     let mut open = Vec::new();
     while let Some(row) = rows.next().await? {
         let (id, job_id) = (row.text(0)?, row.text(1)?);
         open.push((job_id.clone(), row.text(3)?, row.opt_text(4)?));
-        match serde_json::from_str::<Condition>(&row.text(2)?) {
-            Ok(condition) if condition.is_tree_run_batch() => {
+        if let Ok(condition) = serde_json::from_str::<Condition>(&row.text(2)?) {
+            if condition.is_tree_run_batch() {
                 batches.push((id, job_id, condition));
             }
-            Ok(Condition::OperatorRequest {
-                request_id,
-                settled_attempts,
-            }) => requests.push((job_id, request_id, settled_attempts)),
-            _ => {}
         }
     }
     drop(rows);
     for (id, job_id, condition) in &batches {
         super::run::detached::insert_converted(c, id, job_id, run_id, condition, reason, now)
             .await?;
-    }
-    // A cancelled request wait's call will never carry the outcome, so it goes
-    // back to waking the node, in the same write that ends the call. Requests
-    // are install-local and live in this same database.
-    for (job_id, request_id, settled_attempts) in &requests {
-        if let Some(home) = crate::jobs::queries::home_uri_for_job_conn(c, job_id).await? {
-            cairn_db::storage::requests::hand_back_to_wake_conn(
-                c,
-                request_id,
-                &home,
-                settled_attempts,
-                now / 1000,
-            )
-            .await?;
-        }
     }
     c.execute(
         "UPDATE agent_waits SET state='cancelled', resolved_at=?2 WHERE run_id=?1 AND state IN ('pending','resolving')",
@@ -5060,10 +4953,12 @@ mod tests {
     enum AbandonmentExit {
         StartupRedrive,
     }
-    /// Startup redrives an interrupted abandonment even when its batch already
-    /// settled. The canonical terminal row suppresses the stale wait's hold;
-    /// finishing the abandonment also retries any replay left queued when the
-    /// host stopped before the batch's release callback ran.
+    /// Abandoning a run batch's wait moves its branch hold onto a `running`
+    /// detached row, whose ending releases it. When the batch settles while
+    /// the abandonment is still unfinished, that release finds the abandoned
+    /// wait still holding and serves nothing, so the wait's own cancellation
+    /// is the last hold to end, and it must release the branch. Each exit that
+    /// finishes an abandonment serves the deferred replay, without a restart.
     async fn finishing_an_abandonment_serves_the_deferred_replay(exit: AbandonmentExit) {
         let (orch, base, _) = durable_env().await;
         let db = &orch.db.local;
@@ -5076,19 +4971,8 @@ mod tests {
             AbandonmentExit::StartupRedrive => AbandonCause::OperatorCompact,
         };
         assert!(mark_abandoned(db, &held.id, first).await.unwrap());
-        assert!(
-            crate::orchestrator::base_advance::inflight_run_batch_on_branch(
-                db,
-                "job-1",
-                "agent/held",
-            )
-            .await
-            .unwrap()
-            .is_some(),
-            "the running batch holds while abandonment is unfinished"
-        );
-        // Its batch settled durably, but the host stopped before its release
-        // callback could serve the queued replay.
+        // Its batch then settled. Its detached row's release ran while the
+        // abandoned wait still held the branch, so it served nothing.
         db.execute(
             "UPDATE run_batch_detached SET state='settled', settled_ms=1 WHERE request_id='request-1' AND state='running'",
             (),
@@ -5105,8 +4989,8 @@ mod tests {
             .unwrap()
         };
         assert!(
-            holder().await.is_none(),
-            "the canonical settled batch suppresses its stale abandoned wait"
+            holder().await.is_some(),
+            "the abandoned wait is the one hold left"
         );
         assert_eq!(deferred_replays(db).await, 1);
 
@@ -5583,7 +5467,6 @@ mod tests {
                         settlement: None,
                         waiting_on: None,
                         late_report: None,
-                        published_ms: None,
                         number: None,
                     },
                 )
@@ -5684,7 +5567,6 @@ mod tests {
                     settlement: None,
                     waiting_on: None,
                     late_report: None,
-                    published_ms: None,
                     number: None,
                 },
             )
@@ -5852,7 +5734,6 @@ mod tests {
                 fx.home().to_path_buf(),
                 crate::resource_support::testing::port(),
             )
-            .fixture_compute_budgets()
             .jj_binary_path(fx.jj_bin())
             .build();
             orch.db
@@ -10047,7 +9928,7 @@ mod tests {
                             .await
                             .unwrap()),
                         2 | 3 => {
-                            deliver_abandonment(&orch, &orch.db.local, &call, cause, None).await;
+                            deliver_abandonment(&orch, &orch.db.local, &call, cause).await;
                             if boundary == 3 {
                                 cancel_abandoned(&orch.db.local, &record.id, cause)
                                     .await

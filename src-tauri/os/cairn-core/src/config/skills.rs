@@ -18,6 +18,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use cairn_config::library::{
@@ -140,26 +141,31 @@ impl LibraryItem for FileSkill {
     }
 }
 
-/// Local legacy files are recognized so project entries can explain the
-/// required migration. Pack contents are read only in their canonical layout.
-fn recognizes_legacy(origin: &Origin) -> bool {
+/// Whether a layer's legacy `.md` skills may be rewritten in place: the
+/// workspace's and a project's, never a pack's.
+fn migrates(origin: &Origin) -> bool {
     !matches!(origin, Origin::Pack { .. })
 }
 
-fn load_skill_in(dir: &Path, id: &str, origin: &Origin) -> Option<ConfigResult<FileSkill>> {
+fn load_skill_in(
+    dir: &Path,
+    id: &str,
+    origin: &Origin,
+    migrated: &Cell<bool>,
+) -> Option<ConfigResult<FileSkill>> {
     let dir_path = dir.join(id);
     if dir_path.join("SKILL.md").exists() {
         return Some(load_skill_dir(&dir_path, origin.clone()));
     }
     let legacy_path = dir.join(format!("{id}.md"));
-    if !legacy_path.is_file() || !recognizes_legacy(origin) {
+    if !legacy_path.is_file() || !migrates(origin) {
         return None;
     }
-    if origin.is_project() {
-        return Some(load_skill_file(&dir_path, legacy_path, origin.clone()));
-    }
     match migrate_legacy_skill(dir, id) {
-        Ok(()) => Some(load_skill_dir(&dir_path, origin.clone())),
+        Ok(()) => {
+            migrated.set(true);
+            Some(load_skill_dir(&dir_path, origin.clone()))
+        }
         Err(error) => Some(ConfigResult::Err {
             path: legacy_path,
             error,
@@ -170,6 +176,7 @@ fn load_skill_in(dir: &Path, id: &str, origin: &Origin) -> Option<ConfigResult<F
 fn enumerate_skills(
     dir: &Path,
     origin: &Origin,
+    migrated: &Cell<bool>,
 ) -> Result<Vec<(String, ConfigResult<FileSkill>)>, String> {
     let entries: Vec<_> = std::fs::read_dir(dir)
         .map_err(|e| format!("Failed to read skills directory: {}", e))?
@@ -188,8 +195,8 @@ fn enumerate_skills(
         }
     }
 
-    // Workspace legacy files migrate in place; project files load read-only.
-    if recognizes_legacy(origin) {
+    // Auto-migrate legacy .md files that don't already have a directory.
+    if migrates(origin) {
         for entry in &entries {
             let path = entry.path();
             if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
@@ -201,13 +208,9 @@ fn enumerate_skills(
             if dir_ids.contains(&id) {
                 continue;
             }
-            if origin.is_project() {
-                let skill = load_skill_file(&dir.join(&id), path, origin.clone());
-                results.push((id, skill));
-                continue;
-            }
             match migrate_legacy_skill(dir, &id) {
                 Ok(()) => {
+                    migrated.set(true);
                     log::info!("Auto-migrated legacy skill: {}", id);
                     let migrated_dir = dir.join(&id);
                     results.push((id, load_skill_dir(&migrated_dir, origin.clone())));
@@ -229,12 +232,30 @@ fn enumerate_skills(
     Ok(results)
 }
 
+/// A project-scoped legacy `.md` skill rewritten to directory format lands in
+/// the canonical checkout; commit it so it does not float as dirty state.
+fn commit_project_migration(roots: &LibraryRoots, migrated: &Cell<bool>, msg: &str) {
+    if migrated.get() {
+        if let Some(project) = &roots.project {
+            super::commit_project_config_change(&project.path, msg);
+        }
+    }
+}
+
 /// Every skill definition across the layers, with its origin and what it
 /// shadows.
 pub fn list_skill_rows(roots: &LibraryRoots) -> Result<Vec<Listed<FileSkill>>, String> {
-    roots.list(LibraryKind::Skill, |dir, origin| {
-        enumerate_skills(dir, origin)
-    })
+    let project_migrated = Cell::new(false);
+    let rows = roots.list(LibraryKind::Skill, |dir, origin| {
+        let migrated = Cell::new(false);
+        let entries = enumerate_skills(dir, origin, &migrated)?;
+        if migrated.get() && origin.is_project() {
+            project_migrated.set(true);
+        }
+        Ok(entries)
+    })?;
+    commit_project_migration(roots, &project_migrated, "cairn: migrate skills");
+    Ok(rows)
 }
 
 /// The skills in force, one per name.
@@ -243,17 +264,33 @@ pub fn list_skills(roots: &LibraryRoots) -> Result<Vec<ConfigResult<FileSkill>>,
 }
 
 fn resolve_with(
+    roots: &LibraryRoots,
+    id: &str,
     resolve: impl FnOnce(
         &dyn Fn(&Path, &str, &Origin) -> Option<ConfigResult<FileSkill>>,
     ) -> Result<Resolved<FileSkill>, ResolveError>,
 ) -> Result<Resolved<FileSkill>, ResolveError> {
-    let load = |dir: &Path, name: &str, origin: &Origin| load_skill_in(dir, name, origin);
-    resolve(&load)
+    let project_migrated = Cell::new(false);
+    let load = |dir: &Path, name: &str, origin: &Origin| {
+        let migrated = Cell::new(false);
+        let entry = load_skill_in(dir, name, origin, &migrated);
+        if migrated.get() && origin.is_project() {
+            project_migrated.set(true);
+        }
+        entry
+    };
+    let resolved = resolve(&load);
+    commit_project_migration(
+        roots,
+        &project_migrated,
+        &format!("cairn: migrate skill {id}"),
+    );
+    resolved
 }
 
 /// Resolve a skill reference (a skill id or
 /// `cairn://packs/<pack>/skills/<id>`) nearest-first. Auto-migrates a legacy
-/// `.md` skill in the workspace on access. Project migrations require review.
+/// `.md` skill in the workspace or project on access.
 pub fn resolve_skill(
     roots: &LibraryRoots,
     reference: &str,
@@ -265,7 +302,9 @@ pub fn resolve_skill(
             origin: None,
         }
     })?;
-    resolve_with(|load| roots.resolve(LibraryKind::Skill, &parsed, load))
+    resolve_with(roots, parsed.name(), |load| {
+        roots.resolve(LibraryKind::Skill, &parsed, load)
+    })
 }
 
 /// Resolve skill `id` in one layer only (see [`LibraryRoots::resolve_in`]).
@@ -274,7 +313,9 @@ pub fn resolve_skill_in(
     layer: &Origin,
     id: &str,
 ) -> Result<Resolved<FileSkill>, ResolveError> {
-    resolve_with(|load| roots.resolve_in(LibraryKind::Skill, layer, id, load))
+    resolve_with(roots, id, |load| {
+        roots.resolve_in(LibraryKind::Skill, layer, id, load)
+    })
 }
 
 /// Skill `id` in one layer as it stands on disk, in force or not: what a
@@ -284,7 +325,9 @@ pub fn find_skill_in(
     layer: &Origin,
     id: &str,
 ) -> Result<Resolved<FileSkill>, ResolveError> {
-    resolve_with(|load| roots.find_in(LibraryKind::Skill, layer, id, load))
+    resolve_with(roots, id, |load| {
+        roots.find_in(LibraryKind::Skill, layer, id, load)
+    })
 }
 
 /// The skill a reference resolves to, `None` when nothing defines it.
@@ -350,19 +393,21 @@ pub fn save_skill(
 }
 
 fn write_meta(skill_dir: &Path, update: SkillMetaUpdate) -> Result<(), String> {
-    let meta_path = skill_dir.join(".meta.json");
-    let source = std::fs::read_to_string(&meta_path).ok();
-    let meta_json = render_skill_meta(source.as_deref(), update)?;
-    std::fs::write(&meta_path, meta_json).map_err(|e| format!("Failed to write .meta.json: {}", e))
-}
-
-/// Render provenance from the addressed library tree without accessing disk.
-/// Invalid prior metadata is treated as absent, matching the metadata loader.
-pub fn render_skill_meta(source: Option<&str>, update: SkillMetaUpdate) -> Result<String, String> {
     let now = chrono::Utc::now().to_rfc3339();
-    let mut meta = source
-        .and_then(|source| serde_json::from_str::<SkillMeta>(source).ok())
-        .unwrap_or_default();
+    let meta_path = skill_dir.join(".meta.json");
+
+    let mut meta = if meta_path.exists() {
+        std::fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<SkillMeta>(&s).ok())
+            .unwrap_or_default()
+    } else {
+        SkillMeta {
+            created_at: Some(now.clone()),
+            created_by: update.updated_by.clone(),
+            ..Default::default()
+        }
+    };
 
     meta.updated_at = Some(now.clone());
     if let Some(by) = update.updated_by {
@@ -381,8 +426,11 @@ pub fn render_skill_meta(source: Option<&str>, update: SkillMetaUpdate) -> Resul
         meta.source_run_id = Some(run_id);
     }
 
-    serde_json::to_string_pretty(&meta)
-        .map_err(|e| format!("Failed to serialize .meta.json: {}", e))
+    let meta_json = serde_json::to_string_pretty(&meta)
+        .map_err(|e| format!("Failed to serialize .meta.json: {}", e))?;
+    std::fs::write(&meta_path, meta_json)
+        .map_err(|e| format!("Failed to write .meta.json: {}", e))?;
+    Ok(())
 }
 
 /// Copy package subdirectories (scripts/, references/, assets/) from source to dest skill dir.
@@ -502,15 +550,42 @@ fn migrate_legacy_skill(skills_dir: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn load_skill_dir(dir_path: &Path, origin: Origin) -> ConfigResult<FileSkill> {
-    load_skill_file(dir_path, dir_path.join("SKILL.md"), origin)
+/// Migrate all legacy skills in the workspace and project layers. Pack
+/// layers are never rewritten.
+pub fn migrate_all_legacy_skills(config_dir: &Path, project_path: Option<&Path>) -> Vec<String> {
+    let mut migrated = vec![];
+    let mut dirs = vec![config_dir.join("skills")];
+    if let Some(proj) = project_path {
+        dirs.push(proj.join(".cairn").join("skills"));
+    }
+
+    for skills_dir in dirs {
+        if !skills_dir.exists() {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&skills_dir) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let path = entry.path();
+                if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+                    if let Some(id) = super::id_from_path(&path) {
+                        if !skills_dir.join(&id).exists() {
+                            match migrate_legacy_skill(&skills_dir, &id) {
+                                Ok(()) => {
+                                    log::info!("Migrated legacy skill: {}", id);
+                                    migrated.push(id);
+                                }
+                                Err(e) => log::warn!("Failed to migrate skill {}: {}", id, e),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    migrated
 }
 
-fn load_skill_file(
-    dir_path: &Path,
-    skill_md_path: PathBuf,
-    origin: Origin,
-) -> ConfigResult<FileSkill> {
+fn load_skill_dir(dir_path: &Path, origin: Origin) -> ConfigResult<FileSkill> {
     let id = match dir_path.file_name().and_then(|n| n.to_str()) {
         Some(name) => name.to_string(),
         None => {
@@ -521,6 +596,7 @@ fn load_skill_file(
         }
     };
 
+    let skill_md_path = dir_path.join("SKILL.md");
     let content = match std::fs::read_to_string(&skill_md_path) {
         Ok(c) => c,
         Err(e) => {
@@ -954,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_project_skill_reads_preserve_definition_without_mutating_checkout() {
+    fn legacy_project_skill_migration_commits_in_canonical_repo() {
         let temp = tempdir().unwrap();
         let config_dir = temp.path().join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
@@ -971,7 +1047,7 @@ mod tests {
         .unwrap();
         commit_all(&project, "seed legacy skill");
 
-        // Both resolution and listing expose the migration without writing it.
+        // Resolving the skill migrates legacy.md -> legacy/SKILL.md and commits it.
         let roots = LibraryRoots::workspace(&config_dir).with_project(
             cairn_config::library::test_support::project(
                 &project,
@@ -980,18 +1056,13 @@ mod tests {
             ),
         );
         let skill = get_skill(&roots, "legacy").unwrap().unwrap();
-        assert_eq!(skill.description, "Old skill");
-        assert!(skill.origin.is_project());
-        assert_eq!(skill.file_path, skills_dir.join("legacy.md"));
-        let rows = list_skills(&roots).unwrap();
-        assert!(matches!(&rows[0], ConfigResult::Ok(skill) if skill.description == "Old skill"));
-        assert!(!skills_dir.join("legacy/SKILL.md").exists());
-        assert!(skills_dir.join("legacy.md").exists());
+        assert!(skill.dir_path.join("SKILL.md").exists());
+        assert!(!skills_dir.join("legacy.md").exists());
 
         assert!(
             git_status(&project).is_empty(),
             "migration left the canonical repo dirty"
         );
-        assert_eq!(git_head_subject(&project), "seed legacy skill");
+        assert_eq!(git_head_subject(&project), "cairn: migrate skill legacy");
     }
 }

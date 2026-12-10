@@ -24,9 +24,6 @@
 //! requested page, while code with no explicit limit retrieves every match
 //! before place merging and rank fusion.
 
-pub mod catalog;
-#[cfg(test)]
-mod eval;
 pub(crate) mod grant;
 pub mod resource;
 mod sql;
@@ -433,10 +430,6 @@ async fn semantic_hits(
                 return None;
             }
             let excerpt = excerpts.get(&turn.turn_id)?;
-            let key = cairn_db::storage::source_key(&SearchContentType::Event, &excerpt.event_id);
-            if filters.exclude_keys.contains(&key) {
-                return None;
-            }
             Some(SearchIndexHit::transcript(
                 excerpt.event_id.clone(),
                 coordinate.project_id.clone(),
@@ -544,7 +537,7 @@ fn candidate_limit(
     limits: ReadLimits,
 ) -> Option<usize> {
     let limit = limit?;
-    if !includes_events(filters) && !includes(filters, "artifact") {
+    if !includes_events(filters) {
         return Some(limit);
     }
     let depth = limit.saturating_mul(SPAN_CANDIDATE_FACTOR);
@@ -576,35 +569,11 @@ fn semantic_applies(filters: &SearchFilters) -> bool {
 }
 
 fn includes_events(filters: &SearchFilters) -> bool {
-    includes(filters, "event")
-}
-
-/// Whether hits of the internal content type `content_type` can match.
-fn includes(filters: &SearchFilters, content_type: &str) -> bool {
-    filters
-        .content_types
-        .as_ref()
-        .is_none_or(|content_types| content_types.iter().any(|named| named == content_type))
-}
-
-/// Merge an artifact's versions into one row. Every version is its own
-/// document at the artifact's one URI, so a ranked list would otherwise repeat
-/// the address once per matching version. The best-ranked version's row
-/// stays, counting every version that matched; `results` is best first.
-fn collapse_artifact_versions(results: Vec<SearchResult>) -> Vec<SearchResult> {
-    let mut out: Vec<SearchResult> = Vec::with_capacity(results.len());
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    for result in results {
-        if result.content_type == SearchContentType::Artifact {
-            if let Some(&index) = seen.get(&result.uri) {
-                out[index].hit_count += result.hit_count;
-                continue;
-            }
-            seen.insert(result.uri.clone(), out.len());
-        }
-        out.push(result);
-    }
-    out
+    filters.content_types.as_ref().is_none_or(|content_types| {
+        content_types
+            .iter()
+            .any(|content_type| content_type == "event")
+    })
 }
 
 /// Everything the row builders need to turn index hits into navigable results.
@@ -614,7 +583,6 @@ struct Enrichment {
     job_nav: HashMap<String, JobNav>,
     event_locations: HashMap<String, EventLocation>,
     post_comment_parents: HashMap<String, i64>,
-    message_numbers: HashMap<String, i64>,
 }
 
 impl Enrichment {
@@ -636,22 +604,6 @@ impl Enrichment {
                         .filter(|hit| hit.content_type == SearchContentType::PostComment)
                         .map(|hit| Some(&hit.id)),
                 ),
-            )
-            .await?,
-            message_numbers: load_by_ids(
-                db,
-                &unique(
-                    all()
-                        .filter(|hit| hit.content_type == SearchContentType::Message)
-                        .map(|hit| Some(&hit.id)),
-                ),
-                |placeholders| {
-                    format!(
-                        "SELECT id, number FROM messages \
-                         WHERE id IN ({placeholders}) AND number IS NOT NULL"
-                    )
-                },
-                |row| Ok((row.text(0)?, row.i64(1)?)),
             )
             .await?,
             project_keys: load_project_keys(db, unique(all().map(|hit| Some(&hit.project_id))))
@@ -693,7 +645,7 @@ impl Enrichment {
                 .then(b.created_at.cmp(&a.created_at))
                 .then(a.id.cmp(&b.id))
         });
-        collapse_artifact_versions(results)
+        results
     }
 
     /// Issue number and title context for a hit, as the result rows carry it.
@@ -724,14 +676,6 @@ impl Enrichment {
             SearchContentType::Post => format!("cairn://posts/{}", hit.id),
             SearchContentType::PostComment => {
                 format!("cairn://posts/{}", self.post_comment_parents.get(&hit.id)?)
-            }
-            SearchContentType::Message if self.message_numbers.contains_key(&hit.id) => {
-                cairn_uri::build_message_uri(
-                    project_key
-                        .as_deref()
-                        .expect("non-post project was enriched"),
-                    self.message_numbers[&hit.id] as u64,
-                )
             }
             _ => build_uri(
                 project_key
@@ -1283,69 +1227,6 @@ fn storage_error(error: DbError) -> String {
     error.to_string()
 }
 
-/// The source keys of the turn a search is asked from: its caller's current
-/// turn, and the earlier turns it only continues back to the prompt or message
-/// that started the ask. The asking turn holds the query's words because it is
-/// the request that caused the search, so it is never a result. This is
-/// exclusion by identity: the same words said in another conversation, a
-/// minute ago or not, still match. A caller that speaks for no run asks from
-/// no turn.
-pub(crate) async fn asking_turn_keys(
-    orch: &crate::orchestrator::Orchestrator,
-    request: &crate::mcp::types::McpCallbackRequest,
-) -> Vec<String> {
-    if request.run_id.is_none() {
-        return Vec::new();
-    }
-    let Ok((ctx, run_db)) =
-        crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request).await
-    else {
-        return Vec::new();
-    };
-    let Some(turn_id) =
-        crate::authorization::current_turn_for_run(orch, &run_db, &ctx.run_id).await
-    else {
-        return Vec::new();
-    };
-    asking_turn_events(&run_db, &turn_id)
-        .await
-        .unwrap_or_else(|error| {
-            log::debug!("search: the asking turn's events were not resolved: {error}");
-            Vec::new()
-        })
-}
-
-/// How far back a chain of continuation turns is followed.
-const ASKING_TURN_DEPTH: i64 = 64;
-
-/// The event keys of `turn_id` and of each predecessor it continues. A turn
-/// that resumes the same ask (a resolved wait, an answered question or
-/// permission, a retry) reaches back to its predecessor; a turn a prompt or
-/// message started (initial, follow-up, a wake) is where the ask began.
-async fn asking_turn_events(db: &LocalDb, turn_id: &str) -> Result<Vec<String>, DbError> {
-    db.query_all(
-        format!(
-            "WITH RECURSIVE asking(id, predecessor_id, start_reason, depth) AS (
-                 SELECT id, predecessor_id, start_reason, 0 FROM turns WHERE id = ?1
-                 UNION ALL
-                 SELECT turn.id, turn.predecessor_id, turn.start_reason, asking.depth + 1
-                   FROM turns turn JOIN asking ON turn.id = asking.predecessor_id
-                  WHERE asking.start_reason IN
-                        ('prompt_response', 'permission_response', 'retry', 'wait_resolved')
-                    AND asking.depth < {ASKING_TURN_DEPTH})
-             SELECT event.id FROM events event JOIN asking ON event.turn_id = asking.id"
-        ),
-        vec![Value::Text(turn_id.to_string())],
-        |row| {
-            Ok(cairn_db::storage::source_key(
-                &SearchContentType::Event,
-                &row.text(0)?,
-            ))
-        },
-    )
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1650,27 +1531,6 @@ mod tests {
     }
 
     #[test]
-    fn an_artifacts_versions_are_one_row() {
-        let version = |id: &str, rank: f64| SearchResult {
-            content_type: SearchContentType::Artifact,
-            uri: "cairn://p/proj/12/1/builder/artifact".to_string(),
-            ..span(id, "builder", None, rank)
-        };
-        let other = span("turn", "builder", Some((1, 1)), 1.5);
-        let rows = collapse_artifact_versions(vec![
-            version("v2", 3.0),
-            other,
-            version("v1", 2.0),
-            version("v3", 1.0),
-        ]);
-        let shape: Vec<(&str, usize)> = rows
-            .iter()
-            .map(|row| (row.id.as_str(), row.hit_count))
-            .collect();
-        assert_eq!(shape, [("v2", 3), ("turn", 1)]);
-    }
-
-    #[test]
     fn overlapping_spans_in_one_job_are_the_same_place() {
         // The lanes merge different hits, so their spans cover overlapping
         // rather than identical ranges. Touching within the merge gap is the
@@ -1818,72 +1678,6 @@ mod tests {
         )
         .await
         .unwrap();
-    }
-
-    /// A search asked from `turn-resumed` (which resumed `turn-prompt`'s ask
-    /// after a wait) leaves out both turns, and still finds the identical
-    /// words said in another job and in the asking job's earlier ask.
-    #[tokio::test]
-    async fn the_asking_turn_is_left_out_and_the_same_words_elsewhere_are_not() {
-        let db = migrated_db().await;
-        db.execute_script(
-            "
-            INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
-            INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-             VALUES ('p', 'w', 'P', 'proj', '/tmp/p', 1, 1);
-            INSERT INTO jobs(id, project_id, status, created_at, updated_at)
-             VALUES ('job-ask', 'p', 'running', 1, 1), ('job-other', 'p', 'running', 1, 1);
-            INSERT INTO runs(id, project_id, job_id, status, session_id, created_at, updated_at)
-             VALUES ('run-ask', 'p', 'job-ask', 'running', 's-ask', 1, 1),
-                    ('run-other', 'p', 'job-other', 'exited', 's-other', 1, 1);
-            INSERT INTO turns(id, session_id, run_id, job_id, sequence, predecessor_id, state,
-                              start_reason, created_at, updated_at)
-             VALUES ('turn-earlier', 's-ask', 'run-ask', 'job-ask', 1, NULL, 'complete',
-                     'initial', 1, 1),
-                    ('turn-prompt', 's-ask', 'run-ask', 'job-ask', 2, 'turn-earlier', 'yielded',
-                     'follow_up', 2, 2),
-                    ('turn-resumed', 's-ask', 'run-ask', 'job-ask', 3, 'turn-prompt', 'running',
-                     'wait_resolved', 3, 3),
-                    ('turn-other', 's-other', 'run-other', 'job-other', 1, NULL, 'complete',
-                     'initial', 1, 1);
-            INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
-                               created_at, turn_id)
-             VALUES ('ev-earlier', 'run-ask', 's-ask', 1, 1, 'assistant',
-                     '{\"content\":\"the quetzalfrond yardstick, first time round\"}', 1,
-                     'turn-earlier'),
-                    ('ev-prompt', 'run-ask', 's-ask', 2, 2, 'user',
-                     '{\"content\":\"remember the quetzalfrond yardstick\"}', 2, 'turn-prompt'),
-                    ('ev-asking', 'run-ask', 's-ask', 3, 3, 'assistant',
-                     '{\"content\":\"searching for the quetzalfrond yardstick\"}', 3,
-                     'turn-resumed'),
-                    ('ev-other', 'run-other', 's-other', 1, 1, 'user',
-                     '{\"content\":\"remember the quetzalfrond yardstick\"}', 1, 'turn-other');
-            ",
-        )
-        .await
-        .unwrap();
-        let index_dir = tempdir().unwrap();
-        let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
-        index.rebuild(&db).await.unwrap();
-
-        let mut asking = asking_turn_events(&db, "turn-resumed").await.unwrap();
-        asking.sort();
-        assert_eq!(asking, ["event:ev-asking", "event:ev-prompt"]);
-
-        let mut found: Vec<String> = index
-            .search(
-                "quetzalfrond yardstick",
-                Some(SearchFilters {
-                    exclude_keys: asking,
-                    ..Default::default()
-                }),
-            )
-            .unwrap()
-            .into_iter()
-            .map(|hit| hit.id)
-            .collect();
-        found.sort();
-        assert_eq!(found, ["ev-earlier", "ev-other"]);
     }
 
     #[tokio::test]

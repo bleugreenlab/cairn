@@ -268,7 +268,6 @@ fn operator() -> (PrincipalRef, AppearanceSnapshot) {
         Some(CredentialRef::new("desktop_operator_credential").unwrap()),
         VerificationStrength::new("local_shared_secret").unwrap(),
         1,
-        Vec::new(),
     )
     .unwrap();
     let evidence = AppearanceEvidence::new(
@@ -307,7 +306,7 @@ async fn file(orch: &Orchestrator) -> OperatorRequest {
 
 async fn accept(orch: &Orchestrator, request: &OperatorRequest) -> Result<OperatorRequest, String> {
     let (principal, appearance) = operator();
-    let outcome = requests::accept(
+    requests::accept(
         orch,
         &request.id,
         request.revision,
@@ -315,13 +314,7 @@ async fn accept(orch: &Orchestrator, request: &OperatorRequest) -> Result<Operat
         &principal,
         &appearance,
     )
-    .await?;
-    match outcome {
-        cairn_common::requests::AcceptOutcome::Accepted { request } => Ok(request),
-        cairn_common::requests::AcceptOutcome::Changed { summary, .. } => {
-            Err(format!("changed: {summary}"))
-        }
-    }
+    .await
 }
 
 async fn get(orch: &Orchestrator, id: &str) -> OperatorRequest {

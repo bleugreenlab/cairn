@@ -139,35 +139,22 @@ pub const READ_MODIFIERS: &[(&str, &str, bool)] = &[
     ("context", "N", false),
     ("head_limit", "N", false),
     ("head_offset", "N", false),
-    ("only_matching", "bool", false),
+    ("only_matching", "flag", false),
     ("offset", "signed", false),
     ("limit", "N", false),
     ("output_mode", "content|files_with_matches|count", false),
     ("glob", "glob", true),
     ("branch", "text", true),
     ("type", "text", true),
-    ("outline", "bool", true),
+    ("outline", "flag", true),
     ("ast", "text", true),
     ("char_offset", "N", true),
     ("issue_history", "true|verbose", true),
 ];
 
-/// A flag's value: bare (`?only_matching`), `true` or `1`, is the flag set;
-/// `false` or `0` is the flag absent. Every read flag parses through this, so
-/// what one flag accepts every flag accepts.
-pub fn parse_flag(value: Option<&str>, key: &str) -> Result<Option<bool>, String> {
-    match value {
-        None => Ok(None),
-        Some("" | "true" | "1") => Ok(Some(true)),
-        Some("false" | "0") => Ok(Some(false)),
-        Some(other) => Err(format!(
-            "'{key}' is a flag: write `?{key}`, or `{key}=true|false|1|0` (got '{key}={other}')"
-        )),
-    }
-}
-
 pub fn read_modifier_label(key: &str, grammar: &str) -> String {
     match grammar {
+        "flag" => key.to_string(),
         "bool" => format!("{key}[=true|false|1|0]"),
         "signed" | "N" => format!("{key}=N"),
         "text" | "glob" => format!("{key}=VALUE"),
@@ -216,7 +203,8 @@ fn normalize_read_modifiers(
                 break;
             }
             let valid = match *grammar {
-                "bool" => parse_flag(Some(suffix), key).is_ok(),
+                "flag" => !token.contains('='),
+                "bool" => matches!(suffix, "" | "true" | "false" | "1" | "0"),
                 "N" => suffix.parse::<u32>().is_ok(),
                 "signed" => suffix.parse::<i64>().is_ok(),
                 "text" => !suffix.is_empty(),
@@ -332,32 +320,13 @@ pub fn windowed_grep_adjustment_for(
     Some(windowed_grep_adjustment(offset, limit))
 }
 
-/// `text` with every `%` not followed by two hex digits written as `%25`.
-fn escape_malformed_percents(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut fixed = String::with_capacity(text.len() + 4);
-    for (index, ch) in text.char_indices() {
-        let escape = ch == '%'
-            && bytes.len() > index + 2
-            && bytes[index + 1].is_ascii_hexdigit()
-            && bytes[index + 2].is_ascii_hexdigit();
-        if ch == '%' && !escape {
-            fixed.push_str("%25");
-        } else {
-            fixed.push(ch);
-        }
-    }
-    fixed
-}
-
 /// Bring a read target to the form its reader accepts wherever the request
 /// can mean exactly one thing, and return what was changed. A read mutates
 /// nothing and shows what it returned, so a definite rewrite is carried out
 /// and named rather than refused (tenet 1463). The target is returned
 /// unchanged, byte for byte, when nothing applies.
 ///
-/// - A `%` not followed by two hex digits is a literal `%`, repaired in its own
-///   parameter; a `sql=`/`q=` value is taken verbatim and never rewritten.
+/// - A `%` not followed by two hex digits is a literal `%`.
 /// - Empty segments (`//`, a trailing `/`) in a `cairn://` address are dropped.
 /// - `cairn://p/P/N/E` reads that execution at `cairn://p/P/N/executions/E`;
 ///   an unknown family close to exactly one known one reads that one.
@@ -382,20 +351,19 @@ pub fn normalize_read_target(
     let mut raw_query = raw_query;
     if let Some(query) = raw_query.as_deref() {
         if parse_query_params(query).is_err_and(|error| error.contains("percent")) {
-            // Repaired a segment at a time: a `sql=`/`q=` value is taken
-            // verbatim, so its `%` is already literal and escaping it would
-            // change the statement or query it carries.
-            let fixed = cairn_uri::query::split_query_segments(query, is_query_key)
-                .into_iter()
-                .map(|segment| {
-                    if cairn_uri::query::is_raw_value_segment(segment) {
-                        segment.to_string()
-                    } else {
-                        escape_malformed_percents(segment)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("&");
+            let bytes = query.as_bytes();
+            let mut fixed = String::with_capacity(query.len() + 4);
+            for (index, ch) in query.char_indices() {
+                let escape = ch == '%'
+                    && bytes.len() > index + 2
+                    && bytes[index + 1].is_ascii_hexdigit()
+                    && bytes[index + 2].is_ascii_hexdigit();
+                if ch == '%' && !escape {
+                    fixed.push_str("%25");
+                } else {
+                    fixed.push(ch);
+                }
+            }
             adjustments.push(Adjustment::new(
                 "?",
                 "a `%` not followed by two hex digits",
@@ -740,19 +708,6 @@ mod normalize_read_target_tests {
     }
 
     #[test]
-    fn a_malformed_percent_elsewhere_leaves_raw_sql_verbatim() {
-        let sql = "SELECT * FROM issues WHERE title LIKE '%bug%'";
-        let (target, said) = normalized(&format!("cairn://db?sql={sql}&grep=50%"));
-        let params = split_target_query(&target).unwrap().params;
-        assert_eq!(params[0].value, sql, "{target}");
-        assert_eq!(params[1].value, "50%", "{target}");
-        assert!(
-            said.iter().any(|line| line.contains("literal `%`")),
-            "{said:?}"
-        );
-    }
-
-    #[test]
     fn a_single_body_grep_counts_for_files_with_matches() {
         let (target, said) = normalized("cairn://p/CAIRN/7?grep=x&output_mode=files_with_matches");
         assert_eq!(target, "cairn://p/CAIRN/7?grep=x&output_mode=count");
@@ -785,29 +740,6 @@ mod tests {
         assert_eq!(
             committed, live,
             "generated query keys are stale: missing {missing:?}; extra {extra:?}. Run bun run gen:query-keys"
-        );
-    }
-
-    #[test]
-    fn every_flag_takes_bare_or_one_of_four_values() {
-        for (value, expected) in [
-            (None, None),
-            (Some(""), Some(true)),
-            (Some("true"), Some(true)),
-            (Some("1"), Some(true)),
-            (Some("false"), Some(false)),
-            (Some("0"), Some(false)),
-        ] {
-            assert_eq!(parse_flag(value, "outline"), Ok(expected), "{value:?}");
-        }
-        let error = parse_flag(Some("maybe"), "only_matching").unwrap_err();
-        assert!(error.contains("`only_matching=true|false|1|0`"), "{error}");
-        for (key, grammar, _) in READ_MODIFIERS {
-            assert_ne!(*grammar, "flag", "{key} must share the one flag grammar");
-        }
-        assert_eq!(
-            read_modifier_label("only_matching", "bool"),
-            "only_matching[=true|false|1|0]"
         );
     }
 

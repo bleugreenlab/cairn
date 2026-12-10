@@ -1,6 +1,6 @@
 use cairn_db::turso::Value;
 
-use crate::storage::{DbError, LocalDb, RowExt};
+use crate::storage::{DbError, LocalDb};
 
 async fn sweep_channel_surfaces(
     conn: &cairn_db::storage::TrackedConnection,
@@ -23,12 +23,14 @@ pub(super) struct KeyAddressedSpec {
 
 /// Channel and Discord ledger rows that name a project by key, or by a
 /// `cairn://p/<key>/…` URI, rather than through a foreign key to `projects`.
-/// The schema-derived sweep audit
-/// (`sweep_manifest_covers_every_table_referencing_projects`) finds the
-/// `project_key` ones by that column, but a URI column is invisible to it by
-/// construction, which is how they survived project deletion;
-/// `channel_key_manifest_lists_uri_addressed_tables_explicitly` names those.
-/// They are swept in the same write transaction as the project's rows.
+/// The schema-derived `COPY_ORDER` coverage test cannot see them by
+/// construction, which is how they survived project deletion.
+///
+/// Every table here is private-lineage: its rows live in the per-install
+/// database whichever database owns the project row. That is why this sweep
+/// takes the private handle explicitly instead of riding the project graph's
+/// owning-database connection, just as `DbState::remove_project_route` deletes
+/// its route from `self.local`.
 ///
 /// Each predicate binds `?1` to the canonical lowercase project key.
 pub(super) const CHANNEL_KEY_ADDRESSED: &[KeyAddressedSpec] = &[
@@ -68,8 +70,8 @@ pub(super) const CHANNEL_KEY_ADDRESSED: &[KeyAddressedSpec] = &[
         sweep_where_sql: "project_key = ?1",
     },
     // The operator's trust in the project's library definitions. Trust is per
-    // checkout on this install, so a deleted project leaves none of it behind
-    // and an export carries none of it along.
+    // checkout on this install, so a deleted or moved project carries none of
+    // it along.
     KeyAddressedSpec {
         table: "project_library_trust",
         sweep_where_sql: "lower(project_key) = ?1",
@@ -107,14 +109,18 @@ impl OwnerSet {
             .iter()
             .find(|spec| spec.table == self.table())
             .expect("every OwnerSet names a COPY_ORDER table");
-        format!("SELECT id FROM {} WHERE {}", self.table(), spec.where_sql())
+        format!(
+            "SELECT id FROM {} WHERE {}",
+            self.table(),
+            spec.local_where_sql()
+        )
     }
 }
 
 /// The marker an owner-addressed clause leaves for its id set.
 const IDS_MARKER: &str = "{ids}";
 
-/// One OR'd term of an owned entry's sweep predicate.
+/// One OR'd term of a private entry's sweep predicate.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OwnerClause {
     /// The id set this term addresses rows through, or `None` for a term that
@@ -127,12 +133,13 @@ pub(super) struct OwnerClause {
 /// How an entry selects the rows a project owns.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum SweepPredicate {
-    /// Binds `?1` = the project id and may subquery any table.
+    /// Binds `?1` = the project id and may subquery any table that lives in the
+    /// same database as the entry itself.
     Direct(&'static str),
-    /// OR'd clauses, each addressed through one [`OwnerSet`] and expanded to a
-    /// subquery over that set's own `COPY_ORDER` predicate, so an entry
-    /// reached through `threads`, `jobs`, `runs`, `sessions`, `prompts` or
-    /// `permission_requests` cannot disagree with the sweep of that table.
+    /// OR'd clauses, each addressed through one shared-lineage id set. Written
+    /// once and expanded two ways — to subqueries when both lineages share a
+    /// database, to bound id lists when they do not — so the two paths cannot
+    /// drift apart.
     Owned(&'static [OwnerClause]),
 }
 
@@ -166,21 +173,15 @@ macro_rules! project_runs {
 
 const PROJECT_EVENTS_WHERE: &str = concat!("run_id IN (", project_runs!(), ")");
 
-// One ownership manifest serves project deletion and project export
-// (`super::export`, which reads each entry's sweep predicate as the answer to
-// "which of this table's rows does the project own"). Entries are
-// parent-before-child so export can walk forward and deletion can walk in
-// reverse. Whether an entry is exported is decided by the export's own
-// `EXPORT_EXCLUDED` list, not here.
+// One ownership manifest serves move-to-team, project deletion, and project
+// export (`super::export`, which reads each entry's sweep predicate as the
+// answer to "which of this table's rows does the project own"). Entries are
+// parent-before-child so copy can walk forward and deletion can walk in
+// reverse. Private-only tables have no copy predicate; mixed-scope tables may
+// copy a narrower replicated subset while sweeping every locally owned row.
 pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("projects", "id = ?1"),
-    spec("labels", "1 = 0"),
-    spec("run_queue", "project_id = ?1"),
-    spec("queue_position_locks", "project_id = ?1"),
-    spec("queue_placement_jobs", "project_id = ?1"),
-    spec("queue_overrides", "project_id = ?1"),
-    spec("queue_comparisons", "project_id = ?1"),
-    spec("queue_placements", "project_id = ?1"),
+    delete_only("labels", "1 = 0"),
     spec("action_configs", "project_id = ?1"),
     spec("skill_configs", "project_id = ?1"),
     spec("threads", "project_id = ?1"),
@@ -190,31 +191,21 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("tenet_ruling_imports", "project_id = ?1"),
     spec("tenet_evidence_events", "project_id = ?1"),
     spec("tenet_evidence", "project_id = ?1"),
-    // After threads: a metric names its owner thread (SET NULL on delete).
-    spec("metrics", "project_id = ?1"),
-    spec("metric_readings", "metric_id IN (SELECT id FROM metrics WHERE project_id = ?1)"),
     owned("thread_read_positions", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     owned("headline_read_cursors", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
-    owned(
-        "parent_headline_cursors",
-        &[owner(OwnerSet::Threads, "child_thread_id IN {ids}")],
-    ),
     owned("thread_services", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     owned("wake_schedules", &[owner(OwnerSet::Threads, "home_kind = 'thread' AND home_id IN {ids}")]),
     owned("wake_conditions", &[owner(OwnerSet::Threads, "home_kind = 'thread' AND home_id IN {ids}")]),
     spec("camps", "project_id = ?1"),
     spec("issues", "project_id = ?1"),
-    // After issues, metrics and threads: a criterion names its issue, its
-    // metric by name and its recipient thread.
-    spec("issue_criteria", "project_id = ?1"),
-    owned("thread_db_grants", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     spec("main_incident_budget", "project_id = ?1"),
     spec("main_incidents", "project_id = ?1"),
     spec("main_incident_evidence", "project_id = ?1"),
     spec("image_refs", "project_id = ?1"),
-    spec("attachments", "project_id = ?1 OR thread_id IN (SELECT id FROM threads WHERE project_id = ?1)"),
-    spec(
+    delete_only("attachments", "project_id = ?1 OR thread_id IN (SELECT id FROM threads WHERE project_id = ?1)"),
+    split_scope(
         "comments",
+        "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)",
         "issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR thread_id IN (SELECT id FROM threads WHERE project_id = ?1)",
     ),
     spec("doc_references", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
@@ -234,8 +225,6 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("artifact_content", "execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1)) OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("artifacts", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("job_artifact_inputs", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    spec("artifact_reads", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    spec("task_stops", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("checkpoint_command_cache", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("checkpoint_runs", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("file_changes", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
@@ -251,7 +240,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     // entry with its issue, a calls entry with its turn.
     spec("resolution_cleanups", concat!("(kind = 'issue' AND subject_id IN (SELECT id FROM issues WHERE project_id = ?1)) OR (kind = 'calls' AND subject_id IN (SELECT id FROM turns WHERE run_id IN (", project_runs!(), ") OR job_id IN (SELECT id FROM jobs WHERE ", project_jobs_where!(), ")))")),
     spec("provider_limit_holds", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))) OR run_id IN (SELECT id FROM runs WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))"),
-    // Swept through the counted seams in `sweep_project_rows`, which keep the
+    // Swept through the counted seams in `sweep_shared_half`, which keep the
     // skyline watermarks exact in the transaction that removes the rows.
     spec("events", PROJECT_EVENTS_WHERE),
     spec("prompts", concat!("run_id IN (", project_runs!(), ") OR job_id IN (SELECT id FROM jobs WHERE ", project_jobs_where!(), ")")),
@@ -259,7 +248,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     // Messages to the operator before their delivery rows, which this sweep
     // reaches in reverse: a row of kind `operator` belongs to the project its
     // message does, whichever job sent it.
-    spec("operator_messages", "project_id = ?1"),
+    delete_only("operator_messages", "project_id = ?1"),
     owned("channel_outbound", &[owner(OwnerSet::Jobs, "job_id IN {ids}"), direct("binding_ref IN (SELECT 'operator:' || id FROM operator_messages WHERE project_id = ?1)")]),
     // Terminal ask rows whose prompt has already been pruned are intentionally
     // unreachable here. They are inert; live ask rows retain either their
@@ -278,19 +267,19 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("message_streams", "run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
     spec("message_stream_chunks", "stream_id IN (SELECT id FROM message_streams WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?1))"),
     spec("sessions", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR chat_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
-    spec("run_batch_adopted_outcomes", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    spec("run_batch_detached", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    spec("agent_waits", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR run_id IN (SELECT id FROM runs WHERE project_id = ?1) OR session_id IN (SELECT id FROM sessions WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
-    // Cache revisions belong to this database's clock, so the cache is swept
-    // but never exported. Its FK-free watermark and journal tables are not
-    // swept at all (`SWEEP_EXCLUDED`): their tombstones must survive so a
-    // later reuse of a session id cannot match an earlier watermark.
-    spec("session_skyline_cache", "session_id IN (SELECT id FROM sessions WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR chat_id IN (SELECT id FROM runs WHERE project_id = ?1))"),
+    delete_only("run_batch_adopted_outcomes", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
+    delete_only("run_batch_detached", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
+    delete_only("agent_waits", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR run_id IN (SELECT id FROM runs WHERE project_id = ?1) OR session_id IN (SELECT id FROM sessions WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
+    // Cache revisions belong to the source database clock. Destination event
+    // and vibe inserts build fresh summaries; never copy the cache or the
+    // FK-free watermark/journal tables. Source tombstones must survive sweeps
+    // so a later reuse of a session id cannot match an earlier watermark.
+    delete_only("session_skyline_cache", "session_id IN (SELECT id FROM sessions WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR chat_id IN (SELECT id FROM runs WHERE project_id = ?1))"),
     spec("resource_surfacings", "session_id IN (SELECT id FROM sessions WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
     spec("execution_trigger_sources", "source_job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR triggered_execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))"),
     spec("merge_requests", "project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    spec("human_base_merge_policy_events", "project_id = ?1"),
-    spec("merge_attempt_events", "project_id = ?1 OR merge_request_id IN (SELECT id FROM merge_requests WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
+    delete_only("human_base_merge_policy_events", "project_id = ?1"),
+    delete_only("merge_attempt_events", "project_id = ?1 OR merge_request_id IN (SELECT id FROM merge_requests WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
     spec("action_runs", "project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR execution_id IN (SELECT id FROM executions WHERE project_id = ?1) OR parent_job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("pr_publish_attempts", "action_run_id IN (SELECT id FROM action_runs WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR execution_id IN (SELECT id FROM executions WHERE project_id = ?1) OR parent_job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
     spec("pr_node_port_fires", "execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))"),
@@ -309,135 +298,43 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     // `messages`. Neither table references the other, so copying recipients
     // first is safe.
     spec("message_recipients", "recipient_job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR recipient_run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
-    spec(
+    split_scope(
         "messages",
+        "channel_id = ?1 OR channel_id IN (SELECT id FROM issues WHERE project_id = ?1) OR sender_run_id IN (SELECT id FROM runs WHERE project_id = ?1) OR id IN (SELECT message_id FROM message_recipients WHERE recipient_job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR recipient_run_id IN (SELECT id FROM runs WHERE project_id = ?1))",
         "channel_id = ?1 OR channel_id IN (SELECT id FROM issues WHERE project_id = ?1) OR channel_id IN (SELECT id FROM threads WHERE project_id = ?1) OR sender_run_id IN (SELECT id FROM runs WHERE project_id = ?1) OR id IN (SELECT message_id FROM message_recipients WHERE recipient_job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR recipient_run_id IN (SELECT id FROM runs WHERE project_id = ?1))",
     ),
     spec("queued_messages", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    spec("job_history_revisions", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    spec("message_replacements", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    spec("operator_deliveries", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("search_outbox", "source_id = ?1 OR source_id IN (SELECT id FROM issues WHERE project_id = ?1) OR source_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR source_id IN (SELECT id FROM runs WHERE project_id = ?1) OR source_id IN (SELECT id FROM events WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?1))"),
-    spec("check_result_observations", "project_id = ?1"),
+    delete_only("check_result_observations", "project_id = ?1"),
     // Delete pending sources before observations so project removal bypasses their retention guard.
     spec("main_incident_sources", "project_id = ?1"),
-    // Write-check launch transports: payloads and their pins before the
-    // requests that name them, their owner edges (requests' and waves') after,
-    // so the reverse sweep releases every edge before its payload.
-    spec("check_transport_payloads", "project_id = ?1"),
-    spec("check_transport_pins", "project_id = ?1"),
-    spec("check_requests", "project_id = ?1"),
-    spec("check_transport_owners", "project_id = ?1"),
-    spec("check_test_results", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
-    spec("check_observation_relabels", "project_id = ?1 OR observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
-    spec("check_deferred_tests", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
-    spec("check_observation_passes", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
-    spec("check_test_roster", "project_id = ?1"),
-    spec("check_audit_findings", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
-    spec("compile_facts", "project_id = ?1"),
-    spec("check_result_workspace_aliases", "project_id = ?1 OR source_observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
-    spec("check_result_commit_aliases", "project_id = ?1 OR source_observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
-    spec("check_result_cache", "project_id = ?1 OR source_observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
-    spec("codemap_cache", "project_id = ?1"),
-    spec("jj_reconcile_intents", "project_id = ?1"),
-    spec("jj_reconcile_items", "intent_id IN (SELECT id FROM jj_reconcile_intents WHERE project_id = ?1)"),
-    spec("jj_reconcile_incoming_files", "intent_id IN (SELECT id FROM jj_reconcile_intents WHERE project_id = ?1)"),
-    spec("jj_reconcile_quarantines", "project_id = ?1"),
-    spec("branch_advance_acceptances", "project_id = ?1"),
-    spec("jj_branch_recoveries", "project_id = ?1"),
-    spec("branch_catch_up_modes", "project_id = ?1"),
-    spec("branch_catch_up_events", "project_id = ?1"),
-    spec("replay_cost_samples", "project_id = ?1"),
-    spec("replay_timeout_blockers", "project_id = ?1"),
-    spec("posts", "project_id = ?1"),
-    spec("camp_read_cursors", "camp_id IN (SELECT id FROM camps WHERE project_id = ?1)"),
-    spec("post_comments", "post_id IN (SELECT id FROM posts WHERE project_id = ?1)"),
-    spec("landing_allocations", "project_id = ?1"),
-    spec("service_log", "project_id = ?1"),
-    spec("service_schedules", "project_id = ?1"),
-    // Ledgers with no foreign key to what owns them, so no cascade reaches
-    // them. They come last so the reverse walk clears them before the issues,
-    // jobs, runs and sessions their predicates select through.
-    spec("config_disables", "project_id = ?1"),
-    spec("execution_queue", "project_id = ?1"),
-    spec("executor_preparation_refusals", "project_id = ?1"),
-    spec("held_publications", "project_id = ?1"),
-    spec("ingress_endpoints", "project_id = ?1"),
-    spec("ingress_events", "project_id = ?1"),
-    spec("project_learned_requirements", "project_id = ?1"),
-    spec("ref_store_maintenance", "project_id = ?1"),
-    spec("ref_store_samples", "project_id = ?1"),
-    spec("resource_notices", "project_id = ?1"),
-    spec("route_firings", "project_id = ?1"),
-    spec("execution_supersessions", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
-    spec("job_file_activity", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    spec("job_presence", "project_id = ?1 OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    spec("tool_analytics_hourly", "project_id = ?1 OR run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
-    spec("run_activity_minutes", "run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
-    spec("token_forecast_labels", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
-    owned("run_batch_requests", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "job_id IN {ids}")]),
-    owned("fact_log", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "actor_job_id IN {ids}")]),
-    owned("fact_log_wakes", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "job_id IN {ids}")]),
-    owned("pending_injections", &[owner(OwnerSet::Sessions, "session_id IN {ids}")]),
-    owned("prepared_ordinary_launches", &[owner(OwnerSet::Jobs, "job_id IN {ids}"), owner(OwnerSet::Runs, "run_id IN {ids}")]),
-    owned("prepared_runtime_calls", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
-    owned("response_invocations", &[direct("project_id = ?1"), owner(OwnerSet::Runs, "caller_run_id IN {ids}")]),
-    owned("session_positions", &[owner(OwnerSet::Sessions, "session_id IN {ids}")]),
-    owned("turn_embeddings", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "job_id IN {ids}")]),
-    owned("workflow_call", &[owner(OwnerSet::Runs, "run_id IN {ids}"), owner(OwnerSet::Runs, "workflow_run_id IN {ids}")]),
-    owned("workflow_journal", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
-    owned("workflow_run", &[direct("project_id = ?1"), owner(OwnerSet::Jobs, "job_id IN {ids}"), owner(OwnerSet::Runs, "run_id IN {ids}")]),
-    // Install-local, so not exported (`EXPORT_EXCLUDED`), but nothing else
-    // ever removes a deleted project's rows: dismissals have no TTL, and page
-    // calls are pruned only per page on insert.
-    spec("operator_notification_dismissals", "project_id = ?1"),
-    spec("page_calls", "project_id = ?1"),
-    // The archive catalog is a live root for content-store GC, so a deleted
-    // project's catalog rows would pin its dead pack objects forever. A scope's
-    // owner is an execution, or for a thread range the job that holds it.
-    spec("history_tier", concat!("(kind = 'execution' AND owner_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))) OR (kind = 'thread_range' AND owner_id IN (SELECT id FROM jobs WHERE ", project_jobs_where!(), "))")),
-    spec("history_tier_runs", concat!("run_id IN (", project_runs!(), ")")),
-    owned("history_tier_sessions", &[owner(OwnerSet::Sessions, "session_id IN {ids}")]),
-    // Boot recovery and target state read publications globally, so a deleted
-    // project's queued or running row would poison them. Legs after their
-    // publication: their key to it has no delete action.
-    spec("publications", "project_id = ?1"),
-    spec("publication_legs", "publication_id IN (SELECT id FROM publications WHERE project_id = ?1)"),
-];
-
-/// Tables the sweep audits find project-owned (by an owner-id column or a
-/// foreign-key chain) that project deletion deliberately leaves in place, each
-/// with why. Everything else they find must be in [`COPY_ORDER`], in
-/// [`CHANNEL_KEY_ADDRESSED`], or reached by `ON DELETE CASCADE` from a table
-/// the sweep empties.
-#[cfg(all(test, feature = "test-utils"))]
-const SWEEP_EXCLUDED: &[(&str, &str)] = &[
-    ("issue_endorsements", "ended stamps retain endorsement history; sweep_project_with_route releases deleted targets and thread pools before sweeping their owners"),
-    ("issue_endorsement_events", "immutable endorsement audit, including the release events written before project deletion"),
-    ("request_requesters", "install-local operator authorization evidence, which must not be deleted with a project"),
-    ("request_waiting", "install-local operator authorization evidence, which must not be deleted with a project"),
-    ("request_attempts", "install-local operator authorization evidence, which must not be deleted with a project"),
-    ("request_attempt_members", "install-local operator authorization evidence, which must not be deleted with a project"),
-    ("request_chains", "install-local operator authorization evidence, which must not be deleted with a project"),
-    ("request_attempt_carries", "install-local operator authorization evidence, which must not be deleted with a project"),
-    ("request_report_receipts", "install-local operator authorization evidence, which must not be deleted with a project"),
-    ("authorization_events", "the append-only authorization journal: install-local evidence, and request_attempts holds a key into it with no delete action"),
-    ("session_skyline_watermarks", "source tombstones must outlive a sweep, so a reused session id cannot match an earlier watermark"),
-    ("skyline_vibe_mutations", "source tombstones must outlive a sweep, so a reused session id cannot match an earlier watermark"),
-    ("main_cadence_interruptions", "this runner's own cancelled main-cadence pass, consumed and deleted by its next boot"),
-    ("main_cadence_restart_streaks", "this runner's restart history for one main-cadence lane, cleared by the lane's next complete run"),
-    ("check_lane_adoptions", "this runner's claim on a remote check attempt, settled by the granting runner at boot"),
-    ("check_lane_adoption_waiters", "waiters on one of this runner's adoption claims, deleted with the claim"),
-    ("node_scratches", "closed with the project's nodes by execution teardown (node_scratch::lifecycle::close_for_project) before the sweep runs"),
-    ("terminal_outputs", "expired by execution teardown (terminal_output::expire_for_project) before the sweep runs, which deletes the capture file before the row; a row deleted here would leak the file"),
-    ("ci_logs_cache", "its run_id is a GitHub Actions run, not a Cairn run"),
-    ("inference_verifications", "its run_id is an inference run, not a Cairn run; install hardware"),
-    ("inference_runs", "this install's inference machines and deployments"),
-    ("inference_generations", "a profile generation on this install's inference machines"),
-    ("inference_generation_runs", "a profile generation's hold on this install's own runs"),
-    ("machine_service_launches", "this runner's record of which program ran on which of its machines"),
-    ("pipe_floor_releases", "this host's fresh-pipe floor experiment"),
-    ("token_forecast_spend", "this install's daily spend-cap ledger"),
+    delete_only("check_requests", "project_id = ?1"),
+    delete_only("check_test_results", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
+    delete_only("check_observation_relabels", "project_id = ?1 OR observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
+    delete_only("check_deferred_tests", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
+    delete_only("check_observation_passes", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
+    delete_only("check_test_roster", "project_id = ?1"),
+    delete_only("check_audit_findings", "observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
+    delete_only("compile_facts", "project_id = ?1"),
+    delete_only("check_result_commit_aliases", "project_id = ?1 OR source_observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
+    delete_only("check_result_cache", "project_id = ?1 OR source_observation_id IN (SELECT id FROM check_result_observations WHERE project_id = ?1)"),
+    delete_only("codemap_cache", "project_id = ?1"),
+    delete_only("jj_reconcile_intents", "project_id = ?1"),
+    delete_only("jj_reconcile_items", "intent_id IN (SELECT id FROM jj_reconcile_intents WHERE project_id = ?1)"),
+    delete_only("jj_reconcile_incoming_files", "intent_id IN (SELECT id FROM jj_reconcile_intents WHERE project_id = ?1)"),
+    delete_only("jj_reconcile_quarantines", "project_id = ?1"),
+    delete_only("branch_advance_acceptances", "project_id = ?1"),
+    delete_only("jj_branch_recoveries", "project_id = ?1"),
+    delete_only("branch_catch_up_modes", "project_id = ?1"),
+    delete_only("branch_catch_up_events", "project_id = ?1"),
+    delete_only("replay_cost_samples", "project_id = ?1"),
+    delete_only("replay_timeout_blockers", "project_id = ?1"),
+    delete_only("posts", "project_id = ?1"),
+    delete_only("camp_read_cursors", "camp_id IN (SELECT id FROM camps WHERE project_id = ?1)"),
+    delete_only("post_comments", "post_id IN (SELECT id FROM posts WHERE project_id = ?1)"),
+    delete_only("landing_allocations", "project_id = ?1"),
+    delete_only("service_log", "project_id = ?1"),
+    delete_only("service_schedules", "project_id = ?1"),
 ];
 
 pub(super) const fn spec(table: &'static str, where_sql: &'static str) -> TableCopySpec {
@@ -447,8 +344,18 @@ pub(super) const fn spec(table: &'static str, where_sql: &'static str) -> TableC
     }
 }
 
-/// An entry whose rows are addressed through [`OwnerSet`] id sets, and
-/// optionally by project id directly.
+pub(super) const fn delete_only(
+    table: &'static str,
+    sweep_where_sql: &'static str,
+) -> TableCopySpec {
+    TableCopySpec {
+        table,
+        sweep: SweepPredicate::Direct(sweep_where_sql),
+    }
+}
+
+/// A private-lineage entry whose rows are addressed through shared-lineage id
+/// sets.
 pub(super) const fn owned(table: &'static str, clauses: &'static [OwnerClause]) -> TableCopySpec {
     TableCopySpec {
         table,
@@ -468,11 +375,21 @@ pub(super) const fn direct(sql: &'static str) -> OwnerClause {
     OwnerClause { owner: None, sql }
 }
 
+const fn split_scope(
+    table: &'static str,
+    _copy_where_sql: &'static str,
+    sweep_where_sql: &'static str,
+) -> TableCopySpec {
+    TableCopySpec {
+        table,
+        sweep: SweepPredicate::Direct(sweep_where_sql),
+    }
+}
+
 impl TableCopySpec {
-    /// The predicate selecting the rows of this entry the project owns,
-    /// binding `?1` to the project id. Owner clauses expand to a subquery over
-    /// their id set's own manifest predicate.
-    pub(super) fn where_sql(&self) -> String {
+    /// The predicate to use when this entry's rows and every id set it addresses
+    /// them through are in the same database.
+    pub(super) fn local_where_sql(&self) -> String {
         match self.sweep {
             SweepPredicate::Direct(sql) => sql.to_string(),
             SweepPredicate::Owned(clauses) => clauses
@@ -495,63 +412,17 @@ pub(crate) async fn sweep_project_with_route(
     db: &LocalDb,
     project_id: &str,
     project_key: Option<&str>,
-    device_id: &str,
-) -> Result<bool, DbError> {
+) -> Result<(), DbError> {
     let project_id = project_id.to_string();
     let project_key = project_key.map(cairn_uri::canonical_project);
-    let device_id = device_id.to_string();
-    let now = chrono::Utc::now().timestamp();
     db.write(|conn| {
         let project_id = project_id.clone();
         let project_key = project_key.clone();
-        let device_id = device_id.clone();
         Box::pin(async move {
-            // Endorsement history survives the sweep, but no active stamp may
-            // keep spending a deleted thread's unit or endorsing deleted work.
-            let mut rows = conn
-                .query(
-                    "SELECT id FROM issues WHERE project_id=?1",
-                    (project_id.as_str(),),
-                )
-                .await?;
-            let mut issues = Vec::new();
-            while let Some(row) = rows.next().await? {
-                issues.push(row.text(0)?);
-            }
-            drop(rows);
-            let mut released = 0;
-            for id in issues {
-                released += crate::issues::endorsement::release_for_issue(
-                    conn, &id, "deleted", now, &device_id,
-                )
-                .await?;
-            }
-            let mut rows = conn
-                .query(
-                    "SELECT id FROM threads WHERE project_id=?1",
-                    (project_id.as_str(),),
-                )
-                .await?;
-            let mut threads = Vec::new();
-            while let Some(row) = rows.next().await? {
-                threads.push(row.text(0)?);
-            }
-            drop(rows);
-            for id in threads {
-                released += crate::issues::endorsement::release_for_thread(
-                    conn,
-                    &id,
-                    "thread_deleted",
-                    now,
-                    &device_id,
-                )
-                .await?;
-            }
             if let Some(project_key) = project_key.as_deref() {
                 sweep_channel_surfaces(conn, project_key).await?;
             }
-            sweep_project_rows(conn, project_id.as_str()).await?;
-            Ok(released > 0)
+            sweep_project_rows(conn, project_id.as_str()).await
         })
     })
     .await
@@ -571,7 +442,7 @@ async fn sweep_project_rows(
         if spec.table == "projects" || spec.table == "labels" {
             continue;
         }
-        let where_sql = spec.where_sql();
+        let where_sql = spec.local_where_sql();
         let bound = || vec![Value::Text(project_id.to_string())];
         let swept = match spec.table {
             "events" => crate::jobs::cleanup::delete_counted_events(conn, &where_sql, bound())
@@ -596,7 +467,7 @@ async fn sweep_project_rows(
 
 #[cfg(all(test, feature = "test-utils"))]
 pub(super) mod tests {
-    use std::collections::{BTreeSet, HashSet};
+    use std::collections::HashSet;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -604,11 +475,23 @@ pub(super) mod tests {
 
     use async_trait::async_trait;
     use cairn_db::storage::skyline_watermarks::{record_event_insert, record_vibe_change};
+    use tempfile::tempdir;
 
     use super::*;
     use crate::channels::discord::{DiscordApi, DiscordGuildPermissions, DiscordRemoteChannel};
     use crate::channels::discord_surfaces::DiscordSurfaceReconciler;
-    use crate::storage::{migrated_test_db, RowExt};
+    use crate::storage::{MigrationRunner, RowExt, TURSO_MIGRATIONS};
+
+    pub(in crate::projects) async fn migrated_db(
+        name: &str,
+        migrations: Vec<crate::storage::Migration>,
+    ) -> LocalDb {
+        let temp = tempdir().unwrap();
+        let path = temp.keep().join(name);
+        let db = LocalDb::open(path).await.unwrap();
+        MigrationRunner::new(migrations).run(&db).await.unwrap();
+        db
+    }
 
     #[derive(Default)]
     struct CountingDiscordApi {
@@ -773,13 +656,6 @@ pub(super) mod tests {
               VALUES ('issue-delete', 'project-delete', 1, 'Issue', 1, 1, 'thread-delete');
             INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
               VALUES ('execution-delete', 'recipe', 'issue-delete', 'project-delete', 'completed', 1, 1);
-            INSERT INTO queue_placements(id,project_id,execution_id) VALUES ('placement-delete','project-delete','execution-delete');
-            INSERT INTO queue_comparisons(id,project_id,execution_id) VALUES ('comparison-delete','project-delete','execution-delete');
-            INSERT INTO queue_overrides(id,project_id,execution_id,membership_id,actor_json,operation,comparison_ids_json,created_at)
-              VALUES ('override-delete','project-delete','execution-delete','membership','{}','move','["comparison-delete"]',1);
-            INSERT INTO queue_placement_jobs(id,project_id) VALUES ('placement-job-delete','project-delete');
-            INSERT INTO queue_position_locks(execution_id,project_id,membership_id,actor_json,created_at)
-              VALUES ('execution-delete','project-delete','membership','{}',1);
             INSERT INTO jobs(id, execution_id, issue_id, project_id, thread_id, status, created_at, updated_at)
               VALUES ('job-delete', 'execution-delete', 'issue-delete', 'project-delete', 'thread-delete', 'complete', 1, 1);
             INSERT INTO runs(id, issue_id, project_id, job_id, status, created_at, updated_at)
@@ -920,7 +796,8 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn routed_delete_sweeps_channel_state_and_quiets_discord() {
-        let db = Arc::new(migrated_test_db("project-delete-channels.db").await);
+        let db =
+            Arc::new(migrated_db("project-delete-channels.db", TURSO_MIGRATIONS.to_vec()).await);
         seed_complete_project_graph(&db).await;
         seed_key_addressed_channel_state(&db, "delete").await;
         db.execute_batch(
@@ -981,7 +858,7 @@ pub(super) mod tests {
         };
         assert_eq!(watermark(db.clone()).await, [(2, 1)]);
 
-        crate::projects::crud::delete_db(&db, "project-delete", "test-device")
+        crate::projects::crud::delete_db(&db, "project-delete")
             .await
             .unwrap();
 
@@ -1027,7 +904,8 @@ pub(super) mod tests {
     /// stays.
     #[tokio::test]
     async fn routed_delete_sweeps_operator_delivery_rows_by_their_message() {
-        let db = Arc::new(migrated_test_db("project-delete-operator.db").await);
+        let db =
+            Arc::new(migrated_db("project-delete-operator.db", TURSO_MIGRATIONS.to_vec()).await);
         seed_complete_project_graph(&db).await;
         db.execute_batch(
             r#"
@@ -1044,7 +922,7 @@ pub(super) mod tests {
         .await
         .unwrap();
 
-        crate::projects::crud::delete_db(&db, "project-delete", "test-device")
+        crate::projects::crud::delete_db(&db, "project-delete")
             .await
             .unwrap();
 
@@ -1076,7 +954,11 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn turso_enforces_declared_foreign_key_delete_actions() {
-        let db = migrated_test_db("project-delete-fk-enforcement.db").await;
+        let db = migrated_db(
+            "project-delete-fk-enforcement.db",
+            TURSO_MIGRATIONS.to_vec(),
+        )
+        .await;
         seed_complete_project_graph(&db).await;
 
         let error = db
@@ -1118,421 +1000,9 @@ pub(super) mod tests {
         );
     }
 
-    /// Columns that name an owner by id. A table carrying one is project-owned
-    /// whether or not a foreign key says so: the admission and launch ledgers
-    /// key on job and run ids with no constraint at all.
-    pub(in crate::projects) const OWNER_COLUMNS: &[&str] = &[
-        "project_id",
-        "project_key",
-        "issue_id",
-        "thread_id",
-        "execution_id",
-        "job_id",
-        "run_id",
-        "session_id",
-    ];
-
-    /// One declared foreign key: `child` references `parent`, and deleting the
-    /// parent row does `on_delete` (upper-case, `NO ACTION` when undeclared).
-    pub(in crate::projects) struct ForeignKey {
-        pub(in crate::projects) child: String,
-        pub(in crate::projects) parent: String,
-        pub(in crate::projects) on_delete: String,
-    }
-
-    pub(in crate::projects) async fn schema_tables(db: &LocalDb) -> Vec<String> {
-        db.query_all(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
-             AND name NOT LIKE '__turso%'",
-            (),
-            |row| row.text(0),
-        )
-        .await
-        .unwrap()
-    }
-
-    pub(in crate::projects) async fn foreign_keys(db: &LocalDb) -> Vec<ForeignKey> {
-        let mut keys = Vec::new();
-        for child in schema_tables(db).await {
-            let rows = db
-                .query_all(
-                    format!("SELECT \"table\", on_delete FROM pragma_foreign_key_list('{child}')"),
-                    (),
-                    |row| Ok((row.text(0)?, row.text(1)?.to_ascii_uppercase())),
-                )
-                .await
-                .unwrap();
-            keys.extend(rows.into_iter().map(|(parent, on_delete)| ForeignKey {
-                child: child.clone(),
-                parent,
-                on_delete,
-            }));
-        }
-        keys
-    }
-
-    /// What "project-owned" means to every project-data audit (the sweep's here,
-    /// the export's beside `export_plan`): each table with an owner-id column,
-    /// and each table a foreign-key chain ties to `projects` or to such a table,
-    /// since a child of a project-owned row is the project's too.
-    pub(in crate::projects) async fn project_owned_tables(db: &LocalDb) -> BTreeSet<String> {
-        let mut owned = BTreeSet::from(["projects".to_string()]);
-        for table in schema_tables(db).await {
-            let columns = db
-                .query_all(
-                    format!("SELECT name FROM pragma_table_info('{table}')"),
-                    (),
-                    |row| row.text(0),
-                )
-                .await
-                .unwrap();
-            if columns
-                .iter()
-                .any(|column| OWNER_COLUMNS.contains(&column.as_str()))
-            {
-                owned.insert(table);
-            }
-        }
-        let keys = foreign_keys(db).await;
-        loop {
-            let discovered: Vec<String> = keys
-                .iter()
-                .filter(|key| owned.contains(&key.parent) && !owned.contains(&key.child))
-                .map(|key| key.child.clone())
-                .collect();
-            if discovered.is_empty() {
-                break;
-            }
-            owned.extend(discovered);
-        }
-        owned
-    }
-
-    /// The tables a project's deletion empties by statement: the manifest
-    /// (less the workspace label vocabulary, which it never deletes), the
-    /// key-addressed channel ledgers, and the operator notifications that
-    /// `sweep_project_rows` clears through the notification projection first.
-    fn swept_by_statement() -> HashSet<&'static str> {
-        COPY_ORDER
-            .iter()
-            .map(|spec| spec.table)
-            .filter(|table| *table != "labels")
-            .chain(CHANNEL_KEY_ADDRESSED.iter().map(|spec| spec.table))
-            .chain(["operator_notifications"])
-            .collect()
-    }
-
-    /// The tables a project's deletion empties: those swept by statement, and
-    /// every table an `ON DELETE CASCADE` chain hangs from one of them.
-    fn swept_tables(keys: &[ForeignKey]) -> HashSet<String> {
-        let mut swept: HashSet<String> = swept_by_statement()
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        loop {
-            let discovered: Vec<String> = keys
-                .iter()
-                .filter(|key| {
-                    key.on_delete == "CASCADE"
-                        && swept.contains(&key.parent)
-                        && !swept.contains(&key.child)
-                })
-                .map(|key| key.child.clone())
-                .collect();
-            if discovered.is_empty() {
-                break;
-            }
-            swept.extend(discovered);
-        }
-        swept
-    }
-
-    /// Project-owned tables a project's deletion leaves rows in without a
-    /// recorded reason.
-    async fn unswept_project_tables(db: &LocalDb) -> Vec<String> {
-        let swept = swept_tables(&foreign_keys(db).await);
-        let excluded: HashSet<&str> = SWEEP_EXCLUDED.iter().map(|(table, _)| *table).collect();
-        project_owned_tables(db)
-            .await
-            .into_iter()
-            .filter(|table| !swept.contains(table) && !excluded.contains(table.as_str()))
-            .collect()
-    }
-
-    /// Every project-owned table is emptied when its project is deleted, by the
-    /// manifest, the channel sweep or a cascade from either, or is excluded with
-    /// a reason; a migration that adds one fails here instead of leaving its
-    /// rows behind every deleted project. The exclusions name real tables the
-    /// sweep does not also empty, and a table added in neither list is caught,
-    /// by foreign key and by owner-id column, while a cascading child is not.
-    #[tokio::test]
-    async fn sweep_manifest_covers_every_table_referencing_projects() {
-        let db = migrated_test_db("project-sweep-coverage.db").await;
-        let tables: HashSet<String> = schema_tables(&db).await.into_iter().collect();
-        let owned = project_owned_tables(&db).await;
-        for anchor in ["issues", "events", "workflow_run", "turns"] {
-            assert!(
-                owned.contains(anchor),
-                "{anchor} is not found project-owned"
-            );
-        }
-
-        let missing = unswept_project_tables(&db).await;
-        assert!(
-            missing.is_empty(),
-            "project-owned tables a project's deletion leaves rows in: {missing:?}. Add each \
-             to COPY_ORDER in projects/migrate.rs, or to SWEEP_EXCLUDED there with a \
-             one-line reason"
-        );
-        let swept = swept_tables(&foreign_keys(&db).await);
-        let mut excluded = HashSet::new();
-        for (table, reason) in SWEEP_EXCLUDED {
-            assert!(excluded.insert(*table), "{table} is excluded twice");
-            assert!(tables.contains(*table), "excluded {table} is not a table");
-            assert!(
-                !swept.contains(*table),
-                "{table} is both swept and excluded"
-            );
-            assert!(
-                !reason.trim().is_empty(),
-                "{table} is excluded without a reason"
-            );
-        }
-
-        // Negative control: a table owned by a foreign key to `projects`, one
-        // owned by an owner-id column, and a cascading child of a swept table,
-        // which deletion empties and so is not reported.
-        db.execute_batch(
-            "CREATE TABLE sweep_canary_key(id TEXT PRIMARY KEY, project TEXT REFERENCES projects(id));
-             CREATE TABLE sweep_canary_column(id TEXT PRIMARY KEY, run_id TEXT);
-             CREATE TABLE sweep_canary_cascade(id TEXT PRIMARY KEY, issue TEXT REFERENCES issues(id) ON DELETE CASCADE);",
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            unswept_project_tables(&db).await,
-            ["sweep_canary_column", "sweep_canary_key"]
-        );
-    }
-
-    /// A value one column accepts: the fixture's owner when it names one, the
-    /// first literal its `CHECK (<column> IN (...))` allows, and otherwise a
-    /// placeholder of its declared type.
-    fn seed_value(table: &str, create_sql: &str, column: &str, declared: &str) -> String {
-        let owner = match column {
-            "project_id" => Some("project-delete"),
-            "issue_id" => Some("issue-delete"),
-            "execution_id" | "owner_id" => Some("execution-delete"),
-            "job_id" | "actor_job_id" => Some("job-delete"),
-            "run_id" | "caller_run_id" | "workflow_run_id" => Some("run-delete"),
-            "session_id" => Some("session-delete"),
-            "thread_id" => Some("thread-delete"),
-            "publication_id" => Some("publications-delete"),
-            "request_id" if table != "runtime_admission_requests" => {
-                Some("runtime_admission_requests-delete")
-            }
-            _ => None,
-        };
-        if let Some(owner) = owner {
-            return format!("'{owner}'");
-        }
-        for check in [
-            format!("CHECK ({column} IN ("),
-            format!("CHECK({column} IN ("),
-        ] {
-            if let Some(at) = create_sql.find(&check) {
-                let rest = &create_sql[at + check.len()..];
-                return rest[..rest.find([',', ')']).unwrap()].trim().to_string();
-            }
-        }
-        let declared = declared.to_ascii_uppercase();
-        if declared.contains("INT") {
-            "1".into()
-        } else if declared.contains("REAL") {
-            "1.0".into()
-        } else if declared.contains("BLOB") {
-            "X'00'".into()
-        } else if column.ends_with("_json") {
-            "'{}'".into()
-        } else {
-            format!("'{table}-delete'")
-        }
-    }
-
-    /// One row in `table` that the fixture project owns, every required column
-    /// filled from the table's own schema.
-    async fn seed_owned_row(db: &LocalDb, table: &str) {
-        let create_sql = db
-            .query_opt_text(
-                format!("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '{table}'"),
-                (),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        let columns = db
-            .query_all(
-                format!(
-                    "SELECT name, type, \"notnull\", dflt_value IS NOT NULL, pk FROM pragma_table_info('{table}')"
-                ),
-                (),
-                |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?, row.i64(3)?, row.i64(4)?)),
-            )
-            .await
-            .unwrap();
-        let (names, values): (Vec<String>, Vec<String>) = columns
-            .into_iter()
-            .filter(|(name, _, notnull, defaulted, pk)| {
-                OWNER_COLUMNS.contains(&name.as_str())
-                    || *pk > 0
-                    || (*notnull == 1 && *defaulted == 0)
-                    || name == "owner_id"
-            })
-            .map(|(name, declared, ..)| {
-                let value = seed_value(table, &create_sql, &name, &declared);
-                (format!("\"{name}\""), value)
-            })
-            .unzip();
-        let sql = format!(
-            "INSERT INTO {table}({}) VALUES ({})",
-            names.join(", "),
-            values.join(", ")
-        );
-        db.execute(sql.as_str(), ())
-            .await
-            .unwrap_or_else(|error| panic!("seeding {table}: {sql}: {error}"));
-    }
-
-    /// Deleting a project empties each ledger the restored sweep audit found
-    /// its deletion leaving behind, through the manifest entry each was given.
-    #[tokio::test]
-    async fn project_deletion_empties_the_ledgers_the_sweep_audit_found() {
-        const LEDGERS: &[&str] = &[
-            "config_disables",
-            "execution_queue",
-            "executor_preparation_refusals",
-            "held_publications",
-            "ingress_endpoints",
-            "ingress_events",
-            "project_learned_requirements",
-            "ref_store_maintenance",
-            "ref_store_samples",
-            "resource_notices",
-            "route_firings",
-            "execution_supersessions",
-            "job_file_activity",
-            "job_presence",
-            "tool_analytics_hourly",
-            "run_activity_minutes",
-            "token_forecast_labels",
-            "run_batch_requests",
-            "fact_log",
-            "fact_log_wakes",
-            "pending_injections",
-            "prepared_ordinary_launches",
-            "prepared_runtime_calls",
-            "response_invocations",
-            "session_positions",
-            "turn_embeddings",
-            "workflow_call",
-            "workflow_journal",
-            "workflow_run",
-            "operator_notification_dismissals",
-            "page_calls",
-            "history_tier",
-            "history_tier_runs",
-            "history_tier_sessions",
-            "publications",
-            "publication_legs",
-        ];
-        let db = migrated_test_db("project-delete-ledgers.db").await;
-        seed_complete_project_graph(&db).await;
-        seed_owned_row(&db, "runtime_admission_requests").await;
-        for table in LEDGERS {
-            seed_owned_row(&db, table).await;
-            assert_eq!(count_rows(&db, table).await, 1, "{table} was not seeded");
-        }
-
-        crate::projects::crud::delete_db(&db, "project-delete", "test-device")
-            .await
-            .unwrap();
-
-        let kept: Vec<&str> = futures_util::future::join_all(
-            LEDGERS
-                .iter()
-                .map(|table| async { (*table, count_rows(&db, table).await) }),
-        )
-        .await
-        .into_iter()
-        .filter(|(_, rows)| *rows > 0)
-        .map(|(table, _)| table)
-        .collect();
-        assert!(kept.is_empty(), "project deletion kept rows in {kept:?}");
-    }
-
-    /// Foreign keys into a table the sweep empties that would refuse the
-    /// deletion or orphan their rows: held by a table the sweep does not empty
-    /// by statement, with an action other than `CASCADE`. `NO ACTION` and
-    /// `RESTRICT` fail the project's deletion outright once a row exists;
-    /// `SET NULL` and `SET DEFAULT` keep the row, which is only right for a
-    /// table excluded with a reason.
-    fn non_cascading_dependents(keys: &[ForeignKey]) -> Vec<String> {
-        let by_statement = swept_by_statement();
-        let swept = swept_tables(keys);
-        let excluded: HashSet<&str> = SWEEP_EXCLUDED.iter().map(|(table, _)| *table).collect();
-        let mut found: Vec<String> = keys
-            .iter()
-            .filter(|key| swept.contains(&key.parent) && !by_statement.contains(key.child.as_str()))
-            .filter(|key| match key.on_delete.as_str() {
-                "CASCADE" => false,
-                "SET NULL" | "SET DEFAULT" => !excluded.contains(key.child.as_str()),
-                _ => true,
-            })
-            .map(|key| format!("{} -> {} ({})", key.child, key.parent, key.on_delete))
-            .collect();
-        found.sort();
-        found.dedup();
-        found
-    }
-
-    /// Every foreign key that reaches, directly or through other project-owned
-    /// tables, into what a project's deletion empties either cascades or is
-    /// held by a table the sweep empties itself. A non-cascading key held
-    /// anywhere else makes deleting a project with such a row fail, or leaves
-    /// the row behind unclassified.
-    #[tokio::test]
-    async fn sweep_manifest_covers_transitive_non_cascade_dependencies() {
-        let db = migrated_test_db("project-sweep-transitive.db").await;
-        let found = non_cascading_dependents(&foreign_keys(&db).await);
-        assert!(
-            found.is_empty(),
-            "non-cascading foreign keys into tables a project's deletion empties, held by tables \
-             it does not: {found:?}. Add each holder to COPY_ORDER in projects/migrate.rs, make \
-             its key ON DELETE CASCADE, or (for SET NULL) exclude it in SWEEP_EXCLUDED with a \
-             reason"
-        );
-
-        // Negative control: a key with no delete action into a cascading child
-        // of the manifest, and an unexcluded SET NULL key into the manifest.
-        db.execute_batch(
-            "CREATE TABLE sweep_canary_cascade(id TEXT PRIMARY KEY, issue TEXT REFERENCES issues(id) ON DELETE CASCADE);
-             CREATE TABLE sweep_canary_blocking(id TEXT PRIMARY KEY, parent TEXT REFERENCES sweep_canary_cascade(id));
-             CREATE TABLE sweep_canary_nulled(id TEXT PRIMARY KEY, job TEXT REFERENCES jobs(id) ON DELETE SET NULL);",
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            non_cascading_dependents(&foreign_keys(&db).await),
-            [
-                "sweep_canary_blocking -> sweep_canary_cascade (NO ACTION)",
-                "sweep_canary_nulled -> jobs (SET NULL)",
-            ]
-        );
-    }
-
     #[tokio::test]
     async fn channel_key_manifest_covers_project_key_columns() {
-        let db = migrated_test_db("channel-key-coverage.db").await;
+        let db = migrated_db("channel-key-coverage.db", TURSO_MIGRATIONS.to_vec()).await;
         let tables = db
             .query_all(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__turso_internal_%'",

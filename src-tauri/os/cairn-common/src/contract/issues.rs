@@ -22,14 +22,12 @@ pub(crate) const ISSUE_CONTRACT: ResourceContract =
                 required: &[],
                 optional: &[
                     TITLE,
-                    KeySpec::new("endorse", KeyType::Bool, "true spends a share of your thread's one unit on this issue; false withdraws it"),
-                    KeySpec::new("reason", KeyType::Str, "why, kept with the endorsement"),
                     DESCRIPTION,
                     LABELS,
                     KeySpec::new(
                         "status",
                         KeyType::Str,
-                        "record a resolution (merged | closed | done — done means the work succeeded without landing code, as a report-ending recipe does; on an issue whose report still waits on its gate, done confirms that report as you, and is refused naming who may confirm when you may not): work still live on the issue is stopped, work that never started is cancelled (reopening picks both back up), and the reply names that work and the branches retired; to MERGE a PR, patch its create-pr artifact with action:\"merge\" instead — status:merged with an open PR is refused",
+                        "record a resolution (merged | closed): work still live on the issue is stopped, work that never started is cancelled (reopening picks both back up), and the reply names that work and the branches retired; to MERGE a PR, patch its create-pr artifact with action:\"merge\" instead — status:merged with an open PR is refused",
                     ),
                     KeySpec::new(
                         "parent",
@@ -48,7 +46,6 @@ pub(crate) const ISSUE_CONTRACT: ResourceContract =
                         KeyType::Str,
                         "in-place edit target: description | title. Without it, the description when it contains old_string, else the title when only it does (the reply says so)",
                     ),
-                    SUCCESS,
                 ],
                 label: "patch issue",
                 example: "write({changes:[{target:\"cairn://p/PROJECT/NUMBER\",mode:\"patch\",payload:{status:\"closed\"}}]}) | in-place description edit: write({changes:[{target:\"cairn://p/PROJECT/NUMBER\",mode:\"patch\",payload:{old_string:\"- old bullet\",new_string:\"- new bullet\"}}]})",
@@ -114,42 +111,6 @@ pub(crate) const THREAD_DB_SCHEMA_CONTRACT: ResourceContract = ResourceContract 
     mutations: NO_MUTATIONS,
 };
 
-pub(crate) const THREAD_CHILDREN_CONTRACT: ResourceContract = ResourceContract {
-    kind: ResourceKind::ThreadChildren,
-    uri_template: "cairn://p/{project}/{thread}/threads",
-    name: "Child threads",
-    description: "A top-level thread's child threads (tenet 1510), one level deep. Each is a thread in every respect (its own session, record, database, pages, services and wakes) addressed beneath its parent at cairn://p/{project}/{thread}/{child}, working inside the parent's charter and reporting to it: its headlines, questions and failed turns reach the parent, not the operator. Read it for each open child's charter, open questions, open issues and live headlines. Append to create one: only the parent thread itself may, from its session or a task it spawned; any other writer, including one acting for no thread, is refused, so the operator asks the parent. A child has no child threads, so a child's own address has no `threads` collection. Close a child by patching it with {status:\"closed\"}; closing the parent closes its children, and reopening the parent leaves them closed.",
-    read_projections: NO_PROJECTIONS,
-    related: NO_RELATED,
-    cross_actions: NO_CROSS_ACTIONS,
-    mutations: &[MutationSpec {
-        mode: ChangeMode::Append,
-        required: &[
-            KeySpec::new(
-                "name",
-                KeyType::Str,
-                "the child's name, unique among this thread's children: a thread name that is not one of a thread's sub-addresses (chat, db, wakes, tasks, ...)",
-            ),
-            KeySpec::with_aliases(
-                "jurisdiction",
-                &["charter"],
-                KeyType::Str,
-                "the child's charter, which works inside this thread's own",
-            ),
-        ],
-        optional: &[
-            KeySpec::new("definition", KeyType::Str, "the agent definition the child's session runs; default: the Thread agent"),
-            KeySpec::new(
-                "model",
-                KeyType::Any,
-                "the model the child starts on: {backend, model}, or a bare name whose provider the name itself implies; default: the Thread agent's selection",
-            ),
-        ],
-        label: "create child thread",
-        example: "write({changes:[{target:\"cairn:~/threads\",mode:\"append\",payload:{name:\"latency\",jurisdiction:\"Track and reduce p95 turn latency; report decisions to the parent\"}}]})",
-    }],
-};
-
 pub(crate) const THREAD_QUEUE_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadQueue,
     uri_template: "cairn://p/{project}/{thread}/queue",
@@ -165,9 +126,9 @@ pub(crate) const THREAD_DB_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadDb,
     uri_template: "cairn://p/{project}/{name}/db",
     name: "Thread database",
-    description: "This thread's own durable SQL store: a private database that survives compaction, session teardown, and executor placement. SQL is the whole grammar — CREATE TABLE declares the schema. Read it bare for a compact schema overview (tables, columns with types, each table's max rowid as a size that costs a seek rather than a count, index counts), or with ?sql= (SELECT / read-only WITH / EXPLAIN / schema PRAGMA) — from any thread, by canonical URI. There is no per-task database: cairn:~/db from a spawned task resolves to this owning thread's store. Only the owning thread (and tasks it spawned) may write SQL or grant and revoke row writes on named agent-owned tables to an issue in the same project. Every node of that issue, including its tasks, may write those rows until revocation or issue resolution; reopening does not revive a grant. Granted writes are attributed to their node, and the bare overview lists live grants. The operator, through a page the thread owns or the app's database browser, may write rows. Every store is born with the thread's record, two tables whose shape is Cairn's and whose rows are the thread's: intent (one row at /db/intent/1) and journal (a kinded running record); the compaction seed renders both (cairn://skills/thread-db). The thread's own tables never enter the seed, which carries a one-line census of them instead. Thread-store rows are not exported.",
+    description: "This thread's own durable SQL store: a private database that survives compaction, session teardown, and executor placement. SQL is the whole grammar — CREATE TABLE declares the schema. Read it bare for a compact schema overview (tables, columns with types, each table's max rowid as a size that costs a seek rather than a count, index counts), or with ?sql= (SELECT / read-only WITH / EXPLAIN / schema PRAGMA) — from any thread, by canonical URI. There is no per-task database: cairn:~/db from a spawned task resolves to this owning thread's store. Only the owning thread (and tasks it spawned) may write, and the operator, through a page the thread owns or the app's database browser, may write rows. Every store is born with the thread's record, two tables whose shape is Cairn's and whose rows are the thread's: intent (one row at /db/intent/1) and journal (a kinded running record); the compaction seed renders both (cairn://skills/thread-db). The thread's own tables never enter the seed, which carries a one-line census of them instead. Not synced.",
     read_projections: &[
-        ProjectionSpec { key: "sql", values: "read-only SELECT/WITH, EXPLAIN [QUERY PLAN], or schema PRAGMA (literal and unencoded: do not URL-encode it; omit for the schema overview); cut after 60 s" },
+        ProjectionSpec { key: "sql", values: "read-only SELECT/WITH, EXPLAIN [QUERY PLAN], or schema PRAGMA (verbatim; omit for the schema overview); cut after 60 s" },
         ProjectionSpec { key: "table", values: "NAME — one table's full column list and every index on it (columns or expressions, unique/partial marks, a partial index's WHERE predicate), no elision (overview only)" },
         ProjectionSpec { key: "offset", values: "N rows (or tables) to skip (default 0)" },
         ProjectionSpec { key: "limit", values: "N rows (default 100, max 1000); N tables in the overview (default 40, max 200)" },
@@ -189,21 +150,9 @@ pub(crate) const THREAD_DB_CONTRACT: ResourceContract = ResourceContract {
     mutations: &[MutationSpec {
         mode: ChangeMode::Patch,
         required: &[KeySpec::new("sql", KeyType::Str, "one or more statements, ; separated (DDL + DML)")],
-        optional: &[KeySpec::new("params", KeyType::Array(&KeyType::Any), "bound values: one flat array for a single statement, or one inner array per statement")],
+        optional: &[KeySpec::new("params", KeyType::Array, "bound values: one flat array for a single statement, or one inner array per statement")],
         label: "execute SQL against this thread's store",
         example: r#"write({changes:[{target:"cairn:~/db",mode:"patch",payload:{sql:"CREATE TABLE notes(body TEXT); INSERT INTO notes(body) VALUES(?)",params:[[],["durable context"]]}}]})"#,
-    }, MutationSpec {
-        mode: ChangeMode::Patch,
-        required: &[KeySpec::new("grant", KeyType::Object, "{tables: array of existing agent-owned table names (strings), to: issue URI in this project}; owner only; adds tables to an existing live grant; do not combine with sql or revoke")],
-        optional: &[],
-        label: "grant an issue row writes on named tables",
-        example: r#"write({changes:[{target:"cairn:~/db",mode:"patch",payload:{grant:{tables:["coord_children","coord_journal"],to:"cairn://p/rs/1080"}}}]})"#,
-    }, MutationSpec {
-        mode: ChangeMode::Patch,
-        required: &[KeySpec::new("revoke", KeyType::Object, "{to: issue URI, tables?: array of table names (strings)}; owner only; omit tables to revoke the whole grant; do not combine with sql or grant")],
-        optional: &[],
-        label: "revoke an issue\'s row writes on some or all tables",
-        example: r#"write({changes:[{target:"cairn:~/db",mode:"patch",payload:{revoke:{to:"cairn://p/rs/1080",tables:["coord_journal"]}}}]})"#,
     }],
 };
 
@@ -241,7 +190,7 @@ pub(crate) const THREAD_DB_TABLE_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadDbTable,
     uri_template: "cairn://p/{project}/{name}/db/{table}",
     name: "Thread database table",
-    description: "The rows of one table in this thread's database, each addressed by its own row URI when the table has a single-column primary key. Read with where= filters, ordering, and paging. Append a column map to insert a row, and the reply carries the new row's URI (a generated key included); append {rows:[...]} to insert up to 1000 in one transaction, the reply naming each row in order; add upsert:true to update a row's given columns, leaving the rest, when its primary key already exists. Patch or delete the collection with where= in the target to change every matching row; the reply carries the count, and without where= the write is refused. On a child thread's headlines, its parent patches {seen:{through:N}} (no where=) to mark them read through headline N; that cursor is the parent's own, and the operator's reading never moves it. The affordance block lists the live columns, types, nullability, and primary key. The segment `schema` is reserved: read a table named `schema` with ?sql= or the database's ?table=schema.",
+    description: "The rows of one table in this thread's database, each addressed by its own row URI when the table has a single-column primary key. Read with where= filters, ordering, and paging. Append a column map to insert a row, and the reply carries the new row's URI (a generated key included); append {rows:[...]} to insert up to 1000 in one transaction, the reply naming each row in order; add upsert:true to update a row's given columns, leaving the rest, when its primary key already exists. Patch or delete the collection with where= in the target to change every matching row; the reply carries the count, and without where= the write is refused. The affordance block lists the live columns, types, nullability, and primary key. The segment `schema` is reserved: read a table named `schema` with ?sql= or the database's ?table=schema.",
     read_projections: DB_TABLE_PROJECTIONS,
     related: &[RelatedSpec {
         label: "database overview and queries",
@@ -278,7 +227,7 @@ pub(crate) const THREAD_DB_ROW_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadDbRow,
     uri_template: "cairn://p/{project}/{name}/db/{table}/{pk}",
     name: "Thread database row",
-    description: "One row of a thread database table, addressed by its single-column primary key. Patch a column map to update it, or replace text in place in one column with {old_string, new_string, field?, replace_all?} (field defaults to the table's only non-key TEXT column, or among several to the one whose text contains old_string; these are operation keys unless the table has a column named old_string); delete to remove it. On a headlines row, {retire:true} sets until to now. The primary key is the row's address and is not patchable. A table with a composite or absent primary key has no row URIs; read its rows with ?sql= or the collection's where= filter.",
+    description: "One row of a thread database table, addressed by its single-column primary key. Patch a column map to update it, or replace text in place in one column with {old_string, new_string, field?, replace_all?} (field defaults to the table's only non-key TEXT column, or among several to the one whose text contains old_string; these are operation keys unless the table has a column named old_string); delete to remove it. The primary key is the row's address and is not patchable. A table with a composite or absent primary key has no row URIs; read its rows with ?sql= or the collection's where= filter.",
     read_projections: DB_ROW_PROJECTIONS,
     related: &[RelatedSpec {
         label: "database overview and queries",
@@ -313,11 +262,8 @@ pub(crate) const THREAD_CONTRACT: ResourceContract = ResourceContract {
     // resolves to a node-family kind whose template spells an issue coordinate a
     // thread does not have. Reading any of these addresses returns that family's
     // own affordance block, so this line only has to say the addresses exist.
-    description: "A first-class thread overview: its live children (unresolved, most recently active first, with live detail) and a count of resolved ones (merged, closed, done) with the address that lists them, then those same children's branches' literal head/base and bounded ahead/behind counts (≥ means capped; unresolved ancestry is unknown). Reading never prepares branches or acquires a checkout. Its session owns the same job-scoped resources an execution node does, addressed beneath the thread name: /chat, /queue (this thread's slice of the run queue; reorder at cairn:@/queue), /todos, /tasks, /task/{task}, /messages, /wakes, /questions, /permissions, /terminal/{slug}, /browser, /repl/{slug}, /calls, /progress, /symbols, /db, /pages, /services, /checks (the check requests it filed; append one with {suite, revision}, the revision required). The session has no branch. Branch-shaped resources (diff, changed, rebase) do not apply to the thread session itself.",
-    read_projections: &[ProjectionSpec {
-        key: "children",
-        values: "live (default: unresolved children, resolved ones counted on one line) | resolved (merged, closed or done children only, most recently resolved first) | all; the Child branches table follows the same selection",
-    }],
+    description: "A first-class thread overview, including child branches' literal head/base and bounded ahead/behind counts (≥ means capped; unresolved ancestry is unknown). Reading never prepares branches or acquires a checkout. Its session owns the same job-scoped resources an execution node does, addressed beneath the thread name: /chat, /queue (this thread's slice of the run queue; reorder at cairn:@/queue), /todos, /tasks, /task/{task}, /messages, /wakes, /questions, /permissions, /terminal/{slug}, /browser, /repl/{slug}, /calls, /progress, /symbols, /db, /pages, /services, /checks (the check requests it filed; append one with {suite, revision}, the revision required). The session has no branch. Branch-shaped resources (diff, changed, rebase) do not apply to the thread session itself.",
+    read_projections: NO_PROJECTIONS,
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
     mutations: &[
@@ -402,7 +348,7 @@ pub(crate) const ISSUE_EXECUTIONS_CONTRACT: ResourceContract =
         kind: ResourceKind::IssueExecutions,
         uri_template: "cairn://p/{project}/{number}/executions",
         name: "Issue executions",
-        description: "Executions for an issue. Every listed execution links to its snapshot at cairn://p/PROJECT/NUMBER/executions/SEQ. Withdraw held work there with standalone Patch {cancel:true}; only its authenticated filing node/thread, its actual parent thread, or the verified operator may cancel. Withdrawn history retains who acted and when, even after its gates are removed. Append {recipe?, branch?, continuity?, lifecycle?, overrides?, after?} to start a new execution programmatically. On a merged, closed or done issue this files a successor issue with the original parent and the caller's recipe, overrides and after gates, and starts the work there; the original is never reopened. Closed or done unmerged work continues from its latest branch head through continuity; merged work starts from base. An Adjusted line names the successor and starting source. A named recipe is run exactly; with none named Cairn chooses (the workspace setting defaultRecipe until a measured chooser exists; refused, naming the setting, when it is unset). The reply always carries the resolution: `recipe: <id> · <what decided it>`, what the recipe ends in (`publishes a PR`, or the artifact it hands off) with the pack recipe `report` as the alternative for a result that should not become a PR and cairn://p/PROJECT/recipes as where to define another shape, one line per agent step with what it would pick `now:` (each step selects at its own launch; a single-model allotment is `(exact)`), and the patch and re-append that change it. Every ordinary filing replaces older pending attempts atomically. A held successor leaves current canonical work running until release; an immediate successor, or the held successor's eventual release, supersedes canonical work (its nodes are fenced and its agents stopped). With `after` the execution is filed HELD and starts only when every gate clause is satisfied; a `tenet_verdict` clause holds it on the operator's verdict on a tenet. A thread of this project filing on an issue with no parent adopts it first, so the issue takes its place in that thread's slice of the run queue and its attention (plan gates, reviews, failures) reaches the thread; an existing parent of either kind, and a start by the operator or by an issue's own agent, are left as they are. A preview names the adoption it would make; a filing refused before launch adopts nothing, and one refused after keeps the adoption and says so.",
+        description: "Executions for an issue. Every listed execution links to its snapshot at cairn://p/PROJECT/NUMBER/executions/SEQ. Withdraw held work there with standalone Patch {cancel:true}; only its authenticated filing node/thread, its actual parent thread, or the verified operator may cancel. Withdrawn history retains who acted and when, even after its gates are removed. Append {recipe?, branch?, continuity?, lifecycle?, overrides?, after?} to start a new execution programmatically. On a merged or closed issue this files a successor issue with the original parent and the caller's recipe, overrides and after gates, and starts the work there; the original is never reopened. Closed unmerged work continues from its latest branch head through continuity; merged work starts from base. An Adjusted line names the successor and starting source. A named recipe is run exactly; with none named Cairn chooses (the workspace setting defaultRecipe until a measured chooser exists; refused, naming the setting, when it is unset). The reply always carries the resolution: `recipe: <id> · <what decided it>`, what the recipe ends in (`publishes a PR`, or the artifact it hands off) with the pack recipe `report` as the alternative for a result that should not become a PR and cairn://p/PROJECT/recipes as where to define another shape, one line per agent step with what it would pick `now:` (each step selects at its own launch; a single-model allotment is `(exact)`), and the patch and re-append that change it. Every ordinary filing replaces older pending attempts atomically. A held successor leaves current canonical work running until release; an immediate successor, or the held successor's eventual release, supersedes canonical work (its nodes are fenced and its agents stopped). With `after` the execution is filed HELD and starts only when every gate clause is satisfied; a `tenet_verdict` clause holds it on the operator's verdict on a tenet. A thread of this project filing on an issue with no parent adopts it first, so the issue takes its place in that thread's slice of the run queue and its attention (plan gates, reviews, failures) reaches the thread; an existing parent of either kind, and a start by the operator or by an issue's own agent, are left as they are. A preview names the adoption it would make; a filing refused before launch adopts nothing, and one refused after keeps the adoption and says so.",
         read_projections: NO_PROJECTIONS,
         related: &[RelatedSpec {
             label: "execution snapshot (SEQ from this collection; cancel held work there)",
@@ -414,9 +360,21 @@ pub(crate) const ISSUE_EXECUTIONS_CONTRACT: ResourceContract =
             mode: ChangeMode::Append,
             required: &[],
             optional: &[
-                EXECUTION_RECIPE,
-                EXECUTION_BRANCH,
-                EXECUTION_CONTINUITY,
+                KeySpec::new(
+                    "recipe",
+                    KeyType::Str,
+                    "recipe id to run exactly; omit and Cairn chooses (defaultRecipe). Discover ids via cairn://recipes",
+                ),
+                KeySpec::new(
+                    "branch",
+                    KeyType::Str,
+                    "new|base — where this execution's work lands; defaults to new (mint a branch and ship a PR). Only a recipe that declares the target accepts it",
+                ),
+                KeySpec::new(
+                    "continuity",
+                    KeyType::Str,
+                    "what this execution does with committed work earlier executions of this issue left on their branches. Defaults to auto: carry the latest valid committed head forward when exactly one exists, and refuse (naming the candidates) when several unrelated heads make 'latest' undefined. `clean` starts at the base branch and supersedes prior work; a node URI, branch name, or commit id from a refusal adopts that one. An explicit node URI can also carry a branch-bearing head from another issue in the same project. Either explicit form binds later retries too, so a head one execution sets aside is not reinstated by the next",
+                ),
                 KeySpec::new(
                     "lifecycle",
                     KeyType::Str,
@@ -494,7 +452,7 @@ pub(crate) const ISSUE_EXECUTION_CONTRACT: ResourceContract =
             mode: ChangeMode::Patch,
             required: &[KeySpec::new(
                 "after",
-                KeyType::Array(&KeyType::Object),
+                KeyType::Array,
                 "full replacement list of a HELD execution's gate clauses; a kept clause keeps its evidence, and [] starts it now. On a queued execution none of whose nodes has launched, a non-empty list holds it again on those gates: it leaves the run queue, keeps its execution number, and the acting principal is recorded (only its filing node/thread, its issue's actual parent thread, or the verified operator may do this). Refused once any node has launched",
             )],
             optional: &[],
@@ -528,7 +486,7 @@ pub(crate) const ISSUE_MESSAGES_CONTRACT: ResourceContract =
             },
             ProjectionSpec {
                 key: "offset",
-                values: "N messages skipped, oldest first; -N reads the last N (a page's footer names the next page)",
+                values: "N messages skipped, oldest first (a page's footer names the next page)",
             },
             ProjectionSpec {
                 key: "limit",
@@ -551,7 +509,7 @@ pub(crate) const ISSUE_COMMENTS_CONTRACT: ResourceContract =
         kind: ResourceKind::IssueComments,
         uri_template: "cairn://p/{project}/{number}/comments",
         name: "Issue comments",
-        description: "Stored comments on an issue, each with its stable id, source (user or agent), and timestamp. A new comment is an append to the issue URI (cairn://p/PROJECT/NUMBER); an append of content here is carried out there, and the reply says so. Edit or delete an existing one through its cairn://p/PROJECT/NUMBER/comments/{id} member URI.",
+        description: "Stored comments on an issue, each with its stable id, source (user or agent), and timestamp. Read-only here: post a new comment by appending to the issue URI (cairn://p/PROJECT/NUMBER); edit or delete an existing one through its cairn://p/PROJECT/NUMBER/comments/{id} member URI.",
         read_projections: NO_PROJECTIONS,
         related: ISSUE_COMMENTS_RELATED,
         cross_actions: NO_CROSS_ACTIONS,
@@ -584,24 +542,3 @@ pub(crate) const ISSUE_COMMENT_CONTRACT: ResourceContract =
             },
         ],
     };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn thread_db_patch_keeps_sql_primary_and_grants_separate() {
-        let mutations = THREAD_DB_CONTRACT.mutations;
-        assert_eq!(mutations.len(), 3);
-        for (spec, key) in mutations.iter().zip(["sql", "grant", "revoke"]) {
-            assert_eq!(spec.mode, ChangeMode::Patch);
-            assert_eq!(spec.required.len(), 1);
-            assert_eq!(spec.required[0].key, key);
-            for other in ["sql", "grant", "revoke"] {
-                assert_eq!(spec.accepts_key(other), other == key);
-            }
-        }
-        assert!(matches!(mutations[1].required[0].ty, KeyType::Object));
-        assert!(matches!(mutations[2].required[0].ty, KeyType::Object));
-    }
-}

@@ -51,9 +51,6 @@ pub(crate) async fn sync_live_branch_instances(
     branch: &str,
     new_tip: &str,
 ) -> Vec<String> {
-    // Every producer of a new branch head reaches this, so a live branch
-    // preview follows the same head from here.
-    crate::previews::lifecycle::note_branch_head(orch, project_id, branch, new_tip);
     let fences = live_branch_instance_fences(orch.fleet.snapshot(), project_id, branch);
 
     let mut failures = Vec::new();
@@ -66,7 +63,6 @@ pub(crate) async fn sync_live_branch_instances(
                     fence: fence.clone(),
                     base_commit: new_tip.to_string(),
                     require_clean: true,
-                    hold_for_terminal_command: false,
                 },
             )
             .await;
@@ -151,7 +147,7 @@ pub async fn sweep_terminal_dev_runners(orch: &Orchestrator) -> Result<usize, St
         for (job_id, branch, status) in rows {
             let key = stable_branch_key(&branch);
             job_branches.insert(job_id, key.clone());
-            if matches!(status.as_str(), "merged" | "closed" | "done") {
+            if matches!(status.as_str(), "merged" | "closed") {
                 terminal.insert(key);
             } else {
                 protected.insert(key);
@@ -309,14 +305,10 @@ pub async fn sweep_terminal_issue_instances(orch: &Orchestrator) -> Result<usize
                 Box::pin(async move {
                     let mut rows = conn
                         .query(
-                            concat!(
-                                "SELECT j.id, j.project_id, j.branch
+                            "SELECT j.id, j.project_id, j.branch
                              FROM jobs j
                              JOIN issues i ON i.id = j.issue_id
-                             WHERE i.status IN (",
-                                cairn_db::resolved_issue_statuses_sql!(),
-                                ")"
-                            ),
+                             WHERE i.status IN ('merged', 'closed')",
                             (),
                         )
                         .await?;
@@ -1200,7 +1192,7 @@ async fn run_launch_session_from(
         .operate_residency(
             &orch,
             ResidencyOperation::Acquire {
-                request: Box::new(ResidencyAcquireRequest {
+                request: ResidencyAcquireRequest {
                     holder: holder.clone(),
                     owner_ref: resolution.owner_ref.clone(),
                     selector: Some(resolution.selector.clone()),
@@ -1228,7 +1220,7 @@ async fn run_launch_session_from(
                         &crate::config::settings::load_fleet(&orch.config_dir),
                     ),
                     waiting_since_unix_ms: unix_time_ms(),
-                }),
+                },
             },
         )
         .await;
@@ -1330,8 +1322,7 @@ async fn run_launch_session_from(
                     measured_peak_bytes: None,
                     test_phase: None,
                 }),
-                process: Box::new(ResidentProcessSpec {
-                    preview: None,
+                process: ResidentProcessSpec {
                     stdout_framing: ResidentStreamFraming::Bytes,
                     runtime_packages: Vec::new(),
                     program: "bun".into(),
@@ -1346,7 +1337,7 @@ async fn run_launch_session_from(
                     io: ResidentProcessIoMode::Pipe,
                     node_scratch: None,
                     relay: None,
-                }),
+                },
             },
         )
         .await;
@@ -1484,6 +1475,9 @@ fn runtime_args(selector: &str, request: &DevInstanceLaunchRequest) -> Vec<Strin
         "--seed".into(),
         request.seed.clone(),
     ];
+    if request.force_copy {
+        args.push("--force-copy".into());
+    }
     for (name, value) in &request.env {
         args.push("--env".into());
         args.push(format!("{name}={value}"));
@@ -1698,8 +1692,6 @@ mod tests {
             last_affinity_key: None,
             preparation_fingerprint: None,
             residency: holder.map(|holder| cairn_common::executor_protocol::CellResidency {
-                shared_memory_acquisitions: Vec::new(),
-                retirement: None,
                 holder,
                 repository: RepositoryLocator::ManagedObjects {
                     project_id: project_id.into(),
@@ -1740,7 +1732,6 @@ mod tests {
             config.path().to_path_buf(),
             crate::resource_support::testing::port(),
         )
-        .fixture_compute_budgets()
         .jj_binary_path(jj_binary)
         .build();
         (orch, config)
@@ -1784,6 +1775,7 @@ mod tests {
             checkout: checkout.map(|path| path.to_string_lossy().into_owned()),
             source_terminal_session_id: None,
             seed: "empty".into(),
+            force_copy: false,
             env: Default::default(),
         }
     }
@@ -1802,6 +1794,7 @@ mod tests {
             ],
             "a launch without overrides keeps its command line"
         );
+        request.force_copy = true;
         request.env = std::collections::BTreeMap::from([
             ("CAIRN_API_URL".into(), "http://10.255.255.1:1".into()),
             ("RUST_LOG".into(), "cairn=debug,a=b".into()),
@@ -1809,6 +1802,7 @@ mod tests {
         assert_eq!(
             runtime_args("feature/drill", &request)[5..],
             [
+                "--force-copy",
                 "--env",
                 "CAIRN_API_URL=http://10.255.255.1:1",
                 "--env",
@@ -2066,9 +2060,7 @@ mod tests {
                 machine_services: Vec::new(),
                 credential_floor_service_residents: false,
                 resident_output_end: false,
-                terminal_command_hold: false,
                 service_bounds: None,
-                fence_unavailable: None,
             },
             current_load: 0,
             observed_at_unix_ms: 0,

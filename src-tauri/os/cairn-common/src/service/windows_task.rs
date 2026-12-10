@@ -135,14 +135,10 @@ pub const E_ACCESSDENIED: u32 = 0x8007_0005;
 /// current directory, so a supervisor or daemon sitting in the home would
 /// keep the self-uninstall from removing it. The setup script derives it the
 /// same way, from the same string.
-///
-/// The template's line endings are normalized to LF: Git for Windows checks
-/// the file out with CRLF under `core.autocrlf`, and the generated definition
-/// must be the same bytes whichever checkout it was compiled from.
 pub fn executor_task_xml(executable: &Path, config: &Path, user_sid: &str) -> String {
     let executable = executable.display().to_string();
     fill_placeholders(
-        &EXECUTOR_TASK_TEMPLATE.replace("\r\n", "\n"),
+        EXECUTOR_TASK_TEMPLATE,
         &[
             ("USER_SID", xml_escape(user_sid)),
             ("EXECUTABLE", xml_escape(&executable)),

@@ -42,37 +42,17 @@ pub(crate) async fn release_issue_dev_instances(
             .or_default()
             .push(target.branch);
     }
-    for (project_id, branches) in &dev_targets {
-        crate::dev_instances::release_issue_instances(orch, project_id, &job_ids, branches).await?;
+    for (project_id, branches) in dev_targets {
+        crate::dev_instances::release_issue_instances(orch, &project_id, &job_ids, &branches)
+            .await?;
     }
-    stop_issue_previews(orch, issue_id, &dev_targets).await
-}
-
-/// Stop the branch previews of a resolving issue, beside its dev instances.
-async fn stop_issue_previews(
-    orch: &Orchestrator,
-    issue_id: &str,
-    targets: &BTreeMap<String, Vec<String>>,
-) -> Result<(), String> {
-    let branches: Vec<(String, String)> = targets
-        .iter()
-        .flat_map(|(project_id, branches)| {
-            branches
-                .iter()
-                .map(move |branch| (project_id.clone(), branch.clone()))
-        })
-        .collect();
-    crate::previews::lifecycle::stop_issue_previews(orch, issue_id, &branches).await
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TeardownReason {
     Merged,
     Discarded,
-    /// The issue resolved done: nothing landed through a PR, but report work
-    /// often commits what it must not lose, so its branches take the merged
-    /// retention rule (unlanded commits keep the branch) rather than a discard.
-    Done,
 }
 
 #[derive(Debug, Clone)]
@@ -169,33 +149,6 @@ pub(crate) async fn settle_issue_resources(
     .await
 }
 
-/// How long settlement waits for a machine to answer a terminal stop or an
-/// environment release. The machine serialises operations on one environment,
-/// so an answer can wait behind whatever that environment is still doing (a
-/// batch's deferred dependency-catalog publication held one for 59 minutes);
-/// settlement must not wait with it. An unanswered operation is reported
-/// pending, and the resolved-resource reconcile pass retries it.
-pub(crate) const EXECUTOR_TEARDOWN_ANSWER_BOUND: std::time::Duration =
-    std::time::Duration::from_secs(30);
-
-/// `operation` answered within [`EXECUTOR_TEARDOWN_ANSWER_BOUND`], or why not.
-/// Dropping a residency operation mid-wait is safe: its dispatch guard forgets
-/// the correlation, so a late answer is discarded.
-async fn bounded_teardown<T>(
-    what: &str,
-    operation: impl std::future::Future<Output = Result<T, String>>,
-) -> Result<T, String> {
-    tokio::time::timeout(EXECUTOR_TEARDOWN_ANSWER_BOUND, operation)
-        .await
-        .unwrap_or_else(|_| {
-            Err(format!(
-                "{what} was not answered within {}s (the machine is still busy with this \
-                 environment's previous operation); the resolved-resource reconcile pass retries it",
-                EXECUTOR_TEARDOWN_ANSWER_BOUND.as_secs()
-            ))
-        })
-}
-
 async fn issue_uri(db: &LocalDb, issue_id: &str) -> String {
     db.query_opt_text(
         "SELECT 'cairn://p/' || p.key || '/' || i.number FROM issues i
@@ -219,25 +172,22 @@ async fn settle_job_resources(
     resolution: crate::transitions::Resolution,
     enrolment: Option<&str>,
 ) -> Vec<crate::issues::status::SettlementResource> {
-    use crate::issues::status::{settlement_step, SettlementOutcome, SettlementResource};
+    use crate::issues::status::{SettlementOutcome, SettlementResource};
     let issue_uri = issue_uri(db, issue_id).await;
     let mut resources = Vec::new();
-    let retention = settlement_step(issue_id, "terminal output retention", || async {
-        match issue_output_jobs(db, issue_id).await {
-            Ok(output_jobs) => {
-                retain_terminal_outputs(
-                    orch,
-                    &output_jobs,
-                    OutputRetention::Resolved {
-                        resolved_at: issue_resolved_at(db, issue_id).await,
-                    },
-                )
-                .await
-            }
-            Err(error) => Err(error),
+    let retention = match issue_output_jobs(db, issue_id).await {
+        Ok(output_jobs) => {
+            retain_terminal_outputs(
+                orch,
+                &output_jobs,
+                OutputRetention::Resolved {
+                    resolved_at: issue_resolved_at(db, issue_id).await,
+                },
+            )
+            .await
         }
-    })
-    .await;
+        Err(error) => Err(error),
+    };
     if let Err(error) = retention {
         resources.push(SettlementResource {
             uri: issue_uri.clone(),
@@ -270,14 +220,9 @@ async fn settle_job_resources(
                     let result = if already_exited {
                         Ok(crate::mcp::handlers::terminal::StopOutcome::AlreadyEnded)
                     } else {
-                        settlement_step(issue_id, "terminal stop", || {
-                            bounded_teardown(
-                                "the terminal stop",
-                                crate::mcp::handlers::terminal::stop_terminal_for_resolution(
-                                    orch, &session, resolution,
-                                ),
-                            )
-                        })
+                        crate::mcp::handlers::terminal::stop_terminal_for_resolution(
+                            orch, &session, resolution,
+                        )
                         .await
                     };
                     // Only the exit event (or liveness reconciliation) finalizes output.
@@ -330,18 +275,14 @@ async fn settle_job_resources(
         }
     }
     resources.extend(
-        settlement_step(issue_id, "owned batches", || {
-            crate::mcp::handlers::run::cancel::settle_owned_batches(
-                orch, db, job_ids, resolution, &issue_uri,
-            )
-        })
+        crate::mcp::handlers::run::cancel::settle_owned_batches(
+            orch, db, job_ids, resolution, &issue_uri,
+        )
         .await,
     );
-    match settlement_step(issue_id, "check requests", || {
-        crate::execution::checks::requests::settle_requests_for_resolution(
-            orch, db, job_ids, resolution,
-        )
-    })
+    match crate::execution::checks::requests::settle_requests_for_resolution(
+        orch, db, job_ids, resolution,
+    )
     .await
     {
         Ok(checks) => resources.extend(checks),
@@ -351,12 +292,7 @@ async fn settle_job_resources(
             diagnostic: Some(format!("check-request settlement pending: {error}")),
         }),
     }
-    resources.extend(
-        settlement_step(issue_id, "execution environments", || {
-            release_settled_job_environments(orch, db, job_ids, &issue_uri)
-        })
-        .await,
-    );
+    resources.extend(release_settled_job_environments(orch, db, job_ids, &issue_uri).await);
     let settled = !resources
         .iter()
         .any(|resource| resource.outcome == SettlementOutcome::CleanupPending);
@@ -476,12 +412,7 @@ pub(crate) async fn release_settled_job_environments(
                         if !occupancy.is_quiet() {
                             Some("execution environment still has in-flight work or resident processes".into())
                         } else {
-                            bounded_teardown(
-                                "the execution environment release",
-                                crate::fleet::residency::release(orch, &fence),
-                            )
-                            .await
-                            .err()
+                            crate::fleet::residency::release(orch, &fence).await.err()
                         }
                     } else {
                         Some("execution environment occupancy is not confirmed".into())
@@ -889,7 +820,7 @@ pub(crate) async fn resolved_resource_issues(
 }
 
 /// [`resolved_resource_issues`]' statement, binding the job id as `?1`.
-pub(crate) const RESOLVED_RESOURCE_ISSUES_SQL: &str = concat!(
+pub(crate) const RESOLVED_RESOURCE_ISSUES_SQL: &str =
     "WITH RECURSIVE ancestors(id,issue_id,parent_job_id,project_id,base_branch) AS (
              SELECT id,issue_id,parent_job_id,project_id,base_branch FROM jobs WHERE id=?1
              UNION SELECT j.id,j.issue_id,j.parent_job_id,j.project_id,j.base_branch
@@ -899,10 +830,7 @@ pub(crate) const RESOLVED_RESOURCE_ISSUES_SQL: &str = concat!(
              UNION SELECT j.issue_id FROM jobs j JOIN ancestors a
                  ON j.project_id=a.project_id AND j.branch=a.base_branch
          ) SELECT i.id,i.status FROM issues i
-             WHERE i.id IN (SELECT issue_id FROM sources) AND i.status IN (",
-    cairn_db::resolved_issue_statuses_sql!(),
-    ")"
-);
+             WHERE i.id IN (SELECT issue_id FROM sources) AND i.status IN ('merged','closed')";
 
 pub(crate) async fn cleanup_issue_jobs(
     orch: &Orchestrator,
@@ -927,7 +855,6 @@ pub(crate) async fn cleanup_issue_jobs(
     let resolution = match reason {
         TeardownReason::Merged => crate::transitions::Resolution::Merged,
         TeardownReason::Discarded => crate::transitions::Resolution::Closed,
-        TeardownReason::Done => crate::transitions::Resolution::Done,
     };
     let resources = if archive {
         settle_issue_resources(orch, &db, &issue_id, resolution).await
@@ -949,10 +876,10 @@ pub(crate) async fn cleanup_issue_jobs(
             .or_default()
             .push(target.branch.clone());
     }
-    for (project_id, branches) in &dev_targets {
-        crate::dev_instances::release_issue_instances(orch, project_id, &job_ids, branches).await?;
+    for (project_id, branches) in dev_targets {
+        crate::dev_instances::release_issue_instances(orch, &project_id, &job_ids, &branches)
+            .await?;
     }
-    stop_issue_previews(orch, &issue_id, &dev_targets).await?;
     // Retained terminal output is independent of scratch, but an unconfirmed
     // exit or an in-flight batch may still own capture state or a recoverable delta.
     let has_terminals = match orch
@@ -1010,7 +937,7 @@ async fn retire_branch(
     let keep = |why: String| log::info!("Teardown: keeping branch `{branch}`: {why}");
     let merge_target = match reason {
         TeardownReason::Discarded => None,
-        TeardownReason::Merged | TeardownReason::Done => {
+        TeardownReason::Merged => {
             match resolve_merge_target_for_source(db, issue_id, branch, &target.job_ids).await {
                 Some(merge_target) => Some(merge_target),
                 None => return keep("its merge target is unresolved".into()),
@@ -2325,7 +2252,6 @@ mod tests {
             home.path().to_path_buf(),
             crate::resource_support::testing::port(),
         )
-        .fixture_compute_budgets()
         .jj_binary_path(bin.clone())
         .build();
 
@@ -2443,7 +2369,6 @@ mod tests {
             home.path().to_path_buf(),
             crate::resource_support::testing::port(),
         )
-        .fixture_compute_budgets()
         .jj_binary_path(bin.clone())
         .build();
         let repo = project.path().to_str().unwrap().to_string();

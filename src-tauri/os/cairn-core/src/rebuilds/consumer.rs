@@ -456,8 +456,7 @@ fn median(values: &[i64]) -> Option<i64> {
 }
 
 /// Shape the card's facts. Every fact carries when it was true: the document's
-/// `observedAt`, and each check result's own run time (the card computes its
-/// age, so a stored version does not go stale by the clock alone). Check results
+/// `observedAt`, and each check result's own run time and age. Check results
 /// and compile status are reported for the operator, never gated (readiness is
 /// "builds only").
 pub(crate) fn assemble_facts(inputs: FactsInputs, now: i64) -> ActorFacts {
@@ -468,6 +467,7 @@ pub(crate) fn assemble_facts(inputs: FactsInputs, now: i64) -> ActorFacts {
             json!({
                 "check": check.check, "platform": check.platform, "verdict": check.verdict,
                 "commit": check.commit, "ranAt": check.ran_at_ms / 1000,
+                "ageSeconds": (now - check.ran_at_ms / 1000).max(0),
             })
         })
         .collect();
@@ -1280,6 +1280,7 @@ impl RebuildConsumer {
             "id": id,
             "home": self.host.home,
             "app": app,
+            "tree": root.join("tree"),
             "origin": origin,
             "commit": commit,
             "envFile": env_file.is_file().then_some(env_file),
@@ -1346,15 +1347,6 @@ impl RebuildConsumer {
                     .await
                     .map_err(|error| error.to_string())?
                     .is_some()
-                {
-                    continue;
-                }
-                // No ledger row proves the actor never launched. An
-                // acceptance a runner restart interrupted there is carried,
-                // or re-asked, on the facts standing now (tenet 1512).
-                if crate::operator_requests::carry::evaluate_gated(orch, attempt)
-                    .await
-                    .is_ok()
                 {
                     continue;
                 }

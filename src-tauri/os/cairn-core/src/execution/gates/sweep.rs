@@ -172,7 +172,6 @@ pub(crate) async fn sweep_with(
     // An owed recovery's deadline rides this timer. First, so a part of the
     // pass that fails below cannot keep a lapsed failure from opening.
     crate::notifications::open_lapsed_recoveries(orch, now).await;
-    crate::notifications::parent_wakes::deliver_due(orch, now).await;
     crate::orchestrator::wakes::recover_held_work(orch, now).await?;
     let mut report = SweepReport::default();
     let mut held = Vec::new();
@@ -241,9 +240,6 @@ pub(crate) async fn sweep_with(
     report.candidates = candidates.len();
     release_candidates(orch, &candidates, now, &mut report).await;
     report.queue = crate::execution::queue::settle_timed(orch).await?.1;
-    if let Err(error) = crate::execution::placement::jobs::sweep(orch).await {
-        log::warn!("queue placement sweep: {error}");
-    }
     // A released or superseded execution is no longer listed held, so its
     // stamp goes with this pass.
     orch.sweep_pulse.retain_evaluated(&held_ids);
@@ -613,16 +609,12 @@ async fn release_in(
     cause: ReleaseCause,
     now: i64,
 ) -> Result<ReleaseOutcome, String> {
-    let defaults = crate::execution::creation::project_default_branches(&orch.config_dir);
     let execution = execution_id.to_string();
     let outcome = db
         .write(|conn| {
-            let defaults = defaults.clone();
             let execution_id = execution.clone();
             let cause = cause.clone();
-            Box::pin(
-                async move { release_conn(conn, &*defaults, &execution_id, now, &cause).await },
-            )
+            Box::pin(async move { release_conn(conn, &execution_id, now, &cause).await })
         })
         .await
         .map_err(|error| format!("failed to release execution {execution_id}: {error}"))?;
@@ -726,7 +718,6 @@ pub(crate) enum ConnRelease {
 /// against the other's committed result.
 pub(crate) async fn release_conn(
     conn: &crate::storage::TrackedConnection,
-    defaults: &dyn cairn_workflow::advancement::ProjectDefaultBranches,
     execution_id: &str,
     now: i64,
     cause: &ReleaseCause,
@@ -819,8 +810,7 @@ pub(crate) async fn release_conn(
         .await?;
     }
 
-    crate::execution::advancement::create_jobs_for_execution_conn(conn, defaults, execution_id)
-        .await?;
+    crate::execution::advancement::create_jobs_for_execution_conn(conn, execution_id).await?;
     crate::transitions::outcome::recompute_execution_status_conn(conn, execution_id).await?;
     if let Some(issue_id) = issue_id.as_deref() {
         crate::transitions::outcome::recompute_issue_status_conn(conn, issue_id).await?;
@@ -1183,14 +1173,12 @@ pub async fn next_gate_due_after(orch: &Orchestrator, now: i64) -> Option<i64> {
         }
     }
     // A `clock` deferral on a pending approval, a headline's expiry, and an
-    // owed recovery's deadline, and a wake owed to a parent thread are due on
-    // the same bound.
+    // owed recovery's deadline are due on the same bound.
     [
         soonest,
         super::ask_conditions::next_condition_due_after(orch, now).await,
         crate::threads::headlines::next_expiry_after(now),
         crate::notifications::next_recovery_due_after(orch, now).await,
-        crate::notifications::parent_wakes::next_due_after(orch, now).await,
     ]
     .into_iter()
     .flatten()
@@ -1570,7 +1558,7 @@ pub(crate) mod tests {
                 &env,
                 "SELECT COUNT(*) FROM issues WHERE id = 'i2'
                    AND status = 'active' AND progress = 'active'
-                   AND closed_at IS NULL AND merged_at IS NULL AND done_at IS NULL"
+                   AND closed_at IS NULL AND merged_at IS NULL"
             )
             .await,
             1
@@ -1638,7 +1626,7 @@ pub(crate) mod tests {
                     &format!(
                         "SELECT COUNT(*) FROM issues WHERE id = 'i2'
                            AND status = '{expected}' AND progress = '{expected}'
-                           AND closed_at IS NULL AND merged_at IS NULL AND done_at IS NULL"
+                           AND closed_at IS NULL AND merged_at IS NULL"
                     )
                 )
                 .await,
@@ -1655,12 +1643,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_held_execution_mints_nothing_until_its_gate_and_then_advances_in_place() {
         let mut env = env("gate-sweep-release.db").await;
-        let reply = file(&env, 2, merged_after(1)).await.unwrap();
+        file(&env, 2, merged_after(1)).await.unwrap();
 
         let (held_id, status, released_at, jobs) = execution(&env, 2).await;
-        assert!(reply.contains("\nOverlap check pending."), "{reply}");
-        assert!(!reply.contains("Forecast"), "{reply}");
-        overlap_reply_agrees(&env, &reply, &held_id).await;
         assert_eq!((status.as_str(), released_at, jobs), ("held", None, 0));
         assert_eq!(
             count(&env, "SELECT COUNT(*) FROM runtime_admission_requests").await,
@@ -2098,7 +2083,7 @@ pub(crate) mod tests {
     async fn a_clock_gate_in_the_past_releases_at_creation() {
         let mut env = env("gate-sweep-clock-past.db").await;
         let past = chrono::DateTime::from_timestamp(now() - 3600, 0).unwrap();
-        let reply = file(
+        file(
             &env,
             2,
             json!([{"fact": "clock", "notBefore": past.to_rfc3339()}]),
@@ -2108,84 +2093,7 @@ pub(crate) mod tests {
         let (id, status, released_at, jobs) = execution(&env, 2).await;
         assert_eq!(status, "running");
         assert!(released_at.is_some() && jobs > 0);
-        assert_eq!(advanced(&mut env), vec![id.clone()]);
-        // Released at creation, the reply still says where it went.
-        filed_agrees(&env, &reply, &id).await;
-        overlap_reply_agrees(&env, &reply, &id).await;
-    }
-
-    async fn overlap_reply_agrees(env: &Env, reply: &str, execution_id: &str) {
-        let payload = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let payload = env.db.query_opt_text(
-                    "SELECT payload FROM queue_placement_jobs WHERE id = ?1 AND json_extract(payload, '$.foreground_finished') = 1",
-                    (format!("overlap:{execution_id}"),),
-                ).await.unwrap();
-                if let Some(payload) = payload {
-                    break serde_json::from_str::<Value>(&payload).unwrap();
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
-        }).await.expect("the actual filing reply must finish its marker without a restart");
-        assert_eq!(
-            payload["filing_outcome"]["pending"],
-            json!(reply.contains("\nOverlap check pending."))
-        );
-        if payload["filing_outcome"]["pending"] == true {
-            assert!(payload["filing_outcome"]["reason"].is_string());
-        } else {
-            assert!(payload["filing_outcome"]["reason"].is_null());
-        }
-        let reported: Vec<crate::execution::placement::overlap::OverlapNote> =
-            serde_json::from_value(payload["reported_overlaps"].clone()).unwrap();
-        for note in reported {
-            assert!(reply.contains(&note.line()), "{reply}");
-        }
-    }
-
-    async fn membership(env: &Env, execution_id: &str) -> String {
-        env.db
-            .query_opt_text(
-                "SELECT membership_id FROM run_queue WHERE execution_id = ?1",
-                (execution_id.to_string(),),
-            )
-            .await
-            .unwrap()
-            .expect("listed")
-    }
-
-    /// A filing reply names the place its placement record carries: the line
-    /// is the persisted snapshot's, on the record the capture chose, and its
-    /// queue number is the queue's own.
-    async fn filed_agrees(env: &Env, reply: &str, execution_id: &str) {
-        let (state, placement) = crate::execution::queue::filing_snapshot(&env.orch, execution_id)
-            .await
-            .unwrap();
-        let placement = placement.expect("first membership records a placement");
-        let persisted = env
-            .db
-            .query_opt_text(
-                "SELECT json_extract(payload, '$.filing_snapshot') FROM queue_placements WHERE id = ?1",
-                (placement.id.clone(),),
-            )
-            .await
-            .unwrap()
-            .expect("the reply's snapshot is persisted with its placement");
-        let snapshot: crate::execution::placement::filing::FilingSnapshot =
-            serde_json::from_str(&persisted).unwrap();
-        assert!(
-            reply.contains(&snapshot.line()),
-            "reply: {reply}\nrecord: {}",
-            snapshot.line()
-        );
-        assert_eq!(
-            snapshot.queued,
-            state.item(execution_id).and_then(|item| item.in_line())
-        );
-        assert_eq!(
-            snapshot.ranking_pending,
-            placement.status == "provisional" && snapshot.queued.is_some()
-        );
+        assert_eq!(advanced(&mut env), vec![id]);
     }
     /// A future `notBefore` bounds the sweep loop's sleep, and releases at the
     /// pass taken once it is due.
@@ -2282,9 +2190,6 @@ pub(crate) mod tests {
             project_id: "p".to_string(),
             check_name: "rust-fmt".to_string(),
             input_hash: "input-gated".to_string(),
-            governing_revision: cairn_config::project_source::ConfigRevision::InTreeCommit(
-                "commit-gated".to_string(),
-            ),
             verdict_platforms: vec!["linux".to_string()],
             verdict_environment_hash: "env-gated".to_string(),
         })));
@@ -2832,20 +2737,11 @@ pub(crate) mod tests {
             })
             .unwrap();
         file(&env, 1, json!([])).await.unwrap();
-        let reply = file(&env, 2, json!([])).await.unwrap();
+        file(&env, 2, json!([])).await.unwrap();
         let (id, _, _, jobs) = execution(&env, 2).await;
         assert!(jobs > 0);
         let queue = crate::execution::queue::read(&env.orch).await.unwrap();
         assert!(queue.item(&id).is_some() && !queue.runs(&id), "{queue:?}");
-        filed_agrees(&env, &reply, &id).await;
-        let first = membership(&env, &id).await;
-        let insertion = |state: &str, membership: &str| {
-            format!(
-                "SELECT COUNT(*) FROM queue_placement_jobs WHERE kind = 'insertion'
-                  AND execution_id = '{id}' AND membership_id = '{membership}'{state}"
-            )
-        };
-        assert_eq!(count(&env, &insertion("", &first)).await, 1);
 
         async fn as_operator(env: &Env, after: Value) -> Result<String, String> {
             let operator = CallbackRequest {
@@ -2879,11 +2775,6 @@ pub(crate) mod tests {
         let queue = crate::execution::queue::read(&env.orch).await.unwrap();
         assert!(queue.item(&id).is_none(), "{queue:?}");
         assert_eq!(
-            count(&env, &insertion(" AND state = 'cancelled'", &first)).await,
-            1,
-            "leaving the list ends that membership's obligation"
-        );
-        assert_eq!(
             count(
                 &env,
                 "SELECT COUNT(*) FROM execution_supersessions
@@ -2898,22 +2789,6 @@ pub(crate) mod tests {
         sweep_at(&env.orch, now()).await.unwrap();
         let (_, _, released_at, jobs) = execution(&env, 2).await;
         assert!(released_at.is_some() && jobs > 0);
-        // The gate release is a first membership again: a new incarnation
-        // with its own obligation and provisional placement.
-        let second = membership(&env, &id).await;
-        assert_ne!(second, first);
-        assert_eq!(count(&env, &insertion("", &second)).await, 1);
-        assert_eq!(
-            count(
-                &env,
-                &format!(
-                    "SELECT COUNT(*) FROM queue_placements
-                      WHERE execution_id = '{id}' AND membership_id = '{second}' AND status = 'provisional'"
-                ),
-            )
-            .await,
-            1
-        );
         env.db
             .execute(
                 "UPDATE jobs SET status = 'running' WHERE execution_id = ?1",

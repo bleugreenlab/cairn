@@ -17,13 +17,136 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
     ChaCha20Poly1305, Nonce,
 };
+use crypto_box::{aead::OsRng, PublicKey, SalsaBox, SecretKey};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
 
 /// Machine identifier used to derive the at-rest key. Re-exported from the
 /// identity module so there is a single implementation across the crate.
 pub use crate::credentials::crypto::get_machine_id;
+
+/// Generate a new X25519 relay keypair.
+///
+/// Returns `(public_key_base64, secret_key_base64)`.
+pub fn generate_keypair() -> (String, String) {
+    let secret_key = SecretKey::generate(&mut OsRng);
+    let public_key = secret_key.public_key();
+
+    (
+        BASE64.encode(public_key.as_bytes()),
+        BASE64.encode(secret_key.to_bytes()),
+    )
+}
+
+pub fn public_key_for_private(private_key_b64: &str) -> Result<String, String> {
+    let bytes = BASE64
+        .decode(private_key_b64)
+        .map_err(|e| format!("Invalid secret key base64: {e}"))?;
+    let secret =
+        SecretKey::from_slice(&bytes).map_err(|_| "Invalid secret key format".to_string())?;
+    Ok(BASE64.encode(secret.public_key().as_bytes()))
+}
+
+/// Decrypt a relay sealed-box payload using a base64-encoded X25519 secret key.
+pub fn decrypt_payload(encrypted_b64: &str, secret_key_b64: &str) -> Result<String, String> {
+    let encrypted = BASE64
+        .decode(encrypted_b64)
+        .map_err(|e| format!("Invalid base64: {e}"))?;
+    let secret_bytes = BASE64
+        .decode(secret_key_b64)
+        .map_err(|e| format!("Invalid secret key base64: {e}"))?;
+
+    if secret_bytes.len() != 32 {
+        return Err("Invalid secret key length".to_string());
+    }
+
+    let secret_key = SecretKey::from_slice(&secret_bytes)
+        .map_err(|_| "Invalid secret key format".to_string())?;
+    if encrypted.len() < 32 {
+        return Err("Encrypted payload too short".to_string());
+    }
+
+    let ephemeral_public_bytes: [u8; 32] = encrypted[..32]
+        .try_into()
+        .map_err(|_| "Invalid ephemeral public key")?;
+    let ciphertext = &encrypted[32..];
+
+    let ephemeral_public_key = PublicKey::from(ephemeral_public_bytes);
+    let recipient_public_key = secret_key.public_key();
+
+    let mut hasher = Sha256::new();
+    hasher.update(ephemeral_public_key.as_bytes());
+    hasher.update(recipient_public_key.as_bytes());
+    let hash_result = hasher.finalize();
+    let nonce: [u8; 24] = hash_result[..24]
+        .try_into()
+        .map_err(|_| "Failed to derive nonce")?;
+
+    let salsa_box = SalsaBox::new(&ephemeral_public_key, &secret_key);
+    let decrypted = salsa_box
+        .decrypt((&nonce).into(), ciphertext)
+        .map_err(|_| "Decryption failed")?;
+
+    String::from_utf8(decrypted).map_err(|e| format!("Invalid UTF-8: {e}"))
+}
+
+/// The version byte a sealed-v2 body starts with.
+const SEALED_V2_VERSION: u8 = 0x02;
+
+/// Open a relay sealed-v2 body: base64 of `0x02 || crypto_box_seal`, the
+/// format the api seals every verified external endpoint's event in.
+///
+/// A body sealed to another key fails as `Decryption failed`, the same error
+/// [`decrypt_payload`] gives, so callers read both as a key mismatch.
+pub fn open_sealed_v2(encrypted_b64: &str, secret_key_b64: &str) -> Result<String, String> {
+    let encrypted = BASE64
+        .decode(encrypted_b64)
+        .map_err(|e| format!("Invalid base64: {e}"))?;
+    let Some((&SEALED_V2_VERSION, sealed)) = encrypted.split_first() else {
+        return Err("Not a sealed-v2 body: the version byte is not 0x02".to_string());
+    };
+    let secret_bytes = BASE64
+        .decode(secret_key_b64)
+        .map_err(|e| format!("Invalid secret key base64: {e}"))?;
+    let secret_key = SecretKey::from_slice(&secret_bytes)
+        .map_err(|_| "Invalid secret key format".to_string())?;
+    let opened = secret_key
+        .unseal(sealed)
+        .map_err(|_| "Decryption failed".to_string())?;
+    String::from_utf8(opened).map_err(|e| format!("Invalid UTF-8: {e}"))
+}
+
+/// Seal `plaintext` to a relay public key in the v2 format the api writes.
+#[cfg(test)]
+pub(crate) fn seal_v2_for_test(plaintext: &str, public_key_b64: &str) -> String {
+    let recipient = PublicKey::from(
+        <[u8; 32]>::try_from(BASE64.decode(public_key_b64).unwrap().as_slice()).unwrap(),
+    );
+    let sealed = recipient.seal(&mut OsRng, plaintext.as_bytes()).unwrap();
+    let mut out = vec![SEALED_V2_VERSION];
+    out.extend_from_slice(&sealed);
+    BASE64.encode(out)
+}
+
+/// Seal `plaintext` to a relay public key in the v1 format the api writes, so
+/// tests can feed the relay consumer real ciphertext.
+#[cfg(test)]
+pub(crate) fn seal_payload_for_test(plaintext: &str, public_key_b64: &str) -> String {
+    let recipient = PublicKey::from(
+        <[u8; 32]>::try_from(BASE64.decode(public_key_b64).unwrap().as_slice()).unwrap(),
+    );
+    let ephemeral = SecretKey::generate(&mut OsRng);
+    let mut hasher = Sha256::new();
+    hasher.update(ephemeral.public_key().as_bytes());
+    hasher.update(recipient.as_bytes());
+    let nonce: [u8; 24] = hasher.finalize()[..24].try_into().unwrap();
+    let sealed = SalsaBox::new(&recipient, &ephemeral)
+        .encrypt((&nonce).into(), plaintext.as_bytes())
+        .unwrap();
+    let mut out = ephemeral.public_key().as_bytes().to_vec();
+    out.extend_from_slice(&sealed);
+    BASE64.encode(out)
+}
 
 /// Version byte prefixing the ChaCha20-Poly1305 ciphertext format.
 const VERSION: u8 = 0x01;
@@ -124,15 +247,11 @@ pub fn encrypt_private_key(private_key: &str, machine_id: &str) -> Result<String
     encrypt_at_rest(private_key, machine_id, RELAY_KEY_DOMAIN)
 }
 
-/// Decrypt the relay E2E private key (or X-Wing sealing seed) from storage,
-/// wiped from memory when dropped.
+/// Decrypt the relay E2E private key from storage.
 ///
 /// Supports both the current ChaCha20-Poly1305 format and the legacy XOR format
 /// written by older builds.
-pub fn decrypt_private_key(
-    encrypted_b64: &str,
-    machine_id: &str,
-) -> Result<Zeroizing<String>, String> {
+pub fn decrypt_private_key(encrypted_b64: &str, machine_id: &str) -> Result<String, String> {
     let encrypted = BASE64
         .decode(encrypted_b64)
         .map_err(|e| format!("Invalid base64: {e}"))?;
@@ -142,26 +261,90 @@ pub fn decrypt_private_key(
     }
 
     if encrypted[0] == VERSION && encrypted.len() >= 29 {
-        decrypt_chacha20(&encrypted, machine_id, RELAY_KEY_DOMAIN).map(Zeroizing::new)
+        decrypt_chacha20(&encrypted, machine_id, RELAY_KEY_DOMAIN)
     } else {
         // Legacy XOR format.
         let key = derive_storage_key(machine_id, RELAY_KEY_DOMAIN);
-        let decrypted: Zeroizing<Vec<u8>> = Zeroizing::new(
-            encrypted
-                .iter()
-                .enumerate()
-                .map(|(i, b)| b ^ key[i % 32])
-                .collect(),
-        );
-        std::str::from_utf8(&decrypted)
-            .map(|text| Zeroizing::new(text.to_owned()))
-            .map_err(|e| format!("Invalid UTF-8: {e}"))
+        let decrypted: Vec<u8> = encrypted
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ key[i % 32])
+            .collect();
+        String::from_utf8(decrypted).map_err(|e| format!("Invalid UTF-8: {e}"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_payload_rejects_short_ciphertext() {
+        let secret_key = BASE64.encode([0u8; 32]);
+        let payload = BASE64.encode([1, 2, 3, 4]);
+        decrypt_payload(&payload, &secret_key).unwrap_err();
+    }
+
+    #[test]
+    fn decrypts_typescript_relay_sealed_box_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/relay-sealed-box.json"))
+                .unwrap();
+        let plaintext = decrypt_payload(
+            fixture["ciphertext"].as_str().unwrap(),
+            fixture["recipientSecretKey"].as_str().unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(plaintext, fixture["plaintext"].as_str().unwrap());
+    }
+
+    #[test]
+    fn opens_typescript_sealed_v2_fixture() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/relay-sealed-box-v2.json"
+        ))
+        .unwrap();
+        let plaintext = open_sealed_v2(
+            fixture["ciphertext"].as_str().unwrap(),
+            fixture["recipientSecretKey"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            plaintext.as_bytes(),
+            fixture["plaintext"].as_str().unwrap().as_bytes()
+        );
+        // The fixture shares v1's recipient key, so one install key opens both.
+        let v1: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/relay-sealed-box.json"))
+                .unwrap();
+        assert_eq!(fixture["recipientSecretKey"], v1["recipientSecretKey"]);
+    }
+
+    #[test]
+    fn each_opener_refuses_the_other_format() {
+        let v1: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/relay-sealed-box.json"))
+                .unwrap();
+        let v2: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/relay-sealed-box-v2.json"
+        ))
+        .unwrap();
+        let key = v1["recipientSecretKey"].as_str().unwrap();
+        assert!(open_sealed_v2(v1["ciphertext"].as_str().unwrap(), key).is_err());
+        assert!(decrypt_payload(v2["ciphertext"].as_str().unwrap(), key).is_err());
+    }
+
+    #[test]
+    fn a_sealed_v2_body_for_another_key_is_a_decryption_failure() {
+        let (public_key, _) = generate_keypair();
+        let (_, other_secret) = generate_keypair();
+        let sealed = seal_v2_for_test("{}", &public_key);
+        assert_eq!(
+            open_sealed_v2(&sealed, &other_secret).unwrap_err(),
+            "Decryption failed"
+        );
+    }
 
     #[test]
     fn roundtrip_under_app_key_domain() {
@@ -206,7 +389,7 @@ mod tests {
     fn relay_private_key_chacha_roundtrip() {
         let enc = encrypt_private_key("relay-priv", "machine-A").unwrap();
         assert_eq!(
-            decrypt_private_key(&enc, "machine-A").unwrap().as_str(),
+            decrypt_private_key(&enc, "machine-A").unwrap(),
             "relay-priv"
         );
     }
@@ -224,6 +407,6 @@ mod tests {
             .map(|(i, b)| b ^ key[i % 32])
             .collect();
         let legacy = BASE64.encode(&xor);
-        assert_eq!(decrypt_private_key(&legacy, machine).unwrap().as_str(), pt);
+        assert_eq!(decrypt_private_key(&legacy, machine).unwrap(), pt);
     }
 }

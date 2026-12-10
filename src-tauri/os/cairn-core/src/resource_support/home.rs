@@ -3,7 +3,20 @@
 
 use crate::mcp::types::McpCallbackRequest;
 
-pub use cairn_uri::{home_relative_suffix, project_relative_suffix};
+/// The part of a `cairn:~` shorthand that hangs beneath the run's home, or
+/// `None` when the URI is not home-relative at all. `cairn:~` itself yields an
+/// empty suffix — the home resource, not something under it.
+pub fn home_relative_suffix(uri: &str) -> Option<&str> {
+    uri.strip_prefix("cairn:~/")
+        .or_else(|| (uri == "cairn:~").then_some(""))
+}
+
+/// The part of a `cairn:@` shorthand that hangs beneath the run's project.
+/// Both the documented slash form and the forgiving slashless form are accepted.
+pub fn project_relative_suffix(uri: &str) -> Option<&str> {
+    let suffix = uri.strip_prefix("cairn:@")?;
+    Some(suffix.strip_prefix('/').unwrap_or(suffix))
+}
 
 /// Join a home-relative URI onto a home URI that has ALREADY been resolved.
 ///
@@ -18,8 +31,8 @@ pub fn resolve_home_relative_against(home_uri: &str, uri: &str) -> Option<String
             let project_uri = project_uri_from_home(home_uri)?;
             return Some(format!("{project_uri}/{suffix}"));
         }
-        return Some(if suffix.is_empty() || suffix.starts_with('?') {
-            format!("{home_uri}{suffix}")
+        return Some(if suffix.is_empty() {
+            home_uri.to_string()
         } else {
             resolve_home_suffix(home_uri, suffix)
         });
@@ -61,12 +74,12 @@ pub async fn resolve_home_relative_resource_uri(
 /// Home-relative suffixes that a delegated task resolves against its OWNING
 /// NODE rather than itself.
 ///
-/// Each is a property of the branch, not of the agent reading it: a task edits
-/// its owning node's worktree, so the workspace diff and the symbols parsed
-/// from it are the node's, and a conflict resolution session belongs to the
-/// branch the node owns, as is the branch's preview. A task has none of its
-/// own, and leaving these task-scoped would produce a URI that names nothing.
-pub const BRANCH_SCOPED_HOME_SUFFIXES: &[&str] = &["diff", "rebase", "symbols", "preview"];
+/// Both are properties of the branch, not of the agent reading them: a task edits
+/// its owning node's worktree, so the workspace diff is the node's, and a
+/// conflict resolution session belongs to the branch the node owns. A task has
+/// neither of its own, and leaving these task-scoped would produce a URI that
+/// names nothing.
+pub const BRANCH_SCOPED_HOME_SUFFIXES: &[&str] = &["diff", "rebase"];
 
 /// Home-relative suffixes that belong to the CONVERSATION a home sits in rather
 /// than to the home itself.
@@ -115,7 +128,10 @@ pub fn resolve_home_suffix(home_uri: &str, suffix: &str) -> String {
     }
     // Project only these capabilities upward; every other home-relative resource
     // remains task-owned.
-    if matches_suffix(BRANCH_SCOPED_HOME_SUFFIXES) {
+    let branch_scoped = BRANCH_SCOPED_HOME_SUFFIXES
+        .iter()
+        .any(|name| suffix == *name || suffix.starts_with(&format!("{name}?")));
+    if branch_scoped {
         // The first `/task/` is where the owning node ends, however deep the
         // task path beneath it runs.
         if let Some((node_uri, task_path)) = home_uri.split_once(cairn_uri::TASK_PATH_SEPARATOR) {

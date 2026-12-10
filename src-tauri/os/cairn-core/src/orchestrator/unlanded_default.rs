@@ -117,9 +117,8 @@ impl Incident {
             "The store's `{branch}` is at `{local}`, ahead of origin's `{origin}` by commits no \
              landing produced: no merged pull request into `{branch}` ends at `{local}`, so \
              something committed straight onto the default branch. Until the store and origin \
-             agree, every landing and base carry onto `{branch}` is refused. Inspect branches \
-             already prepared onto that tip before resetting: resetting the default does not \
-             remove the commits they already carry. Read them with `cairn:@/vcs/log?to={branch}` and decide: \
+             agree, every landing into `{branch}` is refused, and work prepared onto `{branch}` \
+             carries those commits. Read them with `cairn:@/vcs/log?to={branch}` and decide: \
              publish them after review, or put the store's `{branch}` back on origin's tip.",
             local = short(&self.local),
             origin = short(&self.origin),
@@ -409,22 +408,11 @@ async fn compare(
     let Ok(local) = cairn_vcs::resolve_coordinate(&store, branch).await else {
         return Comparison::Unknown;
     };
-    compare_tips(db, project_id, &store, branch, local, origin).await
-}
-
-async fn compare_tips(
-    db: &LocalDb,
-    project_id: &str,
-    store: &Path,
-    branch: &str,
-    local: String,
-    origin: String,
-) -> Comparison {
     if local == origin {
         return Comparison::NotAhead;
     }
     let contains = |commit: String, ancestor: String| {
-        let store = store.to_path_buf();
+        let store = store.clone();
         async move {
             cairn_vcs::commit_stamp(&store, &commit, Some(&ancestor))
                 .await
@@ -453,73 +441,6 @@ async fn compare_tips(
     }
 }
 
-/// Base carry accepts origin's tip or an ahead tip produced by a recorded
-/// landing. Foreign, diverged, and unknown tips are refused. The caller holds
-/// the store lock when admitting a replay and again before installation.
-pub(crate) async fn refuse_base_carry(
-    db: &LocalDb,
-    project_id: &str,
-    repo: &Path,
-    store: &Path,
-    branch: &str,
-) -> Result<(), String> {
-    let (repo_path, store_path, branch_name) =
-        (repo.to_path_buf(), store.to_path_buf(), branch.to_string());
-    let state = tokio::task::spawn_blocking(move || {
-        let remotes = crate::env::git()
-            .arg("remote")
-            .current_dir(repo_path)
-            .output()
-            .map_err(|error| format!("read project remotes: {error}"))?;
-        if !remotes.status.success() {
-            return Err("could not establish whether the project has an origin remote".to_string());
-        }
-        if !String::from_utf8_lossy(&remotes.stdout)
-            .lines()
-            .any(|remote| remote == "origin")
-        {
-            return Ok(None);
-        }
-        crate::jj::read_local_branch_state(&store_path, &branch_name).map(Some)
-    })
-    .await
-    .map_err(|error| format!("read default base: {error}"))??;
-    let Some(state) = state else {
-        return Ok(());
-    };
-    let (Some(local), Some(origin)) = (state.bookmark, state.origin) else {
-        return Err(format!(
-            "base carry onto default `{branch}` is refused: its store/origin equality is unknown; \
-             sync origin before retrying; the branch was left unchanged"
-        ));
-    };
-    if local == origin {
-        return Ok(());
-    }
-    let comparison =
-        compare_tips(db, project_id, store, branch, local.clone(), origin.clone()).await;
-    if matches!(comparison, Comparison::NotAhead)
-        && landed_by_a_merge(db, project_id, branch, &local).await?
-        && cairn_vcs::commit_stamp(store, &local, Some(&origin))
-            .await
-            .map_err(|error| error.to_string())?
-            .contains
-            == Some(true)
-    {
-        return Ok(());
-    }
-    let reason = match comparison {
-        Comparison::Ahead { .. } => "it carries commits no landing produced",
-        Comparison::NotAhead => "origin sync has not settled",
-        Comparison::Unknown => "their relationship could not be established",
-    };
-    Err(format!(
-        "base carry onto default `{branch}` is refused: the store is at {local}, not origin's \
-         {origin}; {reason}. Publish after review or restore the default to origin before \
-         retrying; the branch was left unchanged"
-    ))
-}
-
 /// Whether a merged pull request into `branch` produced `commit`.
 pub(crate) async fn landed_by_a_merge(
     db: &LocalDb,
@@ -546,12 +467,7 @@ async fn notify_threads(orch: &Orchestrator, db: &LocalDb, incident: &Incident) 
             .read(move |conn| {
                 let (project_id, lookup) = (project_id.clone(), lookup.clone());
                 Box::pin(async move {
-                    crate::threads::thread_id_by_home_conn(
-                        conn,
-                        &project_id,
-                        &cairn_uri::ThreadHome::top(lookup.as_str()),
-                    )
-                    .await
+                    crate::threads::thread_id_by_name_conn(conn, &project_id, &lookup).await
                 })
             })
             .await;

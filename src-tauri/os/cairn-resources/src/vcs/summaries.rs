@@ -6,13 +6,11 @@ use futures_util::{stream, StreamExt};
 
 use super::{ancestry_answer, capped, escape_table, AncestryAnswer, Orchestrator, QUERY_LIMIT};
 use crate::common::read_resource;
-use crate::thread_seed::ChildSelection;
 use cairn_core::internal::storage::{LocalDb, RowExt};
 
 pub(crate) enum BranchSummaryScope {
     Issue(i32),
-    /// A thread's children's branches, for the children its root read lists.
-    Thread(String, ChildSelection),
+    Thread(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,84 +31,49 @@ pub(crate) async fn branch_summaries(
     let project = project.to_string();
     let heading = match &scope {
         BranchSummaryScope::Issue(_) => "Branches",
-        BranchSummaryScope::Thread(..) => "Child branches",
+        BranchSummaryScope::Thread(_) => "Child branches",
     };
-    let loaded = async {
-        let (project_id, repo_path, stored_default) =
-            read_resource(db, move |conn| {
-                Box::pin(async move {
-                    let mut projects = conn.query(
-                    "SELECT id, repo_path, default_branch FROM projects WHERE key = ?1 LIMIT 1",
-                    params![project],
-                ).await.map_err(|e| e.to_string())?;
-                    let Some(row) = projects.next().await.map_err(|e| e.to_string())? else {
-                        return Err("project not found".to_string());
-                    };
-                    Ok((
-                        row.text(0).map_err(|e| e.to_string())?,
-                        row.opt_text(1).map_err(|e| e.to_string())?,
-                        row.opt_text(2).map_err(|e| e.to_string())?,
-                    ))
-                })
-            })
-            .await?;
-        // Read outside the database read: the selected source may be a
-        // workspace config store, and no read connection waits on it.
-        let config = match repo_path.as_deref().filter(|path| !path.trim().is_empty()) {
-            Some(_) => Some(
-                cairn_core::config::project_source_context::ProjectSourceContext::load_in(
-                    db,
-                    &orch.config_dir,
-                    &project_id,
-                )
-                .await?,
-            ),
-            None => None,
-        };
-        let default_branch = cairn_core::config::project_settings::effective_default_branch(
-            config.as_ref().map(|config| config.source()).as_ref(),
-            stored_default.as_deref(),
-        );
-        read_resource(db, move |conn| {
-            Box::pin(async move {
-                let (predicate, selector) = match scope {
-                    BranchSummaryScope::Issue(number) => (
-                        "i.number = CAST(?2 AS INTEGER)".to_string(),
-                        number.to_string(),
-                    ),
-                    BranchSummaryScope::Thread(thread_id, selection) => (
-                        format!(
-                            "i.parent_thread_id = ?2 AND {}",
-                            selection.issue_predicate()
-                        ),
-                        thread_id,
-                    ),
-                };
-                let sql = format!(
-                    "SELECT DISTINCT i.number, j.branch, COALESCE(j.base_branch, ?3)
+    let loaded = read_resource(db, move |conn| {
+        Box::pin(async move {
+            let mut projects = conn.query(
+                "SELECT id, repo_path, default_branch FROM projects WHERE key = ?1 LIMIT 1",
+                params![project],
+            ).await.map_err(|e| e.to_string())?;
+            let Some(row) = projects.next().await.map_err(|e| e.to_string())? else {
+                return Err("project not found".to_string());
+            };
+            let project_id = row.text(0).map_err(|e| e.to_string())?;
+            let repo_path = row.opt_text(1).map_err(|e| e.to_string())?;
+            let stored_default = row.opt_text(2).map_err(|e| e.to_string())?;
+            let default_branch = cairn_core::config::project_settings::effective_default_branch(
+                repo_path.as_deref().map(std::path::Path::new),
+                stored_default.as_deref(),
+            );
+            drop(projects);
+            let (predicate, selector) = match scope {
+                BranchSummaryScope::Issue(number) => ("i.number = CAST(?2 AS INTEGER)", number.to_string()),
+                BranchSummaryScope::Thread(name) => ("i.parent_thread_id = (SELECT id FROM threads WHERE project_id = ?1 AND name = ?2)", name),
+            };
+            let sql = format!(
+                "SELECT DISTINCT i.number, j.branch, COALESCE(j.base_branch, ?3)
                  FROM issues i JOIN jobs j ON j.issue_id = i.id
                  WHERE i.project_id = ?1 AND {predicate}
                    AND j.branch IS NOT NULL AND j.branch != ''
                  ORDER BY i.number, j.branch, COALESCE(j.base_branch, ?3)"
-                );
-                let mut rows = conn
-                    .query(&sql, params![project_id.as_str(), selector, default_branch])
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let mut branches = Vec::new();
-                while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
-                    branches.push(BranchRow {
-                        issue: row.i64(0).map_err(|e| e.to_string())?,
-                        branch: row.text(1).map_err(|e| e.to_string())?,
-                        base: row.text(2).map_err(|e| e.to_string())?,
-                    });
-                }
-                Ok((project_id, repo_path, branches))
-            })
+            );
+            let mut rows = conn.query(&sql, params![project_id.as_str(), selector, default_branch])
+                .await.map_err(|e| e.to_string())?;
+            let mut branches = Vec::new();
+            while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+                branches.push(BranchRow {
+                    issue: row.i64(0).map_err(|e| e.to_string())?,
+                    branch: row.text(1).map_err(|e| e.to_string())?,
+                    base: row.text(2).map_err(|e| e.to_string())?,
+                });
+            }
+            Ok((project_id, repo_path, branches))
         })
-        .await
-    }
-    .await;
+    }).await;
     let (project_id, repo_path, rows) = match loaded {
         Ok(loaded) => loaded,
         Err(error) => {

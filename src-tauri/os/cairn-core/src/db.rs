@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::services::EventEmitter;
-use crate::storage::{search_backfill, DbResult, LocalDb, SearchIndex};
+use crate::storage::{DbResult, LocalDb, SearchIndex};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -202,16 +202,7 @@ impl DbState {
                     .await
                 {
                     Ok(Some(_)) => apply_pending_search(&local, &index).await.map(|_| ()),
-                    // Nothing live is waiting: the next window of a backfill
-                    // is queued and drained now.
-                    Ok(None) => match search_backfill::enqueue_step(&local).await {
-                        Ok(Some(step)) => {
-                            log_backfill_step(&step);
-                            apply_pending_search(&local, &index).await.map(|_| ())
-                        }
-                        Ok(None) => Ok(()),
-                        Err(error) => Err(error),
-                    },
+                    Ok(None) => Ok(()),
                     Err(error) => Err(error),
                 };
                 // One warning per distinct failure, not one per tick.
@@ -232,22 +223,6 @@ impl DbState {
 
 /// How often the background search drain looks for pending outbox rows.
 const SEARCH_DRAIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// A backfill's start and finish, with how many rows it queued and how long
-/// it took; the steps between are silent.
-fn log_backfill_step(step: &search_backfill::BackfillStep) {
-    if step.started {
-        log::info!("search backfill {} started", step.name);
-    }
-    if let Some((began, finished)) = step.completed {
-        log::info!(
-            "search backfill {} queued {} rows in {} s",
-            step.name,
-            step.enqueued,
-            finished - began
-        );
-    }
-}
 
 /// One drain batch of the private database's outbox, limited to the projects
 /// it is authoritative for (and workspace posts).
@@ -339,7 +314,7 @@ pub struct StartupRecovery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::SearchIndex;
+    use crate::storage::{MigrationRunner, SearchIndex};
 
     async fn db_state(name: &str) -> DbState {
         let local = Arc::new(crate::storage::migrated_test_db(name).await);
@@ -349,9 +324,12 @@ mod tests {
     }
 
     async fn storeless_private_db(dir: &std::path::Path) -> LocalDb {
-        LocalDb::open_migrated_without_archive_for_test(dir.join("cairn.db"))
+        let db = LocalDb::open(dir.join("cairn.db")).await.unwrap();
+        MigrationRunner::new(crate::storage::TURSO_MIGRATIONS.to_vec())
+            .run(&db)
             .await
-            .unwrap()
+            .unwrap();
+        db
     }
 
     #[tokio::test]

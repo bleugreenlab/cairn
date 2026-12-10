@@ -32,15 +32,12 @@ pub(crate) const SERVICE_START_MODE: &str = "service";
 /// is the same for both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceOwner {
-    /// Declared in the project's selected config source: `.cairn/services/<id>/`
-    /// at the InTree base tip, or `services/<id>/` at Workspace store HEAD.
+    /// Declared in the project's repository, `.cairn/services/<id>/` at the
+    /// base-branch tip.
     Project,
     /// Written by one thread at `cairn:~/services/<name>`. `id` keys every
-    /// record the service has; `home` is the thread's address, for its home.
-    Thread {
-        id: String,
-        home: cairn_uri::ThreadHome,
-    },
+    /// record the service has; `name` is the thread's address, for its home.
+    Thread { id: String, name: String },
     /// Shipped by an installed pack and run on one machine the fleet row
     /// (`buildSlots.machineServices`) selects it on: one cell per machine.
     /// Belongs to no project. `key` is `pack:<pack>@<machine>`, held so
@@ -85,7 +82,7 @@ impl ServiceOwner {
     pub(crate) fn acting_home(&self, project_key: &str) -> String {
         match self {
             ServiceOwner::Project => cairn_uri::build_project_uri(project_key),
-            ServiceOwner::Thread { home, .. } => cairn_uri::build_thread_uri(project_key, home),
+            ServiceOwner::Thread { name, .. } => cairn_uri::build_thread_uri(project_key, name),
             ServiceOwner::Pack { machine, .. } => executor_uri(machine),
         }
     }
@@ -94,8 +91,8 @@ impl ServiceOwner {
     pub fn home(&self, project_key: &str, service: &str) -> String {
         match self {
             ServiceOwner::Project => cairn_uri::build_project_service_uri(project_key, service),
-            ServiceOwner::Thread { home, .. } => {
-                cairn_uri::build_thread_service_uri(project_key, home, service)
+            ServiceOwner::Thread { name, .. } => {
+                cairn_uri::build_thread_service_uri(project_key, name, service)
             }
             ServiceOwner::Pack { machine, .. } => executor_uri(machine),
         }

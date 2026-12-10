@@ -54,10 +54,6 @@ pub struct AuthorityPromptDetail {
     /// The originating verb request, re-dispatched verbatim once a grant is
     /// minted.
     pub request: McpCallbackRequest,
-    /// Queue moves may be answered after the originating call has returned.
-    /// Such a card owns only its isolated move, never the caller's turn/batch.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub queue_move_ask: bool,
 }
 
 impl AuthorityPromptDetail {
@@ -81,7 +77,6 @@ impl AuthorityPromptDetail {
             principal,
             audience,
             request,
-            queue_move_ask: false,
         }
     }
 
@@ -96,27 +91,6 @@ impl AuthorityPromptDetail {
 pub fn parse_authority_detail(tool_input: &str) -> Option<AuthorityPromptDetail> {
     let detail: AuthorityPromptDetail = serde_json::from_str(tool_input).ok()?;
     (detail.kind == AUTHORITY_KIND).then_some(detail)
-}
-
-/// File an already-adjudicated queue move without yielding its caller. The
-/// embedded request contains exactly one move, not the original write batch.
-pub async fn ask_queue_move(
-    orch: &Orchestrator,
-    actor: &AuthorityActor,
-    request: McpCallbackRequest,
-    authority: &AuthorityRequest,
-    reason: AuthorityReason,
-) -> Result<String, String> {
-    let mut detail = AuthorityPromptDetail::new(
-        "write",
-        authority,
-        reason,
-        actor.principal.clone(),
-        actor.audience.clone(),
-        request,
-    );
-    detail.queue_move_ask = true;
-    super::permission::file_queue_move_ask(orch, &detail).await
 }
 
 /// The outcome of raising an authority boundary.
@@ -276,7 +250,6 @@ mod tests {
     };
     fn detail() -> AuthorityPromptDetail {
         AuthorityPromptDetail {
-            queue_move_ask: false,
             kind: AUTHORITY_KIND.to_string(),
             verb: "write".to_string(),
             act: None,

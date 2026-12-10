@@ -22,9 +22,24 @@ use super::vocabulary::{GateContext, GateOutcome, GateVocabulary};
 use crate::issues::relations::{canonicalize_issue_uri, issue_uri_for_id};
 use crate::routes::{FactRegistry, TriggerClause};
 use crate::storage::{DbError, DbResult};
-use cairn_workflow::gates::store::waited_edge;
 
-/// The edge facts (of [`cairn_workflow::gates::store::ISSUE_EDGE_FACTS`]) another execution of the SAME issue can satisfy ("build held
+/// The facts whose clause names an issue the gated execution waits on: every
+/// fact whose evidence that issue's own work produces (its resolution, its pull
+/// request, an artifact its jobs confirm, a check verdict on its branch). Each
+/// is a wait edge, so each can close a cycle.
+///
+/// `tenet_verdict` is deliberately absent here and from
+/// [`SELF_PRODUCIBLE_FACTS`]: only the operator answers a tenet, so no
+/// execution can produce that fact, its clause waits on no issue, and it can
+/// close no wait cycle.
+const ISSUE_EDGE_FACTS: &[&str] = &[
+    "issue_resolution",
+    "pr_state",
+    "artifact_confirmed",
+    "check_verdict",
+];
+
+/// The edge facts another execution of the SAME issue can satisfy ("build held
 /// until this issue's plan is confirmed"). A self-edge on one of these is a
 /// wait rather than a cycle while such a producer is live; a self-edge on any
 /// other edge fact is always a cycle, since an issue cannot wait on its own
@@ -83,74 +98,6 @@ pub fn parse_after(value: Option<&Value>, key: &str) -> Result<Vec<TriggerClause
         .collect()
 }
 
-/// Why a `merged` clause on a report-ending issue is filed as `done`.
-const REPORT_RESOLUTION_REASON: &str =
-    "that issue's recipe ends in a report, so it resolves done and can never merge";
-
-/// Map each `issue_resolution` clause naming `merged` on an issue whose
-/// canonical execution runs a report-ending recipe to `done`, returning one
-/// adjustment per clause changed.
-///
-/// Agents name `merged` out of habit when they mean "once that work lands";
-/// filed as written, such a clause could only ever be foreclosed. An issue
-/// with no canonical execution, or one that cannot be read, is left as
-/// written: it could still be given a recipe that merges.
-pub async fn adjust_report_resolutions(
-    orch: &crate::orchestrator::Orchestrator,
-    clauses: &mut [TriggerClause],
-    key: &str,
-) -> Vec<cairn_common::adjustment::Adjustment> {
-    let ctx = super::vocabulary::GateContext::new(orch, orch.services.clock.now());
-    let mut adjustments = Vec::new();
-    for (index, clause) in clauses.iter_mut().enumerate() {
-        if clause.get("fact").and_then(Value::as_str) != Some("issue_resolution")
-            || clause.get("resolution").and_then(Value::as_str) != Some("merged")
-        {
-            continue;
-        }
-        let Some(uri) = clause
-            .get("issue")
-            .and_then(Value::as_str)
-            .and_then(|raw| canonicalize_issue_uri(raw).ok())
-        else {
-            continue;
-        };
-        if !issue_ends_in_report(&ctx, &uri).await {
-            continue;
-        }
-        clause.insert("resolution".into(), Value::String("done".into()));
-        adjustments.push(cairn_common::adjustment::Adjustment::new(
-            format!("{key}[{index}].resolution"),
-            "`merged`",
-            "`done`",
-            REPORT_RESOLUTION_REASON,
-        ));
-    }
-    adjustments
-}
-
-async fn issue_ends_in_report(ctx: &super::vocabulary::GateContext<'_>, uri: &str) -> bool {
-    let owned = uri.to_string();
-    ctx.db_for_issue(uri)
-        .await
-        .read(move |conn| {
-            let uri = owned.clone();
-            Box::pin(async move {
-                let Some(issue) = crate::issues::relations::resolve_issue_uri(conn, &uri).await?
-                else {
-                    return Ok(false);
-                };
-                crate::execution::report_resolution::issue_runs_report_recipe_conn(
-                    conn,
-                    issue.issue_id.as_str(),
-                )
-                .await
-            })
-        })
-        .await
-        .unwrap_or(false)
-}
-
 fn example_clause() -> String {
     gate_vocabulary()
         .sources()
@@ -199,6 +146,17 @@ pub fn canonical_predicates(clauses: &[TriggerClause], key: &str) -> Result<Vec<
 /// one that names an issue.
 fn waited_issue(predicate_json: &str) -> Option<String> {
     waited_edge(predicate_json).map(|(_, issue)| issue)
+}
+
+/// The fact and canonical issue of a wait edge.
+fn waited_edge(predicate_json: &str) -> Option<(String, String)> {
+    let clause: TriggerClause = serde_json::from_str(predicate_json).ok()?;
+    let fact = clause.get("fact")?.as_str()?;
+    if !ISSUE_EDGE_FACTS.contains(&fact) {
+        return None;
+    }
+    let issue = canonicalize_issue_uri(clause.get("issue")?.as_str()?).ok()?;
+    Some((fact.to_string(), issue))
 }
 
 /// The wait-edge predicates among `predicates` whose evidence already says yes.
@@ -642,12 +600,10 @@ async fn write_gates(
         .await
         .map_err(|error| error.to_string())?;
     let now = orch.services.clock.now();
-    let defaults = crate::execution::creation::project_default_branches(&orch.config_dir);
     let (execution, gates_owned, label_owned) =
         (execution_id.to_string(), gates.to_vec(), label.to_string());
     let (released, reheld_issue) = db
         .write(|conn| {
-            let defaults = defaults.clone();
             let execution_id = execution.clone();
             let gates = gates_owned.clone();
             let label = label_owned.clone();
@@ -779,7 +735,6 @@ async fn write_gates(
                 if gates.is_empty() {
                     let released = super::sweep::release_conn(
                         conn,
-                        &*defaults,
                         &execution_id,
                         now,
                         &super::sweep::ReleaseCause::GatesRemoved,
@@ -858,13 +813,6 @@ async fn write_gates(
         super::sweep::ConnRelease::NotHeld => {}
     }
     let evaluation = super::sweep::evaluate_execution(orch, execution_id).await?;
-    if reheld.is_none() && !evaluation.released {
-        // The replaced gates may add or drop demand on another issue's entry;
-        // settle so the queue records it now rather than at the next sweep.
-        if let Err(error) = crate::execution::queue::settle(orch).await {
-            log::warn!("run queue could not settle after gating {execution_id}: {error}");
-        }
-    }
     if let Some(by) = reheld {
         let now_waits = if evaluation.released {
             "every gate is already satisfied, so it rejoined the end of the run queue".to_string()

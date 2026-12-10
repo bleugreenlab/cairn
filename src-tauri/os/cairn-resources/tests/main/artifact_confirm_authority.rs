@@ -198,7 +198,7 @@ async fn seed(db: &LocalDb, filing: Filing) {
         "INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason, created_at, ended_at, updated_at)
            VALUES ('t-planner', 's-job-planner', 'job-planner', 1, 'complete', 'initial', 1, 2, 2);
          INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, created_at, updated_at, confirmed)
-           VALUES ('artifact-plan', 'job-planner', 'plan', '{\"title\":\"Plan\",\"summary\":\"s\",\"content\":\"step one\"}', 1, 'plan', 3, 3, 0);",
+           VALUES ('artifact-plan', 'job-planner', 'plan', '{\"title\":\"Plan\",\"summary\":\"s\",\"content\":\"c\"}', 1, 'plan', 3, 3, 0);",
     );
     db.execute_script(&sql).await.unwrap();
 }
@@ -266,182 +266,10 @@ async fn assert_refused(
     );
 }
 
-/// `run_id` reads the plan and then confirms it.
 async fn assert_confirms(orch: &Orchestrator, db: &LocalDb, run_id: &str) {
-    read_plan_as(orch, run_id).await;
     let result = confirm_as(orch, Some(run_id)).await;
     assert!(result.contains("gate resolved"), "{run_id}: {result}");
     assert!(plan_confirmed(db).await, "{run_id}");
-}
-
-async fn read_plan_as(orch: &Orchestrator, run_id: &str) {
-    let read = common::read_resource_as_run(orch, PLAN_URI, Some(run_id)).await;
-    assert!(read.contains("# Plan"), "{run_id}: {read}");
-}
-
-/// The planner writes plan version `version` with `content`.
-async fn write_plan_version(db: &LocalDb, version: i64, content: &str) {
-    db.execute(
-        format!(
-            "INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, created_at, updated_at, confirmed)
-               VALUES ('artifact-plan-v{version}', 'job-planner', 'plan', '{{\"title\":\"Plan\",\"summary\":\"s\",\"content\":\"{content}\"}}', {version}, 'plan', {at}, {at}, 0)",
-            at = 3 + version,
-        ),
-        (),
-    )
-    .await
-    .unwrap();
-}
-
-/// The plan version that is confirmed, if any.
-async fn confirmed_version(db: &LocalDb) -> Option<i64> {
-    db.query_one(
-        "SELECT MAX(version) FROM artifacts WHERE job_id = 'job-planner' AND confirmed = 1",
-        (),
-        |row| row.opt_i64(0),
-    )
-    .await
-    .unwrap()
-}
-
-async fn confirm_version_as(orch: &Orchestrator, run_id: &str, version: i64) -> String {
-    common::change_resource_as_run(
-        orch,
-        json!([{"target": PLAN_URI, "mode": "patch", "payload": {"confirmed": true, "version": version}}]),
-        Some(run_id),
-    )
-    .await
-}
-
-/// `result` refused the confirmation, showing the diff from `from` to `to`
-/// (`removed` and `added` being the content lines that differ) and saying how
-/// to confirm `to`.
-fn assert_shows_diff(result: &str, from: i64, to: i64, removed: &str, added: &str) {
-    for needle in [
-        format!("Here is what changed from v{from} to v{to}"),
-        "```diff".to_string(),
-        format!("--- v{from}"),
-        format!("+++ v{to}"),
-        format!("-{removed}"),
-        format!("+{added}"),
-        "Nothing was confirmed and the gate is still pending.".to_string(),
-        format!("Send `confirmed:true` again to confirm v{to}."),
-    ] {
-        assert!(result.contains(&needle), "missing {needle:?}: {result}");
-    }
-    assert!(!result.contains("gate resolved"), "{result}");
-}
-
-/// A node reads v1, the producer writes v2, and the node's confirmation is
-/// refused with the v1 to v2 diff. That reply counts as reading v2, so the
-/// next confirmation applies and names v2.
-#[tokio::test]
-async fn a_confirmation_of_a_version_newer_than_the_one_read_shows_what_changed() {
-    let (_temp, db, orch) = fixture(THREAD_FILED).await;
-    read_plan_as(&orch, "run-design").await;
-    write_plan_version(&db, 2, "step two").await;
-
-    let refused = confirm_as(&orch, Some("run-design")).await;
-    assert!(
-        refused.contains("This artifact is now v2; you last read v1."),
-        "{refused}"
-    );
-    assert_shows_diff(&refused, 1, 2, "step one", "step two");
-    assert_eq!(confirmed_version(&db).await, None);
-
-    let confirmed = confirm_as(&orch, Some("run-design")).await;
-    assert!(
-        confirmed.contains("Confirmed planner/plan v2; gate resolved"),
-        "{confirmed}"
-    );
-    assert_eq!(confirmed_version(&db).await, Some(2));
-}
-
-#[tokio::test]
-async fn a_confirmation_of_the_version_read_applies_at_once() {
-    let (_temp, db, orch) = fixture(THREAD_FILED).await;
-    write_plan_version(&db, 2, "step two").await;
-    read_plan_as(&orch, "run-design").await;
-    let confirmed = confirm_as(&orch, Some("run-design")).await;
-    assert!(
-        confirmed.contains("Confirmed planner/plan v2; gate resolved"),
-        "{confirmed}"
-    );
-    assert_eq!(confirmed_version(&db).await, Some(2));
-}
-
-/// A named version wins over what was read: it confirms exactly that version
-/// while it is current, and is refused with the diff when it is not.
-#[tokio::test]
-async fn a_named_version_confirms_only_while_it_is_current() {
-    let (_temp, db, orch) = fixture(THREAD_FILED).await;
-    write_plan_version(&db, 2, "step two").await;
-
-    let refused = confirm_version_as(&orch, "run-design", 1).await;
-    assert!(
-        refused.contains("You named v1, but this artifact is now v2."),
-        "{refused}"
-    );
-    assert_shows_diff(&refused, 1, 2, "step one", "step two");
-    assert_eq!(confirmed_version(&db).await, None);
-
-    let confirmed = confirm_version_as(&orch, "run-design", 2).await;
-    assert!(
-        confirmed.contains("Confirmed planner/plan v2; gate resolved"),
-        "{confirmed}"
-    );
-    assert_eq!(confirmed_version(&db).await, Some(2));
-}
-
-/// A version written between the refusal and the next confirmation is
-/// refused again, showing only what changed since the refusal showed.
-#[tokio::test]
-async fn a_version_written_after_the_diff_reply_is_refused_again() {
-    let (_temp, db, orch) = fixture(THREAD_FILED).await;
-    read_plan_as(&orch, "run-design").await;
-    write_plan_version(&db, 2, "step two").await;
-    let first = confirm_as(&orch, Some("run-design")).await;
-    assert_shows_diff(&first, 1, 2, "step one", "step two");
-
-    write_plan_version(&db, 3, "step three").await;
-    let second = confirm_as(&orch, Some("run-design")).await;
-    assert!(
-        second.contains("This artifact is now v3; you last read v2."),
-        "{second}"
-    );
-    assert_shows_diff(&second, 2, 3, "step two", "step three");
-    assert_eq!(confirmed_version(&db).await, None);
-
-    let confirmed = confirm_as(&orch, Some("run-design")).await;
-    assert!(
-        confirmed.contains("Confirmed planner/plan v3; gate resolved"),
-        "{confirmed}"
-    );
-    assert_eq!(confirmed_version(&db).await, Some(3));
-}
-
-/// A confirmer that never read the artifact is shown the whole of it, and
-/// confirms with its next `confirmed:true`.
-#[tokio::test]
-async fn a_blind_confirmation_is_shown_the_whole_artifact() {
-    let (_temp, db, orch) = fixture(THREAD_FILED).await;
-    let refused = confirm_as(&orch, Some("run-design")).await;
-    for needle in [
-        "This artifact is now v1, and you have not read it.",
-        "Here is the whole of v1:",
-        "# Plan",
-        "step one",
-        "Send `confirmed:true` again to confirm v1.",
-    ] {
-        assert!(refused.contains(needle), "missing {needle:?}: {refused}");
-    }
-    assert!(!plan_confirmed(&db).await);
-    let confirmed = confirm_as(&orch, Some("run-design")).await;
-    assert!(
-        confirmed.contains("Confirmed planner/plan v1; gate resolved"),
-        "{confirmed}"
-    );
-    assert!(plan_confirmed(&db).await);
 }
 
 const DESIGN_OR_OPERATOR: &str = "cairn://p/cfa/design (this issue's gate owner) or the operator";
@@ -559,14 +387,14 @@ async fn operator_confirms(orch: &Orchestrator, db: &LocalDb) {
     let operator = Confirmer::Operator(cairn_common::identity::PrincipalRef::Machine {
         device_id: "desktop-device".to_string(),
     });
-    confirm_gated_artifact(orch, "job-planner", &operator, None)
+    confirm_gated_artifact(orch, "job-planner", &operator)
         .await
         .expect("the operator confirms any gate");
     assert!(plan_confirmed(db).await);
     assert_eq!(refusals(db).await, before);
     // Confirming a confirmed gate asks for what is already so: it succeeds,
     // writes nothing, and names when the gate was confirmed.
-    let again = confirm_gated_artifact(orch, "job-planner", &operator, None).await;
+    let again = confirm_gated_artifact(orch, "job-planner", &operator).await;
     assert!(
         matches!(&again, Ok(Confirmed::Already { at }) if *at > 1_000_000_000),
         "{again:?}"

@@ -39,13 +39,6 @@ pub enum SessionEvent {
         backend_session_id: Option<String>,
         model: Option<String>,
     },
-    /// The subscription tier the runtime reported at session open. Absent
-    /// fields mean it reported no tier, not a free subscription.
-    SubscriptionTier {
-        provider: String,
-        id: Option<String>,
-        name: Option<String>,
-    },
     /// Streamed assistant text. `parent_tool_use_id` names the sub-agent tool
     /// call it belongs to, when not the primary conversation.
     TextDelta {

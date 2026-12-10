@@ -36,9 +36,6 @@ pub const ROW_LABEL_PREVIEW: usize = 120;
 /// they started; `latest`, `turn_offset`, and `turn_limit` then order and page
 /// the selected turns whole; `unabridged` and `inline_diffs` are the
 /// reseed-fidelity knobs, whose defaults keep the output the lean digest.
-/// These are rendering windows, not exclusive source boundaries. For an exact
-/// replacement prefix, cut source events before building the transcript (and
-/// before pairing tool results); trimming these rendered turns is too late.
 #[derive(Debug, Clone, Default)]
 pub struct DigestOptions {
     /// Keep only turns that started at or after this epoch second.

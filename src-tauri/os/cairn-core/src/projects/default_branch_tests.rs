@@ -1,6 +1,6 @@
 pub use super::testing::*;
 use super::*;
-use crate::config::project_source::live_config_path;
+use crate::config::project_settings::get_project_config_path;
 use std::sync::Arc;
 fn declare(branch: &str) -> Option<DefaultBranchChange<'_>> {
     Some(DefaultBranchChange {
@@ -21,9 +21,6 @@ async fn change_default(
         &fixture.repo,
         change,
         held,
-        Some(&PrincipalRef::Machine {
-            device_id: "test".into(),
-        }),
         timeout,
         |config| {
             config.setup_commands = Some(vec!["echo changed".to_string()]);
@@ -37,7 +34,7 @@ async fn change_default(
 /// along with it.
 #[tokio::test]
 async fn busy_store_refuses_a_default_change_before_any_write() {
-    let fixture = unversioned_fixture().await;
+    let fixture = fixture().await;
     let _preparation = fixture
         .orch
         .hold_jj_store_lock_on_another_task(
@@ -57,14 +54,14 @@ async fn busy_store_refuses_a_default_change_before_any_write() {
     .unwrap_err();
 
     assert_eq!(fixture.stored_default().await.as_deref(), Some("main"));
-    assert!(!live_config_path(&fixture.repo).exists());
+    assert!(!get_project_config_path(&fixture.repo).exists());
 }
 /// A base preparation that holds the guard reads one default for its whole
 /// critical section: a concurrent default change waits for the guard and lands
 /// only after the preparation releases it.
 #[tokio::test]
 async fn default_change_waits_for_a_base_preparation_holding_the_guard() {
-    let fixture = Arc::new(unversioned_fixture().await);
+    let fixture = Arc::new(fixture().await);
     let preparation_guard = fixture
         .orch
         .acquire_jj_store_lock(
@@ -102,7 +99,7 @@ async fn default_change_waits_for_a_base_preparation_holding_the_guard() {
 /// with file targets) lends it, and the change completes inside that hold.
 #[tokio::test]
 async fn held_guard_is_lent_rather_than_reacquired() {
-    let fixture = Arc::new(unversioned_fixture().await);
+    let fixture = Arc::new(fixture().await);
     let task = {
         let fixture = fixture.clone();
         cairn_common::task::spawn(async move {
@@ -130,66 +127,10 @@ async fn held_guard_is_lent_rather_than_reacquired() {
         .unwrap();
     assert_eq!(fixture.stored_default().await.as_deref(), Some("develop"));
 }
-/// A versioned checkout cannot be changed through the direct settings writer.
-#[tokio::test]
-async fn versioned_default_change_preserves_declaration_and_row() {
-    let fixture = fixture().await;
-    let config = live_config_path(&fixture.repo);
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    let original = "defaultBranch: main\nsetupCommands:\n  - echo original\n";
-    std::fs::write(&config, original).unwrap();
-    git(&["add", ".cairn/config.yaml"], &fixture.repo);
-    git(&["commit", "-qm", "declare default"], &fixture.repo);
-    let before = crate::jj::tests::git_stdout(&fixture.repo, &["rev-parse", "HEAD"]);
-    let error = change_default(&fixture, declare("develop"), None, Duration::from_secs(5))
-        .await
-        .unwrap_err();
-    assert!(error.contains("reviewed branch"), "{error}");
-    assert_eq!(fixture.stored_default().await.as_deref(), Some("main"));
-    assert_eq!(std::fs::read_to_string(config).unwrap(), original);
-    assert_eq!(
-        crate::jj::tests::git_stdout(&fixture.repo, &["rev-parse", "HEAD"]),
-        before
-    );
-}
-/// A stored default may follow a reviewed declaration without rewriting it.
-#[tokio::test]
-async fn versioned_noop_config_allows_database_default_transition() {
-    let fixture = fixture().await;
-    let config = live_config_path(&fixture.repo);
-    for declaration in [None, Some("release")] {
-        if let Some(branch) = declaration {
-            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-            std::fs::write(&config, format!("defaultBranch: {branch}\n")).unwrap();
-        }
-        let before = std::fs::read(&config).ok();
-        let branch = declaration.unwrap_or("develop");
-        write_project_settings_within(
-            &fixture.orch,
-            &fixture.orch.db.local,
-            "p",
-            &fixture.repo,
-            Some(DefaultBranchChange {
-                branch,
-                config: ConfigDefault::FollowIfDeclared,
-            }),
-            None,
-            Some(&PrincipalRef::Machine {
-                device_id: "test".into(),
-            }),
-            Duration::from_secs(5),
-            |_| Ok(()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(fixture.stored_default().await.as_deref(), Some(branch));
-        assert_eq!(std::fs::read(&config).ok(), before);
-    }
-}
 /// A held guard on another store does not stand in for this project's guard.
 #[tokio::test]
 async fn guard_on_another_store_does_not_cover_the_project() {
-    let fixture = unversioned_fixture().await;
+    let fixture = fixture().await;
     let other = fixture
         .orch
         .acquire_jj_store_lock(
@@ -221,7 +162,7 @@ async fn guard_on_another_store_does_not_cover_the_project() {
 /// declaration only where one exists, since a declared value wins.
 #[tokio::test]
 async fn follow_if_declared_rewrites_only_an_existing_declaration() {
-    let fixture = unversioned_fixture().await;
+    let fixture = fixture().await;
     let follow = |branch| {
         Some(DefaultBranchChange {
             branch,
@@ -251,7 +192,7 @@ async fn declared_checks_reads_default_tip_without_committing_local_edits() {
         return;
     };
     let fixture = fixture().await;
-    let config = live_config_path(&fixture.repo);
+    let config = get_project_config_path(&fixture.repo);
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     std::fs::write(&config, "checks:\n  unit:\n    command: echo committed\n").unwrap();
     git(&["add", ".cairn/config.yaml"], &fixture.repo);
@@ -277,131 +218,4 @@ async fn declared_checks_reads_default_tip_without_committing_local_edits() {
         before,
         "observing the committed declarations must create no commit"
     );
-}
-
-/// Two Workspace settings edits planned on the same store commit, as two
-/// writers that read it at once: edits to different keys both land as their
-/// own commits; edits to one key leave the first and refuse the second.
-#[tokio::test(flavor = "multi_thread")]
-async fn concurrent_workspace_settings_edits_land_unless_they_change_the_same_key() {
-    use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
-    let fixture = unversioned_fixture().await;
-    let orch = &fixture.orch;
-    let principal = PrincipalRef::Machine {
-        device_id: "settings-test".into(),
-    };
-    let store = ProjectConfigStore::initialize(&orch.config_dir, "p", &principal).unwrap();
-    store
-        .transaction(
-            store.snapshot().unwrap().sha(),
-            &principal,
-            "seed",
-            &[StoreEffect::Write {
-                path: "config.yaml".into(),
-                bytes: b"# kept\nsetupCommands: [seed]\n".to_vec(),
-            }],
-        )
-        .unwrap();
-    orch.db
-        .local
-        .execute(
-            "UPDATE projects SET config_source = 'workspace' WHERE id = 'p'",
-            (),
-        )
-        .await
-        .unwrap();
-    let context = || ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, "p");
-    // Two writers whose edits are planned on the same commit, then released
-    // together on real threads: one wins the compare-and-swap and the other
-    // re-plans onto its commit.
-    type Edit = fn(&mut ProjectSettingsFile);
-    let race = |contexts: [ProjectSourceContext; 2], edits: [Edit; 2]| {
-        let runtime = tokio::runtime::Handle::current();
-        let barrier = std::sync::Barrier::new(2);
-        cairn_platform::runtime_regions::hand_off_and_block(|| {
-            std::thread::scope(|scope| {
-                let writers: Vec<_> = contexts
-                    .iter()
-                    .zip(edits)
-                    .map(|(context, edit)| {
-                        let (runtime, barrier, principal) = (&runtime, &barrier, &principal);
-                        scope.spawn(move || {
-                            let _runtime = runtime.enter();
-                            let prepared =
-                                prepare_project_settings(&context.source(), |settings| {
-                                    edit(settings);
-                                    Ok(())
-                                })
-                                .unwrap();
-                            barrier.wait();
-                            publish_workspace_settings(orch, context, principal, prepared)
-                        })
-                    })
-                    .collect();
-                writers
-                    .into_iter()
-                    .map(|writer| writer.join().unwrap())
-                    .collect::<Vec<_>>()
-            })
-        })
-    };
-    let commits = || {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(store.snapshot().unwrap().repo_path())
-            .args(["rev-list", "--count", "refs/heads/config"])
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout)
-            .unwrap()
-            .trim()
-            .parse::<u32>()
-            .unwrap()
-    };
-    let settings = || {
-        let head = store.snapshot().unwrap();
-        crate::config::project_settings::load_project_settings_read_only(
-            &ProjectConfigSource::Workspace { snapshot: &head },
-        )
-    };
-
-    let before = commits();
-    let different_keys: [Edit; 2] = [
-        |s| s.setup_commands = Some(vec!["first".into()]),
-        |s| s.default_branch = Some("develop".into()),
-    ];
-    let outcomes = race(
-        [context().await.unwrap(), context().await.unwrap()],
-        different_keys,
-    );
-    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
-    assert_eq!(commits(), before + 2);
-    let both = settings();
-    assert_eq!(both.setup_commands.unwrap(), ["first"]);
-    assert_eq!(both.default_branch.as_deref(), Some("develop"));
-    let head = store.snapshot().unwrap();
-    assert!(head
-        .file("config.yaml")
-        .unwrap()
-        .unwrap()
-        .starts_with(b"# kept\n"));
-
-    let same_key: [Edit; 2] = [
-        |s| s.setup_commands = Some(vec!["one".into()]),
-        |s| s.setup_commands = Some(vec!["two".into()]),
-    ];
-    let outcomes = race(
-        [context().await.unwrap(), context().await.unwrap()],
-        same_key,
-    );
-    let refusals: Vec<_> = outcomes.iter().filter_map(|o| o.as_ref().err()).collect();
-    assert_eq!(refusals.len(), 1, "{outcomes:?}");
-    assert!(
-        refusals[0].starts_with("Refused: setupCommands changed"),
-        "{}",
-        refusals[0]
-    );
-    let winner = if outcomes[0].is_ok() { "one" } else { "two" };
-    assert_eq!(settings().setup_commands.unwrap(), [winner]);
-    assert_eq!(commits(), before + 3);
 }

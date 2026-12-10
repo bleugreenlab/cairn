@@ -154,7 +154,6 @@ fn parse_fleet_block(slots: &serde_yaml::Value) -> Result<crate::fleet::FleetCon
     let config: crate::fleet::FleetConfig = serde_yaml::from_str(&yaml)
         .map_err(|error| format!("Failed to parse buildSlots: {error}"))?;
     config.drains.validate()?;
-    config.validate_host_memory_groups()?;
     Ok(config)
 }
 
@@ -198,8 +197,6 @@ fn insert_fleet(
 /// legacy desktop toggles. Selection edits and machine renames/removals go
 /// through [`mutate_fleet`]. A whole-config snapshot can neither plant nor
 /// restore one, nor undo a selection made after the snapshot was read.
-/// Host-memory groups retain the current disk authority; use
-/// [`set_host_memory_groups`] for changes with ordered runtime adoption.
 /// A malformed fleet block is refused, not replaced with defaults.
 pub fn set_fleet(
     config_dir: &std::path::Path,
@@ -223,31 +220,10 @@ pub fn set_fleet(
         let mut next = config.clone();
         next.carry_machine_roles(held_roles);
         next.colocated_build_root = held_build_root;
-        next.host_memory_groups = held.host_memory_groups;
         next.machine_services = held.machine_services;
-        next.weight_roots = held.weight_roots;
         next.drains = held.drains;
         insert_fleet(root, &next)
     })
-}
-
-/// Replace explicit shared-host membership under the fleet mutation lock.
-/// The caller must adopt membership and invalidate changed group history in
-/// `publish`, without I/O, awaits or settings re-entry. Whole-fleet snapshots
-/// cannot change these declarations or silently shrink expected membership.
-pub fn set_host_memory_groups(
-    config_dir: &std::path::Path,
-    groups: std::collections::BTreeMap<String, crate::fleet::HostMemoryGroup>,
-    publish: impl FnOnce(&crate::fleet::FleetConfig),
-) -> Result<(), String> {
-    mutate_fleet(
-        config_dir,
-        |config| {
-            config.host_memory_groups = groups;
-            config.validate_host_memory_groups()
-        },
-        publish,
-    )
 }
 
 /// Read the fleet block, change it, write it, and publish the result, as one
@@ -549,11 +525,6 @@ pub struct SettingsFile {
     /// normal routing; omitted from YAML when all-default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     openrouter_routing: Option<OpenRouterRouting>,
-    /// Provider observation; general settings saves preserve it untouched.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    agy_subscription_tier: Option<crate::models::AgySubscriptionTier>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    agy_plan_choice: Option<String>,
     /// Provider keys the operator declares zero-data-retention (a
     /// `custom:<account>` key for an Anthropic or OpenAI API account under a
     /// ZDR agreement, or for an endpoint on a public host they run). A call that requires zero
@@ -592,11 +563,6 @@ pub struct SettingsFile {
     /// saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive: Option<ArchiveSettings>,
-    /// Non-secret backend intent, absent means local; not in the runtime DTO.
-    /// Kept opaque so invalid storage cannot default unrelated security settings.
-    /// The dedicated storage loader validates this section.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    storage: Option<serde_yaml::Value>,
 }
 
 /// `archive` in `settings.yaml`.
@@ -986,8 +952,6 @@ impl SettingsFile {
                 .unwrap_or(cairn_common::logging::DEFAULT_LOG_RETENTION_DAYS)
                 .max(1),
             openrouter_routing: self.openrouter_routing.clone().unwrap_or_default(),
-            agy_subscription_tier: self.agy_subscription_tier.clone(),
-            agy_plan_choice: self.agy_plan_choice.clone(),
             route_calls_via_openrouter: self.route_calls_via_openrouter.unwrap_or(false),
             // An explicit operator ceiling only. Absent means the private lane
             // is bounded by measured host memory alone.
@@ -1049,8 +1013,6 @@ impl SettingsFile {
             channels: (settings.channels != ChannelsConfig::default())
                 .then(|| settings.channels.clone()),
             // Config-only (YAML, not in the DTO); preserved across saves.
-            agy_subscription_tier: None,
-            agy_plan_choice: settings.agy_plan_choice.clone(),
             sandbox_deny_read: None,
             mcp: None,
             browser_network_sensitive_names: None,
@@ -1061,7 +1023,6 @@ impl SettingsFile {
             accepted_fence_commands: None,
             event_log: None,
             archive: None,
-            storage: None,
             web_fetch: None,
             active_web_fetch: None,
             web_search: None,
@@ -1634,7 +1595,6 @@ const SETTINGS_DTO_KEYS: &[&str] = &[
     "seedEras",
     "externalReplies",
     "openrouterRouting",
-    "agyPlanChoice",
     "routeCallsViaOpenRouter",
     "channels",
     "privateDedicatedProcessCapacity",
@@ -1674,55 +1634,6 @@ fn merge_settings_keys(
     Ok(())
 }
 
-/// Persist a successful session-open tier observation without touching credentials.
-/// Repeated observations preserve detection time so reconciliation can memoize.
-pub fn observe_agy_subscription_tier(
-    config_dir: &std::path::Path,
-    tier: Option<(&str, &str)>,
-    now: i64,
-) -> Result<(), String> {
-    if tier.is_some_and(|(id, name)| id.trim().is_empty() || name.trim().is_empty()) {
-        return Err("Antigravity tier id and name must not be blank".into());
-    }
-    mutate_workspace_settings(
-        config_dir,
-        "cairn: observe Antigravity subscription tier",
-        |root| {
-            let key = serde_yaml::Value::String("agySubscriptionTier".into());
-            let previous: Option<crate::models::AgySubscriptionTier> = root
-                .get(&key)
-                .cloned()
-                .map(serde_yaml::from_value)
-                .transpose()
-                .map_err(|error| format!("Failed to parse Antigravity tier: {error}"))?;
-            let next = tier.map(|(id, name)| crate::models::AgySubscriptionTier {
-                id: id.into(),
-                name: name.into(),
-                observed_at: previous
-                    .as_ref()
-                    .filter(|old| old.id == id && old.name == name)
-                    .map_or(now, |old| old.observed_at),
-            });
-            if previous.as_ref().map(|old| &old.id) != next.as_ref().map(|new| &new.id)
-                || previous.as_ref().map(|old| &old.name) != next.as_ref().map(|new| &new.name)
-            {
-                root.remove(serde_yaml::Value::String("agyPlanChoice".into()));
-            }
-            if let Some(next) = next {
-                root.insert(
-                    key,
-                    serde_yaml::to_value(next).map_err(|error| {
-                        format!("Failed to serialize Antigravity tier: {error}")
-                    })?,
-                );
-            } else {
-                root.remove(&key);
-            }
-            Ok(())
-        },
-    )
-}
-
 /// Save only the top-level keys owned by the general Settings DTO.
 pub fn save_settings(config_dir: &std::path::Path, settings: &Settings) -> Result<(), String> {
     mutate_workspace_settings(config_dir, "cairn: update settings", |root| {
@@ -1750,16 +1661,6 @@ pub fn update_settings(
         let models_changed = input.models.is_some();
         let default_recipe_changed = input.default_recipe.is_some();
         let enabled_before = current.enabled_providers.clone();
-        if let Some(Some(choice)) = &input.agy_plan_choice {
-            if !matches!(choice.as_str(), "ultra_5x" | "ultra_20x")
-                || !current.agy_subscription_tier.as_ref().is_some_and(|tier| {
-                    tier.name.eq_ignore_ascii_case("Google AI Ultra")
-                        || tier.name.eq_ignore_ascii_case("ultra")
-                })
-            {
-                return Err("Choose an option of the reported Antigravity Ultra plan".into());
-            }
-        }
         apply_settings_update(&mut current, input);
         drop_removed_providers(&mut current, &enabled_before);
         validate_enabled_providers(&current, enablement_changed, provider_names)?;
@@ -2339,9 +2240,6 @@ fn apply_settings_update(current: &mut Settings, input: UpdateSettings) {
     if let Some(value) = input.log_retention_days {
         current.log_retention_days = value.max(1);
     }
-    if let Some(value) = input.agy_plan_choice {
-        current.agy_plan_choice = value;
-    }
     if let Some(value) = input.openrouter_routing {
         current.openrouter_routing = value;
     }
@@ -2794,10 +2692,8 @@ mod tests {
             "hand-edited YAML (load_zero_data_retention_providers)",
         ),
         ("acceptedFenceCommands", "set_accepted_fence_command"),
-        ("agySubscriptionTier", "observe_agy_subscription_tier"),
         ("eventLog", "hand-edited YAML (load_event_log_settings)"),
         ("archive", "hand-edited YAML (load_archive_settings)"),
-        ("storage", "set_storage_settings"),
     ];
 
     /// The top-level keys `SettingsFile` reads, as serde names them (renames
@@ -3005,28 +2901,6 @@ mod tests {
         .unwrap();
         assert!(load_settings_file(temp.path()).is_ok());
         assert_eq!(load_settings(temp.path()).merge_type, MergeType::Rebase);
-    }
-
-    #[test]
-    fn agy_tier_observation_survives_settings_save_and_clears_stale_choice() {
-        let temp = TempDir::new().unwrap();
-        observe_agy_subscription_tier(temp.path(), Some(("ultra", "Google AI Ultra")), 100)
-            .unwrap();
-        let mut settings = load_settings(temp.path());
-        settings.agy_plan_choice = Some("ultra_5x".into());
-        save_settings(temp.path(), &settings).unwrap();
-        observe_agy_subscription_tier(temp.path(), Some(("ultra", "Google AI Ultra")), 200)
-            .unwrap();
-        let restored = load_settings(temp.path());
-        assert_eq!(restored.agy_subscription_tier.unwrap().observed_at, 100);
-        assert_eq!(restored.agy_plan_choice.as_deref(), Some("ultra_5x"));
-        observe_agy_subscription_tier(temp.path(), Some(("pro", "Google AI Pro")), 300).unwrap();
-        let restored = load_settings(temp.path());
-        assert_eq!(restored.agy_subscription_tier.unwrap().observed_at, 300);
-        assert!(restored.agy_plan_choice.is_none());
-        observe_agy_subscription_tier(temp.path(), None, 400).unwrap();
-        assert!(load_settings(temp.path()).agy_subscription_tier.is_none());
-        assert!(observe_agy_subscription_tier(temp.path(), Some(("", "Pro")), 500).is_err());
     }
 
     #[test]
@@ -3548,70 +3422,6 @@ backends:
 
 #[cfg(test)]
 mod fleet_settings_tests {
-    #[test]
-    fn host_memory_group_settings_preserve_authority_and_publish_valid_changes_only() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let dir = temp.path();
-        let mut inventory = crate::fleet::FleetConfig::default();
-        for id in ["account-a", "account-b"] {
-            inventory.remote_executors.insert(
-                id.into(),
-                serde_json::from_value(serde_json::json!({
-                    "host": "host.example", "sshUser": id,
-                    "binaryPath": "/opt/cairn-exec", "cairnHome": "/home/account/.cairn",
-                    "executorId": id, "deviceId": format!("{id}-device"),
-                    "displayName": id, "projectIds": []
-                }))
-                .unwrap(),
-            );
-        }
-        super::set_fleet(dir, &inventory).unwrap();
-        let groups = std::collections::BTreeMap::from([(
-            "shared-host".into(),
-            crate::fleet::HostMemoryGroup {
-                member_executor_ids: vec!["account-a".into(), "account-b".into()],
-                this_runner_is_admission_authority: true,
-            },
-        )]);
-        let published = std::cell::Cell::new(false);
-        super::set_host_memory_groups(dir, groups.clone(), |config| {
-            assert_eq!(config.host_memory_groups, groups);
-            published.set(true);
-        })
-        .unwrap();
-        assert!(published.get());
-        super::set_fleet(dir, &inventory).unwrap();
-        assert_eq!(
-            super::read_fleet_strict(dir).unwrap().host_memory_groups,
-            groups
-        );
-        let mut removal = inventory.clone();
-        removal.remote_executors.remove("account-a");
-        assert!(super::set_fleet(dir, &removal).is_err());
-        let mut invalid = groups.clone();
-        invalid
-            .get_mut("shared-host")
-            .unwrap()
-            .member_executor_ids
-            .push("unknown".into());
-        assert!(
-            super::set_host_memory_groups(dir, invalid, |_| panic!("invalid change adopted"))
-                .is_err()
-        );
-        assert_eq!(
-            super::read_fleet_strict(dir).unwrap().host_memory_groups,
-            groups
-        );
-        super::set_host_memory_groups(dir, Default::default(), |_| {}).unwrap();
-        let mut forged = inventory;
-        forged.host_memory_groups = groups;
-        super::set_fleet(dir, &forged).unwrap();
-        assert!(super::read_fleet_strict(dir)
-            .unwrap()
-            .host_memory_groups
-            .is_empty());
-    }
-
     use super::SettingsFile;
 
     #[test]

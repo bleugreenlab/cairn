@@ -12,6 +12,7 @@ use crate::execution::model_selection::{
 };
 use crate::models::ModelSelection;
 use cairn_config::allotment::NodeConstraints;
+use cairn_config::library::LibraryRoots;
 use cairn_models::supply::CapacityRefusal;
 use cairn_models::types::catalog::VerbKind;
 
@@ -29,8 +30,9 @@ pub(super) fn select_job_model(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
     job: &DbJob,
+    project_path: Option<&std::path::Path>,
 ) -> Result<(), SelectionRefusal> {
-    match choose_job_model(orch, owning_db, job)? {
+    match choose_job_model(orch, owning_db, job, project_path)? {
         None => {}
         Some(Choice::Pinned(record)) => {
             log::info!("[select] job {}: {}", job.id, record.provenance);
@@ -72,7 +74,11 @@ pub(crate) fn probe_launch_supply(
         job_id.to_string(),
         "Job not found",
     ))?;
-    match choose_job_model(orch, &owning_db, &job) {
+    let (repo_path, _) = run_db(load_project_repo_and_key(
+        orch.db.clone(),
+        job.project_id.clone(),
+    ))?;
+    match choose_job_model(orch, &owning_db, &job, Some(Path::new(&repo_path))) {
         Err(SelectionRefusal::NoSupply(refusal)) => Ok(Some(refusal)),
         Ok(_) | Err(SelectionRefusal::Misconfigured { .. }) => Ok(None),
     }
@@ -82,6 +88,7 @@ fn choose_job_model(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
     job: &DbJob,
+    project_path: Option<&std::path::Path>,
 ) -> Result<Option<Choice>, SelectionRefusal> {
     let Some(agent_id) = job.agent_config_id.as_deref() else {
         return Ok(None);
@@ -119,8 +126,10 @@ fn choose_job_model(
             select_node_model(orch, owning_db, job, snapshot, agent, node_id, subject)
                 .map(|record| Some(Choice::Selected(record)))
         }
-        (_, None) => select_host_model(orch, owning_db, job, agent_id, agent, subject)
-            .map(|record| record.map(Choice::Selected)),
+        (_, None) => {
+            select_host_model(orch, owning_db, job, agent_id, agent, project_path, subject)
+                .map(|record| record.map(Choice::Selected))
+        }
         (None, Some(_)) => match job.execution_id.as_deref() {
             Some(execution_id) => Err(format!("Execution {execution_id} has no snapshot").into()),
             None => Ok(None),
@@ -175,6 +184,7 @@ fn select_host_model(
     job: &DbJob,
     agent_id: &str,
     agent: Option<&AgentSnapshot>,
+    project_path: Option<&std::path::Path>,
     subject: SelectionSubject,
 ) -> Result<Option<SelectionRecord>, SelectionRefusal> {
     if has_run_on_a_provider(owning_db, &job.id)? {
@@ -183,10 +193,13 @@ fn select_host_model(
     let models = match agent {
         Some(agent) => agent.models.clone(),
         None => {
-            crate::config::agents::get_agent(&orch.library_roots(Some(&job.project_id))?, agent_id)
-                .map_err(|e| format!("Failed to load agent config '{agent_id}': {e}"))?
-                .ok_or_else(|| format!("Agent config '{agent_id}' not found"))?
-                .models
+            crate::config::agents::get_agent(
+                &LibraryRoots::at(&orch.config_dir, project_path),
+                agent_id,
+            )
+            .map_err(|e| format!("Failed to load agent config '{agent_id}': {e}"))?
+            .ok_or_else(|| format!("Agent config '{agent_id}' not found"))?
+            .models
         }
     };
     let defaults = orch.effective_models(Some(&job.project_id))?.default_models;
@@ -595,7 +608,7 @@ pub(super) mod tests {
     }
 
     fn launch(orch: &Orchestrator, db: &Arc<LocalDb>, id: &str) -> Result<SelectionRecord, String> {
-        select_job_model(orch, db, &job(db, id))?;
+        select_job_model(orch, db, &job(db, id), None)?;
         Ok(orch
             .job_selection(id)?
             .expect("a launched node stores its selection"))
@@ -694,7 +707,7 @@ pub(super) mod tests {
         assert_eq!(model_ref(&now.chosen), "codex/gpt-5.6-sol");
 
         // Resumed: the job keeps its launch fact and its record.
-        select_job_model(&orch, &db, &job(&db, "builder-1")).unwrap();
+        select_job_model(&orch, &db, &job(&db, "builder-1"), None).unwrap();
         assert_eq!(
             orch.job_selection("builder-1").unwrap().as_ref(),
             Some(&stored)
@@ -703,13 +716,13 @@ pub(super) mod tests {
         db.execute("UPDATE jobs SET model = NULL WHERE id = 'builder-1'", ())
             .await
             .unwrap();
-        select_job_model(&orch, &db, &job(&db, "builder-1")).unwrap();
+        select_job_model(&orch, &db, &job(&db, "builder-1"), None).unwrap();
         assert_eq!(
             orch.job_selection("builder-1").unwrap().as_ref(),
             Some(&stored)
         );
         // Every turn's agent runs on the stored choice and its effort.
-        let agent = load_agent_config(&orch, &job(&db, "builder-1"))
+        let agent = load_agent_config(&orch, &job(&db, "builder-1"), None)
             .unwrap()
             .unwrap();
         assert_eq!(

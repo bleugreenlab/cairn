@@ -40,9 +40,7 @@ async fn a_secret_in_a_history_pack_is_found_by_event_id_and_withheld() {
         )]),
     );
     db.set_history_source_override(Some(HistorySource::Pack));
-    let served = cairn_resources::testing::render_job_chat_raw_json(&db, "job-1")
-        .await
-        .unwrap();
+    let served = cairn_resources::testing::render_job_chat_raw_json(&db, "job-1").await;
     db.set_history_source_override(None);
     quarantine().install_for(db.path(), QuarantineSet::from_entries(Vec::new()));
     assert!(!served.contains(VALUE), "withheld on a pack read");

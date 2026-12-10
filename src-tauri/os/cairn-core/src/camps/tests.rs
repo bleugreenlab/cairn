@@ -54,7 +54,6 @@ async fn a_project_is_born_with_a_general_thread_and_base_camp() {
         },
         None,
         None,
-        "test-device",
     )
     .await
     .unwrap();

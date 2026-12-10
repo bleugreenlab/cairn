@@ -163,8 +163,6 @@ pub(crate) async fn two_machines_with(config: Option<&str>) -> TwoMachines {
     let base = init_repo(&repository, config);
     let db = Arc::new(db);
     let project_id = common::insert_project_with_repo(&db, "nsc", &repository).await;
-    // The fixture's setup commands run only for a trusted project.
-    cairn_core::projects::library_trust::trust_for_test(&db, &project_id).await;
     let search_index = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
     let services = Arc::new(
         TestServicesBuilder::new()
@@ -654,20 +652,6 @@ pub(crate) fn holds_file_named(root: &Path, name: &str) -> bool {
         (kind.is_file() && entry.file_name() == name)
             || (kind.is_dir() && holds_file_named(&entry.path(), name))
     })
-}
-
-/// Wait for `done`, which watches a real batch get far enough to leave a mark:
-/// admitted, its cell prepared, its command spawned. How long that takes is
-/// the host's load, not the code's behaviour, so there is no wall-clock bound
-/// here. Race it against the batch's own call, whose answer is how a batch that
-/// fails or settles without starting shows up; one that neither starts nor
-/// answers is nextest's slow-timeout to record.
-pub(crate) async fn until_started(what: &str, mut done: impl FnMut() -> bool) {
-    let since = std::time::Instant::now();
-    while !done() {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    eprintln!("{what} after {:?}", since.elapsed());
 }
 
 /// Wait for `done`, which watches effects a background teardown produces.

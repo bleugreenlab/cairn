@@ -1,4 +1,3 @@
-use cairn_config::project_source::ConfigRevision;
 mod durable;
 
 pub(super) async fn rearm_at_boot(orch: &Orchestrator) {
@@ -84,30 +83,6 @@ pub(super) fn format_fixed_batch_summary(
         paths.len(),
         if paths.len() == 1 { "" } else { "s" }
     )
-}
-
-/// One line per fixer whose fix to a pending rebase conflict's files was left
-/// out of its fold, naming the files and why.
-pub(super) fn format_withheld_fixes(withheld: &[(String, Vec<String>)]) -> Option<String> {
-    if withheld.is_empty() {
-        return None;
-    }
-    let lines = withheld
-        .iter()
-        .map(|(fixer, paths)| {
-            let paths = paths
-                .iter()
-                .map(|path| format!("`{path}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "{fixer}: fix skipped for {paths}: in a pending rebase conflict (cairn:~/rebase), \
-                 where a fix computed from the pre-replay tree would undo the resolution. The \
-                 check runs again once the replay lands."
-            )
-        })
-        .collect::<Vec<_>>();
-    Some(lines.join("\n"))
 }
 
 pub(super) fn delta_patch_excerpt(repo: &Path, delta: &crate::fleet::MutationDelta) -> String {
@@ -292,9 +267,6 @@ pub(super) struct WriteWavePlanning {
     pub(super) base: String,
     /// The contract `head` declares.
     pub(super) contract: ChecksContract,
-    /// The revision that contract was loaded under.
-    pub(super) governing_revision: ConfigRevision,
-    pub(super) workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
     pub(super) db: Arc<LocalDb>,
     pub(super) project_id: String,
     pub(super) job_id: String,
@@ -309,19 +281,10 @@ pub(super) struct PlannedWriteWave {
     pub(super) tree_hash: String,
     /// The commit the slot materializes and the observations are recorded under.
     pub(super) sealed_commit: String,
-    /// Absent only on pre-sealing legacy InTree waves.
+    /// Absent from a delivered wave's stored snapshot, which never launches a
+    /// lane again (`durable::DELIVERED_SNAPSHOT`).
     #[serde(default)]
-    pub(super) governing_revision: Option<ConfigRevision>,
-    /// The pairs every lane's processes receive. Never written: the stored
-    /// snapshot names them by `transport_ref` (`durable::save`), and a wave
-    /// stored before cairn/8783 carries them inline, read as they are.
-    #[serde(default, skip_serializing)]
     pub(super) transport: Vec<(String, String)>,
-    /// The digest of `transport`'s stored bytes, held by the wave's slot-0
-    /// owner edge. Absent from a delivered wave's stored snapshot, which never
-    /// launches a lane again (`durable::DELIVERED_SNAPSHOT`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) transport_ref: Option<String>,
 }
 
 /// Plan a write wave against `planning.head`: its changed files since `base`,
@@ -347,11 +310,9 @@ pub(super) fn plan_write_wave(
                 extra_inputs,
                 ..
             },
-        governing_revision,
         db,
         project_id,
         job_id,
-        workspace_policy,
     } = planning;
     let changed = logical_changed_files(&jj, &repository, &base, &head)
         .inspect_err(|error| {
@@ -361,14 +322,14 @@ pub(super) fn plan_write_wave(
             );
         })
         .ok()?;
-    if changed.is_empty() && workspace_policy.is_none() {
+    if changed.is_empty() {
         return None;
     }
     // The sealed tree's entry listing feeds BOTH halves of input resolution:
     // the manifest blobs the dependency closures are derived from, and the
     // per-check filtered-tree cache component. One read serves both, and it
     // is skipped entirely when no check declares inputs at all.
-    let entries = if workspace_policy.is_some() || any_check_declares_inputs(checks.values()) {
+    let entries = if any_check_declares_inputs(checks.values()) {
         tree_entries(&jj, &repository, &head).ok()
     } else {
         None
@@ -379,45 +340,14 @@ pub(super) fn plan_write_wave(
     };
     let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
     let inputs = ResolvedInputs::resolve(&checks, &extra_inputs, &snapshot);
-    // VCS reads use the bare coordinate store; the toolchain probe needs the
-    // checkout, where rustup sees the same pin the projection and review
-    // cadence probe.
-    let expected_toolchain =
-        crate::execution::check_identity::expected_planning_toolchain(&checks, &object_repository);
-    let plans = if workspace_policy.is_some() {
-        // Configuration inputs can change without a matching code delta. Keep
-        // the planner's whole-suite fallback and let effective-input reuse
-        // decide whether a Workspace lane already has an answer.
-        let mut plans = plan_checks(&checks, &inputs, &changed, &expected_toolchain);
-        crate::execution::selection::consider_workspace_inputs(&mut plans);
-        plans
-            .into_iter()
-            .filter(|plan| {
-                checks
-                    .get(&plan.name)
-                    .is_some_and(|check| check.when == CheckWhen::Write)
-            })
-            .collect()
-    } else {
-        applicable_write_checks(&checks, &inputs, &changed, &expected_toolchain)
-    };
+    // VCS reads use the bare coordinate store; planning needs the checkout,
+    // where rustup sees the same pin the projection and review cadence probe.
+    let plans = applicable_write_checks(&checks, &inputs, &changed, &object_repository);
     if plans.is_empty() {
         return None;
     }
-    if workspace_policy.is_some() {
-        if let Err(error) = crate::execution::inputs::workspace_runner_support(&snapshot) {
-            return Some(Err(error));
-        }
-    }
     let tree_hash = logical_tree_hash(&jj, &repository, &head).ok()?;
-    let governing = crate::execution::lint_baseline::BaselineGoverning::sealed(
-        &governing_revision,
-        &checks,
-        &extra_inputs,
-        workspace_policy.as_ref(),
-    );
     let wave_change = WaveChange {
-        governing: &governing,
         jj: &jj,
         repository: &repository,
         object_repository: &object_repository,
@@ -464,23 +394,12 @@ pub(super) fn plan_write_wave(
                     basis,
                 },
             );
-            let input_hash = workspace_policy
-                .as_ref()
-                .map(|policy| {
-                    crate::execution::check_identity::workspace_input_hash(
-                        &input_hash,
-                        check,
-                        policy,
-                        &extra_inputs,
-                    )
-                })
-                .unwrap_or(input_hash);
             let should_reselect =
                 get_check_result(db.clone(), &project_id, &plan.name, &input_hash)
                     .ok()
                     .flatten()
                     .is_none();
-            let mut selected_plan = if should_reselect {
+            let selected_plan = if should_reselect {
                 let selected_changed = selected_changed_files_for_miss(
                     baseline_by_check.get(&plan.name),
                     entries.as_deref(),
@@ -495,16 +414,12 @@ pub(super) fn plan_write_wave(
                     check,
                     &inputs,
                     &selected_changed,
-                    &expected_toolchain,
+                    &object_repository,
                 )
                 .unwrap_or(plan)
             } else {
                 plan
             };
-            if let Some(policy) = &workspace_policy {
-                selected_plan.workspace_inputs_reusable =
-                    crate::execution::check_identity::workspace_inputs_reusable(policy);
-            }
             (selected_plan, input_hash)
         })
         .collect();
@@ -512,17 +427,13 @@ pub(super) fn plan_write_wave(
         keyed,
         tree_hash,
         sealed_commit: head,
-        governing_revision: None,
         transport,
-        transport_ref: None,
     }))
 }
 
 /// Where a write wave's change is read: `changed` is everything `head` changed
 /// since `base`, both resolved in the logical `repository`.
 pub(super) struct WaveChange<'a> {
-    /// The definition the wave was sealed with, which keys the base's findings.
-    pub(super) governing: &'a crate::execution::lint_baseline::BaselineGoverning,
     pub(super) jj: &'a JjEnv,
     pub(super) repository: &'a Path,
     /// The object database the base's checks contract is read from.
@@ -542,7 +453,6 @@ pub(super) fn wave_base_findings(
 ) -> Option<crate::execution::lint_baseline::LintBaselineTransport> {
     crate::execution::lint_baseline::lint_baseline_for(
         &crate::execution::lint_baseline::LintBaselineSource {
-            governing: change.governing,
             jj: change.jj,
             object_repository: change.object_repository,
             repository: change.repository,
@@ -1485,13 +1395,6 @@ pub(super) async fn drive_write_wave(
     let owning_db = crate::execution::routing::owning_db_for_job(&orch.db, &run_context.job_id)
         .await
         .ok()?;
-    let project_id = owning_db
-        .query_text(
-            "SELECT project_id FROM jobs WHERE id = ?1",
-            (run_context.job_id.clone(),),
-        )
-        .await
-        .ok()??;
     let job_id = run_context.job_id.clone();
     let repo_path = owning_db
         .query_text(
@@ -1532,54 +1435,12 @@ pub(super) async fn drive_write_wave(
         .ok()?,
     };
 
-    // Acquisition seals a new lane; recovery names the retained immutable snapshot.
-    // Legacy waves predate Workspace execution and therefore name InTree only.
-    let contract = match &recovered {
-        Some(snapshot) => {
-            let revision = snapshot
-                .planned
-                .governing_revision
-                .clone()
-                .unwrap_or_else(|| {
-                    ConfigRevision::InTreeCommit(snapshot.planned.sealed_commit.clone())
-                });
-            match load_checks_contract_at_revision(
-                &owning_db,
-                &orch.config_dir,
-                &project_id,
-                &logical.object_repository_path,
-                &logical.commit_id,
-                &revision,
-            )
-            .await
-            {
-                Ok(contract) => contract,
-                Err(error) => {
-                    return Some(write_check_planning_infrastructure_failure(
-                        &error.manual_diagnostic(&logical.commit_id),
-                    ))
-                }
-            }
-        }
-        None => match load_write_cadence_checks_contract(
-            &owning_db,
-            &orch.config_dir,
-            &project_id,
-            &logical.object_repository_path,
-            &logical.commit_id,
-        )
-        .await
-        {
-            Ok(Some(contract)) => contract,
-            Ok(None) => return None,
-            Err(error) => {
-                return Some(write_check_planning_infrastructure_failure(
-                    &error.manual_diagnostic(&logical.commit_id),
-                ))
-            }
-        },
-    };
-    let sealed_workspace_check = contract.workspace_check_config();
+    // 2. Load the checks contract DECLARED BY that exact commit. The definition
+    // and the content it evaluates are the same tree, so a `.cairn/config.yaml`
+    // edit governs the commits that carry it and nothing else — a branch
+    // experimenting with check config cannot reach a sibling job's cadence
+    // (CAIRN-3333). A project-level Settings edit takes effect for a job on the
+    // first commit that contains it.
     let CommitChecksContract {
         contract:
             ChecksContract {
@@ -1587,20 +1448,20 @@ pub(super) async fn drive_write_wave(
                 extra_inputs,
                 ..
             },
-        governing_revision,
-        workspace_policy,
-        ..
-    } = contract;
+        defined_by_commit,
+    } = load_checks_contract_at_commit(&logical.object_repository_path, &logical.commit_id).await?;
     if checks.is_empty() {
         return None;
     }
-    if let ConfigRevision::InTreeCommit(defining) = &governing_revision {
-        assert_eq!(
-            defining, &logical.commit_id,
-            "write-cadence InTree checks must be defined by the evaluated commit"
-        );
-    }
     let object_repository = logical.object_repository_path.clone();
+    // Structural guard, deliberately a hard assert rather than a log: planning
+    // selects, keys, and submits checks that this exact commit declared. If a
+    // future edit reintroduces a second contract source, this fails visibly here
+    // rather than silently recording a sibling's definition.
+    assert_eq!(
+        defined_by_commit, logical.commit_id,
+        "write-cadence checks must be defined by the commit they evaluate"
+    );
 
     // Kept for re-keying onto each fixer's fold: the fold lands in the same
     // repository, and its change is read against the same base.
@@ -1618,22 +1479,13 @@ pub(super) async fn drive_write_wave(
             extra_inputs: extra_inputs.clone(),
             ..Default::default()
         },
-        governing_revision: governing_revision.clone(),
-        workspace_policy: workspace_policy.clone(),
         db: orch.db.local.clone(),
         project_id: run_context.project_id.clone(),
         job_id: run_context.job_id.clone(),
     };
     let planning_started = std::time::Instant::now();
     let planned = match &recovered {
-        Some(snapshot) => match durable::launch_planned(&owning_db, snapshot).await {
-            Ok(planned) => Ok(planned),
-            Err(error) => {
-                return Some(format!(
-                    "Checks: \u{2717} write-check recovery: the wave cannot relaunch as it was planned ({error})"
-                ));
-            }
-        },
+        Some(snapshot) => Ok(snapshot.planned.clone()),
         None => tokio::task::spawn_blocking(move || plan_write_wave(planning))
             .await
             .ok()??,
@@ -1649,7 +1501,6 @@ pub(super) async fn drive_write_wave(
         tree_hash,
         sealed_commit,
         transport,
-        ..
     } = match planned {
         Ok(planned) => planned,
         Err(error) => {
@@ -1716,7 +1567,6 @@ pub(super) async fn drive_write_wave(
                         || needs_execution(
                             orch.db.local.clone(),
                             &run_context.project_id,
-                            &governing_revision,
                             plan,
                             input_hash,
                             &process_env,
@@ -1735,9 +1585,7 @@ pub(super) async fn drive_write_wave(
                 keyed: keyed.clone(),
                 tree_hash: tree_hash.clone(),
                 sealed_commit: sealed_commit.clone(),
-                governing_revision: Some(governing_revision.clone()),
                 transport: saved_transport,
-                transport_ref: None,
             },
             misses: miss_indices.clone(),
             only_suite: only_suite.map(str::to_string),
@@ -1857,8 +1705,7 @@ pub(super) async fn drive_write_wave(
             store_dir,
             checks: checks.clone(),
             timeouts: timeouts.clone(),
-            governing_revision: governing_revision.clone(),
-            sealed_workspace_check: sealed_workspace_check.clone(),
+            defined_by_commit: defined_by_commit.clone(),
             cell_env: cell_env.clone(),
             tool_use_id: tool_use_id.to_string(),
             board: status_board.clone(),
@@ -1885,8 +1732,6 @@ pub(super) async fn drive_write_wave(
     let mut tree_hash = tree_hash;
     let mut commit = sealed_commit.clone();
     let mut folds: Vec<crate::mcp::handlers::run::PublishedSlotDelta> = Vec::new();
-    // Each fixer whose fix to a pending conflict's files was left out.
-    let mut withheld: Vec<(String, Vec<String>)> = Vec::new();
     // Lanes whose answer in hand describes a tree a later fold replaced.
     let mut stale: BTreeSet<usize> = BTreeSet::new();
     let mut answered_elsewhere: Vec<ClaimedElsewhere> = Vec::new();
@@ -1999,13 +1844,6 @@ pub(super) async fn drive_write_wave(
                 Ok(published) => published,
                 Err(summary) => return Some(summary),
             };
-            if !published.withheld.is_empty() {
-                withheld.push((fixer.clone(), published.withheld.clone()));
-                if published.paths.is_empty() {
-                    // Nothing landed: the wave goes on at the commit it ran on.
-                    continue;
-                }
-            }
             #[cfg(test)]
             if CRASH_AFTER_FOLD.lock().unwrap().remove(&wave_id) {
                 panic!("simulated runner loss after a durable fold, before successor planning");
@@ -2015,14 +1853,7 @@ pub(super) async fn drive_write_wave(
             })
             .await;
             let rekeyed = if let Some(cached) = cached_rekey {
-                match cached {
-                    Ok(cached) => cached.restore(&cell_env),
-                    Err(error) => {
-                        return Some(format!(
-                            "Checks: \u{2717} write-check recovery: fold {index}'s plan cannot relaunch as it was planned ({error})"
-                        ));
-                    }
-                }
+                cached.restore(&cell_env)
             } else {
                 let rekeyed = rekey_wave_onto_fix(
                     orch,
@@ -2030,8 +1861,6 @@ pub(super) async fn drive_write_wave(
                         run_context,
                         checks: &checks,
                         extra_inputs: &extra_inputs,
-                        governing_revision: &governing_revision,
-                        workspace_policy: workspace_policy.as_ref(),
                         keyed: &keyed,
                         cell_env: &cell_env,
                         repository: &repository_path,
@@ -2119,10 +1948,7 @@ pub(super) async fn drive_write_wave(
             let (left, answered) = lanes_left_to_run(
                 orch.db.local.clone(),
                 &mut claims,
-                CheckReuseScope {
-                    project_id: &run_context.project_id,
-                    governing_revision: &governing_revision,
-                },
+                &run_context.project_id,
                 &keyed,
                 &candidates,
                 &process_env,
@@ -2289,7 +2115,7 @@ pub(super) async fn drive_write_wave(
     let sealed_coordinates = sealed_coordinates(
         CheckRunCommit {
             evaluated: &observation_commit,
-            governing_revision: &governing_revision,
+            defined_by: &defined_by_commit,
         },
         &tree_hash,
         &keyed,
@@ -2299,7 +2125,7 @@ pub(super) async fn drive_write_wave(
         &run_context.project_id,
         CheckRunCommit {
             evaluated: &observation_commit,
-            governing_revision: &governing_revision,
+            defined_by: &defined_by_commit,
         },
         &tree_hash,
         run_context.job_id.as_str(),
@@ -2418,31 +2244,9 @@ pub(super) async fn drive_write_wave(
         return None;
     }
     let attributions = write_check_attributions(orch, run_context.job_id.as_str(), &results).await;
-    let citations = crate::execution::checks_status::observation_citations(
-        &owning_db,
-        &run_context.project_id,
-        &run_context.project_key,
-        results
-            .iter()
-            .filter_map(|outcome| {
-                outcome
-                    .recorded
-                    .as_ref()
-                    .map(|recorded| recorded.id.clone())
-            })
-            .collect(),
-    )
-    .await;
-    let summary = format!(
-        "Checks: {}",
-        format_check_summary(&results, &attributions, &citations)
-    );
+    let summary = format!("Checks: {}", format_check_summary(&results, &attributions));
     let summary = match format_answered_elsewhere(&answered_elsewhere) {
         Some(line) => format!("{summary}\n{line}"),
-        None => summary,
-    };
-    let summary = match format_withheld_fixes(&withheld) {
-        Some(lines) => format!("{summary}\n{lines}"),
         None => summary,
     };
     // The fixes are attributed once, at wave level: each fold is its own
@@ -2469,9 +2273,7 @@ pub(super) struct WriteWaveRequests {
     pub(super) store_dir: PathBuf,
     pub(super) checks: HashMap<String, CheckCommand>,
     pub(super) timeouts: Vec<u32>,
-    pub(super) governing_revision: ConfigRevision,
-    pub(super) sealed_workspace_check:
-        Option<cairn_common::executor_protocol::WorkspaceCheckConfig>,
+    pub(super) defined_by_commit: String,
     /// The build slot's environment: the cell request's, without the transport.
     pub(super) cell_env: Vec<(String, String)>,
     pub(super) tool_use_id: String,
@@ -2523,12 +2325,11 @@ impl WriteWaveRequests {
             priority: CellPriority::WriteCheck,
             env: self.cell_env.clone(),
             item: PlannedCheckBatchItem {
-                sealed_workspace_check: self.sealed_workspace_check.clone(),
                 recording_plan: Some(CheckAdoptionRecordingPlan::new(
                     plan,
                     &crate::execution::cache::SealedCheckCoordinate::new(
                         at.commit,
-                        self.governing_revision.clone(),
+                        &self.defined_by_commit,
                         at.tree_hash,
                         input_hash,
                     ),
@@ -2543,7 +2344,6 @@ impl WriteWaveRequests {
                 resource_identity: CheckResourceIdentityInput::Configured {
                     name: plan.name.clone(),
                     check: configured.clone(),
-                    memory_class: plan.memory_class,
                 },
                 command,
                 stream_id,
@@ -2561,7 +2361,7 @@ impl WriteWaveRequests {
             run_context: Some(context.clone()),
             status_board: Some(self.board.for_lane(index)),
             on_complete: None,
-            seat: crate::fleet::seat::CheckSeat::Ordinary,
+            purpose: None,
             publication: None,
         }
     }
@@ -2734,17 +2534,6 @@ async fn fold_fixer_delta(
             return Err(FixerFoldFailure::Retryable(reason))
         }
     }
-    // A fixer computes from the tree it ran on, which during a pending replay
-    // conflict is the pre-replay tip; its rewrite of a conflicting file can
-    // only restore the recorded side and undo the resolution, so that part
-    // of the fix waits for the replay. The rest still folds.
-    let withheld = crate::orchestrator::conflict_session::pending_conflict_paths(&db, &branch)
-        .await
-        .map_err(|error| {
-            FixerFoldFailure::Retryable(format!(
-                "read the branch's pending conflict before folding: {error}"
-            ))
-        })?;
     use crate::mcp::handlers::run::CheckDeltaRefusal;
     let published = crate::mcp::handlers::run::publish_and_seal_slot_delta_replayable(
         orch,
@@ -2755,7 +2544,6 @@ async fn fold_fixer_delta(
         &format!("fix: apply {} write-check changes", fold.fixer),
         Some(&author),
         since,
-        &withheld,
     )
     .await;
     let published = match published {
@@ -2853,16 +2641,12 @@ pub(super) fn lane_key(project_id: &str, (plan, input_hash): &(CheckPlan, String
 pub(super) async fn lanes_left_to_run(
     db: Arc<LocalDb>,
     claims: &mut WaveClaims,
-    scope: CheckReuseScope<'_>,
+    project_id: &str,
     keyed: &[(CheckPlan, String)],
     candidates: &[usize],
     effective_env: &[(String, String)],
     bound: std::time::Duration,
 ) -> (Vec<usize>, Vec<ClaimedElsewhere>) {
-    let CheckReuseScope {
-        project_id,
-        governing_revision,
-    } = scope;
     if candidates.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -2878,7 +2662,6 @@ pub(super) async fn lanes_left_to_run(
             needs_execution(
                 db.clone(),
                 project_id,
-                governing_revision,
                 &keyed[*index].0,
                 &keyed[*index].1,
                 effective_env,
@@ -2955,9 +2738,6 @@ pub(super) struct FixReplanning {
     pub(super) head: String,
     pub(super) checks: HashMap<String, CheckCommand>,
     pub(super) extra_inputs: HashMap<String, Vec<String>>,
-    /// The revision the wave's contract was sealed under; folds never switch it.
-    pub(super) governing_revision: ConfigRevision,
-    pub(super) workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
     pub(super) plans: Vec<CheckPlan>,
     pub(super) keys_before: Vec<String>,
     /// The plan index of the fixer whose output the fold is.
@@ -2982,8 +2762,6 @@ pub(super) fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String>
         head,
         checks,
         extra_inputs,
-        governing_revision,
-        workspace_policy,
         plans,
         keys_before,
         folded_by,
@@ -2993,7 +2771,7 @@ pub(super) fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String>
         project_id,
     } = planning;
     let tree_hash = logical_tree_hash(&jj, &repository, &head)?;
-    let entries = if workspace_policy.is_some() || any_check_declares_inputs(checks.values()) {
+    let entries = if any_check_declares_inputs(checks.values()) {
         tree_entries(&jj, &repository, &head).ok()
     } else {
         None
@@ -3004,12 +2782,6 @@ pub(super) fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String>
     };
     let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
     let inputs = ResolvedInputs::resolve(&checks, &extra_inputs, &snapshot);
-    let expected_toolchain =
-        crate::execution::check_identity::expected_planning_toolchain(&checks, &object_repository);
-    if workspace_policy.is_some() && !plans.is_empty() {
-        crate::execution::inputs::workspace_runner_support(&snapshot)?;
-    }
-
     // Attribution is a property of the fold: the question is whether the
     // fixer that produced it can account for every path in it. It is asked
     // against the FOLDED tree's inputs, which is the tree the verdicts are
@@ -3024,14 +2796,7 @@ pub(super) fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String>
     let changed = logical_changed_files(&jj, &repository, &base, &head)
         .map_err(|error| format!("the changed files of {base}..{head} are unreadable: {error}"))?;
     let planned: Vec<&str> = plans.iter().map(|plan| plan.name.as_str()).collect();
-    let governing = crate::execution::lint_baseline::BaselineGoverning::sealed(
-        &governing_revision,
-        &checks,
-        &extra_inputs,
-        workspace_policy.as_ref(),
-    );
     let wave_change = WaveChange {
-        governing: &governing,
         jj: &jj,
         repository: &repository,
         object_repository: &object_repository,
@@ -3063,17 +2828,6 @@ pub(super) fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String>
                 basis,
             },
         );
-        let key_after = workspace_policy
-            .as_ref()
-            .map(|policy| {
-                crate::execution::check_identity::workspace_input_hash(
-                    &key_after,
-                    check,
-                    policy,
-                    &extra_inputs,
-                )
-            })
-            .unwrap_or(key_after);
         if verdict_survives_fix(
             fix_landed_on_tested_base,
             index == folded_by,
@@ -3089,13 +2843,8 @@ pub(super) fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String>
         // The fix changed this check's inputs and nothing proves it saw them.
         // Re-plan against the fixed commit so a `{changedFiles}` selector
         // covers the fixed paths too, then run it once.
-        let mut replanned =
-            replan_one_check(&plan.name, check, &inputs, &changed, &expected_toolchain)
-                .unwrap_or_else(|| plan.clone());
-        if let Some(policy) = &workspace_policy {
-            replanned.workspace_inputs_reusable =
-                crate::execution::check_identity::workspace_inputs_reusable(policy);
-        }
+        let replanned = replan_one_check(&plan.name, check, &inputs, &changed, &object_repository)
+            .unwrap_or_else(|| plan.clone());
         invalidated.push(index);
         rekeyed.push((replanned, key_after));
     }
@@ -3109,9 +2858,6 @@ pub(super) struct FoldRekey<'a> {
     /// Node-level extra inputs, so every selector resolves afresh against the
     /// tree the fold actually landed.
     pub(super) extra_inputs: &'a HashMap<String, Vec<String>>,
-    pub(super) governing_revision: &'a ConfigRevision,
-    pub(super) workspace_policy:
-        Option<&'a crate::config::project_settings::ExecutionProjectPolicy>,
     /// Every plan with its key on the tree before the fold.
     pub(super) keyed: &'a [(CheckPlan, String)],
     pub(super) cell_env: &'a [(String, String)],
@@ -3149,8 +2895,6 @@ pub(super) async fn rekey_wave_onto_fix(
         head: fix.commit.clone(),
         checks: fold.checks.clone(),
         extra_inputs: fold.extra_inputs.clone(),
-        governing_revision: fold.governing_revision.clone(),
-        workspace_policy: fold.workspace_policy.cloned(),
         plans: fold.keyed.iter().map(|(plan, _)| plan.clone()).collect(),
         keys_before: fold.keyed.iter().map(|(_, key)| key.clone()).collect(),
         folded_by: fold.folded_by,
@@ -3176,27 +2920,4 @@ pub(super) async fn rekey_wave_onto_fix(
         invalidated,
         process_env: write_check_transport_env(fold.cell_env, transport),
     })
-}
-
-#[cfg(test)]
-mod withheld_fix_tests {
-    use super::format_withheld_fixes;
-
-    #[test]
-    fn a_withheld_fix_names_its_fixer_files_and_the_pending_conflict() {
-        assert_eq!(format_withheld_fixes(&[]), None);
-        let line = format_withheld_fixes(&[(
-            "third-party-notices".into(),
-            vec!["web/src/pages/docs/third-party-inventory.json".into()],
-        )])
-        .unwrap();
-        assert!(
-            line.starts_with(
-                "third-party-notices: fix skipped for \
-                 `web/src/pages/docs/third-party-inventory.json`: in a pending rebase conflict"
-            ),
-            "{line}"
-        );
-        assert!(line.contains("runs again once the replay lands"), "{line}");
-    }
 }

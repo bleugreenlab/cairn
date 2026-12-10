@@ -95,7 +95,6 @@ mod tenet_ruling_import;
 #[path = "../../../cairn-core/tests/main/tenet_ruling_import_fixtures.rs"]
 mod tenet_ruling_import_fixtures;
 mod terminal_exit_wakes;
-mod thread_db_grants;
 mod thread_db_resources;
 mod thread_db_rows;
 mod thread_record_lifecycle;

@@ -190,10 +190,9 @@ async fn dismiss(
     .map_err(|error| build_failure(index, item, error))?;
     let effect = match (dismissed.sign.as_str(), dismissed.already_counted) {
         ("contradicts", false) => "it no longer counts toward a contradiction wake",
-        ("contradicts", true) | ("retires", true) => {
+        ("contradicts", true) => {
             "the wake that already counted it stands; it counts toward no later one"
         }
-        ("retires", false) => "it no longer wakes the proposing thread",
         _ => "it carried no wake weight; the dismissal records that the judge misread",
     };
     Ok(format!(
@@ -337,58 +336,6 @@ pub(super) async fn edit_refusal(
     })
 }
 
-/// A child thread's tenet proposal (tenet 1510), validated as any proposal is
-/// and then carried to its parent as a message with its statement, rationale
-/// and supersedes, from the child's own run. No tenet is proposed: the parent
-/// proposes it under its own authority if it agrees, and verdicts stay the
-/// operator's. Under tenet 1463 this is the nearest correct act, where a
-/// refusal would only make the child send the same message itself.
-#[allow(clippy::too_many_arguments)]
-async fn proposal_to_parent(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    index: usize,
-    item: &ChangeItem,
-    dry_run: bool,
-    project: &str,
-    line: &super::threads::ReportingLine,
-    proposal: &Proposal,
-    applied_data: &mut Option<serde_json::Value>,
-) -> ResourceMutationResult<String> {
-    let tenets = build_project_tenets_uri(project);
-    if dry_run {
-        return Ok(format!(
-            "Would send this proposal to your parent {} as a message; no tenet would be proposed.",
-            line.parent
-        ));
-    }
-    let mut message = format!(
-        "Tenet proposal from your child thread {}, delivered to you instead of proposed (tenet 1510): a child's parent proposes the tenets it wants. No tenet was proposed. If you agree, propose it under your own authority by appending {{statement, rationale, supersedes}} to {tenets}.\n\nStatement: {}",
-        line.child,
-        proposal.statement.trim()
-    );
-    if let Some(rationale) = proposal.rationale.as_deref() {
-        message.push_str(&format!("\n\nRationale: {}", rationale.trim()));
-    }
-    if !proposal.supersedes.is_empty() {
-        let named: Vec<String> = proposal
-            .supersedes
-            .iter()
-            .map(|number| format!("{tenets}/{number}"))
-            .collect();
-        message.push_str(&format!("\n\nSupersedes: {}", named.join(", ")));
-    }
-    let uri = line
-        .send_to_parent(orch, request, &message)
-        .await
-        .map_err(|error| build_failure(index, item, error))?;
-    *applied_data = Some(serde_json::json!({ "message": uri }));
-    Ok(format!(
-        "Sent proposal to parent; no tenet was proposed. {uri} carries it to {}, which proposes it under its own authority if it agrees.",
-        line.parent
-    ))
-}
-
 pub(super) async fn dispatch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -402,24 +349,6 @@ pub(super) async fn dispatch(
         (CairnResource::ProjectTenets { project }, ChangeMode::Append) => {
             let payload = append_payload(index, item)?;
             let proposal = proposal(index, item, payload)?;
-            if let Some(line) = super::threads::child_reporting_line(orch, request)
-                .await
-                .map_err(|error| build_failure(index, item, error))?
-            {
-                return proposal_to_parent(
-                    orch,
-                    request,
-                    index,
-                    item,
-                    dry_run,
-                    project,
-                    &line,
-                    &proposal,
-                    applied_data,
-                )
-                .await
-                .map(Some);
-            }
             if dry_run {
                 format!("Would propose tenet: {}", proposal.statement.trim())
             } else {

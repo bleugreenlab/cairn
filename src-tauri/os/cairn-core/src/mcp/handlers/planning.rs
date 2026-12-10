@@ -66,143 +66,12 @@ pub async fn ask_questions(
     .await
 }
 
-/// What an ask carries beside its questions: the asker's `context`, the
-/// validated `moot_when` that closes it by itself, and `source`, the URI of a
-/// child thread's question this parent's question forwards upward.
+/// What an ask carries beside its questions: the asker's `context`, and the
+/// validated `moot_when` that closes it by itself.
 #[derive(Debug, Clone, Default)]
 pub struct AskExtras {
     pub context: Option<String>,
     pub moot_when: Option<crate::execution::gates::ask_conditions::MootWhen>,
-    pub source: Option<String>,
-}
-
-/// The prompt a forward's `source` names. Only a canonical question address
-/// is read: the value is the asker's, and a home-relative one would resolve
-/// against nothing the payload says.
-async fn forward_source_prompt(orch: &Orchestrator, uri: &str) -> Result<String, String> {
-    let not_a_question = || {
-        format!(
-            "source takes the canonical URI of a question a child thread of yours asked (cairn://p/PROJECT/YOU/CHILD/questions/q-N, as your Child threads section lists it); {uri} is not one"
-        )
-    };
-    let resource = cairn_uri::parse_uri(uri)
-        .and_then(|resource| cairn_uri::delegate_thread_descendant(resource).ok())
-        .ok_or_else(not_a_question)?;
-    let question = resource.as_question().ok_or_else(not_a_question)?;
-    let (prompt_id, _, _) = lookup_prompt_for_node_question(
-        orch,
-        question.project,
-        question.number,
-        question.exec_seq,
-        question.node_id,
-        question.task_name,
-        question.segment,
-    )
-    .await
-    .map_err(|error| format!("source {uri}: {error}"))?;
-    Ok(prompt_id)
-}
-
-/// Check, inside the asking transaction, that `asker_job` may forward the
-/// question `source` (canonical `source_uri`) upward: it is still open, it was
-/// asked of the asker's own thread by one of its child threads, and no other
-/// forward of it is open. The first step writes the source row, so a
-/// concurrent answer or forward of it conflicts with this transaction instead
-/// of both committing on a stale read. `Ok(Err(refusal))` refuses the ask.
-async fn check_forward_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    asker_job: Option<&str>,
-    source: &str,
-    source_uri: &str,
-) -> DbResult<Result<(), String>> {
-    let open = conn
-        .execute(
-            "UPDATE prompts SET source_prompt_id = source_prompt_id
-              WHERE id = ?1 AND response IS NULL AND withdrawn_at IS NULL",
-            params![source],
-        )
-        .await?;
-    if open == 0 {
-        return Ok(Err(format!(
-            "source {source_uri} is no longer open: it has been answered or withdrawn, so there is nothing to forward"
-        )));
-    }
-    let mut rows = conn
-        .query(
-            "SELECT COALESCE(p.job_id, r.job_id) FROM prompts p JOIN runs r ON r.id = p.run_id
-              WHERE p.id = ?1",
-            params![source],
-        )
-        .await?;
-    let source_job = match rows.next().await? {
-        Some(row) => row.opt_text(0)?,
-        None => None,
-    };
-    drop(rows);
-    let line = match source_job.as_deref() {
-        Some(job) => Some(cairn_db::lineage::reporting_line_conn(conn, job).await?),
-        None => None,
-    };
-    let asker = match asker_job {
-        Some(job) => cairn_db::lineage::owning_thread_conn(conn, job).await?,
-        None => None,
-    };
-    let asked_of_asker = matches!(
-        (&line, &asker),
-        (
-            Some(cairn_db::lineage::ReportingLine::Parent { parent_thread_id, .. }),
-            Some(cairn_db::lineage::OwningThread { thread_id, .. }),
-        ) if parent_thread_id == thread_id
-    );
-    if !asked_of_asker {
-        return Ok(Err(format!(
-            "source {source_uri} was not asked of you: a thread forwards only a question one of its own child threads asked it (the child's session or a task beneath it)"
-        )));
-    }
-    let mut rows = conn
-        .query(
-            "SELECT COALESCE(p.job_id, r.job_id), p.uri_segment FROM prompts p
-               JOIN runs r ON r.id = p.run_id
-              WHERE p.source_prompt_id = ?1 AND p.source_prompt_id IS NOT NULL
-                AND p.response IS NULL AND p.withdrawn_at IS NULL
-              LIMIT 1",
-            params![source],
-        )
-        .await?;
-    let open_forward = match rows.next().await? {
-        Some(row) => Some((row.opt_text(0)?, row.opt_text(1)?)),
-        None => None,
-    };
-    drop(rows);
-    if let Some((job, segment)) = open_forward {
-        let existing = match (job.as_deref(), segment.as_deref()) {
-            (Some(job), Some(segment)) => crate::jobs::queries::home_uri_for_job_conn(conn, job)
-                .await?
-                .and_then(|home| question_uri_under_home(&home, segment)),
-            _ => None,
-        }
-        .unwrap_or_else(|| "another question".to_string());
-        return Ok(Err(format!(
-            "source {source_uri} is already forwarded by {existing}, which is still open: its answer will reach you; withdraw it first to ask again"
-        )));
-    }
-    Ok(Ok(()))
-}
-
-/// `asked_recipient_kind` for a question `job_id` asks now: `thread` when its
-/// reporting line is a parent thread, `operator` otherwise. Stamped once, for
-/// measurement; routing reads the reporting line itself.
-async fn asked_recipient_kind_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    job_id: Option<&str>,
-) -> DbResult<&'static str> {
-    Ok(match job_id {
-        Some(job_id) => match cairn_db::lineage::reporting_line_conn(conn, job_id).await? {
-            cairn_db::lineage::ReportingLine::Parent { .. } => "thread",
-            cairn_db::lineage::ReportingLine::Operator => "operator",
-        },
-        None => "operator",
-    })
 }
 
 /// [`ask_questions`] with the ask's context and `moot_when`.
@@ -412,14 +281,6 @@ async fn ask_questions_owned(
 
     let services = &orch.services;
 
-    let source = match extras.source.as_deref() {
-        Some(uri) => match forward_source_prompt(orch, uri).await {
-            Ok(prompt_id) => Some((prompt_id, uri.to_string())),
-            Err(refusal) => return refusal.into(),
-        },
-        None => None,
-    };
-
     // Resolve the run AND its owning database ONCE (CAIRN-2229, mirroring
     // CAIRN-2227's prompt/permission response routing): a team run's rows — the
     // prompt we insert, its yielded turn, the issue we recompute — live WHOLLY in
@@ -475,7 +336,6 @@ async fn ask_questions_owned(
                 let request_tool_use_id = request_tool_use_id.clone();
                 let mcp_wait_id = mcp_wait_id.clone();
                 let extras = extras.clone();
-                let source = source.clone();
                 Box::pin(async move {
                     // Stable per-node ordinal: count this node's existing prompts.
                     let mut count_rows = conn
@@ -507,26 +367,15 @@ async fn ask_questions_owned(
                     };
                     drop(job_rows);
 
-                    if let Some((source, source_uri)) = source.as_ref() {
-                        if let Err(refusal) =
-                            check_forward_conn(conn, job_id.as_deref(), source, source_uri).await?
-                        {
-                            return Ok(Err(refusal));
-                        }
-                    }
-                    let asked_recipient_kind =
-                        asked_recipient_kind_conn(conn, job_id.as_deref()).await?;
-
                     let inserted = conn
                         .execute(
                             "
                         INSERT INTO prompts (
                             id, run_id, job_id, questions, response,
                             created_at, answered_at, turn_id, uri_segment, tool_use_id,
-                            mcp_wait_id, background, context, asked_recipient_kind,
-                            source_prompt_id
+                            mcp_wait_id, background, context
                         )
-                        SELECT ?1, ?2, ?3, ?4, NULL, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+                        SELECT ?1, ?2, ?3, ?4, NULL, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11
                         WHERE ?9 IS NULL OR EXISTS (
                             SELECT 1 FROM agent_waits
                             WHERE id = ?9 AND state IN ('pending', 'resolving')
@@ -543,9 +392,7 @@ async fn ask_questions_owned(
                                 request_tool_use_id.as_deref(),
                                 mcp_wait_id.as_deref(),
                                 i64::from(background),
-                                extras.context.as_deref(),
-                                asked_recipient_kind,
-                                source.as_ref().map(|(source, _)| source.as_str())
+                                extras.context.as_deref()
                             ],
                         )
                         .await?;
@@ -633,27 +480,18 @@ async fn ask_questions_owned(
                         }
                     }
 
-                    Ok(Ok((yielded_turn, uri_segment, question_uri)))
+                    Ok((yielded_turn, uri_segment, question_uri))
                 })
             })
             .await;
 
         let (yielded_turn, uri_segment, question_uri) = match insert_result {
-            Ok(Ok(tuple)) => tuple,
-            Ok(Err(refusal)) => return refusal.into(),
+            Ok(tuple) => tuple,
             Err(e) => {
                 log::error!("Failed to insert prompt: {}", e);
                 return format!("Failed to store prompt: {}", e).into();
             }
         };
-        // A child thread's question was owed to its parent with the prompt
-        // (tenet 1510); tell the parent now rather than at the next sweep.
-        crate::notifications::parent_wakes::deliver_due_in(
-            orch,
-            &owning_db,
-            chrono::Utc::now().timestamp(),
-        )
-        .await;
         if extras.moot_when.is_some() {
             // A clock clause moves the sweep's next due instant.
             crate::execution::gates::sweep::notify_gate_evidence_changed();
@@ -864,11 +702,8 @@ async fn ask_questions_owned(
                         &error,
                     )
                     .await;
-                    let delivered =
-                        queue_lost_answer(orch, &owning_db, &run_id, &prompt_id, &answered.framed)
-                            .await;
                     return format!(
-                        "The answer was recorded, but this inline call no longer owns its continuation: {error}. {delivered}"
+                        "The answer was recorded, but this inline call no longer owns its continuation: {error}"
                     ).into();
                 }
             }
@@ -1917,10 +1752,11 @@ async fn resolve_prompt_impl(
     let questions = gate.questions;
     check_resolution_fits(&resolution, &questions, gate.mcp_owned)?;
     let rendered = resolution.render(&questions);
+    let form = resolution.form();
     let closer = closer_label(provenance.as_ref());
     let now = chrono::Utc::now().timestamp();
     let prompt_id_owned = prompt_id.to_string();
-    let (record, forwards) = owning_db
+    let record = owning_db
         .write(|conn| {
             let prompt_id = prompt_id_owned.clone();
             let resolution = resolution.clone();
@@ -1945,9 +1781,7 @@ async fn resolve_prompt_impl(
                     .await?
                     {
                         PromptRecord::Recorded(result) => result,
-                        withdrawn @ PromptRecord::Withdrawn(_) => {
-                            return Ok((withdrawn, Vec::new()))
-                        }
+                        withdrawn @ PromptRecord::Withdrawn(_) => return Ok(withdrawn),
                     };
                     // A condition's moot has no surface: its provenance is the
                     // condition named in the resolution itself.
@@ -1955,28 +1789,10 @@ async fn resolve_prompt_impl(
                         let surface = provenance.surface_name();
                         conn.execute(
                             "UPDATE prompts SET resolution_id = ?2, resolution_surface = ?3, resolution_provider = ?4, resolution_conversation = ?5, resolution_actor = ?6 WHERE id = ?1",
-                            params![prompt_id.as_str(), provenance.id.as_str(), surface, provenance.provider.as_deref(), provenance.conversation.as_deref(), provenance.actor.as_deref()],
+                            params![prompt_id, provenance.id.as_str(), surface, provenance.provider.as_deref(), provenance.conversation.as_deref(), provenance.actor.as_deref()],
                         ).await?;
                     }
-                    // A parent's forward of this question has nothing left to
-                    // ask once it is resolved, so it closes with it, in this
-                    // transaction (tenet 1510).
-                    let forwards = if result.duplicate {
-                        Vec::new()
-                    } else {
-                        moot_open_forwards_conn(
-                            conn,
-                            &prompt_id,
-                            result.question_uri.as_deref(),
-                            &resolution,
-                            &rendered,
-                            &closer,
-                            now,
-                            &process_state,
-                        )
-                        .await?
-                    };
-                    Ok((PromptRecord::Recorded(result), forwards))
+                    Ok(PromptRecord::Recorded(result))
                 },
             )
         })
@@ -1986,142 +1802,11 @@ async fn resolve_prompt_impl(
         PromptRecord::Recorded(resume) => resume,
         PromptRecord::Withdrawn(cause) => return Ok(PromptAnswerOutcome::withdrawn(cause)),
     };
-    let outcome = deliver_resolution(
-        orch,
-        &owning_db,
-        prompt_id,
-        resolution,
-        rendered,
-        &questions,
-        &resume,
-        provenance.as_ref(),
-    )
-    .await;
-    for forward in forwards {
-        deliver_resolution(
-            orch,
-            &owning_db,
-            &forward.prompt_id,
-            forward.resolution,
-            forward.rendered,
-            &forward.questions,
-            &forward.resume,
-            None,
-        )
-        .await;
-    }
-    Ok(outcome)
-}
-
-/// A parent's forward closed as moot because the question it forwards was
-/// resolved directly, committed and still to be delivered to the parent.
-struct MootedForward {
-    prompt_id: String,
-    resolution: PromptResolution,
-    rendered: String,
-    questions: Vec<Question>,
-    resume: Box<PromptResume>,
-}
-
-/// Close as moot, in the transaction that resolves `source`, every open
-/// question that forwards it upward: the operator answered the child directly
-/// (or the parent did), so there is nothing left to ask him. Each is recorded
-/// through [`record_prompt_response_conn`] like any closure, so the parent is
-/// told of it as of any resolution of its own question, with the answer the
-/// child got.
-#[allow(clippy::too_many_arguments)]
-async fn moot_open_forwards_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    source: &str,
-    source_uri: Option<&str>,
-    resolution: &PromptResolution,
-    rendered: &str,
-    closer: &str,
-    now: i64,
-    process_state: &crate::agent_process::process::AgentProcessState,
-) -> DbResult<Vec<MootedForward>> {
-    let mut rows = conn
-        .query(
-            "SELECT id FROM prompts
-              WHERE source_prompt_id = ?1 AND source_prompt_id IS NOT NULL
-                AND response IS NULL AND withdrawn_at IS NULL",
-            params![source],
-        )
-        .await?;
-    let mut open = Vec::new();
-    while let Some(row) = rows.next().await? {
-        open.push(row.text(0)?);
-    }
-    drop(rows);
-    if open.is_empty() {
-        return Ok(Vec::new());
-    }
-    let named = source_uri.unwrap_or(source);
-    let note = match resolution {
-        PromptResolution::Answered(_) => format!(
-            "it forwards {named}, which they answered directly, so nothing is left to ask. The child has the answer: {rendered}"
-        ),
-        PromptResolution::Closed(closure) => format!(
-            "it forwards {named}, which they closed as {} directly, so nothing is left to ask.",
-            closure.form()
-        ),
-    };
-    let mut mooted = Vec::new();
-    for prompt_id in open {
-        let questions = load_prompt_questions_conn(conn, &prompt_id).await?;
-        let resolution = PromptResolution::Closed(Closure::Moot {
-            note: Some(note.clone()),
-            condition: None,
-        });
-        let rendered = resolution.render(&questions);
-        let record = record_prompt_response_conn(
-            conn,
-            &prompt_id,
-            &resolution,
-            &rendered,
-            &questions,
-            closer,
-            now,
-            process_state,
-            &None,
-        )
-        .await?;
-        if let PromptRecord::Recorded(resume) = record {
-            if !resume.duplicate {
-                mooted.push(MootedForward {
-                    prompt_id,
-                    resolution,
-                    rendered,
-                    questions,
-                    resume,
-                });
-            }
-        }
-    }
-    Ok(mooted)
-}
-
-/// Deliver a resolution [`record_prompt_response_conn`] committed: hand it to
-/// an inline waiter, announce what changed, and continue or queue it for the
-/// asker whose turn has ended. The resolution is committed either way, so
-/// nothing here fails it.
-#[allow(clippy::too_many_arguments)]
-async fn deliver_resolution(
-    orch: &Orchestrator,
-    owning_db: &crate::storage::LocalDb,
-    prompt_id: &str,
-    resolution: PromptResolution,
-    rendered: String,
-    questions: &[Question],
-    resume: &PromptResume,
-    provenance: Option<&crate::turns::queries::ResolutionProvenance>,
-) -> PromptAnswerOutcome {
     if resume.duplicate {
         if let Some(stored) = resume.recorded.as_deref() {
-            return already_resolved(stored, questions);
+            return Ok(already_resolved(stored, &questions));
         }
     }
-    let form = resolution.form();
     let answered = AnsweredPrompt {
         resolution,
         rendered: rendered.clone(),
@@ -2143,7 +1828,7 @@ async fn deliver_resolution(
     if !resume.duplicate {
         let _ = orch
             .prompt_responses
-            .send((prompt_id.to_string(), answered.clone()));
+            .send((prompt_id_owned.clone(), answered.clone()));
     }
 
     if let Some(ref issue_id) = resume.issue_id {
@@ -2152,7 +1837,7 @@ async fn deliver_resolution(
     }
 
     let changed_issue = match resume.issue_id.as_deref() {
-        Some(issue_id) => crate::issues::crud::get(owning_db, issue_id)
+        Some(issue_id) => crate::issues::crud::get(&owning_db, issue_id)
             .await
             .ok()
             .flatten(),
@@ -2161,14 +1846,14 @@ async fn deliver_resolution(
     // Scoped from the prompt's own job rather than the issue, so a thread's
     // question (no issue) still names its project and job.
     let prompt_change =
-        crate::notify::prompt_db_change_for_id(owning_db, prompt_id, "update").await;
+        crate::notify::prompt_db_change_for_id(&owning_db, &prompt_id_owned, "update").await;
     let _ = orch.services.emitter.emit("db-change", prompt_change);
     if let Some(HostWaitSuccessor::Successor {
         turn_id, inserted, ..
     }) = resume.successor.as_ref()
     {
         let action = if *inserted { "insert" } else { "update" };
-        let change = crate::notify::turn_db_change_for_id(owning_db, turn_id, action).await;
+        let change = crate::notify::turn_db_change_for_id(&owning_db, turn_id, action).await;
         let _ = orch.services.emitter.emit("db-change", change);
     }
     if let Some(issue) = changed_issue.as_ref() {
@@ -2177,20 +1862,21 @@ async fn deliver_resolution(
             .emitter
             .emit("db-change", crate::notify::issue_db_change(issue, "update"));
     }
-    let run_change = crate::notify::run_db_change_for_id(owning_db, &resume.run_id, "update").await;
+    let run_change =
+        crate::notify::run_db_change_for_id(&owning_db, &resume.run_id, "update").await;
     let _ = orch.services.emitter.emit("db-change", run_change);
 
     // The committed answer is level-triggered persisted state. The singleton
     // scheduler observes it through the prompt-owner query; answer handling must
     // not create a second, per-wait drive mechanism.
     if resume.mcp_wait_id.is_some() {
-        return PromptAnswerOutcome {
+        return Ok(PromptAnswerOutcome {
             duplicate: resume.duplicate,
             response,
             form,
             withdrawn: None,
             continuation: None,
-        };
+        });
     }
 
     // A row committed with the answer only needs announcing.
@@ -2199,7 +1885,7 @@ async fn deliver_resolution(
     // broadcast, so the asking turn has ended and the job is continued from the
     // stored answer. The answer is committed either way, so nothing below fails it.
     if let Some(delivery) = resume.boundary_delivery {
-        announce_queued_answer(orch, owning_db, resume.job_id.as_deref(), delivery).await;
+        announce_queued_answer(orch, &owning_db, resume.job_id.as_deref(), delivery).await;
     }
     let continuation = match (resume.boundary_delivery, resume.successor.as_ref()) {
         (Some(crate::messages::queued::Delivery::Passive), _) => {
@@ -2211,7 +1897,13 @@ async fn deliver_resolution(
         {
             Some(
                 resume_answered_question(
-                    orch, owning_db, prompt_id, resume, successor, &answered, provenance,
+                    orch,
+                    &owning_db,
+                    prompt_id,
+                    &resume,
+                    successor,
+                    &answered,
+                    provenance.as_ref(),
                 )
                 .await,
             )
@@ -2223,13 +1915,13 @@ async fn deliver_resolution(
         crate::execution::gates::sweep::notify_gate_evidence_changed();
     }
 
-    PromptAnswerOutcome {
+    Ok(PromptAnswerOutcome {
         duplicate: resume.duplicate,
         response,
         form,
         withdrawn: None,
         continuation,
-    }
+    })
 }
 
 /// Whether an inline waiter is this question's own. `is_awaiting_host` says only
@@ -2302,43 +1994,6 @@ async fn announce_queued_answer(
             log::warn!("answer delivery nudge for job {job_id} failed: {error}");
         }
     });
-}
-
-/// Queue an answer whose inline call lost its continuation for the asking
-/// job's next boundary, once, under the prompt's id: nothing else carries it,
-/// because the pending successor it minted was unwound. Answers the sentence
-/// that ends the lost call's reply, which carries the answer itself when the
-/// job could not be told.
-pub(crate) async fn queue_lost_answer(
-    orch: &Orchestrator,
-    db: &crate::storage::LocalDb,
-    run_id: &str,
-    prompt_id: &str,
-    framed: &str,
-) -> String {
-    let queued = async {
-        let job_id = db
-            .query_opt(
-                "SELECT job_id FROM runs WHERE id = ?1",
-                params![run_id],
-                |row| row.opt_text(0),
-            )
-            .await
-            .map_err(|error| format!("its job could not be read: {error}"))?
-            .flatten()
-            .ok_or_else(|| format!("run {run_id} has no owning job"))?;
-        queue_question_resolution(orch, db, &job_id, prompt_id, framed, None)
-            .await
-            .map_err(|error| format!("queueing the answer failed: {error}"))
-    }
-    .await;
-    match queued {
-        Ok(()) => "The answer is queued for the job's next turn.".to_string(),
-        Err(why) => {
-            log::warn!("question {prompt_id}: the answer was not queued: {why}");
-            format!("The job could not be told: {why}. The answer was: {framed}")
-        }
-    }
 }
 
 pub(crate) async fn queue_question_resolution(
@@ -2684,41 +2339,6 @@ async fn lookup_prompt_for_node_question(
         .map_err(|e| e.to_string())
 }
 
-/// What a parent reads beside the resolution of its forward while the child's
-/// question it forwards is still open: the answer reached the parent, not the
-/// child, and the child waits on the parent's own words. `None` once the
-/// child's question is resolved or withdrawn.
-async fn forward_reminder_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    source: &str,
-) -> DbResult<Option<String>> {
-    let mut rows = conn
-        .query(
-            "SELECT COALESCE(p.job_id, r.job_id), p.uri_segment
-               FROM prompts p JOIN runs r ON r.id = p.run_id
-              WHERE p.id = ?1 AND p.response IS NULL AND p.withdrawn_at IS NULL",
-            params![source],
-        )
-        .await?;
-    let Some(row) = rows.next().await? else {
-        return Ok(None);
-    };
-    let (job, segment) = (row.opt_text(0)?, row.opt_text(1)?);
-    drop(rows);
-    let uri = match (job.as_deref(), segment.as_deref()) {
-        (Some(job), Some(segment)) => crate::jobs::queries::home_uri_for_job_conn(conn, job)
-            .await?
-            .and_then(|home| question_uri_under_home(&home, segment)),
-        _ => None,
-    };
-    Ok(Some(match uri {
-        Some(uri) => format!(
-            "\n\nThis question forwards {uri}, which is still open: the child has not been told. Answer it there in your own words."
-        ),
-        None => "\n\nThis question forwards a child thread's question that is still open: the child has not been told. Answer it in your own words.".to_string(),
-    }))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn record_prompt_response_conn(
     conn: &cairn_db::storage::TrackedConnection,
@@ -2758,8 +2378,7 @@ async fn record_prompt_response_conn(
                    p.response,
                    p.uri_segment,
                    p.background,
-                   COALESCE(p.job_id, r.job_id),
-                   p.source_prompt_id
+                   COALESCE(p.job_id, r.job_id)
             FROM prompts p
             JOIN runs r ON p.run_id = r.id
             WHERE p.id = ?1
@@ -2783,7 +2402,6 @@ async fn record_prompt_response_conn(
     let uri_segment = row.opt_text(7)?;
     let background = row.i64(8)? != 0;
     let prompt_job_id = row.opt_text(9)?;
-    let source_prompt_id = row.opt_text(10)?;
     drop(rows);
     let question_uri = match (prompt_job_id.as_deref(), uri_segment.as_deref()) {
         (Some(job), Some(segment)) => crate::jobs::queries::home_uri_for_job_conn(conn, job)
@@ -2791,18 +2409,13 @@ async fn record_prompt_response_conn(
             .and_then(|home| question_uri_under_home(&home, segment)),
         _ => None,
     };
-    let mut framed = framed_resolution(
+    let framed = framed_resolution(
         question_uri.as_deref().or(uri_segment.as_deref()),
         questions,
         resolution,
         rendered,
         closer,
     );
-    if let Some(source) = source_prompt_id.as_deref() {
-        if let Some(reminder) = forward_reminder_conn(conn, source).await? {
-            framed.push_str(&reminder);
-        }
-    }
     let (mcp_wait_id, mcp_duplicate) = match mcp_claim {
         Some(super::mcp_continuation::AnswerClaim::Claimed { wait_id, .. }) => {
             (Some(wait_id), false)

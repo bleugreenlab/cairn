@@ -56,7 +56,7 @@ async fn insert_issue_with_context(
     authorship: crate::issues::crud::IssueAuthorship,
 ) -> Result<Issue, String> {
     let services = &orch.services;
-    let embed_text = crate::embeddings::resources::issue_embed_text(&title, description.as_deref());
+    let embed_text = crate::embeddings::resources::issue_embed_text(description.as_deref());
     // The issue row is written to the database that owns the project (the team
     // replica for a team project, the private DB for a local one), resolved by
     // the caller via `for_project` so the row lands in the same DB it is read
@@ -147,6 +147,13 @@ fn emit_labels_created(orch: &Orchestrator, created: &[Label]) {
     }
 }
 
+fn created_issue_summary(ctx: &ProjectContext, issue: &Issue) -> String {
+    format!(
+        "Created issue {}/{}: \"{}\"",
+        ctx.project_key, issue.number, issue.title
+    )
+}
+
 /// Outcome of creating an issue through the resource-mutation path: the
 /// human-readable summary plus the structured identifiers UI renderers need to
 /// resolve the created issue (drag target, live-node lookup) without parsing
@@ -157,9 +164,6 @@ pub struct CreatedIssueOutcome {
     pub project_key: String,
     pub number: i32,
     pub uri: String,
-    /// The started execution's record (`StartedExecution::record`), when the
-    /// create started one.
-    pub execution: Option<serde_json::Value>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -182,6 +186,7 @@ pub async fn create_issue_in_project(
         Some(spec) => Some(
             resolve_create_recipe(
                 orch,
+                &owning_db,
                 &ctx.project_id,
                 &title,
                 description.as_deref(),
@@ -205,25 +210,20 @@ pub async fn create_issue_in_project(
         authorship,
     )
     .await?;
-    // The filer wrote the title moments ago, so the reply names the issue by
-    // its address alone.
-    let label = format!("{}/{}", ctx.project_key, issue.number);
+    let summary = created_issue_summary(&ctx, &issue);
     let issue_id = issue.id.clone();
     let uri = cairn_uri::build_issue_uri(&ctx.project_key, issue.number);
     let project_key = ctx.project_key.clone();
     let number = issue.number;
     let executions_uri = cairn_uri::build_issue_executions_uri(&ctx.project_key, issue.number);
 
-    let (summary, started) = match execution.zip(resolution) {
+    let summary = match execution.zip(resolution) {
         // Filing without work is legitimate, but the result has to say so: a
-        // bare "Filed" reads the same as a started child to a caller who
+        // bare "Created issue" reads the same as a started child to a caller who
         // believes it sent `execution`, and the child then sits idle unnoticed.
-        None => (
-            format!(
-                "Filed {label} with no execution; append {{recipe}} to {executions_uri} to start \
-                 one."
-            ),
-            None,
+        None => format!(
+            "{summary} (no execution started; append {{recipe}} to {executions_uri} to start \
+             one)"
         ),
         // Create+start is "create then start", not one transaction: the issue is
         // already durable here. Reuse the executions-collection start path so the
@@ -231,7 +231,7 @@ pub async fn create_issue_in_project(
         // and the watcher wake are identical. If the start fails (a recipe
         // that does not load), surface an error that names the created issue
         // so the caller can retry the start instead of silently dropping it.
-        Some((spec, resolution)) => match super::executions::start_execution(
+        Some((spec, resolution)) => match super::executions::start_execution_from_collection(
             orch,
             &ctx.project_key,
             issue.number,
@@ -251,10 +251,10 @@ pub async fn create_issue_in_project(
         )
         .await
         {
-            Ok(started) => (started.filing, Some(started.record)),
+            Ok(started) => format!("{summary}\n{started}"),
             Err(error) => {
                 return Err(format!(
-                    "Filed {label}, but starting its execution failed: {error} \
+                    "{summary}\nIssue created, but starting the execution failed: {error} \
                      Append {{recipe}} to {executions_uri} to start it."
                 ))
             }
@@ -267,7 +267,6 @@ pub async fn create_issue_in_project(
         project_key,
         number,
         uri,
-        execution: started,
     })
 }
 
@@ -276,6 +275,7 @@ pub async fn create_issue_in_project(
 #[allow(clippy::too_many_arguments)]
 async fn resolve_create_recipe(
     orch: &Orchestrator,
+    owning_db: &LocalDb,
     project_id: &str,
     title: &str,
     description: Option<&str>,
@@ -289,8 +289,10 @@ async fn resolve_create_recipe(
         labels: labels.map(<[String]>::to_vec).unwrap_or_default(),
         parent: parent_uri.map(str::to_string),
     };
-    crate::execution::recipe_resolution::resolve_execution_recipe(orch, project_id, &facts, recipe)
-        .await
+    crate::execution::recipe_resolution::resolve_execution_recipe(
+        orch, owning_db, project_id, &facts, recipe,
+    )
+    .await
 }
 
 /// What an issue create's `execution` would resolve to, for a dry run.
@@ -307,6 +309,7 @@ pub async fn preview_create_recipe(
     let ctx = lookup_project_by_key(&owning_db, project_key).await?;
     resolve_create_recipe(
         orch,
+        &owning_db,
         &ctx.project_id,
         title,
         description,
@@ -527,13 +530,14 @@ pub fn canonicalize_parent_uri(value: &str) -> Result<String, String> {
             "payload.parent must be the parent's canonical URI; cairn:~/ resolves to the node making this write, not the parent: {trimmed}"
         ));
     }
-    let parsed = cairn_uri::parse_uri(trimmed);
-    if let Some((project, home)) = parsed.as_ref().and_then(cairn_uri::thread_root) {
-        return Ok(cairn_uri::build_thread_uri(&project, &home));
-    }
-    match parsed {
+    match cairn_uri::parse_uri(trimmed) {
         Some(cairn_uri::CairnResource::Issue { project, number }) => {
             Ok(cairn_uri::build_issue_uri(&project, number))
+        }
+        Some(cairn_uri::CairnResource::Thread { project, name, path })
+            if path.is_empty() =>
+        {
+            Ok(cairn_uri::build_thread_uri(&project, &name))
         }
         _ => Err(format!(
             "payload.parent must be a canonical issue URI like cairn://p/CAIRN/123 or a canonical thread URI like cairn://p/CAIRN/thread-name: {trimmed}"
@@ -584,7 +588,7 @@ impl IssueTextField {
 pub struct IssueTextEdit {
     /// The field the caller named. `None` edits the description when it
     /// contains old_string, and otherwise the one other field that does
-    /// ([`TextReplacement::apply_where_found`]).
+    /// ([`TextReplacement::apply_to_one_of`]).
     pub field: Option<IssueTextField>,
     pub old: String,
     pub new: String,
@@ -594,19 +598,12 @@ pub struct IssueTextEdit {
 /// An in-place edit applied to the issue's text as it stands.
 #[derive(Debug)]
 pub struct IssueTextEdited {
-    /// Each edited field with its whole new text. One field in practice: the
-    /// description is the default and takes any edit it contains, leaving the
-    /// title as the only other candidate.
-    pub edits: Vec<(IssueTextField, String)>,
+    pub field: IssueTextField,
+    /// The edited field's whole new text.
+    pub text: String,
     /// Present when the field was found by searching rather than named or
     /// defaulted, so the reply can say where the edit went.
     pub adjustment: Option<cairn_common::adjustment::Adjustment>,
-}
-
-impl IssueTextEdited {
-    pub fn edited(&self, field: IssueTextField) -> bool {
-        self.edits.iter().any(|(edited, _)| *edited == field)
-    }
 }
 
 impl IssueTextEdit {
@@ -627,11 +624,12 @@ impl IssueTextEdit {
                 IssueTextField::Description => description,
             };
             return Ok(IssueTextEdited {
-                edits: vec![(field, replacement.apply(current)?)],
+                field,
+                text: replacement.apply(current)?,
                 adjustment: None,
             });
         }
-        let edited = replacement.apply_where_found(&FieldSearch {
+        let chosen = replacement.apply_to_one_of(&FieldSearch {
             noun: FieldNoun::Field,
             owner: "this issue",
             default: Some(IssueTextField::Description.key()),
@@ -640,21 +638,15 @@ impl IssueTextEdit {
                 (IssueTextField::Title.key(), Some(title)),
             ],
         })?;
-        let edits = edited
-            .fields
-            .into_iter()
-            .map(|field| {
-                let which = if field.name == IssueTextField::Title.key() {
-                    IssueTextField::Title
-                } else {
-                    IssueTextField::Description
-                };
-                (which, field.replaced)
-            })
-            .collect();
+        let field = if chosen.name == IssueTextField::Title.key() {
+            IssueTextField::Title
+        } else {
+            IssueTextField::Description
+        };
         Ok(IssueTextEdited {
-            edits,
-            adjustment: edited.adjustment,
+            field,
+            text: chosen.replaced,
+            adjustment: chosen.adjustment,
         })
     }
 }
@@ -719,10 +711,10 @@ async fn update_issue_row(
             let text_edited = match &text_edit {
                 Some(edit) => match edit.apply_to(&row.text(1)?, &row.text(2)?) {
                     Ok(edited) => {
-                        for (field, text) in &edited.edits {
-                            match field {
-                                IssueTextField::Title => title = Some(text.clone()),
-                                IssueTextField::Description => description = Some(text.clone()),
+                        match edited.field {
+                            IssueTextField::Title => title = Some(edited.text.clone()),
+                            IssueTextField::Description => {
+                                description = Some(edited.text.clone())
                             }
                         }
                         Some(edited)
@@ -872,7 +864,6 @@ pub async fn update_issue_by_project_number(
         (db, ctx)
     };
 
-    let title_set = patch.title.is_some();
     let description_set = patch.description.is_some();
     let labels_changed = patch.labels.is_some();
     let status = patch.status.clone();
@@ -916,20 +907,17 @@ pub async fn update_issue_by_project_number(
             IssueRowUpdate::Refused(refusal) => return Err(refusal),
         };
 
-    // Both prose fields contribute to the shared issue vector.
+    // Re-embed only when the description was part of this update; a title-only
+    // or dependency-only patch leaves the stored description untouched.
     let issue_uri = cairn_uri::build_issue_uri(&ctx.project_key, issue.number);
     let description_changed = description_set
         || text_edited
             .as_ref()
-            .is_some_and(|edited| edited.edited(IssueTextField::Description));
-    let title_changed = title_set
-        || text_edited
-            .as_ref()
-            .is_some_and(|edited| edited.edited(IssueTextField::Title));
-    if description_changed || title_changed {
+            .is_some_and(|edited| edited.field == IssueTextField::Description);
+    if description_changed {
         orch.enqueue_resource_embed(
             &issue_uri,
-            crate::embeddings::resources::issue_embed_text(&issue.title, Some(&issue.description)),
+            crate::embeddings::resources::issue_embed_text(Some(&issue.description)),
         );
     }
 

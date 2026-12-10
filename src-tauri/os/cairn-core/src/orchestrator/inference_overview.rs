@@ -716,13 +716,10 @@ impl Sources<'_> {
     }
 
     /// The newest verification that ran as `deployment`, when it is one's.
-    /// The newest verification of `deployment` that judged it: a cancelled
-    /// one judged nothing.
     fn verification_of(&self, deployment: &DeploymentId) -> Option<&VerificationRow> {
-        self.verifications.iter().find(|row| {
-            row.deployment == deployment.as_str()
-                && row.outcome != super::inference_verify::CANCELLED
-        })
+        self.verifications
+            .iter()
+            .find(|row| row.deployment == deployment.as_str())
     }
 
     fn model_groups(&self) -> Vec<ModelGroup<'_>> {
@@ -1146,14 +1143,15 @@ impl Sources<'_> {
         })
     }
 
-    /// A profile's fit per pool: the newest verification there that was not
-    /// cancelled, else what its deployment's loads measured, else nothing (not
-    /// measured).
+    /// A profile's fit per pool: the newest verification there, else what its
+    /// deployment's loads measured, else nothing (not measured).
     fn profile_fit(&self, profile: &InferenceProfile) -> Vec<ProfileFit> {
         let mut fits: BTreeMap<String, ProfileFit> = BTreeMap::new();
-        for row in self.verifications.iter().filter(|row| {
-            row.profile == profile.id.as_str() && row.outcome != super::inference_verify::CANCELLED
-        }) {
+        for row in self
+            .verifications
+            .iter()
+            .filter(|row| row.profile == profile.id.as_str())
+        {
             if fits.contains_key(&row.pool) {
                 continue;
             }
@@ -1594,31 +1592,9 @@ pub async fn load(
     Ok(format!("Request #{}: {}", handle.id, status.describe()))
 }
 
-/// Unload `deployment` now, whoever pinned it and whatever waits for it. A
-/// running verification holding it is cancelled, which unloads it and frees
-/// its pool; unloading under it would leave the verification claiming the
-/// pool.
+/// Unload `deployment` now, whoever pinned it and whatever waits for it.
 pub async fn unload(orch: &Orchestrator, deployment: &str) -> Result<String, String> {
-    let id = DeploymentId::from(deployment);
-    let verification = models::store::load_pins(&orch.db.local)
-        .await?
-        .get(&id)
-        .and_then(|stored| {
-            stored
-                .pin
-                .holder
-                .strip_prefix("verify:")
-                .map(str::to_string)
-        });
-    if let Some(verification) = verification {
-        let reason = format!("its deployment {deployment} was unloaded by the {OPERATOR}");
-        if let Some(said) =
-            super::inference_verify::cancel_if_running(orch, &verification, &reason).await?
-        {
-            return Ok(said);
-        }
-    }
-    models::unload(orch, &id, OPERATOR).await
+    models::unload(orch, &DeploymentId::from(deployment), OPERATOR).await
 }
 
 /// Pin `deployment` against eviction, or unpin it. The operator outranks
@@ -2602,7 +2578,6 @@ deployments:
             generation_id: None,
             run_id: None,
             created_deployment: false,
-            cause: None,
         }
     }
 
@@ -2744,7 +2719,6 @@ deployments:
                 api_port: 8090,
                 api_path: "/v1".into(),
                 health_path: "/v1/models".into(),
-                standby: false,
             });
         world
             .models
@@ -3072,7 +3046,6 @@ profiles:
                 api_port: 8090,
                 api_path: "/v1".into(),
                 health_path: "/v1/models".into(),
-                standby: false,
             });
         world.models.deployments.push(placed(VERIFY, EMBED, SPARKS));
         let mut passed = verification(GGUF, SPARKS, "passed");

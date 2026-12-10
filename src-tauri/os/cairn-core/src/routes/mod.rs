@@ -35,7 +35,7 @@ pub use predicate::{
     FieldVocabulary, LogDedupe, Presence, SourceSpec, TriggerClause, ANSWERS_PREFIX,
     COMPARISON_OPERATORS, EVENT_FIELD,
 };
-pub use references::{validate_references, validate_references_with};
+pub use references::validate_references;
 pub use worker::{
     addressed_via, explain_thread_triggers, fact_row_uri, project_key, rearm_held_wakes,
     HELD_HORIZON_MS,

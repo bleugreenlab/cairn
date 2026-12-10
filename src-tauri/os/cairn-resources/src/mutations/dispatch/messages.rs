@@ -76,6 +76,8 @@ pub(super) async fn dispatch(
             },
             ChangeMode::Append,
         ) => {
+            // Canonical node messaging target — identical delivery to the
+            // bare-node append, which remains a backward-compatible alias.
             append_node_or_task_message(
                 orch,
                 request,
@@ -128,6 +130,8 @@ pub(super) async fn dispatch(
             },
             ChangeMode::Append,
         ) => {
+            // Canonical sub-task messaging target — identical delivery to the
+            // bare-task append, which remains a backward-compatible alias.
             append_node_or_task_message(
                 orch,
                 request,
@@ -163,9 +167,6 @@ pub(super) async fn dispatch(
     Ok(Some(summary))
 }
 
-/// The recipient of a direct message. A node or task is addressed by its bare
-/// URI or its `/messages`; both are documented forms of one send, so both
-/// arrive here and deliver identically.
 struct DirectMessageTarget<'a> {
     project: &'a str,
     number: i32,

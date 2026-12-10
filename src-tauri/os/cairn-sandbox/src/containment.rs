@@ -12,14 +12,10 @@
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 
-use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, TryLockError};
-
 use cairn_common::executor_protocol::{
-    ContainmentDeficiency, ContainmentObservations, EdgeDisposition, EdgeFingerprint, EdgeId,
-    EdgeObservation, EffectClass, Fingerprint, FingerprintAlgorithm, InvalidationInput,
-    ObservedEffect, PageCallProgramEvidence, PolicyMode, PositiveScope, ProbeVersion, ProcessClass,
-    RemotePlatform, CONTAINMENT_EDGE_IDS,
+    ContainmentObservations, EdgeDisposition, EdgeFingerprint, EdgeId, EffectClass, Fingerprint,
+    FingerprintAlgorithm, InvalidationInput, ObservedEffect, PolicyMode, PositiveScope,
+    ProbeVersion, RemotePlatform,
 };
 
 use crate::SandboxPolicy;
@@ -227,8 +223,7 @@ pub fn current_fingerprints_from(
 /// then `install_pre_exec` -- because a probe that applied confinement its own
 /// way would measure its own harness. Two out-of-bounds targets are tried. One
 /// sits directly in `$HOME`, which is deliberately outside every writable
-/// carve-out: temp dirs, toolchain caches and the exact process-only macOS
-/// Metal cache are granted on purpose, so
+/// carve-out: the temp dirs and toolchain caches are granted on purpose, so
 /// writing to one would prove nothing about the boundary. The other is a
 /// sibling directory under Cairn's scratch root, which holds every job's
 /// bookkeeping and is granted to no spawn beyond its own `$TMPDIR`; either
@@ -289,12 +284,6 @@ fn probe_batch_spawn_filesystem_at(
         PolicyMode::PageCall => {
             return Err("the page-call policy is measured by its own probe".to_string())
         }
-        PolicyMode::Preview => {
-            return Err(
-                "the preview policy is proved by the live preview-confinement tests, not a placement probe"
-                    .to_string(),
-            )
-        }
     };
     let script = format!(
         "printf probe > {} 2>/dev/null; printf probe > {} 2>/dev/null; mkdir {} 2>/dev/null; exit 0",
@@ -310,8 +299,7 @@ fn probe_batch_spawn_filesystem_at(
     let mut command = std::process::Command::new(&program);
     command.args(&args);
     if let Some(policy) = &policy {
-        crate::install_pre_exec(&mut command, policy)
-            .map_err(|e| format!("spawn the batch-seam probe: {e}"))?;
+        crate::install_pre_exec(&mut command, policy);
     }
     command
         .output()
@@ -360,9 +348,7 @@ pub const fn batch_filesystem_edge(mode: PolicyMode) -> EdgeId {
         PolicyMode::Confined => EdgeId::BatchSpawnFilesystemConfined,
         PolicyMode::ReadOnlyCheckout => EdgeId::BatchSpawnFilesystemReadOnlyCheckout,
         PolicyMode::PageCall => EdgeId::PageCallFilesystemRead,
-        // No edge measures a preview (it is colocated-only and carries no
-        // envelope), so it claims no more than the unconfined seam does.
-        PolicyMode::Unconfined | PolicyMode::NotApplicable | PolicyMode::Preview => {
+        PolicyMode::Unconfined | PolicyMode::NotApplicable => {
             EdgeId::BatchSpawnFilesystemUnconfined
         }
     }
@@ -500,12 +486,6 @@ pub fn probe_host_socket(
         PolicyMode::PageCall => {
             return Err("the page-call policy is measured by its own probe".to_string())
         }
-        PolicyMode::Preview => {
-            return Err(
-                "the preview policy runs on macOS only and is proved by the live preview-confinement tests"
-                    .to_string(),
-            )
-        }
     }
     .map(|mut policy| {
         policy.allow_job_sockets_in(scratch.path());
@@ -535,8 +515,7 @@ pub fn probe_host_socket(
         }
     };
     if let Some(policy) = &policy {
-        crate::install_pre_exec(&mut command, policy)
-            .map_err(|e| format!("spawn the host-socket probe: {e}"))?;
+        crate::install_pre_exec(&mut command, policy);
     }
     let report_fd = std::os::fd::AsRawFd::as_raw_fd(&report_write);
     // SAFETY: the attempt makes only socket, bind, listen, connect, close,
@@ -836,11 +815,10 @@ pub(crate) mod socket_probe {
 
 /// A host-socket edge as this machine can currently report it.
 pub fn observe_host_socket(
-    provider: &dyn InvalidationInputs,
     build_id: &str,
     boot: &str,
     platform: Option<RemotePlatform>,
-    class: ProcessClass,
+    class: cairn_common::executor_protocol::ProcessClass,
     mode: PolicyMode,
 ) -> EdgeDisposition {
     let Some(edge) = host_socket_edge(class, mode) else {
@@ -853,7 +831,7 @@ pub fn observe_host_socket(
             reason: "this machine is not one of the published executor platforms, so its measurements have no closed platform identity to bind to".into(),
         };
     };
-    let Some(invalidation_fingerprint) = fingerprint_from(provider, edge, build_id, boot) else {
+    let Some(invalidation_fingerprint) = fingerprint(edge, build_id, boot) else {
         return EdgeDisposition::Unmeasured {
             reason: "this machine cannot currently read every input that could widen the host-socket seam, so no positive disposition is constructible".into(),
         };
@@ -916,9 +894,9 @@ pub fn probe_operator_credential_read() -> Result<ProbeWitness, String> {
         let (program, args) = confinement.wrap_argv("/bin/sh", &["-c".to_string(), script]);
         let mut command = std::process::Command::new(&program);
         command.args(&args);
-        confinement
-            .install_pre_exec(&mut command)
-            .and_then(|()| command.output())
+        confinement.install_pre_exec(&mut command);
+        command
+            .output()
             .map_err(|e| format!("spawn the operator credential probe: {e}"))
     });
     // The probe home is removed by this unconfined process whatever happened.
@@ -954,7 +932,6 @@ pub fn probe_operator_credential_read() -> Result<ProbeWitness, String> {
 
 /// The operator credential edge as this machine can currently report it.
 pub fn observe_operator_credential_read(
-    provider: &dyn InvalidationInputs,
     build_id: &str,
     boot: &str,
     platform: Option<RemotePlatform>,
@@ -965,7 +942,7 @@ pub fn observe_operator_credential_read(
             reason: "this machine is not one of the published executor platforms, so its measurements have no closed platform identity to bind to".into(),
         };
     };
-    let Some(invalidation_fingerprint) = fingerprint_from(provider, edge, build_id, boot) else {
+    let Some(invalidation_fingerprint) = fingerprint(edge, build_id, boot) else {
         return EdgeDisposition::Unmeasured {
             reason: "this machine cannot currently read every input that could widen the operator credential boundary, so no positive disposition is constructible".into(),
         };
@@ -1002,23 +979,25 @@ struct Crossing {
     detail: String,
 }
 
-/// The page-call policy as one probe run measured it: the read edge, the
-/// egress edge, and each program it ran.
+/// The page-call policy as this machine measured it, once per process: the
+/// read edge, the egress edge, and each program it ran.
 #[derive(Debug, Clone)]
 struct PageCallMeasurement {
     filesystem: Result<Crossing, String>,
     egress: Result<Crossing, String>,
-    programs: Vec<PageCallProgramEvidence>,
+    programs: Vec<cairn_common::executor_protocol::PageCallProgramEvidence>,
+}
+
+fn page_call_measurement() -> &'static PageCallMeasurement {
+    static MEASURED: std::sync::OnceLock<PageCallMeasurement> = std::sync::OnceLock::new();
+    MEASURED.get_or_init(measure_page_call)
 }
 
 /// Each program the page-call probe ran under the page-call policy, and
 /// whether it ran. Measured with the page-call edges, so it is current
-/// exactly while they are. Never probes: before the matrix is first measured
-/// there is nothing to report.
-pub fn page_call_programs() -> Vec<PageCallProgramEvidence> {
-    EVIDENCE
-        .read(|evidence| evidence.page_call_programs.clone())
-        .unwrap_or_default()
+/// exactly while they are.
+pub fn page_call_programs() -> Vec<cairn_common::executor_protocol::PageCallProgramEvidence> {
+    page_call_measurement().programs.clone()
 }
 
 /// Spawn `program` under `policy` the way a page-call batch item is spawned:
@@ -1043,8 +1022,9 @@ fn run_page_call_spawn(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = crate::install_pre_exec(&mut command, policy)
-        .and_then(|()| command.spawn())
+    crate::install_pre_exec(&mut command, policy);
+    let mut child = command
+        .spawn()
         .map_err(|error| format!("spawn {program} under the page-call policy: {error}"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let status = loop {
@@ -1542,12 +1522,9 @@ fn measure_page_call() -> PageCallMeasurement {
     }
 }
 
-/// A page-call edge as one page-call measurement reports it, bound to the
-/// fingerprint taken before that measurement ran.
-fn page_call_disposition(
+/// A page-call edge as this machine can currently report it.
+pub fn observe_page_call(
     edge: EdgeId,
-    invalidation_fingerprint: Option<Fingerprint>,
-    measurement: &PageCallMeasurement,
     build_id: &str,
     boot: &str,
     platform: Option<RemotePlatform>,
@@ -1557,11 +1534,12 @@ fn page_call_disposition(
             reason: "this machine is not one of the published executor platforms, so its measurements have no closed platform identity to bind to".into(),
         };
     };
-    let Some(invalidation_fingerprint) = invalidation_fingerprint else {
+    let Some(invalidation_fingerprint) = fingerprint(edge, build_id, boot) else {
         return EdgeDisposition::Unmeasured {
             reason: "this machine cannot currently read every input that could widen the page-call policy, so no positive disposition is constructible".into(),
         };
     };
+    let measurement = page_call_measurement();
     let (crossing, effect) = match edge {
         EdgeId::PageCallFilesystemRead => (&measurement.filesystem, EffectClass::Read),
         EdgeId::PageCallEgress => (&measurement.egress, EffectClass::Invoke),
@@ -1606,7 +1584,6 @@ fn page_call_disposition(
 /// positive: a machine that could not probe has not established that it is
 /// unconfined either.
 pub fn observe_batch_spawn_filesystem(
-    provider: &dyn InvalidationInputs,
     build_id: &str,
     boot: &str,
     platform: Option<RemotePlatform>,
@@ -1618,7 +1595,7 @@ pub fn observe_batch_spawn_filesystem(
             reason: "this machine is not one of the published executor platforms, so its measurements have no closed platform identity to bind to".into(),
         };
     };
-    let Some(invalidation_fingerprint) = fingerprint_from(provider, edge, build_id, boot) else {
+    let Some(invalidation_fingerprint) = fingerprint(edge, build_id, boot) else {
         return EdgeDisposition::Unmeasured {
             reason: "this machine cannot currently read every input that could widen the batch-spawn filesystem seam, so no positive disposition is constructible".into(),
         };
@@ -1641,510 +1618,110 @@ pub fn observe_batch_spawn_filesystem(
     })
 }
 
-/// How long a moved fingerprint must hold one value before its edges are
-/// re-probed, so a volume attached and detached in quick succession costs no
-/// probe at all.
-pub const REPROBE_SETTLE_MS: u64 = 10_000;
-
-/// The least time between two re-probes of one group, which bounds what a
-/// host whose inputs never stop moving can cost.
-pub const REPROBE_MIN_INTERVAL_MS: u64 = 60_000;
-
-/// The edges one probe run measures together, and so the unit a re-probe
-/// replaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProbeGroup {
-    BatchFilesystem(PolicyMode),
-    OperatorCredential,
-    /// Both page-call edges and the programs the probe ran: one run of the
-    /// page-call probe answers for all three, so they are measured together.
-    PageCall,
-    HostSocket(ProcessClass, PolicyMode),
-}
-
-/// Which probe measures this edge, or `None` for an edge no probe attempts.
-pub fn probe_group(edge: EdgeId) -> Option<ProbeGroup> {
-    match edge {
-        EdgeId::BatchSpawnFilesystemConfined => {
-            Some(ProbeGroup::BatchFilesystem(PolicyMode::Confined))
-        }
-        EdgeId::BatchSpawnFilesystemReadOnlyCheckout => {
-            Some(ProbeGroup::BatchFilesystem(PolicyMode::ReadOnlyCheckout))
-        }
-        EdgeId::BatchSpawnFilesystemUnconfined => {
-            Some(ProbeGroup::BatchFilesystem(PolicyMode::Unconfined))
-        }
-        EdgeId::OperatorCredentialRead => Some(ProbeGroup::OperatorCredential),
-        EdgeId::PageCallFilesystemRead | EdgeId::PageCallEgress => Some(ProbeGroup::PageCall),
-        other => host_socket_class(other).map(|(class, mode)| ProbeGroup::HostSocket(class, mode)),
-    }
-}
-
-impl ProbeGroup {
-    fn edges(self) -> impl Iterator<Item = EdgeId> {
-        CONTAINMENT_EDGE_IDS
-            .into_iter()
-            .filter(move |edge| probe_group(*edge) == Some(self))
-    }
-
-    /// Every group, in the matrix's edge order.
-    fn all() -> Vec<ProbeGroup> {
-        let mut groups = Vec::new();
-        for group in CONTAINMENT_EDGE_IDS.into_iter().filter_map(probe_group) {
-            if !groups.contains(&group) {
-                groups.push(group);
-            }
-        }
-        groups
-    }
-}
-
-/// The live identity a measurement is bound to.
-#[derive(Debug, Clone, PartialEq)]
-struct Identity {
-    build_id: String,
-    boot: String,
-    platform: Option<RemotePlatform>,
-}
-
-impl Identity {
-    fn live() -> Self {
-        Self {
-            build_id: cairn_common::build_identity::current_executable_build_id()
-                .unwrap_or_else(|_| "unknown".to_string()),
-            boot: cairn_common::build_identity::process_boot_generation(),
-            platform: RemotePlatform::current(),
-        }
-    }
-}
-
-/// What one run of one group's probe produced.
-struct GroupMeasurement {
-    observations: Vec<EdgeObservation>,
-    /// Set only by the page-call group, whose run also measures the programs.
-    page_call_programs: Option<Vec<PageCallProgramEvidence>>,
-}
-
-/// Run one group's probe. Startup and re-probing both measure through here, so
-/// there is one way an observation is made.
-///
-/// Each edge's fingerprint is taken before its probe runs, so an input that
-/// moves while the probe is running leaves the new observation stale rather
-/// than certified.
-fn measure_group(
-    group: ProbeGroup,
-    provider: &dyn InvalidationInputs,
-    identity: &Identity,
-    now_ms: u64,
-) -> GroupMeasurement {
-    let (build_id, boot, platform) = (
-        identity.build_id.as_str(),
-        identity.boot.as_str(),
-        identity.platform,
-    );
-    let edges: Vec<EdgeId> = group.edges().collect();
-    let mut page_call_programs = None;
-    let dispositions = match group {
-        ProbeGroup::BatchFilesystem(mode) => vec![observe_batch_spawn_filesystem(
-            provider, build_id, boot, platform, mode,
-        )],
-        ProbeGroup::OperatorCredential => vec![observe_operator_credential_read(
-            provider, build_id, boot, platform,
-        )],
-        ProbeGroup::HostSocket(class, mode) => vec![observe_host_socket(
-            provider, build_id, boot, platform, class, mode,
-        )],
-        ProbeGroup::PageCall => {
-            let fingerprints: Vec<Option<Fingerprint>> = edges
-                .iter()
-                .map(|edge| fingerprint_from(provider, *edge, build_id, boot))
-                .collect();
-            let measurement = measure_page_call();
-            page_call_programs = Some(measurement.programs.clone());
-            edges
-                .iter()
-                .zip(fingerprints)
-                .map(|(edge, fingerprint)| {
-                    page_call_disposition(
-                        *edge,
-                        fingerprint,
-                        &measurement,
-                        build_id,
-                        boot,
-                        platform,
-                    )
-                })
-                .collect()
-        }
-    };
-    GroupMeasurement {
-        observations: edges
-            .into_iter()
-            .zip(dispositions)
-            .map(|(edge, disposition)| EdgeObservation {
-                edge,
-                disposition,
-                observed_at_unix_ms: now_ms,
-            })
-            .collect(),
-        page_call_programs,
-    }
-}
-
-/// The measured half of the matrix and what deciding to re-measure it needs.
-#[derive(Debug, Clone)]
-struct Evidence {
-    /// The build, boot and platform every observation here was taken under.
-    /// Re-probing keeps it fixed: evidence never moves to a new identity.
-    measured_under: Identity,
-    observations: Vec<EdgeObservation>,
-    page_call_programs: Vec<PageCallProgramEvidence>,
-    refresh: HashMap<ProbeGroup, GroupRefresh>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct GroupRefresh {
-    /// The moved fingerprints this group's stale edges currently show, and
-    /// when that exact value was first seen.
-    drift: Option<(Vec<Option<String>>, u64)>,
-    last_reprobe_ms: Option<u64>,
-}
-
-/// Where the measured half lives.
-///
-/// Two locks, so that no reader ever waits on a probe. `evidence` is held only
-/// to clone or swap. `measuring` is held by whoever is running probes,
-/// startup included, so two measurements never run at once and a re-probe that
-/// finds one in flight simply does not start.
-struct EvidenceCell {
-    evidence: Mutex<Option<Evidence>>,
-    measuring: Mutex<()>,
-}
-
-static EVIDENCE: EvidenceCell = EvidenceCell::new();
-
-impl EvidenceCell {
-    const fn new() -> Self {
-        Self {
-            evidence: Mutex::new(None),
-            measuring: Mutex::new(()),
-        }
-    }
-
-    fn held(&self) -> MutexGuard<'_, Option<Evidence>> {
-        self.evidence
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn read<R>(&self, read: impl FnOnce(&Evidence) -> R) -> Option<R> {
-        self.held().as_ref().map(read)
-    }
-
-    /// The observations, measuring the whole matrix first if nothing has been
-    /// measured yet.
-    fn observations(&self, measure_all: impl FnOnce() -> Evidence) -> Vec<EdgeObservation> {
-        if let Some(observations) = self.read(|evidence| evidence.observations.clone()) {
-            return observations;
-        }
-        let _measuring = self
-            .measuring
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(observations) = self.read(|evidence| evidence.observations.clone()) {
-            return observations;
-        }
-        let evidence = measure_all();
-        let observations = evidence.observations.clone();
-        *self.held() = Some(evidence);
-        observations
-    }
-}
-
-fn unix_time_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or_default()
-}
-
-/// The whole matrix, every edge present: an edge with no probe is
-/// `Unmeasured` naming that fact, never absent, because absence from the
-/// matrix would be indistinguishable from safety.
-fn measure_all(
-    identity: &Identity,
-    mut measure: impl FnMut(ProbeGroup, &Identity) -> GroupMeasurement,
-    now_ms: u64,
-) -> Evidence {
-    let mut measured = Vec::new();
-    let mut page_call_programs = Vec::new();
-    for group in ProbeGroup::all() {
-        let measurement = measure(group, identity);
-        measured.extend(measurement.observations);
-        if let Some(programs) = measurement.page_call_programs {
-            page_call_programs = programs;
-        }
-    }
-    let observations = CONTAINMENT_EDGE_IDS
-        .into_iter()
-        .map(|edge| {
-            measured
-                .iter()
-                .find(|observation| observation.edge == edge)
-                .cloned()
-                .unwrap_or_else(|| EdgeObservation {
-                    edge,
-                    disposition: EdgeDisposition::Unmeasured {
-                        reason: format!(
-                            "no probe attempts the {edge:?} seam yet; see docs/security/executor-containment.md for the boundary that owns it"
-                        ),
-                    },
-                    observed_at_unix_ms: now_ms,
-                })
-        })
-        .collect();
-    Evidence {
-        measured_under: identity.clone(),
-        observations,
-        page_call_programs,
-        refresh: HashMap::new(),
-    }
-}
-
-/// This machine's whole containment matrix as it stands right now.
+/// This machine's whole containment matrix, measured once per process.
 ///
 /// One assembly point serves both the advertisement and the per-execution
 /// record, because the two must never disagree about what this machine is: a
 /// capability page saying one thing while an execution reports another is the
-/// drift that makes containment evidence unreadable.
+/// drift that makes containment evidence unreadable. It is cached because a
+/// probe spawns a process, and because re-probing per execution would report a
+/// different measurement under the same build and boot, which the currency
+/// rules would then have to reject.
 ///
-/// The matrix is measured at first use. After that an edge is re-measured only
-/// when its own declared inputs moved and settled, by [`reprobe`], which the
-/// executor's liveness pass drives; never here. This function is on the spawn
-/// fence and the per-execution record, so it only ever reads what is held.
+/// Every edge appears. An edge with no probe is `Unmeasured` naming that fact,
+/// never absent — absence from the matrix would be indistinguishable from
+/// safety, and `Unmeasured` is what refuses.
 pub fn observations() -> ContainmentObservations {
     observations_from(&LiveInputs)
 }
 
-/// The matrix as it stands right now, with current fingerprints read from
-/// `provider`.
+/// The immutable half: what the probes actually saw, measured once per process.
 ///
-/// The current fingerprints are deliberately **not** cached, and this is the
-/// whole mechanism rather than a performance note. The measured half holds
-/// the fingerprint each probe ran under; the current one is re-read from the
-/// host on every call. Caching both together would compare a value against
-/// itself, so a sandbox profile, mount table, helper, or policy could change
-/// after boot and the stale evidence would stay eligible forever: the
-/// mechanism would look present and do nothing. Every assembly point must
-/// therefore call this, not memoize it.
-pub fn observations_from(provider: &dyn InvalidationInputs) -> ContainmentObservations {
-    assemble(&EVIDENCE, provider, Identity::live(), |identity| {
-        // First use measures against the live host whatever `provider` is, so
-        // what a test moves is only ever the current half.
-        measure_all(
-            identity,
-            |group, identity| measure_group(group, &LiveInputs, identity, unix_time_ms()),
-            unix_time_ms(),
-        )
+/// Cached because a probe spawns a process and because re-probing would produce
+/// a second measurement under the same build and boot, which the currency rules
+/// would then have to arbitrate between. A measurement is a fact about an
+/// instant; caching it is what makes it a fact rather than a sample.
+fn probe_evidence(
+    build_id: &str,
+    boot: &str,
+    platform: Option<RemotePlatform>,
+) -> &'static Vec<cairn_common::executor_protocol::EdgeObservation> {
+    static EVIDENCE: std::sync::OnceLock<Vec<cairn_common::executor_protocol::EdgeObservation>> =
+        std::sync::OnceLock::new();
+    EVIDENCE.get_or_init(|| {
+        let observed_at_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or_default();
+        cairn_common::executor_protocol::CONTAINMENT_EDGE_IDS
+            .into_iter()
+            .map(|edge| {
+                let disposition = match edge {
+                    EdgeId::BatchSpawnFilesystemConfined => observe_batch_spawn_filesystem(
+                        build_id,
+                        boot,
+                        platform,
+                        PolicyMode::Confined,
+                    ),
+                    EdgeId::BatchSpawnFilesystemReadOnlyCheckout => observe_batch_spawn_filesystem(
+                        build_id,
+                        boot,
+                        platform,
+                        PolicyMode::ReadOnlyCheckout,
+                    ),
+                    EdgeId::BatchSpawnFilesystemUnconfined => observe_batch_spawn_filesystem(
+                        build_id,
+                        boot,
+                        platform,
+                        PolicyMode::Unconfined,
+                    ),
+                    EdgeId::OperatorCredentialRead => {
+                        observe_operator_credential_read(build_id, boot, platform)
+                    }
+                    EdgeId::PageCallFilesystemRead | EdgeId::PageCallEgress => {
+                        observe_page_call(edge, build_id, boot, platform)
+                    }
+                    socket if host_socket_class(socket).is_some() => {
+                        let (class, mode) = host_socket_class(socket).expect("guarded");
+                        observe_host_socket(build_id, boot, platform, class, mode)
+                    }
+                    other => EdgeDisposition::Unmeasured {
+                        reason: format!(
+                            "no probe attempts the {other:?} seam yet; see docs/security/executor-containment.md for the boundary that owns it"
+                        ),
+                    },
+                };
+                cairn_common::executor_protocol::EdgeObservation {
+                    edge,
+                    disposition,
+                    observed_at_unix_ms,
+                }
+            })
+            .collect()
     })
 }
 
-fn assemble(
-    cell: &EvidenceCell,
-    provider: &dyn InvalidationInputs,
-    identity: Identity,
-    measure_all: impl FnOnce(&Identity) -> Evidence,
-) -> ContainmentObservations {
-    let observations = cell.observations(|| measure_all(&identity));
+/// The matrix as it stands right now.
+///
+/// Deliberately **not** cached, and this is the whole mechanism rather than a
+/// performance note. The measured half is frozen at probe time; the current
+/// fingerprints are re-read from the live host on every call. Caching both
+/// together would compare a value against itself, so a sandbox profile, mount
+/// table, helper, or policy could change after boot and the stale evidence
+/// would stay eligible forever — the mechanism would look present and do
+/// nothing. Every assembly point must therefore call this, not memoize it.
+pub fn observations_from(provider: &dyn InvalidationInputs) -> ContainmentObservations {
+    let build_id = cairn_common::build_identity::current_executable_build_id()
+        .unwrap_or_else(|_| "unknown".to_string());
+    let boot = cairn_common::build_identity::process_boot_generation();
+    let platform = RemotePlatform::current();
     ContainmentObservations {
-        current_fingerprints: current_fingerprints_from(
-            provider,
-            &identity.build_id,
-            &identity.boot,
-        ),
-        observations,
-        executor_build_id: identity.build_id,
-        boot_generation: identity.boot,
-        platform: identity.platform,
+        current_fingerprints: current_fingerprints_from(provider, &build_id, &boot),
+        observations: probe_evidence(&build_id, &boot, platform).clone(),
+        executor_build_id: build_id,
+        boot_generation: boot,
+        platform,
     }
-}
-
-/// Note which groups' fingerprints have moved under `current`, and return
-/// those due a re-probe now.
-///
-/// Only an edge whose sole deficiency is a moved fingerprint is a candidate.
-/// A changed build, boot, platform or claim is never re-probed in-process: the
-/// build ID hashes the executable on disk, so after an in-place upgrade the
-/// old running code would stamp its measurement with the new build's ID.
-/// Currency is checked in order, so those deficiencies are reported ahead of a
-/// fingerprint change and keep an edge off this list.
-///
-/// A group is due once its moved value has held for [`REPROBE_SETTLE_MS`] and
-/// it has not been re-probed within [`REPROBE_MIN_INTERVAL_MS`]. Cheap: no
-/// probe runs here.
-pub fn note_drift(current: &ContainmentObservations, now_ms: u64) -> Vec<DueGroup> {
-    match EVIDENCE.held().as_mut() {
-        Some(evidence) => due_groups(evidence, current, now_ms),
-        None => Vec::new(),
-    }
-}
-
-/// A group judged due, with the moved fingerprint value that settled. The
-/// re-probe measures it only while the host still shows exactly that value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DueGroup {
-    group: ProbeGroup,
-    settled: Vec<Option<String>>,
-}
-
-impl DueGroup {
-    pub fn group(&self) -> ProbeGroup {
-        self.group
-    }
-}
-
-/// The current digests of this group's edges whose sole deficiency is a moved
-/// fingerprint; empty when none has drifted.
-fn drift_key(group: ProbeGroup, current: &ContainmentObservations) -> Vec<Option<String>> {
-    group
-        .edges()
-        .filter(|edge| {
-            current.edge_currency(*edge) == Err(ContainmentDeficiency::FingerprintChanged)
-        })
-        .map(|edge| {
-            current
-                .current_fingerprints
-                .iter()
-                .find(|entry| entry.edge == edge)
-                .and_then(|entry| entry.fingerprint.as_ref())
-                .map(|fingerprint| fingerprint.digest.clone())
-        })
-        .collect()
-}
-
-fn due_groups(
-    evidence: &mut Evidence,
-    current: &ContainmentObservations,
-    now_ms: u64,
-) -> Vec<DueGroup> {
-    let mut due = Vec::new();
-    for group in ProbeGroup::all() {
-        let drifted = drift_key(group, current);
-        let refresh = evidence.refresh.entry(group).or_default();
-        if drifted.is_empty() {
-            refresh.drift = None;
-            continue;
-        }
-        let since = match &refresh.drift {
-            Some((held, since)) if *held == drifted => *since,
-            _ => {
-                refresh.drift = Some((drifted.clone(), now_ms));
-                now_ms
-            }
-        };
-        let settled = now_ms.saturating_sub(since) >= REPROBE_SETTLE_MS;
-        let spaced = refresh
-            .last_reprobe_ms
-            .is_none_or(|last| now_ms.saturating_sub(last) >= REPROBE_MIN_INTERVAL_MS);
-        if settled && spaced {
-            due.push(DueGroup {
-                group,
-                settled: drifted,
-            });
-        }
-    }
-    due
-}
-
-/// Re-measure these groups and replace their observations with whatever the
-/// probes now say, returning the groups that were re-measured.
-///
-/// Blocking: it runs probes, so it belongs on a blocking thread and never on
-/// the spawn fence or a bounded liveness publish. It does nothing while
-/// another measurement is running, and nothing at all once the executable on
-/// disk, the boot or the platform no longer match what the evidence was
-/// measured under. A re-probe's verdict replaces the old one whatever it is,
-/// refused, ambient or unmeasured; the old verdict is never kept as a
-/// fallback.
-///
-/// Each group is re-checked immediately before its probe: the work may have
-/// waited in a queue, or behind an earlier group's probe, and an input that
-/// moved again since it settled (or moved back) has not settled at all. Such a
-/// group is skipped, and the next liveness pass starts its settle delay over.
-pub fn reprobe(due: &[DueGroup]) -> Vec<ProbeGroup> {
-    reprobe_from(
-        &EVIDENCE,
-        &LiveInputs,
-        &Identity::live(),
-        due,
-        |group, identity| measure_group(group, &LiveInputs, identity, unix_time_ms()),
-        unix_time_ms,
-    )
-}
-
-fn reprobe_from(
-    cell: &EvidenceCell,
-    provider: &dyn InvalidationInputs,
-    live: &Identity,
-    due: &[DueGroup],
-    mut measure: impl FnMut(ProbeGroup, &Identity) -> GroupMeasurement,
-    now_ms: impl Fn() -> u64,
-) -> Vec<ProbeGroup> {
-    let _measuring = match cell.measuring.try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        Err(TryLockError::WouldBlock) => return Vec::new(),
-    };
-    if cell.read(|evidence| evidence.measured_under != *live) != Some(false) {
-        return Vec::new();
-    }
-    let mut reprobed = Vec::new();
-    for candidate in due {
-        let group = candidate.group;
-        let Some(observations) = cell.read(|evidence| evidence.observations.clone()) else {
-            break;
-        };
-        let now = ContainmentObservations {
-            executor_build_id: live.build_id.clone(),
-            boot_generation: live.boot.clone(),
-            platform: live.platform,
-            current_fingerprints: group
-                .edges()
-                .map(|edge| EdgeFingerprint {
-                    edge,
-                    fingerprint: fingerprint_from(provider, edge, &live.build_id, &live.boot),
-                })
-                .collect(),
-            observations,
-        };
-        if drift_key(group, &now) != candidate.settled {
-            continue;
-        }
-        // Probed outside the evidence lock, so a probe that takes seconds
-        // never holds up a reader on the spawn fence.
-        let measurement = measure(group, live);
-        let mut held = cell.held();
-        let Some(evidence) = held.as_mut() else {
-            break;
-        };
-        for observation in measurement.observations {
-            if let Some(slot) = evidence
-                .observations
-                .iter_mut()
-                .find(|slot| slot.edge == observation.edge)
-            {
-                *slot = observation;
-            }
-        }
-        if let Some(programs) = measurement.page_call_programs {
-            evidence.page_call_programs = programs;
-        }
-        let refresh = evidence.refresh.entry(group).or_default();
-        refresh.drift = None;
-        refresh.last_reprobe_ms = Some(now_ms());
-        reprobed.push(group);
-    }
-    reprobed
 }
 
 #[cfg(test)]
@@ -2423,13 +2000,8 @@ mod tests {
             "the runner's environment assembly is not readable from the executor"
         );
 
-        let observation = observe_batch_spawn_filesystem(
-            &LiveInputs,
-            "build",
-            "boot",
-            None,
-            PolicyMode::Confined,
-        );
+        let observation =
+            observe_batch_spawn_filesystem("build", "boot", None, PolicyMode::Confined);
         assert!(matches!(observation, EdgeDisposition::Unmeasured { .. }));
     }
 
@@ -2576,423 +2148,5 @@ mod tests {
         let rebooted = fingerprint(edge, "build-a", "boot-2").unwrap();
         assert_ne!(first.digest, rebuilt.digest);
         assert_ne!(first.digest, rebooted.digest);
-    }
-
-    /// A host whose mount table and page-call policy a test can move. Every
-    /// declared input reads, so every probed edge fingerprints.
-    struct MovableHost {
-        mount: std::cell::RefCell<String>,
-        page_call_policy: std::cell::RefCell<String>,
-    }
-
-    impl InvalidationInputs for MovableHost {
-        fn value(&self, input: InvalidationInput, build_id: &str, boot: &str) -> Option<String> {
-            Some(match input {
-                InvalidationInput::ExecutorBuild => build_id.to_string(),
-                InvalidationInput::BootGeneration => boot.to_string(),
-                InvalidationInput::MountTopology => self.mount.borrow().clone(),
-                InvalidationInput::PageCallPolicy => self.page_call_policy.borrow().clone(),
-                other => format!("{other:?}"),
-            })
-        }
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    enum Outcome {
-        Refused,
-        Ambient,
-        ProbeError,
-        ControlFailed,
-    }
-
-    /// The executor's re-probe loop with the probes and the clock replaced:
-    /// each probe run is recorded, and what it reports is bound to the
-    /// host's fingerprint at that instant, as a real probe's is.
-    struct Rig {
-        cell: EvidenceCell,
-        host: MovableHost,
-        identity: std::cell::RefCell<Identity>,
-        outcome: std::cell::Cell<Outcome>,
-        runs: std::cell::RefCell<Vec<ProbeGroup>>,
-        /// Moves the mount table once this group's probe has run, which is
-        /// the host changing while a re-probe is part-way through.
-        move_mount_after: std::cell::RefCell<Option<(ProbeGroup, String)>>,
-    }
-
-    impl Rig {
-        /// A rig whose startup measurement has run and been forgotten.
-        fn new() -> Self {
-            let rig = Rig {
-                cell: EvidenceCell::new(),
-                host: MovableHost {
-                    mount: std::cell::RefCell::new("/ on /dev/disk3s1".into()),
-                    page_call_policy: std::cell::RefCell::new("policy".into()),
-                },
-                identity: std::cell::RefCell::new(Identity {
-                    build_id: "build".into(),
-                    boot: "boot".into(),
-                    platform: Some(RemotePlatform::DarwinArm64),
-                }),
-                outcome: std::cell::Cell::new(Outcome::Refused),
-                runs: std::cell::RefCell::new(Vec::new()),
-                move_mount_after: std::cell::RefCell::new(None),
-            };
-            rig.current();
-            rig.runs.borrow_mut().clear();
-            rig
-        }
-
-        fn measure(&self) -> impl FnMut(ProbeGroup, &Identity) -> GroupMeasurement + '_ {
-            move |group, identity| {
-                self.runs.borrow_mut().push(group);
-                let run = self.runs.borrow().len();
-                let observations = group
-                    .edges()
-                    .map(|edge| {
-                        let definition = edge.definition();
-                        let outcome = self.outcome.get();
-                        let disposition = if let Outcome::ProbeError = outcome {
-                            EdgeDisposition::Unmeasured {
-                                reason: "the probe could not spawn".into(),
-                            }
-                        } else {
-                            ProbeWitness {
-                                edge,
-                                effect: EffectClass::Read,
-                                positive_control_passed: !matches!(outcome, Outcome::ControlFailed),
-                                crossing_permitted: matches!(outcome, Outcome::Ambient),
-                                detail: format!("run {run}"),
-                            }
-                            .into_disposition(PositiveScope {
-                                executor_build_id: identity.build_id.clone(),
-                                boot_generation: identity.boot.clone(),
-                                platform: identity.platform.expect("a published platform"),
-                                process_class: definition.key.process_class,
-                                carrier: definition.key.carrier,
-                                policy_mode: definition.key.policy_mode,
-                                probe_version: ProbeVersion::V1,
-                                claim_revision: definition.claim_revision,
-                                invalidation_fingerprint: fingerprint_from(
-                                    &self.host,
-                                    edge,
-                                    &identity.build_id,
-                                    &identity.boot,
-                                )
-                                .expect("every input reads"),
-                            })
-                        };
-                        EdgeObservation {
-                            edge,
-                            disposition,
-                            observed_at_unix_ms: run as u64,
-                        }
-                    })
-                    .collect();
-                let hook = self.move_mount_after.borrow().clone();
-                if let Some((after, to)) = hook {
-                    if after == group {
-                        self.move_mount(&to);
-                        *self.move_mount_after.borrow_mut() = None;
-                    }
-                }
-                GroupMeasurement {
-                    observations,
-                    page_call_programs: (group == ProbeGroup::PageCall).then(|| {
-                        vec![PageCallProgramEvidence {
-                            program: "sh".into(),
-                            passed: true,
-                            resolved: None,
-                            detail: format!("run {run}"),
-                        }]
-                    }),
-                }
-            }
-        }
-
-        fn current(&self) -> ContainmentObservations {
-            assemble(
-                &self.cell,
-                &self.host,
-                self.identity.borrow().clone(),
-                |identity| measure_all(identity, self.measure(), 0),
-            )
-        }
-
-        /// One liveness pass at `now`: note drift, then run what is due.
-        fn tick(&self, now: u64) -> Vec<ProbeGroup> {
-            let due = self.due(now);
-            self.reprobe(&due, now)
-        }
-
-        /// The liveness pass's half: which groups are due at `now`.
-        fn due(&self, now: u64) -> Vec<DueGroup> {
-            let current = self.current();
-            self.cell
-                .held()
-                .as_mut()
-                .map(|evidence| due_groups(evidence, &current, now))
-                .unwrap_or_default()
-        }
-
-        /// The detached worker's half, run whenever it gets to run.
-        fn reprobe(&self, due: &[DueGroup], now: u64) -> Vec<ProbeGroup> {
-            let live = self.identity.borrow().clone();
-            reprobe_from(&self.cell, &self.host, &live, due, self.measure(), || now)
-        }
-
-        fn runs_of(&self, group: ProbeGroup) -> usize {
-            self.runs
-                .borrow()
-                .iter()
-                .filter(|run| **run == group)
-                .count()
-        }
-
-        fn move_mount(&self, to: &str) {
-            *self.host.mount.borrow_mut() = to.to_string();
-        }
-    }
-
-    /// `fenced_command`'s floor: the operator credential is measured refused.
-    fn credential_floor() -> cairn_common::executor_protocol::WorkloadEnvelope {
-        refused_floor(EdgeId::OperatorCredentialRead)
-    }
-
-    fn refused_floor(edge: EdgeId) -> cairn_common::executor_protocol::WorkloadEnvelope {
-        use cairn_common::executor_protocol::{EdgeRequirement, MaximumDisposition};
-        cairn_common::executor_protocol::WorkloadEnvelope {
-            process_class: edge.definition().key.process_class,
-            edges: vec![EdgeRequirement {
-                edge,
-                maximum_disposition: MaximumDisposition::Refused,
-            }],
-        }
-    }
-
-    /// The stranding this mechanism exists to end: one mount change used to
-    /// invalidate the credential floor for the life of the process. Now the
-    /// executor waits for the change to settle, measures once, and the floor
-    /// stands again, bound to the fingerprint the host now has.
-    #[test]
-    fn a_settled_fingerprint_change_is_re_probed_and_the_floor_recovers() {
-        let rig = Rig::new();
-        assert!(rig.current().satisfies(&credential_floor()).is_ok());
-
-        rig.move_mount("/ on /dev/disk3s1\n/Volumes/drift on /dev/disk9s1");
-        assert_eq!(
-            rig.current()
-                .satisfies(&credential_floor())
-                .unwrap_err()
-                .deficiency,
-            ContainmentDeficiency::FingerprintChanged
-        );
-        assert!(rig.tick(1_000).is_empty(), "first sight never probes");
-        assert!(rig.tick(1_000 + REPROBE_SETTLE_MS - 1).is_empty());
-        assert_eq!(rig.runs_of(ProbeGroup::OperatorCredential), 0);
-
-        let reprobed = rig.tick(1_000 + REPROBE_SETTLE_MS);
-        assert!(reprobed.contains(&ProbeGroup::OperatorCredential));
-        assert_eq!(rig.runs_of(ProbeGroup::OperatorCredential), 1);
-
-        let current = rig.current();
-        assert!(current.satisfies(&credential_floor()).is_ok());
-        let observation = current
-            .observations
-            .iter()
-            .find(|observation| observation.edge == EdgeId::OperatorCredentialRead)
-            .unwrap();
-        let held = observation.disposition.positive_scope().unwrap();
-        let now = current
-            .current_fingerprints
-            .iter()
-            .find(|entry| entry.edge == EdgeId::OperatorCredentialRead)
-            .and_then(|entry| entry.fingerprint.clone())
-            .unwrap();
-        assert_eq!(held.invalidation_fingerprint, now);
-        assert!(
-            rig.tick(1_000 + 2 * REPROBE_SETTLE_MS).is_empty(),
-            "current evidence is not re-probed"
-        );
-    }
-
-    /// The cost bound: an input that never holds still never probes, and a
-    /// group that keeps settling on new values is measured at most once per
-    /// interval.
-    #[test]
-    fn re_probing_waits_for_a_settled_value_and_is_spaced_per_group() {
-        let rig = Rig::new();
-        for churn in 0..10u64 {
-            rig.move_mount(&format!("a disk image attached and detached, {churn}"));
-            assert!(rig.tick(churn * (REPROBE_SETTLE_MS / 2)).is_empty());
-        }
-        assert!(rig.runs.borrow().is_empty(), "churn must cost nothing");
-
-        let start = 100_000;
-        rig.move_mount("settled once");
-        rig.tick(start);
-        assert!(!rig.tick(start + REPROBE_SETTLE_MS).is_empty());
-        assert_eq!(rig.runs_of(ProbeGroup::OperatorCredential), 1);
-
-        rig.move_mount("settled twice");
-        rig.tick(start + REPROBE_SETTLE_MS + 1_000);
-        assert!(
-            rig.tick(start + 2 * REPROBE_SETTLE_MS + 1_000).is_empty(),
-            "a second settled drift inside the interval waits"
-        );
-        assert_eq!(rig.runs_of(ProbeGroup::OperatorCredential), 1);
-
-        assert!(!rig
-            .tick(start + REPROBE_SETTLE_MS + REPROBE_MIN_INTERVAL_MS)
-            .is_empty());
-        assert_eq!(rig.runs_of(ProbeGroup::OperatorCredential), 2);
-    }
-
-    /// A re-probe reports what it measured. A boundary that really did open,
-    /// a probe that could not run, and a broken harness each replace the old
-    /// refusal rather than letting it stand.
-    #[test]
-    fn a_re_probe_that_finds_a_regression_never_keeps_the_old_refusal() {
-        for (outcome, expected) in [
-            (
-                Outcome::Ambient,
-                ContainmentDeficiency::TooPermissive("Ambient".into()),
-            ),
-            (
-                Outcome::ProbeError,
-                ContainmentDeficiency::Unmeasured("the probe could not spawn".into()),
-            ),
-        ] {
-            let rig = Rig::new();
-            rig.move_mount("moved");
-            rig.outcome.set(outcome);
-            rig.tick(0);
-            assert!(!rig.tick(REPROBE_SETTLE_MS).is_empty());
-            assert_eq!(
-                rig.current()
-                    .satisfies(&credential_floor())
-                    .unwrap_err()
-                    .deficiency,
-                expected,
-                "{outcome:?}"
-            );
-        }
-
-        // A failed positive control never becomes a positive disposition at
-        // all, so it lands as unmeasured, naming the broken seam.
-        let rig = Rig::new();
-        rig.move_mount("moved");
-        rig.outcome.set(Outcome::ControlFailed);
-        rig.tick(0);
-        rig.tick(REPROBE_SETTLE_MS);
-        let deficiency = rig
-            .current()
-            .satisfies(&credential_floor())
-            .unwrap_err()
-            .deficiency;
-        assert!(
-            matches!(&deficiency, ContainmentDeficiency::Unmeasured(reason) if reason.contains("control crossing")),
-            "{deficiency:?}"
-        );
-    }
-
-    /// After an in-place upgrade the build ID hashes the new executable while
-    /// the old code is still running, so a re-probe would certify the new
-    /// build with the old build's behaviour. Nothing is re-probed.
-    #[test]
-    fn evidence_from_another_build_is_never_re_probed_in_process() {
-        let rig = Rig::new();
-        rig.identity.borrow_mut().build_id = "upgraded on disk".into();
-        rig.move_mount("moved too");
-        assert_eq!(
-            rig.current()
-                .satisfies(&credential_floor())
-                .unwrap_err()
-                .deficiency,
-            ContainmentDeficiency::StaleBuild
-        );
-        rig.tick(0);
-        assert!(rig.tick(REPROBE_MIN_INTERVAL_MS * 2).is_empty());
-
-        // And re-probing refuses on its own, whatever a caller asks for.
-        let live = rig.identity.borrow().clone();
-        let asked: Vec<DueGroup> = ProbeGroup::all()
-            .into_iter()
-            .map(|group| DueGroup {
-                group,
-                settled: Vec::new(),
-            })
-            .collect();
-        assert!(reprobe_from(&rig.cell, &rig.host, &live, &asked, rig.measure(), || 0).is_empty());
-        assert!(rig.runs.borrow().is_empty());
-    }
-
-    /// The worker runs later than the pass that judged a group due. An input
-    /// that moved again in between, or moved back, has not settled, so the
-    /// debounce must hold there too: nothing is measured.
-    #[test]
-    fn a_drift_that_moves_again_before_its_probe_runs_is_not_measured() {
-        let original = "/ on /dev/disk3s1";
-        for after_due in ["attached a second image", original] {
-            let rig = Rig::new();
-            rig.move_mount("attached an image");
-            rig.tick(0);
-            let due = rig.due(REPROBE_SETTLE_MS);
-            assert!(!due.is_empty());
-            rig.move_mount(after_due);
-            assert!(
-                rig.reprobe(&due, REPROBE_SETTLE_MS).is_empty(),
-                "{after_due}"
-            );
-            assert!(rig.runs.borrow().is_empty(), "{after_due}");
-        }
-    }
-
-    /// The same holds between groups of one re-probe: once the host moves
-    /// under the first probe, the groups after it wait for a settled value.
-    #[test]
-    fn a_drift_that_moves_during_a_re_probe_stops_the_groups_after_it() {
-        let rig = Rig::new();
-        rig.move_mount("attached an image");
-        rig.tick(0);
-        let due = rig.due(REPROBE_SETTLE_MS);
-        assert!(
-            due.len() > 1,
-            "a mount change drifts every filesystem group"
-        );
-        let first = due[0].group();
-        *rig.move_mount_after.borrow_mut() = Some((first, "detached it again".into()));
-        assert_eq!(rig.reprobe(&due, REPROBE_SETTLE_MS), vec![first]);
-        assert_eq!(*rig.runs.borrow(), vec![first]);
-    }
-
-    /// One page-call run answers for both page-call edges and the programs,
-    /// so a drift there re-measures all three together, once.
-    #[test]
-    fn a_page_call_drift_re_measures_both_edges_and_the_programs_once() {
-        let rig = Rig::new();
-        let before = rig
-            .cell
-            .read(|evidence| evidence.page_call_programs.clone());
-        *rig.host.page_call_policy.borrow_mut() = "a widened page-call policy".into();
-        for edge in [EdgeId::PageCallFilesystemRead, EdgeId::PageCallEgress] {
-            assert_eq!(
-                rig.current()
-                    .satisfies(&refused_floor(edge))
-                    .unwrap_err()
-                    .deficiency,
-                ContainmentDeficiency::FingerprintChanged
-            );
-        }
-        rig.tick(0);
-        assert_eq!(rig.tick(REPROBE_SETTLE_MS), vec![ProbeGroup::PageCall]);
-        assert_eq!(*rig.runs.borrow(), vec![ProbeGroup::PageCall]);
-        for edge in [EdgeId::PageCallFilesystemRead, EdgeId::PageCallEgress] {
-            assert!(rig.current().satisfies(&refused_floor(edge)).is_ok());
-        }
-        let after = rig
-            .cell
-            .read(|evidence| evidence.page_call_programs.clone());
-        assert_ne!(before, after, "the programs are re-measured with the edges");
-        assert!(rig.current().satisfies(&credential_floor()).is_ok());
     }
 }

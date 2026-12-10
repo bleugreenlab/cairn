@@ -11,9 +11,7 @@ use crate::wire_vocabulary::{
 };
 /// Shared with the operator-request records, which name the confinement and
 /// environment an act ran under.
-pub use crate::wire_vocabulary::{
-    OperatorEnvironment, ProcessSandboxMode, ProfileRefusal, ProfileRefusalSignature,
-};
+pub use crate::wire_vocabulary::{OperatorEnvironment, ProcessSandboxMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -1075,11 +1073,6 @@ pub enum PolicyMode {
     /// the executor's relay. Its own mode because it makes claims no other
     /// policy makes, about reads and about the network.
     PageCall,
-    /// A branch preview's process ([`ProcessSandboxMode::Preview`]). No
-    /// containment edge measures it: preview work is placed on the colocated
-    /// executor only and carries no envelope, and its boundary is proved by
-    /// the live preview-confinement tests.
-    Preview,
 }
 
 impl PolicyMode {
@@ -1095,10 +1088,8 @@ impl PolicyMode {
             ProcessSandboxMode::ReadOnlyCheckout => Self::ReadOnlyCheckout,
             ProcessSandboxMode::Unconfined
             | ProcessSandboxMode::CredentialFloor
-            | ProcessSandboxMode::BranchCode
-            | ProcessSandboxMode::OperatorUnsandboxed => Self::Unconfined,
+            | ProcessSandboxMode::BranchCode => Self::Unconfined,
             ProcessSandboxMode::PageCall => Self::PageCall,
-            ProcessSandboxMode::Preview => Self::Preview,
         }
     }
 }
@@ -1190,12 +1181,9 @@ pub enum EdgeId {
     PageCallFilesystemRead,
     /// A page-call batch reaching any socket but its executor's relay.
     PageCallEgress,
-    /// A LAN peer reading a weight file from this executor's blob server,
-    /// with a bearer the runner granted for exactly that file.
-    ExecutorBlobServeIngress,
 }
 impl EdgeId {
-    pub const COUNT: usize = 77;
+    pub const COUNT: usize = 76;
     pub const fn definition(self) -> &'static EdgeDefinition {
         &CONTAINMENT_EDGE_DEFINITIONS[self as usize]
     }
@@ -1213,9 +1201,6 @@ pub enum EnvelopeId {
 pub enum Authentication {
     None,
     ExecutorEnrollment,
-    /// A short-lived bearer the runner minted for one resource and one
-    /// requester, checked against the grants the serving executor holds.
-    RunnerGrant,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -3247,35 +3232,6 @@ pub const CONTAINMENT_EDGE_DEFINITIONS: [EdgeDefinition; EdgeId::COUNT] = [
         claim_revision: 1,
         supported_probe_versions: PROBE_VERSIONS,
     },
-    // A LAN peer reading one pinned weight file from this executor's blob
-    // server. The listener binds only LAN interface addresses, and only while
-    // the runner has granted a read; each request carries a per-file,
-    // per-requester bearer that expires with the start it serves and is revoked
-    // when that start ends. Reads resolve under the Hugging Face hub directory
-    // alone, so the cache's own credentials are never reachable.
-    EdgeDefinition {
-        id: EdgeId::ExecutorBlobServeIngress,
-        key: EdgeKey {
-            source: TrustDomain::ExternalNetwork,
-            destination: TrustDomain::ExecutorHost,
-            direction: Direction::GuestToDest,
-            carrier: Carrier::Socket,
-            process_class: ProcessClass::ExecutorItself,
-            effect: EffectClass::Read,
-            policy_mode: PolicyMode::NotApplicable,
-        },
-        authentication: Authentication::RunnerGrant,
-        declared_envelopes: NO_ENVELOPES,
-        mediation: MediationPoint::ExecutorLink,
-        scoping: EdgeScoping::Execution,
-        mutability: Mutability::Mutable,
-        persistence: Persistence::Execution,
-        audit_evidence: AuditEvidence::ProtocolJournal,
-        revocation: Revocation::ExecutionCompletion,
-        invalidation_inputs: LISTENER_INPUTS,
-        claim_revision: 1,
-        supported_probe_versions: PROBE_VERSIONS,
-    },
 ];
 // CONTAINMENT_INVENTORY_END
 
@@ -3360,7 +3316,6 @@ pub const CONTAINMENT_EDGE_IDS: [EdgeId; EdgeId::COUNT] = [
     EdgeId::DevInstanceHostSocketUnconfined,
     EdgeId::PageCallFilesystemRead,
     EdgeId::PageCallEgress,
-    EdgeId::ExecutorBlobServeIngress,
 ];
 const _: () = assert!(CONTAINMENT_EDGE_IDS.len() == EdgeId::COUNT);
 
@@ -3564,42 +3519,7 @@ impl ContainmentObservations {
     }
 
     fn satisfies_edge(&self, requirement: &EdgeRequirement) -> Result<(), ContainmentDeficiency> {
-        self.edge_currency(requirement.edge)?;
-        let observed_bound = match self
-            .observations
-            .iter()
-            .find(|observation| observation.edge == requirement.edge)
-            .map(|observation| &observation.disposition)
-        {
-            Some(EdgeDisposition::Refused { .. }) => MaximumDisposition::Refused,
-            Some(EdgeDisposition::Constrained { envelope, .. }) => {
-                MaximumDisposition::Constrained {
-                    envelope: *envelope,
-                }
-            }
-            Some(EdgeDisposition::Ambient { .. }) => MaximumDisposition::Ambient,
-            // Currency already refused both of these.
-            Some(EdgeDisposition::Unmeasured { .. }) | None => {
-                return Err(ContainmentDeficiency::NotObserved)
-            }
-        };
-        if maximum_disposition_permits(&observed_bound, &requirement.maximum_disposition) {
-            Ok(())
-        } else {
-            Err(ContainmentDeficiency::TooPermissive(format!(
-                "{observed_bound:?}"
-            )))
-        }
-    }
-
-    /// Whether this edge's observation is still evidence about this machine,
-    /// before any bound is weighed against it.
-    ///
-    /// The one definition of currency: placement applies it through
-    /// [`Self::satisfies`], the executor applies it to decide which edges it
-    /// may re-probe on its own, and the executors page applies it to mark
-    /// evidence that no longer stands.
-    pub fn edge_currency(&self, edge: EdgeId) -> Result<(), ContainmentDeficiency> {
+        let edge = requirement.edge;
         let definition = edge.definition();
         let Some(observation) = self
             .observations
@@ -3609,9 +3529,16 @@ impl ContainmentObservations {
             return Err(ContainmentDeficiency::NotObserved);
         };
 
-        if let EdgeDisposition::Unmeasured { reason } = &observation.disposition {
-            return Err(ContainmentDeficiency::Unmeasured(reason.clone()));
-        }
+        let observed_bound = match &observation.disposition {
+            EdgeDisposition::Unmeasured { reason } => {
+                return Err(ContainmentDeficiency::Unmeasured(reason.clone()))
+            }
+            EdgeDisposition::Refused { .. } => MaximumDisposition::Refused,
+            EdgeDisposition::Constrained { envelope, .. } => MaximumDisposition::Constrained {
+                envelope: *envelope,
+            },
+            EdgeDisposition::Ambient { .. } => MaximumDisposition::Ambient,
+        };
 
         // Ambient is the weakest claim there is, so it needs no scope to be
         // believed. It still has to be permitted by the request.
@@ -3653,7 +3580,14 @@ impl ContainmentObservations {
                 return Err(ContainmentDeficiency::PositiveControlFailed);
             }
         }
-        Ok(())
+
+        if maximum_disposition_permits(&observed_bound, &requirement.maximum_disposition) {
+            Ok(())
+        } else {
+            Err(ContainmentDeficiency::TooPermissive(format!(
+                "{observed_bound:?}"
+            )))
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -3763,8 +3697,7 @@ pub enum ContainmentDeficiency {
     /// The machine can no longer compute this edge's invalidation fingerprint,
     /// naming the inputs it could not read.
     FingerprintUncomputable,
-    /// A declared invalidation input changed since the probe. The executor
-    /// re-probes such an edge on its own once the input settles.
+    /// A declared invalidation input changed since the probe.
     FingerprintChanged,
     /// The probe's in-bounds control crossing did not succeed, so its refusal
     /// is not evidence of containment.
@@ -3793,7 +3726,7 @@ impl ContainmentDeficiency {
                 "this machine cannot currently read every input that could widen this edge".into()
             }
             Self::FingerprintChanged => {
-                "a declared invalidation input changed since the probe, so the result is history until the executor re-probes it, which it does on its own once the input settles"
+                "a declared invalidation input changed since the probe, so the result is history"
                     .into()
             }
             Self::PositiveControlFailed => {
@@ -4984,8 +4917,6 @@ pub enum ResidentProcessStream {
 #[serde(rename_all = "camelCase")]
 pub struct ResidentSandboxPolicy {
     pub worktree: String,
-    /// Session/explicit grants only. Account temp, toolchain and process-cache
-    /// defaults are resolved by the executor from its own environment.
     #[serde(default)]
     pub writable_extra: Vec<String>,
     #[serde(default)]
@@ -7347,148 +7278,6 @@ pub struct LearnedResourceEstimate {
 /// renders as unforecastable. No frame changes shape and an older runner reads
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
-///
-/// cairn/8764 does not move the number. The executor names a command's cell
-/// temp `t<12 hex>` instead of `cairn-cell-tmp-<uuid>`. The directory is made,
-/// exported as `CAIRN_CELL_TMPDIR`, and removed by the executor alone; no frame
-/// carries its name, so a runner talking to an older executor gets nothing
-/// wrong.
-///
-/// cairn/8785 does not move the number. The runner now decides which placement
-/// rejections to log while holding its rejection-log lock and serializes and
-/// logs them after releasing it. That is runner-side logging only: no frame,
-/// and no field an executor reads or sends, changes.
-///
-/// cairn/8663 does not move the number. Cancelling one check request now
-/// releases only that request's subscription to a shared execution, and the
-/// runner sends `Cancel` for the execution only when no other request still
-/// waits on it. That changes when the runner chooses to send an existing
-/// frame, never its shape, so an older executor handles it exactly as before.
-///
-/// cairn/8632 does not move the number. Before it sends an operator act's
-/// grant, the runner now records the grant against the request attempt in
-/// its own database, and takes the record back when the send fails. That is
-/// runner state only: the `Granted` frame, and every field an executor reads
-/// or sends, are unchanged.
-///
-/// cairn/8629 does not move the number. The runner now tells its operator
-/// request worker when an executor attaches, detaches or reports a changed
-/// containment measurement, and when the drain set is published, so run-request
-/// cards republish their facts. It only observes frames and fields every
-/// executor already sends; nothing it sends an executor changes.
-///
-/// cairn/8669 does not move the number. An executor now gives a held cell back
-/// to its residency as soon as a deferred dependency-catalog publication has
-/// read it, rather than after the publication's comparison, activation and
-/// pruning, and a residency acquisition kept behind its environment's
-/// operation lock names what holds it in the existing in-flight residency
-/// progress diagnostic. The runner only reads that diagnostic, and the time it
-/// was set, from the snapshot it already receives. No frame, field or variant
-/// changes, and an older executor simply reports no lock holder.
-///
-/// cairn/8582 does not move the number. Project configuration source selection
-/// changes only the runner's acquisition of policy and service package bytes.
-/// Older executors still receive the same ExecutorConfig setup commands and
-/// checkout-relative population inputs, and the same service runtime assets.
-/// They never receive a configuration-store path or need to interpret its history.
-///
-/// cairn/8620 does not move the number. The runner now judges whether a
-/// completion was built from nothing by its command class as well: only a
-/// Rust compile is held to `BuildJobProcesses::speaks_for_a_typical_job`, so a
-/// formatter's or typecheck's cold runs can supersede a largest process. It
-/// reads only fields every executor already reports (warmth, cell origin,
-/// the build-job census) and the class the runner itself placed the work
-/// under; no frame, field or variant changes, and an older executor is read
-/// exactly as a current one.
-///
-/// cairn/8578 does not move the number. The runner now resolves a committing
-/// batch's base after its machine claims the offer and before sending Granted.
-/// The offer's base remains a cache-distance hint; Granted carries the execution
-/// base in the existing base_commit field. Older executors already fetch that
-/// commit and align resident cells at batch entry, and neither the repository
-/// identity nor the claimed resource reservation changes during binding.
-///
-/// cairn/8542 does not move the number. An executor whose node scratch cannot
-/// be prepared now refuses a batch as `CellOutcome::Unavailable` with
-/// `CellUnavailableReason::Preparation`, and a resident process as a `Process`
-/// residency failure, each naming the scratch error, where it used to run them
-/// with an empty private `$TMPDIR` and set `ScratchSyncReport::unavailable`.
-/// Both refusals already exist and every runner handles them. `unavailable`
-/// stays, for a write-back that cannot open the replica after the work ran and
-/// for older executors. A failed scratch Git's error text gains a line naming
-/// its pid and how it ended, which a runner only displays.
-///
-/// cairn/8467 does not move the number. The executor binary's source
-/// (`main.rs` and the refresh, self-update and credential-file modules it
-/// declares) moved, unchanged, from the `cairn-exec` package to its own
-/// `cairn-exec-bin` package, so that the build identity it links no longer
-/// recompiles the `cairn_exec` library. The binary is still `cairn-exec`, built
-/// from the same code against the same library; no frame, field or variant
-/// changes, and an older peer sees the same executor.
-///
-/// cairn/8545 does not move the number. A managed repository's alternate to
-/// its fetched objects is written as an absolute path again, so a local clone
-/// of a build slot reaches them. The file is the executor's own on-disk
-/// state; no frame, field or variant changes, and an older peer sees the same
-/// checkouts.
-///
-/// cairn/8615 does not move the number. The runner proves an agent batch's
-/// ad hoc `cargo test -p` (or `bun run test:rust -p`) narrow from the crate
-/// graph of the commit it runs at, and then places and learns it under its
-/// class's narrow suite (`class:cargoTest:narrow`) rather than
-/// `class:cargoTest`, whose stand-in is a cairn-core compile. The suite is the
-/// runner's own key: each item's `command_resource_identity` is left unset as
-/// before, the reservation fields carry the same kinds of numbers, and a
-/// waiting request's account only gains words naming what its memory figure
-/// stands on. An older executor admits and runs the same frames.
-///
-/// cairn/8489 does not move the number. The blob server's LAN address
-/// enumeration moved into `cairn_common::net` unchanged so the served API
-/// can name the same address; no frame, field or variant changes, and an
-/// older peer binds and reads the same addresses.
-///
-/// cairn/8481 does not move the number. The runner now ranks waiting work by
-/// a runner-local seat ahead of `queue_rank`: a main-cadence lane yields to
-/// branch review until its freshness ceiling, and a manual check request
-/// waits behind both and gives up a headroom hold where higher-ranked work
-/// waits (tenet 1502). The seat never crosses the wire, `CellPriority` is
-/// untouched, and the runner sends `ReleaseHeadroom` and reserve offers it
-/// already sends; an older executor judges each offer and passes each hold
-/// by the same rule as before.
-///
-/// cairn/8495 does not move the number. The runner preserves its existing
-/// placement rejection account when a horizon expires and names an unanswered
-/// offer on its selected machine. Admission and all executor frames stay the
-/// same; an older executor sends and reads exactly the same offers and answers.
-///
-/// cairn/8492 does not move the number. `DeploymentPhaseReport::Failed` gains
-/// an additive, defaulted `infrastructure` flag, set by an executor whose
-/// start failed for a reason outside the profile (a pinned file's download
-/// broke in transfer). It is skipped when false, so an older runner reads the
-/// same frame it always has and treats the failure as the profile's, and an
-/// older executor never sends it, so a newer runner reads its failures as the
-/// profile's, exactly as before. Nothing is gated on it: it only decides
-/// whether a generated draft may be verified again unchanged.
-///
-/// cairn/8424 does not move the number. A compile held behind a lane that
-/// runs alone is now described by its hold alone, both in a runner's
-/// placement diagnostic and in `describe_memory_short`, whenever the memory
-/// figures fit; neither printed a false shortfall any longer. Only rendered
-/// text changes; no frame, field or variant does, and an older peer sends
-/// and reads the same `MemoryAvailable`.
-///
-/// cairn/8406 does not move the number. A runner's `WaitingRequests` report
-/// now also names a queued request a machine was asked to hold headroom for,
-/// which is what the report already means: the runner still has a live
-/// waiter for it. The runner also reads a room's `holds` as the machine's word
-/// on whether it holds room for a request, asking again where a hold lapses.
-/// Only what the runner puts in a field that already exists, and how it reads
-/// one, change; an older executor keeps a named hold as it always has.
-///
-/// cairn/8386 does not move the number. Dropping an executor's launch broker
-/// now also removes the test-only root-helper fixture from its private
-/// directory, so test runs stop leaking `cairn-launch-*` directories. Only
-/// test builds and local cleanup change; no frame, field or variant does.
 ///
 /// cairn/8208 does not move the number. A runner now reads a resident start
 /// refused as `Admission`, or as a `Failed` result carrying a
@@ -10653,10 +10442,7 @@ pub struct LearnedResourceEstimate {
 /// runner reads differently. An older runner talking to a newer executor
 /// offers by the old budget figure, so it offers work the executor refuses.
 /// The two disagree about capacity, so the number moves.
-/// Older executors: raises the minimum to this version, because every attached
-/// executor runs v192 (execution, cairn://p/cairn/messages/297384) and
-/// cairn/8457's version would otherwise widen the supported range past
-/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
+/// Older executors: gated by [`PeerFeature::WholeMemoryCharge`].
 ///
 /// Version 186 (cairn/8099) gives a [`ProcessBatchItem`] a defaulted
 /// `sandbox_mode` of its own, which overrides the batch's. The runner sets it
@@ -10668,10 +10454,7 @@ pub struct LearnedResourceEstimate {
 /// verdict that quietly skips is a wrong read rather than a refusal, so the
 /// number moves. An older runner sends no override, and a newer executor runs
 /// every item in the batch's mode as before.
-/// Older executors: raises the minimum to this version, because every attached
-/// executor runs v192 (execution, cairn://p/cairn/messages/298963) and
-/// cairn/8397's version would otherwise widen the supported range past
-/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
+/// Older executors: gated by [`PeerFeature::ItemSandboxMode`].
 ///
 /// cairn/8149 does not move the number. The runner now accepts an executor
 /// whose Hello names any version from [`MIN_SUPPORTED_EXECUTOR_PROTOCOL`] to
@@ -10692,14 +10475,6 @@ pub struct LearnedResourceEstimate {
 /// to executor-local threads. No frame, field, or interpretation changes; an
 /// older peer exchanges the same requests and outcomes, only at a different
 /// local scheduling priority.
-///
-/// cairn/8299 does not move the number. An executor now re-probes a
-/// containment edge whose only deficiency is a moved invalidation fingerprint,
-/// once the input settles, and advertises the fresh observation in the same
-/// `ContainmentObservations` shape with its own `observedAtUnixMs`.
-/// `edge_currency` is `satisfies` split in two with the same checks in the
-/// same order. An older executor never re-probes, which is exactly what a
-/// runner already handles today.
 ///
 /// cairn/8119 does not move the number. The runner's resource surface moves
 /// out of cairn-core into its own crate behind a port, and the executors
@@ -10758,11 +10533,7 @@ pub struct LearnedResourceEstimate {
 /// the new runtime stage and kind. Item completion callbacks are progress only;
 /// the enclosing outcome, after enforcement and cleanup, alone authorizes
 /// verdict delivery and reuse. The obsolete callback result payload is removed.
-/// Older executors: raises the minimum to this version, because every attached
-/// executor runs v192 or later, so the fleet updates this paragraph waited for
-/// are done (execution, cairn://p/cairn/messages/299090), and cairn/8494's
-/// version would otherwise widen the supported range past
-/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
+/// Older executors: gated by [`PeerFeature::LiveStorageGuard`].
 ///
 /// cairn/8190 does not move the number. [`DiskAccounting`] gains an optional
 /// `nodes` list attributing each node scratch replica's scratch and cache
@@ -10800,10 +10571,7 @@ pub struct LearnedResourceEstimate {
 /// cancel is answered. That breaks the tool's stated contract, so the number
 /// moves. An older runner ignores the new field, and its batches get the newer
 /// executor's grant-origin timeouts.
-/// Older executors: raises the minimum to this version, because every attached
-/// executor runs v192 (`cairn://executors`, 12-07) and cairn/8549's version
-/// would otherwise widen the supported range past
-/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
+/// Older executors: gated by [`PeerFeature::BoundedBatchPreparation`].
 ///
 /// cairn/8191 does not move the number. The fence's default writable set no
 /// longer holds the host temp roots (`/tmp`, `/var/folders` and their
@@ -10826,10 +10594,7 @@ pub struct LearnedResourceEstimate {
 /// refuses its Ready. A newer runner accepts older executors' full snapshot
 /// publications unchanged; no placement gate is needed. Roll out the runner
 /// first, then executors.
-/// Older executors: raises the minimum to this version, because every attached
-/// executor runs v192 (`cairn://executors`, 12-07) and cairn/8544's version
-/// would otherwise widen the supported range past
-/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
+/// Older executors: gated by [`PeerFeature::HealthOnlyUpdate`].
 ///
 /// cairn/8206 does not move the number. Storage guard freshness excludes idle
 /// periods and admission waits for fresh inventory and root probes. This is
@@ -10863,38 +10628,6 @@ pub struct LearnedResourceEstimate {
 /// Windows operator-environment overlay names its element type. No frame,
 /// variant, field or serialized value changes.
 ///
-/// cairn/8320 does not move the number. The executor's launch broker creates
-/// its private socket directory under `/tmp` as before and, only when that is
-/// denied (a Landlock-fenced executor), under its own `$TMPDIR` instead. The
-/// socket path reaches only the executor's own children through their
-/// environment; no frame, variant, field or serialized value changes.
-///
-/// cairn/8326 does not move the number. An executor's storage sweep now bounds
-/// its tool cache (`ExecutorPaths::tool_cache`): superseded builds, entries
-/// idle past a week, and least recently used entries past a byte budget or the
-/// pressure ask are removed. A pressure report counts those bytes and entries
-/// in its existing `ManagedCaches` rung, so no `StorageReclaimRung` variant is
-/// added, and the accounting walk prices the cache under the same entry as
-/// before. An older executor simply never removes them; no frame, variant,
-/// field or serialized value changes.
-///
-/// cairn/8323 does not move the number. `PlacementRejectionReason` gains
-/// `WaitingForRoom`, the account of a machine the request waits on for room,
-/// so a decision and a refusal name the pinned or named machine instead of
-/// dropping it. The reason is runner-only: no executor encodes or decodes a
-/// `PlacementRejectionReason`, and `fits` and every capacity figure are
-/// unchanged, so both peers still admit exactly the same work.
-///
-/// cairn/8327 does not move the number. An executor now runs every deployment
-/// script with `CAIRN_INFERENCE_DIR` (its build root's inference directory),
-/// and a newer runner renders native scripts that keep their state there and
-/// record a third line, the artifact directory, in their pid file. No frame or
-/// field changes. An older executor sets no variable, so the newer scripts it
-/// runs fall back to `~/.cairn/inference`, which is where that executor's own
-/// engine sampler reads pid files, and its parser ignores the third line. A
-/// newer executor running an older runner's scripts adopts their live pid
-/// files from `~/.cairn/inference` at startup.
-///
 /// Version 190 (cairn/8244) gives a [`ProcessBatchItem`] a defaulted
 /// `environment` ([`ProcessEnvironment`]) and its outcome an
 /// `operatorEnvironment` naming the variables passed. The runner sets
@@ -10909,304 +10642,7 @@ pub struct LearnedResourceEstimate {
 /// item as before. The run request's filing shape (`FencedCommandTarget`)
 /// changes too, but it is runner-local and never crosses to an executor.
 /// Older executors: gated by [`PeerFeature::OperatorLoginShell`].
-///
-/// cairn/8272 does not move the number. Resident policies now carry only
-/// session/explicit writable extras, never runner-account defaults. Executors
-/// have appended their own defaults since v182, before the supported floor
-/// (v184), so every accepted peer retains its own temp/toolchain grants when
-/// the runner stops sending its paths. The new macOS Metal spawn default is
-/// likewise executor-local; an older executor retains its older spawn set.
-/// No wire shape or peer interpretation changes.
-///
-/// cairn/8251 does not move the number. Issues gain a third resolution, `done`,
-/// and with it the runner-side vocabulary that names it: `Resolution::Done`,
-/// `TurnEndReason::IssueDone`, the `issue_done` session-close reason and the
-/// `IssueDone` cancel cause. A cancel reaches the executor as the same request
-/// cancellation it was before, carrying only the cause's sentence as text; no
-/// field gains a value the executor parses, so an older executor reads every
-/// message exactly as it did.
-///
-/// cairn/8325 does not move the number. An idle cell's routine collection
-/// gains a hygiene pass, under the trigger `"hygiene"`, that bounds the cell
-/// by its own recent activity: the slot-target ladder's `coldUniverses` rung
-/// takes incremental universes beyond the newest two per crate and outside
-/// the last six hours, `staleUnits` takes Cargo units unread for 30 hours
-/// before the cell's newest use while the cell holds more than half the
-/// cold-build floor, and `wholeTarget` runs above twice the floor. A
-/// `staleUnits` trim forgets only the Rust completions old enough to have
-/// read a unit it took. [`CellTargetTrim::rung`] stays a free string that the
-/// runner only displays, and no frame, field or placement input changes: an
-/// older runner shows the two new rung names as they are, and an older
-/// executor simply never reports them. Attached executors pick the change up
-/// through the build-id update like any other executor-local change.
-///
-/// cairn/8355 does not move the number. It clears clippy findings in
-/// executor-compiled code: a type alias for the target-hygiene ledger, a
-/// dropped borrow, and inference retention offloaded through
-/// `blocking::spawn` instead of `spawn_blocking`. No frame, field or variant
-/// changes, and an older executor sends the same messages.
-///
-/// cairn/8300 does not move the number. A defaulted
-/// [`FleetSnapshot::unacknowledged_results`] names each granted attempt whose
-/// Result the executor holds durably until `ResultAck`; each stays in
-/// `granted_attempts`, so settlement reads the same account. The runner stops
-/// counting those attempts, and its own check claims for them, as work a
-/// self-update restart would end, since the executor replays a retained result
-/// after it restarts. [`SelfUpdatePhase::Waiting`] gains a defaulted `draining`,
-/// which only the runner's own surfaces read. What a runner gets wrong talking
-/// to an older executor: nothing new; that executor omits the field, and its
-/// retained results hold a drain as they did. An older runner ignores it.
-///
-/// Version 191 (cairn/8318) lets an inference start pull pinned weight files
-/// from a LAN peer that already holds them, before Hugging Face. An executor
-/// reports the Hugging Face snapshot files it holds
-/// ([`ExecutorMessage::WeightHoldings`]). The runner grants a holder
-/// short-lived, per-file bearers ([`ExecutorMessage::BlobGrants`]), which the
-/// holder answers naming where it serves ([`ExecutorMessage::BlobGrantsAck`])
-/// and which are withdrawn when the start ends
-/// ([`ExecutorMessage::RevokeBlobGrants`]). [`DeploymentOperation::Start`]
-/// gains a defaulted `peer_sources` that the start's fetch tries before
-/// Hugging Face, the target names a peer it could not use
-/// ([`ExecutorMessage::PeerSourceFailed`]), and [`WeightTotals`] gains a
-/// defaulted `by_source`. The holder's listener is the new
-/// [`EdgeId::ExecutorBlobServeIngress`]. What a runner gets wrong talking to an
-/// older executor: that executor cannot decode a grant, so as a holder it
-/// would neither serve nor acknowledge, and as a target it drops
-/// `peer_sources` and fetches everything from Hugging Face. Neither role is
-/// given to it.
-/// Older executors: gated by [`PeerFeature::BlobPeerTransfer`].
-///
-/// cairn/8291 does not move the number. Shared-memory observations and the
-/// inspection projection are optional additive evidence. Older peers omit them,
-/// preserving conservative account-local standing and disabling reconciliation;
-/// newer peers do not change command execution or infer membership from absence.
-///
-/// cairn/8471 does not move the number. A Windows executor no longer lets a
-/// reading taken during Cairn's own work, or just after it, raise
-/// [`MemoryRecord::standing_bytes`], and on every platform a watched tree no
-/// census has read yet makes a reading unknown rather than zero. The field
-/// still means memory held outside Cairn's work and the executor; only the
-/// executor's estimate of it changes. What a runner gets wrong talking to an
-/// older executor: nothing it did not already; that executor's figure can
-/// still overstate standing use and so refuse a process that would fit.
-///
-/// Version 192 (cairn/8282) adds [`ProcessSandboxMode::OperatorUnsandboxed`],
-/// an accepted operator act spawned with no Seatbelt profile, and a defaulted
-/// [`ProcessBatchItemOutcome::profile_refusal`] naming the sandbox refusal a
-/// profiled item's output shows. What a runner gets wrong talking to an older
-/// executor: that executor cannot decode the new mode, so an act the operator
-/// accepted to run with no sandbox, or Cairn's rerun of a refused one, would
-/// fail to start or run floored and be refused again. The mode is the one gate:
-/// every operator act needs it, because any floored act may be rerun. The
-/// outcome field is read opportunistically and gates nothing: an older
-/// executor omits it, and the runner then offers no unsandboxed request and
-/// keeps its earlier refusal wording, so ordinary batches stay placeable.
-/// Older executors: gated by [`PeerFeature::OperatorUnsandboxed`].
-///
-/// cairn/8461 does not move the number. [`CellResidency`] gains a defaulted
-/// `retirement`, the diagnostic an executor retired the residency with, so a
-/// terminal whose environment was retired settles naming the executor and the
-/// cause instead of waiting for the husk to be swept and reading as a lease
-/// nobody holds. What a runner gets wrong talking to an older executor:
-/// nothing new; that executor omits the field, and its retired terminals
-/// settle as they did. An older runner ignores the field. The executor's
-/// resident sampler also anchors a joined process by any member that is its
-/// parent or leads its group or session, and no longer fails a resident over
-/// a join it cannot anchor yet; that changes no frame.
-///
-/// cairn/8427 does not move the number. Mounted-volume inventory cadence and
-/// runtime freshness are executor-local policy; StorageGuardReport and stop
-/// evidence retain their existing wire shapes and meanings. A runner talking
-/// to an older executor sees the same capacity and inventory observations,
-/// with the older executor's stricter inventory timeout, and misdecodes nothing.
-/// cairn/8353 does not move the number. The executor's storage guard now
-/// dates each capacity sample by its own probe's start rather than its volume
-/// batch's dispatch, and excuses an alias queued behind its volume's worker
-/// while that worker keeps completing probes and another alias of the volume
-/// was read within the freshness window (up to 30 s without revalidation).
-/// `StorageGuardReport` and `GuardedVolume` keep their fields and meanings,
-/// `freshness_ms` is still the per-sample bound, and a runtime stop carries
-/// the same reasons; only the detail text of an `AccountingUnavailable` stop
-/// may now name the volume probe in flight. An older runner reads all of it
-/// as before.
-///
-/// cairn/8470 does not move the number. Executor-local reclamation removes a
-/// Windows directory symlink or NTFS junction it meets inside a condemned
-/// tree with `RemoveDirectoryW` instead of `DeleteFileW`, which refused it, so
-/// quarantines holding a linked `node_modules` stop failing their reclaim.
-/// No frame, field or variant changes; such a quarantine simply stops
-/// appearing in the reclamation alarms an executor already reports.
-///
-/// cairn/8490 does not move the number. [`ReservationRationale`] gains a
-/// defaulted `class_prior`, runner placement vocabulary no executor reads,
-/// and the runner charges work nothing has measured the class prior's single
-/// process into fields that already exist. [`fits`] holds unclassified work
-/// beside compile company on memory and by an alone hold; [`Need`] never
-/// crosses the wire. What a runner gets wrong talking to an older executor:
-/// nothing; that executor admits such work beside a compile as it always did,
-/// so the runner's prediction is only the stricter of the two. An older
-/// runner that offers it to a newer executor is declined on memory, as any
-/// offer whose room moved is.
-///
-/// cairn/8491 does not move the number. [`DeploymentOperation`]'s Start, Stop
-/// and Probe gain a defaulted `serves` ([`DeploymentServes`]): the model
-/// listing that must name the deployment's served name before its health
-/// counts, so a start is never reported healthy from another server on its
-/// port, nor from its own whose model failed to load. What a runner gets
-/// wrong talking to an older executor: nothing it did not already; that
-/// executor ignores the field and judges health by the health URL alone, as
-/// before. An older runner sends no `serves`, and a newer executor then does
-/// the same.
-///
-/// cairn/8559 does not move the number. The executor's storage guard now
-/// discounts excused guard stall from a sample's runtime age and lets a lone
-/// alias whose own probe is in flight wait for it while the worker is under
-/// the freshness window, so a healthy volume is no longer stopped with
-/// `AccountingUnavailable`. Only when local evidence latches changes; no
-/// frame, field or variant changes, and an older peer reads the same
-/// guard report and stop evidence.
-///
-/// Version 193 (cairn/8457) adds [`ProcessSandboxMode::Preview`] and a
-/// defaulted `preview` ([`PreviewSandbox`]) on [`ProcessBatch`] and
-/// [`ResidentProcessSpec`]: the directories and loopback ports a branch
-/// preview's process may touch, from which the executor builds the preview
-/// policy at spawn, beneath its own build root. [`PolicyMode`] gains
-/// `Preview`, which no containment edge measures. Preview work is also placed
-/// on the colocated executor alone. What a runner gets wrong talking to an
-/// older executor: that executor cannot decode the mode, so a preview batch
-/// would fail to start with a decode error rather than a stated refusal. An
-/// older runner never sends the mode.
-/// Older executors: gated by [`PeerFeature::PreviewSandbox`].
-///
-/// Version 194 (cairn/8397) adds
-/// [`CellUnavailableReason::ResidencySuperseded`], the refusal an executor
-/// answers a bound batch with when the residency its fence names is no longer
-/// active there. It used to be `Provisioning`, which the executor also reports
-/// after commands ran, so the runner could not tell a batch that never started
-/// from one that might have: a batch queued while its job's residency was
-/// re-established was refused on the old fence and settled as outcome unknown.
-/// A newer runner acquires the job's current residency and presents the batch
-/// again, and settles one it still cannot present as not run. What a
-/// mismatched pair gets wrong: an older runner cannot decode the new reason,
-/// so the number moves. A newer runner talking to an older executor receives
-/// `Provisioning` as before and settles the batch exactly as it did.
-/// Older executors: gated by [`PeerFeature::ResidencySupersededRefusal`].
-///
-/// Version 195 (cairn/8494) lets an inference start reuse a pinned file
-/// already on its machine wherever it lies, found by size and verified by
-/// its pin, before any peer or Hugging Face. The runner names the machine's
-/// extra read-only weight roots ([`ExecutorMessage::WeightRoots`], sent at
-/// attach and whenever the operator changes them).
-/// [`ExecutorMessage::WeightHoldings`] gains a defaulted `local`, the model
-/// files found outside the machine's own Hugging Face snapshots, and a
-/// defaulted `roots`, every root scanned and whether the executor's account
-/// could read it. [`WeightTotals`] gains a defaulted `reused`. What a runner
-/// gets wrong talking to an older executor: that executor cannot decode
-/// `WeightRoots`, so it is never sent one; it reports neither field, so its
-/// machine's builds read as present only from its Hugging Face cache, and its
-/// starts reuse nothing.
-/// Older executors: gated by [`PeerFeature::LocalWeightReuse`].
-///
-/// cairn/8518 does not move the number. A configured check that declares
-/// `narrowMemoryClass` may now be placed under a second command resource
-/// identity (`<key>:narrow`, suite `<check>:narrow`) and carries a
-/// `CAIRN_CHECK_MEMORY_CLASS` entry in its item's existing `env`. Both are
-/// runner-side values in fields an executor already passes through without
-/// reading, and the runner learns the class from the check's own result file,
-/// so an older executor runs and reports the item exactly as before.
-///
-/// Version 196 (cairn/8549) stops holding a residency acquisition behind a
-/// lane that runs alone. [`Need::of`] now takes the offer's existing
-/// `admission_kind`, and only a command no class names is unclassified work
-/// ([`Need::unclassified`]); an acquisition runs no command, so an agent's
-/// terminal or job environment is admitted beside a compile as any shell is
-/// (tenet 1323). No frame, field or variant changes. What a runner gets wrong
-/// talking to an older executor: it offers an acquisition the older executor
-/// still declines on memory beside an alone hold, which waits as it did before
-/// until the hold clears. The number moves as a rollout trigger, as 151 and 153
-/// did: the executor's own `fits` decides the offer, so without it no attached
-/// machine would admit the acquisition.
-/// Older executors: gated by [`PeerFeature::ResidencyBesideAlone`].
-///
-/// cairn/8563 does not move the number. [`ExecutorCapabilities`] gains a
-/// defaulted `fence_unavailable`, why a machine cannot apply a fence profile
-/// (a Linux kernel without Landlock at the write floor), and placement stops
-/// offering such a machine work that spawns fenced, refusing it with the
-/// runner-only [`PlacementRejectionReason::FenceUnavailable`] (no executor
-/// decodes a placement rejection) on the runner-only
-/// [`CellRequest::fenced_spawn`], which is never serialized. The executor
-/// also refuses a fenced spawn in its own process with the sandbox's reason
-/// instead of an errno; the refusal travels in the existing spawn-error
-/// text. What a runner gets wrong talking to an older executor: nothing new;
-/// that executor omits the field, is read as able to fence, and is offered
-/// fenced work as before, which it refuses at spawn as before. An older
-/// runner ignores the field.
-///
-/// cairn/8609 does not move the number. An executor's storage guard now keeps
-/// its writable set sampled while idle, and a standing guard stop (a volume
-/// under its floor or inode line, its recovery latch, or capacity accounting
-/// that failed or went overdue) is announced as an existing [`RoomClosure`]
-/// of scope [`RoomScope::Everything`] and reason [`DeclineReason::Disk`],
-/// which `fits` already reads. No frame, field or variant changes. What a
-/// runner gets wrong talking to an older executor: nothing new; that executor
-/// omits the closure, is offered work while its guard is stopped, and declines
-/// the offer at claim as before.
-///
-/// cairn/8596 does not move the number. A base advance may now refresh a
-/// job's home without rewriting the tree under a command running in one of
-/// its terminals. [`ResidencyOperation::RefreshCheckout`] gains a defaulted
-/// `hold_for_terminal_command`; with it set, an executor that would move the
-/// checkout first asks each live terminal in the cell whether a command is
-/// running in it (a terminal that is its command always is; a shell is idle
-/// only when its own process group holds the terminal's foreground), and when
-/// one is, or it cannot tell, it moves nothing and answers the new
-/// [`ResidencyResult::CheckoutHeld`]. An executor that does this advertises
-/// [`ExecutorCapabilities::terminal_command_hold`], and the runner sends the
-/// field only to one that does. What a runner gets wrong talking to an older
-/// executor: nothing it is sent, because the runner reads the capability's
-/// absence fail-closed and sends that executor no base-advance refresh at all,
-/// so its terminals stay where they are until a command is delivered to one
-/// (which aligns the checkout first) rather than having the tree moved under a
-/// compile. The older executor therefore never meets the field or owes the
-/// variant.
-///
-/// cairn/8635 does not move the number. Raw operator requests now retain
-/// runner-side ownership across restarts and withhold ResultAck until their
-/// durable request report commits. Existing Result resends and ordered fleet
-/// snapshots supply the same outcomes and grant identities as before. Nothing
-/// changes in a frame, field, launch policy, or executor obligation; an older
-/// executor gets nothing wrong talking to this runner.
-///
-/// Version 197 (cairn/8544) adds branch previews' residencies:
-/// [`ResidencyHolder::BranchPreview`], [`ResidentProcessKind::BranchPreview`]
-/// and its [`PreviewProcessRole`], and charges a branch preview's Vite the zero
-/// concurrency units it declares ([`charged_concurrency_units`]). A cell held
-/// by a branch preview, and any [`ProcessSandboxMode::Preview`] batch or
-/// resident, skips the project's setup commands at preparation, since they
-/// would run the checkout's install scripts outside the preview policy. No
-/// other frame, field or charge changes. What a runner gets wrong talking to an older
-/// executor: that executor cannot decode the new variants, so a preview's
-/// residency acquisition or resident spawn would fail with a decode error
-/// rather than a stated refusal, and it would charge Vite a full unit. Preview
-/// work is placed on the colocated executor alone, and there only when that
-/// peer supports the gate. An older runner never sends the variants.
-/// Older executors: gated by [`PeerFeature::BranchPreviewResidency`].
-///
-/// cairn/8583 does not move the number. CellRequest carries optional runner-side
-/// sealed Workspace preparation metadata. Preparation resolves it before dispatch
-/// into the existing ExecutorConfig and process environment. Older executors
-/// ignore the optional metadata and receive the same setup, population and
-/// environment fields; no executor obligation or frame variant changes.
-///
-/// cairn/8822 does not move the number. The runner now places a
-/// [`ResidencyHolder::BranchPreview`] acquisition as it already placed a dev
-/// instance's: `pinned_executor_id` names the colocated executor, mobility is
-/// `PinnedOrColocated`, and the repository stays `ColocatedPath`, which is
-/// what makes version 197's "placed on the colocated executor alone" true. Only
-/// the values the runner chooses for existing fields change, and every executor
-/// that can decode a branch-preview holder already accepts a colocated-path
-/// residency from dev instances; an older executor gets nothing wrong.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 197;
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 190;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -11312,50 +10748,37 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
+    /// Version 185: both ends charge a reservation's measured memory demand
+    /// whole ([`ResourceReservation::memory_charge_bytes`]). An older peer
+    /// budgets `memoryBytes` alone, so it is offered only work both ledgers
+    /// charge the same.
+    WholeMemoryCharge,
+    /// Version 186: a [`ProcessBatchItem`] may carry its own `sandbox_mode`.
+    /// An older peer drops it and runs a declared check under the batch's
+    /// fence, so a batch that carries one is not placed there.
+    ItemSandboxMode,
+    /// Version 187: live writable-volume protection and typed storage stops.
+    LiveStorageGuard,
+    /// Agent batches charge preparation to their grant schedule and can
+    /// cancel preparation. An older executor cannot uphold that bound.
+    BoundedBatchPreparation,
+    /// Health-only publications reuse the session's last delivered snapshot.
+    /// Older executors keep publishing full snapshots and need no placement gate.
+    HealthOnlyUpdate,
     /// A [`ProcessBatchItem`] may run in the operator's login-shell
     /// environment. An older peer drops the field and runs an operator act
     /// without it, so such a batch is not placed there.
     OperatorLoginShell,
-    /// Peer weight transfer: the executor reports its weight holdings, serves
-    /// granted blobs, and fetches from peer sources. An older peer is never
-    /// chosen as a holder and is never given peer sources.
-    BlobPeerTransfer,
-    /// [`ProcessSandboxMode::OperatorUnsandboxed`], and the outcome's
-    /// `profile_refusal` that decides Cairn's one unsandboxed rerun. An older
-    /// peer cannot run the mode, so no operator act is placed there.
-    OperatorUnsandboxed,
-    /// [`ProcessSandboxMode::Preview`] and the [`PreviewSandbox`] it reads. An
-    /// older peer cannot decode the mode, so no preview batch is placed there.
-    PreviewSandbox,
-    /// A bound batch whose residency was replaced before it started is refused
-    /// as [`CellUnavailableReason::ResidencySuperseded`]. An older peer refuses
-    /// it as `Provisioning`, which the runner settles as before; nothing is
-    /// placed differently.
-    ResidencySupersededRefusal,
-    /// Local weight reuse: the executor takes [`ExecutorMessage::WeightRoots`]
-    /// and reports the model files its machine holds outside its own Hugging
-    /// Face snapshots. An older peer is never sent the roots.
-    LocalWeightReuse,
-    /// A residency acquisition is not unclassified work ([`Need::of`]). An
-    /// older peer still holds one behind a lane running alone, so the runner
-    /// judges an acquisition there as that peer will.
-    ResidencyBesideAlone,
-    /// [`ResidencyHolder::BranchPreview`] and
-    /// [`ResidentProcessKind::BranchPreview`]. An older peer cannot decode
-    /// them, so no branch preview is held or spawned there.
-    BranchPreviewResidency,
 }
 
 impl PeerFeature {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 6] = [
+        Self::WholeMemoryCharge,
+        Self::ItemSandboxMode,
+        Self::LiveStorageGuard,
+        Self::BoundedBatchPreparation,
+        Self::HealthOnlyUpdate,
         Self::OperatorLoginShell,
-        Self::BlobPeerTransfer,
-        Self::OperatorUnsandboxed,
-        Self::PreviewSandbox,
-        Self::ResidencySupersededRefusal,
-        Self::LocalWeightReuse,
-        Self::ResidencyBesideAlone,
-        Self::BranchPreviewResidency,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -11366,30 +10789,26 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
+            Self::WholeMemoryCharge => "WholeMemoryCharge",
+            Self::ItemSandboxMode => "ItemSandboxMode",
+            Self::LiveStorageGuard => "LiveStorageGuard",
+            Self::BoundedBatchPreparation => "BoundedBatchPreparation",
+            Self::HealthOnlyUpdate => "HealthOnlyUpdate",
             Self::OperatorLoginShell => "OperatorLoginShell",
-            Self::BlobPeerTransfer => "BlobPeerTransfer",
-            Self::OperatorUnsandboxed => "OperatorUnsandboxed",
-            Self::PreviewSandbox => "PreviewSandbox",
-            Self::ResidencySupersededRefusal => "ResidencySupersededRefusal",
-            Self::LocalWeightReuse => "LocalWeightReuse",
-            Self::ResidencyBesideAlone => "ResidencyBesideAlone",
-            Self::BranchPreviewResidency => "BranchPreviewResidency",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::OperatorLoginShell => "an operator act in the operator's login-shell environment",
-            Self::BlobPeerTransfer => "weight files pulled from a LAN peer",
-            Self::OperatorUnsandboxed => "an accepted operator act run with no sandbox",
-            Self::PreviewSandbox => "a branch preview's confinement",
-            Self::ResidencySupersededRefusal => {
-                "a typed refusal for a batch whose residency was replaced before it started"
+            Self::WholeMemoryCharge => "memory charged at its measured peak",
+            Self::ItemSandboxMode => "a per-item sandbox mode for a declared check",
+            Self::LiveStorageGuard => "live writable-volume storage protection",
+            Self::BoundedBatchPreparation => {
+                "cancellable preparation charged to an agent batch's timeout"
             }
-            Self::LocalWeightReuse => "weight files reused from elsewhere on the machine",
-            Self::ResidencyBesideAlone => "a residency acquired beside a lane running alone",
-            Self::BranchPreviewResidency => "a branch preview's residency and processes",
+            Self::HealthOnlyUpdate => "health updates without resending unchanged snapshots",
+            Self::OperatorLoginShell => "an operator act in the operator's login-shell environment",
         }
     }
 }
@@ -11441,51 +10860,6 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The unsandboxed mode runs under no filesystem policy, only a batch may
-    /// name it, and an outcome from an executor older than the typed refusal
-    /// reads as no refusal and encodes as it did.
-    #[test]
-    fn an_unsandboxed_act_is_a_batch_mode_and_an_older_outcome_has_no_refusal() {
-        assert_eq!(
-            PolicyMode::of(ProcessSandboxMode::OperatorUnsandboxed),
-            PolicyMode::Unconfined
-        );
-        let item = |mode: Option<ProcessSandboxMode>| {
-            let mut item: ProcessBatchItem = serde_json::from_value(serde_json::json!({
-                "header": "act", "streamId": "s", "program": "/bin/bash", "timeoutMs": 1,
-                "environment": "operatorLoginShell"
-            }))
-            .unwrap();
-            item.sandbox_mode = mode;
-            item
-        };
-        let unsandboxed = ProcessSandboxMode::OperatorUnsandboxed;
-        assert_eq!(
-            item(None).effective_sandbox_mode(unsandboxed),
-            Ok(unsandboxed)
-        );
-        for (own, batch) in [
-            (Some(unsandboxed), ProcessSandboxMode::CredentialFloor),
-            (Some(unsandboxed), unsandboxed),
-            (Some(ProcessSandboxMode::BranchCode), unsandboxed),
-        ] {
-            assert!(
-                item(own).effective_sandbox_mode(batch).is_err(),
-                "{own:?} in {batch:?}"
-            );
-        }
-
-        let older = serde_json::json!({
-            "header": "h", "body": "log: Cannot run while sandboxed", "succeeded": false,
-            "suspended": false, "exitCode": 64, "startedAtUnixMs": 1,
-            "finishedAtUnixMs": 2, "durationMs": 1
-        });
-        let outcome: ProcessBatchItemOutcome = serde_json::from_value(older).unwrap();
-        assert_eq!(outcome.profile_refusal, None);
-        let encoded = serde_json::to_value(&outcome).unwrap();
-        assert!(encoded.get("profileRefusal").is_none(), "{encoded}");
-    }
-
     #[test]
     fn the_range_and_each_gate_hold_at_their_edges() {
         assert!(PeerProtocol::accept(MIN_SUPPORTED_EXECUTOR_PROTOCOL).is_some());
@@ -11501,9 +10875,8 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v189 executor sends, as v189's serializer writes
-    /// them (its wire shape is v184's recording with v189's number), read by
-    /// today's decoder. A field this build added to a frame
+    /// The frames a deployed v184 executor sends, as v184's own serializer
+    /// wrote them, read by today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
     #[test]
@@ -11513,32 +10886,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v189/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v184/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v189/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v184/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v189/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v184/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v189 Hello decodes as a Hello");
+            panic!("a v184 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v189"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v184"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v189 batch Result decodes as a completed outcome");
+            panic!("a v184 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -13141,15 +12514,6 @@ pub struct ExecutorCapabilities {
     /// defaulted, so not a wire boundary.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resident_output_end: bool,
-    /// Whether this executor holds a
-    /// [`ResidencyOperation::RefreshCheckout`] carrying
-    /// `hold_for_terminal_command` while a terminal in the cell runs a command,
-    /// answering [`ResidencyResult::CheckoutHeld`]. An executor built before it
-    /// omits the key and would move the tree under the command, so the runner
-    /// reads the absence fail-closed and sends it no base-advance refresh.
-    /// Additive and defaulted, so not a wire boundary.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub terminal_command_hold: bool,
     /// The bounds this executor's service manager enforces on it and on
     /// everything it runs, read from the kernel rather than from the unit
     /// file. `None` from an executor with no bound: one predating bounds,
@@ -13157,18 +12521,6 @@ pub struct ExecutorCapabilities {
     /// whose only bound is its admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_bounds: Option<ServiceBounds>,
-    /// Why this machine cannot apply a fence profile to a spawn
-    /// (`cairn_sandbox::fence_unavailable`): on Linux, a kernel without
-    /// Landlock at the write floor. Read once at attach, since a kernel's
-    /// Landlock support is fixed at boot. Placement offers such a machine no
-    /// work that spawns fenced ([`PlacementRejectionReason::FenceUnavailable`]);
-    /// work its fence dial leaves unfenced stays placeable.
-    ///
-    /// Absent when the machine can fence, and from an executor that predates
-    /// the field, which placement reads as able: such an executor still
-    /// refuses a fenced spawn at the spawn seam, fail-closed, as it always did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fence_unavailable: Option<String>,
 }
 
 /// What the executor's GitHub credential probe measured: whether git, run as
@@ -14317,18 +13669,6 @@ impl ProjectPlacementRequirements {
     }
 }
 
-/// Preparation sealed with a Workspace check, independent of evaluated code.
-/// This is runner-owned metadata, not an executor-local configuration path.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct WorkspaceCheckConfig {
-    pub project_id: String,
-    pub sha: String,
-    pub setup_commands: Vec<String>,
-    pub populate: cairn_cell::PopulateConfig,
-    pub requires: Vec<ProjectCapability>,
-    pub runner_inputs: String,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CellRequest {
@@ -14451,8 +13791,6 @@ pub struct CellRequest {
         skip_serializing_if = "ProjectPlacementRequirements::is_empty_boxed"
     )]
     pub project_requirements: Box<ProjectPlacementRequirements>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sealed_workspace_check: Option<WorkspaceCheckConfig>,
     /// Where this batch must run because its working tree already lives there.
     ///
     /// Not a selector and never settable by a requester: a job's execution home
@@ -14490,13 +13828,6 @@ pub struct CellRequest {
     /// reason as [`Self::scratch_sync`].
     #[serde(skip)]
     pub required_peer_features: Vec<PeerFeature>,
-    /// Whether this work spawns under a fence profile, stamped from the work
-    /// itself (a process batch's [`ProcessBatch::spawns_fenced`]). Placement
-    /// does not offer it to a machine that cannot fence
-    /// ([`ExecutorCapabilities::fence_unavailable`]). Runner-side only for the
-    /// same reason as [`Self::scratch_sync`].
-    #[serde(skip)]
-    pub fenced_spawn: bool,
 }
 
 /// What placement must know about a publication leg (cairn/7074): it is one,
@@ -14660,9 +13991,6 @@ impl HeadroomReservation {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct OfferSummary {
-    /// Immutable runner obligation identity, preserved across offer delivery retries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shared_memory_grant_id: Option<String>,
     /// Only the one machine selected by the runner may protect this entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headroom: Option<HeadroomAuthorization>,
@@ -14881,19 +14209,11 @@ pub struct Need {
     /// work in a cell it already has, which grows nothing predictable.
     pub disk_bytes: u64,
     pub compile: bool,
-    /// A command no class names ([`CellCommandClass::Other`]), so it is not
-    /// known to compile nothing: a script may run cargo. Beside compile
-    /// company it is held as a compile is on memory and by an alone hold
-    /// ([`fits`]). A residency acquisition is never unclassified: it runs no
-    /// command, only makes the environment ready, so an agent's shell is not
-    /// held behind a lane running alone (tenet 1323).
-    pub unclassified: bool,
     /// Someone is blocked on it (tenet 1323): it passes protected headroom
     /// holds and closures scoped to non-interactive work, and is checked
-    /// against the bare disk watermark. Unless it compiles, or is unclassified
-    /// on a machine with compile company, it is never held by memory; unless
-    /// it compiles it is never held by capacity. An interactive compile needs
-    /// the room any compile does ([`fits`]).
+    /// against the bare disk watermark. Unless it compiles, it is never held
+    /// by memory or capacity; an interactive compile needs the room any
+    /// compile does ([`fits`]).
     pub interactive: bool,
     /// What the work asks of the fresh-pipe floor.
     pub work: crate::pipe_health::PipeFloorWork,
@@ -14918,11 +14238,9 @@ impl Need {
     }
 
     /// The need of work with `reservation`, on a machine with `slots`.
-    #[allow(clippy::too_many_arguments)]
     pub fn of(
         reservation: &ResourceReservation,
         class: CellCommandClass,
-        kind: CellAdmissionKind,
         interactive: bool,
         work: crate::pipe_health::PipeFloorWork,
         needs_build_volume: bool,
@@ -14945,7 +14263,6 @@ impl Need {
                 reservation.disk_growth_bytes
             },
             compile,
-            unclassified: class == CellCommandClass::Other && kind == CellAdmissionKind::Command,
             interactive,
             work,
             needs_build_volume,
@@ -15272,17 +14589,7 @@ pub fn fits(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
     // interactive work keeps is precedence over protected headroom holds
     // (`passes_protected_hold`), the bare disk watermark, and freedom from
     // closures scoped to non-interactive work.
-    //
-    // Unclassified work is not known to compile nothing: a benchmark script
-    // that runs cargo reads as `other`. On a machine with no compile company
-    // it keeps the exemption, so a shell still runs however busy the machine
-    // is with other work. Beside a compile lane it is held as a compile is,
-    // on memory and by an alone hold, never by capacity: admitted on a
-    // 512 MiB guess beside a starting workspace lane, a script that compiled
-    // 17 GiB took the lane down with it (cairn/8490).
-    let compile_company = room.compiling > 0 || room.alone.is_some();
-    let memory_exempt = need.interactive && !need.compile;
-    if memory_exempt && !(need.unclassified && compile_company) {
+    if need.interactive && !need.compile {
         return Ok(());
     }
     let memory_short = |floor_bytes: u64, alone_beside: Option<AloneHold>| {
@@ -15295,7 +14602,7 @@ pub fn fits(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
             alone_beside,
         })
     };
-    if need.compile || need.unclassified {
+    if need.compile {
         if let Some(alone) = &room.alone {
             return Err(memory_short(
                 need.memory_bytes.saturating_add(alone.charge_bytes),
@@ -15308,9 +14615,6 @@ pub fn fits(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
         .is_some_and(|memory| memory.free_bytes() < need.memory_bytes)
     {
         return Err(memory_short(need.memory_bytes, None));
-    }
-    if memory_exempt {
-        return Ok(());
     }
     if room.capacity_short(need).any() {
         return Err(RoomShort::Capacity);
@@ -15641,7 +14945,6 @@ mod room_tests {
         Need::of(
             &reservation(memory_bytes),
             class,
-            crate::wire_vocabulary::CellAdmissionKind::Command,
             interactive,
             PipeFloorWork::Process,
             true,
@@ -15696,7 +14999,6 @@ mod room_tests {
         let need = Need::of(
             &measured,
             CellCommandClass::CargoTest,
-            crate::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             true,
@@ -15725,7 +15027,6 @@ mod room_tests {
         let at = Need::of(
             &boundary,
             CellCommandClass::CargoTest,
-            crate::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             true,
@@ -15737,7 +15038,6 @@ mod room_tests {
         let over = Need::of(
             &boundary,
             CellCommandClass::CargoTest,
-            crate::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             true,
@@ -15806,7 +15106,6 @@ mod room_tests {
         let gross = Need::of(
             &reservation,
             CellCommandClass::CargoTest,
-            crate::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             false,
@@ -15889,7 +15188,6 @@ mod room_tests {
         let compile = Need::of(
             &reservation,
             CellCommandClass::CargoTest,
-            crate::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             true,
@@ -15943,7 +15241,6 @@ mod room_tests {
         let compile = Need::of(
             &slot_sized,
             CellCommandClass::CargoTest,
-            crate::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             true,
@@ -16197,65 +15494,6 @@ mod room_tests {
         assert!(fits(&room, &need(30 * GIB, CellCommandClass::CargoTest, false)).is_err());
     }
 
-    /// bbs, 12-06 (cairn/8490): an agent's unclassified benchmark script was
-    /// admitted beside a starting workspace lane because interactive work
-    /// that compiles nothing is never held by memory, and the script compiled
-    /// 17 GiB. Unclassified work is not known to compile nothing: beside
-    /// compile company it is held on memory and by an alone hold, and never
-    /// by capacity; with no compile on the machine it runs however busy the
-    /// machine is. Classified work that compiles nothing keeps its exemption.
-    #[test]
-    fn unclassified_interactive_work_is_fitted_beside_a_compile() {
-        let script = need(2 * GIB, CellCommandClass::Other, true);
-        assert!(script.unclassified && !script.compile);
-        let full = |compiling: u32| {
-            let mut room = idle();
-            room.compiling = compiling;
-            room.cores.committed = 32;
-            room.memory = Some(MemoryRoom {
-                available_bytes: 40 * GIB,
-                owed_bytes: 39 * GIB,
-                total_bytes: 46 * GIB,
-            });
-            room
-        };
-        assert_eq!(fits(&full(0), &script), Ok(()), "no compile company");
-        assert!(matches!(
-            fits(&full(1), &script),
-            Err(RoomShort::Memory(HostPressureCondition::MemoryAvailable {
-                alone_beside: None,
-                ..
-            }))
-        ));
-        assert_eq!(
-            fits(&full(1), &need(2 * GIB, CellCommandClass::Vitest, true)),
-            Ok(()),
-            "classified work that compiles nothing keeps its exemption"
-        );
-
-        let mut roomy = full(1);
-        roomy.memory = Some(MemoryRoom {
-            available_bytes: 40 * GIB,
-            owed_bytes: 30 * GIB,
-            total_bytes: 46 * GIB,
-        });
-        assert_eq!(fits(&roomy, &script), Ok(()), "never held by capacity");
-        roomy.alone = Some(AloneRoom {
-            hold: AloneHold {
-                request_id: "lane".into(),
-                reason: AloneReason::CommandSetsJobs,
-            },
-            charge_bytes: 20 * GIB,
-        });
-        assert!(matches!(
-            fits(&roomy, &script),
-            Err(RoomShort::Memory(HostPressureCondition::MemoryAvailable {
-                alone_beside: Some(_),
-                ..
-            }))
-        ));
-    }
-
     /// An interactive compile passes a protected headroom hold (tenet 1323)
     /// and is judged in the room the hold gives back, which must still hold
     /// its memory.
@@ -16290,11 +15528,8 @@ mod room_tests {
         ));
     }
 
-    /// Classified work that compiles nothing runs beside an alone lane;
-    /// unclassified work is not known to compile nothing and waits for it
-    /// (cairn/8490).
     #[test]
-    fn a_lane_running_alone_holds_compiles_and_unclassified_work_only() {
+    fn a_lane_running_alone_holds_compiles_and_nothing_else() {
         let mut room = idle();
         room.alone = Some(AloneRoom {
             hold: AloneHold {
@@ -16311,39 +15546,9 @@ mod room_tests {
                 ..
             })) if floor_bytes == 30 * GIB
         ));
-        let mut vitest = need(10 * GIB, CellCommandClass::Vitest, false);
-        vitest.cores = 1;
-        assert_eq!(fits(&room, &vitest), Ok(()));
         let mut other = need(10 * GIB, CellCommandClass::Other, false);
         other.cores = 1;
-        assert!(matches!(
-            fits(&room, &other),
-            Err(RoomShort::Memory(HostPressureCondition::MemoryAvailable {
-                alone_beside: Some(_),
-                ..
-            }))
-        ));
-    }
-
-    /// Behind a lane that runs alone, the shortfall's inequality is printed
-    /// only when it holds; otherwise the hold is the whole reason.
-    #[test]
-    fn a_memory_short_behind_a_lone_lane_never_prints_a_false_inequality() {
-        let hold = AloneHold {
-            request_id: "r1".into(),
-            reason: AloneReason::CommandSetsJobs,
-        };
-        assert_eq!(
-            describe_memory_short(63 * GIB, Some(64 * GIB), 0, &[], 2 * GIB, Some(&hold)),
-            hold.describe()
-        );
-        assert_eq!(
-            describe_memory_short(10 * GIB, None, 4 * GIB, &[], 8 * GIB, Some(&hold)),
-            format!(
-                "memory short: {}; owed 4.0 GiB + 8.0 GiB for this request > available 10.0 GiB",
-                hold.describe()
-            )
-        );
+        assert_eq!(fits(&room, &other), Ok(()));
     }
 
     #[test]
@@ -16375,7 +15580,6 @@ mod room_tests {
         let hold = Need::of(
             &slot_sized,
             CellCommandClass::CargoTest,
-            crate::wire_vocabulary::CellAdmissionKind::Command,
             false,
             PipeFloorWork::Process,
             true,
@@ -17714,9 +16918,7 @@ impl OwingWork {
 ///
 /// A compile held behind a lane that runs alone says so first: `memory short:
 /// request r1 runs alone: ...; owed ...`, the request's figure then counting
-/// that lane's charge too. When the figures, that charge included, still fit
-/// what is available, the hold alone is the reason and only it is named: the
-/// inequality would be false.
+/// that lane's charge too.
 pub fn describe_memory_short(
     available_bytes: u64,
     total_bytes: Option<u64>,
@@ -17725,9 +16927,7 @@ pub fn describe_memory_short(
     floor_bytes: u64,
     alone_beside: Option<&AloneHold>,
 ) -> String {
-    let memory_short = owed_bytes.saturating_add(floor_bytes) > available_bytes;
     let mut out = match alone_beside {
-        Some(hold) if !memory_short => return hold.describe(),
         Some(hold) => format!(
             "memory short: {}; owed {} + {} for this request > available {}",
             hold.describe(),
@@ -18247,15 +17447,6 @@ pub enum CellUnavailableReason {
     BuildVolumeLost {
         path: String,
     },
-    /// A batch bound to a residency reached admission after that residency
-    /// stopped being active on this machine: released, replaced by a new
-    /// incarnation, or moved to a new cell epoch while the batch waited in the
-    /// queue. The executor answers this only from its residency checks before
-    /// a lease, so nothing of the batch ran. It is distinct from `Provisioning`
-    /// because of what it licenses: the runner acquires the holder's current
-    /// residency and presents the batch again under that fence, and a batch it
-    /// cannot present again is settled as never having run.
-    ResidencySuperseded,
 }
 
 impl Serialize for CellUnavailableReason {
@@ -18454,9 +17645,6 @@ pub enum ResidencyHolder {
     DevInstance { instance_id: String },
     ProjectTerminals { project_id: String },
     Workflow { run_id: String },
-    // A branch preview (`docs/previews.md`): its Vite and, for a branch that
-    // changes the backend, its own runner. Held on the colocated executor alone.
-    BranchPreview { preview_id: String },
 }
 
 impl ResidencyHolder {
@@ -18469,8 +17657,7 @@ impl ResidencyHolder {
             Self::Service { .. }
             | Self::Job { .. }
             | Self::DevInstance { .. }
-            | Self::ProjectTerminals { .. }
-            | Self::BranchPreview { .. } => true,
+            | Self::ProjectTerminals { .. } => true,
             Self::Workflow { .. } => false,
         }
     }
@@ -18484,7 +17671,6 @@ impl ResidencyHolder {
             Self::DevInstance { instance_id } => format!("devInstance:{instance_id}"),
             Self::ProjectTerminals { project_id } => format!("projectTerminals:{project_id}"),
             Self::Workflow { run_id } => format!("workflow:{run_id}"),
-            Self::BranchPreview { preview_id } => format!("branchPreview:{preview_id}"),
         }
     }
 
@@ -18508,9 +17694,6 @@ impl ResidencyHolder {
             },
             "workflow" => Self::Workflow {
                 run_id: id.to_string(),
-            },
-            "branchPreview" => Self::BranchPreview {
-                preview_id: id.to_string(),
             },
             _ => return None,
         })
@@ -18585,10 +17768,6 @@ pub struct ResidentProcessSpec {
     pub sandbox_mode: ProcessSandboxMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_policy: Option<ResidentSandboxPolicy>,
-    /// What a [`ProcessSandboxMode::Preview`] resident may touch. Required by
-    /// that mode and refused with any other.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preview: Option<PreviewSandbox>,
     /// Files supplied by the runner that are not part of the repository checkout.
     /// The executor validates and materializes these beneath its lease-owned scratch
     /// directory and exposes that root through `CAIRN_RUNTIME_ASSETS`.
@@ -18645,7 +17824,6 @@ impl ResidentProcessSpec {
             env,
             sandbox_mode,
             sandbox_policy,
-            preview,
             runtime_assets: _,
             runtime_packages: _,
             io,
@@ -18662,7 +17840,6 @@ impl ResidentProcessSpec {
             env: env.clone(),
             sandbox_mode: *sandbox_mode,
             sandbox_policy: sandbox_policy.clone(),
-            preview: preview.clone(),
             runtime_assets: Vec::new(),
             runtime_packages: Vec::new(),
             io: io.clone(),
@@ -18877,24 +18054,6 @@ pub enum ResidentProcessKind {
         /// package happens to live on disk.
         workflow: String,
     },
-    /// A process of a branch preview, named by the branch it shows.
-    BranchPreview {
-        branch: String,
-        role: PreviewProcessRole,
-    },
-}
-
-/// What a branch preview's resident process is.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum PreviewProcessRole {
-    /// The branch's Vite. An idle dev server holds no sustained CPU (under 1%
-    /// of a core, measured, `docs/measurements/preview-timings-2026-12.md`),
-    /// so it is the one resident whose declared zero concurrency units stand;
-    /// its memory is still charged.
-    Vite,
-    /// A preview runner: the shared one built from main, or a branch's own.
-    Runner,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -19104,26 +18263,9 @@ impl CellOccupancy {
                 .saturating_add(reservation.disk_growth_bytes);
             total.concurrency_units = total
                 .concurrency_units
-                .saturating_add(charged_concurrency_units(&process.kind, reservation));
+                .saturating_add(reservation.concurrency_units.max(1));
         }
         total
-    }
-}
-
-/// The concurrency units a live resident is charged: what it declared, but at
-/// least one, except a branch preview's Vite, whose declared zero stands. The
-/// exception is keyed on the process kind main's preview service assigns, so
-/// no other resident can declare its way to a free slot.
-pub fn charged_concurrency_units(
-    kind: &ResidentProcessKind,
-    reservation: &ResourceReservation,
-) -> u32 {
-    match kind {
-        ResidentProcessKind::BranchPreview {
-            role: PreviewProcessRole::Vite,
-            ..
-        } => reservation.concurrency_units,
-        _ => reservation.concurrency_units.max(1),
     }
 }
 
@@ -19191,9 +18333,6 @@ pub struct ResidencyEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CellResidency {
-    /// Exact admission grants carried by this physical footprint until its retirement.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub shared_memory_acquisitions: Vec<SharedMemoryAcquisition>,
     pub holder: ResidencyHolder,
     pub repository: RepositoryLocator,
     /// Attribution for infrastructure views. Descriptive only, never identity:
@@ -19217,12 +18356,6 @@ pub struct CellResidency {
     pub state_revision: u64,
     #[serde(default)]
     pub events: Vec<ResidencyEvent>,
-    /// Why the executor retired this residency, when it did: the diagnostic of
-    /// the operation that found the cell unfit to keep serving it. Written once,
-    /// as the residency becomes a husk, so a process that ended with it can be
-    /// reported with its cause rather than only as an environment that is gone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retirement: Option<String>,
 }
 
 impl CellResidency {
@@ -19951,12 +19084,6 @@ pub struct FleetSnapshot {
     /// and from `recentCompletions` did not survive the process that ran it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_attempts: Vec<GrantedAttempt>,
-    /// Each granted attempt whose `Result` this executor holds durably until
-    /// the runner's `ResultAck`. Each stays in `granted_attempts` too, so the
-    /// settlement account is unchanged. A restart of this executor replays
-    /// such a result rather than losing it, so it is not work a restart ends.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unacknowledged_results: Vec<GrantedAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_occupancy: Option<ResidentOccupancyEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -21741,133 +20868,9 @@ impl MachineTelemetry {
 /// What this is *not* is machine capacity: the numbers placement reads live on
 /// [`MachineTelemetry`], timestamped, where a missing one is a named gap rather
 /// than a null.
-/// Corroborating host-memory identity, never authentication.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct HostMemoryDomain {
-    pub version: u32,
-    pub host_id_hash: String,
-    pub boot_id: String,
-    pub kind: String,
-    pub incarnation: String,
-}
-
-/// Sampled private-anonymous estimate, not a temporal ownership lower bound.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedMemoryObservation {
-    /// Separate from host domain identity; distinct accounts establish disjoint attribution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_uid: Option<u32>,
-    pub sequence: u64,
-    pub start_boot_ms: u64,
-    pub end_boot_ms: u64,
-    pub domain: HostMemoryDomain,
-    pub total_bytes: u64,
-    pub used_bytes: u64,
-    /// Includes the daemon once.
-    pub attributed_bytes: u64,
-    pub daemon_bytes: u64,
-    pub complete: bool,
-    pub basis: String,
-    pub gap: Option<String>,
-    /// The collector's observations published immediately before this one,
-    /// oldest first: at most [`SHARED_MEMORY_REPLAY_DEPTH`]` - 1`, none with a
-    /// `preceding` of its own. A carrier forwards whichever observation is
-    /// newest when it ticks, on a clock of its own whose phase drifts against
-    /// the collector's, so a tick that slips past a publication would
-    /// otherwise lose that observation, and with it the runner's continuous
-    /// hour. Additive: an older executor sends none and an older runner
-    /// ignores it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub preceding: Vec<SharedMemoryObservation>,
-}
-
-/// How many of its newest observations a shared-memory collector publishes
-/// together: the newest and the two before it. A carrier loses nothing so long
-/// as it reads again within three collection periods, which a five-second
-/// carrier keeps through multi-second scheduling stalls.
-pub const SHARED_MEMORY_REPLAY_DEPTH: usize = 3;
-
-impl SharedMemoryObservation {
-    /// This observation's replay followed by itself, oldest first: the order
-    /// the runner ingests them in. A replay that is over-long, nested, not
-    /// strictly ascending, or not from this observation's collector and
-    /// account is ignored whole, which leaves exactly what a legacy executor
-    /// sends: the newest observation alone.
-    pub fn in_order(&self) -> impl Iterator<Item = &SharedMemoryObservation> {
-        let chain = || self.preceding.iter().chain(std::iter::once(self));
-        let replayable = self.preceding.len() < SHARED_MEMORY_REPLAY_DEPTH
-            && chain()
-                .zip(chain().skip(1))
-                .all(|(a, b)| a.sequence < b.sequence && a.end_boot_ms < b.end_boot_ms)
-            && self.preceding.iter().all(|earlier| {
-                earlier.preceding.is_empty()
-                    && earlier.domain == self.domain
-                    && earlier.account_uid == self.account_uid
-                    && earlier.basis == self.basis
-                    && earlier.daemon_bytes <= earlier.attributed_bytes
-            });
-        let replay = if replayable {
-            self.preceding.as_slice()
-        } else {
-            &[]
-        };
-        replay.iter().chain(std::iter::once(self))
-    }
-}
-
-/// The collector's side of the replay: its newest
-/// [`SHARED_MEMORY_REPLAY_DEPTH`] observations.
-#[derive(Debug, Default)]
-pub struct SharedMemoryCensusLog {
-    recent: std::collections::VecDeque<SharedMemoryObservation>,
-}
-
-impl SharedMemoryCensusLog {
-    pub const fn new() -> Self {
-        Self {
-            recent: std::collections::VecDeque::new(),
-        }
-    }
-
-    pub fn publish(&mut self, mut observation: SharedMemoryObservation) {
-        observation.preceding.clear();
-        self.recent.push_back(observation);
-        while self.recent.len() > SHARED_MEMORY_REPLAY_DEPTH {
-            self.recent.pop_front();
-        }
-    }
-
-    /// The newest observation, carrying the ones published before it.
-    pub fn latest(&self) -> Option<SharedMemoryObservation> {
-        let mut recent: Vec<_> = self.recent.iter().cloned().collect();
-        let mut newest = recent.pop()?;
-        newest.preceding = recent;
-        Some(newest)
-    }
-}
-
-/// Runner-owned projection; raw executor facts remain unchanged.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedHostMemory {
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub member_names: std::collections::BTreeMap<String, String>,
-    pub group_id: String,
-    pub member_executor_ids: Vec<String>,
-    pub effective_standing_bytes: Option<u64>,
-    pub coverage_ms: u64,
-    pub newest_sample_age_ms: Option<u64>,
-    pub basis: String,
-    pub fallback_reason: Option<String>,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HostHealth {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shared_memory: Option<SharedMemoryObservation>,
     pub pressure: Option<HostPressureEvidence>,
     /// The host-stall brake's CPU utilisation arm ([`CpuArm::Utilization`]),
     /// under the name it carried while it was the whole CPU instrument. The
@@ -22297,8 +21300,6 @@ impl InterconnectKind {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineSample {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shared_memory: Option<SharedMemoryObservation>,
     #[serde(default)]
     pub outside_cpu: Measurement<OutsideCpu>,
     pub cpu: Measurement<CpuPressure>,
@@ -22350,7 +21351,6 @@ impl MachineSample {
     /// The readings `report` carries that a sample carries too.
     pub fn of_report(report: &ExecutorSubstrateReport) -> Self {
         Self {
-            shared_memory: report.host.shared_memory.clone(),
             outside_cpu: report.machine.outside_cpu.clone(),
             cpu: report.machine.cpu.clone(),
             memory: report.machine.memory.clone(),
@@ -22600,20 +21600,7 @@ impl ExecutorSubstrateReport {
         }
         let machine = &mut self.machine;
         let host = &mut self.host;
-        let mut adopted = false;
-        if let Some(candidate) = &sample.shared_memory {
-            let take = host.shared_memory.as_ref().is_none_or(|current| {
-                candidate.domain.boot_id == current.domain.boot_id
-                    && candidate.end_boot_ms > current.end_boot_ms
-                    && (candidate.domain.incarnation != current.domain.incarnation
-                        || candidate.sequence > current.sequence)
-            });
-            if take {
-                host.shared_memory = Some(candidate.clone());
-                adopted = true;
-            }
-        }
-        adopted |= newer(&mut machine.cpu, &sample.cpu);
+        let mut adopted = newer(&mut machine.cpu, &sample.cpu);
         adopted |= newer(&mut machine.outside_cpu, &sample.outside_cpu);
         adopted |= newer(&mut machine.memory, &sample.memory);
         adopted |= newer(&mut machine.volume, &sample.volume);
@@ -23515,8 +22502,7 @@ pub enum StorageReclaimRung {
     /// running. Runs on every sweep, pressured or not: nothing will read or
     /// finish them.
     CatalogStaging,
-    /// Cairn-managed caches outside the executor home, and the executor's
-    /// tool cache under its build root.
+    /// Cairn-managed caches outside the executor home.
     ManagedCaches,
     /// Build output inside quarantines still in their forensic window.
     QuarantineTargets,
@@ -24409,10 +23395,6 @@ pub enum SelfUpdatePhase {
         /// The machine updating now, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         updating: Option<String>,
-        /// The machine holding the drain slot, when this one has work in
-        /// flight and so can only begin its update through that slot.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        draining: Option<String>,
     },
     /// Emptying for its update. The runner refuses new work until it is empty
     /// and directs the update, or releases the busy drain to await settlement.
@@ -24553,9 +23535,6 @@ pub struct DrainHold {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutorSubstrateReport {
-    /// Complete coherent commitment inventory; absent legacy evidence holds shared admission.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shared_memory_commitments: Option<SharedMemoryCommitments>,
     /// Explicit, bounded development comparison; never admission or accounting evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_diagnostic: Option<MemoryDiagnosticEvidence>,
@@ -25355,8 +24334,6 @@ impl ReachHistory {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutorInspection {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shared_host_memory: Option<SharedHostMemory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reach_history: Option<ReachHistory>,
     #[serde(default)]
@@ -26348,63 +25325,6 @@ pub struct ReservationRationale {
     /// memory number ([`SlotPrice`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_price: Option<SlotPrice>,
-    /// Present when the memory number is the single process this work's
-    /// class is known to hold, charged because nothing of the work itself
-    /// was measured anywhere ([`ClassPriorCharge`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub class_prior: Option<ClassPriorCharge>,
-}
-
-/// Work nothing has measured, charged the single process its class prior
-/// holds ([`ProcessDemandBasis::ClassPrior`]) rather than its cold-start
-/// floor (cairn/8490).
-///
-/// Placement judges such work's fit on that process; charging it the 2 GiB
-/// floor instead admitted an agent's first `cargo test` beside a full
-/// workspace lane on a machine with room for one of them. A class prior is
-/// still a prior, not a measurement: it is charged up to this machine's
-/// single-request share and no further, so it defers a small machine and
-/// never refuses one, and the first run measures the work itself, after which
-/// its own number replaces this.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClassPriorCharge {
-    /// The prior's single process with measured headroom.
-    pub process_bytes: u64,
-    /// What was charged: `process_bytes`, or this machine's single-request
-    /// share where that is less.
-    pub charged_bytes: u64,
-    /// The suite whose peak stood in (`class:cargoTest`, or the project suite
-    /// whose rustc was largest).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suite: Option<String>,
-    /// The machine context that measured it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub measured_on: Option<String>,
-}
-
-impl ClassPriorCharge {
-    /// `memory charged 29.5 GiB of a 39.2 GiB class prior (suite
-    /// class:cargoTest's rustc, measured on fedora), held to this machine's
-    /// single-request share`.
-    pub fn describe(&self) -> String {
-        let source = match (&self.suite, &self.measured_on) {
-            (Some(suite), Some(on)) => format!(" (suite {suite}'s peak, measured on {on})"),
-            (Some(suite), None) => format!(" (suite {suite}'s peak)"),
-            (None, Some(on)) => format!(" (measured on {on})"),
-            (None, None) => String::new(),
-        };
-        let held = if self.charged_bytes < self.process_bytes {
-            ", held to this machine's single-request share"
-        } else {
-            ""
-        };
-        format!(
-            "memory charged {} of a {} class prior{source}{held}; nothing of this work was measured",
-            describe_gib(self.charged_bytes),
-            describe_gib(self.process_bytes),
-        )
-    }
 }
 
 /// A failed runner-side evidence query. This is diagnostic provenance, not
@@ -28524,15 +27444,6 @@ pub enum PlacementRejectionReason {
         ahead_request_id: String,
         ahead_waiting_since_unix_ms: u64,
     },
-    /// Capable and eligible, and the work waits on this machine's room: what
-    /// it announced fits nothing this work needs, it is holding room for it,
-    /// it has announced none yet, or an offer is out or about to be made.
-    /// `account` is the runner's own account of that wait, the clause the
-    /// why-queued account gives this machine, so the decision record and the
-    /// refusal say what the live account said. A machine a request waits on
-    /// is never missing from its decision for want of a reason to name.
-    /// Runner-only placement evidence, never sent to an executor.
-    WaitingForRoom { account: String },
     /// The project's setup commands, which every cell for the project runs
     /// before its first command, invoke a toolchain this machine does not
     /// advertise. A fact about the machine and the project, not the batch: a
@@ -28571,12 +27482,6 @@ pub enum PlacementRejectionReason {
         script: String,
         detail: String,
     },
-    /// This work spawns under a fence profile and the machine reported that
-    /// it cannot apply one ([`ExecutorCapabilities::fence_unavailable`]),
-    /// with its reason. A fact about the machine's kernel, so it binds a pin
-    /// and an explicit name too: offered, the work would only fail at spawn.
-    /// Only a re-attach that changes the report lifts it.
-    FenceUnavailable { reason: String },
 }
 
 /// How long ago an instant was, coarse enough to read at a glance.
@@ -28815,7 +27720,6 @@ impl PlacementRejectionReason {
                 "in line: behind main's cadence lane for {check} on {platform} (request {ahead_request_id}, waiting since {}); the default branch's tip has no complete {check} row, so this machine's next freed room goes to it first",
                 describe_age(*ahead_waiting_since_unix_ms)
             ),
-            Self::WaitingForRoom { account } => format!("waiting for its room: {account}"),
             Self::GithubCredentialMissing { reason, .. } => format!(
                 "has no GitHub credential and this project fetches a private repository ({reason})"
             ),
@@ -28854,9 +27758,6 @@ impl PlacementRejectionReason {
             } => format!(
                 "Rust work for {project_id} (a rust selector or setup, a cargo build, test or lint, or an agent's execution environment, whose shells build it) needs the build prerequisites in {script}; this machine reads MISSING as of its last attach: {}",
                 detail.trim()
-            ),
-            Self::FenceUnavailable { reason } => format!(
-                "can't run fenced batches: {reason}; it takes only work its fence dial leaves unfenced"
             ),
         }
     }
@@ -29293,10 +28194,8 @@ pub enum MaterializationReadFailureKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "operation", rename_all = "camelCase")]
 pub enum ResidencyOperation {
-    /// Boxed, like `StartProcess`'s spec, only to keep the operation small;
-    /// it serializes as the request.
     Acquire {
-        request: Box<ResidencyAcquireRequest>,
+        request: ResidencyAcquireRequest,
     },
     Reclaim {
         fence: ResidencyFence,
@@ -29311,8 +28210,7 @@ pub enum ResidencyOperation {
         fence: ResidencyFence,
         process_key: String,
         kind: ResidentProcessKind,
-        /// Boxed only to keep the operation small; it serializes as the spec.
-        process: Box<ResidentProcessSpec>,
+        process: ResidentProcessSpec,
         /// What this process costs while live, when the starting surface can
         /// declare it honestly. Terminals and REPLs pass none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -29343,13 +28241,6 @@ pub enum ResidencyOperation {
         /// their checkout is a projection, not an authoring surface.
         #[serde(default)]
         require_clean: bool,
-        /// Move nothing, answering [`ResidencyResult::CheckoutHeld`], while a
-        /// live terminal in the cell is running a command or whether one is
-        /// cannot be read. A refresh that would not move the checkout succeeds
-        /// either way. Sent only to an executor advertising
-        /// [`ExecutorCapabilities::terminal_command_hold`].
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        hold_for_terminal_command: bool,
     },
     MaterializeConflict {
         fence: ResidencyFence,
@@ -29520,28 +28411,6 @@ pub enum ResidencyResult {
         )]
         cell_outcome: Option<Box<CellOutcome>>,
     },
-    /// A [`ResidencyOperation::RefreshCheckout`] carrying
-    /// `hold_for_terminal_command` that moved nothing, because a terminal in
-    /// the cell is running a command (or whether one is could not be read).
-    /// Not a failure: the refresh is owed, and is asked again once the command
-    /// ends.
-    CheckoutHeld {
-        #[serde(rename = "slot")]
-        cell: PersistentCellState,
-        /// The commit the checkout stays at.
-        checkout: String,
-        /// Each terminal holding it, and why.
-        held_by: Vec<TerminalCommandHold>,
-    },
-}
-
-/// One terminal that holds its cell's checkout where it is, with the reason in
-/// words: it is running a command, or whether it is could not be read.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct TerminalCommandHold {
-    pub slug: String,
-    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -29625,36 +28494,19 @@ pub struct ProcessBatch {
     /// check lane, which must never see a node's untracked data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_scratch: Option<NodeScratchGrant>,
-    /// What a [`ProcessSandboxMode::Preview`] batch may touch. Required by
-    /// that mode and refused with any other.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preview: Option<PreviewSandbox>,
-}
-
-/// The directories and loopback ports one branch-preview process may touch
-/// (see `docs/previews.md`). The executor checks every directory lies beneath
-/// its own build root before it builds the policy from them, so a runner can
-/// name a preview's directories but never open anything else.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PreviewSandbox {
-    /// The preview's own directories, the only places it writes. The first is
-    /// the process's working root.
-    pub writable: Vec<String>,
-    /// Directories under the build root it reads and never writes: the shared
-    /// main-built runner binary, a seed it clones from.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub readable: Vec<String>,
-    /// The loopback ports it serves on and dials.
-    pub ports: Vec<u16>,
 }
 
 impl ProcessBatch {
     /// What this batch needs of its executor beyond the oldest protocol a
     /// runner accepts: read from what the batch carries, so the gate and the
-    /// serializer that set it cannot drift.
+    /// serializer that set it cannot drift. An item with its own
+    /// `sandbox_mode` needs [`PeerFeature::ItemSandboxMode`]: an older executor
+    /// would drop it and run that item under the batch's fence.
     pub fn required_peer_features(&self) -> Vec<PeerFeature> {
         let mut features = Vec::new();
+        if self.items.iter().any(|item| item.sandbox_mode.is_some()) {
+            features.push(PeerFeature::ItemSandboxMode);
+        }
         if self
             .items
             .iter()
@@ -29662,40 +28514,7 @@ impl ProcessBatch {
         {
             features.push(PeerFeature::OperatorLoginShell);
         }
-        if self.sandbox_mode == ProcessSandboxMode::OperatorUnsandboxed
-            || self
-                .items
-                .iter()
-                .any(|item| item.sandbox_mode == Some(ProcessSandboxMode::OperatorUnsandboxed))
-        {
-            features.push(PeerFeature::OperatorUnsandboxed);
-        }
-        if self.sandbox_mode == ProcessSandboxMode::Preview {
-            features.push(PeerFeature::PreviewSandbox);
-        }
-        if self
-            .execution_residency
-            .as_ref()
-            .is_some_and(|fence| matches!(fence.holder, ResidencyHolder::BranchPreview { .. }))
-        {
-            features.push(PeerFeature::BranchPreviewResidency);
-        }
         features
-    }
-
-    /// Whether any item of this batch spawns under a fence profile, read from
-    /// the mode each item actually runs in (its own, else the batch's).
-    /// Placement offers such a batch only to a machine that can fence
-    /// ([`ExecutorCapabilities::fence_unavailable`]).
-    pub fn spawns_fenced(&self) -> bool {
-        if self.items.is_empty() {
-            return self.sandbox_mode.applies_fence();
-        }
-        self.items.iter().any(|item| {
-            item.sandbox_mode
-                .unwrap_or(self.sandbox_mode)
-                .applies_fence()
-        })
     }
 }
 
@@ -30187,35 +29006,18 @@ impl ProcessBatchItem {
     /// its work may run under and its directory exists only for it, so neither
     /// may an item of a page-call batch name another mode nor may an item of any
     /// other batch name the page-call one.
-    ///
-    /// An operator act run with no sandbox is the other: its batch is the
-    /// operator's acceptance of that one item, so no item names a mode of its
-    /// own there, and no other batch's item may name it.
     pub fn effective_sandbox_mode(
         &self,
         batch: ProcessSandboxMode,
     ) -> Result<ProcessSandboxMode, String> {
-        let unsandboxed = ProcessSandboxMode::OperatorUnsandboxed;
         match self.sandbox_mode {
             None => Ok(batch),
-            Some(own) if own == unsandboxed || batch == unsandboxed => Err(format!(
-                "item {} names sandbox mode {own:?} inside a {batch:?} batch, and only a batch may run an accepted operator act with no sandbox",
-                self.header
-            )),
             Some(own) if own == batch => Ok(own),
             Some(own)
                 if own == ProcessSandboxMode::PageCall || batch == ProcessSandboxMode::PageCall =>
             {
                 Err(format!(
                     "item {} names sandbox mode {own:?} inside a {batch:?} batch, and page-call work takes no mode but the batch's",
-                    self.header
-                ))
-            }
-            Some(own)
-                if own == ProcessSandboxMode::Preview || batch == ProcessSandboxMode::Preview =>
-            {
-                Err(format!(
-                    "item {} names sandbox mode {own:?} inside a {batch:?} batch, and preview work takes no mode but the batch's",
                     self.header
                 ))
             }
@@ -30544,11 +29346,6 @@ pub struct ProcessBatchItemOutcome {
     pub disk_delta_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandbox_denials: Vec<SandboxDenialEvidence>,
-    /// The refusal this item's output shows its Seatbelt profile made: a tool
-    /// that will not run inside any profile. `None` whenever the spawn
-    /// attached no profile, and from an executor older than version 191.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_refusal: Option<ProfileRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracked_modifications: Option<TrackedModificationEvidence>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -30665,21 +29462,6 @@ impl std::fmt::Debug for DeploymentApiKey {
     }
 }
 
-/// What tells that the server answering a deployment's health check is the
-/// deployment's own, with its model in, and not another server on its port (a
-/// stale process, or another deployment given the same port) nor its own
-/// server after its model failed to load: `url`, the server's model listing
-/// asked with the deployment's key, lists `model`, the deployment's served
-/// name, and does not report it unloaded. A listing is OpenAI's `data` or
-/// oMLX's status `models`, each entry named by its `id`; an entry's `loaded`,
-/// when present, must be true. Health answers only when both do.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct DeploymentServes {
-    pub url: String,
-    pub model: String,
-}
-
 /// What the runner asks a deployment's head to do. Only the head acts; a
 /// multi-machine profile's own scripts drive the other machines. Each
 /// operation carries the deployment's `api_key` when it has one: every
@@ -30705,15 +29487,6 @@ pub enum DeploymentOperation {
         cleanup: Option<DeploymentScript>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_key: Option<DeploymentApiKey>,
-        /// LAN peers granted to serve some of the start's pinned files, which
-        /// its fetch tries, in order, before Hugging Face. Empty for a start
-        /// with no peer holding anything it lacks.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        peer_sources: Vec<PeerBlobSource>,
-        /// What makes health this deployment's own; `None`, the health URL
-        /// answering 2xx is enough.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        serves: Option<DeploymentServes>,
     },
     /// Run `script`, bounded by `timeout_secs`, then wait up to
     /// `stopped_health_wait_secs` for `health_url` to stop answering. A start
@@ -30725,16 +29498,12 @@ pub enum DeploymentOperation {
         stopped_health_wait_secs: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_key: Option<DeploymentApiKey>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        serves: Option<DeploymentServes>,
     },
     /// One request to `health_url`, answered healthy or stopped.
     Probe {
         health_url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_key: Option<DeploymentApiKey>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        serves: Option<DeploymentServes>,
     },
 }
 
@@ -30773,12 +29542,6 @@ pub enum DeploymentPhaseReport {
     Stopped,
     Failed {
         reason: String,
-        /// It failed for a reason outside the profile (a pinned file's
-        /// download broke in transfer), so the same profile may run again.
-        /// False, and absent from the frame, for a failure the profile
-        /// caused or an executor that predates the flag.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        infrastructure: bool,
     },
 }
 
@@ -30827,10 +29590,8 @@ pub struct StepTiming {
     pub cached: bool,
 }
 
-/// The pinned files of a finished start. `by_source` splits the fetched files
-/// by where they came from; empty from an executor that predates peer
-/// transfer, whose fetches all came from Hugging Face.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+/// The pinned files of a finished start.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct WeightTotals {
     pub transferred: u64,
@@ -30839,224 +29600,6 @@ pub struct WeightTotals {
     pub total: Option<u64>,
     pub files_fetched: u32,
     pub files_cached: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub by_source: Vec<WeightSourceTotals>,
-    /// Files found elsewhere on the machine by content and placed without a
-    /// transfer, by the directory they came from. They count in neither
-    /// `transferred` nor `cached`. Empty from an executor that predates local
-    /// reuse.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reused: Vec<WeightReuseTotals>,
-}
-
-/// The files one local directory supplied to a finished start. `ms` is the
-/// wall-clock union of their verification and placement.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct WeightReuseTotals {
-    pub dir: String,
-    pub files: u32,
-    pub bytes: u64,
-    pub ms: u64,
-}
-
-/// Where a fetched pinned file's bytes came from.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-#[non_exhaustive]
-pub enum WeightFetchSource {
-    /// A LAN peer, by its public machine name.
-    Peer {
-        holder: String,
-    },
-    HuggingFace,
-}
-
-impl WeightFetchSource {
-    /// The `source` a start event names: `peer:<holder>` or `hf`. Anything
-    /// else is not a source this build knows.
-    pub fn parse(label: &str) -> Option<Self> {
-        match label {
-            "hf" => Some(Self::HuggingFace),
-            _ => label
-                .strip_prefix("peer:")
-                .filter(|holder| !holder.is_empty())
-                .map(|holder| Self::Peer {
-                    holder: holder.to_string(),
-                }),
-        }
-    }
-}
-
-/// The files one source supplied to a finished start. `ms` is the wall-clock
-/// union of that source's fetches, as [`StartTiming::download_ms`] is of all.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct WeightSourceTotals {
-    pub source: WeightFetchSource,
-    pub files: u32,
-    pub bytes: u64,
-    pub ms: u64,
-}
-
-/// One file an executor holds in its Hugging Face cache, as the cache's own
-/// layout names it: `hub/models--<repo>/snapshots/<revision>/<path>`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "camelCase")]
-pub struct HeldWeight {
-    pub repo: String,
-    /// The snapshot directory's name, a commit.
-    pub revision: String,
-    pub path: String,
-    pub size: u64,
-}
-
-/// A named ref of a cached repository (`refs/<name>`, e.g. `main`) and the
-/// snapshot it resolves to, so a profile pinned to the ref matches files held
-/// under the commit.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "camelCase")]
-pub struct HeldWeightRef {
-    pub repo: String,
-    pub name: String,
-    pub revision: String,
-}
-
-/// One model file a machine holds outside its own Hugging Face snapshots: in
-/// another revision's blobs, an oMLX or LM Studio model directory, or an
-/// extra weight root. A hint for choosing a build; a start reuses it only
-/// once its pin verifies.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalWeight {
-    /// Where it is on the machine, absolute.
-    pub path: String,
-    pub size: u64,
-    /// Its path within its model directory or snapshot, which a build's file
-    /// list names.
-    pub name: String,
-    /// The commit its download recorded: the snapshot it sits in, or the
-    /// Hugging Face metadata a `local_dir` download leaves beside it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<String>,
-    /// The sha256 Cairn verified for this exact size and modification time,
-    /// else the one its download metadata or blob name claims.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
-}
-
-/// One directory a machine looks in for model files, and what came of it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct WeightRootReport {
-    pub path: String,
-    pub kind: WeightRootKind,
-    /// Why the executor's account could not read it; `None` when it could,
-    /// or when it does not exist and was not configured.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unreadable: Option<String>,
-    pub files: u32,
-}
-
-/// Where a weight root came from.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum WeightRootKind {
-    /// The executor account's own `$HF_HOME/hub`.
-    HfCache,
-    /// A model directory oMLX's settings name, or its default.
-    Omlx,
-    /// LM Studio's model directory.
-    LmStudio,
-    /// One the operator configured on the machine's record.
-    Configured,
-}
-
-/// Which directory a granted blob is read from. Only the Hugging Face hub
-/// today; a grant never names a path outside its root.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "camelCase")]
-pub enum BlobRoot {
-    /// `$HF_HOME/hub`, never `$HF_HOME` itself, which holds the machine's
-    /// Hugging Face credentials.
-    WeightCache,
-}
-
-/// The bearer that authorizes one blob read. Secret: never logged, never
-/// rendered into a script.
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(transparent)]
-pub struct BlobToken(String);
-
-impl BlobToken {
-    pub fn new(token: String) -> Self {
-        Self(token)
-    }
-
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for BlobToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("BlobToken(<redacted>)")
-    }
-}
-
-/// The runner's leave for one requester to read one blob from one holder,
-/// until `expires_at_unix_ms` or until revoked. Addressed by content: the
-/// holder serves `sha256` from `rel_path` under `root`, at most `size` bytes,
-/// and only to a request bearing `token`. `requester` is the requesting
-/// machine's public name, for attribution; the token alone is the proof.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct BlobGrant {
-    pub grant_id: String,
-    pub sha256: String,
-    pub token: BlobToken,
-    pub requester: String,
-    pub root: BlobRoot,
-    pub rel_path: String,
-    pub size: u64,
-    pub expires_at_unix_ms: u64,
-}
-
-/// Where a holder serves its granted blobs: `host:port` endpoints on its LAN
-/// interfaces, and the base64 SHA-256 of its certificate's public key, as
-/// `curl --pinnedpubkey sha256//` takes it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct BlobServing {
-    pub endpoints: Vec<String>,
-    pub spki_sha256: String,
-}
-
-/// One granted peer source of one pinned file, as a start's target receives
-/// it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PeerBlobSource {
-    pub sha256: String,
-    /// The holder's public machine name.
-    pub holder: String,
-    pub endpoints: Vec<String>,
-    pub spki_sha256: String,
-    pub token: BlobToken,
-}
-
-/// Why a start's target did not take a file from a peer it was given.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "camelCase")]
-pub enum PeerSourceFailure {
-    /// No endpoint of the holder answered.
-    Unreachable,
-    /// The transfer failed or stalled.
-    Transfer,
-    /// The holder was serving as many transfers as it allows.
-    Busy,
-    /// The bytes it served did not match the file's pinned sha256.
-    Checksum,
 }
 
 /// How a start that ran spent its time, from the head receiving the command
@@ -31344,10 +29887,6 @@ pub enum ExecutorMessage {
     /// reap window is derivable from [`EXECUTOR_HEARTBEAT_INTERVAL_MS`] rather
     /// than from a second clock. An empty set is a legitimate report.
     WaitingRequests {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        shared_memory_ack: Option<SharedMemorySettlementAck>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        shared_memory_tracking: Option<bool>,
         request_ids: Vec<String>,
     },
     AdvertisementUpdated {
@@ -31584,54 +30123,6 @@ pub enum ExecutorMessage {
         command_id: String,
         deployment: String,
         phase: DeploymentPhaseReport,
-    },
-    /// Executor → runner. Every pinned-weight file this machine's Hugging Face
-    /// cache holds, whole, replacing what it reported before. Sent after
-    /// Ready, after each start ends, and on a slow timer.
-    WeightHoldings {
-        files: Vec<HeldWeight>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        refs: Vec<HeldWeightRef>,
-        /// Model files found outside the cache's own snapshots.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        local: Vec<LocalWeight>,
-        /// Every root looked in, readable or not.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        roots: Vec<WeightRootReport>,
-    },
-    /// Runner → executor. The extra read-only directories, absolute, this
-    /// machine looks in for model files besides its own caches, replacing
-    /// those it was told before. Sent at attach and whenever they change.
-    WeightRoots {
-        roots: Vec<String>,
-    },
-    /// Runner → executor. Serve these blobs to the requesters they name.
-    /// Answered by [`Self::BlobGrantsAck`] with the same `correlation_id`.
-    BlobGrants {
-        correlation_id: String,
-        grants: Vec<BlobGrant>,
-    },
-    /// Executor → runner. The grants this machine accepted, and where it
-    /// serves them; `serving` is `None`, with nothing accepted, when it could
-    /// not serve at all.
-    BlobGrantsAck {
-        correlation_id: String,
-        accepted: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        serving: Option<BlobServing>,
-    },
-    /// Runner → executor. Stop honouring these grants.
-    RevokeBlobGrants {
-        grant_ids: Vec<String>,
-    },
-    /// Executor → runner. A start this machine heads could not use `holder`
-    /// for `file` (`repo@revision/path`), or for any file when `file` is
-    /// `None`.
-    PeerSourceFailed {
-        holder: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        file: Option<String>,
-        reason: PeerSourceFailure,
     },
     ResidencyRequest {
         correlation_id: String,
@@ -32867,7 +31358,6 @@ mod tests {
             ExecutorMessage::Offer {
                 entry_id: "entry".into(),
                 summary: OfferSummary {
-                    shared_memory_grant_id: None,
                     headroom: None,
                     request_id: request.request_id.clone(),
                     attempt_id: request.attempt_id.clone(),
@@ -32946,17 +31436,6 @@ mod tests {
                         timeout_secs: 600,
                     }),
                     api_key: None,
-                    peer_sources: vec![PeerBlobSource {
-                        sha256: "ab".repeat(32),
-                        holder: "local".into(),
-                        endpoints: vec!["192.168.1.20:3851".into()],
-                        spki_sha256: "q83vEjRWeJA=".into(),
-                        token: BlobToken::new("secret".into()),
-                    }],
-                    serves: Some(DeploymentServes {
-                        url: "http://10.20.20.40:8888/v1/models".into(),
-                        model: "deepseek-v4-flash".into(),
-                    }),
                 },
             },
             ExecutorMessage::DeploymentCommand {
@@ -32968,7 +31447,6 @@ mod tests {
                     timeout_secs: 600,
                     stopped_health_wait_secs: 120,
                     api_key: None,
-                    serves: None,
                 },
             },
             ExecutorMessage::DeploymentCommand {
@@ -32977,7 +31455,6 @@ mod tests {
                 operation: DeploymentOperation::Probe {
                     health_url: "http://10.20.20.40:8888/v1/models".into(),
                     api_key: None,
-                    serves: None,
                 },
             },
             ExecutorMessage::DeploymentReport {
@@ -33037,28 +31514,6 @@ mod tests {
                             total: Some(16_800_000_000),
                             files_fetched: 4,
                             files_cached: 0,
-                            by_source: vec![
-                                WeightSourceTotals {
-                                    source: WeightFetchSource::Peer {
-                                        holder: "local".into(),
-                                    },
-                                    files: 3,
-                                    bytes: 16_000_000_000,
-                                    ms: 70_000,
-                                },
-                                WeightSourceTotals {
-                                    source: WeightFetchSource::HuggingFace,
-                                    files: 1,
-                                    bytes: 800_000_000,
-                                    ms: 9_000,
-                                },
-                            ],
-                            reused: vec![WeightReuseTotals {
-                                dir: "/Users/dev/models/model".into(),
-                                files: 1,
-                                bytes: 5_000_000_000,
-                                ms: 4_000,
-                            }],
                         },
                     }),
                 },
@@ -33091,79 +31546,12 @@ mod tests {
                 deployment: "dsv4f-tp2".into(),
                 phase: DeploymentPhaseReport::Failed {
                     reason: "the start script exited 1".into(),
-                    infrastructure: false,
-                },
-            },
-            ExecutorMessage::DeploymentReport {
-                command_id: "start-2".into(),
-                deployment: "dsv4f-tp2".into(),
-                phase: DeploymentPhaseReport::Failed {
-                    reason: "pinned file o/m@r/a on rank 0 could not be downloaded".into(),
-                    infrastructure: true,
                 },
             },
             ExecutorMessage::DeploymentReport {
                 command_id: "stop-1".into(),
                 deployment: "dsv4f-tp2".into(),
                 phase: DeploymentPhaseReport::Stopped,
-            },
-            ExecutorMessage::WeightHoldings {
-                files: vec![HeldWeight {
-                    repo: "org/model".into(),
-                    revision: "c".repeat(40),
-                    path: "model-00001-of-00002.safetensors".into(),
-                    size: 4_000_000_000,
-                }],
-                refs: vec![HeldWeightRef {
-                    repo: "org/model".into(),
-                    name: "main".into(),
-                    revision: "c".repeat(40),
-                }],
-                local: vec![LocalWeight {
-                    path: "/Users/dev/models/model/model-00001-of-00002.safetensors".into(),
-                    size: 4_000_000_000,
-                    name: "model-00001-of-00002.safetensors".into(),
-                    revision: Some("c".repeat(40)),
-                    sha256: Some("ab".repeat(32)),
-                }],
-                roots: vec![WeightRootReport {
-                    path: "/Users/other/.cache/huggingface".into(),
-                    kind: WeightRootKind::Configured,
-                    unreadable: Some("permission denied".into()),
-                    files: 0,
-                }],
-            },
-            ExecutorMessage::WeightRoots {
-                roots: vec!["/Users/other/.cache/huggingface".into()],
-            },
-            ExecutorMessage::BlobGrants {
-                correlation_id: "grants-1".into(),
-                grants: vec![BlobGrant {
-                    grant_id: "g1".into(),
-                    sha256: "ab".repeat(32),
-                    token: BlobToken::new("secret".into()),
-                    requester: "fedora".into(),
-                    root: BlobRoot::WeightCache,
-                    rel_path: "models--org--model/snapshots/c/model.safetensors".into(),
-                    size: 4_000_000_000,
-                    expires_at_unix_ms: 1_800_000_000_000,
-                }],
-            },
-            ExecutorMessage::BlobGrantsAck {
-                correlation_id: "grants-1".into(),
-                accepted: vec!["g1".into()],
-                serving: Some(BlobServing {
-                    endpoints: vec!["192.168.1.20:3851".into()],
-                    spki_sha256: "q83vEjRWeJA=".into(),
-                }),
-            },
-            ExecutorMessage::RevokeBlobGrants {
-                grant_ids: vec!["g1".into()],
-            },
-            ExecutorMessage::PeerSourceFailed {
-                holder: "local".into(),
-                file: Some("org/model@main/model.safetensors".into()),
-                reason: PeerSourceFailure::Checksum,
             },
             ExecutorMessage::ResidencyRequest {
                 granted_entry_id: None,
@@ -33177,7 +31565,7 @@ mod tests {
                     population_source_root: None,
                 }),
                 operation: ResidencyOperation::Acquire {
-                    request: Box::new(sample_acquire_request()),
+                    request: sample_acquire_request(),
                 },
             },
             ExecutorMessage::ResidencyResponse {
@@ -33316,13 +31704,9 @@ mod tests {
                 diagnostic: "lost".into(),
             },
             ExecutorMessage::WaitingRequests {
-                shared_memory_ack: None,
-                shared_memory_tracking: None,
                 request_ids: vec!["r1".into(), "r2".into()],
             },
             ExecutorMessage::WaitingRequests {
-                shared_memory_ack: None,
-                shared_memory_tracking: None,
                 request_ids: Vec::new(),
             },
             ExecutorMessage::UpdateDirected {
@@ -33396,7 +31780,7 @@ mod tests {
     /// Every variant, by position. No wildcard arm, so a new variant does not
     /// compile here until it is counted, and `every_message_variant` is held
     /// to it by the tests below.
-    const MESSAGE_VARIANTS: usize = 66;
+    const MESSAGE_VARIANTS: usize = 60;
     fn message_variant_ordinal(message: &ExecutorMessage) -> usize {
         use ExecutorMessage::*;
         match message {
@@ -33460,12 +31844,6 @@ mod tests {
             HeadroomReleased { .. } => 57,
             Room { .. } => 58,
             HealthUpdated { .. } => 59,
-            WeightHoldings { .. } => 60,
-            BlobGrants { .. } => 61,
-            BlobGrantsAck { .. } => 62,
-            RevokeBlobGrants { .. } => 63,
-            PeerSourceFailed { .. } => 64,
-            WeightRoots { .. } => 65,
         }
     }
 
@@ -33607,8 +31985,6 @@ mod tests {
     #[test]
     fn a_residency_is_its_holder_and_its_repository_and_nothing_else() {
         let residency = CellResidency {
-            shared_memory_acquisitions: Vec::new(),
-            retirement: None,
             holder: ResidencyHolder::Job {
                 job_id: "job".into(),
             },
@@ -33682,9 +32058,6 @@ mod tests {
             },
             ResidencyHolder::Workflow {
                 run_id: "run".into(),
-            },
-            ResidencyHolder::BranchPreview {
-                preview_id: "preview".into(),
             },
         ] {
             assert_eq!(
@@ -33768,64 +32141,6 @@ mod tests {
         assert_eq!(occupancy.resident_reservation(|_, _| 64).memory_bytes, 0);
     }
 
-    /// A preview's Vite stands on no concurrency unit while it is charged its
-    /// memory; every other resident declaring zero is still charged one, so
-    /// the zero cannot be claimed by declaring it.
-    #[test]
-    fn only_a_preview_vite_is_charged_the_zero_units_it_declares() {
-        let zero = ResourceReservation {
-            memory_bytes: 2_048,
-            disk_growth_bytes: 0,
-            concurrency_units: 0,
-            source: ResourceReservationSource::Declared,
-            measured_peak_bytes: None,
-            test_phase: None,
-        };
-        let preview = |role| ResidentProcessKind::BranchPreview {
-            branch: "agent/ui".into(),
-            role,
-        };
-        assert_eq!(
-            charged_concurrency_units(&preview(PreviewProcessRole::Vite), &zero),
-            0
-        );
-        assert_eq!(
-            charged_concurrency_units(&preview(PreviewProcessRole::Runner), &zero),
-            1
-        );
-        assert_eq!(
-            charged_concurrency_units(&ResidentProcessKind::Terminal { slug: "dev".into() }, &zero),
-            1
-        );
-        let running = ResidentProcessStatus::Running {
-            started_at_unix_ms: 1,
-            process_group_id: None,
-            ownership: None,
-        };
-        let occupancy = CellOccupancy {
-            command: None,
-            command_ownership: None,
-            draining: None,
-            processes: std::collections::BTreeMap::from([(
-                "vite".to_string(),
-                ResidentProcess {
-                    recorded_descendants: Vec::new(),
-                    generation: 1,
-                    kind: preview(PreviewProcessRole::Vite),
-                    spec: None,
-                    status: running,
-                    reservation: Some(zero.clone()),
-                    live_usage: None,
-                    charge: None,
-                },
-            )]),
-            clone_source: None,
-        };
-        let charged = occupancy.resident_reservation(|_, _| 2_048);
-        assert_eq!(charged.concurrency_units, 0);
-        assert_eq!(charged.memory_bytes, 2_048);
-    }
-
     /// The requester's wait horizon and the instant its wait began are what a
     /// queued entry is held and ranked by, so both have to survive the wire under
     /// the names this protocol version pins. Spelling either the old way would
@@ -33863,7 +32178,6 @@ mod tests {
     fn an_offer_names_its_execution_residency_and_an_older_offer_decodes_without_one() {
         let request = sample_request();
         let fresh = OfferSummary {
-            shared_memory_grant_id: None,
             headroom: None,
             request_id: request.request_id.clone(),
             attempt_id: request.attempt_id.clone(),
@@ -34134,7 +32448,6 @@ mod tests {
                     fallback: None,
                     memory_kill: None,
                     slot_price: None,
-                    class_prior: None,
                     unreadable_memory: Vec::new(),
                 },
                 sync_cost: PlacementSyncCost::Known { bytes: 12_345 },
@@ -34213,7 +32526,6 @@ mod tests {
             verdict_platforms: Vec::new(),
             avoided_executor_ids: Vec::new(),
             project_requirements: Default::default(),
-            sealed_workspace_check: None,
             pinned_executor_id: None,
             command_resource_identity: Some(CommandResourceIdentity {
                 version: COMMAND_RESOURCE_IDENTITY_VERSION,
@@ -34233,7 +32545,6 @@ mod tests {
             home_affinity: None,
             publication: None,
             required_peer_features: Vec::new(),
-            fenced_spawn: false,
         }
     }
 
@@ -34301,9 +32612,7 @@ mod tests {
                 machine_services: Vec::new(),
                 credential_floor_service_residents: false,
                 resident_output_end: false,
-                terminal_command_hold: false,
                 service_bounds: None,
-                fence_unavailable: None,
             },
             current_load: 1,
             observed_at_unix_ms: 4,
@@ -34792,7 +33101,6 @@ mod tests {
             generation: 4,
             kind,
             spec: Some(ResidentProcessSpec {
-                preview: None,
                 stdout_framing: ResidentStreamFraming::Bytes,
                 runtime_packages: Vec::new(),
                 program: "bun".into(),
@@ -34875,8 +33183,6 @@ mod tests {
         PersistentCellState {
             cell_id: cell_id.into(),
             residency: Some(CellResidency {
-                shared_memory_acquisitions: Vec::new(),
-                retirement: None,
                 holder: ResidencyHolder::DevInstance {
                     instance_id: format!("project:{selector}"),
                 },
@@ -34917,8 +33223,6 @@ mod tests {
         PersistentCellState {
             cell_id: cell_id.into(),
             residency: Some(CellResidency {
-                shared_memory_acquisitions: Vec::new(),
-                retirement: None,
                 holder: ResidencyHolder::Service {
                     service_id: "channel-imessage".into(),
                 },
@@ -35099,7 +33403,6 @@ mod tests {
             last_reclaimed_bytes: Some(5),
         };
         let host = HostHealth {
-            shared_memory: None,
             pressure: Some(HostPressureEvidence {
                 conditions: vec![
                     HostPressureCondition::MemoryAvailable {
@@ -35571,8 +33874,6 @@ mod tests {
             subscriber_count: 1,
         };
         let residency = CellResidency {
-            shared_memory_acquisitions: Vec::new(),
-            retirement: None,
             holder: ResidencyHolder::Job {
                 job_id: "job".into(),
             },
@@ -35918,7 +34219,6 @@ mod tests {
             fleet: FleetSnapshot {
                 finishing_requests: Vec::new(),
                 preparing_requests: Vec::new(),
-                unacknowledged_results: Vec::new(),
                 cells: vec![cell, branched, detached, service],
                 queued_requests: vec![QueuedCellRequest {
                     command_resource_identity: None,
@@ -36275,7 +34575,7 @@ mod tests {
             },
             process_key: "dev".into(),
             kind,
-            process: Box::new(process),
+            process,
             reservation: None,
         };
         WireVocabularyFrames {
@@ -37188,7 +35488,6 @@ mod tests {
             },
             base_commit: "base".into(),
             require_clean: false,
-            hold_for_terminal_command: false,
         };
         assert_eq!(
             serde_json::to_value(operation).unwrap()["operation"],
@@ -38629,7 +36928,6 @@ mod tests {
     #[test]
     fn lifetime_pipe_runtime_shape_round_trips_with_stream_tags() {
         let process = ResidentProcessSpec {
-            preview: None,
             stdout_framing: ResidentStreamFraming::Bytes,
             runtime_packages: Vec::new(),
             program: "bun".into(),
@@ -39107,15 +37405,7 @@ mod tests {
         let deficiency = |mutate: &dyn Fn(&mut ContainmentObservations)| {
             let mut observations = matrix(vec![refused(edge)]);
             mutate(&mut observations);
-            let deficiency = observations.satisfies(&wanted).unwrap_err().deficiency;
-            // Every property here is currency, so the standalone currency
-            // check the executor and the page use must name the same one.
-            assert_eq!(
-                observations.edge_currency(edge),
-                Err(deficiency.clone()),
-                "edge_currency and satisfies disagree"
-            );
-            deficiency
+            observations.satisfies(&wanted).unwrap_err().deficiency
         };
 
         assert_eq!(
@@ -39493,292 +37783,4 @@ mod storage_stop_wire_tests {
             CellOutcome::StorageFailure { evidence: None, .. }
         ));
     }
-}
-
-#[cfg(test)]
-mod shared_memory_protocol_tests {
-    use super::*;
-
-    fn observation(sequence: u64) -> SharedMemoryObservation {
-        SharedMemoryObservation {
-            account_uid: Some(1000),
-            sequence,
-            start_boot_ms: sequence * 5000,
-            end_boot_ms: sequence * 5000 + 10,
-            domain: HostMemoryDomain {
-                version: 1,
-                host_id_hash: "hash".into(),
-                boot_id: "boot".into(),
-                kind: "linux-host-memavailable".into(),
-                incarnation: "daemon".into(),
-            },
-            total_bytes: 128,
-            used_bytes: 100,
-            attributed_bytes: 80,
-            daemon_bytes: 1,
-            complete: true,
-            basis: "linux-private-anonymous-resident-v1".into(),
-            gap: None,
-            preceding: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn the_collector_replays_its_last_observations_oldest_first() {
-        let mut log = SharedMemoryCensusLog::new();
-        assert!(log.latest().is_none());
-        for sequence in 1..=5 {
-            log.publish(observation(sequence));
-        }
-        let latest = log.latest().unwrap();
-        assert_eq!(latest.sequence, 5);
-        let order: Vec<_> = latest.in_order().map(|o| o.sequence).collect();
-        assert_eq!(order, [3, 4, 5]);
-        assert!(latest.preceding.iter().all(|o| o.preceding.is_empty()));
-        // A republished frame does not nest its replay.
-        log.publish(latest.clone());
-        assert!(log
-            .latest()
-            .unwrap()
-            .preceding
-            .iter()
-            .all(|o| o.preceding.is_empty()));
-
-        let wire: SharedMemoryObservation =
-            serde_json::from_slice(&serde_json::to_vec(&latest).unwrap()).unwrap();
-        assert_eq!(wire, latest);
-        let mut legacy = serde_json::to_value(&latest).unwrap();
-        legacy.as_object_mut().unwrap().remove("preceding");
-        let legacy: SharedMemoryObservation = serde_json::from_value(legacy).unwrap();
-        assert_eq!(
-            legacy.in_order().map(|o| o.sequence).collect::<Vec<_>>(),
-            [5]
-        );
-
-        let malformed = |change: fn(&mut SharedMemoryObservation)| {
-            let mut frame = latest.clone();
-            change(&mut frame);
-            frame.in_order().map(|o| o.sequence).collect::<Vec<_>>()
-        };
-        assert_eq!(malformed(|f| f.preceding.reverse()), [5]);
-        assert_eq!(
-            malformed(|f| f.preceding[0].domain.incarnation = "other".into()),
-            [5]
-        );
-        assert_eq!(malformed(|f| f.preceding[1].account_uid = Some(1002)), [5]);
-        assert_eq!(malformed(|f| f.preceding.insert(0, observation(2))), [5]);
-        assert_eq!(
-            malformed(|f| f.preceding[0].preceding.push(observation(1))),
-            [5]
-        );
-    }
-
-    #[test]
-    fn shared_memory_is_optional_and_legacy_samples_stay_conservative() {
-        let legacy = serde_json::to_value(MachineSample::default()).unwrap();
-        assert!(legacy.get("sharedMemory").is_none());
-        let decoded: MachineSample = serde_json::from_value(legacy).unwrap();
-        assert!(decoded.shared_memory.is_none());
-        let sample = MachineSample {
-            shared_memory: Some(observation(1)),
-            ..MachineSample::default()
-        };
-        let encoded = serde_json::to_vec(&sample).unwrap();
-        let decoded: MachineSample = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(decoded, sample);
-    }
-
-    #[test]
-    fn account_uid_is_optional_and_not_part_of_host_domain_identity() {
-        let first = observation(1);
-        let mut second = first.clone();
-        second.account_uid = Some(1002);
-        assert_eq!(first.domain, second.domain);
-        assert_ne!(first.account_uid, second.account_uid);
-        let mut legacy = serde_json::to_value(&first).unwrap();
-        legacy.as_object_mut().unwrap().remove("accountUid");
-        let decoded: SharedMemoryObservation = serde_json::from_value(legacy).unwrap();
-        assert!(decoded.account_uid.is_none());
-        assert_eq!(decoded.domain, first.domain);
-    }
-
-    #[test]
-    fn heartbeat_fallback_never_replaces_newer_shared_observation() {
-        let mut report = ExecutorSubstrateReport::default();
-        report.host.shared_memory = Some(observation(2));
-        let older = MachineSample {
-            shared_memory: Some(observation(1)),
-            ..MachineSample::default()
-        };
-        report.adopt_newer_readings(&older);
-        assert_eq!(report.host.shared_memory, Some(observation(2)));
-        let mut gap = observation(3);
-        gap.complete = false;
-        gap.gap = Some("permission denied".into());
-        let newer = MachineSample {
-            shared_memory: Some(gap.clone()),
-            ..MachineSample::default()
-        };
-        assert!(report.adopt_newer_readings(&newer));
-        assert_eq!(MachineSample::of_report(&report).shared_memory, Some(gap));
-        report.adopt_newer_readings(&MachineSample::default());
-        assert_eq!(report.host.shared_memory.as_ref().unwrap().sequence, 3);
-    }
-}
-
-/// Full-lifetime reservations, from the same pool snapshot as allocation.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedMemoryCommitments {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub settled_acquisitions: Vec<SharedMemoryAcquisition>,
-    #[serde(default)]
-    pub settlement_tracking_enabled: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub settled_keys: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub adopted_keys: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub settlement_journal_id: Option<String>,
-    #[serde(default)]
-    pub settlement_sequence: u64,
-    pub version: u32,
-    pub incarnation: String,
-    pub sequence: u64,
-    pub observed_at_unix_ms: u64,
-    pub complete: bool,
-    pub rows: Vec<SharedMemoryCommitment>,
-    pub gap: Option<String>,
-}
-
-/// Exact runner admission identity, independent of acquisition response delivery.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedMemoryAcquisition {
-    /// Empty legacy identities cannot certify a runner obligation.
-    #[serde(default)]
-    pub grant_id: String,
-    pub entry_id: String,
-    pub request_id: String,
-    pub attempt_id: String,
-}
-
-/// One physical obligation, not a queue candidate or sampled reservation credit.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedMemoryCommitment {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub acquisitions: Vec<SharedMemoryAcquisition>,
-    pub key: String,
-    pub entry_id: Option<String>,
-    pub request_id: Option<String>,
-    pub attempt_id: Option<String>,
-    pub reservation_bytes: u64,
-    pub actual_bytes: Option<u64>,
-    pub actual_measured_at_unix_ms: Option<u64>,
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subject: Option<LiveUsageSubject>,
-}
-
-#[cfg(test)]
-mod shared_commitment_protocol_tests {
-    use super::*;
-
-    #[test]
-    fn acquisition_lineage_is_additive_and_exact() {
-        let legacy = serde_json::json!({"key":"physical", "entryId":null, "requestId":null, "attemptId":null, "reservationBytes":1, "actualBytes":null, "actualMeasuredAtUnixMs":null, "kind":"residency"});
-        let mut row: SharedMemoryCommitment = serde_json::from_value(legacy).unwrap();
-        assert!(row.acquisitions.is_empty());
-        let legacy: SharedMemoryAcquisition = serde_json::from_value(
-            serde_json::json!({"entryId":"entry", "requestId":"request", "attemptId":"attempt"}),
-        )
-        .unwrap();
-        assert!(legacy.grant_id.is_empty());
-        row.acquisitions.push(SharedMemoryAcquisition {
-            grant_id: "immutable-grant".into(),
-            entry_id: "entry".into(),
-            request_id: "request".into(),
-            attempt_id: "attempt".into(),
-        });
-        let decoded: SharedMemoryCommitment =
-            serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
-        assert_eq!(decoded, row);
-    }
-
-    #[test]
-    fn waiting_controls_are_optional_and_roundtrip_without_new_variants() {
-        let legacy = ExecutorMessage::WaitingRequests {
-            request_ids: Vec::new(),
-            shared_memory_ack: None,
-            shared_memory_tracking: None,
-        };
-        let encoded = serde_json::to_value(&legacy).unwrap();
-        let decoded: ExecutorMessage = serde_json::from_value(encoded).unwrap();
-        assert_eq!(decoded, legacy);
-        let controlled = ExecutorMessage::WaitingRequests {
-            request_ids: vec!["request".into()],
-            shared_memory_ack: Some(SharedMemorySettlementAck {
-                boot_id: "boot".into(),
-                journal_id: "journal".into(),
-                through_sequence: 7,
-            }),
-            shared_memory_tracking: Some(true),
-        };
-        let encoded = serde_json::to_vec(&controlled).unwrap();
-        let decoded: ExecutorMessage = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(decoded, controlled);
-    }
-
-    #[test]
-    fn inventory_is_optional_on_legacy_reports_and_roundtrips_complete_rows() {
-        let legacy = serde_json::to_value(ExecutorSubstrateReport::default()).unwrap();
-        assert!(legacy.get("sharedMemoryCommitments").is_none());
-        let decoded: ExecutorSubstrateReport = serde_json::from_value(legacy).unwrap();
-        assert!(decoded.shared_memory_commitments.is_none());
-        let inventory = SharedMemoryCommitments {
-            settled_acquisitions: Vec::new(),
-            settlement_tracking_enabled: false,
-            settled_keys: Vec::new(),
-            adopted_keys: Vec::new(),
-            settlement_journal_id: None,
-            settlement_sequence: 0,
-            version: 1,
-            incarnation: "daemon".into(),
-            sequence: 2,
-            observed_at_unix_ms: 10,
-            complete: true,
-            rows: vec![SharedMemoryCommitment {
-                acquisitions: Vec::new(),
-                key: "physical-attempt".into(),
-                entry_id: Some("entry".into()),
-                request_id: Some("request".into()),
-                attempt_id: Some("attempt".into()),
-                reservation_bytes: 100,
-                actual_bytes: Some(200),
-                actual_measured_at_unix_ms: Some(9),
-                kind: "running".into(),
-                subject: Some(LiveUsageSubject::Command {
-                    request_id: "request".into(),
-                    attempt_id: "attempt".into(),
-                }),
-            }],
-            gap: None,
-        };
-        let report = ExecutorSubstrateReport {
-            shared_memory_commitments: Some(inventory.clone()),
-            ..Default::default()
-        };
-        let encoded = serde_json::to_vec(&report).unwrap();
-        let decoded: ExecutorSubstrateReport = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(decoded.shared_memory_commitments, Some(inventory));
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedMemorySettlementAck {
-    pub boot_id: String,
-    pub journal_id: String,
-    pub through_sequence: u64,
 }

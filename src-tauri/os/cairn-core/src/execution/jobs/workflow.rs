@@ -14,6 +14,7 @@
 //! SAME run_id so the journal replays completed calls.
 #![allow(dead_code)]
 
+use cairn_config::library::LibraryRoots;
 use std::path::{Path, PathBuf};
 
 use super::turns::create_initial_turn_db;
@@ -608,16 +609,6 @@ async fn respawn_workflow_run(
         crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, &row.project_id)
             .await
             .map_err(|error| error.to_string())?;
-    let (home, package, script) = (
-        orch.config_dir.clone(),
-        PathBuf::from(&row.package_path),
-        PathBuf::from(&row.script_path),
-    );
-    // `_view` is held until the runtime's assets have been read from it.
-    let (_view, package_path, script_path) =
-        tokio::task::spawn_blocking(move || redispatch_package(&home, &package, &script))
-            .await
-            .map_err(|error| format!("workflow package view task failed: {error}"))??;
     crate::backends::workflow::spawn_workflow_process(
         orch,
         crate::backends::workflow::WorkflowSpawnParams {
@@ -632,8 +623,8 @@ async fn respawn_workflow_run(
                 .clone()
                 .ok_or("Workflow execution anchor has no logical branch")?,
             branch_mode: row.branch_mode.clone(),
-            package_path,
-            script_path,
+            package_path: PathBuf::from(&row.package_path),
+            script_path: PathBuf::from(&row.script_path),
             args_json: row.args_json.clone(),
             turn_id,
             session_id: Some(session_id),
@@ -643,53 +634,6 @@ async fn respawn_workflow_run(
     )
     .await?;
     Ok(true)
-}
-
-/// The package and entry a re-dispatch runs, and the snapshot to hold while
-/// they are read. A Workspace project's workflow was recorded inside a
-/// committed view (`project-config-views/<project>/<commit>/...`), which
-/// retention may have retired since; the recorded commit is re-acquired, so
-/// its view is verified against the commit or rebuilt from it, and both paths
-/// are derived from that snapshot. A commit that no longer declares the
-/// entry is refused. In-repository paths run as recorded.
-fn redispatch_package(
-    home: &Path,
-    package: &Path,
-    script: &Path,
-) -> Result<
-    (
-        Option<crate::config::project_config_store::WorkspaceSnapshot>,
-        PathBuf,
-        PathBuf,
-    ),
-    String,
-> {
-    let Some(view) =
-        crate::config::project_config_store::ProjectConfigStore::reacquire_view_of(home, package)?
-    else {
-        return Ok((None, package.to_path_buf(), script.to_path_buf()));
-    };
-    let root = view.definitions_root().to_path_buf();
-    let relative = |path: &Path| {
-        path.strip_prefix(&root)
-            .map(Path::to_path_buf)
-            .map_err(|_| {
-                format!(
-                    "workflow path {} is outside its recorded config view {}",
-                    path.display(),
-                    root.display()
-                )
-            })
-    };
-    let (package_rel, script_rel) = (relative(package)?, relative(script)?);
-    let entry = script_rel.to_string_lossy().replace('\\', "/");
-    if view.file(&entry)?.is_none() {
-        return Err(format!(
-            "workflow entry {entry} is not in project config commit {}; it cannot be restarted",
-            view.sha()
-        ));
-    }
-    Ok((Some(view), root.join(package_rel), root.join(script_rel)))
 }
 
 /// Explicitly re-dispatch a stopped or failed workflow node (CAIRN-2516).
@@ -967,7 +911,7 @@ pub async fn launch_standalone_workflow(
     let owning = crate::projects::crud::owning_db(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())?;
-    let (project_key, stored_default_branch) = {
+    let (project_key, repo_path, stored_default_branch) = {
         let project_id = project_id.to_string();
         owning
             .read(move |conn| {
@@ -975,12 +919,12 @@ pub async fn launch_standalone_workflow(
                 Box::pin(async move {
                     let mut rows = conn
                         .query(
-                            "SELECT key, default_branch FROM projects WHERE id = ?1 LIMIT 1",
+                            "SELECT key, repo_path, default_branch FROM projects WHERE id = ?1 LIMIT 1",
                             (project_id.as_str(),),
                         )
                         .await?;
                     match rows.next().await? {
-                        Some(row) => Ok((row.text(0)?, row.opt_text(1)?)),
+                        Some(row) => Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
                         None => Err(crate::storage::DbError::Row(format!(
                             "Project not found: {project_id}"
                         ))),
@@ -990,6 +934,7 @@ pub async fn launch_standalone_workflow(
             .await
             .map_err(|e| e.to_string())?
     };
+    let project_path = repo_path.map(std::path::PathBuf::from);
     // The stored default branch anchors standalone workflows that opt into a
     // repository coordinate. A `branch: none` workflow never uses it.
     let base_branch = stored_default_branch.unwrap_or_else(|| "main".to_string());
@@ -997,7 +942,7 @@ pub async fn launch_standalone_workflow(
     // 2. Resolve the workflow package + validate args through the SAME validator
     //    the agent invoke path uses (one validator, not a parallel one).
     let workflow = crate::config::workflows::get_workflow(
-        &orch.library_roots_async(Some(project_id)).await?,
+        &LibraryRoots::at(&orch.config_dir, project_path.as_deref()),
         workflow_id,
     )?
     .ok_or_else(|| format!("Workflow not found: {workflow_id}"))?;
@@ -1687,59 +1632,5 @@ mod redispatch_tests {
         assert_eq!(derived, None);
         assert_eq!(job_status(&db, "j-wf").await.as_deref(), Some("running"));
         assert_eq!(exec_status(&db, "e").await.as_deref(), Some("running"));
-    }
-
-    /// A Workspace workflow restarted after its view was retired runs the
-    /// bytes of the commit it was recorded at, not HEAD's and not whatever a
-    /// still-present view holds.
-    #[test]
-    fn a_restarted_workspace_workflow_runs_its_recorded_commit() {
-        use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
-        let home = tempfile::tempdir().unwrap();
-        let principal = cairn_common::identity::PrincipalRef::Machine {
-            device_id: "restart-test".into(),
-        };
-        let store = ProjectConfigStore::initialize(home.path(), "p", &principal).unwrap();
-        let entry = |body: &str| StoreEffect::Write {
-            path: "workflows/flow/main.ts".into(),
-            bytes: body.as_bytes().to_vec(),
-        };
-        let recorded = store
-            .transaction(
-                store.snapshot().unwrap().sha(),
-                &principal,
-                "v1",
-                &[entry("v1")],
-            )
-            .unwrap();
-        let root = recorded.definitions_root().to_path_buf();
-        let (package, script) = (
-            root.join("workflows/flow"),
-            root.join("workflows/flow/main.ts"),
-        );
-        store
-            .transaction(recorded.sha(), &principal, "v2", &[entry("v2")])
-            .unwrap();
-        drop(recorded);
-        // Retired by retention while the workflow was down.
-        std::fs::remove_dir_all(&root).unwrap();
-
-        let (view, package_path, script_path) =
-            redispatch_package(home.path(), &package, &script).unwrap();
-        assert!(view.is_some());
-        assert_eq!(
-            (package_path, script_path.clone()),
-            (package.clone(), script.clone())
-        );
-        assert_eq!(std::fs::read(&script_path).unwrap(), b"v1");
-        // A view edited since is refused, never run.
-        std::fs::write(&script_path, b"v9").unwrap();
-        assert!(redispatch_package(home.path(), &package, &script).is_err());
-        // An in-repository workflow runs from its recorded paths.
-        let in_tree = home.path().join("repo/.cairn/workflows/flow");
-        let (view, package_path, _) =
-            redispatch_package(home.path(), &in_tree, &in_tree.join("main.ts")).unwrap();
-        assert!(view.is_none());
-        assert_eq!(package_path, in_tree);
     }
 }

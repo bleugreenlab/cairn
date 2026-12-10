@@ -5,7 +5,7 @@
 
 use cairn_common::query::{encode_query_params, QueryParam};
 use cairn_core::internal::execution::cache::{
-    get_check_result_observation_at_revision, get_check_result_observation_by_handle,
+    get_check_result_observation, get_check_result_observation_by_handle,
     get_check_result_observation_by_id, CheckResultObservationProjection,
 };
 use cairn_core::internal::execution::checks::requests;
@@ -40,7 +40,7 @@ pub(super) async fn read_project_check_observation(
     orch: &Orchestrator,
     project: &str,
     handle: &str,
-) -> Result<String, String> {
+) -> String {
     use cairn_db::storage::address_numbers::{id_for_number, parse_number, Numbered};
     let uuid = request_handle(handle);
     let number = parse_number(handle);
@@ -48,12 +48,12 @@ pub(super) async fn read_project_check_observation(
         && number.is_none()
         && (handle.len() != 24 || !handle.bytes().all(|byte| byte.is_ascii_hexdigit()))
     {
-        return Err("Invalid check observation address: expected its number".to_string());
+        return "Invalid check observation address: expected its number".to_string();
     }
     let db = orch.db.for_project(project).await;
     let project_id = match project_id_by_key(&db, project).await {
         Ok(project_id) => project_id,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     // The number first; a legacy 24-hex handle or row UUID still opens the
     // same row, and the page names the mapping on its first line.
@@ -67,17 +67,17 @@ pub(super) async fn read_project_check_observation(
                     })
                     .await
                 }
-                Err(error) => return Err(format!("Unable to read check observation: {error}")),
+                Err(error) => return format!("Unable to read check observation: {error}"),
             };
         return match get_check_result_observation_by_id(db.clone(), &project_id, &id) {
-            Ok(Some(observation)) => Ok(render_ledger_row(orch, project, &observation)),
+            Ok(Some(observation)) => render_ledger_row(orch, project, &observation),
             Ok(None) => {
                 cairn_platform::stack::off_frame(|| {
                     missing_numbered_observation(&db, project, &project_id, number)
                 })
                 .await
             }
-            Err(error) => Err(format!("Unable to read check observation: {error}")),
+            Err(error) => format!("Unable to read check observation: {error}"),
         };
     }
     let legacy = |observation: &CheckResultObservationProjection| {
@@ -95,30 +95,30 @@ pub(super) async fn read_project_check_observation(
     };
     let Some(uuid) = uuid else {
         return match get_check_result_observation_by_handle(db, &project_id, handle) {
-            Ok(Some(observation)) => Ok(legacy(&observation)),
-            Ok(None) => Err("Check observation not found".to_string()),
-            Err(error) => Err(format!("Unable to read check observation: {error}")),
+            Ok(Some(observation)) => legacy(&observation),
+            Ok(None) => "Check observation not found".to_string(),
+            Err(error) => format!("Unable to read check observation: {error}"),
         };
     };
     // A UUID is either a raw observation row id or a check request id; only a
     // lookup tells which, and an address naming neither is simply not found.
     match get_check_result_observation_by_id(db, &project_id, &uuid) {
-        Ok(Some(observation)) => return Ok(legacy(&observation)),
+        Ok(Some(observation)) => return legacy(&observation),
         Ok(None) => {}
-        Err(error) => return Err(format!("Unable to read check observation: {error}")),
+        Err(error) => return format!("Unable to read check observation: {error}"),
     }
     let request_db = match requests::request_db(orch, &project_id).await {
         Ok(db) => db,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     match requests::load_request(&request_db, &project_id, &uuid).await {
-        Ok(Some(row)) => Err(format!(
+        Ok(Some(row)) => format!(
             "This is check request {}, not a ledger row. Read it at {}",
             row.number,
             row.uri(project)
-        )),
-        Ok(None) => Err("Check observation not found".to_string()),
-        Err(error) => Err(error),
+        ),
+        Ok(None) => "Check observation not found".to_string(),
+        Err(error) => error,
     }
 }
 
@@ -127,15 +127,15 @@ async fn missing_numbered_observation(
     project: &str,
     project_id: &str,
     number: u64,
-) -> Result<String, String> {
+) -> String {
     use cairn_db::storage::address_numbers::{allocated_max, Numbered};
     match allocated_max(db, Numbered::CheckObservation, project_id).await {
-        Ok(max) if number <= max => Err(format!(
+        Ok(max) if number <= max => format!(
             "Check observation {} was evicted by retention (windows: main 365d, review/manual 90d, write/other 30d).",
             cairn_uri::build_project_check_observation_uri(project, number)
-        )),
-        Ok(_) => Err("Check observation not found".to_string()),
-        Err(error) => Err(format!("Unable to read check observation: {error}")),
+        ),
+        Ok(_) => "Check observation not found".to_string(),
+        Err(error) => format!("Unable to read check observation: {error}"),
     }
 }
 
@@ -240,7 +240,6 @@ pub(super) fn render_answer_lines(value: &serde_json::Value) -> Vec<String> {
                 ("Commit", "commitSha"),
                 ("Tree", "treeHash"),
                 ("Tier", "tier"),
-                ("Selection", "selection"),
                 ("Verdict platform", "verdictPlatform"),
                 ("Runtime", "runtime"),
                 ("Ran at", "ranAt"),
@@ -452,10 +451,10 @@ pub(super) async fn read_project_check_results(
     revision: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-) -> Result<String, String> {
+) -> String {
     read_project_check_results_page(orch, request, project, revision, params, limits)
         .await
-        .map(|page| page.body)
+        .map_or_else(|error| error, |page| page.body)
 }
 
 /// [`read_project_check_results`] as a page the read view continues in tests.
@@ -470,13 +469,6 @@ pub(super) async fn read_project_check_results_page(
     let query = parse_query(params, limits)?;
     let db = orch.db.for_project(project).await;
     let project_id = project_id_by_key(&db, project).await?;
-    let context = cairn_core::config::project_source_context::ProjectSourceContext::load_in(
-        &db,
-        &orch.config_dir,
-        &project_id,
-    )
-    .await?;
-
     let resolution = resolve_for_read(orch, request, revision)
         .await
         .map_err(|error| format!("Unable to resolve requested revision '{revision}': {error}"))?;
@@ -484,45 +476,19 @@ pub(super) async fn read_project_check_results_page(
         return Err(format!("Requested revision '{revision}' resolved in a different project; refusing to substitute that commit"));
     }
     let mut query = query;
-    // Pin Workspace HEAD once for both environment selection and alias lookup.
-    let resolved_config = if context.is_workspace() || query.environment == "current" {
-        Some(
-            cairn_core::config::project_source::resolve(
-                &context.source(),
-                cairn_core::config::project_source::Revision::At {
-                    commit: &resolution.commit_id,
-                    reader: &cairn_core::config::tree_readers::ObjectRepoTree {
-                        repo: resolution.object_repository_path.clone(),
-                    },
-                },
-            )
-            .map_err(|error| {
-                format!(
-                    "Unable to resolve suite '{}' at requested revision '{revision}': {error}",
-                    query.suite
-                )
-            })?,
-        )
-    } else {
-        None
-    };
-    let governing = if context.is_workspace() {
-        resolved_config
-            .as_ref()
-            .expect("Workspace configuration resolved above")
-            .governing
-            .clone()
-    } else {
-        cairn_core::config::project_source::ConfigRevision::InTreeCommit(
-            resolution.commit_id.clone(),
-        )
-    };
     if query.environment == "current" {
-        let config = resolved_config.as_ref().and_then(|resolved| resolved.bytes.as_ref())
-            .ok_or_else(|| format!("Unable to resolve suite '{}' at requested revision '{revision}': {} is unavailable", query.suite, cairn_core::config::project_source::CONFIG_REL_PATH))?;
-        let settings: cairn_core::config::project_settings::ProjectSettingsFile = match serde_yaml::from_slice(config) {
+        let config = match cairn_core::internal::mcp::handlers::read::file_at_commit(
+            resolution.object_repository_path.clone(),
+            resolution.commit_id.clone(),
+            ".cairn/config.yaml",
+        ) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Err(format!("Unable to resolve suite '{}' at requested revision '{revision}': .cairn/config.yaml is unavailable", query.suite)),
+            Err(error) => return Err(format!("Unable to resolve suite '{}' at requested revision '{revision}': {error}", query.suite)),
+        };
+        let settings: cairn_core::config::project_settings::ProjectSettingsFile = match serde_yaml::from_slice(&config) {
             Ok(settings) => settings,
-            Err(error) => return Err(format!("Unable to resolve suite '{}' at requested revision '{revision}': invalid {}: {error}", query.suite, cairn_core::config::project_source::CONFIG_REL_PATH)),
+            Err(error) => return Err(format!("Unable to resolve suite '{}' at requested revision '{revision}': invalid .cairn/config.yaml: {error}", query.suite)),
         };
         let Some(check) = settings
             .checks
@@ -541,14 +507,13 @@ pub(super) async fn read_project_check_results_page(
             .fingerprint;
     }
 
-    match get_check_result_observation_at_revision(
+    match get_check_result_observation(
         db,
         &project_id,
         &resolution.commit_id,
         &query.suite,
         &query.environment_fingerprint,
         RESULT_SCHEMA_VERSION,
-        Some(&governing),
         query.status.as_deref(),
         query.name.as_deref(),
         query.limit,
@@ -737,19 +702,6 @@ fn plan_audit_lines(observation: &CheckResultObservationProjection) -> Vec<Strin
 
 /// An observation as a page of its tests: the observation's facts, then one
 /// line per test on this page, then the retained output tail.
-fn governing_revision_label(
-    revision: Option<&cairn_config::project_source::ConfigRevision>,
-) -> String {
-    use cairn_config::project_source::ConfigRevision;
-    match revision {
-        Some(ConfigRevision::InTreeCommit(sha)) => format!("InTree commit `{sha}`"),
-        Some(ConfigRevision::WorkspaceCommit { project_id, sha }) => {
-            format!("Workspace project `{project_id}` store `{sha}`")
-        }
-        _ => "unknown (legacy provenance unavailable)".into(),
-    }
-}
-
 fn render_observation_page(
     project: &str,
     revision: &str,
@@ -798,24 +750,17 @@ fn render_observation_page(
         format!("- Project: {project}"),
         format!("- Requested revision: {revision}"),
         format!("- Resolved commit: {commit}"),
-        // Evaluated code, target configuration and source execution are distinct
-        // coordinates. An alias must never relabel the source's configuration.
+        // Three distinct commits, never collapsed into one line: the commit that
+        // was evaluated, the commit whose `.cairn/config.yaml` declared the check
+        // at that coordinate, and the commit the reused verdict was produced at.
+        // A definition arriving from a tree other than the evaluated one is
+        // exactly the shape CAIRN-3333 made invisible.
         format!(
             "- Defined by commit: {}",
-            observation.defined_by_commit_sha.as_deref().unwrap_or(
-                if matches!(
-                    observation.governing_revision,
-                    Some(cairn_config::project_source::ConfigRevision::WorkspaceCommit { .. })
-                ) {
-                    "not applicable (Workspace configuration)"
-                } else {
-                    "unrecorded (legacy row)"
-                }
-            )
-        ),
-        format!(
-            "- Governing configuration: {}",
-            governing_revision_label(observation.governing_revision.as_ref())
+            observation
+                .defined_by_commit_sha
+                .as_deref()
+                .unwrap_or("unrecorded (legacy row)")
         ),
         format!("- Evaluated tree: {}", observation.evaluated_tree_hash),
         format!("- Content hash: {}", observation.evaluated_input_hash),
@@ -830,20 +775,7 @@ fn render_observation_page(
             observation
                 .source_defined_by_commit_sha
                 .as_deref()
-                .unwrap_or(
-                    if matches!(
-                        observation.source_governing_revision,
-                        Some(cairn_config::project_source::ConfigRevision::WorkspaceCommit { .. })
-                    ) {
-                        "not applicable (Workspace configuration)"
-                    } else {
-                        "unrecorded (legacy row)"
-                    }
-                )
-        ),
-        format!(
-            "- Source governing configuration: {}",
-            governing_revision_label(observation.source_governing_revision.as_ref())
+                .unwrap_or("unrecorded (legacy row)")
         ),
         format!("- Source tree: {}", observation.source_tree_hash),
         format!("- Source content hash: {}", observation.source_input_hash),
@@ -1472,33 +1404,23 @@ mod tests {
     #[tokio::test]
     async fn an_observation_opens_by_its_number_and_other_shapes_are_refused() {
         let (_root, orch) = request_fixture().await;
-        let page = read_project_check_observation(&orch, "proj", "1")
-            .await
-            .unwrap_err();
+        let page = read_project_check_observation(&orch, "proj", "1").await;
         assert_eq!(page, "Check observation not found");
         seed_held_observation(&orch).await;
-        let page = read_project_check_observation(&orch, "proj", "1")
-            .await
-            .unwrap();
+        let page = read_project_check_observation(&orch, "proj", "1").await;
         assert!(page.starts_with("# Check results: rust-tests"), "{page}");
         // A legacy 24-hex handle keeps its shape, and one naming no row is
         // not found.
-        let page = read_project_check_observation(&orch, "proj", "0123456789abcdef01234567")
-            .await
-            .unwrap_err();
+        let page = read_project_check_observation(&orch, "proj", "0123456789abcdef01234567").await;
         assert_eq!(page, "Check observation not found");
-        let page = read_project_check_observation(&orch, "proj", "not-a-handle")
-            .await
-            .unwrap_err();
+        let page = read_project_check_observation(&orch, "proj", "not-a-handle").await;
         assert_eq!(
             page,
             "Invalid check observation address: expected its number"
         );
         // A 32-hex UUID spelling is neither shape: request ids are hyphenated.
         let simple = uuid::Uuid::new_v4().simple().to_string();
-        let page = read_project_check_observation(&orch, "proj", &simple)
-            .await
-            .unwrap_err();
+        let page = read_project_check_observation(&orch, "proj", &simple).await;
         assert_eq!(
             page,
             "Invalid check observation address: expected its number"
@@ -1529,9 +1451,7 @@ mod tests {
             2
         );
         for number in ["1", "2"] {
-            let page = read_project_check_observation(&orch, "proj", number)
-                .await
-                .unwrap_err();
+            let page = read_project_check_observation(&orch, "proj", number).await;
             assert!(
                 page.contains(&format!(
                     "cairn://p/proj/check-observations/{number} was evicted by retention"
@@ -1544,15 +1464,12 @@ mod tests {
         }
         for (project, number) in [("proj", "3"), ("other", "1")] {
             assert_eq!(
-                read_project_check_observation(&orch, project, number)
-                    .await
-                    .unwrap_err(),
+                read_project_check_observation(&orch, project, number).await,
                 "Check observation not found"
             );
         }
         assert!(read_project_check_observation(&orch, "proj", "0")
             .await
-            .unwrap_err()
             .starts_with("Invalid"));
     }
 
@@ -1632,9 +1549,7 @@ mod tests {
                 "Adjusted: `address` `cairn://p/proj/check-observations/{legacy}` → `cairn://p/proj/check-observations/1` (addressed by its number; the storage-id link still resolves to the same row).\n\n"
             )
         };
-        let numbered = read_project_check_observation(&orch, "proj", "1")
-            .await
-            .unwrap();
+        let numbered = read_project_check_observation(&orch, "proj", "1").await;
         assert!(
             numbered.starts_with("# Check results: rust-tests"),
             "{numbered}"
@@ -1643,9 +1558,7 @@ mod tests {
             numbered.contains("(cairn://p/proj/check-observations/1)"),
             "{numbered}"
         );
-        let page = read_project_check_observation(&orch, "proj", HELD_OBSERVATION)
-            .await
-            .unwrap();
+        let page = read_project_check_observation(&orch, "proj", HELD_OBSERVATION).await;
         assert_eq!(
             page.strip_prefix(&adjusted(HELD_OBSERVATION)),
             Some(numbered.as_str()),
@@ -1653,9 +1566,7 @@ mod tests {
         );
         assert!(!page.contains("check-requests"), "{page}");
         // The row is the same one its legacy handle names.
-        let by_handle = read_project_check_observation(&orch, "proj", HELD_HANDLE)
-            .await
-            .unwrap();
+        let by_handle = read_project_check_observation(&orch, "proj", HELD_HANDLE).await;
         assert_eq!(
             by_handle.strip_prefix(&adjusted(HELD_HANDLE)),
             Some(numbered.as_str()),
@@ -1663,29 +1574,21 @@ mod tests {
         );
         // Another project's row is not this project's.
         assert_eq!(
-            read_project_check_observation(&orch, "other", HELD_OBSERVATION)
-                .await
-                .unwrap_err(),
+            read_project_check_observation(&orch, "other", HELD_OBSERVATION).await,
             "Check observation not found"
         );
 
         // A check request id points at the request, which opens.
-        let page = read_project_check_observation(&orch, "proj", &request)
-            .await
-            .unwrap_err();
+        let page = read_project_check_observation(&orch, "proj", &request).await;
         assert!(page.contains("cairn://p/proj/check-requests/1"), "{page}");
         let opened =
-            super::super::check_requests::read_check_request(&orch, "proj", &request, false)
-                .await
-                .unwrap();
+            super::super::check_requests::read_check_request(&orch, "proj", &request, false).await;
         assert!(!opened.contains("is unknown"), "{opened}");
 
         // A UUID naming neither is not found, never a redirect to nothing.
         let unknown = uuid::Uuid::new_v4().to_string();
         assert_eq!(
-            read_project_check_observation(&orch, "proj", &unknown)
-                .await
-                .unwrap_err(),
+            read_project_check_observation(&orch, "proj", &unknown).await,
             "Check observation not found"
         );
     }
@@ -1713,9 +1616,7 @@ mod tests {
             .take_while(|c| c.is_ascii_digit())
             .collect();
         assert_eq!(number, "1", "{text}");
-        let page = read_project_check_observation(&orch, "proj", &number)
-            .await
-            .unwrap();
+        let page = read_project_check_observation(&orch, "proj", &number).await;
         assert!(page.starts_with("# Check results: rust-tests"), "{page}");
         assert!(
             !text.contains(&format!("held observation `{HELD_OBSERVATION}`")),
@@ -1817,12 +1718,6 @@ mod tests {
         CheckResultObservationProjection {
             executor_protocol_version: None,
             disposition: "cached".into(),
-            governing_revision: Some(cairn_config::project_source::ConfigRevision::InTreeCommit(
-                "target-commit".into(),
-            )),
-            source_governing_revision: Some(
-                cairn_config::project_source::ConfigRevision::InTreeCommit("source-commit".into()),
-            ),
             defined_by_commit_sha: Some("target-commit".into()),
             source_defined_by_commit_sha: Some("source-commit".into()),
             evaluated_tree_hash: "target-tree".into(),
@@ -2059,39 +1954,6 @@ mod tests {
             assert!(body.contains(expected), "missing {expected:?} from {body}");
         }
         assert!(!body.contains("obs-1"), "internal UUID/key leaked: {body}");
-        let mut workspace = observation;
-        workspace.governing_revision = Some(
-            cairn_config::project_source::ConfigRevision::WorkspaceCommit {
-                project_id: "p".into(),
-                sha: "target-store".into(),
-            },
-        );
-        workspace.source_governing_revision = Some(
-            cairn_config::project_source::ConfigRevision::WorkspaceCommit {
-                project_id: "p".into(),
-                sha: "source-store".into(),
-            },
-        );
-        let render = |observation: &CheckResultObservationProjection| {
-            render_observation(
-                "cairn",
-                "main",
-                "target-commit",
-                &query,
-                observation,
-                None,
-                None,
-            )
-        };
-        let page = render(&workspace);
-        assert!(
-            page.contains("- Governing configuration: Workspace project `p` store `target-store`")
-        );
-        assert!(page.contains(
-            "- Source governing configuration: Workspace project `p` store `source-store`"
-        ));
-        workspace.source_governing_revision = None;
-        assert!(render(&workspace).contains("- Source governing configuration: unknown"));
     }
 
     /// The runtime the row was produced under is named right under its

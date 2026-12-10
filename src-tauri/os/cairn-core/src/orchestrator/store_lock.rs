@@ -940,7 +940,7 @@ impl Orchestrator {
     /// `store_dir`'s lock, or `within` passes. Woken by every waiter that
     /// joins a queue, so it rechecks only when the queue changed. `false`
     /// when no such waiter appeared in time.
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(test)]
     pub(crate) async fn wait_for_store_lock_waiter(
         &self,
         store_dir: &Path,
@@ -1292,72 +1292,11 @@ fn canonical_store_key(store: &Path) -> String {
         .into_owned()
 }
 
-/// How long a waiter keeps waiting for a reservation whose holder's commit
-/// has already landed. Past that, only the holder's bookkeeping is left, and
-/// the waiter is refused with what the holder is doing rather than waiting out
-/// its whole timeout behind it.
-pub(crate) const LANDED_HOLDER_PATIENCE: Duration = Duration::from_secs(60);
-
-/// How often a waiting reservation re-reads its holder's progress.
-const RESERVATION_RECHECK: Duration = Duration::from_secs(1);
-
-/// What a reservation's holder has done so far, shared by the reservation and
-/// every slot it holds so a refusal can describe it.
-#[derive(Default)]
-struct ReservationProgress {
-    /// The commit the holder landed, and when.
-    landed: Option<(String, Instant)>,
-    /// What the holder is doing now.
-    step: Option<String>,
-}
-
-/// Who holds a slot, for refusals and re-entrance detection.
-#[derive(Clone)]
-struct SlotHolder {
-    purpose: String,
-    task: Holder,
-    progress: Arc<Mutex<ReservationProgress>>,
-}
-
-impl SlotHolder {
-    /// The commit the holder landed and how long ago, once it has.
-    fn landed_for(&self) -> Option<Duration> {
-        let progress = self.progress.lock().unwrap();
-        progress.landed.as_ref().map(|(_, at)| at.elapsed())
-    }
-
-    /// The holder as a refusal names it: its purpose and, once it has landed,
-    /// the commit, how long ago, and the step it is on.
-    fn describe(&self) -> String {
-        let progress = self.progress.lock().unwrap();
-        let step = progress.step.as_deref();
-        match (&progress.landed, step) {
-            (Some((commit, at)), step) => format!(
-                "{}, whose commit {} landed {}; it is still {}",
-                self.purpose,
-                commit.get(..8).unwrap_or(commit),
-                ago(at.elapsed()),
-                step.unwrap_or("recording the landing")
-            ),
-            (None, Some(step)) => format!("{} (now {step})", self.purpose),
-            (None, None) => self.purpose.clone(),
-        }
-    }
-}
-
-fn ago(elapsed: Duration) -> String {
-    let seconds = elapsed.as_secs();
-    if seconds < 90 {
-        format!("{seconds} s ago")
-    } else {
-        format!("{} min ago", seconds / 60)
-    }
-}
-
 #[derive(Default)]
 struct ReservationSlot {
     lock: Arc<tokio::sync::Mutex<()>>,
-    holder: Mutex<Option<SlotHolder>>,
+    /// Who holds it, for refusals and re-entrance detection.
+    holder: Mutex<Option<(String, Holder)>>,
 }
 
 struct HeldSlot {
@@ -1377,26 +1316,10 @@ pub struct BranchReservation {
     /// Sorted and distinct.
     names: Vec<String>,
     purpose: String,
-    progress: Arc<Mutex<ReservationProgress>>,
     _held: Vec<HeldSlot>,
 }
 
 impl BranchReservation {
-    /// Record that the holder's `commit` has landed. From here on only
-    /// bookkeeping keeps these branches reserved, so a waiter is told what the
-    /// holder is doing and waits at most [`LANDED_HOLDER_PATIENCE`] more.
-    pub(crate) fn landed(&self, commit: &str) {
-        let mut progress = self.progress.lock().unwrap();
-        if progress.landed.is_none() {
-            progress.landed = Some((commit.to_string(), Instant::now()));
-        }
-    }
-
-    /// Name the step the holder is on, for anyone refused by this reservation.
-    pub(crate) fn step(&self, step: impl Into<String>) {
-        self.progress.lock().unwrap().step = Some(step.into());
-    }
-
     /// Whether this reservation holds `branch` of the store at `store`, by
     /// the store's canonical path.
     pub(crate) fn covers(&self, store: &Path, branch: &str) -> bool {
@@ -1433,11 +1356,6 @@ impl BranchReservations {
     /// Refused, without waiting and without disturbing the existing hold, when
     /// the calling task already holds one of the branches: it would wait on
     /// itself. Pass the held reservation down instead.
-    ///
-    /// A holder whose commit has landed ([`BranchReservation::landed`]) is
-    /// waited for only until [`LANDED_HOLDER_PATIENCE`] after it landed: what
-    /// it still holds the branch for is bookkeeping, and a refusal that names
-    /// it beats holding the caller for the rest of `timeout`.
     pub(crate) async fn reserve(
         &self,
         store: &Path,
@@ -1451,7 +1369,6 @@ impl BranchReservations {
         sorted.dedup();
         let current_task = current_holder();
         let deadline = tokio::time::Instant::now() + timeout;
-        let progress = Arc::new(Mutex::new(ReservationProgress::default()));
         let mut held = Vec::with_capacity(sorted.len());
         for name in &sorted {
             let slot = self
@@ -1461,70 +1378,43 @@ impl BranchReservations {
                 .entry((key.clone(), name.clone()))
                 .or_default()
                 .clone();
-            if let Some(holder) = slot.holder.lock().unwrap().clone() {
-                if holder.task == current_task {
+            if let Some((holder, task)) = slot.holder.lock().unwrap().clone() {
+                if task == current_task {
                     // `held` drops here, releasing any names already taken.
                     return Err(format!(
                         "`{purpose}` tried to reserve `{name}` of {key} from the task that \
-                         already reserved it for `{}`; reservations are not reentrant \
-                         (an internal error: the held reservation should have been passed down)",
-                        holder.purpose
+                         already reserved it for `{holder}`; reservations are not reentrant \
+                         (an internal error: the held reservation should have been passed down)"
                     ));
                 }
             }
-            // One queued acquisition, so the wait keeps its place in line while
-            // the holder's progress is re-read.
-            let acquire = slot.lock.clone().lock_owned();
-            tokio::pin!(acquire);
-            let refusal = loop {
-                let recheck = (tokio::time::Instant::now() + RESERVATION_RECHECK).min(deadline);
-                tokio::select! {
-                    guard = &mut acquire => {
-                        *slot.holder.lock().unwrap() = Some(SlotHolder {
-                            purpose: purpose.to_string(),
-                            task: current_task,
-                            progress: progress.clone(),
-                        });
-                        held.push(HeldSlot { slot: slot.clone(), _guard: guard });
-                        break None;
-                    }
-                    _ = tokio::time::sleep_until(recheck) => {
-                        let holder = slot.holder.lock().unwrap().clone();
-                        let landed_long_ago = holder
-                            .as_ref()
-                            .and_then(SlotHolder::landed_for)
-                            .is_some_and(|landed| landed >= LANDED_HOLDER_PATIENCE);
-                        if landed_long_ago {
-                            break Some(format!(
-                                "`{name}` is reserved by {}; its commit has already landed, so \
-                                 this does not wait out the rest of {}s for its bookkeeping. \
-                                 Retry once it is released",
-                                holder.as_ref().map(SlotHolder::describe).unwrap_or_default(),
-                                timeout.as_secs()
-                            ));
-                        }
-                        if tokio::time::Instant::now() >= deadline {
-                            break Some(format!(
-                                "`{name}` is reserved by {}; it was not released within {}s",
-                                holder
-                                    .as_ref()
-                                    .map(SlotHolder::describe)
-                                    .unwrap_or_else(|| "another operation".to_string()),
-                                timeout.as_secs()
-                            ));
-                        }
-                    }
+            match tokio::time::timeout_at(deadline, slot.lock.clone().lock_owned()).await {
+                Ok(guard) => {
+                    *slot.holder.lock().unwrap() = Some((purpose.to_string(), current_task));
+                    held.push(HeldSlot {
+                        slot,
+                        _guard: guard,
+                    });
                 }
-            };
-            if let Some(refusal) = refusal {
-                return Err(refusal);
+                Err(_) => {
+                    let holder = slot
+                        .holder
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|(holder, _)| holder.clone())
+                        .unwrap_or_else(|| "another operation".to_string());
+                    return Err(format!(
+                        "`{name}` is reserved by {holder}; it was not released within {}s",
+                        timeout.as_secs()
+                    ));
+                }
             }
         }
         Ok(BranchReservation {
             store: key,
             names: sorted,
             purpose: purpose.to_string(),
-            progress,
             _held: held,
         })
     }
@@ -1543,7 +1433,7 @@ impl BranchReservations {
             .filter_map(|((_, name), slot)| {
                 let holder = slot.holder.lock().unwrap().clone()?;
                 let mine = owned.is_some_and(|owned| owned.covers(store, name));
-                (!mine).then(|| (name.clone(), holder.purpose))
+                (!mine).then(|| (name.clone(), holder.0))
             })
             .collect();
         foreign.sort();
@@ -1763,13 +1653,6 @@ pub(crate) enum BatchAdmission<'a> {
     /// An ordinary writer: refused while any run batch on the branch may
     /// still commit to it.
     None,
-    /// A file `write`'s own commit, the held deltas its drain lands and its
-    /// origin push: admitted beside a running committing batch. Such a write
-    /// only appends descendants of the batch's bound base, which stays a valid
-    /// merge base, and the batch's sealed delta is merged onto whatever head
-    /// the branch holds when it publishes (a conflict strands it, named).
-    /// Every other gate (reservation, regeneration, acceptance debt) applies.
-    FileWrite,
     /// A run's (or a held drain's) publication of its own sealed result: only
     /// that exact job and request are exempt, and only on the project, store
     /// and branch it was sealed for, so another batch, or a child task's batch
@@ -1899,9 +1782,7 @@ impl JjStoreGuard {
     /// Admit a writer of `branch` of this guard's store: the caller must hold
     /// the branch's `reservation`; no run batch on the branch may still commit
     /// to it, except the exact sealed publication `batch` names (a capability
-    /// sealed for another project, store or branch exempts nothing) and except
-    /// for a file write ([`BatchAdmission::FileWrite`]), which no run batch
-    /// holds; no regeneration may hold it; and the branch
+    /// sealed for another project, store or branch exempts nothing); and the branch
     /// must owe no acceptance once its rows are settled against its exact head
     /// (so a pending row whose install is exactly the head is accepted, and
     /// the same call admits). The batch rows are read fresh under this guard,
@@ -1926,31 +1807,25 @@ impl JjStoreGuard {
             BatchAdmission::Sealed(sealed) if sealed.is_for(project_id, store, branch) => {
                 Some((sealed.job_id(), sealed.request_id()))
             }
-            BatchAdmission::Sealed(_)
-            | BatchAdmission::None
-            | BatchAdmission::FileWrite
-            | BatchAdmission::LandingIssue(_) => None,
+            BatchAdmission::Sealed(_) | BatchAdmission::None | BatchAdmission::LandingIssue(_) => {
+                None
+            }
         };
         let started = Instant::now();
         let landing_issue = match batch {
             BatchAdmission::LandingIssue(issue) => Some(issue),
             _ => None,
         };
-        let held = match batch {
-            BatchAdmission::FileWrite => Ok(None),
-            _ => {
-                crate::orchestrator::base_advance::inflight_run_batch_for_landing(
-                    db,
-                    project_id,
-                    branch,
-                    None,
-                    exempt,
-                    landing_issue,
-                )
-                .await
-            }
-        };
-        match held {
+        match crate::orchestrator::base_advance::inflight_run_batch_for_landing(
+            db,
+            project_id,
+            branch,
+            None,
+            exempt,
+            landing_issue,
+        )
+        .await
+        {
             Ok(None) => {}
             Ok(Some(held)) => {
                 return Err(BranchAdmissionRefusal::InFlightBatch {
@@ -2385,53 +2260,6 @@ mod branch_reservation_tests {
             .expect("`agent/a` was released with the failed reservation");
         release_tx.send(()).unwrap();
         holder.await.unwrap();
-    }
-
-    /// A holder whose commit landed long ago is holding the branch only for
-    /// bookkeeping: a waiter is refused at once, told which commit landed, how
-    /// long ago, and what the holder is still doing, instead of waiting out a
-    /// ten-minute timeout behind it.
-    #[tokio::test]
-    async fn a_landed_holder_is_named_with_its_age_and_step_and_not_waited_out() {
-        let registry = Arc::new(BranchReservations::default());
-        let store = tempfile::tempdir().unwrap();
-        let landing = registry
-            .reserve(
-                store.path(),
-                &["agent/a", "main"],
-                "landing agent/a on main",
-                WAIT,
-            )
-            .await
-            .unwrap();
-        landing.landed("89867af926b0828d");
-        landing.step("settling issue cairn/8439");
-        landing.progress.lock().unwrap().landed.as_mut().unwrap().1 = Instant::now()
-            .checked_sub(Duration::from_secs(14 * 60))
-            .unwrap();
-
-        let (registry2, path) = (registry.clone(), store.path().to_path_buf());
-        let started = Instant::now();
-        let refused = cairn_common::task::spawn(async move {
-            registry2
-                .reserve(&path, &["main"], "landing b", Duration::from_secs(600))
-                .await
-                .map(|_| ())
-        })
-        .await
-        .unwrap()
-        .unwrap_err();
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "refused at the first recheck, not after the timeout"
-        );
-        assert!(
-            refused.contains(
-                "landing agent/a on main, whose commit 89867af9 landed 14 min ago; it is still \
-                 settling issue cairn/8439"
-            ),
-            "{refused}"
-        );
     }
 
     #[tokio::test]

@@ -17,12 +17,6 @@ pub struct QueueRow {
     pub thread_name: Option<String>,
     pub seq: Option<i64>,
     pub state: String,
-    pub pinned: bool,
-    pub placement_reason: Option<String>,
-    /// Distinct other threads whose held work waits on this entry, as the
-    /// last settle derived it; `None` when no one waits.
-    pub demand_threads: Option<u32>,
-    pub endorsed_by: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -47,10 +41,6 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
             issue_title: None,
             thread_name: None,
             seq: None,
-            pinned: false,
-            placement_reason: None,
-            demand_threads: None,
-            endorsed_by: Vec::new(),
         };
         for db in orch.db.all_dbs().await {
             let id = row.item.execution_id.clone();
@@ -140,18 +130,6 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
                                 }
                             }
                         }
-                        // Finished work on an unresolved issue holds its seat
-                        // until someone resolves it: that is review, whoever
-                        // answers it.
-                        if !active && waiting.is_none() {
-                            let mut complete = conn.query(
-                                "SELECT 1 FROM executions WHERE id = ?1 AND status = 'complete'",
-                                [id.as_str()],
-                            ).await?;
-                            if complete.next().await?.is_some() {
-                                waiting = Some(("review", true));
-                            }
-                        }
                         Ok(Some((metadata, waiting)))
                     })
                 })
@@ -171,73 +149,6 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
                 row.state = row.item.state(waiting.as_deref());
                 break;
             }
-        }
-        let id = row.item.execution_id.clone();
-        let (pinned, reason, demand, endorsed_by) = orch.db.local.read(move |conn| {
-            let id = id.clone();
-            Box::pin(async move {
-                let mut pins = conn.query(
-                    "SELECT 1 FROM queue_position_locks l JOIN run_queue q ON q.execution_id=l.execution_id AND q.membership_id=l.membership_id WHERE l.execution_id=?1",
-                    [id.as_str()]).await?;
-                let pinned = pins.next().await?.is_some();
-                drop(pins);
-                let mut demands = conn.query(
-                    "SELECT demand, endorsed_by FROM run_queue WHERE execution_id=?1",
-                    [id.as_str()]).await?;
-                let stored = demands.next().await?;
-                let demand = stored.as_ref().map(|row| row.i64(0)).transpose()?
-                    .and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
-                let endorsed_by: Vec<String> = stored.map(|row| row.text(1)).transpose()?
-                    .filter(|value| !value.is_empty())
-                    .map(|value| serde_json::from_str(&value)).transpose()
-                    .map_err(|error| cairn_core::internal::storage::DbError::Row(error.to_string()))?
-                    .unwrap_or_default();
-                drop(demands);
-                let mut pending = conn.query(
-                    "SELECT 1 FROM queue_placement_jobs j JOIN run_queue q
-                     ON q.execution_id=j.execution_id AND q.membership_id=j.membership_id
-                     WHERE j.execution_id=?1 AND j.kind='insertion'
-                       AND j.state IN ('pending','leased') LIMIT 1",
-                    [id.as_str()]).await?;
-                let ranking_pending = pending.next().await?.is_some();
-                drop(pending);
-                if ranking_pending {
-                    return Ok((pinned, Some("ranking pending".to_string()), demand, endorsed_by));
-                }
-                // The value reason only: demand is a fact read from the row.
-                let mut reasons = conn.query(
-                    "SELECT p.reason FROM queue_placements p WHERE p.execution_id=?1
-                     AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1)
-                     AND p.status='applied' AND p.scorer NOT IN (?2, ?3) ORDER BY p.sequence DESC LIMIT 1",
-                    [id.as_str(), queue::FACT_SCORERS[0], queue::FACT_SCORERS[1]]).await?;
-                let reason = reasons.next().await?.map(|row| row.text(0)).transpose()?.filter(|s| !s.is_empty());
-                Ok((pinned, reason, demand, endorsed_by))
-            })
-        }).await.map_err(|e| e.to_string())?;
-        row.pinned = pinned;
-        row.placement_reason = reason;
-        row.demand_threads = demand;
-        for thread_id in endorsed_by {
-            let mut label = thread_id.clone();
-            for db in orch.db.all_dbs().await {
-                let id = thread_id.clone();
-                let name = db
-                    .read(move |conn| {
-                        Box::pin(async move {
-                            let mut rows = conn
-                                .query("SELECT name FROM threads WHERE id=?1", [id.as_str()])
-                                .await?;
-                            rows.next().await?.map(|row| row.text(0)).transpose()
-                        })
-                    })
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if let Some(name) = name {
-                    label = name;
-                    break;
-                }
-            }
-            row.endorsed_by.push(label);
         }
         items.push(row);
     }
@@ -267,14 +178,11 @@ fn wait_label(reason: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) async fn read_project_queue(
-    orch: &Orchestrator,
-    _project: &str,
-) -> Result<String, String> {
-    view(orch)
-        .await
-        .map(|view| render(&view))
-        .map_err(|error| format!("Could not read the queue: {error}"))
+pub(super) async fn read_project_queue(orch: &Orchestrator, _project: &str) -> String {
+    match view(orch).await {
+        Ok(view) => render(&view),
+        Err(error) => format!("# Queue\n\nCould not read the queue: {error}"),
+    }
 }
 
 type QueueGroup = (&'static str, fn(&QueueItem) -> bool);
@@ -310,41 +218,12 @@ pub(super) fn render(view: &QueueView) -> String {
         out.push_str(&format!("\n## {heading}\n\n"));
         for row in rows {
             out.push_str(&format!(
-                "- {} · {} · {} · {}\n",
+                "- {} · {} · {} · execution {}\n",
                 issue_label(row),
                 row.thread_name.as_deref().unwrap_or("no thread"),
                 row.state,
-                execution_label(row)
+                row.item.execution_id
             ));
-            let mut facts = Vec::new();
-            if let Some(count) = row.demand_threads.filter(|count| *count > 0) {
-                facts.push(cairn_core::internal::execution::placement::demand::phrase(
-                    count,
-                ));
-            } else if !row.endorsed_by.is_empty() {
-                let names = if row.endorsed_by.len() < 3 {
-                    row.endorsed_by.join(", ")
-                } else {
-                    row.endorsed_by.len().to_string()
-                };
-                facts.push(format!("endorsed by {names}"));
-            }
-            if row.placement_reason.as_deref() == Some("ranking pending") {
-                facts.push("ranking pending".into());
-            }
-            if !facts.is_empty() {
-                out.push_str(&format!("  {}\n", facts.join("; ")));
-            }
-            if let Some(reason) = row
-                .placement_reason
-                .as_deref()
-                .filter(|reason| *reason != "ranking pending")
-            {
-                out.push_str(&format!("  {reason}\n"));
-            }
-            if row.pinned {
-                out.push_str("  Pinned after an explicit move.\n");
-            }
         }
     }
     out
@@ -363,22 +242,11 @@ fn issue_label(row: &QueueRow) -> String {
     }
 }
 
-/// The name a queue action takes for this entry: its canonical execution URI,
-/// or the raw id only when its execution record could not be read.
-fn execution_label(row: &QueueRow) -> String {
-    match (&row.project_key, row.issue_number, row.seq) {
-        (Some(key), Some(number), Some(seq)) => {
-            cairn_uri::build_issue_execution_uri(key, number as i32, seq as i32)
-        }
-        _ => format!("execution {}", row.item.execution_id),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn row(id: &str, seq: i64, rank: Option<usize>, runs: bool, activity: Activity) -> QueueRow {
+    fn row(id: &str, rank: Option<usize>, runs: bool, activity: Activity) -> QueueRow {
         let place = match (runs, activity) {
             (true, _) => Some(QueuePlace::Seat { place: 1, of: 25 }),
             (false, Activity::Wanting) => Some(QueuePlace::Line { place: 1 }),
@@ -402,11 +270,7 @@ mod tests {
             issue_number: Some(1),
             issue_title: Some("Issue".into()),
             thread_name: Some("alpha".into()),
-            seq: Some(seq),
-            pinned: false,
-            placement_reason: None,
-            demand_threads: None,
-            endorsed_by: Vec::new(),
+            seq: Some(1),
         }
     }
 
@@ -429,36 +293,28 @@ mod tests {
     fn presentation_keeps_authority_order_and_says_what_each_entry_is_doing() {
         let view = QueueView {
             items: vec![
-                row("a", 1, Some(1), false, Activity::Dormant),
-                row("b", 2, Some(2), false, Activity::Wanting),
-                row("c", 3, Some(3), true, Activity::Active),
-                row("d", 4, Some(4), true, Activity::Wanting),
-                row("e", 5, None, false, Activity::Dormant),
+                row("a", Some(1), false, Activity::Dormant),
+                row("b", Some(2), false, Activity::Wanting),
+                row("c", Some(3), true, Activity::Active),
+                row("d", Some(4), true, Activity::Wanting),
+                row("e", None, false, Activity::Dormant),
             ],
             global_cap: 2,
         };
         let text = render(&view);
         assert!(text.contains("Running 2 of 2; 1 queued"));
-        // Each entry is named by the execution URI a queue action takes.
-        let a = "cairn://p/prj/1/executions/1";
-        let b = "cairn://p/prj/1/executions/2";
-        let c = "cairn://p/prj/1/executions/3";
-        let d = "cairn://p/prj/1/executions/4";
-        let e = "cairn://p/prj/1/executions/5";
-        assert!(text.contains(&format!(
-            "- [prj/1 — Issue](cairn://p/prj/1) · alpha · waiting on review · {a}\n"
-        )));
-        assert!(text.contains(&format!(
-            "- [prj/1 — Issue](cairn://p/prj/1) · alpha · queued 1 · {b}\n"
-        )));
-        assert!(text.contains(&format!("running 1/25 · {c}\n")));
-        assert!(!text.contains("execution a"), "{text}");
-        assert!(!text.contains("waiting\n"), "no entry is demanded: {text}");
+        assert!(text.contains(
+            "- [prj/1 — Issue](cairn://p/prj/1) · alpha · waiting on review · execution a"
+        ));
+        assert!(
+            text.contains("- [prj/1 — Issue](cairn://p/prj/1) · alpha · queued 1 · execution b")
+        );
+        assert!(text.contains("running 1/25 · execution c"));
         let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at("## Running") < at(c) && at(c) < at(d));
-        assert!(at("## Queued") < at(b) && at(b) < at("## Waiting"));
-        assert!(at("## Waiting") < at(a));
-        assert!(at("## Parked") < at(e));
+        assert!(at("## Running") < at("execution c") && at("execution c") < at("execution d"));
+        assert!(at("## Queued") < at("execution b") && at("execution b") < at("## Waiting"));
+        assert!(at("## Waiting") < at("execution a"));
+        assert!(at("## Parked") < at("execution e"));
         for old in [
             "running line",
             "focus slot",
@@ -470,37 +326,6 @@ mod tests {
         }
     }
 
-    /// A demanded entry says how many other threads wait on it, whether it
-    /// runs or waits for a seat.
-    #[test]
-    fn a_demanded_entry_says_how_many_threads_wait_on_it() {
-        let mut seated = row("seated", 1, Some(1), true, Activity::Active);
-        seated.demand_threads = Some(1);
-        seated.endorsed_by = vec!["harness".into()];
-        let mut waiting = row("waiting", 2, Some(2), false, Activity::Wanting);
-        waiting.demand_threads = Some(2);
-        waiting.placement_reason = Some("ranking pending".into());
-        let mut endorsed = row("endorsed", 3, Some(3), false, Activity::Wanting);
-        endorsed.endorsed_by = vec!["harness".into()];
-        let text = render(&QueueView {
-            items: vec![seated, waiting, endorsed],
-            global_cap: 1,
-        });
-        assert!(
-            text.contains("/executions/3\n  endorsed by harness\n"),
-            "{text}"
-        );
-        assert_eq!(text.matches("endorsed by harness").count(), 1, "{text}");
-        assert!(
-            text.contains("/executions/1\n  1 thread waiting\n"),
-            "{text}"
-        );
-        assert!(
-            text.contains("/executions/2\n  2 threads waiting; ranking pending\n"),
-            "{text}"
-        );
-    }
-
     /// A thread whose work is all running or waiting on a person reads with no
     /// list numbers and no rank: 52 while four run and none is queued was
     /// the defect.
@@ -508,8 +333,8 @@ mod tests {
     fn running_and_waiting_work_reads_with_no_rank() {
         let view = QueueView {
             items: vec![
-                row("review", 1, Some(42), false, Activity::Dormant),
-                row("run", 2, Some(50), true, Activity::Active),
+                row("review", Some(42), false, Activity::Dormant),
+                row("run", Some(50), true, Activity::Active),
             ],
             global_cap: 25,
         };

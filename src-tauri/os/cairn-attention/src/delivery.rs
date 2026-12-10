@@ -324,7 +324,7 @@ async fn push_guard_holds_conn(
             let mut rows = conn
                 .query(
                     "SELECT status,
-                        CASE status WHEN 'merged' THEN merged_at WHEN 'closed' THEN closed_at WHEN 'done' THEN done_at
+                        CASE status WHEN 'merged' THEN merged_at WHEN 'closed' THEN closed_at
                             ELSE completed_at END,
                         resolution_generation, quiet_failure_generation
                      FROM issues WHERE id=?1",
@@ -477,7 +477,6 @@ async fn resolution_key(
     let column = match final_status {
         IssueStatus::Merged => "merged_at",
         IssueStatus::Closed => "closed_at",
-        IssueStatus::Done => "done_at",
         _ => "completed_at",
     };
     db.query_opt(
@@ -816,11 +815,6 @@ pub const CATCHUP_DIGEST_CHARS: usize = 240;
 /// stand in. Rows are read at delivery, so an edited or deleted queued message
 /// reports its current state rather than a stale copy.
 ///
-/// A delivered message the operator later replaced is reported as its current
-/// revision: the queued row an installed replacement superseded is left out and
-/// the replacement's own ledger source stands in its place. The digest is
-/// automatic context, so it follows active history, never the audit record.
-///
 /// What the digest may *claim* about those rows is decided by
 /// [`DigestAudience`]: a watcher is told what the operator said to a child it
 /// watches, and only a job reading its own queue is told it was addressed.
@@ -847,31 +841,6 @@ pub async fn catchup_operator_digest(
     )
 }
 
-/// Job `?1`'s current operator messages sent at or after `?2` (or still
-/// pending), newest `?3`. A queued row is the source of a delivery id, so an
-/// installed replacement targeting that id supersedes it; a replacement's own
-/// delivery is current until a later installed replacement targets it.
-const OPERATOR_MESSAGES_SINCE_SQL: &str = "SELECT created_at, content, delivered_at FROM (
-         SELECT q.created_at, q.content, q.delivered_at FROM queued_messages q
-          WHERE q.job_id = ?1 AND q.kind = 'operator'
-            AND (q.delivered_at IS NULL OR q.created_at >= ?2)
-            AND NOT EXISTS (
-                SELECT 1 FROM message_replacements mr
-                 WHERE mr.job_id = q.job_id AND mr.stage = 'installed'
-                   AND mr.target_delivery_id = q.id)
-         UNION ALL
-         SELECT od.created_at, json_extract(od.source_payload, '$.text'), od.created_at
-           FROM message_replacements mr
-           JOIN operator_deliveries od
-             ON od.job_id = mr.job_id AND od.event_id = mr.replacement_event_id
-          WHERE mr.job_id = ?1 AND mr.stage = 'installed' AND od.created_at >= ?2
-            AND NOT EXISTS (
-                SELECT 1 FROM message_replacements later
-                 WHERE later.job_id = mr.job_id AND later.stage = 'installed'
-                   AND later.target_delivery_id = od.id))
-      ORDER BY created_at DESC
-      LIMIT ?3";
-
 /// The operator messages recorded against `job_id` that the reader has not
 /// caught up on: still pending, or sent at or after `anchor`.
 async fn operator_messages_since(
@@ -886,12 +855,16 @@ async fn operator_messages_since(
             let mut messages = Vec::new();
             let mut rows = conn
                 .query(
-                    OPERATOR_MESSAGES_SINCE_SQL,
+                    "SELECT created_at, content, delivered_at FROM queued_messages
+                     WHERE job_id = ?1 AND kind = 'operator'
+                       AND (delivered_at IS NULL OR created_at >= ?2)
+                     ORDER BY created_at DESC
+                     LIMIT ?3",
                     params![job_id.as_str(), anchor, CATCHUP_DIGEST_MESSAGES as i64],
                 )
                 .await?;
             while let Some(row) = rows.next().await? {
-                let content = row.opt_text(1)?.unwrap_or_default();
+                let content = row.text(1)?;
                 if !content.trim().is_empty() {
                     messages.push(OperatorMessage {
                         timestamp: row.i64(0)?,
@@ -1177,14 +1150,6 @@ async fn newest_assistant_prose(
     archive: bool,
 ) -> crate::storage::DbResult<Vec<ProseCandidate>> {
     use cairn_db::storage::events::columns::{event_from_row, EVENT_COLUMNS};
-    // Prose an operator's replacement abandoned is audit history, never news:
-    // only turns of runs launched since the newest replacement are quoted.
-    let current_run_sql = format!(
-        "SELECT 1 FROM runs r WHERE r.id = ?1 AND {}",
-        cairn_db::storage::message_replacements::run_after_installed_replacements_sql(
-            "r", "r.job_id"
-        )
-    );
     let mut turns = Vec::new();
     let mut rows = conn
         .query(&window_turns_sql(archive), params![job_id, scan])
@@ -1201,26 +1166,7 @@ async fn newest_assistant_prose(
     let candidates_sql = prose_candidates_sql(prose_walk_index(conn).await?);
     let row_sql = format!("SELECT {EVENT_COLUMNS} FROM events WHERE id = ?1");
     let mut found = Vec::new();
-    let mut rows = conn
-        .query(
-            "SELECT 1 FROM message_replacements WHERE job_id = ?1 AND stage = 'installed' LIMIT 1",
-            params![job_id],
-        )
-        .await?;
-    let replaced = rows.next().await?.is_some();
-    drop(rows);
     for (turn_id, run_id, started, archived) in turns {
-        match run_id.as_deref() {
-            Some(run_id) => {
-                let mut current = conn.query(&current_run_sql, params![run_id]).await?;
-                if current.next().await?.is_none() {
-                    continue;
-                }
-            }
-            // A run-less turn has no launch to order against a replacement.
-            None if replaced => continue,
-            None => {}
-        }
         if archived {
             found.push(ProseCandidate::Archived {
                 turn_id,
@@ -1739,9 +1685,6 @@ async fn pushed_direct_message(
 /// push made user messages wait tens of seconds. The URI remains the canonical
 /// route to the live content through the read tool.
 pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push::Push) -> String {
-    if crate::push::queue_placement_summary(push).is_some() {
-        return crate::push::render_push(push);
-    }
     let header = format!(
         "Attention update ({}): {}",
         push.wake.as_str(),
@@ -1953,21 +1896,20 @@ pub async fn render_pushes_resolved(
     runtime: &AttentionRuntime,
     pushes: &[crate::push::Push],
 ) -> Option<String> {
-    let blocks = render_pushes_resolved_items(runtime, pushes).await;
-    (!blocks.is_empty()).then(|| blocks.join("\n\n"))
-}
-
-/// Resolve once, preserving individual items in transport order for exact cuts.
-pub async fn render_pushes_resolved_items(
-    runtime: &AttentionRuntime,
-    pushes: &[crate::push::Push],
-) -> Vec<String> {
+    if pushes.is_empty() {
+        return None;
+    }
     use futures_util::{stream, StreamExt};
+
     let mut blocks = stream::iter(pushes.iter().enumerate())
         .map(|(index, push)| async move { (index, render_push_resolved(runtime, push).await) })
         .buffer_unordered(16)
         .collect::<Vec<_>>()
         .await;
     blocks.sort_by_key(|(index, _)| *index);
-    blocks.into_iter().map(|(_, block)| block).collect()
+    let blocks = blocks
+        .into_iter()
+        .map(|(_, block)| block)
+        .collect::<Vec<_>>();
+    Some(blocks.join("\n\n"))
 }

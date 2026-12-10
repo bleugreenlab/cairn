@@ -62,7 +62,6 @@ pub mod testing {
             display_name: name.into(),
         };
         ExecutorInspection {
-            shared_host_memory: None,
             drain_state: Default::default(),
             name: name.into(),
             link_path: None,
@@ -101,9 +100,7 @@ pub mod testing {
                         machine_services: Vec::new(),
                         credential_floor_service_residents: false,
                         resident_output_end: false,
-                        terminal_command_hold: false,
                         service_bounds: None,
-                        fence_unavailable: None,
                     },
                     current_load: 0,
                     observed_at_unix_ms: CAPTURED_AT - 4_000,

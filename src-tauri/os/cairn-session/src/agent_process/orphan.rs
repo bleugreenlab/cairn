@@ -396,8 +396,6 @@ mod tests {
             files,
             [
                 "cairn-orch/src/main.rs",
-                // The preview runner's own boot, part of the same host binary.
-                "cairn-orch/src/preview.rs",
                 "cairn-server/src/main.rs",
                 "os/cairn-session/src/agent_process/orphan.rs",
             ],

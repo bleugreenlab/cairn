@@ -130,9 +130,6 @@ pub struct ServedDeployment {
     pub modalities: Modalities,
     /// The context the engine can hold, when it has been measured.
     pub context_length: Option<u64>,
-    /// The longest single input its profile launches the engine to embed
-    /// ([`crate::verify::embed_input_limit`]), when the profile states it.
-    pub embed_input_limit: Option<u64>,
     pub quantization: Option<String>,
     /// The weight files the profile pins; none for a profile that pins none.
     pub weights: Vec<WeightFile>,
@@ -206,13 +203,10 @@ impl ServedModel {
         merged
     }
 
-    /// The longest input every embedding deployment takes: the smallest of
-    /// their measured contexts and the limits their profiles launch them
-    /// with.
-    pub fn embed_input_limit(&self) -> Option<u64> {
-        self.serving(VerbKind::Embed)
-            .flat_map(|deployment| [deployment.context_length, deployment.embed_input_limit])
-            .flatten()
+    /// The smallest context any deployment serving `verb` measured.
+    pub fn context_serving(&self, verb: VerbKind) -> Option<u64> {
+        self.serving(verb)
+            .filter_map(|deployment| deployment.context_length)
             .min()
     }
 
@@ -264,7 +258,6 @@ pub fn served_models(
             context_length: measures
                 .get(&deployment.id)
                 .and_then(EngineMeasure::context_length),
-            embed_input_limit: crate::verify::embed_input_limit(profile),
             quantization: profile.quantization.clone(),
             weights: profile.model.weights.clone(),
         };
@@ -514,7 +507,7 @@ mod tests {
         // The conversation's context is its own deployment's, the embedder's
         // its own.
         assert_eq!(deepseek.context_length(), Some(1_048_576));
-        assert_eq!(deepseek.embed_input_limit(), Some(8_192));
+        assert_eq!(deepseek.context_serving(VerbKind::Embed), Some(8_192));
         assert_eq!(
             deepseek.upstream_id(),
             Some("deepseek/deepseek-v4-flash-vision-exp")

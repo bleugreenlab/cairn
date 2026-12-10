@@ -11,7 +11,7 @@
 //! foreign-key subprograms included, against [`WIDE_ROW_TABLES`], and returns
 //! one [`Finding`] per flagged shape under three rules: `wide-scan` and
 //! `trigger-scan`, which gate, and `range-past-blob`, which is report-only.
-//! [`AUDITED_TRIGGERS`] declares every trigger the migrations create, and
+//! [`AUDITED_TRIGGERS`] declares every trigger either lineage creates, and
 //! `every_trigger_body_seeks` explains a statement that fires each one.
 //!
 //! # The hook
@@ -32,7 +32,7 @@
 //! only the file differs.
 //!
 //! A database is audited only once its migration ledger has reached the head of
-//! `TURSO_MIGRATIONS`. A test that builds a toy `events` table without
+//! the private or team chain. A test that builds a toy `events` table without
 //! the real indexes would otherwise report shapes production never plans, and
 //! every production database is migrated, so the check costs it nothing.
 //!
@@ -394,8 +394,7 @@ fn report(sighting: &Sighting, classified: &Classified, candidates: &[Candidate]
 /// The JSON lines one sighting adds to the test log: a `seen` line naming
 /// every table the statement opens, which is what lets the runner call an
 /// allowlist entry stale only when its statement was explained and came back
-/// clean, and every index it reads through, which is what tells an index with
-/// a reader from dead schema; then one `finding` line per finding and one `candidate` line per
+/// clean, then one `finding` line per finding and one `candidate` line per
 /// [`Candidate`].
 fn sighting_lines(
     sighting: &Sighting,
@@ -410,7 +409,6 @@ fn sighting_lines(
         "line": line,
         "statement": statement,
         "tables": classified.tables,
-        "indexes": classified.indexes,
     })
     .to_string();
     lines.push('\n');

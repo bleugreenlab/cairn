@@ -736,9 +736,7 @@ fn object_target_kind(
 
 fn resolve_offset(offset: Option<i64>, total_lines: usize) -> usize {
     match offset.unwrap_or(0) {
-        raw if raw < 0 => {
-            crate::resource_support::paging::tail_start(raw.unsigned_abs(), total_lines)
-        }
+        raw if raw < 0 => total_lines.saturating_sub(raw.unsigned_abs() as usize),
         raw => (raw as usize).min(total_lines),
     }
 }
@@ -1083,7 +1081,7 @@ pub(crate) fn file_read_accepted_keys(params: &[QueryParam]) -> &'static [&'stat
         ]
     } else if find_query_value(params, "ast").is_some() {
         &["ast", "glob", "branch"]
-    } else if outline_requested(params) {
+    } else if find_query_value(params, "outline").is_some() {
         &["outline", "glob", "branch"]
     } else if find_query_value(params, "glob").is_some() {
         &["glob", "offset", "limit", "output_mode", "branch"]
@@ -1099,12 +1097,6 @@ pub(crate) fn file_read_accepted_keys(params: &[QueryParam]) -> &'static [&'stat
     }
 }
 
-/// `outline` set: bare, `=true` or `=1`.
-fn outline_requested(params: &[QueryParam]) -> bool {
-    cairn_common::query::parse_flag(find_query_value(params, "outline"), "outline")
-        == Ok(Some(true))
-}
-
 fn parse_file_projection(
     params: &[QueryParam],
     payload: &ReadFilePayload,
@@ -1115,8 +1107,7 @@ fn parse_file_projection(
     let grep = find_query_value(params, "grep");
     let glob = find_query_value(params, "glob");
     let ast = find_query_value(params, "ast");
-    let outline = cairn_common::query::parse_flag(find_query_value(params, "outline"), "outline")?
-        .unwrap_or(false);
+    let outline = find_query_value(params, "outline");
     let annotations_suppressed = find_query_value(params, "annotations") == Some("none");
     let branch = find_query_value(params, "branch")
         .map(str::trim)
@@ -1161,10 +1152,7 @@ fn parse_file_projection(
 
     if let Some(unsupported) = params
         .iter()
-        // `outline=false` asks for no outline, so it is the read without one.
-        .find(|param| {
-            !allowed_keys.contains(&param.key.as_str()) && !(param.key == "outline" && !outline)
-        })
+        .find(|param| !allowed_keys.contains(&param.key.as_str()))
     {
         return Err(format!(
             "Unsupported query parameter '{}' for filesystem read target (a literal `&` \
@@ -1200,7 +1188,7 @@ fn parse_file_projection(
             pattern: pattern.to_string(),
             glob: glob.map(|value| value.to_string()),
         }
-    } else if outline {
+    } else if outline.is_some() {
         ReadProjection::Outline {
             glob: glob.map(|value| value.to_string()),
         }
@@ -2725,26 +2713,6 @@ mod tests {
             }
             other => panic!("expected grep projection, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn outline_is_a_flag_set_bare_or_by_value() {
-        for query in ["outline", "outline=true", "outline=1"] {
-            let (projection, ..) = project(query).unwrap();
-            assert!(
-                matches!(projection, ReadProjection::Outline { .. }),
-                "{query}: {projection:?}"
-            );
-        }
-        for query in ["outline=false", "outline=0&offset=2"] {
-            let (projection, ..) = project(query).unwrap();
-            assert!(
-                matches!(projection, ReadProjection::None),
-                "{query}: {projection:?}"
-            );
-        }
-        let error = project("outline=maybe").unwrap_err();
-        assert!(error.contains("`outline=true|false|1|0`"), "{error}");
     }
 
     #[test]

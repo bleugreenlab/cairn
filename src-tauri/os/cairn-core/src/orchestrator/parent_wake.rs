@@ -102,17 +102,15 @@ pub(crate) async fn deliver_direct(
                     .to_string(),
             );
         }
-        // With no push, the launch's own `user` event carries a person's thread
-        // message, so it records that message's delivery. Only the operator's
-        // message reactivates a goal; one nobody verified does not.
-        let carried = request.operator_message_id.or(request.input_message_id);
-        let resume = carried.map(|message_id| crate::execution::jobs::ResumeContext {
-            goal_reactivation: request
+        let resume =
+            request
                 .operator_message_id
-                .map(crate::execution::jobs::GoalReactivation::operator_message),
-            carried_thread_message_id: Some(message_id.to_string()),
-            ..Default::default()
-        });
+                .map(|trigger_id| crate::execution::jobs::ResumeContext {
+                    goal_reactivation: Some(
+                        crate::execution::jobs::GoalReactivation::operator_message(trigger_id),
+                    ),
+                    ..Default::default()
+                });
         return match crate::execution::jobs::continue_job_impl(
             request.cause,
             orch,
@@ -159,7 +157,6 @@ pub(crate) async fn deliver_direct(
             let sender = request.sender.unwrap_or("system").to_string();
             let content = request.message.to_string();
             let operator = request.operator_message_id.map(str::to_owned);
-            let input = request.input_message_id.map(str::to_owned);
             let urgency = request.urgency;
             Box::pin(async move {
                 let (push_id, _) = cairn_attention::direct::settle_direct_conn(
@@ -170,14 +167,7 @@ pub(crate) async fn deliver_direct(
                     &content,
                     urgency,
                     &message_id,
-                    // The operator trigger wins: it is the stronger claim, and
-                    // the two are never both set for one message.
-                    operator
-                        .as_deref()
-                        .map(cairn_attention::push::DirectTrigger::Operator)
-                        .or(input
-                            .as_deref()
-                            .map(cairn_attention::push::DirectTrigger::Input)),
+                    operator.as_deref(),
                     request.cause,
                 )
                 .await?;

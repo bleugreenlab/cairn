@@ -293,9 +293,6 @@ pub const PAGE_APP_TABLES: &[&str] = &[
     "tenets",
     "posts",
     "artifacts",
-    "metrics",
-    "metric_readings",
-    "issue_criteria",
 ];
 
 /// What a page reads instead of anything that is not rows, named in every
@@ -306,10 +303,7 @@ const ROWS_ONLY: &str = "a page reads only database rows: its thread's tables (c
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PageStore {
     /// A thread's database in the page's own project.
-    Thread {
-        project: String,
-        home: cairn_uri::ThreadHome,
-    },
+    Thread { project: String, name: String },
     /// The application database, read-only.
     App,
 }
@@ -368,7 +362,7 @@ fn gate_target(
     target: &str,
 ) -> Result<PageTarget, String> {
     let resolved = if crate::resource_support::home::is_home_relative_target(target) {
-        if address.thread_home().is_none() && target.starts_with("cairn:~/db") {
+        if address.thread_name().is_none() && target.starts_with("cairn:~/db") {
             return Err(
                 "a draft page has no thread database; its thread adopts it first, and then cairn:~/db is that thread's"
                     .to_string(),
@@ -391,11 +385,11 @@ fn gate_target(
         .map(|param| param.value.clone());
     let catalog =
         || format!("a database's catalog and schema are for agents, not pages; {ROWS_ONLY}");
-    let thread = |project: String, home: &cairn_uri::ThreadHome| -> Result<PageStore, String> {
+    let thread = |project: String, name: String| -> Result<PageStore, String> {
         if canonical_project(&project) == owner_project {
             Ok(PageStore::Thread {
                 project: owner_project.to_string(),
-                home: home.clone(),
+                name,
             })
         } else {
             Err(format!(
@@ -406,17 +400,17 @@ fn gate_target(
     let (store, shape) = match resource {
         CairnResource::ThreadDbTable {
             project,
-            home,
+            name,
             table,
-        } => (thread(project, &home)?, PageReadShape::Rows { table }),
+        } => (thread(project, name)?, PageReadShape::Rows { table }),
         CairnResource::ThreadDbRow {
             project,
-            home,
+            name,
             table,
             ..
-        } => (thread(project, &home)?, PageReadShape::Row { table }),
-        CairnResource::ThreadDb { project, home } => match sql {
-            Some(sql) => (thread(project, &home)?, PageReadShape::Sql { sql }),
+        } => (thread(project, name)?, PageReadShape::Row { table }),
+        CairnResource::ThreadDb { project, name } => match sql {
+            Some(sql) => (thread(project, name)?, PageReadShape::Sql { sql }),
             None => return Err(catalog()),
         },
         CairnResource::DbTable { table } => (PageStore::App, PageReadShape::Rows { table }),
@@ -490,10 +484,10 @@ pub(crate) async fn target_scope(
         PageReadShape::Rows { table } | PageReadShape::Row { table } => Some(vec![table.clone()]),
         PageReadShape::Sql { sql } => match &target.store {
             PageStore::App => Some(statement_tables(&orch.db.local, sql).await?),
-            PageStore::Thread { project, home } => {
+            PageStore::Thread { project, name } => {
                 match orch
                     .resources()
-                    .open_thread_store(orch, project, home)
+                    .open_thread_store(orch, project, name)
                     .await
                     .map_err(PageCallError::Failed)?
                 {
@@ -504,8 +498,8 @@ pub(crate) async fn target_scope(
         },
     };
     Ok(match &target.store {
-        PageStore::Thread { home, .. } => {
-            json!({ "store": "thread", "thread": home.path(), "tables": tables })
+        PageStore::Thread { name, .. } => {
+            json!({ "store": "thread", "thread": name, "tables": tables })
         }
         PageStore::App => {
             if let Some(refusal) = tables

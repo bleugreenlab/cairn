@@ -1,7 +1,5 @@
 //! A content-identical later commit can publish first without becoming the physical source.
-use super::adoption_tests::{
-    assert_no_release, batch_item, boot, claim, observe_retry, result, HeldConflict,
-};
+use super::adoption_tests::{assert_no_release, batch_item, boot, claim, observe_retry, result};
 use super::*;
 use crate::storage::{check_lane_adoptions as claims, RowExt};
 use cairn_common::executor_protocol::ExecutorMessage;
@@ -115,7 +113,6 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
          VALUES('p','default','P','P',?1,'main',1,1)",
         (repo.to_string_lossy().into_owned(),),
     ).await.unwrap();
-    crate::projects::library_trust::trust_for_test(&db, "p").await;
     if crash {
         db.execute_script(
             "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
@@ -143,7 +140,6 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
         a.clone(),
         "smoke",
         None,
-        crate::execution::selection::RequestedSelection::Full,
     )
     .await
     .unwrap();
@@ -154,7 +150,6 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
         b.clone(),
         "smoke",
         None,
-        crate::execution::selection::RequestedSelection::Full,
     )
     .await
     .unwrap();
@@ -219,14 +214,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
     let ao = orch.clone();
     let mut raw_a = cairn_common::task::spawn(async move {
         ao.fleet
-            .submit_pure_verdict_check(
-                &ao,
-                request,
-                item,
-                None,
-                None,
-                crate::fleet::seat::CheckSeat::Ordinary,
-            )
+            .submit_pure_verdict_check(&ao, request, item, None, None, None)
             .await
     });
     let entry_id = loop {
@@ -289,17 +277,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
         let co = orch.clone();
         let task = cairn_common::task::spawn(async move {
             co.fleet
-                .submit_pure_verdict_check(
-                    &co,
-                    request,
-                    item,
-                    None,
-                    None,
-                    crate::fleet::seat::CheckSeat::Cadence {
-                        purpose: key,
-                        standing_from_unix_ms: 0,
-                    },
-                )
+                .submit_pure_verdict_check(&co, request, item, None, None, Some(key))
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
@@ -323,22 +301,17 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
     };
     let (_retry_guard, mut retries) =
         observe_retry(format!("remote-check:{REQUEST}:{ATTEMPT}:smoke"));
-    let mut crash_hold = None;
     if crash {
-        crash_hold = Some(HeldConflict::hold(&db, 4).await);
         db.execute_script(
             "CREATE TRIGGER cross_commit_crash BEFORE UPDATE OF state ON check_lane_adoption_waiters
-             WHEN NEW.state='recorded' BEGIN UPDATE fixture_conflict SET n = n + 1 WHERE id = 4; END;"
+             WHEN NEW.state='recorded' BEGIN SELECT RAISE(ABORT,'cross-commit crash after observation (Write-write conflict)'); END;"
         ).await.unwrap();
     }
-    // Held for the rest of the test: B's delivery keeps failing, as it did.
-    let mut _abort_hold = None;
     if abort_consumer {
-        _abort_hold = Some(HeldConflict::hold(&db, 5).await);
         db.execute_script(format!(
             "CREATE TRIGGER cross_commit_abort BEFORE UPDATE OF state ON check_lane_adoption_waiters
              WHEN NEW.state='delivered' AND NEW.consumer_ref='{}' BEGIN
-             UPDATE fixture_conflict SET n = n + 1 WHERE id = 5; END;", handles[1],
+             SELECT RAISE(ABORT,'cross-commit consumer held before delivery (Write-write conflict)'); END;", handles[1],
         ))
         .await
         .unwrap();
@@ -362,7 +335,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
                 tool_use_id: bstream,
                 node_kind: "manual-check".into(),
                 owner_job_id: None,
-                seat: crate::fleet::seat::CheckSeat::Ordinary,
+                purpose: None,
             },
             true,
             Arc::new(|_| {}),
@@ -419,7 +392,12 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
             .await
             .expect("actual waiter write failure must follow the B publication")
             .unwrap();
-        assert!(failure.contains("Write-write conflict"), "{failure}");
+        let expected = if crash {
+            "cross-commit crash after observation"
+        } else {
+            "cross-commit consumer held before delivery"
+        };
+        assert!(failure.contains(expected), "{failure}");
         assert!(!live_b.is_finished());
     }
     if !crash {
@@ -478,9 +456,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
             "p",
             CheckRunCommit {
                 evaluated: &a,
-                governing_revision: &cairn_config::project_source::ConfigRevision::InTreeCommit(
-                    a.clone(),
-                ),
+                defined_by: &a,
             },
             &ca.context.tree_hash,
             "manual-a",
@@ -536,9 +512,6 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
     assert!(cadence_delivery.is_ok());
     drop(cadence_delivery);
     assert_no_release(&mut frames);
-    if let Some(hold) = crash_hold.take() {
-        hold.release().await;
-    }
     db.execute("DROP TRIGGER cross_commit_crash", ())
         .await
         .unwrap();

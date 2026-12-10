@@ -276,9 +276,6 @@ impl Fleet {
     /// is held. This performs no disk, network waits or acknowledgement handling.
     pub fn publish_drain_projection(&self, config: &FleetConfig) {
         use cairn_config::drain::{DrainOwner, RuntimeDrainKind};
-        crate::operator_requests::republish::signal(
-            crate::operator_requests::republish::FactsInput::Drains,
-        );
         let owned_records: HashMap<_, _> =
             config.drain_records_executor_ids().into_iter().collect();
         let records = owned_records
@@ -652,7 +649,6 @@ mod tests {
             config,
             request: super::super::tests::targeted_request("macos"),
             batch: Some(ProcessBatch {
-                preview: None,
                 files: Vec::new(),
                 sequential: true,
                 stop_on_error: true,
@@ -689,7 +685,7 @@ mod tests {
                     name: "test".into(),
                     role: "main".into(),
                 },
-                process: Box::new(process),
+                process,
                 reservation: None,
             },
             granted_entry_id: None,
@@ -984,7 +980,7 @@ mod tests {
                         admission_kind: CellAdmissionKind::Command,
                         interactive: false,
                         execution_residency: None,
-                        seat: crate::fleet::seat::Seat::Ordinary,
+                        standing: false,
                     },
                     unix_time_ms(),
                 )
@@ -1059,7 +1055,7 @@ mod tests {
                     admission_kind: CellAdmissionKind::Command,
                     interactive: false,
                     execution_residency: None,
-                    seat: crate::fleet::seat::Seat::Ordinary,
+                    standing: false,
                 },
                 unix_time_ms(),
             )

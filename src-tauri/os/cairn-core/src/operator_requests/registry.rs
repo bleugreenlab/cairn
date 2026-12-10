@@ -15,7 +15,7 @@ use cairn_common::requests::{
     FencedCommandAcceptance, RequestAcceptance, RequestAttemptOutcome, RequestKind,
 };
 
-pub const REGISTERED_KINDS: &[&str] = &["rebuild", "lift_drain", "fenced_command", "secret_slot"];
+pub const REGISTERED_KINDS: &[&str] = &["rebuild", "lift_drain", "fenced_command"];
 
 pub use cairn_common::requests::AcceptancePolicy;
 
@@ -46,12 +46,6 @@ pub const DEFINITIONS: &[KindDefinition] = &[
         dependency:
             "the fenced_command consumer, which dispatches through the fleet's operator-act path",
         acceptance_policy: RequestKind::FencedCommand.acceptance_policy(),
-    },
-    KindDefinition {
-        name: "secret_slot",
-        actor: super::secret_slot::ACTOR,
-        dependency: "the secret_slot component, which publishes the card and answers it by supply",
-        acceptance_policy: RequestKind::SecretSlot.acceptance_policy(),
     },
 ];
 
@@ -157,16 +151,9 @@ pub(crate) trait RequestConsumer: Send + Sync {
 #[derive(Default)]
 pub struct RequestRegistry {
     adapters: RwLock<BTreeMap<&'static str, Arc<dyn RequestConsumer>>>,
-    /// Held by every carry evaluation (`carry::evaluate`), so two never
-    /// measure and write for one interrupted acceptance at once.
-    carry_gate: tokio::sync::Mutex<()>,
 }
 
 impl RequestRegistry {
-    pub(crate) fn carry_gate(&self) -> &tokio::sync::Mutex<()> {
-        &self.carry_gate
-    }
-
     pub(crate) fn register(&self, adapter: Arc<dyn RequestConsumer>) -> Result<(), String> {
         let entry = definition(adapter.kind())?;
         if entry.actor != adapter.actor() {

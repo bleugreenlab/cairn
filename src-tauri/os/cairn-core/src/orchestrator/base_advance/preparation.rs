@@ -11,9 +11,7 @@
 //! anything except the lock itself:
 //!
 //! 1. **Snapshot** (under the lock): read the declared base relationship from
-//!    the database, refuse a branch held by an in-flight run batch (an owner's
-//!    file commit instead defers the advance and lands on the branch's own
-//!    head beside it; see [`PreparationRequest::beside_run_batches`]), recover an
+//!    the database, refuse a branch held by an in-flight run batch, recover an
 //!    accepted install whose Git export never completed, and capture head `H`
 //!    and base `B` from one exact operation. The relationship is read under the
 //!    lock because every writer of `jobs.base_branch` and of the project default
@@ -104,6 +102,9 @@ use crate::storage::{LocalDb, RowExt};
 /// branch or base that keeps moving is reported instead of chased.
 pub(crate) const PREPARATION_ATTEMPTS: u32 = 3;
 
+/// The detached replay's budget, the same bound the background reconcile uses.
+pub(crate) const DEFAULT_COMPUTE_BUDGET: Duration = crate::jj::BACKGROUND_RECONCILE_BUDGET;
+
 /// How long one phase waits for the store writer lock before refusing as busy.
 pub(crate) const DEFAULT_LOCK_WAIT: Duration = crate::mcp::vcs::STORE_LOCK_TIMEOUT;
 
@@ -151,26 +152,6 @@ impl PreparationPurpose {
     }
 }
 
-impl PreparationRequest {
-    /// What asked for this preparation, specifically enough that the owner can
-    /// tell its own check request from its turn-end wave or a commit.
-    fn trigger(&self) -> String {
-        if let Some(named) = &self.check_request {
-            return format!("check request {named}");
-        }
-        if self.capturing_review_of.is_some() {
-            return "your turn-end checks".to_string();
-        }
-        match self.purpose {
-            PreparationPurpose::OwnerCommit => "a commit",
-            PreparationPurpose::OwnerMerge => "a merge",
-            PreparationPurpose::Check => "a check",
-            PreparationPurpose::Run => "a `run branch:`",
-        }
-        .to_string()
-    }
-}
-
 /// One demand for a managed branch's current base.
 #[derive(Clone)]
 pub(crate) struct PreparationRequest {
@@ -191,10 +172,7 @@ pub(crate) struct PreparationRequest {
     /// batch still does.
     pub(crate) sealed: Option<crate::mcp::handlers::run::SealedPublication>,
     pub(crate) purpose: PreparationPurpose,
-    /// The compute bound this preparation sizes for itself (an explicit
-    /// replay's). `None` keeps the orchestrator's automatic bound
-    /// ([`Orchestrator::automatic_compute_budget`]).
-    pub(crate) compute_budget: Option<Duration>,
+    pub(crate) compute_budget: Duration,
     pub(crate) lock_wait: Duration,
     /// An already-authorized resolution carry for the captured head. This
     /// module never computes one.
@@ -203,10 +181,6 @@ pub(crate) struct PreparationRequest {
     /// install keeps that wave (it is the one judging the prepared head);
     /// every other wave on the branch follows the patch rule.
     pub(crate) capturing_review_of: Option<String>,
-    /// The check request whose capture asks for this preparation, as the
-    /// owner's note names it: its `cairn://p/.../check-requests/N` address,
-    /// suite and filer, since the filer need not be the branch's owner.
-    pub(crate) check_request: Option<String>,
     /// The owner explicitly requested this replay (cairn/6197). An automatic
     /// timeout cooldown never blocks it, and its own timeout is reported to
     /// the requester instead of cooling the branch down. The caller sizes
@@ -248,12 +222,6 @@ pub(crate) struct PreparationRequest {
     /// its timeout key: when its budget started, how large it is, and the
     /// resolution semantics the carry alone does not show.
     pub(crate) explicit_cost: Option<super::replay_cost::ExplicitCost>,
-    /// An owner's file commit, which lands beside a running committing batch
-    /// rather than being refused by it: the batch's delta is merged onto
-    /// whatever head it finds when it publishes. The base advance itself still
-    /// never runs under the batch; it is deferred (`advance_pending`) at the
-    /// snapshot, and a hold that appears before install restarts the attempt.
-    pub(crate) beside_run_batches: bool,
 }
 
 /// `bound`, clamped to what is left of the request's deadline.
@@ -278,11 +246,10 @@ impl PreparationRequest {
             target_override: None,
             sealed: None,
             purpose,
-            compute_budget: None,
+            compute_budget: DEFAULT_COMPUTE_BUDGET,
             lock_wait: DEFAULT_LOCK_WAIT,
             carry: None,
             capturing_review_of: None,
-            check_request: None,
             explicit_replay: false,
             carry_base: None,
             exact_destination: None,
@@ -292,7 +259,6 @@ impl PreparationRequest {
             deadline: None,
             expected_head: None,
             explicit_cost: None,
-            beside_run_batches: false,
         }
     }
 
@@ -324,9 +290,6 @@ pub(crate) struct BaseRelationship {
     pub(crate) target_override: Option<String>,
     /// The branch actually prepared onto.
     pub(crate) base_branch: String,
-    /// The Cairn home the project's config source was selected under, so a
-    /// revalidation selects it from the same one.
-    pub(crate) home: PathBuf,
 }
 
 impl BaseRelationship {
@@ -524,7 +487,6 @@ impl PreparedBranch {
         };
         let relationship = load_relationship(
             db,
-            &prepared.home,
             &self.project_id,
             &self.branch,
             Some(&prepared.owner_job_id),
@@ -1119,14 +1081,10 @@ async fn prepare_branch_unobserved(
         store,
         repo_path,
         request: &request,
-        compute_budget: request
-            .compute_budget
-            .unwrap_or(orch.automatic_compute_budget),
         owned: std::sync::Mutex::new(request.reservation.clone()),
         pinned: std::sync::Mutex::new(None),
         recorded: std::sync::atomic::AtomicBool::new(false),
         fenced_here: std::sync::Mutex::new(None),
-        held_by_batch: std::sync::Mutex::new(None),
         started: std::time::Instant::now(),
         cost: std::sync::Mutex::new(AttemptCost::default()),
     };
@@ -1746,7 +1704,6 @@ pub(crate) async fn settle_branch_acceptances(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_publication_checkpoint(
     db: &LocalDb,
-    home: &Path,
     guard: &JjStoreGuard,
     reservation: &crate::orchestrator::BranchReservation,
     project_id: &str,
@@ -1761,7 +1718,7 @@ pub(crate) async fn record_publication_checkpoint(
     }
     // Enforced, not left to callers: an integration base never resets
     // claims, and only a managed branch (one with a live owner) has them.
-    if load_project_default_branch(db, home, project_id)
+    if load_project_default_branch(db, project_id)
         .await?
         .as_deref()
         == Some(branch)
@@ -2185,8 +2142,6 @@ struct Context<'a> {
     store: PathBuf,
     repo_path: String,
     request: &'a PreparationRequest,
-    /// The request's own compute budget, or the orchestrator's automatic one.
-    compute_budget: Duration,
     /// The reservation this preparation holds: inherited, or taken by
     /// [`Context::ensure_reserved`]. Released when preparation returns.
     owned: std::sync::Mutex<Option<Arc<crate::orchestrator::BranchReservation>>>,
@@ -2199,10 +2154,6 @@ struct Context<'a> {
     /// The fence this preparation recorded itself. Nothing more is spawned
     /// against the store through it: a writer it killed may still run.
     fenced_here: std::sync::Mutex<Option<String>>,
-    /// The run batch holding the branch at the latest held-branch check, when
-    /// the request lands beside it ([`PreparationRequest::beside_run_batches`])
-    /// instead of being refused: its hold clause.
-    held_by_batch: std::sync::Mutex<Option<String>>,
     started: std::time::Instant,
     /// What the latest attempt cost, for its replay cost sample.
     cost: std::sync::Mutex<AttemptCost>,
@@ -2303,7 +2254,7 @@ impl Context<'_> {
         self.request
             .explicit_cost
             .as_ref()
-            .map_or(self.compute_budget, |cost| cost.budget)
+            .map_or(self.request.compute_budget, |cost| cost.budget)
     }
 
     /// Record that an explicit replay's detached computation exhausted the
@@ -2551,24 +2502,6 @@ impl Context<'_> {
         Ok(reservation)
     }
 
-    async fn refuse_unpublished_default(
-        &self,
-        relationship: &BaseRelationship,
-    ) -> Result<(), PreparationRefusal> {
-        if relationship.base_branch != relationship.project_default {
-            return Ok(());
-        }
-        crate::orchestrator::unlanded_default::refuse_base_carry(
-            self.db,
-            &self.request.project_id,
-            Path::new(&self.repo_path),
-            &self.store,
-            &relationship.base_branch,
-        )
-        .await
-        .map_err(PreparationRefusal::Repository)
-    }
-
     async fn attempt(
         &self,
         attempt: u32,
@@ -2656,7 +2589,7 @@ impl Context<'_> {
         // the captured index under this same guard, before any repair,
         // cooldown, session or compute work.
         let (guard, (snapshot, prepared)) = {
-            let budget = self.compute_allowance(self.compute_budget);
+            let budget = self.compute_allowance(request.compute_budget);
             under_guard(guard, "check already prepared", move || {
                 let prepared = snapshot.already_prepared(budget);
                 (snapshot, prepared)
@@ -2740,10 +2673,6 @@ impl Context<'_> {
                 status: debt.status,
             }));
         }
-        // An already-current branch imports nothing from the default. Only a
-        // replay needs its source to agree with origin; install checks again
-        // because computation releases this guard.
-        self.refuse_unpublished_default(&relationship).await?;
         // A replay is needed. First the same safe repair the locked replay
         // always made: track origin's copy of this branch when it shares the
         // branch's lineage. It tracks only a remote the local bookmark equals or
@@ -2831,22 +2760,6 @@ impl Context<'_> {
             } else {
                 guard
             };
-        // A replay is needed and a committing batch holds the branch, bound to
-        // its current history: an owner's file commit lands on the branch's own
-        // head and the advance waits for the batch, computing nothing here.
-        if let Some(clause) = self.held_by_batch() {
-            drop(guard);
-            return self
-                .with_advance_pending(
-                    merge_mode,
-                    &relationship,
-                    &coordinate,
-                    attempt,
-                    recovered_export,
-                    Err(PreparationRefusal::Busy(BusyReason::RunBatch(clause))),
-                )
-                .await;
-        }
         // A session recorded at exactly this head and base already holds what
         // a replay here would compute: the same conflict. It is answered from
         // the record, so automatic preparation of the head the session holds
@@ -3025,7 +2938,7 @@ impl Context<'_> {
         // above, so they still take precedence.
         if request.explicit_replay {
             let key = self.timeout_key(&coordinate, merge_mode);
-            let allowance = within_deadline(request, self.compute_budget);
+            let allowance = within_deadline(request, request.compute_budget);
             #[cfg(test)]
             let allowance = tests::replay_allowance(&self.store, allowance, false);
             if let Some(blocker) = super::replay_cost::matching_blocker(self.db, &key, allowance)
@@ -3074,7 +2987,7 @@ impl Context<'_> {
         // to completion; its deadline is cooperative and it publishes nothing.
         let jj = self.jj.clone();
         let carry = request.carry.clone();
-        let budget = self.compute_allowance(self.compute_budget);
+        let budget = self.compute_allowance(request.compute_budget);
         #[cfg(test)]
         let budget = match budget {
             crate::jj::ComputeBudget::Finite(allowance) => {
@@ -3370,15 +3283,6 @@ impl Context<'_> {
             return Ok(Attempt::Raced(relationship_change(&relationship, &current)));
         }
         self.refuse_held_branch(&current).await?;
-        if let Some(clause) = self.held_by_batch() {
-            // Bound to the branch while this candidate computed: the next
-            // attempt defers the advance at its snapshot.
-            return Ok(Attempt::Raced(format!(
-                "{} took the branch during computation",
-                hold_clause_batch(&clause)
-            )));
-        }
-        self.refuse_unpublished_default(&current).await?;
         self.refuse_parent_conflict(&current).await?;
         self.refuse_fenced(&guard, &[branch]).await?;
         let current_merge_mode = crate::orchestrator::catch_up::mode_for(
@@ -3702,9 +3606,6 @@ impl Context<'_> {
                         warnings.push(format!(
                             "terminal checkout of `{branch}` for job `{job}` will refresh to the branch's then-current head when batch `{batch}` (running in this job's home) settles"
                         ));
-                    }
-                    if let Some(held) = super::terminal_checkout_hold(&refresh.held) {
-                        warnings.push(held);
                     }
                     if refresh.failed != 0 {
                         warnings.push(format!(
@@ -4145,13 +4046,9 @@ impl Context<'_> {
                 PreparationRefusal::Conflict(conflict)
                     if matches!(conflict.record, ConflictRecord::Session { .. })
             );
-        let batch_hold = request.beside_run_batches
-            && matches!(refusal, PreparationRefusal::Busy(BusyReason::RunBatch(_)));
-        // Classes deferred with or without a bound session.
-        let unconditional = timeout_class || batch_hold;
         if request.purpose != PreparationPurpose::OwnerCommit
             || request.explicit_replay
-            || !(unconditional || merge_conflict)
+            || !(timeout_class || merge_conflict)
         {
             return Err(refusal);
         }
@@ -4162,13 +4059,13 @@ impl Context<'_> {
         }
         self.refuse_fenced(&guard, &[branch]).await?;
         let (guard, bound) = self.bound_session(guard, coordinate, merge_mode).await?;
-        if bound.is_none() && !unconditional {
+        if bound.is_none() && !timeout_class {
             return Err(refusal);
         }
         let (guard, tree) = self.tree_of(guard, &coordinate.head).await?;
         drop(guard);
         let pending = match &bound {
-            Some(bound) if !unconditional => format!(
+            Some(bound) if !timeout_class => format!(
                 "`{branch}` catches up by merge: this commit lands on its head under conflict \
                  session {}, and the merge onto `{}` at {} is still pending ({refusal})",
                 bound.intent_id, coordinate.base_branch, coordinate.base
@@ -4256,7 +4153,10 @@ impl Context<'_> {
         // under its larger budget; its detached computation holds no lock. The
         // hold line names the explicit replay and the budget it ran under.
         let purpose = if self.request.explicit_replay {
-            format!("explicit replay, budget={}s", self.compute_budget.as_secs())
+            format!(
+                "explicit replay, budget={}s",
+                self.request.compute_budget.as_secs()
+            )
         } else {
             self.request.purpose.label().to_string()
         };
@@ -4285,7 +4185,6 @@ impl Context<'_> {
     async fn relationship(&self) -> Result<BaseRelationship, PreparationRefusal> {
         load_relationship(
             self.db,
-            &self.orch.config_dir,
             &self.request.project_id,
             &self.request.branch,
             self.request.owner_job_id.as_deref(),
@@ -4299,16 +4198,11 @@ impl Context<'_> {
     /// the up-to-date and session-bound answers included. A check or run is a
     /// snapshot, never a writer: the writer's branch permit decides later.
     /// The invoking batch's own verified sealed publication is the single
-    /// exemption. An owner's file commit
-    /// ([`PreparationRequest::beside_run_batches`]) is not refused by a run
-    /// batch: the hold is recorded ([`Self::held_by_batch`]), and the callers
-    /// defer the advance at the snapshot and restart an install it appeared
-    /// under, so the branch is never carried under the batch.
+    /// exemption.
     async fn refuse_held_branch(
         &self,
         relationship: &BaseRelationship,
     ) -> Result<(), PreparationRefusal> {
-        *self.held_by_batch.lock().unwrap() = None;
         if !self.request.purpose.actionable() {
             return Ok(());
         }
@@ -4340,12 +4234,6 @@ impl Context<'_> {
         .await
         {
             Ok(None) => {}
-            Ok(Some(batch))
-                if request.beside_run_batches
-                    && request.purpose == PreparationPurpose::OwnerCommit =>
-            {
-                *self.held_by_batch.lock().unwrap() = Some(batch.hold_clause());
-            }
             Ok(Some(batch)) => {
                 return Err(PreparationRefusal::Busy(BusyReason::RunBatch(
                     batch.hold_clause(),
@@ -4367,12 +4255,6 @@ impl Context<'_> {
             ))),
             Err(error) => Err(PreparationRefusal::Repository(error)),
         }
-    }
-
-    /// The hold clause of the run batch the latest held-branch check let this
-    /// owner's file commit land beside, if any.
-    fn held_by_batch(&self) -> Option<String> {
-        self.held_by_batch.lock().unwrap().clone()
     }
 
     /// Every purpose that would move the branch is held while its immediate
@@ -5109,7 +4991,7 @@ impl Context<'_> {
         if let Some(raced) = self.moved_since(relationship, coordinate).await? {
             return Ok(Attempt::Raced(raced));
         }
-        let budget = self.compute_budget;
+        let budget = self.request.compute_budget;
         let error = format!(
             "{}: detached preparation exceeded its {}s budget in {}",
             crate::jj::RECONCILE_TIMEOUT,
@@ -5194,29 +5076,8 @@ impl Context<'_> {
         let plain_conflict = diagnostic.condition == crate::jj::ConflictCondition::ContentConflict
             && diagnostic.validation.is_none()
             && diagnostic.scaffolding.is_none();
-        // One selected config source for both readings of the base's
-        // declarations. One that cannot be selected declares nothing, as an
-        // unreadable config does: the conflict stands.
-        let config = match crate::config::project_source_context::ProjectSourceContext::load_in(
-            self.db,
-            &self.orch.config_dir,
-            &self.request.project_id,
-        )
-        .await
-        {
-            Ok(config) => Arc::new(config),
-            Err(error) => {
-                log::warn!(
-                    "the config source of project {} could not be selected, so no declared \
-                     settlement applies at {}: {error}",
-                    self.request.project_id,
-                    coordinate.base
-                );
-                return Ok(SettleOutcome::None);
-            }
-        };
         let regenerable = if plain_conflict && !paths.is_empty() {
-            self.regenerate_rules_at(coordinate, config.clone())
+            self.regenerate_rules_at(coordinate)
                 .await
                 .filter(|rules| paths.iter().any(|path| rules.covers(path)))
                 .map(|rules| {
@@ -5246,7 +5107,7 @@ impl Context<'_> {
         }
         Ok(
             match self
-                .declared_plan(coordinate, diagnostic, regenerable.clone(), config)
+                .declared_plan(coordinate, diagnostic, regenerable.clone())
                 .await?
             {
                 DeclaredOutcome::Plan(_) if regenerable.is_some() && !actionable => {
@@ -5268,19 +5129,13 @@ impl Context<'_> {
     async fn regenerate_rules_at(
         &self,
         coordinate: &crate::jj::AdvanceCoordinate,
-        config: Arc<crate::config::project_source_context::ProjectSourceContext>,
     ) -> Option<crate::orchestrator::landing::RegenerateRules> {
-        let budget = self.compute_allowance(self.compute_budget);
+        let budget = self.compute_allowance(self.request.compute_budget);
         let jj = budget.scope(&self.jj.at_operation(&coordinate.operation));
         let (store, base) = (self.store.clone(), coordinate.base.clone());
         let read = tokio::task::spawn_blocking(move || {
             crate::orchestrator::landing::RegenerateRules::from_settings(
-                &crate::orchestrator::landing::landing_settings_at(
-                    &config.source(),
-                    &jj,
-                    &store,
-                    &base,
-                ),
+                &crate::orchestrator::landing::landing_settings_at(&jj, &store, &base),
             )
         });
         let result = match budget.duration() {
@@ -5316,7 +5171,6 @@ impl Context<'_> {
         coordinate: &crate::jj::AdvanceCoordinate,
         diagnostic: &crate::jj::ConflictDiagnostic,
         regenerable: Option<Arc<RegenerablePlan>>,
-        config: Arc<crate::config::project_source_context::ProjectSourceContext>,
     ) -> Result<DeclaredOutcome, PreparationRefusal> {
         use crate::orchestrator::conflict_session::{bounded_store_assessment, AssessmentScope};
         // An unreadable session must not silently drop the basis the plan
@@ -5342,7 +5196,7 @@ impl Context<'_> {
         // divergent operation heads outside the store guard.
         let planned = bounded_store_assessment(
             &self.jj.at_operation(&coordinate.operation),
-            self.compute_allowance(self.compute_budget),
+            self.compute_allowance(self.request.compute_budget),
             AssessmentScope {
                 phase: "declared merge plan",
                 branch: &self.request.branch,
@@ -5352,12 +5206,7 @@ impl Context<'_> {
                 let baseline =
                     super::replay_baseline_at(jj, &store, &branch, session.as_ref(), &head, &base)?
                         .unwrap_or_else(|| super::ReplayBaseline::fork_only(&fork));
-                let rules = crate::orchestrator::landing::merge_rules_at(
-                    &config.source(),
-                    jj,
-                    &store,
-                    &base,
-                );
+                let rules = crate::orchestrator::landing::merge_rules_at(jj, &store, &base);
                 let regenerated = |path: &str| {
                     regenerable
                         .as_ref()
@@ -5442,7 +5291,7 @@ impl Context<'_> {
         reopened.base = diagnostic.base.clone();
         let assessed = bounded_store_assessment(
             &self.jj.at_operation(&coordinate.operation),
-            self.compute_allowance(self.compute_budget),
+            self.compute_allowance(self.request.compute_budget),
             AssessmentScope {
                 phase: "conflict session basis",
                 branch: &self.request.branch,
@@ -5897,7 +5746,7 @@ impl Context<'_> {
             &installed.coordinate.base,
             &installed.coordinate.head,
             &installed.head,
-            &request.trigger(),
+            request.purpose,
         );
         for job in branch_owners(jobs) {
             let Some(run_id) = latest_run_for_job(self.db, &job.id) else {
@@ -6039,8 +5888,8 @@ const DEPENDENT_COUNT_CAP: usize = 512;
 const DEPENDENT_LOOKUP_BUDGET: Duration = Duration::from_secs(2);
 
 /// One parent's direct dependents. Seeks `idx_jobs_project_base_branch`
-/// (migration 0267); the plan is pinned by
-/// `base_advance::tests::the_dependent_lookup_seeks_project_and_base_branch`.
+/// (migration 0267, in both the private and team lineages); the plan is pinned
+/// by `the_dependent_lookup_seeks_its_index_in_both_lineages`.
 pub(super) const DEPENDENT_BRANCHES_SQL: &str = "SELECT DISTINCT TRIM(j.branch) FROM jobs j
       WHERE j.project_id = ?1 AND j.base_branch = ?2
         AND TRIM(COALESCE(j.branch, '')) <> ''
@@ -6190,7 +6039,6 @@ fn normalized(name: Option<String>) -> Option<String> {
 /// Read the relationship from the owner's declaration and the project default.
 pub(crate) async fn load_relationship(
     db: &LocalDb,
-    home: &Path,
     project_id: &str,
     branch: &str,
     owner_job_id: Option<&str>,
@@ -6226,7 +6074,7 @@ pub(crate) async fn load_relationship(
             bases,
         });
     }
-    let project_default = load_project_default_branch(db, home, project_id)
+    let project_default = load_project_default_branch(db, project_id)
         .await
         .map_err(PreparationRefusal::Repository)?
         .ok_or_else(|| PreparationRefusal::Unresolved {
@@ -6248,7 +6096,6 @@ pub(crate) async fn load_relationship(
             project_default,
             target_override: None,
             base_branch: target,
-            home: home.to_path_buf(),
         });
     }
     let target_override = normalized(target_override.map(str::to_string));
@@ -6268,7 +6115,6 @@ pub(crate) async fn load_relationship(
         project_default,
         target_override,
         base_branch,
-        home: home.to_path_buf(),
     })
 }
 
@@ -6540,20 +6386,8 @@ fn deferral_reason(refusal: &PreparationRefusal) -> String {
             "an automatic attempt at this head timed out and is cooling down until {}",
             unix_rfc3339(*retry_at)
         ),
-        PreparationRefusal::Busy(BusyReason::RunBatch(clause)) => format!(
-            "{} holds the branch until its commit is published",
-            hold_clause_batch(clause)
-        ),
         other => other.to_string(),
     }
-}
-
-/// The batch a run-batch hold clause describes, without its release text
-/// ("which carries a commit_msg and may commit…; cancel it with …").
-fn hold_clause_batch(clause: &str) -> &str {
-    clause
-        .split_once(super::HOLD_CLAUSE_RELEASE)
-        .map_or(clause, |(batch, _)| batch)
 }
 
 fn unix_rfc3339(seconds: i64) -> String {
@@ -6601,14 +6435,15 @@ fn build_preparation_clean_note(
     base_commit: &str,
     head_before: &str,
     head_after: &str,
-    trigger: &str,
+    purpose: PreparationPurpose,
 ) -> String {
     format!(
         "[Base branch update] Your branch `{branch}` was carried onto base `{base_branch}` at {} \
-         when {trigger} needed the current base (head {} -> {}). Nothing to resolve, and no manual \
+         when a {} needed the current base (head {} -> {}). Nothing to resolve, and no manual \
          rebase or force-push is needed. A clean advance is not a green build: rebuild and \
          re-run the checks that cover what the base changed.",
         short(base_commit),
+        purpose.label(),
         short(head_before),
         short(head_after),
     )
@@ -6786,7 +6621,6 @@ pub mod testing {
             home.path().to_path_buf(),
             crate::resource_support::testing::port(),
         )
-        .fixture_compute_budgets()
         .jj_binary_path(bin)
         .build();
         Harness {

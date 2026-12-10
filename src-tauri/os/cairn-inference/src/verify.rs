@@ -226,42 +226,12 @@ pub fn context_of(profile: &InferenceProfile) -> Option<u64> {
     {
         return Some(*context);
     }
-    flag_value(profile.engine.args(), CONTEXT_FLAGS)
-}
-
-/// The flags that bound how many tokens one forward pass takes: llama.cpp's
-/// physical and logical batch (it clamps the first to the second), and
-/// vLLM's per-step token budget.
-const BATCH_FLAGS: &[&str] = &[
-    "-ub",
-    "--ubatch-size",
-    "-b",
-    "--batch-size",
-    "--max-num-batched-tokens",
-];
-
-/// The longest single input, in tokens, `profile`'s engine embeds: its
-/// context, and on an engine that embeds a whole input in one pass, never
-/// more than its batch. llama.cpp refuses an embedding input over its
-/// physical batch however long its context, and vLLM a pooling input over
-/// its batched-token budget. `None` when the profile states neither.
-pub fn embed_input_limit(profile: &InferenceProfile) -> Option<u64> {
     let args = profile.engine.args();
-    BATCH_FLAGS
-        .iter()
-        .filter_map(|flag| flag_value(args, &[flag]))
-        .chain(context_of(profile))
-        .min()
-}
-
-/// The value given to the first of `flags` found in `args`: as the next
-/// argument, or as the next word of an argument that is a whole command line.
-fn flag_value(args: &[String], flags: &[&str]) -> Option<u64> {
     args.iter().enumerate().find_map(|(i, arg)| {
-        if flags.contains(&arg.as_str()) {
+        if CONTEXT_FLAGS.contains(&arg.as_str()) {
             return args.get(i + 1)?.parse().ok();
         }
-        flags.iter().find_map(|flag| {
+        CONTEXT_FLAGS.iter().find_map(|flag| {
             let words: Vec<&str> = arg.split_whitespace().collect();
             let at = words.iter().position(|w| w.trim_matches('\'') == *flag)?;
             words.get(at + 1)?.trim_matches('\'').parse().ok()
@@ -512,25 +482,6 @@ mod tests {
     }
 
     #[test]
-    fn an_embedding_input_is_bounded_by_the_context_and_the_batch() {
-        // llama.cpp embeds an input in one physical batch, whatever its context.
-        let llama = profile(vec![
-            "llama-server",
-            "--embeddings",
-            "-c",
-            "32768",
-            "-b",
-            "8192",
-            "-ub",
-            "8192",
-        ]);
-        assert_eq!(embed_input_limit(&llama), Some(8_192));
-        let vllm = profile(vec!["exec vllm serve {model} --max-model-len 4096"]);
-        assert_eq!(embed_input_limit(&vllm), Some(4_096));
-        assert_eq!(embed_input_limit(&profile(vec!["serve"])), None);
-    }
-
-    #[test]
     fn a_native_context_setting_is_the_context_and_clamps_in_place() {
         let mut native = profile(vec![]);
         native.engine = Engine::Native(Native {
@@ -548,7 +499,6 @@ mod tests {
             args: vec!["serve".into()],
             env: BTreeMap::new(),
             context: None,
-            disk_cache_bytes: None,
         });
         assert_eq!(context_of(&native), None);
         assert_eq!(clamp_context(&native, 1_000), None);

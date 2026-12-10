@@ -128,7 +128,6 @@ pub fn appearance(
         ),
         VerificationStrength::new("client-key").map_err(|error| error.to_string())?,
         at,
-        Vec::new(),
     )
     .map_err(|error| error.to_string())?;
     let evidence = AppearanceEvidence::new(
@@ -184,9 +183,8 @@ fn insert_error(error: impl std::fmt::Display) -> String {
     }
 }
 
-/// Record a new client named `name` with a fresh key. The key is returned once
-/// and never stored. Doors mint through [`mint_client`], which also hides the
-/// key from transcripts and grants what the client was minted with.
+/// Mint a key for a new client named `name`. The key is returned once and
+/// never stored.
 pub async fn mint(db: &LocalDb, name: &str) -> Result<(ServedApiClient, String), String> {
     let name = validate_name(name)?;
     let key = format!("{KEY_PREFIX}{}", hex(&rand::random::<[u8; 24]>()));
@@ -205,87 +203,6 @@ pub async fn mint(db: &LocalDb, name: &str) -> Result<(ServedApiClient, String),
         .await
         .map_err(insert_error)?;
     Ok((client, key))
-}
-
-/// The workspace's OpenRouter account, which a client's remote use spends.
-pub fn remote_account(orch: &crate::orchestrator::Orchestrator) -> Result<String, String> {
-    crate::backends::openrouter::openrouter_api_account(orch)
-        .map(|(account, _)| account)
-        .ok_or_else(|| "remote use spends the workspace's OpenRouter account, and none is configured; add one at cairn://models/accounts first".to_string())
-}
-
-/// Mint a client with what it may do beyond Cairn's own models: remote use
-/// of `remote_account` (the workspace's OpenRouter account) and the
-/// correspondent profile. Every door that mints calls this. The key is
-/// registered with the scrubber, so no transcript or streamed reply ever
-/// carries it, and is returned once; Cairn keeps only its hash.
-pub async fn mint_client(
-    db: &LocalDb,
-    name: &str,
-    remote_account: Option<&str>,
-    correspond: bool,
-    provenance: AuthorityProvenance,
-) -> Result<(ServedApiClient, String), String> {
-    let (client, key) = mint(db, name).await?;
-    crate::security::broker::backend::register_injected(API_ISSUER, &client.id, &key);
-    if let Some(account) = remote_account {
-        grant_remote(
-            db,
-            &client,
-            super::REMOTE_PROVIDER,
-            account,
-            provenance.clone(),
-        )
-        .await?;
-    }
-    if correspond {
-        grant_correspondence(db, &client, provenance).await?;
-    }
-    Ok((client, key))
-}
-
-/// A client the operator minted at [`OPERATOR_CLIENT_SURFACE`], with its key,
-/// which the page shows once.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MintedClient {
-    pub client: ClientSummary,
-    pub key: String,
-}
-
-/// The operator's mint from [`OPERATOR_CLIENT_SURFACE`]. Minting there is the
-/// operator's own decision, so it asks nobody, and the key goes back to the
-/// page rather than to a key file. `operator` is the label the runner derived
-/// from the verified invoke identity.
-pub async fn mint_as_operator(
-    orch: &crate::orchestrator::Orchestrator,
-    name: &str,
-    remote: bool,
-    operator: &str,
-) -> Result<MintedClient, String> {
-    let account = remote.then(|| remote_account(orch)).transpose()?;
-    let db = &orch.db.local;
-    let (client, key) = mint_client(
-        db,
-        name,
-        account.as_deref(),
-        false,
-        AuthorityProvenance {
-            issuer: "operator_served_api".to_string(),
-            decision_actor: None,
-            appearance_snapshot: None,
-            approver: None,
-            request_uri: None,
-            node_uri: None,
-            rationale: Some(format!("minted by {operator} at {OPERATOR_CLIENT_SURFACE}")),
-        },
-    )
-    .await?;
-    let last = last_requests(db).await?;
-    Ok(MintedClient {
-        client: summary(db, &client, &last).await?,
-        key,
-    })
 }
 
 /// Where a minted key is handed to the operator: an owner-only file under the

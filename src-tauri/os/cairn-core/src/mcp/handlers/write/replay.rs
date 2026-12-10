@@ -22,10 +22,11 @@
 //!
 //! # The identity a delivery has
 //!
-//! A carried provider id is paired with the authenticated run. An independently
-//! available transcript match takes precedence; callers without a carried id
-//! retain the bounded transcript retry. Selection is frozen through the write
-//! handler and final result formatting. See [`tool_use_correlation`] for why a claim is
+//! The MCP `tools/call` transport carries no provider tool-use id, so `cairn-cmd`
+//! sends `tool_use_id: None` for every tool; only the Cairn-native tool loop
+//! populates it. The id has to be correlated from the current turn's transcript
+//! instead, exactly as a suspending `run` batch, a `waitFor`, and a workflow
+//! invocation already do. See [`tool_use_correlation`] for why that claim is
 //! exclusive and refuses a tie rather than guessing.
 //!
 //! Correlating rather than hashing the payload is what makes this a guard on
@@ -59,51 +60,10 @@
 //! whether it actually claimed the row, and only that delivery may
 //! [`finalize_report`].
 
-use crate::mcp::handlers::tool_use_correlation::{
-    try_claim_available_tool_use_id, try_claim_tool_use_id, Claim,
-};
+use crate::mcp::handlers::tool_use_correlation::{claim_tool_use_id, Claim};
 use crate::mcp::types::{ChangePayload, McpCallbackRequest};
 use crate::orchestrator::Orchestrator;
 use crate::storage::{LocalDb, RowExt};
-
-tokio::task_local! {
-    /// The delivery before resource-specific payload adjustments. Nested writes
-    /// scope their own input so applying a stored preview never inherits the
-    /// outer apply call's identity.
-    pub(super) static DELIVERY_INPUT: serde_json::Value;
-}
-
-tokio::task_local! {
-    static DELIVERY_CALL: std::sync::Arc<tokio::sync::OnceCell<DeliveryCall>>;
-    static SERVING_WRITE: ();
-}
-
-/// Cover dispatch's final formatting as well as the handler. Absence is cached
-/// too: a late assistant event cannot give an unguarded delivery a new identity.
-pub(crate) async fn scope_delivery<F: std::future::Future>(future: F) -> F::Output {
-    DELIVERY_CALL
-        .scope(std::sync::Arc::new(tokio::sync::OnceCell::new()), future)
-        .await
-}
-
-pub(super) async fn scope_write<F: std::future::Future>(future: F) -> F::Output {
-    let nested = SERVING_WRITE.try_with(|_| ()).is_ok();
-    let future = SERVING_WRITE.scope((), future);
-    if nested || DELIVERY_CALL.try_with(|_| ()).is_err() {
-        scope_delivery(future).await
-    } else {
-        future.await
-    }
-}
-
-pub(super) fn delivery_identity(
-    request: &McpCallbackRequest,
-    home_uri: &str,
-) -> Option<serde_json::Value> {
-    DELIVERY_INPUT
-        .try_with(|input| change_identity(input, home_uri))
-        .unwrap_or_else(|_| change_identity(&request.payload, home_uri))
-}
 
 #[cfg(feature = "test-utils")]
 use std::sync::{
@@ -186,57 +146,6 @@ async fn hold_settled_delivery(call: &WriteCall) {
 #[cfg(not(feature = "test-utils"))]
 async fn hold_settled_delivery(_call: &WriteCall) {}
 
-/// Ledger keys whose reads fail, keyed by `(run_id, tool_use_id)`.
-#[cfg(feature = "test-utils")]
-static FAILING_LEDGER_READS: OnceLock<Mutex<std::collections::HashSet<(String, String)>>> =
-    OnceLock::new();
-
-/// Make every ledger READ of one call fail until the returned guard drops,
-/// while its INSERT still succeeds or collides as usual: the shape of a
-/// redelivery that finds its row present but cannot read it. Production never
-/// registers one.
-#[cfg(feature = "test-utils")]
-pub fn fail_ledger_reads(run_id: &str, tool_use_id: &str) -> LedgerReadFailure {
-    let key = (run_id.to_string(), tool_use_id.to_string());
-    FAILING_LEDGER_READS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .insert(key.clone());
-    LedgerReadFailure(key)
-}
-
-/// See [`fail_ledger_reads`].
-#[cfg(feature = "test-utils")]
-pub struct LedgerReadFailure((String, String));
-
-#[cfg(feature = "test-utils")]
-impl Drop for LedgerReadFailure {
-    fn drop(&mut self) {
-        if let Some(keys) = FAILING_LEDGER_READS.get() {
-            keys.lock().unwrap().remove(&self.0);
-        }
-    }
-}
-
-#[cfg(feature = "test-utils")]
-fn injected_read_failure(call: &WriteCall) -> Result<(), String> {
-    let failing = FAILING_LEDGER_READS.get().is_some_and(|keys| {
-        keys.lock()
-            .unwrap()
-            .contains(&(call.run_id.clone(), call.id.clone()))
-    });
-    if failing {
-        return Err("read the write-replay ledger: injected read failure".to_string());
-    }
-    Ok(())
-}
-
-#[cfg(not(feature = "test-utils"))]
-fn injected_read_failure(_call: &WriteCall) -> Result<(), String> {
-    Ok(())
-}
-
 /// The provider `write` call a delivery came from, or `None` when this delivery
 /// has no identity to be deduplicated by.
 ///
@@ -245,134 +154,52 @@ fn injected_read_failure(_call: &WriteCall) -> Result<(), String> {
 /// it buys no protection, and a key derived from something other than the call
 /// (a payload hash, say) would collapse two edits the agent deliberately made.
 /// A delivery with no identity applies exactly as it did before this guard
-/// existed. A delivery is proven to have none when it has no run, or when its
-/// run was read and has no home: without a home its input has no digest, so a
-/// carried id could never be verified against a row and is ignored, as it was
-/// before carried ids were trusted. One whose run, home, or transcript could
-/// not be read is [`IdentityUnavailable`] instead. The answer, either way, is
-/// fixed for the whole delivery.
+/// existed.
 pub(super) async fn invoking_write_call(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-) -> DeliveryCall {
-    if let Ok(call) = DELIVERY_CALL.try_with(|cell| cell.get().cloned()) {
-        if let Some(call) = call {
-            return call;
-        }
-        // OnceCell serializes concurrent resolution as well as retaining None.
-        let cell = DELIVERY_CALL.with(std::sync::Arc::clone);
-        return cell
-            .get_or_init(|| resolve_write_call(orch, request))
-            .await
-            .clone();
+) -> Option<WriteCall> {
+    let run_id = request.run_id.clone()?;
+    if let Some(id) = request.tool_use_id.clone() {
+        return Some(WriteCall { run_id, id });
     }
-    resolve_write_call(orch, request).await
-}
 
-/// The provider call a delivery belongs to: `Ok(None)` when it provably has
-/// none, `Err` when that could not be established.
-pub(super) type DeliveryCall = Result<Option<WriteCall>, IdentityUnavailable>;
-
-/// Something a delivery's identity depends on (its run, the run's home, the
-/// transcript's open calls) could not be read. This is not the absence of an
-/// identity: an earlier delivery of the same call may already have taken
-/// effect, and nothing here can tell, so the delivery is refused before any
-/// effect and records no row. Retrying it is safe.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct IdentityUnavailable(String);
-
-impl std::fmt::Display for IdentityUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl IdentityUnavailable {
-    pub(super) fn message(&self) -> String {
-        format!(
-            "Not applied: Cairn could not establish which call this write delivery belongs to ({self}), so it could not tell whether an earlier delivery of it already took effect. Nothing was applied by this delivery; sending the same write again is safe."
-        )
-    }
-}
-
-async fn resolve_write_call(orch: &Orchestrator, request: &McpCallbackRequest) -> DeliveryCall {
-    let Some(run_id) = request.run_id.clone() else {
-        return Ok(None);
-    };
-    let unavailable = |what: &str, error: String| IdentityUnavailable(format!("{what}: {error}"));
     let (ctx, db) = crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
         .await
-        .map_err(|error| unavailable("its run could not be resolved", error))?;
-    // Without the home, neither this input's digest nor the transcript match
-    // can be computed. A home that could not be READ refuses here, before any
-    // row exists, so a transient failure never records a row no redelivery
-    // could verify. A run that provably has no home has no identity at all.
-    let home_uri = match crate::mcp::handlers::run_context::resolve_home_uri_by_run_id(
-        &db,
-        &ctx.run_id,
-    )
-    .await
-    .map_err(|error| unavailable("its run's home could not be read", error.to_string()))?
-    {
-        Ok(home_uri) => home_uri,
-        Err(reason) => {
-            log::debug!("write for run {run_id} has no home ({reason}); it cannot be guarded against replay, and any carried tool-use id is ignored");
-            return Ok(None);
-        }
-    };
-    let expected = delivery_identity(request, &home_uri);
-    let input_digest = expected.as_ref().map(input_digest);
-    let carried = request.tool_use_id.clone().map(|id| WriteCall {
-        run_id: run_id.clone(),
-        id,
-        source: IdentitySource::Carried,
-        input_digest: input_digest.clone(),
-    });
-    let turn_id = orch.process_state.get_current_turn_id(&run_id);
-    let transcript = match (turn_id, expected.as_ref()) {
-        (Some(turn_id), Some(expected)) => {
-            let matches = |name: &str, input: &serde_json::Value| {
-                is_this_writes_call(name, input, expected, &home_uri)
-            };
-            let claim = if carried.is_some() {
-                try_claim_available_tool_use_id(&db, &ctx.run_id, &turn_id, matches).await
-            } else {
-                try_claim_tool_use_id(&db, &ctx.run_id, &turn_id, matches).await
-            };
-            Some(claim.map_err(|error| {
-                unavailable(
-                    "the transcript's open calls could not be read",
-                    error.to_string(),
-                )
-            })?)
-        }
-        _ => None,
-    };
-    Ok(match transcript {
-        Some(Claim::One(id)) => {
-            if let Some(asserted) = &carried {
-                if asserted.id != id {
-                    log::warn!("write identity mismatch for run {run_id}: carried tool_use_id {} disagrees with transcript {id}; using transcript", asserted.id);
-                }
-            }
-            Some(WriteCall {
-                run_id,
-                id,
-                source: IdentitySource::Transcript,
-                input_digest,
-            })
-        }
-        Some(Claim::Ambiguous(count)) => {
-            log::warn!("write for run {run_id} matches {count} indistinguishable open write calls; retaining carried identity if available");
-            carried
-        }
-        _ => {
-            if carried.is_none() {
-                log::debug!("write for run {run_id} found no unanswered `write` call of its own in the transcript; it cannot be guarded against replay");
-            }
-            carried
-        }
+        .ok()?;
+    let turn_id = orch.process_state.get_current_turn_id(&ctx.run_id)?;
+    let home_uri = crate::mcp::handlers::run_context::lookup_home_uri(&db, request)
+        .await
+        .ok()?;
+    let expected = change_identity(&request.payload, &home_uri)?;
+    match claim_tool_use_id(&db, &ctx.run_id, &turn_id, |name, input| {
+        is_this_writes_call(name, input, &expected, &home_uri)
     })
+    .await
+    {
+        Claim::One(id) => Some(WriteCall {
+            run_id: ctx.run_id,
+            id,
+        }),
+        // Both refusals cost this delivery its guard and nothing else: it applies
+        // as it did before. They are logged rather than passed over in silence,
+        // because a write that cannot name its own call is a write the echo can
+        // still reach.
+        Claim::None => {
+            log::debug!(
+                "write for run {} found no unanswered `write` call of its own in the transcript; it cannot be guarded against replay",
+                ctx.run_id
+            );
+            None
+        }
+        Claim::Ambiguous(count) => {
+            log::warn!(
+                "write for run {} matches {count} indistinguishable open `write` calls, so it cannot claim one without risking another call's identity; it cannot be guarded against replay",
+                ctx.run_id
+            );
+            None
+        }
+    }
 }
 
 const FILE_REPLAY_LEASE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -385,64 +212,20 @@ fn wall_clock_ms() -> i64 {
 
 const STILL_COMPLETING: &str = "A prior delivery of this write is still completing; replay ownership could not be acquired safely.";
 
-/// The row under this id was recorded for a different input.
-pub(super) const INPUT_DIFFERS: &str = "Not applied: this write's tool-use id already has a recorded result for a different input, so that result cannot answer this call. Nothing was applied by this delivery. Read the targets before sending the write again as a new call.";
-
-/// The row under this id cannot be matched to this input either way.
-pub(super) const INPUT_UNVERIFIED: &str = "Not applied: this write's tool-use id already has a recorded result that Cairn cannot match to this input (the result was recorded before Cairn kept input digests, or this input is not a well-formed change batch), so it cannot answer this call and this delivery cannot safely apply under the same id. Nothing was applied by this delivery. Read the targets before sending the write again as a new call.";
-
-/// Why a delivery is refused before anything it could apply has run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Refusal {
-    /// The row under its id was recorded for a different input; see
-    /// [`INPUT_DIFFERS`].
-    Differs,
-    /// The row under its id cannot be matched to this input, which is not
-    /// evidence that the input differs; see [`INPUT_UNVERIFIED`].
-    Unverified,
-    /// The ledger could not be read or written, so whether an earlier delivery
-    /// of this call took effect is unknown.
-    LedgerUnavailable(String),
-}
-
-impl Refusal {
-    pub(super) fn message(&self) -> String {
-        match self {
-            Self::Differs => INPUT_DIFFERS.to_string(),
-            Self::Unverified => INPUT_UNVERIFIED.to_string(),
-            Self::LedgerUnavailable(error) => format!(
-                "Not applied: the write-replay ledger could not be read or written ({error}), so Cairn could not tell whether an earlier delivery of this call already took effect. Nothing was applied by this delivery; sending the same write again is safe."
-            ),
-        }
-    }
-}
-
-/// Answer a delivery whose key already has a row: the replay, or, for a row
-/// this delivery cannot own or a ledger it cannot read, every item of
-/// `changes` refused.
-pub(super) async fn answer_file_replay(
-    db: &LocalDb,
-    call: &WriteCall,
-    changes: &[crate::mcp::types::ChangeItem],
-) -> String {
-    let refuse = |refusal: Refusal| super::refused_delivery(changes, &refusal.message());
+pub(super) async fn answer_file_replay(db: &LocalDb, call: &WriteCall) -> String {
     // A batch carrying a resource item claims its row behind the pending
     // marker, and that row's `finalized` column is already set, so the
     // ownership wait below would hand the marker back as if it were a report.
-    // Both waits check the row's input digest before answering with it.
-    match ledger_row(db, call).await {
-        Err(error) => return refuse(Refusal::LedgerUnavailable(error)),
-        Ok(Some(row)) if is_pending(&row.report) => {
-            let deadline = tokio::time::Instant::now() + RESOURCE_CLAIM_WAIT;
-            return match await_settled_report(db, call, deadline).await {
-                Some(ResourceClaim::Replayed(report)) => mark_as_replay(&report),
-                Some(ResourceClaim::Refused(refusal)) => refuse(refusal),
-                Some(ResourceClaim::Claimed | ResourceClaim::Stalled) | None => {
-                    STILL_COMPLETING.to_string()
-                }
-            };
-        }
-        Ok(_) => {}
+    if recorded_report(db, call)
+        .await
+        .is_some_and(|row| is_pending(&row))
+    {
+        return match await_settled_report(db, call, RESOURCE_CLAIM_WAIT).await {
+            ResourceClaim::Replayed(report) => mark_as_replay(&report),
+            ResourceClaim::Claimed | ResourceClaim::Stalled | ResourceClaim::Unguarded => {
+                STILL_COMPLETING.to_string()
+            }
+        };
     }
     match await_file_replay_or_takeover(db, call).await {
         FileReplayClaim::Replayed(report) => mark_as_replay(&report),
@@ -452,7 +235,6 @@ pub(super) async fn answer_file_replay(
             }
             STILL_COMPLETING.to_string()
         }
-        FileReplayClaim::Refused(refusal) => refuse(refusal),
         FileReplayClaim::Stalled => STILL_COMPLETING.to_string(),
     }
 }
@@ -480,36 +262,16 @@ async fn await_file_replay_or_takeover_with_lease(
         std::cmp::min(std::time::Duration::from_millis(50), lease / 4),
     );
     loop {
-        if let Err(error) = injected_read_failure(call) {
-            return FileReplayClaim::Refused(Refusal::LedgerUnavailable(error));
-        }
-        let row = match db.read(|conn| {
+        let row = db.read(|conn| {
             let run_id = call.run_id.clone(); let tool_use_id = call.id.clone();
             Box::pin(async move {
-                let mut rows = conn.query("SELECT report, finalized, owner_token, claimed_at, input_digest FROM write_replay_ledger WHERE run_id=?1 AND tool_use_id=?2", cairn_db::turso::params![run_id, tool_use_id]).await?;
-                Ok(match rows.next().await? { Some(row) => Some((row.text(0)?, row.i64(1)? != 0, row.opt_text(2)?, row.opt_i64(3)?, row.opt_text(4)?)), None => None })
+                let mut rows = conn.query("SELECT report, finalized, owner_token, claimed_at FROM write_replay_ledger WHERE run_id=?1 AND tool_use_id=?2", cairn_db::turso::params![run_id, tool_use_id]).await?;
+                Ok(match rows.next().await? { Some(row) => Some((row.text(0)?, row.i64(1)? != 0, row.opt_text(2)?, row.opt_i64(3)?)), None => None })
             })
-        }).await {
-            Ok(row) => row,
-            Err(error) => {
-                return FileReplayClaim::Refused(Refusal::LedgerUnavailable(format!(
-                    "read the write-replay ledger: {error}"
-                )))
-            }
-        };
-        let Some((report, finalized, old_owner, claimed_at, input_digest)) = row else {
+        }).await.ok().flatten();
+        let Some((report, finalized, old_owner, claimed_at)) = row else {
             return FileReplayClaim::Stalled;
         };
-        let row = LedgerRow {
-            report,
-            input_digest,
-        };
-        // Neither replayed nor taken over: another input's row is not this
-        // delivery's to answer with or to complete.
-        if let Err(refusal) = call.verdict(&row) {
-            return FileReplayClaim::Refused(refusal);
-        }
-        let report = row.report;
         if finalized {
             return FileReplayClaim::Replayed(report);
         }
@@ -556,18 +318,7 @@ pub(super) struct ReplayOwner {
 pub(super) enum FileReplayClaim {
     Replayed(String),
     TakenOver { owner: ReplayOwner, report: String },
-    Refused(Refusal),
     Stalled,
-}
-
-/// How a delivery came by its call id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IdentitySource {
-    /// The caller asserted the id (provider metadata or a native caller). The
-    /// assertion alone does not prove a recorded row is this call's.
-    Carried,
-    /// The transcript's own invocation of this input named the id.
-    Transcript,
 }
 
 /// The provider call one delivery of a `write` belongs to.
@@ -575,32 +326,9 @@ enum IdentitySource {
 pub(crate) struct WriteCall {
     run_id: String,
     id: String,
-    source: IdentitySource,
-    /// [`input_digest`] of this delivery's normalized input; `None` when the
-    /// input is not a well-formed change batch. A home that could not be
-    /// resolved never gets this far: see [`IdentityUnavailable`].
-    input_digest: Option<String>,
 }
 
 impl WriteCall {
-    /// Whether this delivery may be answered with `row`, and if not, why.
-    ///
-    /// A row recorded for a different input never answers a delivery, however
-    /// its id was found. A row with no digest was written before digests were
-    /// kept: a transcript-correlated id already matched this input to its own
-    /// invocation, so it replays such a row as it always has, but a carried id
-    /// is only the caller's assertion and cannot verify it. That, and a
-    /// delivery whose input could not be digested, is unverified rather than
-    /// different.
-    fn verdict(&self, row: &LedgerRow) -> Result<(), Refusal> {
-        match (self.source, &self.input_digest, &row.input_digest) {
-            (_, Some(mine), Some(recorded)) if mine == recorded => Ok(()),
-            (_, Some(_), Some(_)) => Err(Refusal::Differs),
-            (IdentitySource::Transcript, Some(_), None) => Ok(()),
-            _ => Err(Refusal::Unverified),
-        }
-    }
-
     pub(super) fn tool_use_id(&self) -> &str {
         &self.id
     }
@@ -609,7 +337,8 @@ impl WriteCall {
         &self.run_id
     }
 
-    /// Register the current delivery under its selected canonical call.
+    /// Register the current delivery under this call, for a call its delivery
+    /// did not name and that was found in the transcript instead.
     pub(super) fn register_found(&self, orch: &Orchestrator) -> WriteRegistration {
         orch.write_stops.enter(
             &self.run_id,
@@ -648,13 +377,12 @@ impl WriteReplayProbe {
         recorded_report_checked(&self.db, &self.call)
             .await
             .map(|report| report.is_some())
-            .map_err(|error| Refusal::LedgerUnavailable(error).message())
     }
 }
 
 /// Whether a recorded tool invocation is the `write` call this delivery came
 /// from.
-pub(super) fn is_this_writes_call(
+fn is_this_writes_call(
     name: &str,
     input: &serde_json::Value,
     expected: &serde_json::Value,
@@ -675,52 +403,26 @@ pub(super) fn is_this_writes_call(
 /// correlation with older transcript deliveries that may carry a client-expanded
 /// target, without weakening target identity: two otherwise identical calls aimed
 /// at different resources remain distinct.
-pub(super) fn change_identity(
-    input: &serde_json::Value,
-    home_uri: &str,
-) -> Option<serde_json::Value> {
+fn change_identity(input: &serde_json::Value, home_uri: &str) -> Option<serde_json::Value> {
     // The host serves the normalized form of a call while the transcript
     // records what the agent wrote; both sides are compared normalized.
     let mut input = input.clone();
     cairn_common::change_validation::normalize_change_value(&mut input);
     let mut payload = serde_json::from_value::<ChangePayload>(input).ok()?;
     for item in &mut payload.changes {
-        if let Some(resolved) =
-            crate::resource_support::home::resolve_home_relative_against(home_uri, &item.target)
+        if let Some(suffix) = item
+            .target
+            .strip_prefix("cairn:~/")
+            .or_else(|| (item.target == "cairn:~").then_some(""))
         {
-            item.target = resolved;
+            item.target = if suffix.is_empty() {
+                home_uri.to_string()
+            } else {
+                format!("{}/{}", home_uri.trim_end_matches('/'), suffix)
+            };
         }
     }
     serde_json::to_value(payload).ok()
-}
-
-/// The digest a ledger row binds to its key: SHA-256 over `identity` (a
-/// [`change_identity`]) serialized with every object's keys sorted, so the
-/// digest does not depend on how a map happens to order its keys. The input
-/// itself is never stored.
-fn input_digest(identity: &serde_json::Value) -> String {
-    fn canonical(value: &serde_json::Value) -> serde_json::Value {
-        match value {
-            serde_json::Value::Object(map) => {
-                let mut entries: Vec<_> = map.iter().collect();
-                entries.sort_by(|a, b| a.0.cmp(b.0));
-                serde_json::Value::Object(
-                    entries
-                        .into_iter()
-                        .map(|(key, value)| (key.clone(), canonical(value)))
-                        .collect(),
-                )
-            }
-            serde_json::Value::Array(items) => {
-                serde_json::Value::Array(items.iter().map(canonical).collect())
-            }
-            other => other.clone(),
-        }
-    }
-    use sha2::Digest;
-    hex::encode(sha2::Sha256::digest(
-        canonical(identity).to_string().as_bytes(),
-    ))
 }
 
 /// The report a previous delivery of this call already produced, if any.
@@ -739,23 +441,21 @@ pub(super) async fn checkpoint_blocking_report(
     } else {
         format!("{RESOURCE_PENDING}\n{report}")
     };
-    // Only this input's own row is checkpointed: a row another input recorded
-    // under the id is that delivery's answer, not this one's to rewrite.
     let updated = db.execute(
-        "UPDATE write_replay_ledger SET report=?3 WHERE run_id=?1 AND tool_use_id=?2 AND (report=?4 OR ?5=1) AND input_digest IS ?6",
+        "UPDATE write_replay_ledger SET report=?3 WHERE run_id=?1 AND tool_use_id=?2 AND (report=?4 OR ?5=1)",
         cairn_db::turso::params![
             call.run_id.clone(), call.id.clone(), checkpoint.clone(), RESOURCE_PENDING,
-            i64::from(ordinary_claim == LedgerClaim::Claimed), call.input_digest.clone(),
+            i64::from(ordinary_claim == LedgerClaim::Claimed),
         ],
     ).await.map_err(|e| e.to_string())?;
     let saved = updated == 1
         // A batch whose file edits all failed has not inserted a file ledger
         // row, but may still have successful resource effects to preserve.
         || db.execute(
-            "INSERT OR IGNORE INTO write_replay_ledger(run_id,tool_use_id,report,created_at,input_digest) VALUES(?1,?2,?3,?4,?5)",
+            "INSERT OR IGNORE INTO write_replay_ledger(run_id,tool_use_id,report,created_at) VALUES(?1,?2,?3,?4)",
             cairn_db::turso::params![
                 call.run_id.clone(), call.id.clone(), checkpoint,
-                chrono::Utc::now().timestamp_millis(), call.input_digest.clone(),
+                chrono::Utc::now().timestamp_millis(),
             ],
         ).await.map_err(|e| e.to_string())? == 1;
     if saved {
@@ -880,10 +580,8 @@ fn replace_blocking_payload(
 pub(super) enum ResourceClaim {
     Claimed,
     Replayed(String),
-    /// The row under this id cannot answer this delivery, or the ledger could
-    /// not be read or written: nothing may be applied.
-    Refused(Refusal),
     Stalled,
+    Unguarded,
 }
 
 /// How long a redelivery waits for a claimed row to settle.
@@ -896,33 +594,21 @@ pub(super) async fn claim_resource_call(db: &LocalDb, call: &WriteCall) -> Resou
     claim_resource_call_with_timeout(db, call, RESOURCE_CLAIM_WAIT).await
 }
 
-/// A ledger that cannot be written or read is a refusal, never a pass: an
-/// identified delivery applies only under a claim it holds.
 async fn claim_resource_call_with_timeout(
     db: &LocalDb,
     call: &WriteCall,
     timeout: std::time::Duration,
 ) -> ResourceClaim {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        match try_record_report(db, call, RESOURCE_PENDING).await {
-            Ok(LedgerClaim::Claimed) => return ResourceClaim::Claimed,
-            Ok(LedgerClaim::NotClaimed) => {}
-            Err(error) => return ResourceClaim::Refused(Refusal::LedgerUnavailable(error)),
-        }
-        if let Some(claim) = await_settled_report(db, call, deadline).await {
-            return claim;
-        }
-        // The row the insert collided with is gone again: claim afresh.
-        if tokio::time::Instant::now() >= deadline {
-            return ResourceClaim::Stalled;
-        }
+    let claim = record_report(db, call, RESOURCE_PENDING).await;
+    if claim == LedgerClaim::Claimed {
+        return ResourceClaim::Claimed;
     }
+    await_settled_report(db, call, timeout).await
 }
 
 /// Wait for another delivery's claimed row to settle: `Replayed` with its
-/// report, `Stalled` if it is still pending at `deadline`, `Refused` if it is
-/// not this input's or cannot be read, and `None` if there is no row at all.
+/// report, `Stalled` if it is still pending at `timeout`, `Unguarded` if there
+/// is no row at all.
 ///
 /// A competing delivery may still be applying a blocking or externally
 /// side-effecting mutation. Wait for its post-effect report rather than
@@ -933,145 +619,68 @@ async fn claim_resource_call_with_timeout(
 async fn await_settled_report(
     db: &LocalDb,
     call: &WriteCall,
-    deadline: tokio::time::Instant,
-) -> Option<ResourceClaim> {
+    timeout: std::time::Duration,
+) -> ResourceClaim {
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let row = match ledger_row(db, call).await {
-            Ok(Some(row)) => row,
-            Ok(None) => return None,
-            Err(error) => return Some(ResourceClaim::Refused(Refusal::LedgerUnavailable(error))),
-        };
-        if let Err(refusal) = call.verdict(&row) {
-            return Some(ResourceClaim::Refused(refusal));
+        match recorded_report(db, call).await {
+            Some(report) if !is_pending(&report) => {
+                return ResourceClaim::Replayed(report);
+            }
+            Some(_) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return ResourceClaim::Stalled;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            None => return ResourceClaim::Unguarded,
         }
-        if !is_pending(&row.report) {
-            return Some(ResourceClaim::Replayed(row.report));
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Some(ResourceClaim::Stalled);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
 
-/// The settled report recorded for the `write` invocation `tool_use_id` of
-/// `run_id`, for a transcript reader holding that invocation's own recorded
-/// `input`.
-///
-/// Shown only when the row was recorded for that input. A row another input
-/// recorded under the same id belongs to some other delivery, and one written
-/// before digests were kept cannot be matched; either way showing nothing
-/// beats showing another call's report under this one. A home that cannot be
-/// resolved or a ledger that cannot be read likewise shows nothing, as does a
-/// row still pending.
+pub(super) async fn recorded_report(db: &LocalDb, call: &WriteCall) -> Option<String> {
+    recorded_report_checked(db, call).await.unwrap_or_default()
+}
+
+/// The settled report recorded for one write call, for a reader: none while
+/// the call is still pending or when nothing was recorded.
 pub async fn recorded_write_report(
     db: &LocalDb,
     run_id: &str,
     tool_use_id: &str,
-    recorded_input: &serde_json::Value,
 ) -> Option<String> {
-    let home_uri = crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(db, run_id)
-        .await
-        .ok()?;
     let call = WriteCall {
         run_id: run_id.to_string(),
         id: tool_use_id.to_string(),
-        source: IdentitySource::Carried,
-        input_digest: Some(input_digest(&change_identity(recorded_input, &home_uri)?)),
     };
-    replayable_report_checked(db, &call)
+    recorded_report(db, &call)
         .await
-        .ok()
-        .flatten()
         .filter(|report| !is_pending(report))
 }
 
-/// Record a settled report under `(run_id, tool_use_id)` bound to `input`'s
-/// digest exactly as a delivery of `input` would bind it, so a reader test
-/// does not restate the digest.
-#[cfg(feature = "test-utils")]
-pub async fn record_write_report_for_test(
-    db: &LocalDb,
-    run_id: &str,
-    tool_use_id: &str,
-    input: &serde_json::Value,
-    report: &str,
-) {
-    let home_uri = crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(db, run_id)
-        .await
-        .expect("the run has a home");
-    let identity = change_identity(input, &home_uri).expect("the input is a change batch");
-    let call = WriteCall {
-        run_id: run_id.to_string(),
-        id: tool_use_id.to_string(),
-        source: IdentitySource::Carried,
-        input_digest: Some(input_digest(&identity)),
-    };
-    assert_eq!(
-        try_record_report(db, &call, report).await,
-        Ok(LedgerClaim::Claimed)
-    );
-}
-
-/// Inspect and validate one snapshot: a competing claim must not replace an
-/// absent row between checking its input and returning its report.
-pub(super) async fn replayable_report_checked(
-    db: &LocalDb,
-    call: &WriteCall,
-) -> Result<Option<String>, String> {
-    let row = ledger_row(db, call)
-        .await
-        .map_err(|error| Refusal::LedgerUnavailable(error).message())?;
-    match row {
-        Some(row) => call
-            .verdict(&row)
-            .map(|()| Some(row.report))
-            .map_err(|refusal| refusal.message()),
-        None => Ok(None),
-    }
-}
-
-/// Something is recorded under the key, whichever input recorded it: the
-/// answer for deciding that this delivery must not apply. Whether the row may
-/// also answer it is [`replayable_report_checked`]'s question.
 pub(super) async fn recorded_report_checked(
     db: &LocalDb,
     call: &WriteCall,
 ) -> Result<Option<String>, String> {
-    ledger_row(db, call)
-        .await
-        .map(|row| row.map(|row| row.report))
-}
-
-struct LedgerRow {
-    report: String,
-    input_digest: Option<String>,
-}
-
-async fn ledger_row(db: &LocalDb, call: &WriteCall) -> Result<Option<LedgerRow>, String> {
-    injected_read_failure(call)?;
     let (run_id, tool_use_id) = (call.run_id.clone(), call.id.clone());
     db.read(|conn| {
         let (run_id, tool_use_id) = (run_id.clone(), tool_use_id.clone());
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "SELECT report, input_digest FROM write_replay_ledger
+                    "SELECT report FROM write_replay_ledger
                      WHERE run_id = ?1 AND tool_use_id = ?2",
                     cairn_db::turso::params![run_id, tool_use_id],
                 )
                 .await?;
             match rows.next().await? {
-                Some(row) => Ok(Some(LedgerRow {
-                    report: row.text(0)?,
-                    input_digest: row.opt_text(1)?,
-                })),
+                Some(row) => Ok(Some(row.text(0)?)),
                 None => Ok(None),
             }
         })
     })
     .await
-    .map_err(|error| format!("read the write-replay ledger: {error}"))
+    .map_err(|error| format!("inspect the write replay ledger before branch preparation: {error}"))
 }
 
 /// Whether this delivery claimed the ledger row, and may therefore correct the
@@ -1094,49 +703,31 @@ pub(super) enum LedgerClaim {
 /// both reach publication, the report the agent may already have acted on is the
 /// one to keep. The affected-row count is what distinguishes the two cases, and
 /// it is the only thing that licenses a later [`finalize_report`].
-///
-/// The same insert binds the delivery's input digest to the key, so the claim
-/// (for a resource batch) or the seal (for a file-only batch) is also what a
-/// later carried delivery is checked against; the ordinary path gains no
-/// statement.
-///
-/// This is for a delivery whose effects have already landed: a ledger that
-/// failed to record costs a future replay its guard, but must never cost this
-/// write the commit it just published. A claim made BEFORE any effect uses
-/// [`try_record_report`], where a failed insert refuses the delivery.
 pub(super) async fn record_report(db: &LocalDb, call: &WriteCall, report: &str) -> LedgerClaim {
-    try_record_report(db, call, report)
-        .await
-        .unwrap_or_else(|error| {
-            log::warn!("failed to record write-replay ledger entry: {error}");
-            LedgerClaim::NotClaimed
-        })
-}
-
-/// [`record_report`], with a failed insert reported rather than read as
-/// someone else's claim.
-async fn try_record_report(
-    db: &LocalDb,
-    call: &WriteCall,
-    report: &str,
-) -> Result<LedgerClaim, String> {
     let (run_id, tool_use_id, report) = (call.run_id.clone(), call.id.clone(), report.to_string());
     let now = chrono::Utc::now().timestamp_millis();
-    let inserted = db
+    match db
         .execute(
-            "INSERT OR IGNORE INTO write_replay_ledger(run_id, tool_use_id, report, created_at, input_digest)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            cairn_db::turso::params![run_id, tool_use_id, report.clone(), now, call.input_digest.clone()],
+            "INSERT OR IGNORE INTO write_replay_ledger(run_id, tool_use_id, report, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            cairn_db::turso::params![run_id, tool_use_id, report.clone(), now],
         )
         .await
-        .map_err(|error| format!("record the write-replay ledger: {error}"))?;
-    if inserted != 1 {
-        return Ok(LedgerClaim::NotClaimed);
+    {
+        Ok(1) => {
+            if report != RESOURCE_PENDING {
+                hold_settled_delivery(call).await;
+            }
+            LedgerClaim::Claimed
+        }
+        Ok(_) => LedgerClaim::NotClaimed,
+        Err(error) => {
+            // A ledger that failed to record costs a future replay its guard; it
+            // must never cost this write the commit it just published.
+            log::warn!("failed to record write-replay ledger entry: {error}");
+            LedgerClaim::NotClaimed
+        }
     }
-    if report != RESOURCE_PENDING {
-        hold_settled_delivery(call).await;
-    }
-    Ok(LedgerClaim::Claimed)
 }
 
 /// Replace the report of a row this delivery claimed, once the publication
@@ -1824,21 +1415,24 @@ pub fn gate_resource_item(
 /// (its call could not be named). A test gates it under an empty tool-use id.
 #[cfg(feature = "test-utils")]
 pub(super) async fn hold_unclaimed_resource_item(run_id: &str, index: usize, phase: ItemPhase) {
-    hold_item(run_id, "", index, phase).await;
+    hold_resource_item(
+        &WriteCall {
+            run_id: run_id.to_string(),
+            id: String::new(),
+        },
+        index,
+        phase,
+    )
+    .await;
 }
 
 #[cfg(feature = "test-utils")]
 pub(super) async fn hold_resource_item(call: &WriteCall, index: usize, phase: ItemPhase) {
-    hold_item(&call.run_id, &call.id, index, phase).await;
-}
-
-#[cfg(feature = "test-utils")]
-async fn hold_item(run_id: &str, tool_use_id: &str, index: usize, phase: ItemPhase) {
     let gate = ITEM_GATES
         .get_or_init(Default::default)
         .lock()
         .unwrap()
-        .remove(&(run_id.to_string(), tool_use_id.to_string(), index, phase));
+        .remove(&(call.run_id.clone(), call.id.clone(), index, phase));
     if let Some(gate) = gate {
         gate.hold().await;
     }
@@ -1848,213 +1442,6 @@ async fn hold_item(run_id: &str, tool_use_id: &str, index: usize, phase: ItemPha
 mod tests {
     use super::*;
     use serde_json::json;
-
-    async fn identity_orch() -> (Orchestrator, tempfile::TempDir) {
-        let db = crate::storage::migrated_test_db("write-delivery-identity.db").await;
-        for sql in [
-            "INSERT INTO workspaces (id,name,created_at,updated_at) VALUES ('w','W',1,1)",
-            "INSERT INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES ('p','w','P','prj','/tmp/p',1,1)",
-            "INSERT INTO threads (id,project_id,name,status,attention,created_at,updated_at) VALUES ('t','p','design','active','none',1,1)",
-            "INSERT INTO jobs (id,thread_id,project_id,node_name,agent_config_id,status,created_at,updated_at,uri_segment) VALUES ('j','t','p','thread','thread','running',1,1,'thread')",
-            "INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at) VALUES('s','j','claude','open',1,1,1)",
-            "INSERT INTO runs (id,project_id,job_id,status,created_at,updated_at) VALUES ('r','p','j','live',1,1)",
-            "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at) VALUES('turn','s','r','j',1,'running','initial',1,1)",
-        ] { db.execute(sql, ()).await.unwrap(); }
-        let dir = tempfile::tempdir().unwrap();
-        let index = std::sync::Arc::new(
-            crate::storage::SearchIndex::open_or_create(dir.path().join("idx")).unwrap(),
-        );
-        let orch = Orchestrator::builder(
-            std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), index)),
-            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
-            dir.path().to_path_buf(),
-            crate::resource_support::testing::port(),
-        )
-        .build();
-        orch.process_state.processes.lock().unwrap().register(
-            "r".into(),
-            crate::agent_process::process::RunHandle::test_handle(Some("s"), Some("j")),
-        );
-        orch.process_state.set_current_turn_id("r", Some("turn"));
-        (orch, dir)
-    }
-
-    fn identity_request(id: Option<&str>) -> McpCallbackRequest {
-        McpCallbackRequest {
-            run_id: Some("r".into()),
-            tool_use_id: id.map(str::to_owned),
-            tool: "write".into(),
-            payload: json!({"changes":[{"target":"cairn:~/todos","mode":"append","payload":{"todos":[{"content":"save"}]}}]}),
-            ..Default::default()
-        }
-    }
-
-    async fn identity_event(orch: &Orchestrator, request: &McpCallbackRequest, id: &str) {
-        let data =
-            json!({"toolUses":[{"id":id,"name":"write","input":request.payload}]}).to_string();
-        orch.db.local.execute(
-            "INSERT INTO events (id,run_id,turn_id,event_type,data,timestamp,sequence,created_at) VALUES (?1,'r','turn','assistant',?2,1,1,1)",
-            cairn_db::turso::params![uuid::Uuid::new_v4().to_string(), data],
-        ).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn available_transcript_wins_once_and_logs_mismatch_with_one_ledger_row() {
-        // The warning is logged by the module under test, not by `tests`.
-        const REPLAY: &str = "cairn_core::mcp::handlers::write::replay";
-        crate::test_support::capture_log(REPLAY);
-        let (orch, _dir) = identity_orch().await;
-        let request = identity_request(Some("carried"));
-        identity_event(&orch, &request, "transcript").await;
-        scope_delivery(async {
-            let first = invoking_write_call(&orch, &request).await.unwrap().unwrap();
-            assert_eq!((&*first.run_id, &*first.id), ("r", "transcript"));
-            assert_eq!(
-                record_report(&orch.db.local, &first, &report("saved")).await,
-                LedgerClaim::Claimed
-            );
-            // Even removing the event cannot change the selected identity.
-            orch.db
-                .local
-                .execute("DELETE FROM events WHERE run_id='r'", ())
-                .await
-                .unwrap();
-            let again = invoking_write_call(&orch, &request).await.unwrap().unwrap();
-            assert_eq!(again.id, "transcript");
-            super::super::fit_report_to_delivery(&orch, &request, report("saved"), 1).await;
-            assert!(stored(&orch.db.local, &key("r", "carried")).await.is_none());
-        })
-        .await;
-        let mismatches = crate::test_support::captured_log(REPLAY)
-            .into_iter()
-            .filter(|line| {
-                line.contains("write identity mismatch for run r")
-                    && line.contains("carried tool_use_id carried ")
-                    && line.contains("transcript")
-            })
-            .count();
-        assert_eq!(mismatches, 1);
-    }
-
-    #[tokio::test]
-    async fn carried_identity_has_no_retry_wait_and_late_event_cannot_change_it() {
-        let (orch, _dir) = identity_orch().await;
-        let request = identity_request(Some("native-or-carried"));
-        tokio::time::pause();
-        scope_delivery(async {
-            let start = tokio::time::Instant::now();
-            scope_write(async {
-                let call = invoking_write_call(&orch, &request).await.unwrap().unwrap();
-                assert_eq!(call.id, "native-or-carried");
-                assert_eq!(
-                    tokio::time::Instant::now() - start,
-                    std::time::Duration::ZERO
-                );
-                assert_eq!(
-                    record_report(&orch.db.local, &call, &report("saved")).await,
-                    LedgerClaim::Claimed
-                );
-            })
-            .await;
-            identity_event(&orch, &request, "late-transcript").await;
-            assert_eq!(
-                invoking_write_call(&orch, &request)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .id,
-                "native-or-carried"
-            );
-            // Formatting happens after scope_write, under the outer dispatch scope.
-            super::super::fit_report_to_delivery(&orch, &request, report("saved"), 1).await;
-            assert!(stored(&orch.db.local, &key("r", "late-transcript"))
-                .await
-                .is_none());
-            scope_write(async {
-                scope_write(async {
-                    assert_eq!(
-                        invoking_write_call(&orch, &request)
-                            .await
-                            .unwrap()
-                            .unwrap()
-                            .id,
-                        "late-transcript"
-                    );
-                })
-                .await;
-                assert_eq!(
-                    invoking_write_call(&orch, &request)
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .id,
-                    "native-or-carried"
-                );
-            })
-            .await;
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn missing_metadata_keeps_transcript_retry() {
-        let (orch, _dir) = identity_orch().await;
-        let request = identity_request(None);
-        let insert = async {
-            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
-            identity_event(&orch, &request, "fallback").await;
-        };
-        let resolve = scope_delivery(invoking_write_call(&orch, &request));
-        let (call, ()) = tokio::join!(resolve, insert);
-        assert_eq!(call.unwrap().unwrap().id, "fallback");
-    }
-
-    #[tokio::test]
-    async fn sibling_writes_and_unidentified_deliveries_keep_separate_choices() {
-        let (orch, _dir) = identity_orch().await;
-        for id in ["first", "second"] {
-            let request = identity_request(Some(id));
-            scope_write(async {
-                assert_eq!(
-                    invoking_write_call(&orch, &request)
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .id,
-                    id
-                );
-            })
-            .await;
-        }
-        tokio::time::pause();
-        let request = identity_request(None);
-        scope_delivery(async {
-            scope_write(async {
-                assert!(invoking_write_call(&orch, &request)
-                    .await
-                    .unwrap()
-                    .is_none());
-            })
-            .await;
-            identity_event(&orch, &request, "too-late").await;
-            assert!(invoking_write_call(&orch, &request)
-                .await
-                .unwrap()
-                .is_none());
-        })
-        .await;
-        scope_write(async {
-            assert_eq!(
-                invoking_write_call(&orch, &request)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .id,
-                "too-late"
-            );
-        })
-        .await;
-    }
 
     fn file_edit() -> serde_json::Value {
         json!({
@@ -2092,22 +1479,6 @@ mod tests {
             change_identity(&as_the_host_received_it, HOME_URI)
         );
         assert!(change_identity(&as_the_model_wrote_it, HOME_URI).is_some());
-        for (written, resolved) in [
-            ("cairn:~?status=active", format!("{HOME_URI}?status=active")),
-            (
-                "cairn:@?status=active",
-                "cairn://p/cairn?status=active".to_string(),
-            ),
-        ] {
-            let mut model = as_the_model_wrote_it.clone();
-            let mut host = as_the_host_received_it.clone();
-            model["changes"][1]["target"] = json!(written);
-            host["changes"][1]["target"] = json!(resolved);
-            assert_eq!(
-                change_identity(&model, HOME_URI),
-                change_identity(&host, HOME_URI)
-            );
-        }
     }
 
     /// Narrowing to the file items must not narrow to nothing. A batch that edits
@@ -2233,532 +1604,13 @@ mod tests {
         )
         .await
         .unwrap();
-        (db, delivered(IdentitySource::Carried, Some("digest-1")))
-    }
-
-    /// A delivery of `toolu-1` on `run-1`, the key [`ledger_db`] seeds a run for.
-    fn delivered(source: IdentitySource, digest: Option<&str>) -> WriteCall {
-        WriteCall {
-            run_id: "run-1".to_string(),
-            id: "toolu-1".to_string(),
-            source,
-            input_digest: digest.map(str::to_owned),
-        }
-    }
-
-    fn one_item() -> Vec<crate::mcp::types::ChangeItem> {
-        serde_json::from_value::<ChangePayload>(
-            json!({"changes": [file_edit()], "commit_msg": "m"}),
+        (
+            db,
+            WriteCall {
+                run_id: "run-1".to_string(),
+                id: "toolu-1".to_string(),
+            },
         )
-        .unwrap()
-        .changes
-    }
-
-    /// The refusal is a change report every item of which failed, so the
-    /// delivery formats it as an error, and it never carries a replay note.
-    /// Returns the reason it gives.
-    fn refusal_of(answer: &str) -> String {
-        let delivered = cairn_common::delivery::change_result_text(answer);
-        assert!(delivered.is_error, "{answer}");
-        let report: serde_json::Value = serde_json::from_str(answer).unwrap();
-        assert!(report.get("replayed").is_none(), "{answer}");
-        assert_eq!(report["applied"], json!([]));
-        report["failures"][0]["error"].as_str().unwrap().to_string()
-    }
-
-    fn assert_refused(answer: &str, refusal: Refusal) {
-        assert_eq!(refusal_of(answer), refusal.message());
-    }
-
-    const LEDGER_UNAVAILABLE: &str =
-        "Not applied: the write-replay ledger could not be read or written";
-
-    /// The key `(run_id, id)` with no input of its own, for reading a row.
-    fn key(run_id: &str, id: &str) -> WriteCall {
-        WriteCall {
-            run_id: run_id.to_string(),
-            id: id.to_string(),
-            source: IdentitySource::Carried,
-            input_digest: None,
-        }
-    }
-
-    /// Whatever report is stored under `call`'s key, regardless of input.
-    async fn stored(db: &LocalDb, call: &WriteCall) -> Option<String> {
-        ledger_row(db, call).await.unwrap().map(|row| row.report)
-    }
-
-    async fn insert_legacy_row(db: &LocalDb, report: &str) {
-        db.execute(
-            "INSERT INTO write_replay_ledger(run_id, tool_use_id, report, created_at) VALUES ('run-1', 'toolu-1', ?1, 1)",
-            cairn_db::turso::params![report.to_string()],
-        )
-        .await
-        .unwrap();
-    }
-
-    #[test]
-    fn input_digest_ignores_key_order_but_not_content() {
-        let mut forward = serde_json::Map::new();
-        forward.insert("a".into(), json!(1));
-        forward.insert("b".into(), json!({"y": 2, "x": [ {"q": 1, "p": 2} ]}));
-        let mut backward = serde_json::Map::new();
-        backward.insert("b".into(), json!({"x": [ {"p": 2, "q": 1} ], "y": 2}));
-        backward.insert("a".into(), json!(1));
-        assert_eq!(
-            input_digest(&serde_json::Value::Object(forward.clone())),
-            input_digest(&serde_json::Value::Object(backward))
-        );
-        forward.insert("a".into(), json!(2));
-        assert_ne!(
-            input_digest(&serde_json::Value::Object(forward)),
-            input_digest(&json!({"a": 1, "b": {"y": 2, "x": [{"q": 1, "p": 2}]}}))
-        );
-    }
-
-    /// Same carried id and input: the stored report. Same id, other input, or
-    /// an input that could not be digested: refused, and the row untouched.
-    #[tokio::test]
-    async fn a_carried_id_replays_only_the_input_that_recorded_it() {
-        let (db, call) = ledger_db("write-replay-digest.db").await;
-        assert_eq!(replayable_report_checked(&db, &call).await, Ok(None));
-        assert_eq!(
-            record_report(&db, &call, &report("committed")).await,
-            LedgerClaim::Claimed
-        );
-        assert_eq!(
-            replayable_report_checked(&db, &call).await,
-            Ok(Some(report("committed")))
-        );
-        let replayed = answer_file_replay(&db, &call, &one_item()).await;
-        assert!(replayed.contains("delivered more than once"), "{replayed}");
-        assert_eq!(status_of(&replayed), "committed");
-        assert!(matches!(
-            claim_resource_call_with_timeout(&db, &call, std::time::Duration::ZERO).await,
-            ResourceClaim::Replayed(_)
-        ));
-
-        for (other, refusal) in [
-            (
-                delivered(IdentitySource::Carried, Some("digest-2")),
-                Refusal::Differs,
-            ),
-            (
-                delivered(IdentitySource::Carried, None),
-                Refusal::Unverified,
-            ),
-        ] {
-            assert_refused(
-                &answer_file_replay(&db, &other, &one_item()).await,
-                refusal.clone(),
-            );
-            assert!(matches!(
-                claim_resource_call_with_timeout(&db, &other, std::time::Duration::ZERO).await,
-                ResourceClaim::Refused(refused) if refused == refusal
-            ));
-            assert_eq!(
-                replayable_report_checked(&db, &other).await,
-                Err(refusal.message())
-            );
-            assert_eq!(
-                record_report(&db, &other, &report("other")).await,
-                LedgerClaim::NotClaimed
-            );
-        }
-        assert_eq!(status_of(&stored(&db, &call).await.unwrap()), "committed");
-    }
-
-    /// A row written before digests were kept: the carried path cannot verify
-    /// it and refuses, saying it cannot match rather than that the input
-    /// differs; the transcript path, which matched this input to its own
-    /// invocation, replays it as before.
-    #[tokio::test]
-    async fn a_legacy_row_is_refused_to_a_carried_id_and_replayed_to_the_transcript() {
-        let (db, carried) = ledger_db("write-replay-legacy.db").await;
-        insert_legacy_row(&db, &report("legacy")).await;
-        let refusal = refusal_of(&answer_file_replay(&db, &carried, &one_item()).await);
-        assert_eq!(refusal, INPUT_UNVERIFIED);
-        assert!(!refusal.contains("different input"), "{refusal}");
-        assert!(matches!(
-            claim_resource_call_with_timeout(&db, &carried, std::time::Duration::ZERO).await,
-            ResourceClaim::Refused(Refusal::Unverified)
-        ));
-        let transcript = delivered(IdentitySource::Transcript, Some("digest-1"));
-        let replayed = answer_file_replay(&db, &transcript, &one_item()).await;
-        assert_eq!(status_of(&replayed), "legacy");
-        assert!(replayed.contains("delivered more than once"));
-    }
-
-    /// A transcript reader holds the event's own input. It sees the report
-    /// recorded for that input under the id, and nothing for a row another
-    /// input recorded under it or one that predates digests.
-    #[tokio::test]
-    async fn the_reader_shows_only_the_report_recorded_for_the_events_own_input() {
-        let (orch, _dir) = identity_orch().await;
-        let db = &orch.db.local;
-        let request = identity_request(Some("X"));
-        scope_delivery(async {
-            let call = invoking_write_call(&orch, &request).await.unwrap().unwrap();
-            assert_eq!(
-                record_report(db, &call, &report("saved")).await,
-                LedgerClaim::Claimed
-            );
-        })
-        .await;
-        assert_eq!(
-            recorded_write_report(db, "r", "X", &request.payload).await,
-            Some(report("saved"))
-        );
-        let mut other = request.payload.clone();
-        other["changes"][0]["payload"]["todos"][0]["content"] = json!("other");
-        assert_eq!(recorded_write_report(db, "r", "X", &other).await, None);
-        db.execute(
-            "INSERT INTO write_replay_ledger(run_id, tool_use_id, report, created_at) VALUES ('r', 'legacy', ?1, 1)",
-            cairn_db::turso::params![report("legacy")],
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            recorded_write_report(db, "r", "legacy", &request.payload).await,
-            None
-        );
-    }
-
-    /// A redelivery whose ledger cannot be written or read is refused before
-    /// any effect, retryably, at the claim's INSERT and at the settled-report
-    /// read alike. It never passes as a write with no identity.
-    #[tokio::test]
-    async fn an_unavailable_ledger_refuses_a_redelivery_retryably() {
-        let (db, call) = ledger_db("write-replay-unavailable.db").await;
-        assert_eq!(
-            record_report(&db, &call, &report("committed")).await,
-            LedgerClaim::Claimed
-        );
-        db.execute(
-            "ALTER TABLE write_replay_ledger RENAME TO unavailable_write_replay_ledger",
-            (),
-        )
-        .await
-        .unwrap();
-        // The claim's INSERT fails.
-        let claim =
-            claim_resource_call_with_timeout(&db, &call, std::time::Duration::from_secs(1)).await;
-        assert!(
-            matches!(
-                &claim,
-                ResourceClaim::Refused(Refusal::LedgerUnavailable(_))
-            ),
-            "a failed claim insert must refuse"
-        );
-        // The read a non-claimant waits on fails on its own.
-        assert!(matches!(
-            await_settled_report(&db, &call, tokio::time::Instant::now()).await,
-            Some(ResourceClaim::Refused(Refusal::LedgerUnavailable(_)))
-        ));
-        // The file path's answer is the same retryable refusal.
-        let refusal = refusal_of(&answer_file_replay(&db, &call, &one_item()).await);
-        assert!(refusal.starts_with(LEDGER_UNAVAILABLE), "{refusal}");
-        assert!(
-            refusal.contains(
-                "Nothing was applied by this delivery; sending the same write again is safe."
-            ),
-            "{refusal}"
-        );
-        assert!(matches!(
-            await_file_replay_or_takeover(&db, &call).await,
-            FileReplayClaim::Refused(Refusal::LedgerUnavailable(_))
-        ));
-    }
-
-    /// The read alone failing: the claim's INSERT collides with the first
-    /// delivery's row, and the read that would answer from it fails. That is
-    /// the redelivery that used to fall through as unguarded.
-    #[tokio::test]
-    async fn a_present_row_that_cannot_be_read_refuses_the_claim() {
-        let (db, call) = ledger_db("write-replay-read-failure.db").await;
-        assert!(matches!(
-            claim_resource_call(&db, &call).await,
-            ResourceClaim::Claimed
-        ));
-        finalize_report(&db, &call, &report("settled")).await;
-        {
-            let _failing = fail_ledger_reads(&call.run_id, &call.id);
-            assert!(matches!(
-                claim_resource_call_with_timeout(&db, &call, std::time::Duration::from_secs(1))
-                    .await,
-                ResourceClaim::Refused(Refusal::LedgerUnavailable(_))
-            ));
-            let refusal = refusal_of(&answer_file_replay(&db, &call, &one_item()).await);
-            assert!(refusal.starts_with(LEDGER_UNAVAILABLE), "{refusal}");
-        }
-        // The row was never touched, and replays once it can be read.
-        assert!(matches!(
-            claim_resource_call(&db, &call).await,
-            ResourceClaim::Replayed(stored) if stored == report("settled")
-        ));
-    }
-
-    /// The answered-ids read is what excludes an earlier, already-answered
-    /// invocation of the identical input. When it fails, that invocation must
-    /// not be adopted over the carried id (whose write would then be answered
-    /// with the earlier call's report and never applied): the delivery is
-    /// refused before any effect, with no row recorded.
-    #[tokio::test]
-    async fn an_unreadable_answered_ids_read_never_adopts_an_earlier_calls_id() {
-        let (orch, _dir) = identity_orch().await;
-        let request = identity_request(Some("new-call"));
-        identity_event(&orch, &request, "earlier").await;
-        orch.db.local.execute(
-            "INSERT INTO events (id,run_id,turn_id,event_type,data,timestamp,sequence,created_at) VALUES ('answer','r','turn','tool_result','{\"toolUseId\":\"earlier\"}',2,2,2)",
-            (),
-        ).await.unwrap();
-        let resolved = scope_delivery(invoking_write_call(&orch, &request)).await;
-        assert_eq!(resolved.unwrap().unwrap().id, "new-call");
-
-        orch.db
-            .local
-            .execute(
-                "ALTER TABLE agent_waits RENAME TO unavailable_agent_waits",
-                (),
-            )
-            .await
-            .unwrap();
-        let unavailable = scope_delivery(invoking_write_call(&orch, &request))
-            .await
-            .expect_err("an unreadable answered-ids set must not resolve an identity");
-        let answer = scope_delivery(super::super::handle_write(&orch, &request)).await;
-        assert_eq!(refusal_of(&answer), unavailable.message());
-        for id in ["earlier", "new-call"] {
-            assert!(stored(&orch.db.local, &key("r", id)).await.is_none());
-        }
-    }
-
-    /// A run that provably has no home leaves the input without a digest, so
-    /// a carried id could never be verified: the delivery has no identity,
-    /// exactly as before carried ids were trusted. It is never refused for
-    /// being homeless, and it cannot record a digest-less row under the id.
-    #[tokio::test]
-    async fn a_homeless_run_ignores_its_carried_id_and_records_no_row() {
-        let (orch, _dir) = identity_orch().await;
-        let request = identity_request(Some("carried"));
-        let set_home = |agent: &'static str, segment: Option<&'static str>| {
-            let db = orch.db.local.clone();
-            async move {
-                db.execute(
-                    "UPDATE jobs SET agent_config_id=?1, uri_segment=?2 WHERE id='j'",
-                    cairn_db::turso::params![agent, segment],
-                )
-                .await
-                .unwrap();
-            }
-        };
-        // A service job with no segment has no home.
-        set_home("service", None).await;
-        let resolved = scope_delivery(invoking_write_call(&orch, &request)).await;
-        assert_eq!(
-            resolved.map(|call| call.map(|call| call.id)),
-            Ok(None),
-            "a homeless run's carried id must be ignored, not refused"
-        );
-        scope_delivery(super::super::fit_report_to_delivery(
-            &orch,
-            &request,
-            report("saved"),
-            1,
-        ))
-        .await;
-        assert!(stored(&orch.db.local, &key("r", "carried")).await.is_none());
-
-        // A repaired job gives the identical redelivery a digest.
-        set_home("thread", Some("thread")).await;
-        let call = scope_delivery(invoking_write_call(&orch, &request))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(call.id, "carried");
-        assert!(call.input_digest.is_some());
-    }
-
-    /// The home query failing to read (here `threads`, which the home query
-    /// joins and the run lookup does not) is transient: the delivery is
-    /// refused retryably before any row, never with 'different input', and
-    /// the identical redelivery succeeds once the read does.
-    #[tokio::test]
-    async fn a_failed_home_read_refuses_retryably_before_any_row() {
-        let (orch, _dir) = identity_orch().await;
-        let request = identity_request(Some("carried"));
-        let db = orch.db.local.clone();
-        db.execute("ALTER TABLE threads RENAME TO unavailable_threads", ())
-            .await
-            .unwrap();
-        let unavailable = scope_delivery(invoking_write_call(&orch, &request))
-            .await
-            .expect_err("an unreadable home must not resolve an identity");
-        assert!(unavailable.to_string().contains("home"), "{unavailable:?}");
-        let message = unavailable.message();
-        assert!(!message.contains("different input"), "{message}");
-        assert!(
-            message.contains(
-                "Nothing was applied by this delivery; sending the same write again is safe."
-            ),
-            "{message}"
-        );
-        let answer = scope_delivery(super::super::handle_write(&orch, &request)).await;
-        assert_eq!(refusal_of(&answer), message);
-        assert!(stored(&orch.db.local, &key("r", "carried")).await.is_none());
-
-        db.execute("ALTER TABLE unavailable_threads RENAME TO threads", ())
-            .await
-            .unwrap();
-        let call = scope_delivery(invoking_write_call(&orch, &request))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(call.id, "carried");
-        assert!(call.input_digest.is_some());
-    }
-
-    /// A legacy pending resource row: the transcript path still waits for it
-    /// to settle; the carried path is refused at once instead of waiting.
-    #[tokio::test]
-    async fn a_legacy_pending_row_waits_only_on_the_transcript_path() {
-        let (db, carried) = ledger_db("write-replay-legacy-pending.db").await;
-        insert_legacy_row(&db, RESOURCE_PENDING).await;
-        assert!(matches!(
-            claim_resource_call_with_timeout(&db, &carried, std::time::Duration::from_secs(5))
-                .await,
-            ResourceClaim::Refused(Refusal::Unverified)
-        ));
-        let transcript = delivered(IdentitySource::Transcript, Some("digest-1"));
-        assert!(matches!(
-            claim_resource_call_with_timeout(&db, &transcript, std::time::Duration::ZERO).await,
-            ResourceClaim::Stalled
-        ));
-    }
-
-    /// A carried id first recorded input 1 before its assistant event existed;
-    /// the transcript then shows that id invoking input 2. A delivery of
-    /// input 2 correlates to the id through the transcript, but the row is
-    /// known to be input 1's, so it is refused rather than replayed.
-    #[tokio::test]
-    async fn a_transcript_identity_never_replays_a_row_known_to_be_another_inputs() {
-        let (orch, _dir) = identity_orch().await;
-        let first = identity_request(Some("A"));
-        scope_delivery(async {
-            let call = invoking_write_call(&orch, &first).await.unwrap().unwrap();
-            assert_eq!(call.source, IdentitySource::Carried);
-            assert_eq!(
-                record_report(&orch.db.local, &call, &report("input one")).await,
-                LedgerClaim::Claimed
-            );
-        })
-        .await;
-        let mut second = identity_request(None);
-        second.payload = json!({"changes":[{"target":"cairn:~/todos","mode":"append","payload":{"todos":[{"content":"other"}]}}]});
-        identity_event(&orch, &second, "A").await;
-        scope_delivery(async {
-            let call = invoking_write_call(&orch, &second).await.unwrap().unwrap();
-            assert_eq!(
-                (call.id.as_str(), call.source),
-                ("A", IdentitySource::Transcript)
-            );
-            assert_refused(
-                &answer_file_replay(&orch.db.local, &call, &one_item()).await,
-                Refusal::Differs,
-            );
-            assert!(matches!(
-                claim_resource_call_with_timeout(&orch.db.local, &call, std::time::Duration::ZERO)
-                    .await,
-                ResourceClaim::Refused(Refusal::Differs)
-            ));
-        })
-        .await;
-        // The same input under the same carried id is still its re-delivery.
-        scope_delivery(async {
-            let call = invoking_write_call(&orch, &first).await.unwrap().unwrap();
-            assert_eq!(
-                status_of(&answer_file_replay(&orch.db.local, &call, &one_item()).await),
-                "input one"
-            );
-        })
-        .await;
-    }
-
-    /// Two deliveries of one carried id with different inputs racing for the
-    /// resource claim: exactly one claims, and the other is refused without
-    /// waiting on, or being answered with, the claimant's report.
-    #[tokio::test]
-    async fn the_same_provider_id_is_independent_in_different_authenticated_runs() {
-        let (db, _) = ledger_db("write-replay-run-scope.db").await;
-        db.execute(
-            "INSERT INTO runs(id, status, created_at, updated_at) VALUES ('run-2', 'running', 1, 1)",
-            (),
-        )
-        .await
-        .unwrap();
-        for (run_id, digest, status) in [
-            ("run-1", "digest-one", "first"),
-            ("run-2", "digest-two", "second"),
-        ] {
-            let mut request = McpCallbackRequest {
-                tool_use_id: Some("shared-provider-id".into()),
-                ..Default::default()
-            };
-            crate::mcp::run_bearer::bind_request_to_run(&mut request, run_id).unwrap();
-            let call = WriteCall {
-                run_id: request.run_id.unwrap(),
-                id: request.tool_use_id.unwrap(),
-                source: IdentitySource::Carried,
-                input_digest: Some(digest.into()),
-            };
-            assert!(matches!(
-                claim_resource_call(&db, &call).await,
-                ResourceClaim::Claimed
-            ));
-            let own_report = report(status);
-            finalize_report(&db, &call, &own_report).await;
-            match claim_resource_call(&db, &call).await {
-                ResourceClaim::Replayed(stored) => assert_eq!(stored, own_report),
-                _ => panic!("each authenticated run must replay only its own report"),
-            }
-        }
-        assert_eq!(
-            db.query_one(
-                "SELECT COUNT(*) FROM write_replay_ledger WHERE tool_use_id='shared-provider-id'",
-                (),
-                |row| row.i64(0),
-            )
-            .await
-            .unwrap(),
-            2
-        );
-    }
-
-    #[tokio::test]
-    async fn racing_resource_claims_for_different_inputs_admit_one() {
-        let (db, _) = ledger_db("write-replay-digest-race.db").await;
-        let db = std::sync::Arc::new(db);
-        let claims = ["digest-a", "digest-b"].map(|digest| {
-            let db = std::sync::Arc::clone(&db);
-            let call = delivered(IdentitySource::Carried, Some(digest));
-            cairn_common::task::spawn(async move {
-                claim_resource_call_with_timeout(&db, &call, std::time::Duration::from_secs(5))
-                    .await
-            })
-        });
-        let mut claimed = 0;
-        let mut refused = 0;
-        for claim in claims {
-            match claim.await.unwrap() {
-                ResourceClaim::Claimed => claimed += 1,
-                ResourceClaim::Refused(Refusal::Differs) => refused += 1,
-                _ => panic!("a different input must be claimed or refused"),
-            }
-        }
-        assert_eq!((claimed, refused), (1, 1));
-        assert!(is_pending(
-            &stored(&db, &key("run-1", "toolu-1")).await.unwrap()
-        ));
     }
 
     #[tokio::test]
@@ -2813,8 +1665,8 @@ mod tests {
             token: uuid::Uuid::new_v4().to_string(),
         };
         db.execute(
-            "INSERT INTO write_replay_ledger(run_id, tool_use_id, report, created_at, owner_token, finalized, claimed_at, input_digest) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?4, ?6)",
-            cairn_db::turso::params![call.run_id.clone(), call.id.clone(), report.to_string(), claimed_at, owner.token.clone(), call.input_digest.clone()],
+            "INSERT INTO write_replay_ledger(run_id, tool_use_id, report, created_at, owner_token, finalized, claimed_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?4)",
+            cairn_db::turso::params![call.run_id.clone(), call.id.clone(), report.to_string(), claimed_at, owner.token.clone()],
         )
         .await
         .unwrap();
@@ -2839,7 +1691,7 @@ mod tests {
         // After the lock: the export or push failed, so the report is corrected.
         finalize_report(&db, &call, &report("sealed locally; unpublished")).await;
 
-        let replayed = stored(&db, &call)
+        let replayed = recorded_report(&db, &call)
             .await
             .expect("a byte-identical redelivery finds the row");
         assert_eq!(status_of(&replayed), "sealed locally; unpublished");
@@ -2859,7 +1711,10 @@ mod tests {
         ));
 
         let competing_db = std::sync::Arc::clone(&db);
-        let competing_call = call.clone();
+        let competing_call = WriteCall {
+            run_id: call.run_id.clone(),
+            id: call.id.clone(),
+        };
         let competing = cairn_common::task::spawn(async move {
             claim_resource_call_with_timeout(
                 &competing_db,
@@ -2904,7 +1759,7 @@ mod tests {
             claim_resource_call_with_timeout(&db, &call, std::time::Duration::ZERO).await,
             ResourceClaim::Stalled
         ));
-        let saved = stored(&db, &call).await.unwrap();
+        let saved = recorded_report(&db, &call).await.unwrap();
         assert_eq!(blocking_checkpoint_report(&saved), Some(prior.as_str()));
         let child = r#"{"applied":[],"blocking":{"text":"Delegated task 'inner' suspended; the parent run will resume from the real child result(s)."}} "#;
         let result =
@@ -2939,34 +1794,26 @@ mod tests {
         checkpoint_blocking_report(&db, &call, LedgerClaim::Claimed, &updated)
             .await
             .unwrap();
-        assert_eq!(stored(&db, &call).await.as_deref(), Some(updated.as_str()));
-        // Another input's row under the same id is not this input's to
-        // checkpoint.
-        let other = delivered(IdentitySource::Carried, Some("digest-other"));
-        assert!(
-            checkpoint_blocking_report(&db, &other, LedgerClaim::Claimed, &prior)
-                .await
-                .is_err()
+        assert_eq!(
+            recorded_report(&db, &call).await.as_deref(),
+            Some(updated.as_str())
         );
-        assert_eq!(stored(&db, &call).await.as_deref(), Some(updated.as_str()));
 
         let (db, call) = ledger_db("blocking-missing-checkpoint.db").await;
         checkpoint_blocking_report(&db, &call, LedgerClaim::NotClaimed, &updated)
             .await
             .unwrap();
-        let saved = stored(&db, &call).await.unwrap();
+        let saved = recorded_report(&db, &call).await.unwrap();
         assert_eq!(blocking_checkpoint_report(&saved), Some(updated.as_str()));
-        // The checkpoint's own insert binds the delivery's input to the key.
-        assert_eq!(
-            ledger_row(&db, &call).await.unwrap().unwrap().input_digest,
-            call.input_digest
-        );
         assert!(
             checkpoint_blocking_report(&db, &call, LedgerClaim::NotClaimed, &prior)
                 .await
                 .is_err()
         );
-        assert_eq!(stored(&db, &call).await.as_deref(), Some(saved.as_str()));
+        assert_eq!(
+            recorded_report(&db, &call).await.as_deref(),
+            Some(saved.as_str())
+        );
     }
 
     #[test]
@@ -2993,7 +1840,10 @@ mod tests {
             "the second delivery must not claim a row it did not insert"
         );
 
-        assert_eq!(status_of(&stored(&db, &call).await.unwrap()), "committed");
+        assert_eq!(
+            status_of(&recorded_report(&db, &call).await.unwrap()),
+            "committed"
+        );
     }
 
     #[tokio::test]
@@ -3018,6 +1868,9 @@ mod tests {
             "the replaced token must not finalize"
         );
         assert!(finalize_owned_report(&db, &call, &takeover, &report("settled")).await);
-        assert_eq!(status_of(&stored(&db, &call).await.unwrap()), "settled");
+        assert_eq!(
+            status_of(&recorded_report(&db, &call).await.unwrap()),
+            "settled"
+        );
     }
 }

@@ -100,48 +100,7 @@ pub enum Phase {
         /// so; a failed load stands until something asks for it again.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         was_healthy: bool,
-        /// Whose failure it is, as the observation that produced it knows.
-        #[serde(default, skip_serializing_if = "FailureCause::is_profile")]
-        cause: FailureCause,
     },
-}
-
-/// Whose a failure is. A profile failure is the profile's own: its engine
-/// exited or errored, ran out of memory, or answered wrongly, and only a
-/// different profile fixes it. An infrastructure failure says nothing about
-/// the profile: a command could not be sent or went unreported, placement
-/// never fitted it, a weight download's transfer broke, or the server that
-/// answered was not this deployment's, so the same profile can run again.
-/// Classified where the failure is observed, never read back out of its
-/// reason; a failure nothing classified is the profile's, since that is what
-/// a reader can act on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum FailureCause {
-    #[default]
-    Profile,
-    Infrastructure,
-}
-
-impl FailureCause {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Profile => "profile",
-            Self::Infrastructure => "infrastructure",
-        }
-    }
-
-    /// The cause stored as [`Self::as_str`]; anything else is the profile's.
-    pub fn parse(stored: &str) -> Self {
-        match stored {
-            "infrastructure" => Self::Infrastructure,
-            _ => Self::Profile,
-        }
-    }
-
-    pub fn is_profile(&self) -> bool {
-        *self == Self::Profile
-    }
 }
 
 impl Phase {
@@ -264,7 +223,6 @@ pub enum Report {
     Stopped,
     Failed {
         reason: String,
-        cause: FailureCause,
     },
 }
 
@@ -273,8 +231,7 @@ pub enum Report {
 pub enum Observation {
     /// The start command was sent to the head.
     StartSent,
-    /// A command could not be sent, or a reserving start gave up waiting:
-    /// the infrastructure's failure, never the profile's.
+    /// A command could not be sent, or a reserving start gave up waiting.
     NotSent { reason: String },
     /// The head reported on the command the orch holds as current.
     Report(Report),
@@ -285,9 +242,7 @@ pub enum Observation {
     Lost { reason: String },
     /// Waiting while reserving, with what it is waiting on.
     Waiting { on: String },
-    /// The command in flight outlived its bound with no report, or a
-    /// reserving start never fitted: the infrastructure's failure, since a
-    /// start that failed on its own would have been reported.
+    /// The command in flight outlived its bound with no report.
     Overdue { reason: String },
 }
 
@@ -320,7 +275,6 @@ pub fn observe(current: &Phase, observation: Observation, now_ms: i64) -> Option
             at_ms: now_ms,
             reason,
             was_healthy: false,
-            cause: FailureCause::Infrastructure,
         }),
         // A reserving start whose model already answers is adopted as it
         // stands, rather than waiting for memory the model itself is using.
@@ -346,18 +300,15 @@ pub fn observe(current: &Phase, observation: Observation, now_ms: i64) -> Option
                 at_ms: now_ms,
                 reason,
                 was_healthy: matches!(current, Phase::Healthy { .. }),
-                cause: FailureCause::Profile,
             })
         }
-        (
-            Phase::Starting { .. } | Phase::Stopping { .. },
-            O::Report(Report::Failed { reason, cause }),
-        ) => Some(Phase::Failed {
-            at_ms: now_ms,
-            reason,
-            was_healthy: false,
-            cause,
-        }),
+        (Phase::Starting { .. } | Phase::Stopping { .. }, O::Report(Report::Failed { reason })) => {
+            Some(Phase::Failed {
+                at_ms: now_ms,
+                reason,
+                was_healthy: false,
+            })
+        }
         (Phase::Stopping { .. }, O::Report(Report::Stopped)) => {
             Some(Phase::Stopped { since_ms: now_ms })
         }
@@ -373,7 +324,6 @@ pub fn observe(current: &Phase, observation: Observation, now_ms: i64) -> Option
             at_ms: now_ms,
             reason: "it stopped answering its health check".into(),
             was_healthy: true,
-            cause: FailureCause::Profile,
         }),
         _ => None,
     }
@@ -395,7 +345,7 @@ pub fn keeps_start_command(before: &Phase, after: &Phase) -> bool {
 /// on the load as a note.
 pub fn late_start_failure<'a>(current: &Phase, report: &'a Report) -> Option<&'a str> {
     match (current, report) {
-        (Phase::Healthy { .. }, Report::Failed { reason, .. }) => Some(reason),
+        (Phase::Healthy { .. }, Report::Failed { reason }) => Some(reason),
         _ => None,
     }
 }
@@ -627,20 +577,12 @@ mod tests {
             &starting(),
             Observation::Report(Report::Failed {
                 reason: "the start command exited 127: not found".into(),
-                cause: FailureCause::Profile,
             }),
             T0 + 7_000,
         )
         .unwrap();
         assert_eq!(failed.label(), "failed");
         assert!(!failed.reserves());
-        assert!(matches!(
-            failed,
-            Phase::Failed {
-                cause: FailureCause::Profile,
-                ..
-            }
-        ));
         assert_eq!(
             finished_load(&starting(), &failed),
             Some(LoadOutcome::Failed {
@@ -737,7 +679,6 @@ mod tests {
                 at_ms: T0 + 2,
                 reason: "it stopped answering its health check".into(),
                 was_healthy: true,
-                cause: FailureCause::Profile,
             }
         );
         assert_eq!(
@@ -780,7 +721,6 @@ mod tests {
         // The script's own end, once healthy, never moves the phase.
         let late = Report::Failed {
             reason: "the start command exited 1 after its health check had answered".into(),
-            cause: FailureCause::Profile,
         };
         assert_eq!(
             observe(&healthy, Observation::Report(late.clone()), T0 + 500_000),
@@ -805,7 +745,6 @@ mod tests {
                 at_ms: T0 + 9_000,
                 reason: "its engine is gone".into(),
                 was_healthy: false,
-                cause: FailureCause::Profile,
             },
             "a load that never came healthy"
         );
@@ -920,10 +859,7 @@ mod tests {
         assert_eq!(
             observe(
                 &Phase::Stopped { since_ms: T0 },
-                Observation::Report(Report::Failed {
-                    reason: "x".into(),
-                    cause: FailureCause::Profile,
-                }),
+                Observation::Report(Report::Failed { reason: "x".into() }),
                 T0 + 1
             ),
             None
@@ -996,48 +932,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_is_classified_by_what_observed_it() {
-        let cause = |phase: Option<Phase>| match phase {
-            Some(Phase::Failed { cause, .. }) => cause,
-            other => panic!("not failed: {other:?}"),
-        };
-        let reason = || "r".to_string();
-        for unsent in [
-            Observation::NotSent { reason: reason() },
-            Observation::Overdue { reason: reason() },
-        ] {
-            assert_eq!(
-                cause(observe(&reserving(), unsent.clone(), T0 + 1)),
-                FailureCause::Infrastructure,
-                "a start never sent or never reported says nothing of the profile: {unsent:?}"
-            );
-        }
-        assert_eq!(
-            cause(observe(
-                &starting(),
-                Observation::Lost { reason: reason() },
-                T0 + 1
-            )),
-            FailureCause::Profile,
-            "an engine that died under its load"
-        );
-        for reported in [FailureCause::Profile, FailureCause::Infrastructure] {
-            assert_eq!(
-                cause(observe(
-                    &starting(),
-                    Observation::Report(Report::Failed {
-                        reason: reason(),
-                        cause: reported,
-                    }),
-                    T0 + 1
-                )),
-                reported,
-                "the head's own classification stands"
-            );
-        }
-    }
-
-    #[test]
     fn the_phase_round_trips_through_its_stored_form() {
         for phase in [
             Phase::Stopped { since_ms: 1 },
@@ -1052,19 +946,11 @@ mod tests {
                 at_ms: 5,
                 reason: "r".into(),
                 was_healthy: false,
-                cause: FailureCause::Profile,
             },
             Phase::Failed {
                 at_ms: 6,
                 reason: "r".into(),
                 was_healthy: true,
-                cause: FailureCause::Profile,
-            },
-            Phase::Failed {
-                at_ms: 7,
-                reason: "r".into(),
-                was_healthy: false,
-                cause: FailureCause::Infrastructure,
             },
         ] {
             let json = serde_json::to_string(&phase).unwrap();

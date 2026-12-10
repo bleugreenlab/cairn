@@ -1,21 +1,12 @@
-//! The operator's trust in a project's in-repo `.cairn/`.
+//! The operator's trust in a project's library definitions.
 //!
 //! A project's `.cairn/` can define agents, recipes, skills, responses, routes
-//! and workflows that shadow the workspace's and the packs', and its
-//! `config.yaml` and `services/` declare commands Cairn runs: setup commands,
-//! checks, terminal shortcuts, approved commands, MCP servers, regeneration
-//! rules and services. Those files arrive with a clone or a merge, so the
-//! resolver skips the definitions and none of the commands run until the
-//! operator trusts the project (`cairn_config::library::trust`). Trust is the
-//! only gate: once the project is trusted, everything in its `.cairn/` takes
-//! effect as it stands, and later changes to it, tool grants, hooks, skill
-//! scripts, model selection and commands included, take effect without asking.
-//!
-//! A project the operator creates from a checkout with no `.cairn/` is trusted
-//! as it is created, since everything that will ever be there is Cairn's or the
-//! operator's own writing; one that arrives with a `.cairn/` waits for the
-//! operator. Every project registered before trust covered configuration was
-//! recorded as trusted by migration, because its commands were already running.
+//! and workflows that shadow the workspace's and the packs'. Those files arrive
+//! with a clone or a merge, so the resolver skips them until the operator trusts
+//! the project (`cairn_config::library`). Trust is the only gate: once the
+//! project is trusted, every definition in its `.cairn/` takes effect as it
+//! stands, and later changes to them, tool grants, hooks, skill scripts and
+//! model selection included, take effect without asking.
 //!
 //! Trust is recorded here, in the private database, for one checkout: the path
 //! the project had when it was trusted. When the project's checkout moves, the
@@ -35,7 +26,6 @@ use cairn_common::identity::PrincipalRef;
 use serde::Serialize;
 
 use crate::config::library::{self, LibraryRoots, ProjectLayer, ProjectTrust};
-use crate::config::project_source_context::{ConfigSourceKind, ProjectSourceContext};
 use crate::config::{project_definitions, ProjectDefinition};
 use crate::db::DbState;
 use crate::storage::{LocalDb, RowExt};
@@ -61,113 +51,6 @@ pub struct ProjectLibraryStatus {
     pub trusted: bool,
     pub trusted_at_ms: Option<i64>,
     pub definitions: Vec<ProjectDefinition>,
-    /// What the checkout's configuration runs once the project is trusted.
-    pub configuration: Vec<DeclaredCommands>,
-}
-
-/// One kind of command a project's `.cairn/` declares, as the trust panel
-/// lists it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeclaredCommands {
-    /// Where it is declared: a `config.yaml` key, or `.cairn/services`.
-    pub source: String,
-    /// Each command, as `name: command` where the entry is named.
-    pub entries: Vec<String>,
-}
-
-/// Every command the project's selected source declares, read whole whatever
-/// its trust: this is what trusting would put in force.
-fn declared_commands(context: &ProjectSourceContext) -> Vec<DeclaredCommands> {
-    let config =
-        crate::config::project_settings::load_project_settings_read_only(&context.source());
-    let named = |entries: Vec<(String, String)>| {
-        let mut entries: Vec<String> = entries
-            .into_iter()
-            .map(|(name, command)| format!("{name}: {command}"))
-            .collect();
-        entries.sort();
-        entries
-    };
-    let mut declared = vec![
-        ("setupCommands", config.setup_commands.unwrap_or_default()),
-        (
-            "checks",
-            named(
-                config
-                    .checks
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(name, check)| (name, check.command))
-                    .collect(),
-            ),
-        ),
-        (
-            "terminalCommands",
-            config
-                .terminal_commands
-                .unwrap_or_default()
-                .into_iter()
-                .map(|terminal| format!("{}: {}", terminal.name, terminal.command))
-                .collect(),
-        ),
-        (
-            "approvedCommands",
-            named(
-                config
-                    .approved_commands
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(name, spec)| (name, spec.command))
-                    .collect(),
-            ),
-        ),
-        ("mcpServers", {
-            let mut names: Vec<String> =
-                config.mcp_servers.unwrap_or_default().into_keys().collect();
-            names.sort();
-            names
-        }),
-        (
-            "landing.regenerate",
-            config
-                .landing
-                .map(|landing| landing.regenerate)
-                .unwrap_or_default()
-                .into_iter()
-                .flat_map(|rule| [rule.regenerate, rule.check])
-                .collect(),
-        ),
-    ]
-    .into_iter()
-    .map(|(source, entries)| (source.to_string(), entries))
-    .collect::<Vec<_>>();
-    declared.push((
-        crate::config::project_source::tree_rel("services"),
-        declared_services(&context.checkout),
-    ));
-    declared
-        .into_iter()
-        .filter(|(_, entries)| !entries.is_empty())
-        .map(|(source, entries)| DeclaredCommands { source, entries })
-        .collect()
-}
-
-/// The service ids the checkout's `.cairn/services` declares (a directory
-/// holding a manifest), sorted.
-fn declared_services(path: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(crate::config::project_source::library_kind_dir(
-        path, "services",
-    )) else {
-        return Vec::new();
-    };
-    let mut ids: Vec<String> = entries
-        .flatten()
-        .filter(|entry| entry.path().join("service.yaml").is_file())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    ids.sort();
-    ids
 }
 
 fn now_ms() -> i64 {
@@ -258,13 +141,13 @@ pub async fn refresh(dbs: &DbState, cause: Option<&PrincipalRef>) -> Result<(), 
                 delete_rows(db, &record.project_id).await?;
                 let summary = match &moved {
                     Some(path) => format!(
-                        "cleared the trust of {}: its checkout moved from {} to {}",
+                        "cleared the library trust of {}: its checkout moved from {} to {}",
                         record.project_key,
                         record.project_path,
                         path
                     ),
                     None => format!(
-                        "cleared the trust of {}: the project no longer has a checkout here (it was at {})",
+                        "cleared the library trust of {}: the project no longer has a checkout here (it was at {})",
                         record.project_key,
                         record.project_path
                     ),
@@ -326,41 +209,8 @@ fn roots_for(
     LibraryRoots::workspace(config_dir).with_project(ProjectLayer {
         key: key.to_string(),
         path: PathBuf::from(path),
-        definitions_root: crate::config::project_source::library_dir(Path::new(path)),
         trust,
-        pinned: false,
     })
-}
-
-/// Workspace trust is inherent to the selected source, not a checkout grant.
-/// Check the stored selector separately so an InTree project without a local
-/// checkout retains its existing empty status instead of failing context loading.
-async fn workspace_context(
-    dbs: &DbState,
-    config_dir: &Path,
-    project_id: &str,
-) -> Result<Option<ProjectSourceContext>, String> {
-    let db = crate::projects::crud::owning_db(dbs, project_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let value = db
-        .query_opt_text(
-            "SELECT config_source FROM projects WHERE id = ?1",
-            (project_id.to_string(),),
-        )
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("project {project_id} not found"))?;
-    match ConfigSourceKind::parse(&value)? {
-        ConfigSourceKind::InTree => Ok(None),
-        ConfigSourceKind::Workspace => ProjectSourceContext::load_in(&db, config_dir, project_id)
-            .await
-            .map(Some),
-    }
-}
-
-fn workspace_trust_refusal() -> String {
-    "Workspace-held project definitions are trusted by construction. Checkout trust cannot be granted or revoked through this source; no checkout trust record was changed.".into()
 }
 
 /// The project's trust and every definition it holds, for the operator to
@@ -370,32 +220,10 @@ pub async fn status(
     config_dir: &Path,
     project_id: &str,
 ) -> Result<ProjectLibraryStatus, String> {
-    if let Some(context) = workspace_context(dbs, config_dir, project_id).await? {
-        let roots = crate::config::library_roots::roots(config_dir, Some(&context));
-        return Ok(ProjectLibraryStatus {
-            project_id: project_id.to_string(),
-            project_key: context.project_key,
-            path: Some(context.checkout.to_string_lossy().into_owned()),
-            trusted: true,
-            trusted_at_ms: None,
-            definitions: project_definitions(&roots),
-            // Its commands are in force by construction: trusting adds none.
-            configuration: Vec::new(),
-        });
-    }
     let (key, path) = project_checkout(dbs, project_id).await?;
     let record = load(&dbs.local, project_id).await?;
     let definitions = match &path {
         Some(path) => project_definitions(&roots_for(config_dir, &key, path, record.as_ref())),
-        None => Vec::new(),
-    };
-    let configuration = match &path {
-        Some(_) => {
-            let db = crate::projects::crud::owning_db(dbs, project_id)
-                .await
-                .map_err(|e| e.to_string())?;
-            declared_commands(&ProjectSourceContext::load_in(&db, config_dir, project_id).await?)
-        }
         None => Vec::new(),
     };
     let trusted = match (&record, &path) {
@@ -411,26 +239,18 @@ pub async fn status(
             .filter(|_| trusted)
             .map(|record| record.trusted_at_ms),
         definitions,
-        configuration,
     })
 }
 
-/// The operator trusts the project's checkout. Every definition in its
-/// `.cairn/` and every command its configuration declares takes effect at
-/// once, and so does every later change to them. Trusting an already-trusted
-/// project changes nothing.
+/// The operator trusts the project's checkout. Every definition in it takes
+/// effect at once, and so does every later change to them. Trusting an
+/// already-trusted project changes nothing.
 pub async fn trust(
     dbs: &DbState,
     config_dir: &Path,
     project_id: &str,
     operator: &PrincipalRef,
 ) -> Result<ProjectLibraryStatus, String> {
-    if workspace_context(dbs, config_dir, project_id)
-        .await?
-        .is_some()
-    {
-        return Err(workspace_trust_refusal());
-    }
     let (key, path) = project_checkout(dbs, project_id).await?;
     let path = path.ok_or_else(|| {
         format!("{key} has no checkout on this machine, so there is nothing to trust")
@@ -460,7 +280,7 @@ pub async fn trust(
             &dbs.local,
             project_id,
             AuthorityMutation::Create,
-            format!("trusted the .cairn/ definitions and configuration of {key} at {path}"),
+            format!("trusted the library definitions of {key} at {path}"),
             Some(operator.clone()),
         )
         .await;
@@ -477,12 +297,6 @@ pub async fn revoke(
     project_id: &str,
     operator: &PrincipalRef,
 ) -> Result<ProjectLibraryStatus, String> {
-    if workspace_context(dbs, config_dir, project_id)
-        .await?
-        .is_some()
-    {
-        return Err(workspace_trust_refusal());
-    }
     if let Some(record) = load(&dbs.local, project_id).await? {
         delete_rows(&dbs.local, project_id).await?;
         crate::authorization::journal_project_library_act(
@@ -490,7 +304,7 @@ pub async fn revoke(
             project_id,
             AuthorityMutation::Delete,
             format!(
-                "revoked the trust of {} at {}",
+                "revoked the library trust of {} at {}",
                 record.project_key, record.project_path
             ),
             Some(operator.clone()),
@@ -499,37 +313,6 @@ pub async fn revoke(
     }
     refresh(dbs, Some(operator)).await?;
     status(dbs, config_dir, project_id).await
-}
-
-/// Record `project_id` as trusted at the checkout its row names now, for
-/// fixtures that exercise what a project's `.cairn/` declares rather than trust
-/// itself. The stored row survives the orchestrator's startup [`refresh`],
-/// which runs on its own task, and the registry entry holds until it lands.
-#[cfg(any(test, feature = "test-utils"))]
-pub async fn trust_for_test(db: &LocalDb, project_id: &str) {
-    let (key, path) = checkouts(db)
-        .await
-        .unwrap()
-        .remove(project_id)
-        .expect("the project has a checkout");
-    let operator = PrincipalRef::Machine {
-        device_id: "test".to_string(),
-    };
-    delete_rows(db, project_id).await.unwrap();
-    db.execute(
-        "INSERT INTO project_library_trust
-              (project_id, project_key, project_path, trusted_by_json, trusted_at_ms)
-              VALUES (?1, ?2, ?3, ?4, 1)",
-        (
-            project_id,
-            key.as_str(),
-            path.as_str(),
-            principal_json(&operator).unwrap().as_str(),
-        ),
-    )
-    .await
-    .unwrap();
-    library::trust::set(Path::new(&path), &key, ProjectTrust::Trusted);
 }
 
 #[cfg(test)]

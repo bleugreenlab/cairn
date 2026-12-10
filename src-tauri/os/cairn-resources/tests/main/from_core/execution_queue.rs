@@ -474,7 +474,7 @@ const UNBOUNDED_LIVE_EXECUTIONS_SQL: &str = concat!(
             CASE WHEN e.status IN ('running', 'paused') AND NOT (",
     cairn_db::gated_unreleased_sql!(),
     ") THEN 1 ELSE 0 END,
-            COALESCE(e.released_at, e.started_at), e.queue_state, i.project_id
+            COALESCE(e.released_at, e.started_at), e.queue_state
        FROM executions e JOIN issues i ON i.id = e.issue_id
       WHERE e.lifecycle IN ('canonical', 'pending')
         AND COALESCE(e.runner_device_id, ?1) = ?1 AND ",
@@ -501,7 +501,6 @@ async fn unbounded_facts(
                     row.text(0)?,
                     ExecutionFact {
                         issue_id: row.text(1)?,
-                        project_id: row.text(6)?,
                         thread_id: row.opt_text(2)?,
                         joinable: row.i64(3)? != 0,
                         since: row.opt_i64(4)?.unwrap_or(0),
@@ -703,64 +702,6 @@ async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() 
                 .iter()
                 .all(|step| step.starts_with("SEARCH ") && step.contains("(id=?)")),
             "{sql}:\n{plan}"
-        );
-    }
-}
-
-/// Every placement evidence table reads through the real `cairn://db` route,
-/// each query answering from its own table. (The core inverted-scorer test
-/// proves the worker writes evidence to each of these tables.)
-#[tokio::test]
-async fn placement_evidence_tables_read_through_the_db_resource() {
-    use cairn_core::internal::mcp::types::McpCallbackRequest;
-    use cairn_resources::testing::produce_cairn_resource;
-
-    let orch = cairn_resources::testing::test_orchestrator(
-        cairn_core::internal::storage::migrated_test_db("placement-evidence-db-route.db").await,
-    );
-    let tables = [
-        ("queue_placements", "(id) VALUES('row-{k}')"),
-        ("queue_comparisons", "(id) VALUES('row-{k}')"),
-        (
-            "queue_overrides",
-            "(id,execution_id,membership_id,actor_json,operation,created_at)
-               VALUES('row-{k}','e','m','{{}}','move',1)",
-        ),
-        ("queue_placement_jobs", "(id) VALUES('row-{k}')"),
-        (
-            "queue_position_locks",
-            "(execution_id,membership_id,actor_json,created_at) VALUES('row-{k}','m','{{}}',1)",
-        ),
-    ];
-    // A distinct count per table: a query answered by any other table fails.
-    for (index, (table, values)) in tables.iter().enumerate() {
-        for k in 0..=index {
-            let values = values.replace("{k}", &k.to_string()).replace("{{}}", "{}");
-            orch.db
-                .local
-                .execute(format!("INSERT INTO {table}{values}"), ())
-                .await
-                .unwrap();
-        }
-    }
-    let request = McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: String::new(),
-        run_id: None,
-        tool: "read".to_string(),
-        payload: serde_json::json!({}),
-        tool_use_id: None,
-        origin: None,
-    };
-    for (index, (table, _)) in tables.iter().enumerate() {
-        let uri = format!("cairn://db?sql=SELECT '{table}:' || COUNT(*) AS evidence FROM {table}");
-        let read = produce_cairn_resource(&orch, &request, &uri).await;
-        let expected = format!("{table}:{}", index + 1);
-        assert!(
-            read.content.contains(&expected),
-            "{uri} reads {expected}: {}",
-            read.content
         );
     }
 }

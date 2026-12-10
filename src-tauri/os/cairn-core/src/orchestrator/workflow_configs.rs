@@ -3,14 +3,7 @@
 //! Workflows are file-backed packages (`config::workflows`), listed and edited by
 //! the Settings Workflows page. Unlike agents/skills/recipes they have NO
 //! team-workspace authoring home, so scope resolution here is the simpler two-way
-//! split of personal workspace (`config_dir`) vs a project's definitions layer.
-//!
-//! A project's layer comes from its configuration source. An in-tree project's
-//! definitions are its checkout's `.cairn/`, written only through a reviewed
-//! branch. A workspace-sourced project's definitions live in its project config
-//! store: reads see the committed snapshot view, and a write is one store
-//! transaction authored by the authenticated principal, never a file write into
-//! the view or the checkout.
+//! split of personal workspace (`config_dir`) vs a real project's `.cairn/`.
 //!
 //! The heavy generic scope machinery in [`super::config_resource`] is built
 //! around the DB-shadow + team-workspace + copy model and a single `File` type;
@@ -20,41 +13,15 @@
 //! validated `save_workflow` for every write, so a save round-trips through the
 //! same load/validation path the loader uses.
 
-use cairn_common::identity::PrincipalRef;
-use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
+use cairn_config::library::LibraryRoots;
 use std::path::{Path, PathBuf};
 
-use crate::config::library_roots;
-use crate::config::project_config_store::{ProjectConfigStore, StoreEffect, WorkspaceSnapshot};
-use crate::config::project_source_context::ProjectSourceContext;
 use crate::config::workflows::{self as config_workflows, FileWorkflow, WorkflowBranchMode};
 use crate::config::{slugify, ConfigResult};
 use crate::models::{SaveWorkflowConfig, WorkflowConfig, WorkflowConfigDetail};
 
 use super::config_resource::InvalidConfig;
 use super::Orchestrator;
-
-/// The store-relative path of one file in workflow package `id`. The store root
-/// holds the library kind directories directly (no `.cairn/`).
-fn store_package_path(id: &str, file: &str) -> String {
-    format!("{}/{id}/{file}", LibraryKind::Workflow.dir())
-}
-
-/// The committed snapshot a workspace-sourced project's writes go through, or
-/// `None` for an in-tree project (or no project).
-fn workspace_snapshot(ctx: Option<&ProjectSourceContext>) -> Option<&WorkspaceSnapshot> {
-    ctx.and_then(|ctx| ctx.workspace.as_ref())
-}
-
-/// Refuse a package id that is not one plain path component before it is joined
-/// into a store path.
-fn require_plain_id(id: &str) -> Result<(), String> {
-    if config_workflows::is_plain_component(id) {
-        Ok(())
-    } else {
-        Err(format!("Workflow id must be a plain name: {id}"))
-    }
-}
 
 /// Map a loaded [`FileWorkflow`] to the API [`WorkflowConfig`] with the resolved
 /// scope ids.
@@ -93,46 +60,12 @@ fn now_ts() -> i32 {
     chrono::Utc::now().timestamp() as i32
 }
 
-/// Where the project layer's definitions actually live (the checkout's `.cairn/`
-/// or a store snapshot view), which is what a project-layer load error's path
-/// sits under.
-fn project_definitions_root(roots: &LibraryRoots) -> Option<PathBuf> {
-    roots.project.as_ref().map(|p| p.definitions_root.clone())
-}
-
 impl Orchestrator {
     fn emit_workflow_change(&self, action: &str, id: &str) {
         let _ = self.services.emitter.emit(
             "config-changed",
             serde_json::json!({ "entity_type": "workflow", "action": action, "id": id }),
         );
-    }
-
-    /// Commit `effects` to a workspace-sourced project's config store as one
-    /// transaction planned on `snapshot`. A concurrent change to other files
-    /// is kept; one to the same files is refused rather than overwritten.
-    fn commit_workflow_store_effects(
-        &self,
-        snapshot: &WorkspaceSnapshot,
-        principal: Option<&PrincipalRef>,
-        message: &str,
-        effects: &[StoreEffect],
-    ) -> Result<(), String> {
-        let project_id = snapshot.project_id();
-        let principal = principal.ok_or_else(|| {
-            format!(
-                "Changing project {project_id}'s workspace-held config needs an authenticated caller to author the commit; no project config was changed."
-            )
-        })?;
-        let publication = ProjectConfigStore::open(&self.config_dir, project_id)?
-            .publish_file_effects(snapshot, principal, message, effects.to_vec())?;
-        crate::execution::checks_main::config_publication::published(
-            self,
-            project_id,
-            &publication.before,
-            publication.after.sha(),
-        );
-        Ok(())
     }
 
     /// List workflow packages with optional scope filters, mirroring the
@@ -162,8 +95,11 @@ impl Orchestrator {
                     }
                 }
             }
-            for (pid, roots) in self.all_project_library_roots()? {
-                for result in config_workflows::list_workflows(&roots)? {
+            for (pid, project_path) in self.all_project_paths()? {
+                for result in config_workflows::list_workflows(&LibraryRoots::at(
+                    &self.config_dir,
+                    Some(&project_path),
+                ))? {
                     if let ConfigResult::Ok(w) = result {
                         if w.is_project_scoped() {
                             out.push(to_workflow_config(w, None, Some(pid.clone()), now));
@@ -172,7 +108,12 @@ impl Orchestrator {
                 }
             }
         } else {
-            for result in config_workflows::list_workflows(&self.library_roots(project_id)?)? {
+            let project_path: Option<PathBuf> =
+                project_id.map(|pid| self.project_path(pid)).transpose()?;
+            for result in config_workflows::list_workflows(&LibraryRoots::at(
+                &self.config_dir,
+                project_path.as_deref(),
+            ))? {
                 if let ConfigResult::Ok(w) = result {
                     let include = match (workspace_id, project_id) {
                         (Some(_), None) => !w.is_project_scoped(),
@@ -203,7 +144,13 @@ impl Orchestrator {
         project_id: Option<&str>,
     ) -> Result<Option<WorkflowConfigDetail>, String> {
         let now = now_ts();
-        let Some(w) = config_workflows::get_workflow(&self.library_roots(project_id)?, id)? else {
+        let project_path: Option<PathBuf> =
+            project_id.map(|pid| self.project_path(pid)).transpose()?;
+        let Some(w) = config_workflows::get_workflow(
+            &LibraryRoots::at(&self.config_dir, project_path.as_deref()),
+            id,
+        )?
+        else {
             return Ok(None);
         };
         let script_content = config_workflows::read_workflow_script(&w)?;
@@ -220,31 +167,20 @@ impl Orchestrator {
 
     /// Create or update a workflow package (`workflow.yaml` + script). Exactly one
     /// of `workspace_id` / `project_id` selects the write scope. The manifest is
-    /// validated through the loader's path before anything is written. A
-    /// workspace-sourced project's package is committed to its config store
-    /// authored by `principal`.
+    /// validated through the loader's path before anything is written.
     pub fn save_workflow_config(
         &self,
         input: SaveWorkflowConfig,
-        principal: Option<&PrincipalRef>,
     ) -> Result<WorkflowConfig, String> {
         if input.workspace_id.is_some() == input.project_id.is_some() {
             return Err("Exactly one of workspaceId or projectId must be set".to_string());
         }
         let is_project = input.project_id.is_some();
-        let project_ctx: Option<ProjectSourceContext> = input
+        let project_path: Option<PathBuf> = input
             .project_id
             .as_deref()
-            .map(|pid| self.project_source_context(pid))
+            .map(|pid| self.project_path(pid))
             .transpose()?;
-        let roots = library_roots::roots(&self.config_dir, project_ctx.as_ref());
-        let layer = if is_project {
-            roots
-                .project_origin()
-                .ok_or("Project path required for project-scoped workflow")?
-        } else {
-            Origin::Workspace
-        };
 
         let id = input
             .id
@@ -276,28 +212,22 @@ impl Orchestrator {
             args_schema: input.args_schema.as_ref(),
             output: input.output.as_ref(),
             script_content: &input.script_content,
-            layer: &layer,
+            layer: &super::config_resource::scope_origin(project_path.as_deref()),
         };
-        let message = format!("cairn: save workflow {id}");
-        if let Some(snapshot) = workspace_snapshot(project_ctx.as_ref()) {
-            let effects: Vec<StoreEffect> = config_workflows::workflow_package_files(&spec)?
-                .into_iter()
-                .map(|(file, content)| StoreEffect::Write {
-                    path: store_package_path(&id, &file),
-                    bytes: content.into_bytes(),
-                })
-                .collect();
-            self.commit_workflow_store_effects(snapshot, principal, &message, &effects)?;
-        } else {
-            let project_path = project_ctx.as_ref().map(|ctx| ctx.checkout.as_path());
-            crate::config::ensure_project_config_write_allowed(project_path)?;
-            let dest = config_workflows::save_workflow(&roots, &spec)?;
-            crate::config::commit_and_maybe_push(
-                &[dest],
-                &message,
-                Some(project_path.unwrap_or(self.config_dir.as_path())),
-            );
-        }
+        let dest = config_workflows::save_workflow(
+            &LibraryRoots::at(&self.config_dir, project_path.as_deref()),
+            &spec,
+        )?;
+
+        let commit_root: &Path = match &project_path {
+            Some(p) => p.as_path(),
+            None => self.config_dir.as_path(),
+        };
+        crate::config::commit_and_maybe_push(
+            &[dest],
+            &format!("cairn: save workflow {id}"),
+            Some(commit_root),
+        );
         self.emit_workflow_change("saved", &id);
 
         let now = now_ts();
@@ -322,49 +252,21 @@ impl Orchestrator {
 
     /// Delete a workflow package. `workspace_id` is accepted for parity with the
     /// other config deletes; workflows have no team-workspace home, so it is only
-    /// ever `"default"`/`None` and does not reroute the write. A
-    /// workspace-sourced project's package (valid or not) is removed from its
-    /// config store in one transaction authored by `principal`; with no project
-    /// package the delete falls through to the inherited one, as for in-tree.
+    /// ever `"default"`/`None` and does not reroute the write.
     pub fn delete_workflow_config(
         &self,
         id: &str,
         project_id: Option<&str>,
         _workspace_id: Option<&str>,
-        principal: Option<&PrincipalRef>,
     ) -> Result<(), String> {
-        let project_ctx: Option<ProjectSourceContext> = project_id
-            .map(|pid| self.project_source_context(pid))
-            .transpose()?;
-        if let Some(snapshot) = workspace_snapshot(project_ctx.as_ref()) {
-            require_plain_id(id)?;
-            let prefix = store_package_path(id, "");
-            let effects: Vec<StoreEffect> = snapshot
-                .files()
-                .keys()
-                .filter(|path| path.starts_with(&prefix))
-                .map(|path| StoreEffect::Delete { path: path.clone() })
-                .collect();
-            if !effects.is_empty() {
-                self.commit_workflow_store_effects(
-                    snapshot,
-                    principal,
-                    &format!("cairn: delete workflow {id}"),
-                    &effects,
-                )?;
-                self.emit_workflow_change("removed", id);
-                return Ok(());
-            }
-        }
-        let project_path = project_ctx.as_ref().map(|ctx| ctx.checkout.as_path());
-        let roots = library_roots::roots(&self.config_dir, project_ctx.as_ref());
-        if let Some(existing) = config_workflows::get_workflow(&roots, id)? {
-            if existing.origin.is_project() {
-                crate::config::ensure_project_config_write_allowed(Some(&existing.dir_path))?;
-            }
-        }
+        let project_path: Option<PathBuf> =
+            project_id.map(|pid| self.project_path(pid)).transpose()?;
+        let roots = LibraryRoots::at(&self.config_dir, project_path.as_deref());
         if let Some(changed) = config_workflows::delete_workflow(&roots, id, None)? {
-            let root: &Path = project_path.unwrap_or(self.config_dir.as_path());
+            let root: &Path = match &project_path {
+                Some(p) => p.as_path(),
+                None => self.config_dir.as_path(),
+            };
             crate::config::commit_and_maybe_push(
                 std::slice::from_ref(&changed),
                 &format!("cairn: delete workflow {id}"),
@@ -378,8 +280,6 @@ impl Orchestrator {
     /// Copy a workflow package (from any scope) into a target scope under a chosen
     /// id. A same-id copy into a project shadows the inherited workspace package;
     /// a new id is additive. Hard copy: the whole package directory is duplicated.
-    /// Into a workspace-sourced project the package's files are committed to its
-    /// config store authored by `principal`.
     pub fn copy_workflow_config(
         &self,
         source_id: &str,
@@ -387,7 +287,6 @@ impl Orchestrator {
         target_id: &str,
         target_project_id: Option<&str>,
         target_workspace_id: Option<&str>,
-        principal: Option<&PrincipalRef>,
     ) -> Result<WorkflowConfig, String> {
         // Preserve the target id byte-for-byte. A same-id copy must shadow the
         // source package by its EXACT directory id: ids come straight from the
@@ -399,63 +298,52 @@ impl Orchestrator {
         if target_id.trim().is_empty() {
             return Err("Copy target id must not be empty".to_string());
         }
-        let source =
-            config_workflows::get_workflow(&self.library_roots(source_project_id)?, source_id)?
-                .ok_or_else(|| format!("Workflow not found: {source_id}"))?;
+        let source_project_path: Option<PathBuf> = source_project_id
+            .map(|pid| self.project_path(pid))
+            .transpose()?;
+        let source = config_workflows::get_workflow(
+            &LibraryRoots::at(&self.config_dir, source_project_path.as_deref()),
+            source_id,
+        )?
+        .ok_or_else(|| format!("Workflow not found: {source_id}"))?;
 
         let is_project = target_project_id.is_some();
-        let already_exists = || {
-            format!(
+        let target_project_path: Option<PathBuf> = target_project_id
+            .map(|pid| self.project_path(pid))
+            .transpose()?;
+        let dest_workflows_dir = match &target_project_path {
+            Some(p) => p.join(".cairn").join("workflows"),
+            None => self.config_dir.join("workflows"),
+        };
+        let dest_dir = dest_workflows_dir.join(target_id);
+        if dest_dir.join(config_workflows::MANIFEST_FILE).exists() {
+            return Err(format!(
                 "Workflow '{target_id}' already exists in {}",
                 if is_project {
                     "this project"
                 } else {
                     "workspace scope"
                 }
-            )
-        };
-        let target_ctx: Option<ProjectSourceContext> = target_project_id
-            .map(|pid| self.project_source_context(pid))
-            .transpose()?;
-        let message = format!("cairn: copy workflow {target_id}");
-        if let Some(snapshot) = workspace_snapshot(target_ctx.as_ref()) {
-            require_plain_id(target_id)?;
-            let manifest = store_package_path(target_id, config_workflows::MANIFEST_FILE);
-            if snapshot.files().contains_key(&manifest) {
-                return Err(already_exists());
-            }
-            let effects: Vec<StoreEffect> = config_workflows::read_package_files(&source.dir_path)?
-                .into_iter()
-                .map(|(file, bytes)| StoreEffect::Write {
-                    path: store_package_path(target_id, &file),
-                    bytes,
-                })
-                .collect();
-            self.commit_workflow_store_effects(snapshot, principal, &message, &effects)?;
-        } else {
-            let target_project_path = target_ctx.as_ref().map(|ctx| ctx.checkout.as_path());
-            let dest_workflows_dir = match target_project_path {
-                Some(p) => cairn_config::project_source::library_kind_dir(p, "workflows"),
-                None => self.config_dir.join("workflows"),
-            };
-            let dest_dir = dest_workflows_dir.join(target_id);
-            if dest_dir.join(config_workflows::MANIFEST_FILE).exists() {
-                return Err(already_exists());
-            }
-            crate::config::ensure_project_config_write_allowed(target_project_path)?;
-            config_workflows::copy_workflow_package(&source.dir_path, &dest_dir)?;
-            crate::config::commit_and_maybe_push(
-                &[dest_dir],
-                &message,
-                Some(target_project_path.unwrap_or(self.config_dir.as_path())),
-            );
+            ));
         }
+
+        config_workflows::copy_workflow_package(&source.dir_path, &dest_dir)?;
+        let root: &Path = match &target_project_path {
+            Some(p) => p.as_path(),
+            None => self.config_dir.as_path(),
+        };
+        crate::config::commit_and_maybe_push(
+            &[dest_dir],
+            &format!("cairn: copy workflow {target_id}"),
+            Some(root),
+        );
         self.emit_workflow_change("created", target_id);
 
-        // Re-resolve: a store commit published a new snapshot view.
-        let copied =
-            config_workflows::get_workflow(&self.library_roots(target_project_id)?, target_id)?
-                .ok_or_else(|| "Copied workflow failed to load".to_string())?;
+        let copied = config_workflows::get_workflow(
+            &LibraryRoots::at(&self.config_dir, target_project_path.as_deref()),
+            target_id,
+        )?
+        .ok_or_else(|| "Copied workflow failed to load".to_string())?;
         let now = now_ts();
         let (ws, pj) = if is_project {
             (None, target_project_id.map(str::to_string))
@@ -494,26 +382,29 @@ impl Orchestrator {
                     push(&path, error, None);
                 }
             }
-            for (pid, roots) in self.all_project_library_roots()? {
-                let Some(definitions_root) = project_definitions_root(&roots) else {
-                    continue;
-                };
-                for result in config_workflows::list_workflows(&roots)? {
+            for (pid, project_path) in self.all_project_paths()? {
+                for result in config_workflows::list_workflows(&LibraryRoots::at(
+                    &self.config_dir,
+                    Some(&project_path),
+                ))? {
                     if let ConfigResult::Err { path, error } = result {
-                        if path.starts_with(&definitions_root) {
+                        if path.starts_with(&project_path) {
                             push(&path, error, Some(pid.clone()));
                         }
                     }
                 }
             }
         } else {
-            let roots = self.library_roots(project_id)?;
-            let definitions_root = project_definitions_root(&roots);
-            for result in config_workflows::list_workflows(&roots)? {
+            let project_path: Option<PathBuf> =
+                project_id.map(|pid| self.project_path(pid)).transpose()?;
+            for result in config_workflows::list_workflows(&LibraryRoots::at(
+                &self.config_dir,
+                project_path.as_deref(),
+            ))? {
                 if let ConfigResult::Err { path, error } = result {
-                    let is_project_err = definitions_root
+                    let is_project_err = project_path
                         .as_deref()
-                        .map(|root| path.starts_with(root))
+                        .map(|pp| path.starts_with(pp))
                         .unwrap_or(false);
                     let include = match (workspace_id, project_id) {
                         (Some(_), None) => !is_project_err,
@@ -538,7 +429,6 @@ impl Orchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::project_config_store::ProjectConfigStore;
     use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
     use crate::services::testing::TestServicesBuilder;
@@ -553,21 +443,13 @@ mod tests {
     }
 
     async fn orch_with_project(config_dir: &Path, project_dir: &Path) -> Orchestrator {
-        orch_with_project_source(config_dir, project_dir, "in_tree").await
-    }
-
-    async fn orch_with_project_source(
-        config_dir: &Path,
-        project_dir: &Path,
-        config_source: &str,
-    ) -> Orchestrator {
         let local = Arc::new(crate::storage::migrated_test_db("wf-cfg-local.db").await);
         let repo = project_dir.to_string_lossy().to_string();
         local
             .execute(
-                "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at, is_workspace, config_source)
-                 VALUES ('proj1', 'default', 'Proj One', 'proj', ?1, 1, 1, 0, ?2)",
-                (repo, config_source.to_string()),
+                "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at, is_workspace)
+                 VALUES ('proj1', 'default', 'Proj One', 'proj', ?1, 1, 1, 0)",
+                (repo,),
             )
             .await
             .unwrap();
@@ -647,25 +529,22 @@ mod tests {
 
         // Create at workspace scope; id derives from the name.
         let created = orch
-            .save_workflow_config(
-                SaveWorkflowConfig {
-                    id: None,
-                    name: "My Flow".to_string(),
-                    description: "desc".to_string(),
-                    script: None,
-                    branch: Some("inherit".to_string()),
-                    args_schema: Some(serde_json::json!({
-                        "type": "object",
-                        "properties": { "topic": { "type": "string" } },
-                        "required": ["topic"],
-                    })),
-                    output: None,
-                    script_content: "export {};\n".to_string(),
-                    workspace_id: Some("default".to_string()),
-                    project_id: None,
-                },
-                None,
-            )
+            .save_workflow_config(SaveWorkflowConfig {
+                id: None,
+                name: "My Flow".to_string(),
+                description: "desc".to_string(),
+                script: None,
+                branch: Some("inherit".to_string()),
+                args_schema: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": { "topic": { "type": "string" } },
+                    "required": ["topic"],
+                })),
+                output: None,
+                script_content: "export {};\n".to_string(),
+                workspace_id: Some("default".to_string()),
+                project_id: None,
+            })
             .unwrap();
         assert_eq!(created.id, "my-flow");
         assert_eq!(created.branch, "inherit");
@@ -683,21 +562,18 @@ mod tests {
         assert_eq!(detail.script_content, "export {};\n");
 
         // Update changes the manifest.
-        orch.save_workflow_config(
-            SaveWorkflowConfig {
-                id: Some("my-flow".to_string()),
-                name: "My Flow".to_string(),
-                description: "updated".to_string(),
-                script: None,
-                branch: Some("none".to_string()),
-                args_schema: None,
-                output: None,
-                script_content: "export {};\n// v2\n".to_string(),
-                workspace_id: Some("default".to_string()),
-                project_id: None,
-            },
-            None,
-        )
+        orch.save_workflow_config(SaveWorkflowConfig {
+            id: Some("my-flow".to_string()),
+            name: "My Flow".to_string(),
+            description: "updated".to_string(),
+            script: None,
+            branch: Some("none".to_string()),
+            args_schema: None,
+            output: None,
+            script_content: "export {};\n// v2\n".to_string(),
+            workspace_id: Some("default".to_string()),
+            project_id: None,
+        })
         .unwrap();
         let after = orch
             .get_workflow_config_detail("my-flow", None)
@@ -709,25 +585,22 @@ mod tests {
         assert_eq!(after.script_content, "export {};\n// v2\n");
 
         // An invalid args schema is rejected as a save error.
-        let err = orch.save_workflow_config(
-            SaveWorkflowConfig {
-                id: Some("my-flow".to_string()),
-                name: "My Flow".to_string(),
-                description: "x".to_string(),
-                script: None,
-                branch: None,
-                args_schema: Some(serde_json::json!({ "type": "string", "pattern": "(" })),
-                output: None,
-                script_content: "x".to_string(),
-                workspace_id: Some("default".to_string()),
-                project_id: None,
-            },
-            None,
-        );
+        let err = orch.save_workflow_config(SaveWorkflowConfig {
+            id: Some("my-flow".to_string()),
+            name: "My Flow".to_string(),
+            description: "x".to_string(),
+            script: None,
+            branch: None,
+            args_schema: Some(serde_json::json!({ "type": "string", "pattern": "(" })),
+            output: None,
+            script_content: "x".to_string(),
+            workspace_id: Some("default".to_string()),
+            project_id: None,
+        });
         assert!(err.is_err());
 
         // Delete removes it.
-        orch.delete_workflow_config("my-flow", None, Some("default"), None)
+        orch.delete_workflow_config("my-flow", None, Some("default"))
             .unwrap();
         assert!(orch
             .get_workflow_config_detail("my-flow", None)
@@ -749,7 +622,7 @@ mod tests {
         let orch = orch_with_project(&config_dir, &project_dir).await;
 
         let copied = orch
-            .copy_workflow_config("shared", None, "shared", Some("proj1"), None, None)
+            .copy_workflow_config("shared", None, "shared", Some("proj1"), None)
             .unwrap();
         assert_eq!(copied.project_id.as_deref(), Some("proj1"));
         assert!(project_dir
@@ -761,7 +634,7 @@ mod tests {
 
         // A second copy onto the existing project package is rejected.
         assert!(orch
-            .copy_workflow_config("shared", None, "shared", Some("proj1"), None, None)
+            .copy_workflow_config("shared", None, "shared", Some("proj1"), None)
             .is_err());
     }
 
@@ -783,7 +656,7 @@ mod tests {
         // Copy-to-edit passes the exact source id; the project copy shadows it
         // byte-for-byte — no normalization that would change `RepoAudit`.
         let copied = orch
-            .copy_workflow_config("RepoAudit", None, "RepoAudit", Some("proj1"), None, None)
+            .copy_workflow_config("RepoAudit", None, "RepoAudit", Some("proj1"), None)
             .unwrap();
         assert_eq!(copied.id, "RepoAudit");
         assert_eq!(copied.project_id.as_deref(), Some("proj1"));
@@ -803,142 +676,6 @@ mod tests {
             .join("RepoAudit")
             .join("main.ts")
             .exists());
-    }
-
-    fn store_author() -> PrincipalRef {
-        PrincipalRef::Machine {
-            device_id: "test-device".into(),
-        }
-    }
-
-    fn project_save(id: &str, script_content: &str) -> SaveWorkflowConfig {
-        SaveWorkflowConfig {
-            id: Some(id.to_string()),
-            name: id.to_string(),
-            description: "store".to_string(),
-            script: None,
-            branch: None,
-            args_schema: None,
-            output: None,
-            script_content: script_content.to_string(),
-            workspace_id: None,
-            project_id: Some("proj1".to_string()),
-        }
-    }
-
-    fn store_head(config_dir: &Path) -> crate::config::project_config_store::WorkspaceSnapshot {
-        ProjectConfigStore::open(config_dir, "proj1")
-            .unwrap()
-            .snapshot()
-            .unwrap()
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn workspace_project_reads_and_writes_only_its_config_store() {
-        let temp = tempdir().unwrap();
-        let config_dir = temp.path().join("cairn-home");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        let project_dir = temp.path().join("proj");
-        let tree_workflows = project_dir.join(".cairn").join("workflows");
-        // A trusted, planted checkout package must stay inert for a workspace-sourced project.
-        write_workflow(
-            &tree_workflows.join("tree-flow"),
-            "name: Tree Flow\ndescription: planted\n",
-        );
-        crate::config::trust_for_test(&project_dir, "PROJ");
-        ProjectConfigStore::initialize(&config_dir, "proj1", &store_author()).unwrap();
-        let orch = orch_with_project_source(&config_dir, &project_dir, "workspace").await;
-
-        assert!(orch
-            .list_workflow_configs(None, Some("proj1"))
-            .unwrap()
-            .is_empty());
-        assert!(orch
-            .get_workflow_config_detail("tree-flow", Some("proj1"))
-            .unwrap()
-            .is_none());
-
-        // Without an authenticated author the store write is refused and HEAD stays put.
-        let initial = store_head(&config_dir);
-        assert!(orch
-            .save_workflow_config(project_save("store-flow", "// v1\n"), None)
-            .is_err());
-        assert_eq!(store_head(&config_dir).sha(), initial.sha());
-
-        let author = store_author();
-        orch.save_workflow_config(project_save("store-flow", "// v1\n"), Some(&author))
-            .unwrap();
-        let saved = store_head(&config_dir);
-        assert_ne!(saved.sha(), initial.sha());
-        assert_eq!(
-            saved
-                .file("workflows/store-flow/main.ts")
-                .unwrap()
-                .as_deref(),
-            Some(b"// v1\n".as_slice())
-        );
-        let log = std::process::Command::new("git")
-            .arg("-C")
-            .arg(saved.repo_path())
-            .args(["log", "-1", "--format=%an%n%B", saved.sha()])
-            .output()
-            .unwrap();
-        let log = String::from_utf8(log.stdout).unwrap();
-        assert!(log.starts_with("Cairn machine"), "{log}");
-        assert!(log.contains("cairn: save workflow store-flow"), "{log}");
-
-        let listed = orch.list_workflow_configs(None, Some("proj1")).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, "store-flow");
-        assert_eq!(listed[0].project_id.as_deref(), Some("proj1"));
-        let all = orch.list_workflow_configs(None, None).unwrap();
-        assert!(all.iter().any(|w| w.id == "store-flow"));
-        assert!(all.iter().all(|w| w.id != "tree-flow"));
-        let detail = orch
-            .get_workflow_config_detail("store-flow", Some("proj1"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(detail.script_content, "// v1\n");
-
-        // Copying a workspace package in commits its files to the store.
-        write_workflow(
-            &config_dir.join("workflows").join("shared"),
-            "name: Shared\ndescription: ws\n",
-        );
-        let copied = orch
-            .copy_workflow_config("shared", None, "shared", Some("proj1"), None, Some(&author))
-            .unwrap();
-        assert_eq!(copied.project_id.as_deref(), Some("proj1"));
-        assert!(store_head(&config_dir)
-            .file("workflows/shared/main.ts")
-            .unwrap()
-            .is_some());
-        assert!(orch
-            .copy_workflow_config("shared", None, "shared", Some("proj1"), None, Some(&author))
-            .is_err());
-
-        orch.delete_workflow_config("store-flow", Some("proj1"), None, Some(&author))
-            .unwrap();
-        let after = store_head(&config_dir);
-        assert!(after
-            .files()
-            .keys()
-            .all(|path| !path.starts_with("workflows/store-flow/")));
-        // The old commit stays readable after the delete.
-        assert!(ProjectConfigStore::open(&config_dir, "proj1")
-            .unwrap()
-            .snapshot_at(saved.sha())
-            .unwrap()
-            .file("workflows/store-flow/workflow.yaml")
-            .unwrap()
-            .is_some());
-
-        // No store edit ever touched the checkout.
-        let tree_entries: Vec<String> = std::fs::read_dir(&tree_workflows)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(tree_entries, vec!["tree-flow".to_string()]);
     }
 
     #[tokio::test(flavor = "current_thread")]

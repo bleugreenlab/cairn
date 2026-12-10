@@ -36,7 +36,6 @@ use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
 use cairn_core::internal::resource_support::executors::{duration_ms, hold_remaining};
 
 mod attribution;
-pub(crate) mod projection;
 pub(crate) use attribution::running_attributions;
 use attribution::RunningAttributions;
 
@@ -181,22 +180,6 @@ pub(crate) fn render_runner_pipe_floor(
         "\n## Runner host process floor\n\nNew agent processes on this runner's host (sessions, process-backed calls, new Codex app-servers) are admitted against its fresh-pipe capacity, independently of memory.\n\n{}",
         pipe_floor_line(assessment)
     )
-}
-
-/// The persisted host-memory groups, read strictly from the fleet settings.
-pub(crate) fn render_host_memory_groups(config_dir: &std::path::Path) -> String {
-    let mut out = String::from("\n## Host-memory groups (persisted)\n\n");
-    match cairn_core::config::settings::read_fleet_strict(config_dir) {
-        Ok(config) => {
-            out.push_str("Stable enrolled executor IDs; disconnected members remain expected. Edit with an exclusive hostMemoryGroups collection patch; an empty object clears groups.\n\n");
-            match serde_json::to_string_pretty(&config.host_memory_groups) {
-                Ok(groups) => out.push_str(&format!("```json\n{groups}\n```\n")),
-                Err(error) => out.push_str(&format!("Unavailable: {error}\n")),
-            }
-        }
-        Err(error) => out.push_str(&format!("Unavailable: {error}\n")),
-    }
-    out
 }
 
 /// The identity a bootstrap writes into every resident executor.
@@ -1566,20 +1549,7 @@ fn render_self_update(
         ),
         SelfUpdatePhase::Waiting {
             ahead,
-            updating,
-            draining: Some(drain),
-        } => format!(
-            "update pending: {} ahead; {drain} holds the drain slot this machine needs for its work in flight{}",
-            machines(*ahead),
-            updating
-                .as_ref()
-                .map(|name| format!(", and {name} is updating now"))
-                .unwrap_or_default()
-        ),
-        SelfUpdatePhase::Waiting {
-            ahead,
             updating: Some(name),
-            draining: None,
         } => format!(
             "update pending: {} ahead, {name} updating now, since the fleet updates one machine at a time",
             machines(*ahead)
@@ -1587,12 +1557,10 @@ fn render_self_update(
         SelfUpdatePhase::Waiting {
             ahead: 0,
             updating: None,
-            draining: None,
         } => "update pending: next in line".to_string(),
         SelfUpdatePhase::Waiting {
             ahead,
             updating: None,
-            draining: None,
         } => format!(
             "update pending: {} ahead, none updating now",
             machines(*ahead)
@@ -1884,18 +1852,6 @@ pub(crate) fn render_executor(executor: &ExecutorInspection) -> String {
     )
 }
 
-/// `view=storage`: the machine page's storage block alone, with the quarantine
-/// census that sits under process ownership on the full page.
-pub(crate) fn render_executor_storage(executor: &ExecutorInspection) -> String {
-    let mut out = format!("# Executor {} storage\n\n", executor.name);
-    out.push_str(&render_storage_block(executor));
-    out.push_str(&render_quarantine_census(
-        executor.health.quarantines.as_ref(),
-        executor.captured_at_unix_ms,
-    ));
-    out
-}
-
 /// A repository channel read by the runner from the project's default revision.
 pub(crate) struct ProjectRustPin {
     pub project_id: String,
@@ -1975,12 +1931,7 @@ pub(crate) fn render_executor_with_kills(
         &executor.project_eligibility,
         executor.captured_at_unix_ms,
     ));
-    out.push_str(&render_containment(
-        capabilities,
-        executor.colocated,
-        health.advertisement.observed_at_unix_ms,
-        health.heartbeat_age_ms,
-    ));
+    out.push_str(&render_containment(capabilities, executor.colocated));
     out.push_str(&render_macos_fence(
         capabilities,
         health.advertisement.observed_at_unix_ms,
@@ -2175,7 +2126,18 @@ pub(crate) fn render_executor_with_kills(
             render_io_pressure
         )
     ));
-    out.push_str(&render_standing_memory(executor));
+    if let Some(standing) = health.memory_record.standing_bytes {
+        out.push_str(&format!(
+            "- Standing memory use: {} (the most over the last {} that was neither Cairn's work nor the executor); one process can have {} here\n",
+            bytes(standing),
+            duration_words(health.memory_record.standing_window_ms),
+            machine
+                .memory
+                .value()
+                .map(|memory| bytes(memory.total_bytes.saturating_sub(standing)))
+                .unwrap_or_else(|| "an unknown amount".into())
+        ));
+    }
     out.push_str(
         "- Kernel I/O timeouts: not measured; the kernel log is their only source, and whether it is readable varies by host\n",
     );
@@ -2197,16 +2159,128 @@ pub(crate) fn render_executor_with_kills(
         executor.captured_at_unix_ms,
     ));
 
-    out.push_str(&render_storage_block(executor));
-    out.push('\n');
-
-    if let Some((configured, holdings)) = fleet.weight_roots_of(&executor.name) {
-        out.push_str(&render_weight_roots(
-            &executor.name,
-            &configured,
-            holdings.as_deref(),
+    if health.role == MachineRole::ServicesOnly {
+        out.push_str(&render_services_only_storage(executor));
+    } else {
+        out.push_str(&render_storage(executor));
+    }
+    // Two verdicts, never one. The physical half is how much room is left; the
+    // custodial half is whether the executor still owns bytes it has admitted it
+    // cannot reclaim. Flattening them is what let an `Ok` volume hide two
+    // unreclaimable trees for sixteen days (CAIRN-4217).
+    let reclamation = health.disk.reclamation.as_ref();
+    let custodial = match reclamation {
+        Some(reclamation) if reclamation.is_outstanding() => "Degraded",
+        Some(_) => "Ok",
+        None => "Unreported",
+    };
+    // A sweep that skipped something never reads as a bare `Completed`: a
+    // quarantine the janitor could not see once sat behind exactly that word for
+    // a week, dropped from every pass while it held 170 GB (CAIRN-4858).
+    let skipped = health.disk.cleanup_skipped_entries.unwrap_or(0);
+    let partial = match skipped {
+        0 => String::new(),
+        count => format!(
+            ", partial: {count} skipped ({})",
+            inline_skip_paths(&health.disk.cleanup_skipped, count)
+        ),
+    };
+    // A latched machine never reads as a sweep that merely completed: every
+    // admission is being refused, and the page is where an operator learns
+    // which write is holding it (CAIRN-5067).
+    let sweep = if health.disk.cleanup_blocked {
+        format!(
+            "{:?} with error — admission blocked",
+            health.disk.sweep_status
+        )
+    } else {
+        format!("{:?}", health.disk.sweep_status)
+    };
+    out.push_str(&format!(
+        "- Verdict: volume {:?}{}, custody {custodial}, sweep {sweep}{partial}\n",
+        health.disk.status,
+        inode_verdict_reason(health.disk.status, &health.machine)
+    ));
+    if health.disk.cleanup_blocked {
+        out.push_str(&format!(
+            "- Cleanup blocking admission: {}{}\n",
+            health
+                .disk
+                .cleanup_last_error
+                .as_deref()
+                .unwrap_or("no error recorded"),
+            health
+                .disk
+                .cleanup_failing_path
+                .as_deref()
+                .map(|path| format!(" (failing path `{path}`)"))
+                .unwrap_or_default()
         ));
     }
+    out.push_str(&render_storage_pressure(executor));
+    if skipped > 0 {
+        out.push_str("- Sweep skipped:\n");
+        for entry in &health.disk.cleanup_skipped {
+            out.push_str(&format!(
+                "  - `{}` ({:?}, {:?})\n",
+                entry.path, entry.operation, entry.reason
+            ));
+        }
+        let unlisted = skipped.saturating_sub(health.disk.cleanup_skipped.len());
+        if unlisted > 0 {
+            out.push_str(&format!("  - and {unlisted} more not listed\n"));
+        }
+    }
+    if let Some(reclamation) = reclamation.filter(|reclamation| reclamation.is_outstanding()) {
+        out.push_str(&format!(
+            "- Reclamation alarms: {} outstanding\n",
+            reclamation.outstanding
+        ));
+        for alarm in &reclamation.alarms {
+            let age = executor
+                .captured_at_unix_ms
+                .saturating_sub(alarm.first_permanent_unix_ms);
+            out.push_str(&format!(
+                "  - `{}` — stuck {}, {} after {} attempts, {:?}; last error: {}\n",
+                alarm.path,
+                duration_ms(age),
+                bytes(alarm.bytes),
+                alarm.attempts,
+                alarm.verification,
+                alarm.last_error
+            ));
+            if !alarm.survivors.is_empty() {
+                out.push_str(&format!("    survivors: {}\n", alarm.survivors));
+            }
+        }
+        // Stated every time, because the one thing an operator must not assume
+        // is that Cairn has already tried something destructive on their behalf.
+        out.push_str(
+            "  - Cairn has not modified these paths. Reclaiming them is destructive and requires operator confirmation.\n",
+        );
+    } else if reclamation.is_none() {
+        out.push_str(
+            "- Reclamation alarms: not reported by this executor (absence is not a clean bill of health)\n",
+        );
+    }
+    if let Some(cadence) = health.disk.accounting_cadence.as_ref() {
+        if let Some(interval_ms) = cadence.interval_ms {
+            out.push_str(&format!(
+                "- Storage accounting cadence: every {}{}\n",
+                duration_ms(interval_ms),
+                cadence
+                    .last_pass_duration_ms
+                    .map(|pass| format!(", last pass {}", duration_ms(pass)))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    out.push_str(&render_volume_discards(executor));
+    if let Some(budget) = &health.disk.cell_target_budget {
+        out.push_str(&render_cell_target_budget(budget));
+    }
+    out.push('\n');
+
     out.push_str(&render_room(
         executor.room.as_ref(),
         executor.captured_at_unix_ms,
@@ -2556,21 +2630,6 @@ pub(crate) fn render_executor_with_kills(
         "- Queued on this machine: {}\n",
         occupancy.queued_requests.len()
     ));
-    // Finished work the runner has not yet acknowledged. Kept apart from what
-    // runs: the machine holds each result on disk and replays it after a
-    // restart, so it neither runs nor holds an update.
-    if !occupancy.unacknowledged_results.is_empty() {
-        let requests: Vec<String> = occupancy
-            .unacknowledged_results
-            .iter()
-            .map(|attempt| format!("request {}", attempt.request_id))
-            .collect();
-        out.push_str(&format!(
-            "- Results awaiting the runner's acknowledgement: {} ({}); kept on disk across a restart, so they hold no update\n",
-            requests.len(),
-            requests.join(", ")
-        ));
-    }
     out.push_str(&format!(
         "- Resident processes: {}\n",
         occupancy
@@ -2602,137 +2661,6 @@ pub(crate) fn render_executor_with_kills(
             "Placement history: cairn://executors/{}?view=placements\n\nTarget this machine with `run({{executor:{{name:\"{}\"}}}})`. Renaming it is an operator action: `cairn executor rename {} <new-name>`.\n",
             executor.name, executor.name, executor.name
         ));
-    }
-    out
-}
-
-/// The machine page's storage block: the `## Storage` section, the physical
-/// and custodial verdict, a cleanup blocking admission, the last pressure
-/// pass, sweep skips, reclamation alarms, accounting cadence, volume discards
-/// and the cell target budget. The full page and `view=storage` both render
-/// it from here, so the two cannot drift.
-fn render_storage_block(executor: &ExecutorInspection) -> String {
-    let health = &executor.health;
-    let mut out = String::new();
-    if health.role == MachineRole::ServicesOnly {
-        out.push_str(&render_services_only_storage(executor));
-    } else {
-        out.push_str(&render_storage(executor));
-    }
-    // Two verdicts, never one. The physical half is how much room is left; the
-    // custodial half is whether the executor still owns bytes it has admitted it
-    // cannot reclaim. Flattening them is what let an `Ok` volume hide two
-    // unreclaimable trees for sixteen days (CAIRN-4217).
-    let reclamation = health.disk.reclamation.as_ref();
-    let custodial = match reclamation {
-        Some(reclamation) if reclamation.is_outstanding() => "Degraded",
-        Some(_) => "Ok",
-        None => "Unreported",
-    };
-    // A sweep that skipped something never reads as a bare `Completed`: a
-    // quarantine the janitor could not see once sat behind exactly that word for
-    // a week, dropped from every pass while it held 170 GB (CAIRN-4858).
-    let skipped = health.disk.cleanup_skipped_entries.unwrap_or(0);
-    let partial = match skipped {
-        0 => String::new(),
-        count => format!(
-            ", partial: {count} skipped ({})",
-            inline_skip_paths(&health.disk.cleanup_skipped, count)
-        ),
-    };
-    // A latched machine never reads as a sweep that merely completed: every
-    // admission is being refused, and the page is where an operator learns
-    // which write is holding it (CAIRN-5067).
-    let sweep = if health.disk.cleanup_blocked {
-        format!(
-            "{:?} with error — admission blocked",
-            health.disk.sweep_status
-        )
-    } else {
-        format!("{:?}", health.disk.sweep_status)
-    };
-    out.push_str(&format!(
-        "- Verdict: volume {:?}{}, custody {custodial}, sweep {sweep}{partial}\n",
-        health.disk.status,
-        inode_verdict_reason(health.disk.status, &health.machine)
-    ));
-    if health.disk.cleanup_blocked {
-        out.push_str(&format!(
-            "- Cleanup blocking admission: {}{}\n",
-            health
-                .disk
-                .cleanup_last_error
-                .as_deref()
-                .unwrap_or("no error recorded"),
-            health
-                .disk
-                .cleanup_failing_path
-                .as_deref()
-                .map(|path| format!(" (failing path `{path}`)"))
-                .unwrap_or_default()
-        ));
-    }
-    out.push_str(&render_storage_pressure(executor));
-    if skipped > 0 {
-        out.push_str("- Sweep skipped:\n");
-        for entry in &health.disk.cleanup_skipped {
-            out.push_str(&format!(
-                "  - `{}` ({:?}, {:?})\n",
-                entry.path, entry.operation, entry.reason
-            ));
-        }
-        let unlisted = skipped.saturating_sub(health.disk.cleanup_skipped.len());
-        if unlisted > 0 {
-            out.push_str(&format!("  - and {unlisted} more not listed\n"));
-        }
-    }
-    if let Some(reclamation) = reclamation.filter(|reclamation| reclamation.is_outstanding()) {
-        out.push_str(&format!(
-            "- Reclamation alarms: {} outstanding\n",
-            reclamation.outstanding
-        ));
-        for alarm in &reclamation.alarms {
-            let age = executor
-                .captured_at_unix_ms
-                .saturating_sub(alarm.first_permanent_unix_ms);
-            out.push_str(&format!(
-                "  - `{}` — stuck {}, {} after {} attempts, {:?}; last error: {}\n",
-                alarm.path,
-                duration_ms(age),
-                bytes(alarm.bytes),
-                alarm.attempts,
-                alarm.verification,
-                alarm.last_error
-            ));
-            if !alarm.survivors.is_empty() {
-                out.push_str(&format!("    survivors: {}\n", alarm.survivors));
-            }
-        }
-        // Stated every time, because the one thing an operator must not assume
-        // is that Cairn has already tried something destructive on their behalf.
-        out.push_str(
-            "  - Cairn has not modified these paths. Reclaiming them is destructive and requires operator confirmation.\n",
-        );
-    } else if reclamation.is_none() {
-        out.push_str(
-            "- Reclamation alarms: not reported by this executor (absence is not a clean bill of health)\n",
-        );
-    }
-    if let Some(cadence) = health.disk.accounting_cadence.as_ref() {
-        if let Some(interval_ms) = cadence.interval_ms {
-            out.push_str(&format!(
-                "- Storage accounting cadence: every {}{}\n",
-                duration_ms(interval_ms),
-                cadence
-                    .last_pass_duration_ms
-                    .map(|pass| format!(", last pass {}", duration_ms(pass)))
-                    .unwrap_or_default()
-            ));
-        }
-    }
-    out.push_str(&render_volume_discards(executor));
-    if let Some(budget) = &health.disk.cell_target_budget {
-        out.push_str(&render_cell_target_budget(budget));
     }
     out
 }
@@ -3697,162 +3625,6 @@ fn render_node_storage(
             "  - and {} more\n",
             nodes.len() - NODE_STORAGE_LISTED
         ));
-    }
-}
-
-fn render_standing_memory(executor: &ExecutorInspection) -> String {
-    let health = &executor.health;
-    let capabilities = &executor.health.advertisement.capabilities;
-    let raw = health.memory_record.standing_bytes;
-    let standing = executor
-        .shared_host_memory
-        .as_ref()
-        .and_then(|shared| shared.effective_standing_bytes)
-        .or(raw);
-    let capacity = health.machine.memory.value().map(|memory| {
-        cairn_core::internal::fleet::single_process_capacity(
-            memory.total_bytes,
-            standing,
-            capabilities.memory_budget_bytes,
-            capabilities
-                .service_bounds
-                .and_then(|bounds| bounds.memory_max_bytes),
-        )
-    });
-    let mut out = format!(
-        "- One process can have: {} (including the executor service bound)\n",
-        capacity
-            .map(bytes)
-            .unwrap_or_else(|| "an unknown amount".into())
-    );
-    if let Some(shared) = &executor.shared_host_memory {
-        out.push_str(&format!("- Effective standing memory: {}; shared group `{}`; hourly coverage {}; newest grouped sample {}\n",
-            standing.map(bytes).unwrap_or_else(|| "unavailable".into()), shared.group_id,
-            duration_words(shared.coverage_ms),
-            shared.newest_sample_age_ms.map(|age| format!("{} ago", duration_words(age)))
-                .unwrap_or_else(|| "not yet collected".into())));
-        let members = shared
-            .member_executor_ids
-            .iter()
-            .map(|id| {
-                let name = shared.member_names.get(id).unwrap_or(id);
-                format!("[{name}](cairn://executors/{name})")
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        out.push_str(&format!(
-            "  - Participating executors: {members}\n  - Reconciliation basis: {}\n",
-            shared.basis
-        ));
-        if let Some(reason) = &shared.fallback_reason {
-            out.push_str(&format!("  - Conservative fallback: {reason}; raw account-local standing remains in force, and the group's shared commitment ceiling sets aside the largest member's raw standing, which may count sibling work twice and hold a busy group until the hour is warm\n"));
-        }
-    }
-    match (raw, &executor.shared_host_memory) {
-        (Some(raw), Some(_)) => out.push_str(&format!(
-            "- Standing memory use (raw account-local): {} over {}; may include sibling Cairn work\n",
-            bytes(raw),
-            duration_words(health.memory_record.standing_window_ms)
-        )),
-        (Some(raw), None) => out.push_str(&format!(
-            "- Standing memory use: {} (the most over the last {} that was neither Cairn's work nor the executor)\n",
-            bytes(raw),
-            duration_words(health.memory_record.standing_window_ms)
-        )),
-        (None, _) => {}
-    }
-    out
-}
-
-#[cfg(test)]
-mod shared_standing_tests {
-    use super::*;
-    use cairn_common::executor_protocol::{MachineMemory, SharedHostMemory};
-    use cairn_common::wire_vocabulary::{Measurement, ServiceBounds};
-    #[test]
-    fn rendered_effective_standing_uses_the_placement_capacity_and_bound() {
-        const GIB: u64 = 1 << 30;
-        let mut executor = super::tests::inspection("publisher", false);
-        executor.health.machine.memory = Measurement::measured(
-            1,
-            MachineMemory {
-                total_bytes: 128 * GIB,
-                available_bytes: 100 * GIB,
-            },
-        );
-        executor.health.memory_record.standing_bytes = Some(110 * GIB);
-        executor.health.advertisement.capabilities.service_bounds = Some(ServiceBounds {
-            memory_max_bytes: Some(64 * GIB),
-            ..Default::default()
-        });
-        executor.shared_host_memory = Some(SharedHostMemory {
-            group_id: "host".into(),
-            member_executor_ids: vec!["general-id".into(), "publisher-id".into()],
-            member_names: std::collections::BTreeMap::from([
-                ("general-id".into(), "general".into()),
-                ("publisher-id".into(), "publisher".into()),
-            ]),
-            effective_standing_bytes: Some(10 * GIB),
-            coverage_ms: 3_600_000,
-            newest_sample_age_ms: Some(20),
-            basis: "private anonymous sampled".into(),
-            fallback_reason: None,
-        });
-        let rendered = render_standing_memory(&executor);
-        let capacity = cairn_core::internal::fleet::single_process_capacity(
-            128 * GIB,
-            Some(10 * GIB),
-            None,
-            Some(64 * GIB),
-        );
-        assert!(
-            rendered.contains(&format!("One process can have: {}", bytes(capacity))),
-            "{rendered}"
-        );
-        assert!(rendered.contains("110.0 GiB"), "{rendered}");
-        assert!(
-            rendered.contains("[general](cairn://executors/general)"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("may include sibling Cairn work"),
-            "{rendered}"
-        );
-        let shared = executor.shared_host_memory.as_mut().unwrap();
-        shared.effective_standing_bytes = Some(110 * GIB);
-        shared.fallback_reason = Some("member disconnected".into());
-        let rendered = render_standing_memory(&executor);
-        assert!(rendered.contains("member disconnected"), "{rendered}");
-        assert!(rendered.contains(&bytes(18 * GIB)), "{rendered}");
-    }
-
-    #[test]
-    fn ungrouped_standing_keeps_its_meaning_without_a_sibling_clause() {
-        const GIB: u64 = 1 << 30;
-        let mut executor = super::tests::inspection("solo", false);
-        executor.health.machine.memory = Measurement::measured(
-            1,
-            MachineMemory {
-                total_bytes: 64 * GIB,
-                available_bytes: 40 * GIB,
-            },
-        );
-        executor.health.memory_record.standing_bytes = Some(12 * GIB);
-        executor.shared_host_memory = None;
-        let rendered = render_standing_memory(&executor);
-        assert!(
-            rendered.contains(&format!("One process can have: {}", bytes(52 * GIB))),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("12.0 GiB (the most over the last"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("neither Cairn's work nor the executor"),
-            "{rendered}"
-        );
-        assert!(!rendered.contains("sibling"), "{rendered}");
     }
 }
 
@@ -5502,18 +5274,13 @@ fn describe_rationale(rationale: &ReservationRationale) -> String {
             )
         })
         .unwrap_or_default();
-    let class_prior = rationale
-        .class_prior
-        .as_ref()
-        .map(|charge| format!("; {}", charge.describe()))
-        .unwrap_or_default();
     let unreadable = rationale
         .unreadable_memory
         .iter()
         .map(|failure| format!("; {}", failure.describe()))
         .collect::<String>();
     let learned = format!(
-        "memory/disk learned from {evidence}{confidence} of `{key}` on {} with {}% headroom over a {} prior{fallback}{killed}{priced}{class_prior}{unreadable}",
+        "memory/disk learned from {evidence}{confidence} of `{key}` on {} with {}% headroom over a {} prior{fallback}{killed}{priced}{unreadable}",
         rationale.profile_context,
         rationale.headroom_percent,
         bytes(rationale.prior.memory_bytes)
@@ -5544,7 +5311,6 @@ mod rationale_tests {
                 .then_some(ReservationFallback::BelowConfidenceFloor),
             memory_kill: None,
             slot_price: None,
-            class_prior: None,
             unreadable_memory: Vec::new(),
         }
     }
@@ -6278,56 +6044,6 @@ pub(crate) fn render_compile_cache_fitness(sentences: &[String]) -> String {
 
 /// What placing queued work has cost this runner: the last whole minute's
 /// growth, which is the rate a reader compares, and the totals since start.
-/// Where a machine looks for model files an inference start can reuse
-/// without a download, and what each place held when it last reported
-/// (cairn/8494). Empty for a machine that has reported nothing and was given
-/// no roots.
-fn render_weight_roots(
-    name: &str,
-    configured: &[String],
-    holdings: Option<&cairn_core::internal::fleet::Holdings>,
-) -> String {
-    let reported = holdings.map_or(&[][..], |held| held.roots.as_slice());
-    if configured.is_empty() && reported.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("## Weight roots\n");
-    out.push_str(&format!(
-        "- Where inference starts on {name} look for a pinned file before any peer or download; a file is reused only once its hash verifies. Extra roots: {}. Set with `weightRoots` on this resource.\n",
-        if configured.is_empty() {
-            "none".to_string()
-        } else {
-            configured.join(", ")
-        }
-    ));
-    use cairn_common::executor_protocol::WeightRootKind;
-    for root in reported {
-        let kind = match root.kind {
-            WeightRootKind::HfCache => "its Hugging Face cache",
-            WeightRootKind::Omlx => "oMLX",
-            WeightRootKind::LmStudio => "LM Studio",
-            WeightRootKind::Configured => "configured",
-        };
-        match &root.unreadable {
-            Some(why) => out.push_str(&format!(
-                "  - {} ({kind}): NOT READABLE by the executor's account: {why}; nothing under it is reused\n",
-                root.path
-            )),
-            None => out.push_str(&format!(
-                "  - {} ({kind}): {} file(s)\n",
-                root.path, root.files
-            )),
-        }
-    }
-    if holdings.is_none() && !configured.is_empty() {
-        out.push_str(
-            "  - not reported yet: the machine has not sent its holdings since attaching\n",
-        );
-    }
-    out.push('\n');
-    out
-}
-
 /// The room a machine last announced (cairn/7303): what its own admission
 /// decides by, in the figures it announced them, with what closes it to which
 /// work. Placement does not read it yet; the room-driven dispatcher will.
@@ -6469,7 +6185,6 @@ pub(crate) fn render_runner_events(
     journal: &cairn_core::internal::fleet::runner_events::JournalState,
     executor_name: impl Fn(&str) -> String,
     captured_at_unix_ms: u64,
-    write_path_reason: Option<&str>,
 ) -> String {
     use cairn_core::internal::fleet::runner_events::{
         RECENT_EVENTS_SHOWN, RETENTION_MS, RETENTION_ROWS,
@@ -6480,9 +6195,6 @@ pub(crate) fn render_runner_events(
             .unwrap_or_else(|| "an unknown time".to_string())
     };
     let mut out = String::from("\n## Runner events (last hour)\n\n");
-    if let Some(reason) = write_path_reason {
-        out.push_str(&format!("Runner degraded: {reason}\n\n"));
-    }
     let window = match window {
         Ok(window) => window,
         Err(error) => {
@@ -8575,18 +8287,7 @@ fn one_line(detail: &str) -> String {
 /// A colocated machine's probe ran in the process tree that will spawn the
 /// batch; an enrolled machine's row is that machine's own authenticated claim,
 /// which binding cannot upgrade into proof.
-///
-/// A positive row that is no longer current says so and why, by the same
-/// currency rule placement applies, and every row carries its age, so a
-/// re-probe after an input moved is visible. Ages are reckoned on the
-/// executor's clock, from the beat that carried the matrix.
-fn render_containment(
-    capabilities: &ExecutorCapabilities,
-    colocated: bool,
-    beat_observed_at_unix_ms: u64,
-    heartbeat_age_ms: u64,
-) -> String {
-    use cairn_common::executor_protocol::{ContainmentDeficiency, EdgeDisposition};
+fn render_containment(capabilities: &ExecutorCapabilities, colocated: bool) -> String {
     let Some(containment) = &capabilities.containment else {
         return "- Containment: not reported by this executor (it predates containment reporting, so every envelope is refused)\n"
             .to_string();
@@ -8606,9 +8307,7 @@ fn render_containment(
         containment.boot_generation,
         platform
     );
-    if let Some(reason) = capabilities.fence_unavailable.as_deref() {
-        out.push_str(&no_fence_summary(reason));
-    } else if capabilities.os.eq_ignore_ascii_case("linux") {
+    if capabilities.os.eq_ignore_ascii_case("linux") {
         out.push_str(&linux_fence_summary(containment));
     }
     if containment.observations.is_empty() {
@@ -8616,27 +8315,16 @@ fn render_containment(
         return out;
     }
     for observation in &containment.observations {
-        let measured = age(beat_observed_at_unix_ms
-            .saturating_sub(observation.observed_at_unix_ms)
-            .saturating_add(heartbeat_age_ms));
-        let currency = match (
-            &observation.disposition,
-            containment.edge_currency(observation.edge),
-        ) {
-            (EdgeDisposition::Unmeasured { .. }, _) | (_, Ok(())) => String::new(),
-            (_, Err(ContainmentDeficiency::FingerprintChanged)) => format!(
-                " [STALE: a declared invalidation input changed since the probe {measured}; it satisfies no envelope until the executor re-probes]"
-            ),
-            (_, Err(ContainmentDeficiency::FingerprintUncomputable)) => {
-                " [no current fingerprint: an input that could widen this edge cannot be read, so no positive evidence stands]".to_string()
-            }
-            (_, Err(deficiency)) => format!(
-                " [NOT CURRENT: {}; it satisfies no envelope]",
-                deficiency.describe()
-            ),
+        let fingerprint = containment
+            .current_fingerprints
+            .iter()
+            .find(|entry| entry.edge == observation.edge);
+        let currency = match fingerprint {
+            Some(entry) if entry.fingerprint.is_some() => "",
+            _ => " [no current fingerprint: an input that could widen this edge cannot be read, so no positive evidence stands]",
         };
         out.push_str(&format!(
-            "  - {:?}: {} (measured {measured}){currency}\n",
+            "  - {:?}: {}{currency}\n",
             observation.edge,
             describe_disposition(&observation.disposition)
         ));
@@ -8797,14 +8485,6 @@ fn render_macos_fence(
         }
     };
     format!("- Fence: {denials}; {recovery}{watchers}\n")
-}
-
-/// The Fence line of a machine that reported it cannot apply a fence profile
-/// at all: it confines nothing, and placement offers it only unfenced work.
-fn no_fence_summary(reason: &str) -> String {
-    format!(
-        "- Fence: none; this machine can't run fenced batches ({reason}), so placement offers it only work its fence dial leaves unfenced\n"
-    )
 }
 
 /// What a fenced Linux batch on this machine is actually kept from, in one
@@ -10014,13 +9694,8 @@ pub(crate) mod tests {
             oldest_retained_ms: Some(300_000),
             last_gap: Some(gap),
         };
-        let rendered = render_runner_events(
-            &Ok(window),
-            &attached_journal(),
-            executor_name,
-            CAPTURED_AT,
-            None,
-        );
+        let rendered =
+            render_runner_events(&Ok(window), &attached_journal(), executor_name, CAPTURED_AT);
         assert!(rendered.contains("executor_detached fedora gen 5: read executor message failed: Connection reset by peer; 3 check lanes ended on this generation"), "{rendered}");
         assert!(
             rendered.contains("last gap pruned_age, 12 rows, "),
@@ -10039,8 +9714,7 @@ pub(crate) mod tests {
             dropped: 7,
             last_error: Some("runner event journal write failed: disk full".into()),
         };
-        let rendered =
-            render_runner_events(&Ok(window), &journal, executor_name, CAPTURED_AT, None);
+        let rendered = render_runner_events(&Ok(window), &journal, executor_name, CAPTURED_AT);
         assert!(
             rendered.contains("Journal writer: runner event journal write failed: disk full."),
             "{rendered}"
@@ -10054,11 +9728,7 @@ pub(crate) mod tests {
             &attached_journal(),
             executor_name,
             CAPTURED_AT,
-            Some("database writes stuck: pooled write held 61 s"),
         );
-        assert!(rendered.starts_with(
-            "\n## Runner events (last hour)\n\nRunner degraded: database writes stuck:"
-        ));
         assert!(rendered.contains(
             "Unavailable: could not read the runner event journal (no such table: runner_events)."
         ));
@@ -10309,120 +9979,6 @@ pub(crate) mod tests {
             unmeasured.contains("host sockets unmeasured (no probe)"),
             "{unmeasured}"
         );
-    }
-
-    /// A Linux machine whose kernel has no Landlock reports that it cannot
-    /// fence, and its page says it has no fence rather than claiming writes,
-    /// whatever its (unmeasurable) socket edge reads.
-    #[test]
-    fn a_machine_that_cannot_fence_is_not_described_as_fencing_writes() {
-        use cairn_common::executor_protocol::{
-            ContainmentObservations, EdgeDisposition, EdgeId, EdgeObservation,
-        };
-        let mut executor = inspection("bgcar", false);
-        let capabilities = &mut executor.health.advertisement.capabilities;
-        assert_eq!(capabilities.os, "linux");
-        capabilities.containment = Some(ContainmentObservations {
-            executor_build_id: "build".into(),
-            boot_generation: "boot".into(),
-            platform: None,
-            current_fingerprints: Vec::new(),
-            observations: vec![EdgeObservation {
-                edge: EdgeId::BatchSpawnHostSocketConfined,
-                disposition: EdgeDisposition::Unmeasured {
-                    reason: "spawn the host-socket probe: this machine can't run fenced processes: its kernel has no Landlock (ABI none)".into(),
-                },
-                observed_at_unix_ms: 0,
-            }],
-        });
-        capabilities.fence_unavailable = Some("its kernel has no Landlock (ABI none)".into());
-        let rendered = render_executor(&executor);
-        assert!(
-            rendered.contains(
-                "- Fence: none; this machine can't run fenced batches (its kernel has no Landlock (ABI none))"
-            ),
-            "{rendered}"
-        );
-        assert!(!rendered.contains("- Fence: writes"), "{rendered}");
-    }
-
-    /// A refusal whose inputs moved under it is marked stale on the page and
-    /// not current in the JSON projection, by the same rule placement refuses
-    /// it with, and a current one is neither.
-    #[test]
-    fn a_containment_row_whose_fingerprint_moved_is_marked_stale() {
-        use super::projection::{executor_json, ExecutorEntry};
-        let edge_current = |executor: &ExecutorInspection| {
-            let json: serde_json::Value =
-                serde_json::from_str(&executor_json(ExecutorEntry::attached(executor), 0))
-                    .expect("projection is JSON");
-            json["executor"]["containment"]["edges"][0]["current"].clone()
-        };
-        use cairn_common::executor_protocol::{
-            ContainmentObservations, EdgeDisposition, EdgeFingerprint, EdgeId, EdgeObservation,
-            EffectClass, Fingerprint, FingerprintAlgorithm, ObservedEffect, PositiveScope,
-            ProbeVersion, RemotePlatform,
-        };
-        let edge = EdgeId::OperatorCredentialRead;
-        let definition = edge.definition();
-        let fingerprint = |digest: &str| Fingerprint {
-            algorithm: FingerprintAlgorithm::Sha256,
-            digest: digest.into(),
-            inputs: definition.invalidation_inputs.to_vec(),
-        };
-        let matrix = |current: &str| ContainmentObservations {
-            executor_build_id: "b".into(),
-            boot_generation: "g".into(),
-            platform: Some(RemotePlatform::DarwinArm64),
-            current_fingerprints: vec![EdgeFingerprint {
-                edge,
-                fingerprint: Some(fingerprint(current)),
-            }],
-            observations: vec![EdgeObservation {
-                edge,
-                disposition: EdgeDisposition::Refused {
-                    scope: PositiveScope {
-                        executor_build_id: "b".into(),
-                        boot_generation: "g".into(),
-                        platform: RemotePlatform::DarwinArm64,
-                        process_class: definition.key.process_class,
-                        carrier: definition.key.carrier,
-                        policy_mode: definition.key.policy_mode,
-                        probe_version: ProbeVersion::V1,
-                        claim_revision: definition.claim_revision,
-                        invalidation_fingerprint: fingerprint("probed"),
-                    },
-                    observed: ObservedEffect {
-                        effect: EffectClass::Read,
-                        positive_control_passed: true,
-                        detail: "refused the credential".into(),
-                    },
-                },
-                observed_at_unix_ms: 10_000_000 - 37 * 60_000,
-            }],
-        };
-        let mut executor = inspection("studio", false);
-        executor.health.advertisement.observed_at_unix_ms = 10_000_000;
-
-        executor.health.advertisement.capabilities.containment = Some(matrix("probed"));
-        let rendered = render_executor(&executor);
-        assert!(
-            rendered.contains(
-                "  - OperatorCredentialRead: Refused — refused the credential (measured 37m ago)\n"
-            ),
-            "{rendered}"
-        );
-        assert_eq!(edge_current(&executor), true);
-
-        executor.health.advertisement.capabilities.containment = Some(matrix("a volume mounted"));
-        let rendered = render_executor(&executor);
-        assert!(
-            rendered.contains(
-                "  - OperatorCredentialRead: Refused — refused the credential (measured 37m ago) [STALE: a declared invalidation input changed since the probe 37m ago; it satisfies no envelope until the executor re-probes]\n"
-            ),
-            "{rendered}"
-        );
-        assert_eq!(edge_current(&executor), false);
     }
 
     /// The nested-Seatbelt answer placement uses is on the machine page with
@@ -13070,7 +12626,6 @@ pub(crate) mod tests {
                     fallback: None,
                     memory_kill: None,
                     slot_price: None,
-                    class_prior: None,
                     unreadable_memory: Vec::new(),
                 },
                 sync_cost: PlacementSyncCost::Known { bytes: 12_345 },

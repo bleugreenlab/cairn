@@ -589,37 +589,6 @@ fn line_unit(meta: &SegmentMeta) -> bool {
     matches!(meta.natural_unit, NaturalUnit::Line | NaturalUnit::File)
 }
 
-/// The offset a line window asked for, when it starts past the end of a
-/// non-empty body and so shows nothing. The window clamps its start to the
-/// body's end, so the offset the reader typed is read back from the target.
-fn offset_past_end(meta: &SegmentMeta, shown: usize) -> Option<usize> {
-    let total = meta.total_units.filter(|total| *total > 0)?;
-    (line_unit(meta) && shown == 0 && meta.offset >= total)
-        .then(|| target_query_usize(&meta.uri, "offset").unwrap_or(meta.offset))
-}
-
-/// The sentence an empty line window carries in place of a body, when its
-/// offset is past the end: how long the body is, and how to read it.
-fn past_end_sentence(meta: &SegmentMeta, shown: usize) -> Option<String> {
-    if !matches!(
-        meta.kind,
-        SegmentKind::File | SegmentKind::Web | SegmentKind::Resource
-    ) {
-        return None;
-    }
-    let offset = offset_past_end(meta, shown)?;
-    let total = meta.total_units?;
-    let noun = if meta.kind == SegmentKind::File {
-        "file"
-    } else {
-        "body"
-    };
-    let unit = if total == 1 { "line" } else { "lines" };
-    Some(format!(
-        "The {noun} has {total} {unit}, so offset={offset} is past its end; offset=0 reads from the start and offset=-N the last N lines."
-    ))
-}
-
 /// The terse suffix projection for a segment, or `None` when no useful count
 /// fits (directory, image, non-content state, or an empty body).
 fn segment_suffix(meta: &SegmentMeta, shown: usize) -> Option<String> {
@@ -639,10 +608,6 @@ fn segment_suffix(meta: &SegmentMeta, shown: usize) -> Option<String> {
             let total = meta.total_units?;
             if total == 0 {
                 return None;
-            }
-            if let Some(offset) = offset_past_end(meta, shown) {
-                let unit = if total == 1 { "line" } else { "lines" };
-                return Some(format!("{total} {unit}; offset {offset} is past the end"));
             }
             Some(format!(
                 "lines {}\u{2013}{} of {}",
@@ -971,10 +936,7 @@ fn render_with<'t>(
 
         let head = header(&meta, cut.shown_lines, truncated);
         let mut candidate = if cut.body.is_empty() {
-            match past_end_sentence(&meta, cut.shown_lines) {
-                Some(sentence) => format!("{head}\n{sentence}"),
-                None => head.clone(),
-            }
+            head.clone()
         } else {
             format!("{head}\n{}", cut.body)
         };
@@ -1279,7 +1241,12 @@ fn render_record_segment<'t>(
     meta.shown_units = shown;
     let head = header(&meta, shown, truncated);
     let rendered_body = if blocked_oversized_record {
-        oversized_record_refusal(&meta, body, body_budget, &|text: &str| meter.count(text))
+        serde_json::json!({
+            "type": "error",
+            "error": "record exceeds read budget; select fewer columns or shorter values",
+            "offset": meta.offset,
+        })
+        .to_string()
     } else {
         kept_body.to_string()
     };
@@ -1303,201 +1270,6 @@ fn render_record_segment<'t>(
 
     meta.truncated = truncated;
     RenderedSegment { text, meta, images }
-}
-
-/// One column of a record too large to read: its name, its size in bytes, and
-/// the top-level keys of its value when that value is a JSON object.
-struct RecordColumn {
-    name: String,
-    bytes: usize,
-    keys: Vec<String>,
-}
-
-/// The columns of the first record of a line-framed SQL page, read from its
-/// `columns` line and `row` line (`format=json`) or its TSV header and row.
-fn record_columns(prelude: &[&str], record: &str, json: bool) -> Vec<RecordColumn> {
-    let object_keys = |text: &str| match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(serde_json::Value::Object(map)) => map.keys().take(6).cloned().collect(),
-        _ => Vec::new(),
-    };
-    let (names, cells): (Vec<String>, Vec<(usize, Vec<String>)>) = if json {
-        let names = prelude
-            .first()
-            .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .and_then(|head| {
-                head["columns"].as_array().map(|columns| {
-                    columns
-                        .iter()
-                        .map(|name| name.as_str().unwrap_or_default().to_string())
-                        .collect()
-                })
-            })
-            .unwrap_or_default();
-        let cells = serde_json::from_str::<serde_json::Value>(record)
-            .ok()
-            .and_then(|row| row["values"].as_array().cloned())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|value| match value {
-                serde_json::Value::String(text) => (text.len(), object_keys(&text)),
-                other => (other.to_string().len(), Vec::new()),
-            })
-            .collect();
-        (names, cells)
-    } else {
-        let names = prelude
-            .last()
-            .map(|header| header.split('\t').map(str::to_string).collect())
-            .unwrap_or_default();
-        let cells = record
-            .split('\t')
-            .map(|cell| (cell.len(), object_keys(cell)))
-            .collect();
-        (names, cells)
-    };
-    cells
-        .into_iter()
-        .enumerate()
-        .map(|(index, (bytes, keys))| RecordColumn {
-            name: names
-                .get(index)
-                .filter(|name| !name.is_empty())
-                .cloned()
-                .unwrap_or_else(|| format!("column_{}", index + 1)),
-            bytes,
-            keys,
-        })
-        .collect()
-}
-
-/// A slice length that fits `bytes` with room to spare, rounded down to a
-/// figure a reader can type.
-fn round_slice(bytes: usize) -> usize {
-    let spare = bytes * 4 / 5;
-    match spare {
-        0..=199 => 100,
-        200..=9_999 => spare / 100 * 100,
-        _ => spare / 1_000 * 1_000,
-    }
-}
-
-/// The home `@cairn/sdk`'s `db(home)` opens for the database root `root`:
-/// `cairn://db` itself, or the thread whose `<home>/db` it is.
-fn sdk_db_home(root: &str) -> &str {
-    if root == "cairn://db" {
-        root
-    } else {
-        root.strip_suffix("/db").unwrap_or(root)
-    }
-}
-
-/// The reply for a page whose first record alone outgrows the read budget
-/// (`budget` tokens for the body): how large the record is against that
-/// budget, which columns make it so, and, for a `?sql=` read, the three ways
-/// to get it — from code, which is not budgeted; a `substr` slice sized to
-/// fit; or `json_extract` of the fields wanted. One JSON error object under
-/// `format=json`, one line of text otherwise.
-fn oversized_record_refusal(
-    meta: &SegmentMeta,
-    body: &str,
-    budget: u32,
-    count: &dyn Fn(&str) -> u32,
-) -> String {
-    let split = split_target_query(&meta.uri).ok();
-    let param = |key: &str| {
-        split
-            .as_ref()
-            .and_then(|split| split.params.iter().find(|param| param.key == key))
-            .map(|param| param.value.clone())
-    };
-    let json = param("format").as_deref() == Some("json");
-    let prelude_count = meta.record_prelude_lines.unwrap_or(0);
-    let mut lines = body.lines();
-    let prelude: Vec<&str> = lines.by_ref().take(prelude_count).collect();
-    let record = lines.next().unwrap_or_default();
-    let (unit, measured) = if record.is_empty() {
-        ("the columns line".to_string(), prelude.join("\n"))
-    } else {
-        (format!("record {}", meta.offset + 1), record.to_string())
-    };
-    let bytes = measured.len();
-    let tokens = count(&measured);
-    let mut columns = if record.is_empty() {
-        Vec::new()
-    } else {
-        record_columns(&prelude, record, json)
-    };
-    columns.sort_by_key(|column| std::cmp::Reverse(column.bytes));
-    let large: Vec<&RecordColumn> = columns
-        .iter()
-        .enumerate()
-        .take_while(|(rank, column)| *rank == 0 || column.bytes * 4 >= bytes)
-        .take(3)
-        .map(|(_, column)| column)
-        .collect();
-
-    let mut message = format!(
-        "{unit} is {bytes} bytes (~{tokens} tokens), over this read's {budget}-token budget"
-    );
-    if !large.is_empty() {
-        let named: Vec<String> = large
-            .iter()
-            .map(|column| format!("`{}` ({} bytes)", column.name, column.bytes))
-            .collect();
-        message.push_str(&format!("; largest column: {}", named.join(", ")));
-    }
-    let sql = param("sql");
-    let routes = match (&sql, split.as_ref(), large.first()) {
-        (Some(sql), Some(split), Some(largest)) => {
-            let home = sdk_db_home(&split.identity);
-            let code = format!(
-                "import {{ db }} from \"@cairn/sdk\"; const {{ rows }} = await db({}).query({}); console.log(JSON.stringify(rows));",
-                serde_json::to_string(home).unwrap_or_default(),
-                serde_json::to_string(sql.trim()).unwrap_or_default(),
-            );
-            let bytes_per_token = bytes as f64 / f64::from(tokens.max(1));
-            let room = (f64::from(budget) * bytes_per_token) as usize;
-            let slice = round_slice(room.saturating_sub(bytes - largest.bytes));
-            let mut routes = vec![
-                format!(
-                    "read it whole from code, which is not budgeted: `run` an inline TypeScript item: {code}"
-                ),
-                format!(
-                    "slice it: select substr({}, 1, {slice}) in its place, then from {} for the next slice",
-                    largest.name,
-                    slice + 1
-                ),
-            ];
-            if !largest.keys.is_empty() {
-                routes.push(format!(
-                    "pick fields: json_extract({}, '$.{}') (its keys include {})",
-                    largest.name,
-                    largest.keys[0],
-                    largest.keys.join(", ")
-                ));
-            }
-            routes
-        }
-        _ => vec!["select fewer columns or shorter values".to_string()],
-    };
-    message.push_str(&format!(". {}.", routes.join("; or ")));
-
-    if !json {
-        return message;
-    }
-    serde_json::json!({
-        "type": "error",
-        "error": message,
-        "offset": meta.offset,
-        "recordBytes": bytes,
-        "recordTokens": tokens,
-        "budgetTokens": budget,
-        "largestColumns": large
-            .iter()
-            .map(|column| serde_json::json!({ "name": column.name, "bytes": column.bytes }))
-            .collect::<Vec<_>>(),
-    })
-    .to_string()
 }
 
 /// Render a standalone segment under the calling backend's client delivery
@@ -2114,27 +1886,6 @@ mod tests {
         meta.total_units = Some(total);
         meta.offset = offset;
         ReadSegment::text(numbered_body, meta)
-    }
-
-    /// An offset past the end of a short body is said in words, never as an
-    /// inverted range like `[lines 2–1 of 1]`.
-    #[test]
-    fn an_offset_past_the_end_says_how_long_the_body_is() {
-        let window = window_text_lines("only line", Some(1470), Some(14));
-        let mut meta = SegmentMeta::new(
-            "cairn://p/X/vcs/ancestry?offset=1470&limit=14",
-            SegmentKind::Resource,
-            NaturalUnit::Line,
-        );
-        meta.total_units = Some(window.total);
-        meta.offset = window.offset;
-        meta.limit = Some(14);
-        let out = render_segment(ReadSegment::text(window.body, meta), 10_000);
-        assert_eq!(
-            out.text,
-            "=== cairn://p/X/vcs/ancestry?offset=1470&limit=14 [1 line; offset 1470 is past the end] ===\nThe body has 1 line, so offset=1470 is past its end; offset=0 reads from the start and offset=-N the last N lines."
-        );
-        assert!(out.meta.continuation.is_none());
     }
 
     /// The shown-line count a composed batch's `[lines 1–N of M — ...]`
@@ -2845,70 +2596,6 @@ mod tests {
         let error_line = out.text.lines().find(|line| line.starts_with('{')).unwrap();
         let error: serde_json::Value = serde_json::from_str(error_line).unwrap();
         assert_eq!(error["type"], "error");
-    }
-
-    /// A `?sql=` row over the budget is refused with what a reader needs to
-    /// get it anyway: the record's size, the budget, the column that makes it
-    /// large, and each way out (code, a slice, a field) as text to copy.
-    #[test]
-    fn an_oversized_sql_row_names_its_column_the_budget_and_the_routes() {
-        let report = serde_json::json!({ "summary": "s", "rows": "x".repeat(3_000) }).to_string();
-        let body = format!(
-            "{}\n{}",
-            serde_json::json!({ "type": "columns", "columns": ["id", "report_json"] }),
-            serde_json::json!({ "type": "row", "values": [26, report] }),
-        );
-        let sql = "SELECT id, report_json FROM storage_census WHERE id = 26";
-        let mut segment = record_seg(
-            &format!("cairn://db?sql={sql}&format=json"),
-            &body,
-            Some(1),
-            1,
-            Some("rows"),
-            0,
-        );
-        segment.meta.record_prelude_lines = Some(1);
-
-        let out = render_segment(segment, 400);
-
-        let line = out.text.lines().find(|line| line.starts_with('{')).unwrap();
-        let error: serde_json::Value = serde_json::from_str(line).unwrap();
-        assert_eq!(error["type"], "error");
-        assert_eq!(error["largestColumns"][0]["name"], "report_json");
-        assert_eq!(error["largestColumns"][0]["bytes"], report.len());
-        assert!(error["budgetTokens"].as_u64().unwrap() < 400);
-        let message = error["error"].as_str().unwrap();
-        for needle in [
-            format!("`report_json` ({} bytes)", report.len()),
-            "-token budget".to_string(),
-            "db(\"cairn://db\").query(".to_string(),
-            format!("{:?}", sql),
-            "substr(report_json, 1, ".to_string(),
-            "json_extract(report_json, '$.".to_string(),
-        ] {
-            assert!(message.contains(&needle), "{needle} missing: {message}");
-        }
-
-        // Without format=json the same account is one line of text, and a
-        // thread database's code route opens the thread, not `<db>/db`.
-        let tsv = format!("id\treport_json\n26\t{report}");
-        let mut segment = record_seg(
-            &format!("cairn://p/proj/notes/db?sql={sql}"),
-            &tsv,
-            Some(1),
-            1,
-            Some("rows"),
-            0,
-        );
-        segment.meta.record_prelude_lines = Some(1);
-        let out = render_segment(segment, 400);
-        let line = out
-            .text
-            .lines()
-            .find(|line| line.starts_with("record 1 is "))
-            .unwrap_or_else(|| panic!("{}", out.text));
-        assert!(line.contains("`report_json`"), "{line}");
-        assert!(line.contains("db(\"cairn://p/proj/notes\")"), "{line}");
     }
 
     #[test]

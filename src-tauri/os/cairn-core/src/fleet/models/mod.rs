@@ -71,8 +71,6 @@ pub mod testing {
             pool: Some(pool.into()),
             refused: None,
             verbs: BTreeSet::new(),
-            reserved_for: None,
-            standby: false,
         }
     }
 
@@ -133,7 +131,6 @@ pub mod testing {
             at_ms,
             reason: reason.into(),
             was_healthy: false,
-            cause: cairn_inference::control::FailureCause::Profile,
         }
     }
 
@@ -143,7 +140,6 @@ pub mod testing {
             at_ms,
             reason: reason.into(),
             was_healthy: true,
-            cause: cairn_inference::control::FailureCause::Profile,
         }
     }
 
@@ -247,13 +243,6 @@ pub struct Book {
     pools: Vec<Pool>,
     settings: BTreeMap<PoolKey, EffectiveSettings>,
     footprints: BTreeMap<DeploymentId, BTreeMap<String, u64>>,
-    /// What the last pass weighed residents sharing a machine by
-    /// ([`rules::Memory`]).
-    needs: BTreeMap<DeploymentId, BTreeMap<String, u64>>,
-    capacity: BTreeMap<String, u64>,
-    /// Pinned deployments whose failure since the pin stands
-    /// ([`rules::stalled`]): a request routed to one fails.
-    stalled: BTreeSet<DeploymentId>,
     passed_at: Ms,
 }
 
@@ -592,33 +581,6 @@ fn need_of(
     })
 }
 
-/// What placement weighs residents sharing a machine by ([`rules::Memory`]):
-/// each of `ids`' need on each of its machines, as [`need_of`] predicts it in
-/// its phase now, and what models may take of each attached machine's memory.
-fn memory_of<'i>(
-    inventory: &Inventory,
-    ids: impl IntoIterator<Item = &'i DeploymentId>,
-    history: &BTreeMap<DeploymentId, Vec<LoadRow>>,
-    readings: &BTreeMap<String, MachineReading>,
-    phases: &BTreeMap<DeploymentId, Phase>,
-) -> (
-    BTreeMap<DeploymentId, BTreeMap<String, u64>>,
-    BTreeMap<String, u64>,
-) {
-    let needs = ids
-        .into_iter()
-        .filter_map(|id| {
-            let need = need_of(inventory, id, history, readings, phases.get(id)).ok()?;
-            Some((id.clone(), need.per_machine))
-        })
-        .collect();
-    let capacity = readings
-        .iter()
-        .filter_map(|(machine, reading)| Some((machine.clone(), reading.usable_bytes?)))
-        .collect();
-    (needs, capacity)
-}
-
 /// Whether `id`'s footprint is in the memory batches use.
 fn unified(inventory: &Inventory, id: &DeploymentId) -> bool {
     inventory
@@ -696,33 +658,7 @@ async fn drive(
     now: Ms,
 ) {
     let heads = host.heads();
-    // A machine's measured free memory still counts what a model loading
-    // there has yet to take, and what one launched earlier in this pass has
-    // not begun to: each holds its need back from the next start beside it.
-    let mut held_back: BTreeMap<String, u64> = BTreeMap::new();
-    let hold_back = |held_back: &mut BTreeMap<String, u64>, id: &DeploymentId| {
-        if let Some(Ok(need)) = needs.get(id) {
-            for (machine, bytes) in &need.per_machine {
-                let held = held_back.entry(machine.clone()).or_default();
-                *held = held.saturating_add(*bytes);
-            }
-        }
-    };
     for resident in state.residents.values() {
-        if matches!(
-            phases.get(&resident.deployment),
-            Some(Phase::Starting { .. })
-        ) {
-            hold_back(&mut held_back, &resident.deployment);
-        }
-    }
-    let mut reserving: Vec<&rules::Resident> = state
-        .residents
-        .values()
-        .filter(|r| matches!(phases.get(&r.deployment), Some(Phase::Reserving { .. })))
-        .collect();
-    reserving.sort_by_key(|r| (r.chosen_at, r.deployment.clone()));
-    for resident in reserving {
         let id = &resident.deployment;
         let Some(Phase::Reserving { since_ms, .. }) = phases.get(id) else {
             continue;
@@ -754,11 +690,7 @@ async fn drive(
                         machine.clone(),
                         GangMachine {
                             room: Room {
-                                free_bytes: reading.and_then(|r| r.free_bytes).map(|free| {
-                                    free.saturating_sub(
-                                        held_back.get(machine).copied().unwrap_or(0),
-                                    )
-                                }),
+                                free_bytes: reading.and_then(|r| r.free_bytes),
                                 need_bytes: need.per_machine.get(machine).copied(),
                             },
                             shared_with_batches: reading.is_some_and(|r| r.free_is_host_memory),
@@ -790,10 +722,7 @@ async fn drive(
             }
         };
         let acted = match on {
-            None => {
-                hold_back(&mut held_back, id);
-                inference_control::launch(db, heads, id, now).await
-            }
+            None => inference_control::launch(db, heads, id, now).await,
             Some(on) => inference_control::note_waiting(db, id, on, now).await,
         };
         if let Err(error) = acted {
@@ -820,9 +749,7 @@ async fn passed_book<'a>(
 /// deployment of a generated profile no verification has promoted as it
 /// stands is refused here, by the same rule its start is refused by, so no
 /// request, pin, warm model or start by hand chooses it; only the claim of
-/// the verification the operator approved acquires one. A generation's trial
-/// engine, admitted only while its profile awaits confirmation, is reserved
-/// for that generation's own requester ([`Acquirable::reserved_for`]).
+/// the verification the operator approved acquires one.
 async fn catalog_now(
     db: &LocalDb,
     inventory: &Inventory,
@@ -830,21 +757,7 @@ async fn catalog_now(
 ) -> Result<(Vec<Pool>, BTreeMap<DeploymentId, Acquirable>), String> {
     let pools = host.pools();
     let mut catalog = rules::catalog(inventory, &pools, &host.roles());
-    gate_catalog(&Gate::load(db).await?, inventory, &mut catalog);
-    Ok((pools, catalog))
-}
-
-/// Apply the promotion gate to `catalog`: refuse what may not start, and
-/// reserve a generation's draft for its own trial requester. A refused draft
-/// stays reserved, since a resident is served whatever the gate says: a
-/// trial engine whose admission was just withdrawn (its profile edited) must
-/// not be chosen by anyone else before its sweep stops it.
-fn gate_catalog(
-    gate: &Gate,
-    inventory: &Inventory,
-    catalog: &mut BTreeMap<DeploymentId, Acquirable>,
-) {
-    use crate::orchestrator::inference_generate::trial::requester;
+    let gate = Gate::load(db).await?;
     for (id, acquirable) in catalog.iter_mut() {
         let Some(deployment) = inventory.deployments.get(id) else {
             continue;
@@ -852,20 +765,9 @@ fn gate_catalog(
         if let Some(why) = gate.start_refusal(inventory, deployment) {
             acquirable.pool = None;
             acquirable.refused = Some(why);
-            acquirable.reserved_for = gate.draft_owner(inventory, deployment).map(requester);
-            continue;
         }
-        acquirable.reserved_for = gate.trial_generation(inventory, deployment).map(requester);
     }
-}
-
-/// `catalog` without what `requester` may not choose.
-fn open_to(
-    mut catalog: BTreeMap<DeploymentId, Acquirable>,
-    requester: &str,
-) -> BTreeMap<DeploymentId, Acquirable> {
-    catalog.retain(|_, acquirable| acquirable.open_to(requester));
-    catalog
+    Ok((pools, catalog))
 }
 
 /// One pass, holding the book.
@@ -899,7 +801,6 @@ async fn pass_locked(
         .iter()
         .map(|(id, stored)| (id.clone(), stored.pin.clone()))
         .collect();
-    let (weighed, capacity) = memory_of(&inventory, catalog.keys(), &history, &readings, &phases);
     let plan = rules::plan(
         &book.state,
         Input {
@@ -912,10 +813,6 @@ async fn pass_locked(
             preferences: &preferences,
             settings: &settings,
             activity: &activity,
-            memory: rules::Memory {
-                needs: &weighed,
-                capacity: &capacity,
-            },
         },
     );
     store::settle(db, &plan.settled).await?;
@@ -964,9 +861,6 @@ async fn pass_locked(
     )
     .await;
     let phases = deployment_phases(db).await?;
-    let stalled = rules::stalled(&pins, &phases, &plan.state.residents)
-        .into_keys()
-        .collect();
     host.publish(machine_residents(
         &inventory,
         &plan,
@@ -986,27 +880,8 @@ async fn pass_locked(
     book.pools = pools;
     book.settings = settings;
     book.footprints = footprints;
-    book.needs = weighed;
-    book.capacity = capacity;
-    book.stalled = stalled;
     book.passed_at = now;
     Ok(())
-}
-
-/// The idle window placement holds `pool`'s residents to, as its last pass
-/// derived it (the built-in window before any pass). Only reads the book.
-pub async fn idle_window(orch: &Orchestrator, pool: &PoolKey) -> Ms {
-    orch.fleet
-        .models
-        .book
-        .lock()
-        .await
-        .settings
-        .get(pool)
-        .copied()
-        .unwrap_or_default()
-        .idle
-        .ms()
 }
 
 /// One pass of placement's model rules.
@@ -1020,14 +895,6 @@ pub async fn pass(db: &LocalDb, host: &dyn Host, now: Ms) -> Result<(), String> 
 /// [`PASS_INTERVAL`] otherwise.
 pub fn spawn(orch: Orchestrator) {
     cairn_common::task::spawn(async move {
-        match crate::orchestrator::inference::store_separated_ports(&orch.db.local).await {
-            Ok(moved) => {
-                for line in moved {
-                    log::info!("models: {line}");
-                }
-            }
-            Err(error) => log::warn!("models: could not separate shared ports: {error}"),
-        }
         let mut ticks = tokio::time::interval(PASS_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -1146,21 +1013,13 @@ pub async fn request_selection_with(
     let (model, profile) = selection;
     let mut book = passed_book(db, host, now).await?;
     let inventory = load_inventory(db).await?;
-    let (_, catalog) = catalog_now(db, &inventory, host).await?;
-    let mut catalog = open_to(catalog, requester);
+    let (_, mut catalog) = catalog_now(db, &inventory, host).await?;
     catalog.retain(|id, _| {
         inventory.deployments.get(id).is_some_and(|deployment| {
             profile.is_none_or(|profile| deployment.profile.as_str() == profile)
         })
     });
-    let deployment = choose_deployment(
-        &catalog,
-        &book.state.residents,
-        &book.stalled,
-        model,
-        verb,
-        pool,
-    )?;
+    let deployment = choose_deployment(&catalog, &book.state.residents, model, verb, pool)?;
     let chosen = &catalog[&deployment];
     let pool = book
         .state
@@ -1230,33 +1089,14 @@ pub enum PinTarget {
 pub const NOTHING_PINNED: &str = "nothing it names is pinned";
 
 fn pinned_by(model: &str, holder: &str) -> String {
-    match verification_holding(holder) {
-        Some(verification) => held_by_verification(model, verification),
-        None => format!(
-            "{model} is pinned by {holder}; only they can release it, or revoke it explicitly"
-        ),
-    }
-}
-
-/// The verification a pin's holder is, when a verification holds it.
-fn verification_holding(holder: &str) -> Option<&str> {
-    holder.strip_prefix("verify:")
-}
-
-/// Why a running verification's pin is not released, revoked or stopped on
-/// its own: the verification would keep its pool claimed and go on measuring a
-/// deployment taken from under it. Cancelling it ends both.
-fn held_by_verification(model: &str, verification: &str) -> String {
-    format!(
-        "{model} is held by verification {verification} while it runs; its pin is not released, revoked or stopped on its own, since the verification would keep the pool. Cancel the verification instead, which unloads its deployment and frees the pool: write({{changes:[{{target:\"cairn://inference/verifications/{verification}\",mode:\"patch\",payload:{{action:\"cancel\"}}}}]}})"
-    )
+    format!("{model} is pinned by {holder}; only they can release it, or revoke it explicitly")
 }
 
 /// Pin a model for `holder`: a standing lease that acquires it if it is
-/// absent, displacing unpinned residents it does not fit beside, and keeps it
-/// against eviction until released. A pin that does not fit beside another
-/// holder's pinned model on its machines is refused, naming them; the same
-/// holder pinning one that does not fit beside its own moves its pin.
+/// absent, displacing unpinned residents on its machines, and keeps it
+/// against eviction until released. A pin whose machines another holder's
+/// pin holds is refused, naming them; the same holder pinning again moves its
+/// pin.
 pub async fn pin(orch: &Orchestrator, target: PinTarget, holder: &str) -> Result<String, String> {
     pin_with(
         &orch.db.local,
@@ -1269,8 +1109,8 @@ pub async fn pin(orch: &Orchestrator, target: PinTarget, holder: &str) -> Result
 }
 
 /// Pin a model for `holder`, the operator, who outranks every other holder:
-/// another holder's pin it does not fit beside is revoked, naming them,
-/// rather than refusing.
+/// another holder's pin on its machines is revoked, naming them, rather than
+/// refusing.
 pub async fn pin_outranking(
     orch: &Orchestrator,
     target: PinTarget,
@@ -1309,25 +1149,15 @@ pub async fn pin_inner(
     let inventory = load_inventory(db).await?;
     let (_, catalog) = catalog_now(db, &inventory, host).await?;
     let deployment = match &target {
-        PinTarget::Model { name, pool } => choose_deployment(
-            &open_to(catalog.clone(), holder),
-            &book.state.residents,
-            &book.stalled,
-            name,
-            None,
-            pool.as_ref(),
-        )?,
+        PinTarget::Model { name, pool } => {
+            choose_deployment(&catalog, &book.state.residents, name, None, pool.as_ref())?
+        }
         PinTarget::Deployment(id) => {
             let acquirable = catalog.get(id).ok_or_else(|| {
                 format!("there is no deployment {id}; cairn://inference/deployments lists them")
             })?;
             if let Some(why) = &acquirable.refused {
                 return Err(format!("{id} cannot run: {why}"));
-            }
-            if !acquirable.open_to(holder) {
-                return Err(format!(
-                    "{id} is the trial engine of a profile awaiting the operator's confirmation, and is pinned by no one"
-                ));
             }
             id.clone()
         }
@@ -1339,23 +1169,12 @@ pub async fn pin_inner(
     };
     let chosen = catalog[&deployment].clone();
     let pins = store::load_pins(db).await?;
-    // Two pins stand together when their models fit side by side; one in
-    // the way of the other is refused, or, for the operator, revoked.
-    let memory = rules::Memory {
-        needs: &book.needs,
-        capacity: &book.capacity,
-    };
-    let in_the_way = |other: &DeploymentId| {
-        other == &deployment
-            || catalog.get(other).is_some_and(|a| {
-                !a.machines.is_disjoint(&chosen.machines)
-                    && memory
-                        .beside(&deployment, &chosen.machines, &[(other, &a.machines)])
-                        .is_err()
-            })
-    };
     for (other, stored) in &pins {
-        if !in_the_way(other) {
+        let overlaps = other == &deployment
+            || catalog
+                .get(other)
+                .is_some_and(|a| !a.machines.is_disjoint(&chosen.machines));
+        if !overlaps {
             continue;
         }
         if stored.pin.holder != holder && !outrank {
@@ -1364,7 +1183,11 @@ pub async fn pin_inner(
     }
     let mut revoked = Vec::new();
     for (other, stored) in &pins {
-        if !in_the_way(other) {
+        let overlaps = other == &deployment
+            || catalog
+                .get(other)
+                .is_some_and(|a| !a.machines.is_disjoint(&chosen.machines));
+        if !overlaps {
             continue;
         }
         if stored.pin.holder != holder {
@@ -1430,37 +1253,28 @@ pub async fn release_with(
     let inventory = load_inventory(db).await?;
     let (_, catalog) = catalog_now(db, &inventory, host).await?;
     let pins = store::load_pins(db).await?;
-    // A deployment placement may no longer start (an ended generation's
-    // draft) has no pool in the catalog while it is still resident on one.
-    let on_pool = |id: &DeploymentId, pool: &PoolKey| {
-        catalog.get(id).and_then(|a| a.pool.as_ref()) == Some(pool)
-            || book
-                .state
-                .residents
-                .get(id)
-                .is_some_and(|r| &r.pool == pool)
-    };
     let matching: Vec<(&DeploymentId, &StoredPin)> = pins
         .iter()
         .filter(|(id, stored)| match &target {
             PinTarget::Deployment(wanted) => *id == wanted,
             PinTarget::Model { name, pool } => {
                 stored.model.eq_ignore_ascii_case(name)
-                    && pool.as_ref().is_none_or(|pool| on_pool(id, pool))
+                    && pool.as_ref().is_none_or(|pool| {
+                        catalog.get(*id).and_then(|a| a.pool.as_ref()) == Some(pool)
+                    })
             }
-            PinTarget::Pool(pool) => on_pool(id, pool),
+            PinTarget::Pool(pool) => {
+                catalog.get(*id).and_then(|a| a.pool.as_ref()) == Some(pool)
+                    || book
+                        .state
+                        .residents
+                        .get(*id)
+                        .is_some_and(|r| &r.pool == pool)
+            }
         })
         .collect();
     if matching.is_empty() {
         return Err(NOTHING_PINNED.to_string());
-    }
-    // Not even a revocation takes a running verification's pin: that is its
-    // cancel's to do.
-    if let Some((_, stored)) = matching
-        .iter()
-        .find(|(_, s)| s.pin.holder != holder && verification_holding(&s.pin.holder).is_some())
-    {
-        return Err(pinned_by(&stored.model, &stored.pin.holder));
     }
     if !revoke {
         if let Some((_, stored)) = matching.iter().find(|(_, s)| s.pin.holder != holder) {
@@ -1529,11 +1343,10 @@ pub async fn preference_with(
     let mut lines = Vec::new();
     if let Some(warm) = warm {
         if let Some(name) = &warm {
-            let Some(found) = catalog.values().find(|a| {
-                a.pool.as_ref() == Some(pool)
-                    && a.reserved_for.is_none()
-                    && a.model.eq_ignore_ascii_case(name)
-            }) else {
+            let Some(found) = catalog
+                .values()
+                .find(|a| a.pool.as_ref() == Some(pool) && a.model.eq_ignore_ascii_case(name))
+            else {
                 let deployable: BTreeSet<&str> = catalog
                     .values()
                     .filter(|a| a.pool.as_ref() == Some(pool))
@@ -1629,8 +1442,7 @@ pub async fn unload_with(
 
 /// Start a deployment by hand: placement takes it as a resident, so its room
 /// is reserved and the rules carry on from it. A resident that failed is
-/// started again. Refused, naming what does not fit where, when it does not
-/// fit beside the residents on its machines ([`rules::Memory::beside`]).
+/// started again. Refused while another resident holds one of its machines.
 pub async fn start_by_hand(orch: &Orchestrator, id: &str, by: &str) -> Result<String, String> {
     by_hand(&orch.db.local, orch.fleet.as_ref(), id, by, true, now_ms()).await
 }
@@ -1684,39 +1496,16 @@ pub async fn by_hand(
                 ))
             }
         };
-        let beside: Vec<&rules::Resident> = book
+        if let Some(other) = book
             .state
             .residents
             .values()
-            .filter(|r| !r.machines.is_disjoint(&acquirable.machines))
-            .collect();
-        if !beside.is_empty() {
-            let history = load_history(db).await?;
-            let phases = deployment_phases(db).await?;
-            let ids = beside
-                .iter()
-                .map(|r| &r.deployment)
-                .chain(std::iter::once(&id));
-            let (needs, capacity) =
-                memory_of(&inventory, ids, &history, &host.heads().readings(), &phases);
-            let others: Vec<(&DeploymentId, &BTreeSet<String>)> = beside
-                .iter()
-                .map(|r| (&r.deployment, &r.machines))
-                .collect();
-            let memory = rules::Memory {
-                needs: &needs,
-                capacity: &capacity,
-            };
-            if let Err(why) = memory.beside(&id, &acquirable.machines, &others) {
-                let named = beside
-                    .iter()
-                    .map(|r| format!("{} (deployment {})", r.model, r.deployment))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(format!(
-                    "Cairn cannot start {id}: it does not fit beside {named}, resident on its machines: {why}. Stop one of them first"
-                ));
-            }
+            .find(|r| !r.machines.is_disjoint(&acquirable.machines))
+        {
+            return Err(format!(
+                "Cairn cannot start {id}: {} (deployment {}) is resident on its machines; stop it first",
+                other.model, other.deployment
+            ));
         }
         book.state.released.remove(&id);
         book.state.residents.insert(
@@ -1730,16 +1519,10 @@ pub async fn by_hand(
         ));
     }
     if let Some(stored) = store::load_pins(db).await?.get(&id) {
-        return Err(match verification_holding(&stored.pin.holder) {
-            Some(verification) => format!(
-                "Cairn did not stop {id}: {}",
-                held_by_verification(&stored.model, verification)
-            ),
-            None => format!(
-                "Cairn did not stop {id}: {} is pinned by {}; release or revoke the pin first",
-                stored.model, stored.pin.holder
-            ),
-        });
+        return Err(format!(
+            "Cairn did not stop {id}: {} is pinned by {}; release or revoke the pin first",
+            stored.model, stored.pin.holder
+        ));
     }
     let phases = deployment_phases(db).await?;
     let occupies = phases.get(&id).is_some_and(Phase::reserves);
@@ -1778,55 +1561,6 @@ pub async fn healthy_since(orch: &Orchestrator, deployment: &DeploymentId) -> Op
         .residents
         .get(deployment)
         .and_then(|resident| resident.healthy_since)
-}
-
-/// How a deployment is in use now, as the served API's model listing reports
-/// it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DeploymentUse {
-    /// Placement holds it resident and its engine is healthy: a request is
-    /// answered without a load.
-    pub loaded: bool,
-    /// The last request it answered ([`rules::last_requested`]), the same
-    /// clock its idle window runs from.
-    pub last_used_at: Option<Ms>,
-}
-
-pub async fn deployment_use(
-    orch: &Orchestrator,
-) -> Result<BTreeMap<DeploymentId, DeploymentUse>, String> {
-    deployment_use_with(&orch.db.local, orch.fleet.as_ref()).await
-}
-
-/// Every deployment that is loaded or was asked for in the last week. Reads
-/// the last pass's residents, the act side's phases and the stored requests;
-/// runs no pass.
-pub async fn deployment_use_with(
-    db: &LocalDb,
-    host: &dyn Host,
-) -> Result<BTreeMap<DeploymentId, DeploymentUse>, String> {
-    let phases = deployment_phases(db).await?;
-    let requests = store::load_requests(db).await?;
-    let residents: BTreeSet<DeploymentId> = host
-        .models()
-        .book
-        .lock()
-        .await
-        .state
-        .residents
-        .keys()
-        .cloned()
-        .collect();
-    let mut uses: BTreeMap<DeploymentId, DeploymentUse> = BTreeMap::new();
-    for id in residents {
-        if matches!(phases.get(&id), Some(Phase::Healthy { .. })) {
-            uses.entry(id).or_default().loaded = true;
-        }
-    }
-    for (id, at) in rules::last_requested(&requests) {
-        uses.entry(id).or_default().last_used_at = Some(at);
-    }
-    Ok(uses)
 }
 
 /// One resident, for the pages and the Inference page.
@@ -2017,15 +1751,11 @@ pub async fn view_with(db: &LocalDb, host: &dyn Host) -> Result<ModelsView, Stri
         String,
         BTreeMap<cairn_models::types::catalog::VerbKind, DeploymentId>,
     > = BTreeMap::new();
-    // An ordinary caller's routes: a trial engine reserved for its own
-    // generation is no model's route.
-    let ordinary = open_to(book.catalog.clone(), "");
-    for candidate in ordinary.values() {
+    for candidate in book.catalog.values() {
         for verb in &candidate.verbs {
             if let Ok(deployment) = choose_deployment(
-                &ordinary,
+                &book.catalog,
                 &book.state.residents,
-                &book.stalled,
                 &candidate.model,
                 Some(*verb),
                 None,

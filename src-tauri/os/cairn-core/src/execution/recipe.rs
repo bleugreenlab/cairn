@@ -6,32 +6,29 @@
 //! Execution creation functions.
 //! Functions taking `&Orchestrator` also need config/settings access.
 
-use crate::config::library_roots;
-use crate::config::project_source_context::ProjectSourceContext;
 use cairn_common::ids;
 use cairn_config::library::LibraryRoots;
 use cairn_models::types::catalog::VerbKind;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::models::Continuity;
 
-/// `recipe_id` as `source`'s project resolves and enables it: definitions and
-/// the contextual-package policy both come from the project's selected source.
 pub(crate) fn get_selected_recipe(
     config_dir: &std::path::Path,
-    source: &ProjectSourceContext,
+    project_path: &std::path::Path,
+    project_id: &str,
     recipe_id: &str,
 ) -> Result<crate::models::Recipe, String> {
-    let project_id = source.project_id.as_str();
     let file_recipe = crate::config::recipes::get_recipe(
-        &library_roots::roots(config_dir, Some(source)),
+        &LibraryRoots::at(config_dir, Some(project_path)),
         recipe_id,
     )?
     .ok_or_else(|| format!("Recipe not found: {recipe_id}"))?;
     // The policy names recipes by id; a pack-pinned address is checked as the
     // recipe it resolved to.
     let id = file_recipe.recipe.id.as_str();
-    let policy = library_roots::contextual_packages(Some(source));
+    let policy = crate::config::contextual_packages::load_contextual_packages(Some(project_path));
     let selection = policy.selection(
         crate::config::contextual_packages::ContextualPackageKind::Recipe,
         id,
@@ -121,18 +118,11 @@ pub async fn create_jobs_for_execution(
     let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .map_err(|e| e.to_string())?;
-    let defaults = crate::execution::creation::project_default_branches(&orch.config_dir);
     let execution_id = execution_id.to_string();
     db.write(|conn| {
-        let defaults = defaults.clone();
         let execution_id = execution_id.clone();
         Box::pin(async move {
-            crate::execution::advancement::create_jobs_for_execution_conn(
-                conn,
-                &*defaults,
-                &execution_id,
-            )
-            .await
+            crate::execution::advancement::create_jobs_for_execution_conn(conn, &execution_id).await
         })
     })
     .await
@@ -190,17 +180,8 @@ pub(crate) async fn start_recipe_execution_and_advance(
         intent,
         after,
         None,
-        FilingCapture::NoReply,
     )
     .await
-}
-
-/// Who captures the filing reply. Callers that evaluate gates before replying
-/// must defer capture until that evaluation is complete.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FilingCapture {
-    NoReply,
-    Caller,
 }
 
 /// Filing principal is recorded in the insertion transaction, before a hold can release.
@@ -218,7 +199,6 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
     intent: LaunchIntent,
     after: &[crate::routes::TriggerClause],
     principal: Option<crate::execution::gates::cancellation::Actor>,
-    filing_capture: FilingCapture,
 ) -> Result<Launched, String> {
     start_and_advance(
         orch,
@@ -234,7 +214,6 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
         intent,
         after,
         principal,
-        filing_capture,
     )
     .await
 }
@@ -269,7 +248,6 @@ pub(crate) async fn start_recipe_execution_and_advance_as(
         intent,
         &[],
         None,
-        FilingCapture::NoReply,
     )
     .await
 }
@@ -289,7 +267,6 @@ async fn start_and_advance(
     intent: LaunchIntent,
     after: &[crate::routes::TriggerClause],
     principal: Option<crate::execution::gates::cancellation::Actor>,
-    filing_capture: FilingCapture,
 ) -> Result<Launched, String> {
     let gates = crate::execution::gates::authoring::canonical_predicates(after, "after")?;
     let launched = launch_recipe_execution(
@@ -318,10 +295,6 @@ async fn start_and_advance(
         if !gates.is_empty() {
             crate::execution::gates::sweep::notify_gate_evidence_changed();
         }
-        if filing_capture == FilingCapture::NoReply {
-            crate::execution::placement::filing::filed_unreported(orch, &execution.id, project_id)
-                .await;
-        }
         return Ok(launched);
     }
     let jobs = create_jobs_for_execution(orch, &execution.id).await?;
@@ -337,10 +310,6 @@ async fn start_and_advance(
             execution_id: execution.id.clone(),
             outbox_entry_id: None,
         });
-    }
-    if filing_capture == FilingCapture::NoReply {
-        crate::execution::placement::filing::filed_unreported(orch, &execution.id, project_id)
-            .await;
     }
     Ok(launched)
 }
@@ -447,6 +416,7 @@ async fn launch_recipe_execution(
 
     let (recipe, mut snapshot) = compose_launch_snapshot(
         orch,
+        &db,
         issue_id,
         recipe_id,
         project_id,
@@ -525,13 +495,7 @@ async fn launch_recipe_execution(
 
     // Phase 2, after the fence has committed.
     stop_superseded_agents(orch, &launch.supersessions);
-    // A held filing does not join the list, but a gate that names an issue is
-    // demand on that issue's entry, which this settle records at once.
-    if !held
-        || gates
-            .iter()
-            .any(|gate| cairn_workflow::gates::store::waited_edge(gate).is_some())
-    {
+    if !held {
         settle_queue_after_filing(orch, &exec_id).await;
     }
 
@@ -586,6 +550,7 @@ async fn settle_queue_after_filing(orch: &Orchestrator, execution_id: &str) {
 #[allow(clippy::too_many_arguments)]
 async fn compose_launch_snapshot(
     orch: &Orchestrator,
+    db: &LocalDb,
     issue_id: &str,
     recipe_id: Option<&str>,
     project_id: &str,
@@ -595,15 +560,14 @@ async fn compose_launch_snapshot(
     continuity: Option<Continuity>,
     trigger_type: TriggerType,
 ) -> Result<(crate::models::Recipe, ExecutionSnapshot), String> {
-    // Definitions come from the project's selected config source.
-    let source = project_source_for_recipe(orch, project_id).await?;
-    let roots = library_roots::roots(&orch.config_dir, Some(&source));
+    // Get project path for file-based recipe loading
+    let project_path = project_path_for_recipe(db, project_id).await?;
 
     // Every caller resolves its recipe before it gets here: an unnamed
     // execution create through `recipe_resolution`, the composer and the
     // scheduler by naming one.
     let recipe = match recipe_id {
-        Some(id) => get_selected_recipe(&orch.config_dir, &source, id)?,
+        Some(id) => get_selected_recipe(&orch.config_dir, &project_path, project_id, id)?,
         None => return Err("No recipe specified for execution".to_string()),
     };
 
@@ -611,7 +575,7 @@ async fn compose_launch_snapshot(
     // operator chose one. Each node selects its model at its own launch.
     let mut snapshot = build_execution_snapshot_from_files(
         orch,
-        &roots,
+        Some(&project_path),
         &recipe,
         Some(issue_id),
         project_id,
@@ -629,7 +593,10 @@ async fn compose_launch_snapshot(
         Some(LaunchCustomization::Deltas(deltas)) => {
             let resolve_agent =
                 |agent_id: &str| -> Result<Option<crate::models::AgentSnapshot>, String> {
-                    match config_agents::get_agent(&roots, agent_id) {
+                    match config_agents::get_agent(
+                        &LibraryRoots::at(&orch.config_dir, Some(&project_path)),
+                        agent_id,
+                    ) {
                         Ok(Some(file_agent)) => Ok(Some(file_agent.snapshot())),
                         Ok(None) => Ok(None),
                         Err(error) => Err(format!("Failed to load agent '{agent_id}': {error}")),
@@ -669,7 +636,10 @@ async fn compose_launch_snapshot(
         if !new_agent_ids.is_empty() {
             // Load each new agent
             for agent_id in new_agent_ids {
-                if let Ok(Some(file_agent)) = config_agents::get_agent(&roots, &agent_id) {
+                if let Ok(Some(file_agent)) = config_agents::get_agent(
+                    &LibraryRoots::at(&orch.config_dir, Some(&project_path)),
+                    &agent_id,
+                ) {
                     snapshot
                         .agents
                         .insert(agent_id.clone(), file_agent.snapshot());
@@ -712,8 +682,10 @@ pub(crate) async fn check_issue_launch(
     branch_target: Option<BranchTarget>,
     continuity: Option<Continuity>,
 ) -> Result<(), String> {
+    let db = resolve_owning_db_for_project(orch, project_id).await?;
     compose_launch_snapshot(
         orch,
+        &db,
         issue_id,
         Some(recipe_id),
         project_id,
@@ -738,11 +710,12 @@ pub(crate) async fn snapshot_for_launch(
     project_id: &str,
     recipe_id: &str,
 ) -> Result<ExecutionSnapshot, String> {
-    let source = project_source_for_recipe(orch, project_id).await?;
-    let recipe = get_selected_recipe(&orch.config_dir, &source, recipe_id)?;
+    let db = resolve_owning_db_for_project(orch, project_id).await?;
+    let project_path = project_path_for_recipe(&db, project_id).await?;
+    let recipe = get_selected_recipe(&orch.config_dir, &project_path, project_id, recipe_id)?;
     build_execution_snapshot_from_files(
         orch,
-        &library_roots::roots(&orch.config_dir, Some(&source)),
+        Some(&project_path),
         &recipe,
         None,
         project_id,
@@ -766,16 +739,16 @@ pub async fn start_manual_execution_impl(
 
     let db = resolve_owning_db_for_project(orch, project_id).await?;
 
-    // Definitions come from the project's selected config source.
-    let source = project_source_for_recipe(orch, project_id).await?;
+    // Get project path for file-based recipe loading
+    let project_path = project_path_for_recipe(&db, project_id).await?;
 
     // Verify recipe exists (load from files)
-    let recipe = get_selected_recipe(&orch.config_dir, &source, recipe_id)?;
+    let recipe = get_selected_recipe(&orch.config_dir, &project_path, project_id, recipe_id)?;
 
     // Build execution snapshot
     let mut snapshot = build_execution_snapshot_from_files(
         orch,
-        &library_roots::roots(&orch.config_dir, Some(&source)),
+        Some(&project_path),
         &recipe,
         None,
         project_id,
@@ -859,10 +832,10 @@ pub(crate) async fn start_event_triggered_execution(
     let db = resolve_owning_db_for_project(orch, project_id).await?;
 
     // Build execution snapshot with event payload.
-    let roots = orch.library_roots_async(Some(project_id)).await?;
+    let project_path = project_path_for_recipe(&db, project_id).await?;
     let mut snapshot = build_execution_snapshot_from_files(
         orch,
-        &roots,
+        Some(&project_path),
         recipe,
         issue_id,
         project_id,
@@ -1104,9 +1077,9 @@ pub async fn resolve_recipe_launch(
     _issue_id: Option<&str>,
     overrides: Option<LaunchOverrides>,
 ) -> Result<LaunchPlan, String> {
-    let source = project_source_for_recipe(orch, project_id).await?;
-    let recipe = get_selected_recipe(&orch.config_dir, &source, recipe_id)?;
-    let roots = library_roots::roots(&orch.config_dir, Some(&source));
+    let db = resolve_owning_db_for_project(orch, project_id).await?;
+    let project_path = project_path_for_recipe(&db, project_id).await?;
+    let recipe = get_selected_recipe(&orch.config_dir, &project_path, project_id, recipe_id)?;
     let overrides = overrides.unwrap_or_default();
 
     // A composer that has edited the recipe structure (append/remove/graph-edit)
@@ -1121,6 +1094,7 @@ pub async fn resolve_recipe_launch(
         edges: recipe.edges.clone(),
     });
 
+    let config_dir = orch.config_dir.clone();
     let serves_session = crate::execution::launch_preview::session_admitter(orch, project_id);
     let ladder = orch.models_ladder(Some(project_id))?;
     let mut offered: Vec<ModelSelection> = Vec::new();
@@ -1147,7 +1121,13 @@ pub async fn resolve_recipe_launch(
         &overrides,
         &ladder.default_models,
         offered,
-        |agent_id| config_agents::get_agent(&roots, agent_id).map_err(|e| e.to_string()),
+        |agent_id| {
+            config_agents::get_agent(
+                &LibraryRoots::at(&config_dir, Some(&project_path)),
+                agent_id,
+            )
+            .map_err(|e| e.to_string())
+        },
         |allotment, constraints| {
             orch.select_models(
                 Some(project_id),
@@ -1351,13 +1331,14 @@ fn resolve_launch_nodes(
     nodes
 }
 
-/// The config source `project_id` selects, which every recipe launch reads its
-/// definitions and contextual-package policy through.
-pub(crate) async fn project_source_for_recipe(
-    orch: &Orchestrator,
+async fn project_path_for_recipe(
+    db: &LocalDb,
     project_id: &str,
-) -> Result<ProjectSourceContext, String> {
-    ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, project_id).await
+) -> Result<std::path::PathBuf, String> {
+    project_repo_path(db, project_id)
+        .await?
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| format!("Project not found: {}", project_id))
 }
 
 struct NewExecution {
@@ -1597,23 +1578,18 @@ async fn insert_issue_execution_atomic(
             // a fenced gated row names its successor's seq. A held filing
             // waits, unless its issue is already resolved: the resource
             // route refuses that filing, but not every path reaches it.
-            let (project_id, merged, closed, done) = {
+            let (project_id, merged, closed) = {
                 use crate::storage::RowExt;
                 let mut rows = conn
                     .query(
-                        "SELECT project_id, merged_at IS NOT NULL, closed_at IS NOT NULL, done_at IS NOT NULL
+                        "SELECT project_id, merged_at IS NOT NULL, closed_at IS NOT NULL
                            FROM issues WHERE id = ?1",
                         params![issue_id.as_str()],
                     )
                     .await?;
                 match rows.next().await? {
-                    Some(row) => (
-                        row.opt_text(0)?,
-                        row.i64(1)? != 0,
-                        row.i64(2)? != 0,
-                        row.i64(3)? != 0,
-                    ),
-                    None => (None, false, false, false),
+                    Some(row) => (row.opt_text(0)?, row.i64(1)? != 0, row.i64(2)? != 0),
+                    None => (None, false, false),
                 }
             };
             let project_id = project_id.as_deref();
@@ -1637,7 +1613,6 @@ async fn insert_issue_execution_atomic(
                 for (resolved, resolution) in [
                     (merged, IssueResolution::Merged),
                     (closed, IssueResolution::Closed),
-                    (done, IssueResolution::Done),
                 ] {
                     if resolved {
                         let _ = set_issue_resolved(conn, &issue_id, project_id, resolution).await?;
@@ -1759,15 +1734,19 @@ async fn insert_execution(db: Arc<LocalDb>, execution: NewExecution) -> Result<(
 /// filing's result names the recipe the file declares, not the caller's
 /// spelling.
 pub(crate) async fn resolve_filed_recipe_id(
-    orch: &Orchestrator,
+    config_dir: &Path,
+    db: &LocalDb,
     project_id: &str,
     recipe: Option<&str>,
 ) -> Result<Option<String>, String> {
     let Some(recipe) = recipe.map(str::trim).filter(|recipe| !recipe.is_empty()) else {
         return Ok(None);
     };
+    let project_path = project_repo_path(db, project_id)
+        .await?
+        .map(std::path::PathBuf::from);
     let resolved = crate::config::recipes::get_recipe(
-        &orch.library_roots_async(Some(project_id)).await?,
+        &LibraryRoots::at(config_dir, project_path.as_deref()),
         recipe,
     )?;
     // A pack-pinned address names one pack's recipe; its stem would let the
@@ -1789,6 +1768,19 @@ pub(crate) async fn resolve_filed_recipe_id(
     )))
 }
 
+pub(crate) async fn project_repo_path(
+    db: &LocalDb,
+    project_id: &str,
+) -> Result<Option<String>, String> {
+    let project_id = project_id.to_string();
+    db.query_text(
+        "SELECT repo_path FROM projects WHERE id = ?1",
+        (project_id,),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// Fail-closed resolve of a project's owning database. Used at execution-start
 /// sites where no execution/job/run row exists yet, so the id-keyed resolvers
 /// cannot be used.
@@ -1808,13 +1800,14 @@ async fn resolve_owning_db_for_project(
 #[allow(clippy::too_many_arguments)]
 fn build_execution_snapshot_from_files(
     orch: &Orchestrator,
-    roots: &LibraryRoots,
+    project_path: Option<&Path>,
     recipe: &crate::models::Recipe,
     issue_id: Option<&str>,
     project_id: &str,
     trigger_type: TriggerType,
     event_payload: Option<serde_json::Value>,
 ) -> Result<ExecutionSnapshot, String> {
+    let config_dir = orch.config_dir.as_path();
     let recipe = recipe.clone();
     // Every launch path builds its snapshot here, so this is where a decision
     // node with nothing to answer it is refused: at launch, never mid-run
@@ -1829,7 +1822,7 @@ fn build_execution_snapshot_from_files(
         edges: recipe.edges,
     };
     check_node_constraints(&recipe_snapshot)?;
-    let all_skills = load_all_skills(roots);
+    let all_skills = load_all_skills(config_dir, project_path);
     let mut agents = std::collections::HashMap::new();
     let mut skills = std::collections::HashMap::new();
     let agent_ids: Vec<String> = recipe
@@ -1843,7 +1836,9 @@ fn build_execution_snapshot_from_files(
         })
         .collect();
     for agent_id in agent_ids {
-        if let Ok(Some(file_agent)) = config_agents::get_agent(roots, &agent_id) {
+        if let Ok(Some(file_agent)) =
+            config_agents::get_agent(&LibraryRoots::at(config_dir, project_path), &agent_id)
+        {
             for (skill_id, skill_snapshot) in &all_skills {
                 skills
                     .entry(skill_id.clone())
@@ -1867,12 +1862,16 @@ fn build_execution_snapshot_from_files(
     ))
 }
 
-fn load_all_skills(roots: &LibraryRoots) -> std::collections::HashMap<String, SkillSnapshot> {
+fn load_all_skills(
+    config_dir: &Path,
+    project_path: Option<&Path>,
+) -> std::collections::HashMap<String, SkillSnapshot> {
     let mut skills = std::collections::HashMap::new();
-    if let Ok(file_skills) = config_skills::list_skills(roots) {
+    if let Ok(file_skills) = config_skills::list_skills(&LibraryRoots::at(config_dir, project_path))
+    {
         for result in file_skills {
             if let ConfigResult::Ok(skill) = result {
-                // Library resolution yields project first, so keep the first
+                // config_root_subdirs yields project first, so keep the first
                 // occurrence for each id to let project skills shadow workspace.
                 skills
                     .entry(skill.id.clone())
@@ -2469,17 +2468,11 @@ mod tests {
         )
         .build();
 
-        let source = ProjectSourceContext {
-            project_id: "p".into(),
-            project_key: "p".into(),
-            checkout: project_dir.clone(),
-            workspace: None,
-        };
         let snapshot_of = |reference: &str| {
-            let recipe = get_selected_recipe(&config_dir, &source, reference)?;
+            let recipe = get_selected_recipe(&config_dir, &project_dir, "p", reference)?;
             build_execution_snapshot_from_files(
                 &orch,
-                &library_roots::roots(&config_dir, Some(&source)),
+                Some(&project_dir),
                 &recipe,
                 None,
                 "p",

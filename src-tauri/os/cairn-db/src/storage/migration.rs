@@ -256,11 +256,10 @@ async fn schema_objects(db: &LocalDb) -> DbResult<Vec<SchemaObject>> {
 }
 
 /// The triggers, views and indexes `lineage` creates on an empty database,
-/// built in a scratch database that is removed afterwards, and so is opened
-/// without `fsync`.
+/// built in a scratch database that is removed afterwards.
 async fn expected_schema_objects(lineage: &[Migration]) -> DbResult<Vec<SchemaObject>> {
     let scratch = tempfile::tempdir()?;
-    let db = LocalDb::open_scratch(scratch.path().join("expected-schema.db")).await?;
+    let db = LocalDb::open(scratch.path().join("expected-schema.db")).await?;
     MigrationRunner::new(lineage.to_vec()).run(&db).await?;
     schema_objects(&db).await
 }
@@ -1053,7 +1052,7 @@ mod tests {
     async fn test_db(name: &str) -> LocalDb {
         let temp = tempdir().unwrap();
         let path = temp.keep().join(name);
-        LocalDb::open_unsynced_for_test(path).await.unwrap()
+        LocalDb::open(path).await.unwrap()
     }
 
     async fn index_sql(conn: &TrackedConnection, name: &str) -> DbResult<Option<String>> {

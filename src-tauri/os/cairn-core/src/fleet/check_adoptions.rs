@@ -526,9 +526,6 @@ impl Fleet {
     }
 
     pub(crate) fn adoption_owner(&self, identity: &RequestIdentity) -> Option<AdoptionOwner> {
-        if self.owns_operator_act(identity) {
-            return Some(AdoptionOwner::OperatorAct);
-        }
         let state = self.check_adoptions.lock().unwrap();
         let claim = state.claims.get(identity)?;
         if !can_adopt_claim(claim) {
@@ -549,15 +546,6 @@ impl Fleet {
         identity: &RequestIdentity,
     ) -> Option<LeftRunningAttempt> {
         let stopped_at_ms = self.runner_stop.at()?;
-        if let Some(executor_id) = self.operator_act_executor(identity) {
-            return Some(LeftRunningAttempt {
-                machine: self.executor_name_for_text(&executor_id),
-                request_id: identity.0.clone(),
-                attempt_id: identity.1.clone(),
-                executor_id,
-                stopped_at_ms,
-            });
-        }
         let claim = self.check_left_running(identity)?;
         Some(LeftRunningAttempt {
             machine: claim.machine,
@@ -1631,9 +1619,6 @@ impl Fleet {
     }
 
     pub(super) fn check_shutdown(&self, key: &RequestIdentity, stopped_at: u64) -> bool {
-        if self.owns_operator_act(key) {
-            return true;
-        }
         let Some(claim) = self.check_claim(key) else {
             return false;
         };
@@ -2267,7 +2252,7 @@ mod tests {
                         admission_kind: CellAdmissionKind::Command,
                         interactive: false,
                         execution_residency: None,
-                        seat: crate::fleet::seat::Seat::Ordinary,
+                        standing: false,
                     },
                     unix_time_ms(),
                 )
@@ -2468,7 +2453,6 @@ mod tests {
                             waiter: a_tx,
                             priority: CellPriority::ReviewCheck,
                             requesting_job_id: None,
-                            seat: crate::fleet::seat::Seat::Ordinary,
                         },
                     ),
                     (
@@ -2477,7 +2461,6 @@ mod tests {
                             waiter: b_tx,
                             priority: CellPriority::ReviewCheck,
                             requesting_job_id: None,
-                            seat: crate::fleet::seat::Seat::Ordinary,
                         },
                     ),
                 ]),
@@ -3143,14 +3126,7 @@ mod tests {
         let caller = cairn_common::task::spawn(async move {
             let delivery = submitting
                 .fleet
-                .submit_pure_verdict_check(
-                    &submitting,
-                    request,
-                    item,
-                    None,
-                    None,
-                    crate::fleet::seat::CheckSeat::Ordinary,
-                )
+                .submit_pure_verdict_check(&submitting, request, item, None, None, None)
                 .await;
             let outcomes = format!("{:?}", delivery.as_ref().map(|delivery| &delivery.outcome));
             let _ = delivered.send(outcomes.clone());
@@ -3271,14 +3247,7 @@ mod tests {
             let task = cairn_common::task::spawn(async move {
                 joining
                     .fleet
-                    .submit_pure_verdict_check(
-                        &joining,
-                        request,
-                        follower_item,
-                        None,
-                        None,
-                        crate::fleet::seat::CheckSeat::Ordinary,
-                    )
+                    .submit_pure_verdict_check(&joining, request, follower_item, None, None, None)
                     .await
             });
             tokio::time::timeout(Duration::from_secs(10), async {

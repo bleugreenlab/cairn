@@ -1,7 +1,6 @@
 use super::requests::{choose_deployment, HoldCause, Request, RequestId, RequestState, Wait};
 use super::rules::{
-    plan, Acquirable, Activity, Input, Left, Memory, Pin, Plan, Preference, State, Why,
-    RESTOP_AFTER_MS,
+    plan, Acquirable, Activity, Input, Left, Pin, Plan, Preference, State, Why, RESTOP_AFTER_MS,
 };
 use super::settings::{EffectiveSettings, MeasuredLoad, Ms, Setting, SettingOrigin};
 pub use super::testing::*;
@@ -43,10 +42,6 @@ struct Harness {
     preferences: BTreeMap<PoolKey, Preference>,
     settings: BTreeMap<PoolKey, EffectiveSettings>,
     activity: Activity,
-    /// What placement weighs residents sharing a machine by; empty, every
-    /// figure is unknown and each model has its machines to itself.
-    needs: BTreeMap<DeploymentId, BTreeMap<String, u64>>,
-    capacity: BTreeMap<String, u64>,
     last: Option<Plan>,
 }
 impl Harness {
@@ -62,8 +57,6 @@ impl Harness {
             preferences: BTreeMap::new(),
             settings: BTreeMap::from([(SPARKS.into(), ten_minutes())]),
             activity: Activity::default(),
-            needs: BTreeMap::new(),
-            capacity: BTreeMap::new(),
             last: None,
         }
     }
@@ -89,10 +82,6 @@ impl Harness {
                 preferences: &self.preferences,
                 settings: &self.settings,
                 activity: &self.activity,
-                memory: Memory {
-                    needs: &self.needs,
-                    capacity: &self.capacity,
-                },
             },
         );
         self.state = plan.state.clone();
@@ -677,169 +666,6 @@ fn a_request_on_free_machines_joins_without_displacing_anything() {
     assert!(plan.departures.is_empty());
     assert_eq!(plan.starts, [d("other")]);
 }
-/// Each Spark with room for 100 GiB of models, and `sizes` (deployment,
-/// GiB) as what each needs on each of its machines; a deployment the
-/// catalog lacks is added on sp1.
-fn sized(h: &mut Harness, sizes: &[(&str, u64)]) {
-    for machine in ["sp1", "sp2"] {
-        h.capacity.insert(machine.into(), 100 << 30);
-    }
-    for (id, gib) in sizes {
-        h.catalog
-            .entry(d(id))
-            .or_insert_with(|| acquirable(id, id, &["sp1"], SPARKS));
-        let machines = h.catalog[&d(id)].machines.clone();
-        h.needs.insert(
-            d(id),
-            machines.into_iter().map(|m| (m, gib << 30)).collect(),
-        );
-    }
-}
-#[test]
-fn models_that_fit_together_share_a_machine() {
-    let mut h = Harness::with_loaded("qwen36-fast");
-    sized(
-        &mut h,
-        &[("qwen36-fast", 30), ("inkling", 20), ("third", 40)],
-    );
-    h.requests.push(request(1, "inkling", MIN));
-    let plan = h.tick(MIN);
-    assert_eq!(h.residents(), ["inkling", "qwen36-fast"]);
-    assert!(plan.departures.is_empty());
-    assert_eq!(plan.starts, [d("inkling")]);
-    assert_eq!(h.wait(1), &Wait::Starting);
-
-    h.requests.push(request(2, "third", 2 * MIN));
-    let plan = h.tick(2 * MIN);
-    assert_eq!(
-        h.residents(),
-        ["inkling", "qwen36-fast", "third"],
-        "90 GiB of 100"
-    );
-    assert!(plan.departures.is_empty());
-}
-#[test]
-fn a_model_that_does_not_fit_displaces_only_the_idlest_that_makes_room() {
-    let mut h = Harness::new();
-    sized(&mut h, &[("qwen36-fast", 30), ("inkling", 30), ("big", 60)]);
-    h.phases.insert(d("qwen36-fast"), healthy(0));
-    h.phases.insert(d("inkling"), healthy(0));
-    h.tick(0);
-    // inkling answered last: qwen36-fast is the idler.
-    h.requests.push(ready(request(1, "qwen36-fast", MIN), MIN));
-    h.requests
-        .push(ready(request(2, "inkling", 5 * MIN), 5 * MIN));
-    h.requests.push(request(3, "big", 30 * MIN));
-    let plan = h.tick(30 * MIN);
-    assert_eq!(h.residents(), ["big", "inkling"], "60 + 30 of 100");
-    assert_eq!(
-        h.left(),
-        [("qwen36-fast", &Left::Displaced { by: d("big") })]
-    );
-    assert_eq!(plan.stops, [d("qwen36-fast")]);
-    assert!(
-        plan.starts.is_empty(),
-        "not while qwen36-fast still holds its room"
-    );
-    assert_eq!(
-        h.wait(3),
-        &Wait::Unloading {
-            deployments: vec![d("qwen36-fast")]
-        }
-    );
-    h.phases
-        .insert(d("qwen36-fast"), Phase::Stopped { since_ms: 31 * MIN });
-    assert_eq!(h.tick(31 * MIN).starts, [d("big")]);
-}
-#[test]
-fn a_model_that_cannot_fit_displaces_nothing_and_waits_on_what_holds_its_room() {
-    let mut h = Harness::new();
-    sized(&mut h, &[("qwen36-fast", 30), ("inkling", 50), ("big", 60)]);
-    h.phases.insert(d("qwen36-fast"), healthy(0));
-    h.phases.insert(d("inkling"), healthy(0));
-    h.tick(0);
-    h.requests
-        .push(ready(request(1, "inkling", 25 * MIN), 25 * MIN));
-    h.requests.push(request(2, "big", 30 * MIN));
-    let plan = h.tick(30 * MIN);
-    assert_eq!(
-        h.residents(),
-        ["inkling", "qwen36-fast"],
-        "the idle qwen36-fast going would leave 60 + 50 of 100: it stays"
-    );
-    assert!(plan.departures.is_empty());
-    let Wait::Held { by } = h.wait(2) else {
-        panic!("{:?}", h.wait(2));
-    };
-    assert_eq!(
-        by.iter()
-            .map(|hold| hold.deployment.as_str())
-            .collect::<Vec<_>>(),
-        ["inkling"]
-    );
-}
-#[test]
-fn a_model_whose_footprint_is_unknown_has_its_machines_to_itself() {
-    let mut h = Harness::with_loaded("qwen36-fast");
-    sized(&mut h, &[("inkling", 20)]);
-    h.requests.push(request(1, "inkling", 30 * MIN));
-    h.tick(30 * MIN);
-    assert_eq!(h.residents(), ["inkling"], "qwen36-fast's need is unknown");
-    assert_eq!(
-        h.left(),
-        [("qwen36-fast", &Left::Displaced { by: d("inkling") })]
-    );
-}
-#[test]
-fn work_refused_room_evicts_only_the_idlest_resident_there() {
-    let mut h = Harness::new();
-    sized(&mut h, &[("qwen36-fast", 30), ("inkling", 30)]);
-    h.phases.insert(d("qwen36-fast"), healthy(0));
-    h.phases.insert(d("inkling"), healthy(0));
-    h.tick(0);
-    h.requests
-        .push(ready(request(1, "inkling", 5 * MIN), 5 * MIN));
-    h.refused(&["sp1"]);
-    h.tick(30 * MIN);
-    assert_eq!(h.residents(), ["inkling"]);
-    assert_eq!(
-        h.left(),
-        [(
-            "qwen36-fast",
-            &Left::Evicted {
-                machines: vec!["sp1".into()]
-            }
-        )]
-    );
-    h.refused(&["sp1"]);
-    h.tick(31 * MIN);
-    assert!(h.residents().is_empty(), "refused again: the next goes");
-}
-#[test]
-fn a_pin_displaces_only_what_it_does_not_fit_beside() {
-    let mut h = Harness::with_loaded("qwen36-fast");
-    sized(&mut h, &[("qwen36-fast", 30), ("inkling", 20), ("big", 75)]);
-    let pin = |at| Pin {
-        holder: "operator".into(),
-        at,
-    };
-    h.pins.insert(d("inkling"), pin(MIN));
-    h.tick(MIN);
-    assert_eq!(h.residents(), ["inkling", "qwen36-fast"]);
-    assert!(h.left().is_empty());
-
-    h.pins.insert(d("big"), pin(2 * MIN));
-    h.tick(2 * MIN);
-    assert_eq!(
-        h.residents(),
-        ["big", "inkling"],
-        "75 + 20 of 100 once the unpinned one goes, held or not"
-    );
-    assert_eq!(
-        h.left(),
-        [("qwen36-fast", &Left::Displaced { by: d("big") })]
-    );
-}
 #[test]
 fn an_earlier_request_keeps_its_machines_against_a_later_one() {
     let mut h = Harness::with_loaded("qwen36-fast");
@@ -948,41 +774,26 @@ fn a_request_names_a_real_model_and_is_never_served_by_another() {
     let catalog = super::rules::catalog(&inventory(), &pools, &BTreeMap::new());
     let none = BTreeMap::new();
     assert_eq!(
-        choose_deployment(
-            &catalog,
-            &none,
-            &BTreeSet::new(),
-            "DEEPSEEK-AI/deepseek-v4-flash",
-            None,
-            None
-        ),
+        choose_deployment(&catalog, &none, "DEEPSEEK-AI/deepseek-v4-flash", None, None),
         Ok(d("dsv4f-tp2")),
         "exact, case-insensitive"
     );
     for not_a_name in ["dsv4-flash", "deepseek-v4-flash", "dsv4f-tp2", "deepseek"] {
         assert!(
-            choose_deployment(&catalog, &none, &BTreeSet::new(), not_a_name, None, None).is_err(),
+            choose_deployment(&catalog, &none, not_a_name, None, None).is_err(),
             "{not_a_name}: an alias, a served name, an id or a partial name is not a model"
         );
     }
     // Two pools serve the embedder: an idle pool is preferred over one
     // already holding a model, then the lowest id; a named pool narrows it.
     assert_eq!(
-        choose_deployment(
-            &catalog,
-            &none,
-            &BTreeSet::new(),
-            "Qwen/Qwen3-Embedding-4B",
-            None,
-            None
-        ),
+        choose_deployment(&catalog, &none, "Qwen/Qwen3-Embedding-4B", None, None),
         Ok(d("embed-bbs"))
     );
     assert_eq!(
         choose_deployment(
             &catalog,
             &none,
-            &BTreeSet::new(),
             "Qwen/Qwen3-Embedding-4B",
             None,
             Some(&"fedora".into())
@@ -1004,14 +815,7 @@ fn a_request_names_a_real_model_and_is_never_served_by_another() {
         },
     )]);
     assert_eq!(
-        choose_deployment(
-            &catalog,
-            &busy_bbs,
-            &BTreeSet::new(),
-            "Qwen/Qwen3-Embedding-4B",
-            None,
-            None
-        ),
+        choose_deployment(&catalog, &busy_bbs, "Qwen/Qwen3-Embedding-4B", None, None),
         Ok(d("embed-fedora"))
     );
 }
@@ -1063,7 +867,6 @@ fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
         choose_deployment(
             &catalog,
             &fedora_resident,
-            &BTreeSet::new(),
             embed,
             Some(VerbKind::Embed),
             None
@@ -1074,7 +877,6 @@ fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
         choose_deployment(
             &catalog,
             &fedora_resident,
-            &BTreeSet::new(),
             embed,
             Some(VerbKind::Session),
             None
@@ -1085,7 +887,6 @@ fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
     choose_deployment(
         &catalog,
         &fedora_resident,
-        &BTreeSet::new(),
         embed,
         Some(VerbKind::Embed),
         Some(&"fedora".into()),
@@ -1095,97 +896,11 @@ fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
     choose_deployment(
         &catalog,
         &fedora_resident,
-        &BTreeSet::new(),
         embed,
         Some(VerbKind::Image),
         None,
     )
     .unwrap_err();
-}
-/// A standby deployment serves its model only while none of the model's other
-/// deployments can answer: the embedder's primary on bbs and its standby on
-/// fedora. The standby has the lower id, so id order would pick it.
-#[test]
-fn a_standby_serves_only_while_the_primary_cannot_answer() {
-    use super::rules::Resident;
-    use cairn_models::types::catalog::VerbKind;
-    const MODEL: &str = "nvidia/Nemotron-3-Embed-8B-BF16";
-    const BBS: &str = "nemotron-on-bbs";
-    const FEDORA: &str = "nemotron-a-standby-on-fedora";
-    let embedder = |id: &str, machine: &str, standby: bool| {
-        let mut acquirable = acquirable(id, MODEL, &[machine], machine);
-        acquirable.verbs = BTreeSet::from([VerbKind::Embed]);
-        acquirable.standby = standby;
-        acquirable
-    };
-    let catalog: BTreeMap<DeploymentId, Acquirable> = [
-        embedder(BBS, "bbs", false),
-        embedder(FEDORA, "fedora", true),
-        acquirable("other-on-bbs", "other", &["bbs"], "bbs"),
-    ]
-    .into_iter()
-    .map(|a| (a.deployment.clone(), a))
-    .collect();
-    let resident = |id: &str, model: &str, machine: &str| {
-        (
-            d(id),
-            Resident {
-                deployment: d(id),
-                model: model.into(),
-                pool: machine.into(),
-                machines: machines(&[machine]),
-                chosen_at: 0,
-                loading_since: None,
-                healthy_since: Some(0),
-                why: Why::Adopted,
-                restarted: None,
-            },
-        )
-    };
-    let choose = |catalog: &BTreeMap<DeploymentId, Acquirable>,
-                  residents: &BTreeMap<DeploymentId, Resident>,
-                  stalled: &[&str]| {
-        let stalled: BTreeSet<DeploymentId> = stalled.iter().map(|id| d(id)).collect();
-        choose_deployment(
-            catalog,
-            residents,
-            &stalled,
-            MODEL,
-            Some(VerbKind::Embed),
-            None,
-        )
-    };
-    let mut bbs_gone = catalog.clone();
-    let gone = bbs_gone.get_mut(&d(BBS)).unwrap();
-    gone.pool = None;
-    gone.refused = Some("bbs is in no detected pool".into());
-
-    // Both can answer: the primary.
-    assert_eq!(choose(&catalog, &BTreeMap::new(), &[]), Ok(d(BBS)));
-    // bbs is busy (another model holds its machine): the request waits for
-    // bbs rather than moving.
-    let bbs_busy = BTreeMap::from([resident("other-on-bbs", "other", "bbs")]);
-    assert_eq!(choose(&catalog, &bbs_busy, &[]), Ok(d(BBS)));
-    // bbs resident and healthy while its machine drops out of detection for
-    // a moment: still bbs.
-    let bbs_loaded = BTreeMap::from([resident(BBS, MODEL, "bbs")]);
-    assert_eq!(choose(&bbs_gone, &bbs_loaded, &[]), Ok(d(BBS)));
-    // bbs in no detected pool (a driver outage, a reboot): fedora.
-    assert_eq!(choose(&bbs_gone, &BTreeMap::new(), &[]), Ok(d(FEDORA)));
-    // bbs's engine died after it had been healthy (a reboot): placement
-    // restarts it, but while its machine is away it answers nothing: fedora.
-    let mut bbs_restarting = bbs_loaded.clone();
-    bbs_restarting.get_mut(&d(BBS)).unwrap().healthy_since = None;
-    assert_eq!(choose(&bbs_gone, &bbs_restarting, &[]), Ok(d(FEDORA)));
-    // Its machine back, the restart is what the request waits for: bbs.
-    assert_eq!(choose(&catalog, &bbs_restarting, &[]), Ok(d(BBS)));
-    // bbs pinned and its load failed since the pin: resident and in its
-    // pool, but not retried until started by hand, so fedora.
-    assert_eq!(choose(&catalog, &bbs_loaded, &[BBS]), Ok(d(FEDORA)));
-    // bbs back, fedora still loaded from the outage: the model returns to
-    // bbs.
-    let fedora_loaded = BTreeMap::from([resident(FEDORA, MODEL, "fedora")]);
-    assert_eq!(choose(&catalog, &fedora_loaded, &[]), Ok(d(BBS)));
 }
 /// A load recorded before starts were split, or by an executor that does
 /// not split them: `secs` to health, all of it unaccounted.
@@ -1414,93 +1129,4 @@ async fn a_cached_catalog_reads_live_placement_and_phase_changes() {
         .unwrap()
         .models
         .is_empty());
-}
-
-/// A trial engine whose admission is withdrawn (its profile edited) is still
-/// resident until the sweep stops it, and in that window an ordinary request
-/// for its model must not be served by it.
-#[test]
-fn a_trial_resident_stays_reserved_after_its_admission_is_withdrawn() {
-    use super::requests::choose_deployment;
-    use super::rules::{catalog as catalog_of, Resident};
-    use crate::orchestrator::inference_generate::promotion::tests::{generation, owned};
-    use crate::orchestrator::inference_generate::promotion::Gate;
-    use crate::orchestrator::inference_generate::trial::tests::verification;
-    use cairn_inference::{Deployment, InferenceProfile, Inventory};
-
-    const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let draft: InferenceProfile = serde_yaml::from_str(&format!(
-        r#"
-id: d
-model:
-  name: chat/Model
-  weights: [{{repo: chat/Model, revision: abc, path: m.gguf, sha256: {SHA}}}]
-servedName: chat/Model
-engine:
-  kind: container
-  image: "ghcr.io/ggml-org/llama.cpp@sha256:{SHA}"
-  server: llamaCpp
-  args: [-m, "{{weights}}"]
-requirements: {{machines: 1}}
-"#
-    ))
-    .unwrap();
-    let trial: Deployment = serde_yaml::from_str(
-        "{id: verify-d-box, profile: d, machines: [box], head: box, apiPort: 8090, apiPath: /v1, healthPath: /v1/models}",
-    )
-    .unwrap();
-    let row = owned(&draft, 1);
-    let mut awaiting = generation(&row, Some("v"));
-    awaiting.profile_confirmed_at = None;
-    let mut pass = verification("v", "verify-d-box", &draft);
-    pass.generation_id = Some("g".into());
-    let gate = Gate::of(
-        [(row.profile.clone(), row.clone())].into(),
-        vec![awaiting],
-        vec![pass],
-    );
-    let pools = [Pool::of_one("box")];
-    let gated = |profile: &InferenceProfile| {
-        let mut inventory = Inventory::default();
-        inventory.insert_profile(profile.clone());
-        inventory.insert_deployment(trial.clone());
-        let mut catalog = catalog_of(&inventory, &pools, &BTreeMap::new());
-        super::gate_catalog(&gate, &inventory, &mut catalog);
-        catalog
-    };
-    let admitted = gated(&draft);
-    let id = d("verify-d-box");
-    assert_eq!(admitted[&id].reserved_for.as_deref(), Some("trial:g"));
-    let residents = BTreeMap::from([(
-        id.clone(),
-        Resident::chosen(&admitted[&id], "box".into(), Why::Adopted, 0),
-    )]);
-
-    let mut edited = draft.clone();
-    edited.served_name = "chat/Other".into();
-    for catalog in [admitted, gated(&edited)] {
-        assert!(
-            choose_deployment(
-                &super::open_to(catalog.clone(), "run:1"),
-                &residents,
-                &BTreeSet::new(),
-                "chat/Model",
-                None,
-                None
-            )
-            .is_err(),
-            "another requester never reaches the draft"
-        );
-        assert_eq!(
-            choose_deployment(
-                &super::open_to(catalog, "trial:g"),
-                &residents,
-                &BTreeSet::new(),
-                "chat/Model",
-                None,
-                None
-            ),
-            Ok(id.clone())
-        );
-    }
 }

@@ -71,16 +71,6 @@ pub fn canonical(uri: &str) -> Option<String> {
     resolve(uri).map(|resource| resource.to_uri())
 }
 
-/// The thread `uri` belongs to (the thread, or anything its session or tasks
-/// own) as JSON `{"name", "child"}`, or `undefined`. The frontend asks this
-/// rather than reading a session's node coordinate, which only the grammar
-/// interprets.
-#[wasm_bindgen(js_name = threadHome)]
-pub fn thread_home(uri: &str) -> Option<String> {
-    let home = cairn_uri::owning_thread_home(&resolve(uri)?)?;
-    Some(serde_json::to_string(&home).expect("a home always serializes"))
-}
-
 /// Parse ordered query parameters with the caller's split vocabulary.
 #[wasm_bindgen(js_name = parseQuery)]
 pub fn parse_query(query: &str, keys_json: &str) -> Result<String, JsError> {

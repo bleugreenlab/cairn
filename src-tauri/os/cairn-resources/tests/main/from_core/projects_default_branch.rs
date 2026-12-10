@@ -1,6 +1,6 @@
 //! Moved from cairn-core `projects/default_branch_tests.rs`.
 
-use cairn_core::config::project_source::live_config_path;
+use cairn_core::config::project_settings::get_project_config_path;
 use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::StoreLockClass;
 use cairn_core::internal::storage::RowExt;
@@ -13,7 +13,7 @@ use std::time::Duration;
 /// runs under the lent guard instead of queueing behind the batch's own hold.
 #[tokio::test]
 async fn settings_patch_runs_under_the_write_batch_guard() {
-    let fixture = Arc::new(unversioned_fixture().await);
+    let fixture = Arc::new(fixture().await);
     let task = {
         let fixture = fixture.clone();
         cairn_common::task::spawn(async move {
@@ -71,7 +71,7 @@ async fn project_create_refuses_a_default_contradicting_the_declared_one() {
     let other = fixture.repo.parent().unwrap().join("other");
     std::fs::create_dir_all(other.join(".cairn")).unwrap();
     git(&["init", "-q", "-b", "main"], &other);
-    let config = live_config_path(&other);
+    let config = get_project_config_path(&other);
     std::fs::write(&config, "defaultBranch: develop\n").unwrap();
     let item = ChangeItem {
         target: "cairn://projects".to_string(),

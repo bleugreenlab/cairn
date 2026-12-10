@@ -5,21 +5,17 @@
 //! - `cairn://p/PROJECT/settings` patch routes each field to its store:
 //!   the checkout's `.cairn/config.yaml` (setup/terminal commands, worktree
 //!   populate, default branch, references), the projects DB row (default branch,
-//!   name, hidden), and the per-project identity overrides store. Workspace
-//!   checks publish through the selected config store; InTree checks require a
-//!   committed tree edit: see [`checks_settings_refusal`].
+//!   name, hidden), and the per-project identity overrides store. `checks` is
+//!   refused: see [`checks_settings_refusal`].
 
 use cairn_core::internal::resource_support::values::ProjectCrossing;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cairn_common::identity::PrincipalRef;
 use cairn_core::config::project_settings::{
-    load_project_settings_read_only, prepare_project_settings_document, PopulateConfig,
-    ProjectSettingsFile, PROJECT_SETTINGS_KEYS,
+    load_project_settings_read_only, mutate_project_settings, PopulateConfig, ProjectSettingsFile,
 };
-use cairn_core::config::project_source_context::ProjectSourceContext;
 use cairn_core::credentials::AccountOverrides;
 use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode};
 use cairn_core::internal::orchestrator::{JjStoreGuard, Orchestrator};
@@ -56,21 +52,12 @@ const CHECK_OPTIONAL_KEYS: &[&str] = &[
 
 /// The refusal for a project-settings patch carrying `checks`.
 ///
-/// For InTree projects every cadence reads check declarations
+/// Every check cadence, `cairn check run` included, reads check declarations
 /// from the tree of the commit it evaluates. A settings patch can only edit the
 /// operator checkout's uncommitted `.cairn/config.yaml`, which no branch or
 /// merge carries, so accepting it would report success for a declaration that
 /// never takes effect.
-pub(crate) fn checks_settings_refusal(
-    payload: Option<&Value>,
-    source: &cairn_config::project_source::ProjectConfigSource<'_>,
-) -> Option<String> {
-    if matches!(
-        source,
-        cairn_config::project_source::ProjectConfigSource::Workspace { .. }
-    ) {
-        return None;
-    }
+pub(crate) fn checks_settings_refusal(payload: Option<&Value>) -> Option<String> {
     payload?.get("checks")?;
     Some(format!(
         "`checks` cannot be set through project settings: checks are declared in the committed \
@@ -218,7 +205,7 @@ pub(crate) async fn project_write_crossing_path(
 /// local project resolves to the private database (a strict no-op). The returned
 /// handle is the one every project-patch seam must mutate, so a routed patch lands
 /// in the same database the row was read from.
-pub(super) async fn resolve_project(
+async fn resolve_project(
     orch: &Orchestrator,
     project_key: &str,
 ) -> Result<(Arc<LocalDb>, String, String, Option<String>), String> {
@@ -250,9 +237,10 @@ pub(super) async fn resolve_project(
 /// the config's `defaultBranch` is the effective default, and the row mirrors it
 /// from creation. Refused before the route, the row, or any file is written.
 fn refuse_default_contradicting_config(repo_path: &Path, requested: &str) -> Result<(), String> {
-    // This mutation creates in-tree projects, so creation's own answer applies.
-    let effective =
-        cairn_core::projects::crud::in_tree_creation_default(repo_path, Some(requested));
+    let effective = cairn_core::config::project_settings::effective_default_branch(
+        Some(repo_path),
+        Some(requested),
+    );
     if effective == requested {
         return Ok(());
     }
@@ -260,7 +248,7 @@ fn refuse_default_contradicting_config(repo_path: &Path, requested: &str) -> Res
         "{} declares defaultBranch `{effective}`, which wins over the requested `{requested}`; \
          omit defaultBranch, pass `{effective}`, or change the declaration in the config file \
          first. No project was created.",
-        cairn_core::config::project_source::live_config_path(repo_path).display()
+        cairn_core::config::project_settings::get_project_config_path(repo_path).display()
     ))
 }
 
@@ -307,16 +295,9 @@ pub(super) async fn apply_projects_create(
             jj_binary_path: &orch.jj_binary_path,
             config_dir: &orch.config_dir,
         }),
-        &orch.anon_device_manager.device_id(),
     )
-    .await;
-    if project.is_err() {
-        // A failed creation can have deleted a project visible to other writers.
-        if let Err(error) = cairn_core::execution::queue::settle(orch).await {
-            log::warn!("Queue settlement after project creation rollback failed: {error}");
-        }
-    }
-    let project = project.map_err(|error| error.to_string())?;
+    .await
+    .map_err(|error| error.to_string())?;
 
     // The project was created by this call, so no job can reference its
     // default yet and no installer can be reading it.
@@ -442,8 +423,10 @@ async fn apply_project_action(
     }
     let destination = PathBuf::from(req_str(payload, &["path"], "path")?);
     resolve_project(orch, project_key).await?;
+    let owning_db = orch.db.for_project(project_key).await;
     if dry_run {
-        return cairn_core::projects::export::plan_summary(project_key, &destination).await;
+        return cairn_core::projects::export::plan_summary(&owning_db, project_key, &destination)
+            .await;
     }
     // Detached so the export runs to its manifest even if the request that
     // started it is dropped: an export of a large project outlives a socket
@@ -452,6 +435,7 @@ async fn apply_project_action(
     let key = project_key.to_string();
     let task = cairn_common::task::spawn(cairn_core::projects::export::export_project(
         orch.db.local.clone(),
+        owning_db,
         key.clone(),
         destination,
     ));
@@ -469,7 +453,6 @@ struct ReferenceOps {
 enum ReferenceSideEffect {
     Create(ProjectReference),
     Refresh(ProjectReference),
-    Patch(ReferencePatchPlan),
 }
 
 fn nullable_trimmed(payload: &Value, key: &str) -> Result<Option<Option<String>>, String> {
@@ -694,24 +677,16 @@ fn apply_reference_patch_side_effects(
 async fn load_project_settings_read_only_for_mutation(
     orch: &Orchestrator,
     project_key: &str,
-) -> Result<
-    (
-        String,
-        Arc<LocalDb>,
-        ProjectSourceContext,
-        ProjectSettingsFile,
-    ),
-    String,
-> {
-    let (db, id, _, _) = resolve_project(orch, project_key).await?;
-    let context = ProjectSourceContext::load_in(&db, &orch.config_dir, &id).await?;
-    let config = load_project_settings_read_only(&context.source());
-    Ok((
-        cairn_uri::canonical_project(project_key),
-        db,
-        context,
-        config,
-    ))
+) -> Result<(String, PathBuf, ProjectSettingsFile), String> {
+    // resolve_project returns (owning_db, id, repo_path, default_branch) since
+    // CAIRN-2136. Reference handlers operate on the repo's on-disk settings file
+    // (filesystem), not the database, so the owning_db is intentionally ignored;
+    // repo_path still comes from the routed lookup so a team project resolves.
+    let (_owning_db, _id, repo_path, _db_default_branch) =
+        resolve_project(orch, project_key).await?;
+    let repo = PathBuf::from(repo_path);
+    let config = load_project_settings_read_only(&repo);
+    Ok((cairn_uri::canonical_project(project_key), repo, config))
 }
 
 fn emit_project_settings_change(orch: &Orchestrator) {
@@ -727,29 +702,14 @@ pub(super) async fn apply_project_reference_create(
     project_key: &str,
     payload: &Value,
     dry_run: bool,
-    principal: Option<&PrincipalRef>,
 ) -> Result<String, String> {
-    let (project, db, context, _config) =
+    let (project, repo, mut config) =
         load_project_settings_read_only_for_mutation(orch, project_key).await?;
     let reference = if dry_run {
-        cairn_core::config::project_settings::prepare_project_settings(
-            &context.source(),
-            |config| create_reference_in_config(config, payload),
-        )
-        .map_err(|error| error.to_string())?
-        .output
+        create_reference_in_config(&mut config, payload)?
     } else {
-        write_project_settings(
-            orch,
-            &db,
-            &context.project_id,
-            &context.checkout,
-            None,
-            None,
-            principal,
-            |config| create_reference_in_config(config, payload),
-        )
-        .await?
+        mutate_project_settings(&repo, |config| create_reference_in_config(config, payload))
+            .map_err(|error| error.to_string())?
     };
     if !dry_run {
         clone_and_save_reference_metadata(orch, &reference)?;
@@ -768,29 +728,16 @@ pub(super) async fn apply_project_reference_patch(
     name: &str,
     payload: &Value,
     dry_run: bool,
-    principal: Option<&PrincipalRef>,
 ) -> Result<String, String> {
-    let (project, db, context, _config) =
+    let (project, repo, mut config) =
         load_project_settings_read_only_for_mutation(orch, project_key).await?;
     let plan = if dry_run {
-        cairn_core::config::project_settings::prepare_project_settings(
-            &context.source(),
-            |config| patch_reference_in_config_pure(config, name, payload),
-        )
-        .map_err(|error| error.to_string())?
-        .output
+        patch_reference_in_config_pure(&mut config, name, payload)?
     } else {
-        write_project_settings(
-            orch,
-            &db,
-            &context.project_id,
-            &context.checkout,
-            None,
-            None,
-            principal,
-            |config| patch_reference_in_config_pure(config, name, payload),
-        )
-        .await?
+        mutate_project_settings(&repo, |config| {
+            patch_reference_in_config_pure(config, name, payload)
+        })
+        .map_err(|error| error.to_string())?
     };
     if !dry_run {
         apply_reference_patch_side_effects(orch, &plan)?;
@@ -805,34 +752,17 @@ pub(super) async fn apply_project_reference_delete(
     project_key: &str,
     name: &str,
     dry_run: bool,
-    principal: Option<&PrincipalRef>,
 ) -> Result<String, String> {
-    let (project, db, context, _config) =
+    let (project, repo, mut config) =
         load_project_settings_read_only_for_mutation(orch, project_key).await?;
     if dry_run {
-        cairn_core::config::project_settings::prepare_project_settings(
-            &context.source(),
-            |config| {
-                delete_reference_in_config(config, name);
-                Ok(())
-            },
-        )
-        .map_err(|error| error.to_string())?;
+        delete_reference_in_config(&mut config, name);
     } else {
-        write_project_settings(
-            orch,
-            &db,
-            &context.project_id,
-            &context.checkout,
-            None,
-            None,
-            principal,
-            |config| {
-                delete_reference_in_config(config, name);
-                Ok(())
-            },
-        )
-        .await?;
+        mutate_project_settings(&repo, |config| {
+            delete_reference_in_config(config, name);
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?;
         emit_project_settings_change(orch);
     }
     let verb = if dry_run { "Would delete" } else { "Deleted" };
@@ -874,191 +804,6 @@ fn apply_references(
     })
 }
 
-async fn apply_workspace_settings_patch(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    context: &ProjectSourceContext,
-    payload: &Value,
-    dry_run: bool,
-    held: Option<&JjStoreGuard>,
-    principal: Option<&PrincipalRef>,
-) -> Result<String, String> {
-    let fields = payload
-        .as_object()
-        .ok_or("settings patch must be an object")?;
-    for key in fields.keys() {
-        if !PROJECT_SETTINGS_KEYS.contains(&key.as_str())
-            && !matches!(key.as_str(), "accountOverrides" | "materializationPopulate")
-        {
-            return Err(format!(
-                "unknown Workspace settings field '{key}'; use canonical camelCase config keys"
-            ));
-        }
-    }
-    if fields.is_empty() {
-        return Err("settings patch must contain at least one field".into());
-    }
-    if fields.contains_key("materialization") && fields.contains_key("materializationPopulate") {
-        return Err("set materialization or materializationPopulate, not both".into());
-    }
-    for (key, value) in fields {
-        if key == "accountOverrides" || (key == "references" && value.is_object()) {
-            continue;
-        }
-        if key == "materializationPopulate" {
-            cairn_core::config::project_settings::validate_workspace_settings_field(
-                "materialization",
-                &json!({"populate":value}),
-            )?;
-        } else {
-            cairn_core::config::project_settings::validate_workspace_settings_field(key, value)?;
-        }
-    }
-    let overrides = fields
-        .get("accountOverrides")
-        .map(|value| {
-            if value.is_null() {
-                Ok(None)
-            } else {
-                serde_json::from_value::<AccountOverrides>(value.clone())
-                    .map(Some)
-                    .map_err(|error| format!("invalid accountOverrides: {error}"))
-            }
-        })
-        .transpose()?;
-    let prepare = || {
-        prepare_project_settings_document(&context.source(), |root| {
-            let mut effects = ReferenceOps {
-                count: 0,
-                side_effects: Vec::new(),
-            };
-            for (key, value) in fields {
-                if key == "accountOverrides" {
-                    continue;
-                }
-                if key == "materializationPopulate" {
-                    let populate: PopulateConfig = serde_json::from_value(value.clone())
-                        .map_err(|error| format!("invalid materializationPopulate: {error}"))?;
-                    let materialization = root
-                        .entry(serde_yaml::Value::String("materialization".into()))
-                        .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
-                    let mapping = materialization
-                        .as_mapping_mut()
-                        .ok_or("materialization must be a mapping")?;
-                    mapping.insert(
-                        serde_yaml::Value::String("populate".into()),
-                        serde_yaml::to_value(populate).map_err(|error| error.to_string())?,
-                    );
-                    continue;
-                }
-                if key == "references" && value.is_array() {
-                    let previous = root.get(serde_yaml::Value::String("references".into()))
-                        .cloned().map(serde_yaml::from_value::<Vec<ProjectReference>>)
-                        .transpose().map_err(|error| error.to_string())?.unwrap_or_default();
-                    let mut references = Vec::new();
-                    for item in value.as_array().expect("array checked") {
-                        if item.as_object().is_none_or(|fields| fields.keys().any(|key| !matches!(key.as_str(), "name" | "git" | "path" | "description" | "branch"))) {
-                            return Err("reference entries must contain only name, git, path, description, branch".into());
-                        }
-                        let reference = reference_from_create_payload(item)?;
-                        if references.iter().any(|existing: &ProjectReference| existing.name == reference.name) {
-                            return Err(format!("duplicate reference '{}'", reference.name));
-                        }
-                        if let Some(old) = previous.iter().find(|old| old.name == reference.name) {
-                            effects.side_effects.push(ReferenceSideEffect::Patch(ReferencePatchPlan {
-                                source_changed: old.git != reference.git || old.path != reference.path,
-                                branch_changed: old.branch != reference.branch,
-                                description_present: old.description != reference.description,
-                                refresh: false,
-                                #[cfg(test)]
-                                changed: true,
-                                reference: reference.clone(),
-                            }));
-                        } else {
-                            effects.side_effects.push(ReferenceSideEffect::Create(reference.clone()));
-                        }
-                        references.push(reference);
-                    }
-                    root.insert(serde_yaml::Value::String(key.clone()), serde_yaml::to_value(references).map_err(|error| error.to_string())?);
-                    continue;
-                }
-                if key == "references" && value.is_object() {
-                    if value.as_object().expect("object checked").keys().any(|key| !matches!(key.as_str(), "add" | "remove" | "refresh")) {
-                        return Err("references operations accept only add, remove, refresh".into());
-                    }
-                    let document =
-                        serde_yaml::to_string(root).map_err(|error| error.to_string())?;
-                    let mut config =
-                        cairn_core::config::project_settings::parse_project_settings(&document)?.0;
-                    for item in array(value, "add")? {
-                        if item.as_object().is_none_or(|fields| fields.keys().any(|key| !matches!(key.as_str(), "name" | "git" | "path" | "description" | "branch"))) {
-                            return Err("reference entries must contain only name, git, path, description, branch".into());
-                        }
-                    }
-                    effects = apply_references(&mut config, value)?;
-                    root.insert(
-                        serde_yaml::Value::String(key.clone()),
-                        serde_yaml::to_value(config.references)
-                            .map_err(|error| error.to_string())?,
-                    );
-                    continue;
-                }
-                let key = serde_yaml::Value::String(key.clone());
-                if value.is_null() {
-                    root.remove(&key);
-                } else {
-                    root.insert(
-                        key,
-                        serde_yaml::to_value(value).map_err(|error| error.to_string())?,
-                    );
-                }
-            }
-            Ok(effects)
-        })
-        .map_err(|error| error.to_string())
-    };
-    let effects = if dry_run {
-        prepare()?.output
-    } else {
-        cairn_core::projects::default_branch::write_workspace_settings_document(
-            orch,
-            db,
-            context,
-            principal.ok_or("Workspace settings write requires an authenticated principal")?,
-            held,
-            fields.contains_key("defaultBranch"),
-            prepare,
-        )
-        .await?
-    };
-    if !dry_run {
-        if let Some(overrides) = overrides {
-            orch.set_project_overrides(&context.project_id, overrides)?;
-        }
-        for effect in effects.side_effects {
-            let result = match effect {
-                ReferenceSideEffect::Create(reference) => {
-                    clone_and_save_reference_metadata(orch, &reference)
-                }
-                ReferenceSideEffect::Patch(plan) => apply_reference_patch_side_effects(orch, &plan),
-                ReferenceSideEffect::Refresh(reference) => {
-                    cairn_core::references::refresh_reference(&orch.config_dir, &reference)
-                }
-            };
-            result.map_err(|error| {
-                format!("Settings committed, but reference side effect failed: {error}")
-            })?;
-        }
-        emit_project_settings_change(orch);
-    }
-    Ok(format!(
-        "{} Workspace project settings for {}: {}",
-        if dry_run { "Would patch" } else { "Patched" },
-        context.project_key,
-        fields.keys().cloned().collect::<Vec<_>>().join(", ")
-    ))
-}
-
 /// `held_store` is the store guard the calling write batch already holds. A
 /// `defaultBranch` change on that store runs under it; the guard is not
 /// reentrant, so acquiring it again would wait on the batch itself.
@@ -1068,20 +813,9 @@ pub(super) async fn apply_project_settings_patch(
     payload: &Value,
     dry_run: bool,
     held_store: Option<&JjStoreGuard>,
-    principal: Option<&PrincipalRef>,
 ) -> Result<String, String> {
     let (db, id, repo_path, _db_default_branch) = resolve_project(orch, project_key).await?;
     let repo = Path::new(&repo_path);
-    let context = ProjectSourceContext::load_in(&db, &orch.config_dir, &id).await?;
-    if let Some(refusal) = checks_settings_refusal(Some(payload), &context.source()) {
-        return Err(refusal);
-    }
-    if context.is_workspace() {
-        return apply_workspace_settings_patch(
-            orch, &db, &context, payload, dry_run, held_store, principal,
-        )
-        .await;
-    }
 
     let setup_commands = first_value(payload, &["setupCommands", "setup_commands"])
         .map(|value| {
@@ -1095,6 +829,9 @@ pub(super) async fn apply_project_settings_patch(
                 .map_err(|error| format!("invalid terminalCommands: {error}"))
         })
         .transpose()?;
+    if let Some(refusal) = checks_settings_refusal(Some(payload)) {
+        return Err(refusal);
+    }
     let populate = first_value(
         payload,
         &["materializationPopulate", "materialization_populate"],
@@ -1164,24 +901,14 @@ pub(super) async fn apply_project_settings_patch(
         || references.is_some();
     let reference_ops = if has_file_fields {
         if dry_run {
-            let mut config = load_project_settings_read_only(&context.source());
+            let mut config = load_project_settings_read_only(repo);
             mutate_file(&mut config)?
         } else {
             let change = default_branch.as_deref().map(|branch| DefaultBranchChange {
                 branch,
                 config: ConfigDefault::Declare,
             });
-            write_project_settings(
-                orch,
-                &db,
-                &id,
-                repo,
-                change,
-                held_store,
-                principal,
-                mutate_file,
-            )
-            .await?
+            write_project_settings(orch, &db, &id, repo, change, held_store, mutate_file).await?
         }
     } else {
         ReferenceOps {
@@ -1209,9 +936,6 @@ pub(super) async fn apply_project_settings_patch(
                 ReferenceSideEffect::Create(reference) => {
                     clone_and_save_reference_metadata(orch, &reference)?;
                 }
-                ReferenceSideEffect::Patch(plan) => {
-                    apply_reference_patch_side_effects(orch, &plan)?;
-                }
                 ReferenceSideEffect::Refresh(reference) => {
                     cairn_core::references::refresh_reference(&orch.config_dir, &reference)?;
                 }
@@ -1231,181 +955,16 @@ pub(super) async fn apply_project_settings_patch(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn workspace_settings_commit_all_policy_fields_and_preserve_checkout() {
-        use cairn_core::config::project_config_store::ProjectConfigStore;
-        let fixture = cairn_core::projects::default_branch::testing::unversioned_fixture().await;
-        let orch = &fixture.orch;
-        let principal = PrincipalRef::Agent {
-            node: "cairn://p/demo/1/1/builder".into(),
-            run_id: Some("r".into()),
-        };
-        let store = ProjectConfigStore::initialize(&orch.config_dir, "p", &principal).unwrap();
-        orch.db
-            .local
-            .execute(
-                "UPDATE projects SET config_source = 'workspace' WHERE id = 'p'",
-                (),
-            )
-            .await
-            .unwrap();
-        let tree = cairn_config::project_source::live_config_path(&fixture.repo);
-        std::fs::create_dir_all(tree.parent().unwrap()).unwrap();
-        std::fs::write(&tree, "setupCommands: [planted]\n").unwrap();
-        let before = store.snapshot().unwrap().sha().to_string();
-        apply_project_settings_patch(
-            orch,
-            "demo",
-            &json!({"defaultBranch":null}),
-            false,
-            None,
-            Some(&principal),
-        )
-        .await
-        .unwrap();
-        assert_eq!(store.snapshot().unwrap().sha(), before);
-        let stale_context = ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, "p")
-            .await
-            .unwrap();
-        let stale_noop = cairn_core::config::project_settings::prepare_project_settings(
-            &stale_context.source(),
-            |_| Ok(()),
-        )
-        .unwrap();
-        assert!(stale_noop.bytes.is_none());
-        let patch = json!({
-            "setupCommands": ["store"], "defaultBranch": "develop",
-            "checks": {"gate": {"command":"true", "policy":"gate", "when":"review"}},
-            "approvedCommands": {"echo": {"label":"Echo", "consequence":"Print", "command":"echo ok"}},
-            "landing": {"merge": []},
-            "pinBumps": {"tool": {"pin":"pin.json", "checks":["gate"], "platforms":["linux"]}},
-            "activeBackend":"claude", "scratch":{"ceilingMiB":7}
-        });
-        apply_project_settings_patch(orch, "demo", &patch, true, None, None)
-            .await
-            .unwrap();
-        assert_eq!(store.snapshot().unwrap().sha(), before);
-        apply_project_settings_patch(orch, "demo", &patch, false, None, Some(&principal))
-            .await
-            .unwrap();
-        let snapshot = store.snapshot().unwrap();
-        assert_ne!(snapshot.sha(), before);
-        // A stale no-op follows the current publication without overwriting it.
-        cairn_core::projects::default_branch::write_workspace_settings_document(
-            orch,
-            &orch.db.local,
-            &stale_context,
-            &principal,
-            None,
-            true,
-            || Ok(stale_noop),
-        )
-        .await
-        .unwrap();
-        assert_eq!(store.snapshot().unwrap().sha(), snapshot.sha());
-        assert_eq!(fixture.stored_default().await.as_deref(), Some("develop"));
-        let config = load_project_settings_read_only(
-            &cairn_config::project_source::ProjectConfigSource::Workspace {
-                snapshot: &snapshot,
-            },
-        );
-        assert_eq!(config.setup_commands.unwrap(), vec!["store"]);
-        assert!(config.checks.unwrap().contains_key("gate"));
-        assert!(config.approved_commands.unwrap().contains_key("echo"));
-        assert!(config.pin_bumps.unwrap().contains_key("tool"));
-        assert!(config.landing.is_some());
-        assert_eq!(config.active_backend.as_deref(), Some("claude"));
-        assert_eq!(fixture.stored_default().await.as_deref(), Some("develop"));
-        assert_eq!(
-            std::fs::read_to_string(&tree).unwrap(),
-            "setupCommands: [planted]\n"
-        );
-        let rendered = crate::project::read_project_settings(orch, "demo")
-            .await
-            .unwrap();
-        assert!(rendered.contains(snapshot.sha()));
-        assert!(rendered.contains("workspace"));
-        let head = snapshot.sha().to_string();
-        for bad in [
-            json!({"unknown":1}),
-            json!({"scratch":{"ceilingMB":1}}),
-            json!({"setupCommands":3}),
-            json!({"materialization":{"typo":true}}),
-            json!({"checks":{"new":{"command":"true","when":"future"}}}),
-            json!({"references":[{"name":"bad","path":"/tmp/docs","typo":true}]}),
-        ] {
-            assert!(apply_project_settings_patch(
-                orch,
-                "demo",
-                &bad,
-                false,
-                None,
-                Some(&principal)
-            )
-            .await
-            .is_err());
-            assert_eq!(store.snapshot().unwrap().sha(), head);
-        }
-        apply_project_settings_patch(
-            orch,
-            "demo",
-            &json!({"activeBackend":null, "scratch":null}),
-            false,
-            None,
-            Some(&principal),
-        )
-        .await
-        .unwrap();
-        let snapshot = store.snapshot().unwrap();
-        let config = load_project_settings_read_only(
-            &cairn_config::project_source::ProjectConfigSource::Workspace {
-                snapshot: &snapshot,
-            },
-        );
-        assert!(config.active_backend.is_none());
-        assert!(config.scratch.is_none());
-        assert!(config.approved_commands.unwrap().contains_key("echo"));
-        apply_project_reference_create(
-            orch,
-            "demo",
-            &json!({"name":"docs", "path":"/tmp/docs"}),
-            false,
-            Some(&principal),
-        )
-        .await
-        .unwrap();
-        apply_project_reference_patch(
-            orch,
-            "demo",
-            "docs",
-            &json!({"description":"updated"}),
-            true,
-            None,
-        )
-        .await
-        .unwrap();
-        apply_project_reference_delete(orch, "demo", "docs", false, Some(&principal))
-            .await
-            .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&tree).unwrap(),
-            "setupCommands: [planted]\n"
-        );
-    }
-
     #[test]
     fn a_settings_patch_naming_checks_is_refused_toward_a_commit() {
-        let source = cairn_config::project_source::ProjectConfigSource::InTree {
-            checkout: Path::new("."),
-        };
-        assert_eq!(checks_settings_refusal(None, &source), None);
+        assert_eq!(checks_settings_refusal(None), None);
         assert_eq!(
-            checks_settings_refusal(Some(&json!({"setupCommands": ["bun install"]})), &source),
+            checks_settings_refusal(Some(&json!({"setupCommands": ["bun install"]}))),
             None
         );
         // An empty map once meant "clear all"; it is just as unreachable.
         for checks in [json!({}), json!({"typecheck": {"command": "bunx tsc"}})] {
-            checks_settings_refusal(Some(&json!({ "checks": checks })), &source).unwrap();
+            checks_settings_refusal(Some(&json!({ "checks": checks }))).unwrap();
         }
     }
 

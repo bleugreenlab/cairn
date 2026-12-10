@@ -340,9 +340,7 @@ async fn delete_db_removes_issue_owned_records() {
     .await
     .unwrap();
 
-    crud::delete_db(&db, &issue.id, "test-device")
-        .await
-        .unwrap();
+    crud::delete_db(&db, &issue.id).await.unwrap();
     assert_eq!(
         count_where(&db, "SELECT COUNT(*) FROM issues WHERE id = ?1", &issue.id).await,
         0

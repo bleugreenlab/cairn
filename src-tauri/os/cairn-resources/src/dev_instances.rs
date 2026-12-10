@@ -488,22 +488,16 @@ pub(crate) async fn render_listing() -> String {
 
 /// Render `cairn://dev/pid`. With a selector, report that one instance's pid;
 /// without, report the pid of every running instance. Each pid is the instance
-/// reporting its own `std::process::id()` over its callback server. No
-/// registered or running instance is an empty listing, said in words.
-pub(crate) async fn render_pids(selector: Option<&str>) -> Result<String, String> {
+/// reporting its own `std::process::id()` over its callback server.
+pub(crate) async fn render_pids(selector: Option<&str>) -> String {
     let instances = discover_instances();
     if instances.is_empty() {
-        return Ok("No dev instance is registered. Launch one with `bun run dev:instance`, then read cairn://dev/pid.".to_string());
+        return "No dev instance is registered. Launch one with `bun run dev:instance`, then read cairn://dev/pid.".to_string();
     }
     if let Some(sel) = selector {
         return match select_by_key(instances, sel) {
-            Ok(inst) => query_pid(&inst).await.map(|pid| {
-                format!(
-                    "- {} branch={} pid={} port={}",
-                    inst.key, inst.branch, pid, inst.runner_port
-                )
-            }),
-            Err(error) => Err(error.message()),
+            Ok(inst) => pid_line(&inst).await,
+            Err(error) => error.message(),
         };
     }
     let running = running_keys(&instances).await;
@@ -512,14 +506,14 @@ pub(crate) async fn render_pids(selector: Option<&str>) -> Result<String, String
         .filter(|inst| running.contains(&inst.key))
         .collect();
     if live.is_empty() {
-        return Ok(format!(
+        return format!(
             "No dev instances are running ({} registered but stopped). Start one with `bun run dev:instance`, then read cairn://dev/pid.",
             instances.len()
-        ));
+        );
     }
-    Ok(join_all(live.iter().map(|inst| pid_line(inst)))
+    join_all(live.iter().map(|inst| pid_line(inst)))
         .await
-        .join("\n"))
+        .join("\n")
 }
 
 /// A single `cairn://dev/pid` line for one instance: its reported pid, or an

@@ -45,7 +45,6 @@ async fn thread_run(orch: &Orchestrator, name: &str) -> (String, String) {
     let thread_id = cairn_core::threads::crud::create(
         &orch.db.local,
         CreateThread {
-            parent_thread_id: None,
             project_id: "p".into(),
             name: Some(name.into()),
             jurisdiction: None,

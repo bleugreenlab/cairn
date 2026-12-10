@@ -63,7 +63,6 @@ fn open_row(id: &str, suite: &str, commit: Option<&str>, state: &str) -> CheckRe
         publication_id: None,
         cadence: Some(HANDOFF.into()),
         number: 1,
-        selection: super::super::requests::RequestedSelection::Related,
     }
 }
 
@@ -229,7 +228,6 @@ async fn fixture(bin: &str) -> Fixture {
         ))
         .await
         .unwrap();
-    crate::projects::library_trust::trust_for_test(&local, "p").await;
     local
         .execute(
             "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,snapshot,started_at,seq)
@@ -254,7 +252,6 @@ async fn fixture(bin: &str) -> Fixture {
         config_dir,
         crate::resource_support::testing::port(),
     )
-    .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())
     .build();
     let fixture = Fixture {

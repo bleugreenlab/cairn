@@ -783,15 +783,7 @@ pub fn finalize_run_for_recovery(
         run_id,
         status,
         FinalizeEffects::Ordinary,
-        Some(
-            if run_exit_reason(orch, run_id).as_deref()
-                == Some(crate::runs::outage::RUNNER_OUTAGE_RECOVERY)
-            {
-                TurnEndReason::RunnerOutageRecovery
-            } else {
-                TurnEndReason::WatchdogRecovery
-            },
-        ),
+        Some(TurnEndReason::WatchdogRecovery),
         None,
         None,
     )
@@ -1019,7 +1011,6 @@ fn process_end_cut_off(
                 && turn_end_reason(orch, turn_id).is_some_and(|reason| {
                     reason == TurnEndReason::UserStop.to_string()
                         || reason == TurnEndReason::WatchdogRecovery.to_string()
-                        || reason == TurnEndReason::RunnerOutageRecovery.to_string()
                 })
         }
         _ => false,
@@ -1277,7 +1268,6 @@ fn finalize_run_inner(
         // exit is then the only event that will ever release its slot and stop
         // it. Idempotent when the first finalize already did both.
         crate::execution::jobs::on_call_run_finalized(orch, run_id);
-        crate::execution::jobs::replacement::retire_held_for_terminal_run(orch, run_id);
         // The same settlers never journal a workflow call either, so its link
         // can outlive its run. Journal it here; a no-op once the link is gone.
         maybe_journal_call_result(orch, run_id, job_id_for_run(orch, run_id).as_deref());
@@ -1313,9 +1303,6 @@ fn finalize_run_inner(
     for change in generic_changes {
         let _ = orch.services.emitter.emit("db-change", change);
     }
-    // A prepared replacement run that ended without starting can no longer
-    // adopt the Claude process held for it.
-    crate::execution::jobs::replacement::retire_held_for_terminal_run(orch, run_id);
 
     // CAIRN-4665, enforcement point 5: the last line of defence, for the
     // completion callback itself.

@@ -3,13 +3,9 @@
 //! Every library kind with a bare address (`cairn://agents/<name>` and its
 //! siblings) resolves through the one algorithm here, over three layers:
 //!
-//! 1. the selected project definitions root. For InTree, the checkout's
-//!    `.cairn/<kind>/`, only once the operator has trusted the project; from
-//!    then on every definition there is in force as it stands, whatever
-//!    authority it carries, and the same trust puts the commands the project's
-//!    `config.yaml` declares in force ([`trust::is_trusted`]). For Workspace, a
-//!    committed store view's `<kind>/`, trusted by construction. Both retain
-//!    the project's identity;
+//! 1. the project's `.cairn/<kind>/`, only once the operator has trusted the
+//!    project; from then on every definition there is in force as it stands,
+//!    whatever authority it carries;
 //! 2. the workspace's `<config_dir>/<kind>/`;
 //! 3. installed packs, read where they are installed
 //!    (`<config_dir>/packs/<id>/<kind>/`).
@@ -222,11 +218,9 @@ pub trait LibraryItem {
     fn authority(&self) -> Map<String, Value>;
 }
 
-/// Whether the operator has trusted a project's in-repo `.cairn/`: its library
-/// definitions and the commands its `config.yaml` and `services/` declare.
-/// Trust is the only gate: a trusted project's definitions and commands are in
-/// force as they stand, including later changes to them, and an untrusted
-/// project's are not (see [`trust::is_trusted`]).
+/// Whether the operator has trusted a project's library definitions. Trust is
+/// the only gate: a trusted project's definitions are in force as they stand,
+/// including later changes to them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProjectTrust {
     #[default]
@@ -243,17 +237,9 @@ impl ProjectTrust {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectLayer {
     pub key: String,
-    /// The project's checkout identity, independent of where definitions live.
+    /// The project's checkout; its definitions live under `.cairn/`.
     pub path: PathBuf,
-    /// The selected definitions directory, pinned to a committed view for Workspace.
-    pub definitions_root: PathBuf,
     pub trust: ProjectTrust,
-    /// `definitions_root` is a committed view, which always exists (empty
-    /// for a commit that declares nothing). If it is gone, resolution is
-    /// refused rather than read as declaring nothing, which would let a
-    /// same-named workspace or pack definition stand in for the project's.
-    /// A checkout's `.cairn/` is not pinned: its absence does mean nothing.
-    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -436,19 +422,9 @@ fn count_word(n: usize) -> String {
     }
 }
 
-/// Where the operator trusts a project's `.cairn/`: the top of that project's
+/// Where the operator trusts a project's library: the top of that project's
 /// own settings page.
 pub const TRUST_SETTINGS_PLACE: &str = "Settings → Project";
-
-/// Why a command the untrusted project at `path` declares in its `.cairn/`
-/// (`what`, such as "its setup commands") did not run. Every refusal the gate
-/// leaves says this, so the operator learns the one place that changes it.
-pub fn untrusted_config_reason(path: &Path, what: &str) -> String {
-    format!(
-        "{what} did not run: the project at {} has not been trusted on this install, and trust covers its .cairn/config.yaml and .cairn/services as well as its definitions. The operator trusts it in {TRUST_SETTINGS_PLACE}.",
-        path.display()
-    )
-}
 
 impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -496,6 +472,9 @@ impl From<ResolveError> for String {
         error.to_string()
     }
 }
+
+/// The project directory definitions live in.
+pub const PROJECT_CONFIG_DIR: &str = ".cairn";
 
 /// The refusal for a change to a pack's own item beyond its pins.
 pub fn pack_edit_refusal(kind: LibraryKind, name: &str, pack: &str) -> String {
@@ -563,21 +542,14 @@ impl LibraryRoots {
         self
     }
 
-    /// An explicitly InTree fixture. Production callers must resolve the owning
-    /// project's selected source before constructing its library layer.
-    #[cfg(any(test, feature = "test-utils"))]
+    /// The roots a call site resolves through: the workspace at `config_dir`,
+    /// its packs, and the project checked out at `project_path` with the trust
+    /// the operator recorded for it. A project the registry does not know is
+    /// untrusted, so a miss fails closed.
     pub fn at(config_dir: impl AsRef<Path>, project_path: Option<impl AsRef<Path>>) -> Self {
         let roots = Self::workspace(config_dir);
         match project_path {
-            Some(path) => {
-                let path = path.as_ref();
-                let identity = trust::project_layer(path);
-                roots.with_project(crate::project_source::library_root(
-                    &crate::project_source::ProjectConfigSource::InTree { checkout: path },
-                    &identity.key,
-                    path,
-                ))
-            }
+            Some(path) => roots.with_project(trust::project_layer(path.as_ref())),
             None => roots,
         }
     }
@@ -585,7 +557,7 @@ impl LibraryRoots {
     fn project_dir(&self, kind: LibraryKind) -> Option<PathBuf> {
         self.project
             .as_ref()
-            .map(|p| p.definitions_root.join(kind.dir()))
+            .map(|p| p.path.join(PROJECT_CONFIG_DIR).join(kind.dir()))
     }
 
     /// The directory a writer puts `kind` in for a definite layer. A pack is
@@ -596,18 +568,6 @@ impl LibraryRoots {
             Origin::Workspace => Some(self.workspace.join(kind.dir())),
             Origin::Pack { .. } => None,
         }
-    }
-
-    /// The refusal for a pinned project view that is gone.
-    fn missing_pinned_view(&self) -> Option<ResolveError> {
-        let project = self.project.as_ref().filter(|p| p.pinned)?;
-        (!project.definitions_root.is_dir()).then(|| ResolveError::Invalid {
-            path: project.definitions_root.clone(),
-            error: "the project's committed configuration view is missing; nothing is resolved \
-                    from other layers in its place. Reload the project's configuration."
-                .into(),
-            origin: self.project_origin(),
-        })
     }
 
     pub fn project_origin(&self) -> Option<Origin> {
@@ -624,11 +584,7 @@ impl LibraryRoots {
     fn project_relative(&self, path: &Path) -> String {
         self.project
             .as_ref()
-            .and_then(|p| {
-                path.strip_prefix(&p.path)
-                    .or_else(|_| path.strip_prefix(&p.definitions_root))
-                    .ok()
-            })
+            .and_then(|p| path.strip_prefix(&p.path).ok())
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/")
@@ -660,7 +616,7 @@ impl LibraryRoots {
         kind: LibraryKind,
         item: &T,
     ) -> Option<ResolveError> {
-        let root = &self.project.as_ref()?.definitions_root;
+        let root = self.project.as_ref()?.path.join(PROJECT_CONFIG_DIR);
         let name = item.library_id();
         self.project_gate(kind, name, &root.join(kind.item_rel_path(name)))
             .err()
@@ -702,11 +658,6 @@ impl LibraryRoots {
         load: impl Fn(&Path, &str, &Origin) -> Option<ConfigResult<T>>,
         gated: bool,
     ) -> Result<Resolved<T>, ResolveError> {
-        // Whatever layer is asked for: these roots no longer hold what the
-        // project's snapshot committed, so nothing is answered from them.
-        if let Some(missing) = self.missing_pinned_view() {
-            return Err(missing);
-        }
         let not_found = || ResolveError::NotFound {
             kind,
             name: name.to_string(),
@@ -769,11 +720,6 @@ impl LibraryRoots {
                 origin: Some(origin.clone()),
             }),
         };
-        // Pack-qualified references included: these roots no longer hold
-        // what the project's snapshot committed.
-        if let Some(missing) = self.missing_pinned_view() {
-            return Err(missing);
-        }
         let name = match reference {
             LibraryRef::Pack { pack, name } => {
                 let Some(layer) = self.pack(pack) else {
@@ -890,9 +836,6 @@ impl LibraryRoots {
         kind: LibraryKind,
         enumerate: impl Fn(&Path, &Origin) -> Result<Vec<(String, ConfigResult<T>)>, String>,
     ) -> Result<Vec<Listed<T>>, String> {
-        if let Some(ResolveError::Invalid { path, error, .. }) = self.missing_pinned_view() {
-            return Err(format!("{}: {error}", path.display()));
-        }
         let mut project: BTreeMap<String, ConfigResult<T>> = BTreeMap::new();
         if let (Some(origin), Some(dir)) = (self.project_origin(), self.project_dir(kind)) {
             if dir.is_dir() {
@@ -1029,7 +972,8 @@ pub fn pack_layers(config_dir: &Path) -> Vec<PackLayer> {
 }
 
 /// Every path whose metadata moves when what [`LibraryRoots::list`] would read
-/// for `kind` moves, under the explicitly selected definition roots.
+/// for `kind` moves, under the roots `LibraryRoots::at(config_dir,
+/// project_path)` builds.
 ///
 /// That is each layer's kind directory (project, workspace, and every pack
 /// directory present), its entries, and each entry directory's own entries (a
@@ -1044,16 +988,18 @@ pub fn pack_layers(config_dir: &Path) -> Vec<PackLayer> {
 /// Project trust is not a file, so it is not among these: a cache of a listing
 /// keys by it instead. The list is sorted, so two calls over an unchanged tree
 /// return the same paths in the same order.
-pub fn list_inputs(roots: &LibraryRoots, kind: LibraryKind) -> Vec<PathBuf> {
-    let (mut inputs, _) = pack_inputs(&roots.workspace);
-    let mut layers: Vec<PathBuf> = roots
-        .project
-        .as_ref()
-        .map(|project| project.definitions_root.join(kind.dir()))
+pub fn list_inputs(
+    config_dir: &Path,
+    project_path: Option<&Path>,
+    kind: LibraryKind,
+) -> Vec<PathBuf> {
+    let (mut inputs, pack_dirs) = pack_inputs(config_dir);
+    let mut layers: Vec<PathBuf> = project_path
+        .map(|project| project.join(PROJECT_CONFIG_DIR).join(kind.dir()))
         .into_iter()
         .collect();
-    layers.push(roots.workspace.join(kind.dir()));
-    layers.extend(roots.packs.iter().map(|pack| pack.root.join(kind.dir())));
+    layers.push(config_dir.join(kind.dir()));
+    layers.extend(pack_dirs.iter().map(|dir| dir.join(kind.dir())));
     for layer in layers {
         inputs.push(layer.clone());
         for entry in sorted_entries(&layer) {
@@ -1099,13 +1045,6 @@ fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The operator's trust decisions, keyed by project checkout path.
-///
-/// One fact answers for the whole in-repo `.cairn/`: the project layer of the
-/// library resolver, and every place that runs a command the checkout's
-/// `config.yaml` or `services/` declares (setup commands, checks, terminal
-/// shortcuts, approved commands, MCP servers, regeneration rules, project
-/// services). Each such place asks [`is_trusted`] with the project's primary
-/// checkout, never a worktree, which this registry does not know.
 ///
 /// cairn-core is the only writer: it loads every project's record at startup
 /// and rewrites a project's entry in the same call that grants or revokes
@@ -1173,12 +1112,6 @@ pub mod trust {
             .remove(path);
     }
 
-    /// Whether the project checked out at `path` is trusted, so that what its
-    /// `.cairn/` declares is in force. A path nothing recorded is untrusted.
-    pub fn is_trusted(path: &Path) -> bool {
-        project_layer(path).trust.is_trusted()
-    }
-
     /// The project layer for `path`: its recorded key and trust, or untrusted
     /// under the directory's own name when nothing is recorded.
     pub fn project_layer(path: &Path) -> ProjectLayer {
@@ -1193,9 +1126,7 @@ pub mod trust {
             Some(entry) => ProjectLayer {
                 key: entry.key,
                 path: path.to_path_buf(),
-                definitions_root: crate::project_source::library_dir(path),
                 trust: entry.trust,
-                pinned: false,
             },
             None => ProjectLayer {
                 key: path
@@ -1203,9 +1134,7 @@ pub mod trust {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default(),
                 path: path.to_path_buf(),
-                definitions_root: crate::project_source::library_dir(path),
                 trust: ProjectTrust::Untrusted,
-                pinned: false,
             },
         }
     }
@@ -1219,7 +1148,7 @@ pub mod test_support {
 
     /// The directory holding a project's kind directories (`<project>/.cairn`).
     pub fn project_root(project: &Path) -> PathBuf {
-        crate::project_source::library_dir(project)
+        project.join(PROJECT_CONFIG_DIR)
     }
 
     /// The directory holding a pack's kind directories
@@ -1275,9 +1204,7 @@ pub mod test_support {
         ProjectLayer {
             key: key.to_string(),
             path: path.to_path_buf(),
-            definitions_root: crate::project_source::library_dir(path),
             trust,
-            pinned: false,
         }
     }
 }

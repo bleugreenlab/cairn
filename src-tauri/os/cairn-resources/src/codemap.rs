@@ -26,16 +26,14 @@ pub(crate) async fn read_codemap(
     db: &LocalDb,
     project_key: &str,
     params: &[QueryParam],
-) -> Result<String, String> {
+) -> String {
     let json = match params
         .iter()
         .find(|param| param.key != "format")
         .map(|param| param.key.as_str())
     {
         Some(unsupported) => {
-            return Err(format!(
-                "Unsupported code map query parameter: {unsupported}"
-            ));
+            return format!("Unsupported code map query parameter: {unsupported}");
         }
         None => match params
             .iter()
@@ -44,7 +42,7 @@ pub(crate) async fn read_codemap(
         {
             None => false,
             Some("json") => true,
-            Some(other) => return Err(format!("Code map format must be json, not '{other}'")),
+            Some(other) => return format!("Code map format must be json, not '{other}'"),
         },
     };
 
@@ -55,31 +53,26 @@ pub(crate) async fn read_codemap(
     .await
     {
         Ok(project) => project,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
 
     let view = match codemap::current(orch, db, &project.project_id).await {
         Ok(view) => view,
-        Err(error) => return Err(error),
+        Err(error) => return error,
     };
     if view.unmappable {
-        return Ok(format!(
+        return format!(
             "Project '{project_key}' has no repository checkout, so it has no code map."
-        ));
+        );
     }
     let Some(map) = view.map else {
-        return Ok(computing(project_key, view.head.as_deref()));
+        return computing(project_key, view.head.as_deref());
     };
     if json {
         return serde_json::to_string(&map)
-            .map_err(|error| format!("Code map could not be serialized: {error}"));
+            .unwrap_or_else(|error| format!("Code map could not be serialized: {error}"));
     }
-    Ok(render_summary(
-        project_key,
-        &map,
-        view.stale,
-        view.head.as_deref(),
-    ))
+    render_summary(project_key, &map, view.stale, view.head.as_deref())
 }
 
 fn computing(project_key: &str, head: Option<&str>) -> String {

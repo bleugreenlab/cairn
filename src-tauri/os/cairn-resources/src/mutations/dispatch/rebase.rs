@@ -575,7 +575,6 @@ async fn resolve_catch_up(
     let reviewed_through = if setting.mode == "merge" {
         let base = cairn_core::internal::orchestrator::catch_up::base_branch(
             &db,
-            &orch.config_dir,
             &project_id,
             &branch,
             &rows.job_id,
@@ -882,7 +881,6 @@ async fn mark_reviewed(
     let who = writer(orch, request, &rows.job_id).await?;
     let base_branch = cairn_core::internal::orchestrator::catch_up::base_branch(
         db,
-        &orch.config_dir,
         &project_id,
         branch,
         &rows.job_id,
@@ -1522,7 +1520,7 @@ mod tests {
             payload: serde_json::Value::Null,
             tool_use_id: None,
             answer_bound_ms: None,
-            origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
+            origin: None,
         };
         let resource = CairnResource::NodeRebase {
             project: "proj".into(),
@@ -2031,8 +2029,7 @@ mod tests {
             &[],
             cairn_core::internal::resource_support::paging::ReadLimits::Paged,
         )
-        .await
-        .unwrap();
+        .await;
         let refusal = cairn_core::internal::orchestrator::catch_up::landing_review_gate(
             &s.orch,
             &s.mode().await.unwrap(),

@@ -201,8 +201,6 @@ pub struct PtyState {
     /// new session for the same terminal — keying on the session would forget
     /// the restart at the exact moment it needs to be remembered.
     terminal_restarts: Mutex<HashMap<String, std::time::Instant>>,
-    /// Terminal checkouts a base advance left behind a running command.
-    pub terminal_checkouts: crate::orchestrator::base_advance::TerminalCheckoutHolds,
 }
 
 impl Default for PtyState {
@@ -213,7 +211,6 @@ impl Default for PtyState {
             lifetime_handlers: Mutex::new(HashMap::new()),
             lifetime_subscription_installed: std::sync::atomic::AtomicBool::new(false),
             terminal_restarts: Mutex::new(HashMap::new()),
-            terminal_checkouts: Default::default(),
         }
     }
 }

@@ -104,10 +104,7 @@ pub fn check(request: &ForecastRequest) -> Applicability {
     if maker != ANTHROPIC {
         return refuse(
             NotApplicableReason::MakerNotAnthropic,
-            // The maker is the first step's model's, as the validation
-            // labelled it (the first job of the issue's first execution),
-            // not the filing agent's.
-            format!("its first step's model is made by {maker}, and the forecaster is validated only on issues whose first step runs an Anthropic model"),
+            format!("filed with a {maker} model; the forecaster is validated on Anthropic-filed issues only"),
         );
     }
     if request

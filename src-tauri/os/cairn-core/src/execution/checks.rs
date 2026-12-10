@@ -151,9 +151,9 @@ pub(crate) use manual::{
     classify_manual_check_revision, execute_adopted_check_item, execute_check_contract,
     immutable_read_jj, record_unowned_adoption, recordable_without_adopter,
     recover_manual_check_result, resolve_check_contract_at_commit,
-    resolve_check_contract_at_revision, run_manual_configured_check_with_progress,
-    CheckContractSnapshot, CheckRunProducer, CheckRunTarget, ManualCheckError, ManualCheckRequest,
-    ManualCheckRequestRow, ManualCheckRevision, NO_VERDICT_SUPPRESSED, RECORDED_DISPOSITION,
+    run_manual_configured_check_with_progress, CheckContractSnapshot, CheckRunProducer,
+    CheckRunTarget, ManualCheckError, ManualCheckRequest, ManualCheckRevision,
+    NO_VERDICT_SUPPRESSED,
 };
 pub use manual::{
     manual_check_cache_context, CheckCapture, CheckMachine, ManualCheckCacheContext,
@@ -178,14 +178,13 @@ pub(crate) use planning::{
 };
 #[cfg(test)]
 pub(crate) use planning::{
-    complete_each_member_once, job_verdict_request, refuse_unplaceable_items, reserve_batch_items,
-    run_planned_checks, run_planned_checks_at_commit_with_coordinates, JobVerdictTarget,
+    complete_each_member_once, refuse_unplaceable_items, reserve_batch_items, run_planned_checks,
+    run_planned_checks_at_commit_with_coordinates,
 };
 use planning::{
     effective_verdict_environment_hash, holds_no_verdict, needs_execution, sealed_coordinates,
     slot_check_env, unmet_placement, GroupWait,
 };
-pub(crate) use render::room_wait_clause;
 use render::{
     check_dispatch, clock_utc, describe_ms, live_node_base, narrate_dispatch, summary_annotation,
     tail, write_check_attributions,
@@ -225,7 +224,6 @@ fn resolve_full_tree_plans(
                 Ok(command) => {
                     plan.command = command;
                     plan.scope = CheckScope::Full;
-                    plan.memory_class = crate::execution::selection::MemoryClass::Heavy;
                 }
                 Err(error) => {
                     plan.config_error = Some(format!(
@@ -242,26 +240,16 @@ fn resolve_full_tree_plans(
 /// The plan a manual run of `check_name` executes at a sealed tree, and the key
 /// its verdict is looked up, reused, and recorded under.
 ///
-/// With `related` (the changes since the judged commit's merge-base with its
-/// integration target, for a request that did not name the full suite), the
-/// plan is the one the branch's review lane makes from the same change set
-/// ([`plan_checks`]), when that plan narrows the check. Its command names the
-/// selected changed files, so its key, the executed command's like every
-/// review lane's (see [`key_review_tree_plans`]), names the change set it was
-/// selected from: it answers only a run with that change set at that tree,
-/// never a whole-suite question, and a review lane at the same head and base
-/// shares it.
-///
-/// Otherwise the run is the check's WHOLE suite, keyed by the command it
-/// executed, the rule main-health applies. That covers a revision its target
-/// already contains (a `--branch main` baseline diffs main against itself,
-/// which selects nothing), a request that named the full suite, and a plan the
-/// planner widened. For a placeholder-free check the executed command is the
-/// configured one, so its key equals [`check_input_hash`]; for a selector check
-/// it differs, which keeps a partial verdict from answering a whole-suite
-/// question.
-// Each argument is a distinct, already-resolved fact about this one run.
-#[allow(clippy::too_many_arguments)]
+/// A manual run evaluates a sealed tree, not a change set, so it runs the
+/// check's WHOLE suite and keys the verdict by the command it executed — the
+/// same rule main-health applies (see [`key_review_tree_plans`]). A narrower,
+/// diff-derived selection cannot be keyed honestly here: the key is the tree's
+/// input content, which names no base, so a partial verdict recorded under it
+/// would later answer for the same content measured against a different base.
+/// And a `--branch main` baseline diffs main against itself, which selects
+/// nothing. For a placeholder-free check the executed command is the configured
+/// one, so its key equals [`check_input_hash`]; for a selector check it differs,
+/// which keeps a turn-end partial verdict from answering a whole-suite question.
 fn manual_check_plan(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
@@ -270,32 +258,14 @@ fn manual_check_plan(
     check_name: &str,
     repo_root: &Path,
     basis: ChangeBasis<'_>,
-    related: Option<&[GraphFileChange]>,
 ) -> Result<(CheckPlan, String), String> {
     let check = checks
         .get(check_name)
         .ok_or_else(|| format!("configured check {check_name:?} was not found"))?;
     let one = HashMap::from([(check_name.to_string(), check.clone())]);
-    let expected_toolchain =
-        crate::execution::check_identity::expected_planning_toolchain(&one, repo_root);
-    let related = related
-        .filter(|changed| !changed.is_empty())
-        .and_then(|changed| plan_checks(&one, inputs, changed, &expected_toolchain).pop());
-    // A branch change the suite's inputs miss is not this suite's question: its
-    // review lane skips it, and a whole-suite run here would verify nothing
-    // about the change. Answered with no verdict, never a green (tenet 695).
-    if related.as_ref().is_some_and(|plan| !plan.applies) {
-        return Err(not_applicable_to_change(check_name));
-    }
-    let related = related.filter(|plan| {
-        plan.applies && plan.scope == CheckScope::Partial && plan.config_error.is_none()
-    });
-    let plan = match related {
-        Some(plan) => plan,
-        None => resolve_full_tree_plans(plan_checks(&one, inputs, &[], &expected_toolchain), &one)
-            .pop()
-            .ok_or_else(|| format!("configured check {check_name:?} could not be planned"))?,
-    };
+    let plan = resolve_full_tree_plans(plan_checks(&one, inputs, &[], repo_root), &one)
+        .pop()
+        .ok_or_else(|| format!("configured check {check_name:?} could not be planned"))?;
     if let Some(error) = plan.config_error.as_deref() {
         return Err(format!(
             "configured check {check_name:?} is unrunnable: {error}"
@@ -315,17 +285,6 @@ fn manual_check_plan(
         },
     );
     Ok((plan, key))
-}
-
-/// Why a branch request whose change touches none of the suite's inputs ran
-/// nothing, and how to run the whole suite anyway.
-pub(crate) fn not_applicable_to_change(check_name: &str) -> String {
-    format!(
-        "no tests selected: this change touches none of {check_name}'s inputs, so the check \
-         does not apply to it (its review lane skips it too). Nothing ran and nothing was \
-         recorded. To run the whole suite anyway, file the request with selection:\"full\" \
-         (`cairn check run {check_name} --full`)."
-    )
 }
 
 /// The line a producer script wrote to say how its process failed
@@ -519,9 +478,6 @@ fn write_check_planning_infrastructure_failure(error: &str) -> String {
 pub(crate) enum CommitChecksContractError {
     Missing,
     NoChecks,
-    /// The project is untrusted, so no check it declares is in force; the
-    /// payload is the checkout, for the reason the refusal gives.
-    Untrusted(std::path::PathBuf),
     Read(String),
     InvalidUtf8(String),
     Parse(String),
@@ -534,21 +490,17 @@ impl CommitChecksContractError {
             Self::Missing | Self::NoChecks => {
                 format!("commit {commit} declares no configured checks")
             }
-            Self::Untrusted(checkout) => crate::config::library::untrusted_config_reason(
-                checkout,
-                &format!("The checks commit {commit} declares"),
-            ),
             Self::Read(error) => {
-                format!("failed to read {CONFIG_REL_PATH} at commit {commit}: {error}")
+                format!("failed to read {CHECKS_CONFIG_PATH} at commit {commit}: {error}")
             }
             Self::InvalidUtf8(error) => {
-                format!("{CONFIG_REL_PATH} at commit {commit} is not valid UTF-8: {error}")
+                format!("{CHECKS_CONFIG_PATH} at commit {commit} is not valid UTF-8: {error}")
             }
             Self::Parse(error) => {
-                format!("{CONFIG_REL_PATH} at commit {commit} failed to parse: {error}")
+                format!("{CHECKS_CONFIG_PATH} at commit {commit} failed to parse: {error}")
             }
             Self::BlockingTask(error) => {
-                format!("failed to load {CONFIG_REL_PATH} at commit {commit}: {error}")
+                format!("failed to load {CHECKS_CONFIG_PATH} at commit {commit}: {error}")
             }
         }
     }
@@ -1196,14 +1148,13 @@ impl CheckProducer {
 /// The immutable recording contract of an item actually granted to a machine.
 /// Recording a retained partial run must not replan it as a whole-suite run.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "StoredCheckAdoptionRecordingPlan")]
 pub struct CheckAdoptionRecordingPlan {
     pub(crate) producer: CheckProducer,
     #[serde(default)]
     pub(crate) result_shape: CheckAdoptionResultShape,
     pub(crate) plan: CheckPlan,
     pub(crate) evaluated_commit: String,
-    pub(crate) governing_revision: cairn_config::project_source::ConfigRevision,
+    pub(crate) defined_by_commit: String,
     pub(crate) tree_hash: String,
     pub(crate) input_hash: String,
     pub(crate) job_id: String,
@@ -1212,60 +1163,6 @@ pub struct CheckAdoptionRecordingPlan {
     // its own verdict-environment hash, so raw values never enter the journal.
     #[serde(skip)]
     pub(crate) effective_env: Vec<(String, String)>,
-}
-
-/// Prior journals named an InTree defining commit explicitly. Only that known
-/// provenance can be promoted; neither evaluated code nor today's source fills
-/// an absent governing revision.
-#[derive(serde::Deserialize)]
-struct StoredCheckAdoptionRecordingPlan {
-    producer: CheckProducer,
-    #[serde(default)]
-    result_shape: CheckAdoptionResultShape,
-    plan: CheckPlan,
-    evaluated_commit: String,
-    governing_revision: Option<cairn_config::project_source::ConfigRevision>,
-    defined_by_commit: Option<String>,
-    tree_hash: String,
-    input_hash: String,
-    job_id: String,
-    tool_use_id: String,
-}
-
-impl TryFrom<StoredCheckAdoptionRecordingPlan> for CheckAdoptionRecordingPlan {
-    type Error = String;
-    fn try_from(stored: StoredCheckAdoptionRecordingPlan) -> Result<Self, Self::Error> {
-        use cairn_config::project_source::ConfigRevision;
-        let legacy = stored
-            .defined_by_commit
-            .filter(|sha| !sha.is_empty())
-            .map(ConfigRevision::InTreeCommit);
-        let revision = match (stored.governing_revision, legacy) {
-            (Some(typed), Some(legacy)) if typed != legacy => {
-                return Err("contradictory check recording provenance".into())
-            }
-            (Some(typed), _) => typed,
-            (None, Some(legacy)) => legacy,
-            (None, None) => return Err("check recording has unknown governing provenance".into()),
-        };
-        let project = revision
-            .workspace_commit()
-            .map(|(project, _)| project)
-            .unwrap_or("");
-        revision.validate_for_project(project)?;
-        Ok(Self {
-            producer: stored.producer,
-            result_shape: stored.result_shape,
-            plan: stored.plan,
-            evaluated_commit: stored.evaluated_commit,
-            governing_revision: revision,
-            tree_hash: stored.tree_hash,
-            input_hash: stored.input_hash,
-            job_id: stored.job_id,
-            tool_use_id: stored.tool_use_id,
-            effective_env: Vec::new(),
-        })
-    }
 }
 
 impl CheckAdoptionRecordingPlan {
@@ -1282,7 +1179,7 @@ impl CheckAdoptionRecordingPlan {
             result_shape: CheckAdoptionResultShape::Batch,
             plan: plan.clone(),
             evaluated_commit: coordinate.evaluated_commit().to_string(),
-            governing_revision: coordinate.governing_revision().clone(),
+            defined_by_commit: coordinate.defined_by_commit().to_string(),
             tree_hash: coordinate.tree_hash().to_string(),
             input_hash: coordinate.input_hash().to_string(),
             job_id: job_id.to_string(),
@@ -1294,8 +1191,6 @@ impl CheckAdoptionRecordingPlan {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlannedCheckBatchItem {
-    #[serde(default)]
-    pub sealed_workspace_check: Option<cairn_common::executor_protocol::WorkspaceCheckConfig>,
     pub recording_plan: Option<CheckAdoptionRecordingPlan>,
     pub index: usize,
     pub name: String,
@@ -1369,14 +1264,14 @@ pub struct PlannedCheckRequest {
     pub status_board: Option<CheckStatusBoard>,
     /// Awaited with the request's result before it is returned.
     pub on_complete: Option<CheckGroupCompletion>,
-    /// See [`PlannedCheckBatchRequest::seat`].
-    pub seat: crate::fleet::seat::CheckSeat,
+    /// See [`PlannedCheckBatchRequest::purpose`].
+    pub purpose: Option<crate::fleet::purpose::PurposeKey>,
     /// See [`PlannedCheckBatchRequest::publication`].
     pub publication: Option<crate::fleet::PublicationCustody>,
 }
 
 impl PlannedCheckRequest {
-    pub(crate) fn into_batch(self, mutation_policy: MutationPolicy) -> PlannedCheckBatchRequest {
+    fn into_batch(self, mutation_policy: MutationPolicy) -> PlannedCheckBatchRequest {
         PlannedCheckBatchRequest {
             producer: self.producer,
             project_id: self.project_id,
@@ -1392,7 +1287,7 @@ impl PlannedCheckRequest {
             mutation_policy,
             status_board: self.status_board,
             on_group_complete: self.on_complete,
-            seat: self.seat,
+            purpose: self.purpose,
             publication: self.publication,
         }
     }
@@ -1422,16 +1317,14 @@ pub(crate) struct PlannedCheckBatchRequest {
     pub status_board: Option<CheckStatusBoard>,
     /// Awaited with the batch's results before they are returned.
     pub on_group_complete: Option<CheckGroupCompletion>,
-    /// How this batch waits for room among other waiting work (tenet 1502),
-    /// and the question it answers when it answers a standing one.
+    /// The question this batch answers, when it answers a standing one.
     ///
-    /// A standing question is work whose whole point is to hold one answer
-    /// current: default-branch attestation above all, where each new tip is a
-    /// newer answer to the same question and must replace its predecessor
-    /// rather than run beside it. One-off work asks its question once and is in
-    /// competition with nothing; a deliberate one-off request also waits
-    /// behind every other kind of work.
-    pub seat: crate::fleet::seat::CheckSeat,
+    /// Present for work whose whole point is to hold one answer current —
+    /// default-branch attestation above all, where each new tip is a newer
+    /// answer to the same question and must replace its predecessor rather than
+    /// run beside it. Absent for one-off work, which asks its question once and
+    /// is in competition with nothing.
+    pub purpose: Option<crate::fleet::purpose::PurposeKey>,
     /// Set for a publication leg: placement offers it by role, and only to a
     /// measured publisher when it carries the release secret.
     pub publication: Option<crate::fleet::PublicationCustody>,
@@ -1469,9 +1362,7 @@ use crate::execution::check_parsers::{
     MAX_FAILURE_NAMES, RESULT_ARTIFACT_JSON_MARKER, RUST_LINT_PARSER,
 };
 use crate::execution::lane_claims::{ClaimedElsewhere, LaneKey, WaveClaims};
-use crate::execution::selection::{
-    plan_checks, whole_suite_command, CheckPlan, CheckScope, RequestedSelection,
-};
+use crate::execution::selection::{plan_checks, whole_suite_command, CheckPlan, CheckScope};
 use crate::jj::{
     logical_changed_files, logical_tree_hash, read_blobs, tree_entries, GraphFileChange, JjEnv,
 };
@@ -1539,24 +1430,19 @@ fn executor_base_content_paths(
     changed: &[GraphFileChange],
 ) -> BTreeSet<String> {
     let mut paths = BTreeSet::from([policy.protocol_source.clone()]);
-    // Over every path the changed-file transport names, a rename's source
-    // included: the script judges what a rename removed from a wire path too,
-    // and a source with no entry here reads to it as missing evidence.
-    for path in transport_paths(changed)
-        .into_iter()
-        .filter(|path| {
-            path.ends_with(".rs")
-                && !policy
-                    .non_wire_runtime_paths
-                    .iter()
-                    .any(|excluded| excluded == path)
-                && policy
-                    .wire_behavior_paths
-                    .iter()
-                    .any(|wire| path == wire || path.starts_with(wire))
-        })
-        .map(|path| path.to_string())
-    {
+    for path in changed.iter().filter_map(|change| {
+        let path = change.path.as_str();
+        (path.ends_with(".rs")
+            && !policy
+                .non_wire_runtime_paths
+                .iter()
+                .any(|excluded| excluded == path)
+            && policy
+                .wire_behavior_paths
+                .iter()
+                .any(|wire| path == wire || path.starts_with(wire)))
+        .then(|| path.to_string())
+    }) {
         if let Some((current, legacy)) = policy
             .process_path_renames
             .iter()
@@ -1642,141 +1528,18 @@ pub(crate) mod host_ended_compile_specimens;
 #[cfg(test)]
 pub(crate) mod git_credential_fetch_specimens;
 
-use crate::config::project_source::{resolve, ProjectConfigSource, Revision, CONFIG_REL_PATH};
-use crate::config::tree_readers::ObjectRepoTree;
+/// Where a project declares its checks, inside whatever tree is being read.
+pub(crate) const CHECKS_CONFIG_PATH: &str = ".cairn/config.yaml";
 
-/// The configuration sealed for a check, independently of evaluated code.
-/// InTree definitions name their code commit; Workspace definitions and effective
-/// preparation name one retained store snapshot acquired before planning.
+/// A checks contract together with the commit that DECLARED it.
+///
+/// The two travel together because a verdict is only interpretable when you know
+/// which definition produced it. Every execution path binds both halves to one
+/// commit: the definition and the content it evaluates come from the same tree.
 #[derive(Debug, Clone)]
 pub(crate) struct CommitChecksContract {
     pub(crate) contract: ChecksContract,
-    pub(crate) governing_revision: cairn_config::project_source::ConfigRevision,
-    /// Only Workspace checks seal preparation; InTree retains Live preparation.
-    pub(crate) workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
-}
-
-impl CommitChecksContract {
-    pub(crate) fn workspace_check_config(
-        &self,
-    ) -> Option<cairn_common::executor_protocol::WorkspaceCheckConfig> {
-        use cairn_config::project_source::ConfigRevision;
-        let ConfigRevision::WorkspaceCommit { project_id, sha } = &self.governing_revision else {
-            return None;
-        };
-        let policy = self
-            .workspace_policy
-            .as_ref()
-            .expect("Workspace contract seals preparation");
-        Some(workspace_check_config(
-            project_id,
-            sha,
-            policy,
-            &self.contract.extra_inputs,
-        ))
-    }
-}
-
-/// The one shape a Workspace seal takes: preparation and runner declarations
-/// read from the same retained store snapshot, named by its SHA. Dispatch runs
-/// this preparation and hands these declarations to the command, and never
-/// reloads HEAD or reads the checkout's `.cairn/config.yaml` for either.
-fn workspace_check_config(
-    project_id: &str,
-    sha: &str,
-    policy: &crate::config::project_settings::ExecutionProjectPolicy,
-    extra_inputs: &HashMap<String, Vec<String>>,
-) -> cairn_common::executor_protocol::WorkspaceCheckConfig {
-    cairn_common::executor_protocol::WorkspaceCheckConfig {
-        project_id: project_id.to_string(),
-        sha: sha.to_string(),
-        setup_commands: policy.setup_commands.clone(),
-        populate: policy.populate.clone(),
-        requires: policy.requires.clone(),
-        runner_inputs: crate::execution::check_identity::runner_inputs_json(extra_inputs),
-    }
-}
-
-/// Seal the selected Workspace snapshot for a verdict no configured check
-/// declares: a workflow checkpoint, a regeneration lease, a publication leg.
-///
-/// Such a command has no checks contract to seal through, but it runs in the
-/// same prepared cell and may invoke the same scoped runners, which read
-/// `extraInputs`. So it is sealed exactly as a configured lane is: one store
-/// snapshot supplies both preparation and runner declarations, captured here
-/// once, before submission. A store that declares no `extraInputs` seals an
-/// empty set, which runners honour rather than falling back to the checkout.
-/// And as for a configured lane, the evaluated tree at `commit` must carry a
-/// runner helper that honours sealed declarations; one that predates them
-/// would read the checkout's file instead, so it is refused.
-/// `None` for an InTree project, whose commands keep live preparation.
-pub(crate) async fn seal_workspace_command(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    project_id: &str,
-    object_repository: &Path,
-    commit: &str,
-) -> Result<Option<cairn_common::executor_protocol::WorkspaceCheckConfig>, String> {
-    let context = crate::config::project_source_context::ProjectSourceContext::load_in(
-        db,
-        &orch.config_dir,
-        project_id,
-    )
-    .await?;
-    if !context.is_workspace() {
-        return Ok(None);
-    }
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let objects = object_repository.to_path_buf();
-    let commit = commit.to_string();
-    tokio::task::spawn_blocking(move || {
-        let jj = manual::immutable_read_jj(&jj, &objects, &[&commit])?;
-        let entries = crate::jj::tree_entries(&jj, &objects, &commit).map_err(|error| {
-            format!("could not validate sealed Workspace runner support at {commit}: {error}")
-        })?;
-        let blobs = TreeBlobs {
-            jj: &jj,
-            repository: &objects,
-        };
-        crate::execution::inputs::workspace_runner_support(&TreeSnapshot::new(
-            Some(&entries),
-            &blobs,
-        ))?;
-        let source = context.source();
-        // A Workspace source ignores the revision: it is the pinned snapshot.
-        let resolved = resolve(&source, Revision::Live).map_err(|error| {
-            format!(
-                "read the Workspace configuration of project {}: {error}",
-                context.project_id
-            )
-        })?;
-        let cairn_config::project_source::ConfigRevision::WorkspaceCommit { project_id, sha } =
-            &resolved.governing
-        else {
-            unreachable!("a Workspace source governs from its store snapshot");
-        };
-        let extra_inputs = match resolved.bytes {
-            None => HashMap::new(),
-            Some(bytes) => {
-                let content = String::from_utf8(bytes).map_err(|error| {
-                    format!("the Workspace configuration of project {project_id} is not valid UTF-8: {error}")
-                })?;
-                crate::config::project_settings::parse_project_settings(&content)?
-                    .0
-                    .extra_inputs
-                    .unwrap_or_default()
-            }
-        };
-        let policy = crate::config::project_settings::load_execution_project_policy(&source)?;
-        Ok(Some(workspace_check_config(
-            project_id,
-            sha,
-            &policy,
-            &extra_inputs,
-        )))
-    })
-    .await
-    .map_err(|error| format!("Workspace seal task failed: {error}"))?
+    pub(crate) defined_by_commit: String,
 }
 
 /// Load the `checks` contract DECLARED BY an immutable commit.
@@ -1792,49 +1555,19 @@ pub(crate) async fn seal_workspace_command(
 /// `object_repository` is the path holding the git object database (the project
 /// checkout); jj writes every sealed commit into it, so a branch commit that was
 /// never checked out anywhere is still readable here.
-///
-/// It is also what trust is asked of: an untrusted project's checks are not in
-/// force at any commit, so every cadence, manual run and gate that reads a
-/// contract here finds none to run.
 fn checks_contract_at_commit_detailed(
-    source: &ProjectConfigSource<'_>,
     object_repository: &Path,
     commit: &str,
 ) -> Result<CommitChecksContract, CommitChecksContractError> {
-    if matches!(source, ProjectConfigSource::InTree { .. })
-        && !crate::config::library::trust::is_trusted(object_repository)
-    {
-        return Err(CommitChecksContractError::Untrusted(
-            object_repository.to_path_buf(),
-        ));
-    }
-    let reader = ObjectRepoTree {
-        repo: object_repository.to_path_buf(),
+    let bytes = match crate::mcp::handlers::read::file_at_commit(
+        object_repository.to_path_buf(),
+        commit.to_string(),
+        CHECKS_CONFIG_PATH,
+    ) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(CommitChecksContractError::Missing),
+        Err(error) => return Err(CommitChecksContractError::Read(error.to_string())),
     };
-    let resolved = resolve(
-        source,
-        Revision::At {
-            commit,
-            reader: &reader,
-        },
-    )
-    .map_err(|error| CommitChecksContractError::Read(error.to_string()))?;
-    let bytes = resolved.bytes.ok_or(CommitChecksContractError::Missing)?;
-    let mut sealed = parse_commit_checks_contract(bytes, commit)?;
-    sealed.governing_revision = resolved.governing;
-    if matches!(source, ProjectConfigSource::Workspace { .. }) {
-        sealed.workspace_policy = Some(
-            crate::config::project_settings::load_execution_project_policy(source)
-                .map_err(CommitChecksContractError::Parse)?,
-        );
-    }
-    Ok(sealed)
-}
-
-pub(crate) fn parse_commit_checks_contract(
-    bytes: Vec<u8>,
-    commit: &str,
-) -> Result<CommitChecksContract, CommitChecksContractError> {
     let content = match String::from_utf8(bytes) {
         Ok(content) => content,
         Err(error) => return Err(CommitChecksContractError::InvalidUtf8(error.to_string())),
@@ -1850,21 +1583,17 @@ pub(crate) fn parse_commit_checks_contract(
         .ok_or(CommitChecksContractError::NoChecks)?;
     Ok(CommitChecksContract {
         contract,
-        governing_revision: cairn_config::project_source::ConfigRevision::InTreeCommit(
-            commit.to_string(),
-        ),
-        workspace_policy: None,
+        defined_by_commit: commit.to_string(),
     })
 }
 
 /// Automatic cadences intentionally treat every invalid or absent commit config
 /// as selecting no checks. Manual runs use the detailed loader below instead.
 pub(crate) fn checks_contract_at_commit(
-    source: &ProjectConfigSource<'_>,
     object_repository: &Path,
     commit: &str,
 ) -> Option<CommitChecksContract> {
-    checks_contract_at_commit_detailed(source, object_repository, commit)
+    checks_contract_at_commit_detailed(object_repository, commit)
         .map_err(|error| {
             log::warn!(
                 "checks: {}; no checks are selected for it",
@@ -1874,139 +1603,31 @@ pub(crate) fn checks_contract_at_commit(
         .ok()
 }
 
-/// Acquire the selected configuration once, before building any check plan.
-/// For InTree, `commit` selects the configuration as well as the evaluated code.
-/// For Workspace, `commit` selects only evaluated code: acquisition captures the
-/// current store HEAD, not configuration historical to that code commit. The
-/// returned governing revision pins that snapshot for dispatch and recovery;
-/// use `load_checks_contract_at_revision` to reopen an already sealed snapshot.
 pub(crate) async fn load_checks_contract_at_commit_detailed(
-    db: &LocalDb,
-    home: &Path,
-    project_id: &str,
     object_repository: &Path,
     commit: &str,
 ) -> Result<CommitChecksContract, CommitChecksContractError> {
-    // Bound acquisition state across the nested request and write-wave poll frames.
-    Box::pin(async move {
-        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
-            db, home, project_id,
-        )
-        .await
-        .map_err(CommitChecksContractError::Read)?;
-        let object_repository = object_repository.to_path_buf();
-        let commit = commit.to_string();
-        tokio::task::spawn_blocking(move || {
-            checks_contract_at_commit_detailed(&context.source(), &object_repository, &commit)
-        })
-        .await
-        .map_err(|error| CommitChecksContractError::BlockingTask(error.to_string()))?
+    let object_repository = object_repository.to_path_buf();
+    let commit = commit.to_string();
+    tokio::task::spawn_blocking(move || {
+        checks_contract_at_commit_detailed(&object_repository, &commit)
     })
     .await
+    .map_err(|error| CommitChecksContractError::BlockingTask(error.to_string()))?
 }
 
-/// Recover the exact governing configuration, never the current Workspace HEAD.
-/// Materialized views may be rebuilt; the retained store commit is authoritative.
-pub(crate) async fn load_checks_contract_at_revision(
-    db: &LocalDb,
-    home: &Path,
-    project_id: &str,
-    object_repository: &Path,
-    commit: &str,
-    revision: &cairn_config::project_source::ConfigRevision,
-) -> Result<CommitChecksContract, CommitChecksContractError> {
-    // Bound acquisition state across the nested request and write-wave poll frames.
-    Box::pin(async move {
-        let context =
-            crate::config::project_source_context::ProjectSourceContext::load_at_revision(
-                db, home, project_id, revision,
-            )
-            .await
-            .map_err(CommitChecksContractError::Read)?;
-        let defining = revision.in_tree_commit().unwrap_or(commit).to_string();
-        let objects = object_repository.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            checks_contract_at_commit_detailed(&context.source(), &objects, &defining)
-        })
-        .await
-        .map_err(|error| CommitChecksContractError::BlockingTask(error.to_string()))?
-    })
-    .await
-}
-
-/// Acquisition for the write cadence, whose failure policy follows where the
-/// configuration lives. An InTree config is the evaluated commit's own content:
-/// absent, unreadable, or unparseable, it selects no checks and arms no wave,
-/// and the commit that repairs it arms the next one. A Workspace configuration
-/// governs from outside the commit, so failing to acquire or parse it is a
-/// fault the write reports, never a silent absence of checks.
-pub(crate) async fn load_write_cadence_checks_contract(
-    db: &LocalDb,
-    home: &Path,
-    project_id: &str,
-    object_repository: &Path,
-    commit: &str,
-) -> Result<Option<CommitChecksContract>, CommitChecksContractError> {
-    // Bound acquisition state across the nested request and write-wave poll frames.
-    Box::pin(async move {
-        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
-            db, home, project_id,
-        )
-        .await
-        .map_err(CommitChecksContractError::Read)?;
-        let workspace = context.is_workspace();
-        let object_repository = object_repository.to_path_buf();
-        let defining = commit.to_string();
-        let loaded = tokio::task::spawn_blocking(move || {
-            checks_contract_at_commit_detailed(&context.source(), &object_repository, &defining)
-        })
-        .await
-        .map_err(|error| CommitChecksContractError::BlockingTask(error.to_string()))?;
-        match loaded {
-            Ok(contract) => Ok(Some(contract)),
-            Err(
-                CommitChecksContractError::Missing
-                | CommitChecksContractError::NoChecks
-                | CommitChecksContractError::Untrusted(_),
-            ) => Ok(None),
-            Err(error) if !workspace => {
-                log::warn!(
-                    "write-cadence checks: {}; no checks are selected for it",
-                    error.manual_diagnostic(commit)
-                );
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    })
-    .await
-}
-
+/// [`checks_contract_at_commit`] off the async caller's runtime thread. The read
+/// touches the object database, which is filesystem work.
 pub(crate) async fn load_checks_contract_at_commit(
-    db: &LocalDb,
-    home: &Path,
-    project_id: &str,
     object_repository: &Path,
     commit: &str,
 ) -> Option<CommitChecksContract> {
-    load_checks_contract_at_commit_detailed(db, home, project_id, object_repository, commit)
+    let object_repository = object_repository.to_path_buf();
+    let commit = commit.to_string();
+    tokio::task::spawn_blocking(move || checks_contract_at_commit(&object_repository, &commit))
         .await
-        .map_err(|error| match error {
-            // Expected states of a project, not faults.
-            CommitChecksContractError::Missing
-            | CommitChecksContractError::NoChecks
-            | CommitChecksContractError::Untrusted(_) => {
-                log::debug!("checks: {}", error.manual_diagnostic(commit))
-            }
-            CommitChecksContractError::Read(_)
-            | CommitChecksContractError::InvalidUtf8(_)
-            | CommitChecksContractError::Parse(_)
-            | CommitChecksContractError::BlockingTask(_) => log::warn!(
-                "checks: {}; no checks are selected for it",
-                error.manual_diagnostic(commit)
-            ),
-        })
         .ok()
+        .flatten()
 }
 
 /// The subset of planned checks that both apply to the change set AND run at the
@@ -2020,12 +1641,9 @@ pub(crate) fn applicable_turn_end_checks(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
     changed: &[GraphFileChange],
-    expected_toolchain: &str,
+    repo_root: &Path,
 ) -> Vec<CheckPlan> {
-    turn_end_plans(
-        plan_checks(checks, inputs, changed, expected_toolchain),
-        checks,
-    )
+    turn_end_plans(plan_checks(checks, inputs, changed, repo_root), checks)
 }
 
 /// The turn-end cadence's share of a full plan set ([`applicable_turn_end_checks`]),
@@ -2077,9 +1695,9 @@ fn applicable_combined_tree_gate_checks(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
     changed: &[GraphFileChange],
-    expected_toolchain: &str,
+    repo_root: &Path,
 ) -> Vec<CheckPlan> {
-    applicable_turn_end_checks(checks, inputs, changed, expected_toolchain)
+    applicable_turn_end_checks(checks, inputs, changed, repo_root)
         .into_iter()
         .filter(|plan| {
             checks
@@ -2093,9 +1711,9 @@ fn applicable_write_checks(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
     changed: &[GraphFileChange],
-    expected_toolchain: &str,
+    repo_root: &Path,
 ) -> Vec<CheckPlan> {
-    plan_checks(checks, inputs, changed, expected_toolchain)
+    plan_checks(checks, inputs, changed, repo_root)
         .into_iter()
         .filter(|plan| plan.applies)
         .filter(|plan| {
@@ -2111,11 +1729,11 @@ fn replan_one_check(
     check: &CheckCommand,
     inputs: &ResolvedInputs,
     changed: &[GraphFileChange],
-    expected_toolchain: &str,
+    repo_root: &Path,
 ) -> Option<CheckPlan> {
     let mut one = HashMap::new();
     one.insert(name.to_string(), check.clone());
-    plan_checks(&one, inputs, changed, expected_toolchain)
+    plan_checks(&one, inputs, changed, repo_root)
         .into_iter()
         .next()
         .filter(|plan| plan.applies)
@@ -2623,12 +2241,7 @@ fn fresh_observation_write(
         meta.executor_id != crate::fleet::COLOCATED_EXECUTOR_ID
             && meta.environment_fingerprint.is_empty()
     });
-    let reuse = if !plan.workspace_inputs_reusable {
-        CheckReuseDecision {
-            reusable: false,
-            reason: Some("Workspace population reads mutable checkout inputs".into()),
-        }
-    } else if remote_environment_unknown {
+    let reuse = if remote_environment_unknown {
         CheckReuseDecision {
             reusable: false,
             reason: Some(
@@ -2669,7 +2282,7 @@ fn fresh_observation_write(
         public_handle: uuid::Uuid::new_v4().simple().to_string()[..24].to_string(),
         project_id: project_id.to_string(),
         commit_sha: sealed_coordinate.evaluated_commit().to_string(),
-        governing_revision: sealed_coordinate.governing_revision().clone(),
+        defined_by_commit_sha: sealed_coordinate.defined_by_commit().to_string(),
         tree_hash: sealed_coordinate.tree_hash().to_string(),
         check_name: plan.name.clone(),
         input_hash: sealed_coordinate.input_hash().to_string(),
@@ -3110,20 +2723,13 @@ pub(crate) struct ReusedCheckVerdict {
 pub(crate) fn reusable_verdict_for_plan(
     db: Arc<LocalDb>,
     project_id: &str,
-    governing_revision: &cairn_config::project_source::ConfigRevision,
     plan: &CheckPlan,
     input_hash: &str,
     effective_env: &[(String, String)],
 ) -> Option<ReusedCheckVerdict> {
-    if !plan.workspace_inputs_reusable {
-        return None;
-    }
     reusable_verdict(
         db,
-        CheckReuseScope {
-            project_id,
-            governing_revision,
-        },
+        project_id,
         &plan.name,
         input_hash,
         &plan.verdict_platforms,
@@ -3145,7 +2751,6 @@ pub(crate) fn reusable_verdict_for_plan(
 pub(crate) async fn reusable_verdict_for_check_conn(
     conn: &crate::storage::TrackedConnection,
     project_id: &str,
-    governing_revision: &cairn_config::project_source::ConfigRevision,
     name: &str,
     check: &CheckCommand,
     input_hash: &str,
@@ -3160,10 +2765,7 @@ pub(crate) async fn reusable_verdict_for_check_conn(
     );
     reusable_verdict_conn(
         conn,
-        CheckReuseScope {
-            project_id,
-            governing_revision,
-        },
+        project_id,
         name,
         input_hash,
         &crate::execution::check_identity::verdict_platforms(check),
@@ -3173,26 +2775,15 @@ pub(crate) async fn reusable_verdict_for_check_conn(
     .await
 }
 
-#[derive(Clone, Copy)]
-struct CheckReuseScope<'a> {
-    project_id: &'a str,
-    governing_revision: &'a cairn_config::project_source::ConfigRevision,
-}
-
 fn reusable_verdict(
     db: Arc<LocalDb>,
-    scope: CheckReuseScope<'_>,
+    project_id: &str,
     check_name: &str,
     input_hash: &str,
     verdict_platforms: &[String],
     executor_ids: Option<&[String]>,
     verdict_environment_hash: &str,
 ) -> Option<ReusedCheckVerdict> {
-    let CheckReuseScope {
-        project_id,
-        governing_revision,
-    } = scope;
-    let governing_revision = governing_revision.clone();
     let project_id = project_id.to_string();
     let check_name = check_name.to_string();
     let input_hash = input_hash.to_string();
@@ -3204,10 +2795,7 @@ fn reusable_verdict(
             Box::pin(async move {
                 Ok(reusable_verdict_conn(
                     conn,
-                    CheckReuseScope {
-                        project_id: &project_id,
-                        governing_revision: &governing_revision,
-                    },
+                    &project_id,
                     &check_name,
                     &input_hash,
                     &verdict_platforms,
@@ -3229,22 +2817,17 @@ fn reusable_verdict(
 /// verdict that could not be read.
 async fn reusable_verdict_conn(
     conn: &crate::storage::TrackedConnection,
-    scope: CheckReuseScope<'_>,
+    project_id: &str,
     check_name: &str,
     input_hash: &str,
     verdict_platforms: &[String],
     executor_ids: Option<&[String]>,
     verdict_environment_hash: &str,
 ) -> Option<ReusedCheckVerdict> {
-    let CheckReuseScope {
-        project_id,
-        governing_revision,
-    } = scope;
     let reused = crate::execution::cache::get_reusable_check_result_conn(
         conn,
         ReusableCheckLookup {
             project_id,
-            governing_revision,
             check_name,
             input_hash,
             verdict_platforms,
@@ -3341,7 +2924,6 @@ pub(crate) async fn head_verdicts_conn(
         let Some(reused) = reusable_verdict_for_check_conn(
             conn,
             project_id,
-            head.governing_revision,
             name,
             check,
             input_hash,

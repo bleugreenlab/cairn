@@ -235,21 +235,13 @@ fn verbs_said(verbs: &BTreeSet<VerbKind>) -> String {
 /// matched, and another model never serves it) and, for a request made to
 /// serve `verb`, whose profile serves it, so an embedding never reaches an
 /// engine that only chats nor the reverse; narrowed to `pool` when the caller
-/// names one. A resident serves requests whether or not its machines form a
-/// detected pool now; only acquiring a model anew needs one.
-///
-/// Among those, one that can answer now is preferred (see [`answers_now`]),
-/// then one that is not a standby, so a standby serves only while every
-/// other deployment of the model cannot, and its model returns to them as
-/// soon as one can, even while the standby is the one loaded. A primary that
-/// is merely busy (loading, or waiting for its machines) still answers, so
-/// the request waits for it rather than moving. Then a deployment already
-/// resident or loading, then one on a pool holding no other resident, then
-/// the lowest id.
+/// names one. A deployment already resident or loading is preferred, then one
+/// on a pool holding no other resident, then the lowest id. A resident serves
+/// requests whether or not its machines form a detected pool now; only
+/// acquiring a model anew needs one.
 pub fn choose_deployment(
     catalog: &BTreeMap<DeploymentId, Acquirable>,
     residents: &BTreeMap<DeploymentId, Resident>,
-    stalled: &BTreeSet<DeploymentId>,
     model: &str,
     verb: Option<VerbKind>,
     pool: Option<&PoolKey>,
@@ -342,37 +334,10 @@ pub fn choose_deployment(
     eligible
         .into_iter()
         .min_by_key(|candidate| {
-            let answers = answers_now(candidate, residents, stalled);
             let resident = residents.contains_key(&candidate.deployment);
             let pool_free = pool_of(candidate).is_some_and(|pool| !occupied.contains(&pool));
-            (
-                !answers,
-                candidate.standby,
-                !resident,
-                !pool_free,
-                candidate.deployment.clone(),
-            )
+            (!resident, !pool_free, candidate.deployment.clone())
         })
         .map(|candidate| candidate.deployment.clone())
         .ok_or_else(|| format!("no deployment serves '{model}'"))
-}
-
-/// Whether a request for `candidate` would be answered: it is on a detected
-/// pool, where a request starts it, or it is resident and was last seen
-/// healthy (its machines dropping out of detection for a moment takes
-/// nothing away). A pinned deployment whose failure since the pin stands
-/// (`stalled`) is never restarted, so it answers nothing whatever the pool
-/// says.
-fn answers_now(
-    candidate: &Acquirable,
-    residents: &BTreeMap<DeploymentId, Resident>,
-    stalled: &BTreeSet<DeploymentId>,
-) -> bool {
-    if stalled.contains(&candidate.deployment) {
-        return false;
-    }
-    candidate.pool.is_some()
-        || residents
-            .get(&candidate.deployment)
-            .is_some_and(|resident| resident.healthy_since.is_some())
 }

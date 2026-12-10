@@ -190,71 +190,13 @@ async fn http_and_stdio_serve_identical_tools_results_and_callbacks() {
             }]}),
         ),
     ];
-    for (metadata, expected_id) in [
-        (None, None),
-        (
-            Some(serde_json::json!({"claudecode/toolUseId": "claude-id"})),
-            Some("claude-id"),
-        ),
-        (
-            Some(serde_json::json!({"callId": "codex-id"})),
-            Some("codex-id"),
-        ),
-        (
-            Some(serde_json::json!({"claudecode/toolUseId": 7, "callId": false})),
-            None,
-        ),
-        (
-            Some(serde_json::json!({"claudecode/toolUseId": null, "callId": "fallback-id"})),
-            Some("fallback-id"),
-        ),
-        // A blank id is absent: it would key every such call to one row.
-        (
-            Some(serde_json::json!({"claudecode/toolUseId": "", "callId": " \t"})),
-            None,
-        ),
-        (
-            Some(serde_json::json!({"claudecode/toolUseId": "  ", "callId": "fallback-id"})),
-            Some("fallback-id"),
-        ),
-    ] {
-        for mut params in calls.clone() {
-            if let Some(metadata) = &metadata {
-                let mut meta = RequestMetaObject::default();
-                for (key, value) in metadata.as_object().unwrap() {
-                    meta.insert(key.clone(), value.clone());
-                }
-                meta.insert("threadId".into(), serde_json::json!("forged-thread"));
-                meta.insert("runId".into(), serde_json::json!("forged-run"));
-                params.meta = Some(meta);
-            }
-            let name = params.name.clone();
-            let over_stdio = stdio.call_tool(params.clone()).await.unwrap();
-            let over_http = http.call_tool(params).await.unwrap();
-            assert_eq!(as_json(&over_stdio), as_json(&over_http), "{name}");
-            let text = as_json(&over_http).to_string();
-            assert!(text.contains("<system-reminder>"), "{name}: {text}");
-            for (sink, expected_thread) in [
-                (&stdio_sink, metadata.as_ref().map(|_| "forged-thread")),
-                (&http_sink, None),
-            ] {
-                let request = sink.requests().pop().unwrap();
-                assert_eq!(request.tool_use_id.as_deref(), expected_id);
-                assert_eq!(request.run_id.as_deref(), Some(RUN));
-                assert_eq!(request.thread_id.as_deref(), expected_thread);
-            }
-        }
-        let mut resource = rmcp::model::ReadResourceRequestParams::new("cairn://p/cairn/1");
-        if let Some(metadata) = &metadata {
-            resource.meta = Some(serde_json::from_value(metadata.clone()).unwrap());
-        }
-        stdio.read_resource(resource.clone()).await.unwrap();
-        http.read_resource(resource).await.unwrap();
-        for sink in [&stdio_sink, &http_sink] {
-            let request = sink.requests().pop().unwrap();
-            assert_eq!(request.tool_use_id.as_deref(), expected_id);
-            assert_eq!(request.run_id.as_deref(), Some(RUN));
-        }
+    for params in calls {
+        let name = params.name.clone();
+        let over_stdio = stdio.call_tool(params.clone()).await.unwrap();
+        let over_http = http.call_tool(params).await.unwrap();
+        assert_eq!(as_json(&over_stdio), as_json(&over_http), "{name}");
+        let text = as_json(&over_http).to_string();
+        assert!(text.contains("<system-reminder>"), "{name}: {text}");
     }
     // The image-bearing verbs lift the envelope's image into its own block.
     let read = http
@@ -262,7 +204,6 @@ async fn http_and_stdio_serve_identical_tools_results_and_callbacks() {
         .await
         .unwrap();
     assert!(read.content.iter().any(|block| block.as_image().is_some()));
-    assert_eq!(http_sink.requests().last().unwrap().tool_use_id, None);
 
     // And the host saw the same callbacks, attributed to the same run.
     let strip = |sink: &RecordingSink| {

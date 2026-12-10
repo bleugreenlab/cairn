@@ -51,10 +51,29 @@ use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 pub use cairn_domain::Wake;
 
-pub use cairn_db::push_keys::{
-    direct_message_id_from_key, direct_push_key, input_message_id_from_key,
-    operator_message_id_from_key, DirectTrigger,
-};
+const OPERATOR_MESSAGE_KEY_MARKER: &str = ":operator_message:";
+
+pub fn direct_push_key(message_id: &str, operator_message_id: Option<&str>) -> String {
+    match operator_message_id {
+        Some(trigger_id) => format!("direct:{message_id}{OPERATOR_MESSAGE_KEY_MARKER}{trigger_id}"),
+        None => format!("direct:{message_id}"),
+    }
+}
+
+pub fn direct_message_id_from_key(key: &str) -> Option<&str> {
+    key.strip_prefix("direct:").map(|value| {
+        value
+            .split_once(OPERATOR_MESSAGE_KEY_MARKER)
+            .map_or(value, |(id, _)| id)
+    })
+}
+
+pub fn operator_message_id_from_key(key: &str) -> Option<&str> {
+    key.strip_prefix("direct:")?
+        .split_once(OPERATOR_MESSAGE_KEY_MARKER)
+        .map(|(_, trigger_id)| trigger_id)
+        .filter(|trigger_id| !trigger_id.is_empty())
+}
 
 /// Build the durable wake-card payload from the owning database. Question and
 /// permission push keys carry their canonical ask URI, which remains precise
@@ -313,61 +332,7 @@ pub fn push_from_row_offset(row: &cairn_db::turso::Row, base: usize) -> DbResult
 /// `<system-reminder>` block at the transport edge. Until creators carry inline
 /// content (slices B–D) the line references the push's `content_ref` and wake
 /// level; that is enough for the agent to follow the ref to the live referent.
-/// Immutable placement text travels with the push, so a receipt cannot
-/// acknowledge a newer summary rendered from mutable queue state.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct QueuePlacementSummary {
-    pub job_id: String,
-    pub generation: i64,
-    /// Non-placement notes; placement facts carry their own identities.
-    pub text: String,
-    #[serde(default)]
-    pub placements: std::collections::BTreeMap<String, QueuePlacement>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct QueuePlacement {
-    pub reference: String,
-    pub position: usize,
-}
-
-impl QueuePlacementSummary {
-    pub fn render_text(&self) -> String {
-        self.placements
-            .values()
-            .map(|entry| format!("{}: queued {}", entry.reference, entry.position))
-            .chain((!self.text.is_empty()).then(|| self.text.clone()))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-}
-
-pub const QUEUE_PLACEMENT_PREFIX: &str = "queue-placement:";
-
-pub fn queue_placement_summary(push: &Push) -> Option<QueuePlacementSummary> {
-    push.key.starts_with(QUEUE_PLACEMENT_PREFIX).then_some(())?;
-    serde_json::from_str(&push.content_ref).ok()
-}
-
-/// Seed projection without carrying-event acknowledgement. The shared live
-/// drain can retire stale facts, but composing a seed never consumes live ones.
-pub async fn pending_queue_placement_text(db: &LocalDb, recipient: &str) -> DbResult<String> {
-    let pushes = list_pending_live(db, recipient).await?;
-    Ok(pushes
-        .iter()
-        .filter_map(queue_placement_summary)
-        .map(|summary| summary.render_text())
-        .collect::<Vec<_>>()
-        .join("\n"))
-}
-
 pub fn render_push(push: &Push) -> String {
-    if let Some(summary) = queue_placement_summary(push) {
-        return format!(
-            "Queue placement update (passive): {}",
-            summary.render_text()
-        );
-    }
     format!(
         "Attention update ({}): {}",
         push.wake.as_str(),
@@ -380,8 +345,7 @@ pub fn render_push(push: &Push) -> String {
 /// `{kind, headline, uri}` items, the same shape the legacy attention briefing
 /// emits, so a delivered wake renders through the one wake-card path instead of a
 /// raw text line. Rousing (`wake`/`interrupt`) pushes are `active`; passive
-/// ride-along pushes are `catchup`. Agent-only placements are omitted.
-/// `uri` is an address-valued `content_ref`, which the
+/// ride-along pushes are `catchup`. `uri` is the push's `content_ref`, which the
 /// card's resource link opens for the full resolved content. The agent's prompt
 /// still receives the resolved markdown separately ([`render_pushes_resolved`] in
 /// `attention_delivery`); this is the UI record.
@@ -409,36 +373,6 @@ pub fn push_kind_headline(prefix: &str) -> (&str, &str) {
     }
 }
 
-fn push_has_briefing_item(push: &Push) -> bool {
-    if push.key.starts_with(QUEUE_PLACEMENT_PREFIX) {
-        return false;
-    }
-    let reference = &push.content_ref;
-    if reference.starts_with("cairn://") {
-        return parse_uri(reference).is_some();
-    }
-    url::Url::parse(reference)
-        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
-}
-
-/// Keep the carrying receipt durable even when no operator-facing item remains.
-pub fn push_event_type(content: &str) -> &'static str {
-    let visible = serde_json::from_str::<serde_json::Value>(content)
-        .ok()
-        .is_some_and(|value| {
-            ["active", "catchup"].iter().any(|key| {
-                value[*key]
-                    .as_array()
-                    .is_some_and(|items| !items.is_empty())
-            })
-        });
-    if visible {
-        "attention:briefing"
-    } else {
-        "attention:delivery"
-    }
-}
-
 pub fn pushes_to_briefing_json(pushes: &[Push]) -> String {
     pushes_to_briefing_json_with_resolutions(pushes, &std::collections::HashMap::new())
 }
@@ -452,10 +386,7 @@ pub fn pushes_to_briefing_json_with_resolutions(
 ) -> String {
     let mut active = Vec::new();
     let mut catchup = Vec::new();
-    for (ordinal, push) in pushes.iter().enumerate() {
-        if !push_has_briefing_item(push) {
-            continue;
-        }
+    for push in pushes {
         let prefix = push
             .key
             .split_once(':')
@@ -466,7 +397,6 @@ pub fn pushes_to_briefing_json_with_resolutions(
             "kind": kind,
             "headline": headline,
             "uri": push.content_ref,
-            "ordinal": ordinal,
         });
         let ask_ref = push.key.split_once(':').map(|(_, value)| value);
         if let Some(resolution) = ask_ref.and_then(|reference| resolutions.get(reference)) {
@@ -750,12 +680,8 @@ pub(crate) async fn review_issue_eligible_conn(
     // resolution retires our earlier push, or we see its terminal status.
     Ok(conn
         .execute(
-            concat!(
-                "UPDATE issues SET status = status
-          WHERE id = ?1 AND status NOT IN (",
-                cairn_db::resolved_issue_statuses_sql!(),
-                ")"
-            ),
+            "UPDATE issues SET status = status
+          WHERE id = ?1 AND status NOT IN ('merged', 'closed')",
             (issue_id,),
         )
         .await?)
@@ -902,25 +828,6 @@ const PENDING_DRAIN_ORDER: &str = "ORDER BY CASE
                          ELSE 2 END,
                        p.created_at ASC, p.id ASC";
 
-/// A recipient's (`?1`) active pending pushes, in [`PENDING_DRAIN_ORDER`],
-/// and only those at boundary `?2` when `at_boundary`.
-///
-/// `delivered_event_id IS NULL AND retired_at IS NULL` is spelled term for
-/// term as `idx_attention_pushes_supersede`, the partial index over active
-/// pending rows, spells its predicate (migration 0196): Turso substitutes a partial index only when the query's
-/// terms imply it, and without one the drain walks every push the recipient
-/// ever received.
-fn pending_drain_sql(at_boundary: bool) -> String {
-    let boundary = if at_boundary { "AND p.boundary=?2" } else { "" };
-    format!(
-        "SELECT p.id, p.recipient, p.content_ref, p.wake, p.boundary, p.key, p.created_at, p.delivered_event_id, p.generation
-           FROM attention_pushes p
-          WHERE p.recipient=?1 AND p.delivered_event_id IS NULL AND p.retired_at IS NULL
-            {boundary}
-          {PENDING_DRAIN_ORDER}"
-    )
-}
-
 /// All undelivered pushes for a recipient, in [`PENDING_DRAIN_ORDER`]. The
 /// general drain primitive; wake/boundary filtering for specific drain sites is
 /// a caller concern (see [`pending_at_boundary`] for the per-boundary view).
@@ -930,7 +837,15 @@ pub async fn list_pending(db: &LocalDb, recipient: &str) -> DbResult<Vec<Push>> 
         let recipient = recipient.clone();
         Box::pin(async move {
             let mut rows = conn
-                .query(pending_drain_sql(false), params![recipient.as_str()])
+                .query(
+                    format!(
+                        "SELECT p.id, p.recipient, p.content_ref, p.wake, p.boundary, p.key, p.created_at, p.delivered_event_id, p.generation
+                     FROM attention_pushes p
+                     WHERE p.recipient=?1 AND p.delivered_event_id IS NULL AND p.retired_at IS NULL
+                     {PENDING_DRAIN_ORDER}"
+                    ),
+                    params![recipient.as_str()],
+                )
                 .await?;
             let mut out = Vec::new();
             while let Some(row) = rows.next().await? {
@@ -957,7 +872,13 @@ pub async fn pending_at_boundary(
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    pending_drain_sql(true),
+                    format!(
+                        "SELECT p.id, p.recipient, p.content_ref, p.wake, p.boundary, p.key, p.created_at, p.delivered_event_id, p.generation
+                     FROM attention_pushes p
+                     WHERE p.recipient=?1 AND p.delivered_event_id IS NULL AND p.retired_at IS NULL
+                       AND p.boundary=?2
+                     {PENDING_DRAIN_ORDER}"
+                    ),
                     params![recipient.as_str(), boundary.as_str()],
                 )
                 .await?;
@@ -979,108 +900,10 @@ pub async fn list_pending_live(db: &LocalDb, recipient: &str) -> DbResult<Vec<Pu
     retain_live(db, list_pending(db, recipient).await?).await
 }
 
-/// Placement facts are checked again at composition, not just publication.
-/// Persist the reduced immutable payload before returning its receipt: delivery
-/// must acknowledge exactly the subset the agent was shown.
-async fn retain_waiting_placements(db: &LocalDb, pushes: Vec<Push>) -> DbResult<Vec<Push>> {
-    let ids: Vec<String> = pushes
-        .iter()
-        .filter_map(queue_placement_summary)
-        .flat_map(|summary| summary.placements.into_keys())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    if ids.is_empty()
-        && !pushes
-            .iter()
-            .filter_map(queue_placement_summary)
-            .any(|summary| summary.render_text().is_empty())
-    {
-        return Ok(pushes);
-    }
-    let waiting = db
-        .read(move |conn| {
-            let ids = ids.clone();
-            Box::pin(async move {
-                let mut waiting = HashSet::new();
-                for chunk in ids.chunks(cairn_db::sql::IN_LIST_CHUNK) {
-                    let sql = format!(
-                        concat!(
-                            "SELECT e.id FROM executions e WHERE e.id IN ({}) ",
-                            "AND e.queue_state='queued' AND ",
-                            cairn_db::runnable_execution_status_sql!(),
-                            " AND ",
-                            cairn_db::live_execution_sql!()
-                        ),
-                        placeholders(chunk.len())
-                    );
-                    let mut rows = conn
-                        .query(
-                            &sql,
-                            chunk.iter().cloned().map(Value::Text).collect::<Vec<_>>(),
-                        )
-                        .await?;
-                    while let Some(row) = rows.next().await? {
-                        waiting.insert(row.text(0)?);
-                    }
-                }
-                Ok(waiting)
-            })
-        })
-        .await?;
-    let mut out = Vec::new();
-    for mut push in pushes {
-        let Some(mut summary) = queue_placement_summary(&push) else {
-            out.push(push);
-            continue;
-        };
-        let previous = summary.placements.len();
-        summary.placements.retain(|id, _| waiting.contains(id));
-        let empty = summary.render_text().is_empty();
-        if previous == summary.placements.len() && !empty {
-            out.push(push);
-            continue;
-        }
-        let content =
-            serde_json::to_string(&summary).map_err(|error| DbError::Row(error.to_string()))?;
-        let id = push.id.clone();
-        let generation = push.generation;
-        let updated = db
-            .write(move |conn| {
-                let id = id.clone();
-                let content = content.clone();
-                Box::pin(async move {
-                    conn.execute(
-                        "UPDATE attention_pushes SET content_ref=?1, generation=generation+1,
-                     retired_at=CASE WHEN ?2 THEN ?3 ELSE NULL END,
-                     retirement_reason=CASE WHEN ?2 THEN 'queue_placement_settled' ELSE NULL END
-                     WHERE id=?4 AND generation=?5
-                       AND delivered_event_id IS NULL AND retired_at IS NULL",
-                        params![content, empty, now_ts(), id, generation],
-                    )
-                    .await
-                    .map_err(DbError::from)
-                })
-            })
-            .await?;
-        // Supersession or delivery won the race. Its current payload will be
-        // classified by the next drain rather than rendered under this receipt.
-        if updated > 0 && !empty {
-            push.content_ref =
-                serde_json::to_string(&summary).map_err(|error| DbError::Row(error.to_string()))?;
-            push.generation += 1;
-            out.push(push);
-        }
-    }
-    Ok(out)
-}
-
 /// Drop the pushes whose referent already resolved, preserving input order, and
 /// retire the ones proved terminal. One batched [`resolve_verdicts`] for the
 /// whole set (see its note on why a drain must not resolve row-at-a-time).
 async fn retain_live(db: &LocalDb, pushes: Vec<Push>) -> DbResult<Vec<Push>> {
-    // This drain is nested in small-stack launch and tool-return paths.
-    let pushes = Box::pin(retain_waiting_placements(db, pushes)).await?;
     let verdicts = resolve_verdicts(db, &pushes).await?;
     // Write down what this drain just proved. Retiring here is what makes the
     // queue converge: the same resolution that filters a push out of THIS drain
@@ -1198,7 +1021,7 @@ pub async fn retire_resolved(
 /// resolved issue is deliberately `Suspended`, because reopening restores it.
 ///
 /// The reason is `review_resolved`. Naming the resolution itself would widen
-/// 0196's CHECK, which needs a rebuild of `attention_pushes`; the issue
+/// 0196's CHECK, which needs a rebuild of a table both lineages carry; the issue
 /// row already records which resolution it was.
 pub async fn retire_reviews_of_resolved_issue_conn(
     conn: &cairn_db::storage::TrackedConnection,
@@ -1406,14 +1229,6 @@ pub async fn revert_delivery(db: &LocalDb, carrying_event_id: &str) -> DbResult<
                 cairn_db::storage::skyline_watermarks::snapshot_event(conn, &event_id).await?;
             let _ =
                 cairn_db::stored_status::threads::thread_event_deleting(conn, &event_id).await?;
-            // This admission path proves the carrying prompt was never sent.
-            // Return its tentative identity with its receipt, so retrying the
-            // same immutable source can acquire a new carrying event.
-            conn.execute(
-                "DELETE FROM operator_deliveries WHERE event_id = ?1 AND current_revision = 0",
-                params![event_id.as_str()],
-            )
-            .await?;
             let removed = conn
                 .execute("DELETE FROM events WHERE id=?1", params![event_id.as_str()])
                 .await?;
@@ -1476,7 +1291,7 @@ pub async fn revert_turn_deliveries_conn(
     let restored = return_to_pending_conn(
         conn,
         "delivered_event_id IN (
-           SELECT id FROM events WHERE turn_id = ?1 AND event_type IN ('attention:briefing', 'attention:delivery')
+           SELECT id FROM events WHERE turn_id = ?1 AND event_type = 'attention:briefing'
          )",
         turn_id,
     )
@@ -1485,7 +1300,7 @@ pub async fn revert_turn_deliveries_conn(
     {
         let mut rows = conn
             .query(
-                "SELECT id FROM events WHERE turn_id = ?1 AND event_type IN ('attention:briefing', 'attention:delivery')",
+                "SELECT id FROM events WHERE turn_id = ?1 AND event_type = 'attention:briefing'",
                 params![turn_id],
             )
             .await?;
@@ -1495,11 +1310,6 @@ pub async fn revert_turn_deliveries_conn(
         }
         drop(rows);
         for id in ids {
-            conn.execute(
-                "DELETE FROM operator_deliveries WHERE event_id = ?1 AND current_revision = 0",
-                params![id.as_str()],
-            )
-            .await?;
             let _ = cairn_db::stored_status::threads::thread_event_deleting(conn, &id).await?;
             if let Some(snapshot) =
                 cairn_db::storage::skyline_watermarks::snapshot_event(conn, &id).await?
@@ -1509,7 +1319,7 @@ pub async fn revert_turn_deliveries_conn(
         }
     }
     conn.execute(
-        "DELETE FROM events WHERE turn_id = ?1 AND event_type IN ('attention:briefing', 'attention:delivery')",
+        "DELETE FROM events WHERE turn_id = ?1 AND event_type = 'attention:briefing'",
         params![turn_id],
     )
     .await?;
@@ -1867,7 +1677,7 @@ pub async fn advance_read_cursors_conn(
 /// prefixes (`catchup`/`direct`/unknown) are always live.
 ///
 /// Resolution is coarse and issue-scoped. `review:` is live while an open
-/// unmerged `merge_requests` row OR an unconfirmed output head
+/// unmerged `merge_requests` row OR an unconfirmed create-pr/plan artifact
 /// exists for the issue (mirroring the creation predicate in
 /// `lifecycle::create_review_push_on_turn_end` — a plan-review push has no PR
 /// row, so a PR-only check would wrongly drop it). `question:` / `permission:`
@@ -2002,20 +1812,11 @@ fn review_merge_requests_sql(issues: usize) -> String {
 /// the only path left is the intended one, `jobs(issue_id)` into
 /// `artifacts(job_id)`. The arms then fall out of one pass over these rows,
 /// which is also why they can no longer drift apart: they read the same facts.
-/// The version-chain probe seeks by output and job, so superseded unconfirmed
-/// rows cannot keep a confirmed head live.
 fn review_artifact_facts_sql(issues: usize) -> String {
     format!(
-        "SELECT j.issue_id, a.artifact_type, a.confirmed, a.created_at, a.job_id,
-                j.parent_job_id
+        "SELECT j.issue_id, a.artifact_type, a.confirmed, a.created_at, a.job_id
            FROM jobs j JOIN artifacts a ON a.job_id = j.id
-          WHERE j.issue_id IN ({})
-            AND NOT EXISTS (
-                SELECT 1 FROM artifacts newer INDEXED BY idx_artifacts_output_job_version
-                 WHERE newer.job_id = a.job_id
-                   AND newer.output_name IS a.output_name
-                   AND newer.version > a.version
-            )",
+          WHERE j.issue_id IN ({})",
         placeholders(issues)
     )
 }
@@ -2026,7 +1827,6 @@ fn review_artifact_facts_sql(issues: usize) -> String {
 /// enum and that vocabulary are one thing in two places.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetirementReason {
-    QueuePlacementSettled,
     ReviewResolved,
     QuestionResolved,
     PermissionResolved,
@@ -2035,7 +1835,6 @@ pub enum RetirementReason {
 impl RetirementReason {
     pub fn as_str(self) -> &'static str {
         match self {
-            RetirementReason::QueuePlacementSettled => "queue_placement_settled",
             RetirementReason::ReviewResolved => "review_resolved",
             RetirementReason::QuestionResolved => "question_resolved",
             RetirementReason::PermissionResolved => "permission_resolved",
@@ -2055,7 +1854,7 @@ impl RetirementReason {
 ///   becomes deliverable again.
 /// - [`Verdict::Suspended`] means not deliverable *now*, with no proof of
 ///   terminality: an unanswered question on a closed issue, a review push whose
-///   issue carries no merge request or output artifact at all, a resolution notice
+///   issue carries no merge request or plan artifact at all, a resolution notice
 ///   whose issue was reopened. Reopening the issue restores deliverability, so
 ///   retiring would destroy a live obligation.
 ///
@@ -2425,13 +2224,10 @@ async fn resolve_subjects(
                 let issue_id = row.text(2)?;
                 let status = row.opt_text(3)?;
                 // Mirrors `crate::models::IssueStatus::is_terminal`.
-                if matches!(
-                    status.as_deref(),
-                    Some("merged" | "closed" | "done" | "failed")
-                ) {
+                if matches!(status.as_deref(), Some("merged" | "closed" | "failed")) {
                     terminal.insert(issue_id.clone());
                 }
-                if matches!(status.as_deref(), Some("merged" | "closed" | "done")) {
+                if matches!(status.as_deref(), Some("merged" | "closed")) {
                     resolved.insert(issue_id.clone());
                 }
                 issue_id_of.insert((project_key, number), issue_id);
@@ -2462,8 +2258,8 @@ async fn resolve_subjects(
             // `merge_requests.job_id` is unique (`idx_mr_job`), so a job either
             // opened exactly one PR or none.
             let mut jobs_with_mr: HashSet<String> = HashSet::new();
-            let mut unconfirmed_output = HashSet::new();
-            let mut any_output = HashSet::new();
+            let mut unconfirmed_plan = HashSet::new();
+            let mut any_plan = HashSet::new();
             let mut create_pr = HashSet::new();
             let mut create_pr_awaiting_mr = HashSet::new();
             if !review_ids.is_empty() {
@@ -2499,6 +2295,18 @@ async fn resolve_subjects(
                 while let Some(row) = rows.next().await? {
                     let issue_id = row.text(0)?;
                     match row.text(1)?.as_str() {
+                        "plan" => {
+                            // Terminality needs positive evidence, so "has a
+                            // plan artifact" is tracked separately from "has an
+                            // UNCONFIRMED one". Without the distinction an issue
+                            // that never had a plan is indistinguishable from
+                            // one whose plan review completed, and only the
+                            // second may retire.
+                            if row.opt_i64(2)? == Some(0) {
+                                unconfirmed_plan.insert(issue_id.clone());
+                            }
+                            any_plan.insert(issue_id);
+                        }
                         "create-pr" => {
                             // Which review GENERATION the evidence belongs to.
                             //
@@ -2534,19 +2342,9 @@ async fn resolve_subjects(
                             }
                             create_pr.insert(issue_id);
                         }
-                        _ if row.opt_text(5)?.is_none() => {
-                            // Only top-level output heads await confirmation.
-                            // Old delegated returns may be stored unconfirmed.
-                            // Only chain heads reach this pass. Confirmation of
-                            // a head must not leave an older unconfirmed version
-                            // holding the review open.
-                            if row.opt_i64(2)? == Some(0) {
-                                unconfirmed_output.insert(issue_id.clone());
-                            }
-                            // Positive evidence distinguishes a completed review
-                            // from an issue that has not published anything yet.
-                            any_output.insert(issue_id);
-                        }
+                        // Every other artifact type rides along in the same
+                        // index-driven read and decides nothing. Naming the two
+                        // that do in SQL is precisely what cost the index.
                         _ => {}
                     }
                 }
@@ -2625,7 +2423,7 @@ async fn resolve_subjects(
                     }
                     Referent::Review => {
                         if open_mr.contains(issue_id)
-                            || unconfirmed_output.contains(issue_id)
+                            || unconfirmed_plan.contains(issue_id)
                             || (create_pr.contains(issue_id) && !any_mr.contains(issue_id))
                         {
                             Verdict::Live
@@ -2636,15 +2434,15 @@ async fn resolve_subjects(
                             // generation, not this push, so it proves nothing
                             // here. Not deliverable yet, not terminal either.
                             Verdict::Suspended
-                        } else if any_mr.contains(issue_id) || any_output.contains(issue_id) {
+                        } else if any_mr.contains(issue_id) || any_plan.contains(issue_id) {
                             // A merge request exists and is not open (merged or
-                            // closed), or an output exists with nothing left
+                            // closed), or a plan exists with nothing left
                             // unconfirmed, and no newer create-pr artifact is
                             // waiting on a PR row. The review this push names
                             // has been had.
                             Verdict::Terminal(RetirementReason::ReviewResolved)
                         } else {
-                            // No merge request, no output: nothing durable to
+                            // No merge request, no plan: nothing durable to
                             // review yet. The create-pr pre-open window lands
                             // here once its PR row appears, and a push for an
                             // issue that never produced either stays pending
@@ -2792,202 +2590,13 @@ mod tests {
 
     #[test]
     fn operator_direct_key_preserves_delivery_and_reactivation_ids() {
-        let key = direct_push_key(
-            "delivery-message",
-            Some(DirectTrigger::Operator("operator-message")),
-        );
+        let key = direct_push_key("delivery-message", Some("operator-message"));
         assert_eq!(direct_message_id_from_key(&key), Some("delivery-message"));
         assert_eq!(operator_message_id_from_key(&key), Some("operator-message"));
         assert_eq!(
             operator_message_id_from_key(&direct_push_key("peer-message", None)),
             None
         );
-    }
-
-    #[test]
-    fn briefing_placements_stay_in_agent_text_without_operator_items() {
-        let summary = QueuePlacementSummary {
-            job_id: "owner".into(),
-            generation: 1,
-            text: String::new(),
-            placements: std::collections::BTreeMap::from([(
-                "execution".into(),
-                QueuePlacement {
-                    reference: "proj/2".into(),
-                    position: 4,
-                },
-            )]),
-        };
-        let placement = sample_push(
-            "queue-placement:owner",
-            &serde_json::to_string(&summary).unwrap(),
-        );
-        let direct = sample_push("direct:message", ISSUE_URI);
-        let pushes = [placement.clone(), direct];
-        let resolved = render_pushes(&pushes).unwrap();
-        assert!(resolved.contains("proj/2: queued 4"));
-        let payload = push_event_content_json(&pushes, &resolved);
-        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(value["active"].as_array().unwrap().len(), 1);
-        assert_eq!(value["active"][0]["kind"], "message");
-        assert!(value["catchup"].as_array().unwrap().is_empty());
-        assert_eq!(push_event_type(&payload), "attention:briefing");
-
-        let payload = push_event_content_json(&[placement], &resolved);
-        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert!(value["active"].as_array().unwrap().is_empty());
-        assert!(value["catchup"].as_array().unwrap().is_empty());
-        assert_eq!(push_event_type(&payload), "attention:delivery");
-        assert!(value["resolved"]
-            .as_str()
-            .unwrap()
-            .contains("proj/2: queued 4"));
-    }
-
-    #[test]
-    fn briefing_every_minted_push_kind_requires_an_address() {
-        let kinds = [
-            "review",
-            "question",
-            "permission",
-            "catchup",
-            "direct",
-            "schedule",
-            "automation",
-            "condition",
-            "gate",
-            "tenet-verdict",
-            "tenet-contradiction",
-            "resolved",
-            "tasks",
-            "turn-checks",
-            CHILD_STALL_PUSH_PREFIX,
-            CHILD_UNRESUMED_PUSH_PREFIX,
-            CHILD_UNOWNED_PUSH_PREFIX,
-            CHILD_UNHANDED_PUSH_PREFIX,
-            "child-safety",
-            "queue",
-            "queue-placement",
-            "post",
-            "post-comment",
-            "post-mention",
-            "build-change",
-            "child-refused",
-            "handoff-checks",
-            "turn-checks-infrastructure",
-            "measure",
-            "camp-passive",
-            "origin-divergence",
-            "origin-fast-forward",
-            "explicit-replay-closed",
-            "catch-up-review",
-            "catch-up-refused",
-            "service-failed",
-            "service-schedule",
-            "rebuild-wake",
-            "future-kind",
-        ];
-        for kind in kinds {
-            for reference in [
-                ISSUE_URI,
-                "https://example.com/path?q=1",
-                "http://localhost:8080/",
-                r#"{"job_id":"owner","text":"queued 4"}"#,
-                "plain text",
-                "cairn://",
-                "cairn://not-a-resource",
-                "file:///tmp/receipt",
-                "javascript:alert(1)",
-                "https://",
-            ] {
-                for wake in [Wake::Passive, Wake::Wake, Wake::Interrupt] {
-                    let mut push = sample_push(&format!("{kind}:source"), reference);
-                    push.wake = wake;
-                    let value: serde_json::Value =
-                        serde_json::from_str(&pushes_to_briefing_json(&[push])).unwrap();
-                    let items: Vec<_> = ["active", "catchup"]
-                        .iter()
-                        .flat_map(|key| value[*key].as_array().unwrap())
-                        .collect();
-                    let valid = reference == ISSUE_URI
-                        || reference.starts_with("https://example.com/")
-                        || reference.starts_with("http://localhost:");
-                    assert_eq!(
-                        items.len(),
-                        usize::from(valid && kind != "queue-placement"),
-                        "{kind}: {reference}"
-                    );
-                    for item in items {
-                        let uri = item["uri"].as_str().unwrap();
-                        assert!(
-                            parse_uri(uri).is_some()
-                                || url::Url::parse(uri).is_ok_and(|url| matches!(
-                                    url.scheme(),
-                                    "http" | "https"
-                                ) && url
-                                    .host_str()
-                                    .is_some())
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn briefing_internal_delivery_keeps_receipt_and_returns_unsent_launch() {
-        let db = migrated_db().await;
-        seed(&db).await;
-        db.execute_script(
-            "INSERT INTO sessions(id,job_id,backend,status,created_at,updated_at)
-             VALUES('sess2','child-job','claude','open',1,1);
-             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
-             VALUES('hidden-turn','sess2','run-1','child-job',1,'pending','follow_up',1,1);",
-        ).await.unwrap();
-        let (id, _) = push(
-            &db,
-            "watcher",
-            "cairn://p/proj/2",
-            Wake::Passive,
-            Boundary::Event,
-            "queue-placement:owner",
-        )
-        .await
-        .unwrap();
-        let content = push_event_content_json(
-            &[sample_push("queue-placement:owner", ISSUE_URI)],
-            "proj/2: queued 4",
-        );
-        assert_eq!(push_event_type(&content), "attention:delivery");
-        db.execute(
-            "INSERT INTO events(id,run_id,turn_id,sequence,timestamp,event_type,data,created_at)
-             VALUES('hidden-carry','run-1','hidden-turn',1,1,?1,?2,1)",
-            params![push_event_type(&content), content],
-        )
-        .await
-        .unwrap();
-        let receipt = PushReceipt {
-            id: id.clone(),
-            generation: 1,
-        };
-        db.write(move |conn| {
-            let receipt = receipt.clone();
-            Box::pin(async move {
-                stamp_delivered_conn(conn, &[receipt], "hidden-carry").await?;
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-        assert!(list_pending(&db, "watcher").await.unwrap().is_empty());
-        db.write(|conn| {
-            Box::pin(async move {
-                revert_turn_deliveries_conn(conn, "hidden-turn", TurnDelivery::NeverSent).await
-            })
-        })
-        .await
-        .unwrap();
-        assert_eq!(list_pending(&db, "watcher").await.unwrap()[0].id, id);
     }
 
     #[test]
@@ -3008,19 +2617,10 @@ mod tests {
             "cairn://p/proj/2/1/planner/questions/q-1".to_string(),
             receipt,
         )]);
-        let mut passive = push.clone();
-        passive.wake = Wake::Passive;
-        passive.key = "catchup:other".into();
-        let pushes = [passive, push];
         let briefing: serde_json::Value = serde_json::from_str(
-            &pushes_to_briefing_json_with_resolutions(&pushes, &resolutions),
+            &pushes_to_briefing_json_with_resolutions(&[push], &resolutions),
         )
         .unwrap();
-        assert_eq!(briefing["catchup"][0]["ordinal"], 0);
-        assert_eq!(briefing["active"][0]["ordinal"], 1);
-        let plain: serde_json::Value =
-            serde_json::from_str(&push_event_content_json(&pushes, "resolved")).unwrap();
-        assert_eq!(plain["active"][0]["ordinal"], 1);
         let resolution = &briefing["active"][0]["resolution"];
         assert_eq!(resolution["provider"], "telegram");
         assert_eq!(resolution["conversation"], "telegram:chat-42");
@@ -3058,125 +2658,6 @@ mod tests {
         )
         .await
         .unwrap();
-    }
-
-    #[tokio::test]
-    async fn placements_resolved_before_composition_are_retired_without_delivery() {
-        let db = migrated_db().await;
-        seed(&db).await;
-        db.execute(
-            "UPDATE executions SET queue_state='queued' WHERE id='exec-1'",
-            (),
-        )
-        .await
-        .unwrap();
-        let summary = QueuePlacementSummary {
-            job_id: "rescore:owner".into(),
-            generation: 1,
-            text: String::new(),
-            placements: [(
-                "exec-1".into(),
-                QueuePlacement {
-                    reference: "proj/2".into(),
-                    position: 6,
-                },
-            )]
-            .into(),
-        };
-        let content = serde_json::to_string(&summary).unwrap();
-        push(
-            &db,
-            "watcher",
-            &content,
-            Wake::Passive,
-            Boundary::Event,
-            "queue-placement:owner",
-        )
-        .await
-        .unwrap();
-        let pending = list_pending_live(&db, "watcher").await.unwrap();
-        assert_eq!(
-            queue_placement_summary(&pending[0]).unwrap().render_text(),
-            "proj/2: queued 6"
-        );
-        // Preserve unrelated notes while removing a placement that started
-        // between publication and the busy-agent delivery boundary.
-        let mut mixed = summary.clone();
-        mixed.text = "proj/3: endorsed by storage".into();
-        push(
-            &db,
-            "watcher",
-            &serde_json::to_string(&mixed).unwrap(),
-            Wake::Passive,
-            Boundary::Event,
-            "queue-placement:owner",
-        )
-        .await
-        .unwrap();
-        db.execute(
-            "UPDATE executions SET queue_state=NULL WHERE id='exec-1'",
-            (),
-        )
-        .await
-        .unwrap();
-        let partial = pending_deliverable_live(&db, "watcher", Boundary::Event)
-            .await
-            .unwrap();
-        assert_eq!(
-            queue_placement_summary(&partial[0]).unwrap().render_text(),
-            mixed.text
-        );
-        assert!(queue_placement_summary(&partial[0])
-            .unwrap()
-            .placements
-            .is_empty());
-        assert_eq!(
-            pending_queue_placement_text(&db, "watcher").await.unwrap(),
-            mixed.text
-        );
-
-        push(
-            &db,
-            "watcher",
-            &content,
-            Wake::Passive,
-            Boundary::Event,
-            "queue-placement:owner",
-        )
-        .await
-        .unwrap();
-        db.execute(
-            "UPDATE executions SET queue_state='queued' WHERE id='exec-1'",
-            (),
-        )
-        .await
-        .unwrap();
-        db.execute(
-            "UPDATE issues SET status='merged',completed_at=2,merged_at=2 WHERE id='issue-1'",
-            (),
-        )
-        .await
-        .unwrap();
-        assert!(pending_queue_placement_text(&db, "watcher")
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(list_pending_live(&db, "watcher").await.unwrap().is_empty());
-        assert_eq!(db.query_one(
-            "SELECT count(*) FROM attention_pushes WHERE retired_at IS NOT NULL AND retirement_reason='queue_placement_settled' AND delivered_event_id IS NULL",
-            (), |row| row.i64(0),
-        ).await.unwrap(), 1);
-        // A retired placement is not restored by a new session or reopening.
-        db.execute(
-            "UPDATE issues SET status='active',completed_at=NULL,merged_at=NULL WHERE id='issue-1'",
-            (),
-        )
-        .await
-        .unwrap();
-        assert!(pending_queue_placement_text(&db, "watcher")
-            .await
-            .unwrap()
-            .is_empty());
     }
 
     #[tokio::test]
@@ -3607,40 +3088,6 @@ mod tests {
         }
     }
 
-    /// Both drains run on every MCP tool call, so their cost must follow the
-    /// recipient's live backlog, never the push history retirement exists to
-    /// leave behind. That holds only while they seek the partial index over
-    /// active pending rows, `idx_attention_pushes_supersede` (migration 0196),
-    /// which leads with the recipient and contains only those rows.
-    /// The sort is expected: [`PENDING_DRAIN_ORDER`] leads with a steer
-    /// priority no index can supply, so the drain sorts that small set.
-    #[tokio::test]
-    async fn pending_drains_seek_only_the_live_backlog() {
-        let db = migrated_db().await;
-        for (name, sql, binds) in [
-            (
-                "list_pending",
-                pending_drain_sql(false),
-                vec![Value::Text("r".into())],
-            ),
-            (
-                "pending_at_boundary",
-                pending_drain_sql(true),
-                vec![Value::Text("r".into()), Value::Text("event".into())],
-            ),
-        ] {
-            let plan = query_plan(&db, &sql, binds).await;
-            assert!(
-                plan.contains("SEARCH p USING INDEX idx_attention_pushes_supersede (recipient=?"),
-                "{name} must seek a partial index over active pending rows:\n{plan}"
-            );
-            assert!(
-                !plan.lines().any(|step| step.starts_with("SCAN ")),
-                "{name} must never walk attention_pushes:\n{plan}"
-            );
-        }
-    }
-
     async fn subject_resolution_plans_at(db: &LocalDb, batch: usize) {
         let issues = query_plan(
             db,
@@ -3676,11 +3123,6 @@ mod tests {
              it, and intersecting that set per job is the 8.2-second sweep \
              coming back. Nothing in this statement may mention \
              artifact_type:\n{facts}"
-        );
-
-        assert!(
-            facts.contains("SEARCH newer USING COVERING INDEX idx_artifacts_output_job_version"),
-            "the head probe must seek the output\'s version chain:\n{facts}"
         );
 
         let merge_requests = query_plan(db, &review_merge_requests_sql(batch), ids).await;
@@ -4592,50 +4034,6 @@ mod tests {
             .unwrap();
         // Confirmed + no PR -> dead.
         assert!(!lazy_resolve_live(&db, &p).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn lazy_resolve_review_uses_confirmation_of_any_output_head() {
-        let db = migrated_db().await;
-        seed(&db).await;
-        db.execute_script(
-            "INSERT INTO jobs(id,project_id,issue_id,execution_id,parent_job_id,status,created_at,updated_at)
-               VALUES('legacy-task','p','issue-1','exec-1','child-job','complete',1,1);
-             INSERT INTO artifacts(id,job_id,artifact_type,output_name,data,version,confirmed,created_at,updated_at)
-               VALUES('legacy-return','legacy-task','return','return','{}',1,0,1,1);",
-        )
-        .await
-        .unwrap();
-        assert_eq!(review_verdict(&db).await, Verdict::Suspended);
-        for kind in ["report", "custom-review-output"] {
-            let p = sample_push(
-                "review:cairn://p/proj/2",
-                &format!("cairn://p/proj/2/1/planner/{kind}"),
-            );
-            db.execute_script(format!(
-                "INSERT INTO artifacts
-                   (id, job_id, artifact_type, schema_version, data, version, output_name, confirmed, created_at, updated_at)
-                 VALUES('{kind}-1','child-job','{kind}',1,'{{}}',1,'{kind}',0,1,1);"
-            ))
-            .await
-            .unwrap();
-            assert_eq!(review_verdict(&db).await, Verdict::Live);
-            assert!(lazy_resolve_live(&db, &p).await.unwrap());
-
-            // Confirmation affects only the new head, not its older version.
-            db.execute_script(format!(
-                "INSERT INTO artifacts
-                   (id, job_id, artifact_type, schema_version, data, version, output_name, confirmed, created_at, updated_at)
-                 VALUES('{kind}-2','child-job','{kind}',1,'{{}}',2,'{kind}',1,2,2);"
-            ))
-            .await
-            .unwrap();
-            assert_eq!(
-                review_verdict(&db).await,
-                Verdict::Terminal(RetirementReason::ReviewResolved)
-            );
-            assert!(!lazy_resolve_live(&db, &p).await.unwrap());
-        }
     }
 
     #[tokio::test]
