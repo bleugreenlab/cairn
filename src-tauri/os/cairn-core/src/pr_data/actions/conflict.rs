@@ -93,8 +93,9 @@ pub enum SourceConflicts {
     /// No recorded conflict in the source's range, or no store to record one.
     Clean,
     Conflicted(SourceConflictReport),
-    /// The store could not be read without changing it, or a probe failed. Not
-    /// clean: nothing may be inferred from it, least of all mergeability.
+    /// The store could not be read without changing it, a probe failed, or no
+    /// exact pair could be judged; the reason names which. Not clean: nothing
+    /// may be inferred from it, least of all mergeability.
     Unknown(String),
 }
 
@@ -121,9 +122,8 @@ impl SourceConflicts {
 /// The sentence every surface renders for [`SourceConflicts::Unknown`].
 pub fn unknown_conflict_note(reason: &str) -> String {
     format!(
-        "⚠️ Conflict state unknown: the branch store could not be read without changing it \
-         ({reason}). Mergeability is not reported until a later read can see it; a merge checks \
-         the store itself."
+        "⚠️ Conflict state unknown ({reason}). Mergeability is not reported until a later read \
+         can judge it; a merge checks the store itself."
     )
 }
 

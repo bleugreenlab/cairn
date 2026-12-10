@@ -81,6 +81,9 @@ struct PullRequestFacts {
     state: PrState,
     is_draft: bool,
     mergeable: MergeableState,
+    /// Why `mergeable` is UNKNOWN, when Cairn rather than GitHub is the one
+    /// that could not judge it.
+    unknown_reason: Option<String>,
 }
 
 /// Everything landing would judge, read without moving anything.
@@ -216,9 +219,14 @@ fn conflict_findings(pull_request: &PullRequestFacts, landing: &LandingFacts) ->
         MergeableState::Conflicting => findings.push(Finding::Refuses(
             "This branch has conflicts that must be resolved".to_string(),
         )),
-        MergeableState::Unknown => findings.push(Finding::Refuses(
-            "Whether this branch merges cleanly is not known yet".to_string(),
-        )),
+        MergeableState::Unknown => {
+            findings.push(Finding::Refuses(match &pull_request.unknown_reason {
+                Some(reason) => {
+                    format!("Whether this branch merges cleanly is not known yet: {reason}")
+                }
+                None => "Whether this branch merges cleanly is not known yet".to_string(),
+            }))
+        }
     }
     if let Some(diagnostic) = &landing.base_conflict {
         findings.push(Finding::Refuses(format!(
@@ -340,11 +348,12 @@ pub async fn landing_readiness(
         .await
         .map_err(|error| error.to_string())?;
     let merge_context = resolve_merge_mr_context_for_job(&db, job_id).await?;
-    let pr = super::refresh::refresh_pr_for_job(orch, job_id).await?;
+    let snapshot = super::refresh::pr_snapshot_for_job(orch, job_id, None).await?;
     let pull_request = PullRequestFacts {
-        state: pr.state.clone(),
-        is_draft: pr.is_draft,
-        mergeable: pr.mergeable.clone(),
+        state: snapshot.cache.state.clone(),
+        is_draft: snapshot.cache.is_draft,
+        mergeable: snapshot.cache.mergeable.clone(),
+        unknown_reason: snapshot.mergeability_unknown_reason(),
     };
     if pull_request.state != PrState::Open {
         return Ok(assess(&ReadinessInputs {
@@ -458,6 +467,7 @@ mod tests {
                 state: PrState::Open,
                 is_draft: false,
                 mergeable: MergeableState::Mergeable,
+                unknown_reason: None,
             },
             landing: Some(LandingFacts {
                 held: Ok(()),
@@ -504,6 +514,14 @@ mod tests {
             vec!["Whether this branch merges cleanly is not known yet".to_string()]
         );
         assert!(!assess(&open_with(Vec::new())).settling);
+        inputs.pull_request.unknown_reason = Some("provider heads differ: x".into());
+        assert_eq!(
+            assess(&inputs).refusals,
+            vec![
+                "Whether this branch merges cleanly is not known yet: provider heads differ: x"
+                    .to_string()
+            ]
+        );
     }
 
     #[test]
@@ -608,6 +626,7 @@ mod tests {
                 state: PrState::Merged,
                 is_draft: false,
                 mergeable: MergeableState::Unknown,
+                unknown_reason: None,
             },
             landing: None,
         });
