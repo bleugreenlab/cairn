@@ -1485,7 +1485,7 @@ mod tests {
             ExchangeOutcome, LiveConversation, ProviderCheckpoint, ProviderPin, RewindProvider,
             RewindSelection,
         };
-        let pin = ProviderPin::new("0.174.0", 1);
+        let pin = ProviderPin::built(RewindProvider::Codex).expect("Codex has a pin");
         let selection = select_rewind(
             Some(&BoundCheckpoint {
                 delivery_id: "delivery-b".to_string(),

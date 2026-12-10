@@ -13,13 +13,16 @@
 //!   `result.turn.id` of the `turn/start` that delivered the message, on a
 //!   thread whose history mode is `paginated`.
 //!
-//! Both were measured only for a completed, tool-free exchange on one pin, and
-//! keep the provider's conversation id. So a rewind is selected only when a
-//! checkpoint recorded at delivery proves exactly that boundary on exactly
-//! that pin ([`select_rewind`]); every other case is answered with a
-//! [`ColdReason`], and the caller opens a new provider conversation seeded
-//! from the history before the message. Antigravity has no verified rewind
-//! and always goes cold.
+//! Both are measured only for a completed, tool-free exchange, and keep the
+//! provider's conversation id. A pin counts as measured when it is this
+//! build's own pin ([`ProviderPin::built`]): a pin reaches `main` only through
+//! the pinBump precondition, which requires the provider's contract suite,
+//! rewind cases included, to pass on the bumped release. So a rewind is
+//! selected only when a checkpoint recorded at delivery proves exactly that
+//! boundary on exactly that pin ([`select_rewind`]); every other case is
+//! answered with a [`ColdReason`], and the caller opens a new provider
+//! conversation seeded from the history before the message. Antigravity has
+//! no verified rewind and always goes cold.
 //!
 //! A [`NativeRewind`] is built only by [`select_rewind`] and carries no
 //! caller-written flag or request: the provider turns it into its own launch
@@ -53,15 +56,20 @@ impl ProviderPin {
         tool.installed()
             .map(|resolved| Self::new(resolved.version, tool.spec().integration))
     }
-}
 
-/// The pins whose rewind the contract suites measured. Literal rather than
-/// read from the pin files: a bump must not inherit native rewind until the
-/// new release is measured again, so until this list is updated it goes cold.
-const VERIFIED_PINS: [(RewindProvider, &str, u32); 2] = [
-    (RewindProvider::Claude, "2.1.340", 1),
-    (RewindProvider::Codex, "0.174.0", 1),
-];
+    /// The release this build was compiled to run for `provider`, read from
+    /// its embedded pin file: the one pin whose rewind the contract gate
+    /// measured. `None` for a provider without native rewind.
+    pub fn built(provider: RewindProvider) -> Option<Self> {
+        let spec = match provider {
+            RewindProvider::Claude => &crate::managed::claude::CLAUDE,
+            RewindProvider::Codex => &crate::managed::codex::CODEX,
+            RewindProvider::Antigravity | RewindProvider::Other => return None,
+        };
+        let pin = spec.embedded();
+        Some(Self::new(pin.version, pin.integration))
+    }
+}
 
 /// Which provider a conversation runs on, as far as rewind is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,7 +299,8 @@ pub enum ColdReason {
     CheckpointForAnotherDelivery,
     /// The checkpoint was recorded on another provider than the live one.
     ProviderChanged,
-    /// The checkpoint's pin is not one whose rewind was measured.
+    /// The checkpoint's pin is not this build's pin for its provider, the one
+    /// whose rewind the contract gate measured.
     PinNotVerified,
     /// The next launch would run a different release than recorded the
     /// checkpoint.
@@ -470,14 +479,7 @@ fn select(
         return Err(ColdReason::ProviderChanged);
     }
     let pin = recorded.pin();
-    let verified = VERIFIED_PINS
-        .iter()
-        .any(|(provider, version, integration)| {
-            *provider == recorded.provider()
-                && pin.version == *version
-                && pin.integration == *integration
-        });
-    if !verified {
+    if ProviderPin::built(recorded.provider()).as_ref() != Some(pin) {
         return Err(ColdReason::PinNotVerified);
     }
     if live.pin.as_ref() != Some(pin) {
@@ -525,17 +527,22 @@ fn select(
 mod tests {
     use super::*;
 
-    fn claude_pin() -> ProviderPin {
-        let pin: serde_json::Value =
-            serde_json::from_str(include_str!("../../claude-pin.json")).unwrap();
+    /// A pin file's release, read independently of [`ProviderPin::built`] so
+    /// the tests check it against the file rather than against itself.
+    fn pin_file(text: &str) -> ProviderPin {
+        let pin: serde_json::Value = serde_json::from_str(text).unwrap();
         ProviderPin::new(
             pin["version"].as_str().unwrap(),
             pin["integration"].as_u64().unwrap().try_into().unwrap(),
         )
     }
 
+    fn claude_pin() -> ProviderPin {
+        pin_file(include_str!("../../claude-pin.json"))
+    }
+
     fn codex_pin() -> ProviderPin {
-        ProviderPin::new("0.174.0", 1)
+        pin_file(include_str!("../../codex-pin.json"))
     }
 
     fn evidence() -> BoundaryEvidence {
@@ -608,6 +615,19 @@ mod tests {
         assert_eq!(codex.conversation_id(), "thread-s");
         assert_eq!(codex.codex_before_turn(), Some("turn-b"));
         assert_eq!(codex.claude_resume_at(), None);
+    }
+
+    /// The verified pin is whatever the pin files say, so a bump that passed
+    /// the contract gate keeps native rewind without any edit here.
+    #[test]
+    fn this_builds_own_pins_are_the_verified_ones() {
+        assert_eq!(
+            ProviderPin::built(RewindProvider::Claude),
+            Some(claude_pin())
+        );
+        assert_eq!(ProviderPin::built(RewindProvider::Codex), Some(codex_pin()));
+        assert_eq!(ProviderPin::built(RewindProvider::Antigravity), None);
+        assert_eq!(ProviderPin::built(RewindProvider::Other), None);
     }
 
     /// Every boundary the probes did not measure goes cold, for both

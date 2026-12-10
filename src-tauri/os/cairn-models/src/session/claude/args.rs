@@ -538,7 +538,7 @@ mod tests {
             select_rewind, BoundCheckpoint, BoundaryEvidence, DeliveryPosition, ExchangeOutcome,
             LiveConversation, ProviderCheckpoint, ProviderPin, RewindProvider, RewindSelection,
         };
-        let pin = ProviderPin::new("2.1.340", 1);
+        let pin = ProviderPin::built(RewindProvider::Claude).expect("Claude has a pin");
         let RewindSelection::Native(rewind) = select_rewind(
             Some(&BoundCheckpoint {
                 delivery_id: "delivery-b".to_string(),
