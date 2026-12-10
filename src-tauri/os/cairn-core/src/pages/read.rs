@@ -49,11 +49,17 @@
 //! the owner's authority instead.
 //!
 //! A page reads only databases, so the intersection is a question about
-//! databases: which ones may the reading agent read itself? Through its own
-//! read path an agent run may read the application database (read-only) and
-//! every thread database, which is everything the owner gate admits, so an
-//! agent reader narrows nothing today. A reader whose grants cannot be
-//! represented is still refused every read.
+//! databases: which ones may the reader read itself? Through its own read path
+//! an agent run may read the application database (read-only) and every thread
+//! database, which is everything the owner gate admits, so an agent reader
+//! narrows nothing today. An enrolled outside client's grant covers rendered
+//! resources and never storage, so every page read is refused to it. A caller
+//! that names no one is held to exactly the rule its own run-less read is.
+//! A reader whose grants cannot be represented is refused every read.
+//!
+//! Who the reader is comes from the request's verified origin, never from
+//! the absence of a run: a request with no run is the operator only when the
+//! transport stamped it as the verified desktop operator.
 //!
 //! # Origin
 //!
@@ -73,10 +79,13 @@ use serde_json::{json, Value};
 
 use super::log::{record, PageCall, PageCallOutcome, PageCallVerb};
 use super::store::{load_page, PageAddress, PageOwner, PageRow};
+use crate::mcp::api_client;
+use crate::mcp::handlers::read::batch::{is_run_less_readable, RUN_LESS_HOST_READ_REFUSAL};
 use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::sql_policy::{referenced_tables, CatalogEntry};
 use crate::storage::{LocalDb, RowExt};
+use cairn_common::protocol::ApiClientOrigin;
 
 /// Why a bridged read is being made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,15 +147,49 @@ pub enum PageReader {
     /// consulted: the cairn/5450 ruling that a page does not borrow a viewer's
     /// authority.
     FrameViewer,
-    /// A run-less read: the operator's own, the same standing a run-less read
-    /// has everywhere else on the read path. It narrows nothing, because the
-    /// operator may already read everything a page's owner may.
+    /// The verified desktop operator: a request the transport stamped
+    /// `DispatchOrigin::DesktopOperator` (`is_desktop_operator`) after the
+    /// invoke proved operator authority. It narrows nothing, because
+    /// the operator may already read everything a page's owner may.
     Operator,
     /// An agent run reading the page's rendered view.
     Agent(AgentReader),
+    /// An enrolled outside agent (tenets 1334, 1407), narrowed by the same
+    /// per-target rule its own reads meet ([`api_client::read_target_refusal`]).
+    /// A page reads only databases, which that grant never covers, so every
+    /// read is refused.
+    Client(Box<ApiClientOrigin>),
+    /// A caller nothing identifies (tenet 1407): no origin, or a local process
+    /// that speaks for no run. Held to exactly what its own run-less read may
+    /// reach ([`is_run_less_readable`]) and recorded as unattributed.
+    Unattributed(UnattributedReader),
     /// A reader whose grants cannot be represented. Every read is refused with
     /// this reason.
     Unrepresentable(String),
+}
+
+/// Which unattributed caller a [`PageReader::Unattributed`] read came from.
+/// Recorded, never consulted: every one of them reaches the same reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnattributedReader {
+    /// A request with no run and no origin, such as the app's Read pane, whose
+    /// door takes no operator credential.
+    NoOrigin,
+    /// The machine credential (which is also the runner's session token) at
+    /// the callback.
+    UnverifiedLocal,
+    /// A resident process Cairn started for no run, named by its relay.
+    RelayedRunLessProcess,
+}
+
+impl UnattributedReader {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NoOrigin => "no_origin",
+            Self::UnverifiedLocal => "unverified_local",
+            Self::RelayedRunLessProcess => "relayed_run_less_process",
+        }
+    }
 }
 
 /// An agent run reading a page's rendered view.
@@ -158,12 +201,27 @@ pub struct AgentReader {
 }
 
 impl PageReader {
-    /// The reader of a resource read: the authenticated agent run behind
-    /// `request`, the operator for a run-less read, or unrepresentable when a
-    /// run id does not resolve to an agent.
+    /// The reader of a resource read, from the request's verified origin: the
+    /// desktop operator only when the transport stamped it so, an enrolled
+    /// client as itself, a caller that speaks for no run as unattributed, the
+    /// authenticated agent run behind a run id, or unrepresentable when that
+    /// run id does not resolve to an agent. A missing run is never the
+    /// operator.
     pub async fn for_request(orch: &Orchestrator, request: &McpCallbackRequest) -> Self {
-        let Some(run_id) = request.run_id.as_deref() else {
+        if request.is_desktop_operator() {
             return Self::Operator;
+        }
+        if let Some(client) = request.api_client() {
+            return Self::Client(Box::new(client.clone()));
+        }
+        if request.relayed_run_less_process().is_some() {
+            return Self::Unattributed(UnattributedReader::RelayedRunLessProcess);
+        }
+        if request.is_unverified_local() {
+            return Self::Unattributed(UnattributedReader::UnverifiedLocal);
+        }
+        let Some(run_id) = request.run_id.as_deref().filter(|run| !run.is_empty()) else {
+            return Self::Unattributed(UnattributedReader::NoOrigin);
         };
         match crate::mcp::handlers::run_context::authenticated_agent_for_run(&orch.db, run_id).await
         {
@@ -182,26 +240,52 @@ impl PageReader {
     pub(crate) fn actor(&self) -> Option<Value> {
         match self {
             Self::FrameViewer => None,
-            Self::Operator | Self::Unrepresentable(_) => Some(json!({ "kind": "anonymous" })),
+            Self::Operator => Some(json!({ "kind": "desktop_operator" })),
             Self::Agent(agent) => Some(json!({
                 "kind": "agent",
                 "node": agent.home,
                 "run_id": agent.run_id,
             })),
+            Self::Client(client) => Some(json!({
+                "kind": "client",
+                "client_id": client.client_id,
+                "label": client.label,
+                "uri": api_client::uri(client),
+            })),
+            Self::Unattributed(origin) => Some(json!({
+                "kind": "unattributed",
+                "origin": origin.as_str(),
+            })),
+            Self::Unrepresentable(_) => Some(json!({
+                "kind": "unattributed",
+                "origin": "unresolved_run",
+            })),
         }
     }
 
     /// The targets this reader may receive, or every refusal. All-or-nothing,
-    /// like the owner gate. An agent run may read every database the owner
-    /// gate admits (see "The reader's grants" above), so only a reader whose
-    /// grants cannot be represented narrows anything.
+    /// like the owner gate. Each reader is narrowed by the rule its own reads
+    /// meet (see "The reader's grants" above), so a page never hands a reader
+    /// a row that reader's own read would be refused.
     pub(crate) fn narrow(&self, targets: &[PageTarget]) -> Result<(), Vec<String>> {
+        let refuse = |why: &dyn Fn(&str) -> Option<String>| {
+            let refusals: Vec<String> = targets
+                .iter()
+                .filter_map(|target| why(&target.uri).map(|why| format!("{}: {why}", target.uri)))
+                .collect();
+            if refusals.is_empty() {
+                Ok(())
+            } else {
+                Err(refusals)
+            }
+        };
         match self {
             Self::FrameViewer | Self::Operator | Self::Agent(_) => Ok(()),
-            Self::Unrepresentable(why) => Err(targets
-                .iter()
-                .map(|target| format!("{}: {why}", target.uri))
-                .collect()),
+            Self::Client(client) => refuse(&|uri| api_client::read_target_refusal(client, uri)),
+            Self::Unattributed(_) => refuse(&|uri| {
+                (!is_run_less_readable(uri)).then(|| RUN_LESS_HOST_READ_REFUSAL.to_string())
+            }),
+            Self::Unrepresentable(why) => refuse(&|_| Some(why.clone())),
         }
     }
 }

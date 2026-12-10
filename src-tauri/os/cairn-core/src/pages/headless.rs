@@ -182,6 +182,7 @@ impl<'a> ReaderSlot<'a> {
     fn take(slots: &'a RenderSlots, reader: &PageReader) -> Result<Self, String> {
         let key = match reader {
             PageReader::Agent(agent) => agent.run_id.clone(),
+            PageReader::Client(client) => format!("client:{}", client.client_id),
             _ => return Ok(Self { slots, key: None }),
         };
         let mut readers = slots
@@ -190,7 +191,7 @@ impl<'a> ReaderSlot<'a> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if readers.get(&key).copied().unwrap_or(0) >= 1 {
             return Err(
-                "this run is already rendering a page; read one page's rendered view at a time"
+                "this reader is already rendering a page; read one page's rendered view at a time"
                     .to_string(),
             );
         }

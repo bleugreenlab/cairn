@@ -1446,6 +1446,135 @@ async fn an_agent_reader_is_recorded_as_the_viewer() {
     );
 }
 
+/// A missing run never makes a page's reader the operator (cairn/8763, tenet
+/// 1407). The reader comes from the request's verified origin, and each is
+/// narrowed by the rule its own direct reads meet: an enrolled client is
+/// refused the owner's databases as its own `cairn://db` read is, and a caller
+/// that names no one reaches exactly what its run-less read reaches.
+#[tokio::test]
+async fn a_page_reader_comes_from_verified_origin_never_from_a_missing_run() {
+    use cairn_common::protocol::{DispatchOrigin, RelayedProcess};
+    use cairn_core::internal::mcp::{api_client, run_bearer};
+
+    let (orch, _) = seeded().await;
+    let uri = "cairn://p/prj/roadmap/pages/board";
+    write(&orch, uri, ChangeMode::Create, page(index_js()))
+        .await
+        .unwrap();
+    let reader = |request: McpCallbackRequest| {
+        let orch = &orch;
+        async move { PageReader::for_request(orch, &request).await }
+    };
+
+    // The runner's session token is the machine credential at the callback,
+    // held there to the run-less allowlist: attribution, never authority.
+    let mut session_token = McpCallbackRequest {
+        tool: "read_batch".into(),
+        ..request()
+    };
+    run_bearer::hold_to_machine_credential(&mut session_token).unwrap();
+    let relayed = McpCallbackRequest {
+        origin: Some(DispatchOrigin::RelayedRunLessProcess(RelayedProcess {
+            relay_id: cairn_common::wire_vocabulary::ResidentRelayId("relay".into()),
+            process_key: "terminal".into(),
+        })),
+        ..request()
+    };
+    let mut client = McpCallbackRequest {
+        tool: "read_batch".into(),
+        ..request()
+    };
+    let enrolled = cairn_db::storage::served_api::ServedApiClient {
+        id: "cli_00aa".into(),
+        workspace_id: "default".into(),
+        name: "dig".into(),
+        key_hash: "unused".into(),
+        key_hint: None,
+        source: "minted".into(),
+        created_at: 1,
+        revoked_at: None,
+        revoked_by: None,
+    };
+    api_client::bind(&mut client, api_client::origin(&enrolled).unwrap());
+    let desktop = McpCallbackRequest {
+        origin: Some(DispatchOrigin::DesktopOperator),
+        ..request()
+    };
+
+    let no_origin = reader(request()).await;
+    assert_eq!(
+        no_origin,
+        PageReader::Unattributed(UnattributedReader::NoOrigin)
+    );
+    let empty_run = McpCallbackRequest {
+        run_id: Some(String::new()),
+        ..request()
+    };
+    assert_eq!(reader(empty_run).await, no_origin);
+    let session_token = reader(session_token).await;
+    assert_eq!(
+        session_token,
+        PageReader::Unattributed(UnattributedReader::UnverifiedLocal)
+    );
+    let relayed = reader(relayed).await;
+    assert_eq!(
+        relayed,
+        PageReader::Unattributed(UnattributedReader::RelayedRunLessProcess)
+    );
+    let client = reader(client).await;
+    assert!(matches!(&client, PageReader::Client(_)), "{client:?}");
+    assert_eq!(reader(desktop).await, PageReader::Operator);
+
+    let read_as = |reader: PageReader, paths: &'static [&'static str]| {
+        let orch = &orch;
+        async move {
+            page_read(
+                orch,
+                &PageReadRequest {
+                    reader,
+                    ..read_request(paths, PageReadPurpose::Read)
+                },
+                &json!({"kind": "anonymous"}),
+            )
+            .await
+        }
+    };
+    // Unattributed callers already read the application database directly
+    // (the Read pane, the database browser, the machine secret), so a page
+    // shows them the same rows, and the operator likewise.
+    for reader in [no_origin, session_token, relayed, PageReader::Operator] {
+        let response = read_as(reader.clone(), &["cairn://db/issues"])
+            .await
+            .unwrap_or_else(|error| panic!("{reader:?}: {error}"));
+        assert!(
+            response["result"].as_str().unwrap().contains("Draft work"),
+            "{reader:?}: {response}"
+        );
+    }
+    // A client's grant covers rendered resources, never storage: the owner's
+    // rows that its own read of cairn://db would be refused are refused here.
+    for paths in [&["cairn://db/issues"][..], &["cairn:~/db/attempts"][..]] {
+        let refused = read_as(client.clone(), paths).await.unwrap_err();
+        assert!(
+            matches!(&refused, PageCallError::Refused(why)
+                if why.contains(api_client::DB_READ_REFUSAL) && !why.contains("Draft work")),
+            "{paths:?}: {refused:?}"
+        );
+    }
+
+    let log = read(&orch, &format!("{uri}/log")).await;
+    for viewer in [
+        "viewer: unattributed (no_origin)",
+        "viewer: unattributed (unverified_local)",
+        "viewer: unattributed (relayed_run_less_process)",
+        "viewer: the desktop operator",
+        "viewer: client dig (cairn://models/clients/cli_00aa)",
+    ] {
+        assert!(log.contains(viewer), "{viewer}:\n{log}");
+    }
+    assert!(!log.contains("viewer: anonymous"), "{log}");
+}
+
 /// Whether this host can confine the render child. A process that cannot nest
 /// a Seatbelt profile is the declared `nested-sandbox-exec` gap, recorded as a
 /// skip. Any other host that cannot confine fails the test: a Linux lane

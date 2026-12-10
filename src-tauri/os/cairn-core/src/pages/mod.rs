@@ -199,7 +199,7 @@ pub use index::{list_project_pages, PageIndexFilter, PageSummary};
 pub use log::{PageCallOutcome, PageCallVerb};
 pub use read::{
     page_log_event, page_read, AgentReader, PageCallError, PageLogEvent, PageReadPurpose,
-    PageReadRequest, PageReader,
+    PageReadRequest, PageReader, UnattributedReader,
 };
 pub use render::{read_page, read_page_log, read_pages, read_project_pages};
 pub use service::{page_service, pages_declaring_service, PageServiceRequest};

@@ -422,6 +422,15 @@ fn actor_label(actor: &Value) -> String {
         ),
         Some("desktop_operator") => "the desktop operator".to_string(),
         Some("agent") => format!("agent {}", str_field(actor, "node").unwrap_or("unknown")),
+        Some("client") => format!(
+            "client {} ({})",
+            str_field(actor, "label").unwrap_or("unknown"),
+            str_field(actor, "uri").unwrap_or("unknown")
+        ),
+        Some("unattributed") => format!(
+            "unattributed ({})",
+            str_field(actor, "origin").unwrap_or("unknown")
+        ),
         _ => "anonymous".to_string(),
     }
 }
