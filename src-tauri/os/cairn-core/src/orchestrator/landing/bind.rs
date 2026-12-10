@@ -636,13 +636,16 @@ fn changed_texts(
 
 // ── Repairing a tip that already carries provisional identifiers ─────────────────
 
+/// Text files as `(path, content)` pairs.
+pub(crate) type PathTexts = Vec<(String, String)>;
+
 /// What a tree reads, for [`plan_repair_of`]: the names directly inside a
 /// directory, a file's text, and every text file naming one of some tokens as
 /// a whole token, with its content.
 pub(crate) struct TipReader<'a> {
     pub names: &'a dyn Fn(&str) -> Result<BTreeSet<String>, String>,
     pub text: &'a dyn Fn(&str) -> Result<Option<String>, String>,
-    pub naming: &'a dyn Fn(&[String]) -> Result<Vec<(String, String)>, String>,
+    pub naming: &'a dyn Fn(&[String]) -> Result<PathTexts, String>,
 }
 
 /// The provisional names in one numbered directory's listing.

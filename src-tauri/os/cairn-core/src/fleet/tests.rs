@@ -1555,10 +1555,14 @@ async fn upload_authority_follows_a_claim_carried_across_a_link_bounce() {
         attempt("cancelled"),
         attempt("unclaimed"),
     );
-    for request in [&live, &cancelling, &cancelled] {
-        let key = (request.request_id.clone(), request.attempt_id.clone());
-        let _ = claim_entry(&orch.fleet, &key, "remote", granted_on, None);
-    }
+    // A production claim always has a live waiter; hold each one for the test.
+    let _waiters: Vec<_> = [&live, &cancelling, &cancelled]
+        .into_iter()
+        .map(|request| {
+            let key = (request.request_id.clone(), request.attempt_id.clone());
+            claim_entry(&orch.fleet, &key, "remote", granted_on, None)
+        })
+        .collect();
     for request in [&live, &cancelling, &cancelled, &unclaimed] {
         orch.object_plane
             .authorize_request(request, "remote", granted_on);
