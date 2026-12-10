@@ -1264,4 +1264,5 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
     }
 }
 
+mod identifier_repair;
 mod request_landing;

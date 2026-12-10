@@ -191,18 +191,7 @@ pub fn literal(text: &str, anchor: &str) -> Option<(Range<usize>, u64)> {
 pub fn derive_version(text: &str, anchor: &str) -> Result<u64, String> {
     let headings = block_headings(text, anchor)
         .ok_or_else(|| format!("no `pub const {anchor}` declaration to derive"))?;
-    let highest = headings
-        .iter()
-        .filter_map(|heading| match heading.version {
-            HeadingVersion::Bound(value) => Some(value),
-            HeadingVersion::Next => None,
-        })
-        .max()
-        .ok_or_else(|| {
-            format!(
-                "the doc block above `{anchor}` has no `/// Version N` heading to derive it from"
-            )
-        })?;
+    let highest = highest_bound(&headings, anchor)?;
     match headings
         .iter()
         .filter(|heading| heading.version == HeadingVersion::Next)
@@ -215,6 +204,22 @@ pub fn derive_version(text: &str, anchor: &str) -> Result<u64, String> {
              change takes one version, so fold them into one paragraph"
         )),
     }
+}
+
+/// The highest bound heading among `headings`, with any NEXT set aside.
+fn highest_bound(headings: &[BlockHeading<'_>], anchor: &str) -> Result<u64, String> {
+    headings
+        .iter()
+        .filter_map(|heading| match heading.version {
+            HeadingVersion::Bound(value) => Some(value),
+            HeadingVersion::Next => None,
+        })
+        .max()
+        .ok_or_else(|| {
+            format!(
+                "the doc block above `{anchor}` has no `/// Version N` heading to derive it from"
+            )
+        })
 }
 
 /// What opens the one line of a version paragraph that says how a runner
@@ -568,6 +573,11 @@ fn rewrite_heading(branch: &str, binding: &HeadingBinding) -> Result<String, Str
 /// one after its own; and the derived version equal to the destination's (the
 /// branch changes no protocol) or one above it (it changes one). A reworded
 /// historical heading keeps its number, so it is not a new version.
+///
+/// The destination is measured by its bound headings. One that still carries a
+/// NEXT heading (a merge that skipped the binder put it there) is therefore at
+/// its highest bound version, and the landing that binds that heading to the
+/// version above it holds the invariant.
 pub fn landed_invariant(landed: &str, destination: &str, anchor: &str) -> Result<(), String> {
     let headings = block_headings(landed, anchor)
         .ok_or_else(|| format!("the landing declares no `pub const {anchor}`"))?;
@@ -579,7 +589,9 @@ pub fn landed_invariant(landed: &str, destination: &str, anchor: &str) -> Result
             "the landing still carries `/// Version NEXT` above `{anchor}`"
         ));
     }
-    let dest = derive_version(destination, anchor)?;
+    let dest_headings = block_headings(destination, anchor)
+        .ok_or_else(|| format!("the destination declares no `pub const {anchor}`"))?;
+    let dest = highest_bound(&dest_headings, anchor)?;
     let landed_version = derive_version(landed, anchor)?;
     if let Some((_, written)) = literal(landed, anchor) {
         if written != landed_version {
@@ -589,10 +601,10 @@ pub fn landed_invariant(landed: &str, destination: &str, anchor: &str) -> Result
             ));
         }
     }
-    let dest_versions: BTreeSet<HeadingVersion> = block_headings(destination, anchor)
-        .unwrap_or_default()
+    let dest_versions: BTreeSet<HeadingVersion> = dest_headings
         .into_iter()
         .map(|heading| heading.version)
+        .filter(|version| *version != HeadingVersion::Next)
         .collect();
     let new_versions: BTreeSet<HeadingVersion> = headings
         .iter()
@@ -762,6 +774,20 @@ mod tests {
         assert_eq!(landed_invariant(&bound, dest, ANCHOR), Ok(()));
         let disagreeing = bound.replace("u32 = 142;", "u32 = 141;");
         landed_invariant(&disagreeing, dest, ANCHOR).unwrap_err();
+    }
+
+    /// A destination a merge left carrying NEXT is at its highest bound
+    /// version: binding that heading to the next one lands, and leaving it or
+    /// skipping a version does not.
+    #[test]
+    fn a_destination_left_carrying_next_is_repaired_by_binding_it() {
+        let tail =
+            "pub const EXECUTOR_PROTOCOL_VERSION: u32 = derived::EXECUTOR_PROTOCOL_VERSION;\n";
+        let dest = format!("/// Version 157 a.\n///\n/// Version NEXT (cairn/8) b.\n{tail}");
+        let bound = dest.replace("Version NEXT", "Version 158");
+        assert_eq!(landed_invariant(&bound, &dest, ANCHOR), Ok(()));
+        landed_invariant(&dest, &dest, ANCHOR).unwrap_err();
+        landed_invariant(&dest.replace("Version NEXT", "Version 159"), &dest, ANCHOR).unwrap_err();
     }
 
     #[test]

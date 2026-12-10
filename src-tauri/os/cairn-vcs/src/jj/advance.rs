@@ -1862,71 +1862,13 @@ pub fn compute_default_landing(
     };
     futures::executor::block_on(async {
         deadline.check().map_err(|error| error.to_string())?;
-        let mut tree = head.tree();
-        for edit in edits {
-            deadline.check().map_err(|error| error.to_string())?;
-            let mut builder = MergedTreeBuilder::new(tree.clone());
-            match edit {
-                LandingTreeEdit::Rename { from, to } => {
-                    let from = RepoPathBuf::from_internal_string(from.clone())
-                        .map_err(|error| error.to_string())?;
-                    let to = RepoPathBuf::from_internal_string(to.clone())
-                        .map_err(|error| error.to_string())?;
-                    let value = tree
-                        .path_value(&from)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    if !value.is_resolved() || value.as_resolved() == Some(&None) {
-                        return Err("landing rename source is absent or conflicted".into());
-                    }
-                    if tree
-                        .path_value(&to)
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .as_resolved()
-                        != Some(&None)
-                    {
-                        return Err("landing rename destination already exists".into());
-                    }
-                    builder.set_or_remove(from, Merge::absent());
-                    builder.set_or_remove(to, value);
-                }
-                LandingTreeEdit::Rewrite { path, content } => {
-                    let path = RepoPathBuf::from_internal_string(path.clone())
-                        .map_err(|error| error.to_string())?;
-                    let current = tree
-                        .path_value(&path)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    let (executable, copy_id) = match current.as_resolved() {
-                        Some(Some(TreeValue::File {
-                            executable,
-                            copy_id,
-                            ..
-                        })) => (*executable, copy_id.clone()),
-                        Some(None) => (false, CopyId::placeholder()),
-                        _ => return Err("landing rewrite path is not a regular file".into()),
-                    };
-                    let id = repo
-                        .store()
-                        .write_file(&path, &mut futures::io::Cursor::new(content.as_bytes()))
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    builder.set_or_remove(
-                        path,
-                        Merge::resolved(Some(TreeValue::File {
-                            id,
-                            executable,
-                            copy_id,
-                        })),
-                    );
-                }
-            }
-            tree = builder
-                .write_tree()
-                .await
-                .map_err(|error| error.to_string())?;
-        }
+        let tree = apply_landing_edits(repo.store(), head.tree(), edits, &|| {
+            deadline
+                .check()
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+        .await?;
         let mut tx = repo.start_transaction();
         let head = if edits.is_empty() {
             head
@@ -1965,6 +1907,131 @@ pub fn compute_default_landing(
         };
         unpublished.leave_unpublished();
         Ok(result)
+    })
+}
+
+/// `tree` with `edits` applied in order, writing rewritten content to `store`.
+/// `check` runs before each edit, so a caller's deadline bounds the work.
+async fn apply_landing_edits(
+    store: &Arc<jj_lib::store::Store>,
+    mut tree: MergedTree,
+    edits: &[LandingTreeEdit],
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<MergedTree, String> {
+    for edit in edits {
+        check()?;
+        let mut builder = MergedTreeBuilder::new(tree.clone());
+        match edit {
+            LandingTreeEdit::Rename { from, to } => {
+                let from = RepoPathBuf::from_internal_string(from.clone())
+                    .map_err(|error| error.to_string())?;
+                let to = RepoPathBuf::from_internal_string(to.clone())
+                    .map_err(|error| error.to_string())?;
+                let value = tree
+                    .path_value(&from)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !value.is_resolved() || value.as_resolved() == Some(&None) {
+                    return Err("landing rename source is absent or conflicted".into());
+                }
+                if tree
+                    .path_value(&to)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .as_resolved()
+                    != Some(&None)
+                {
+                    return Err("landing rename destination already exists".into());
+                }
+                builder.set_or_remove(from, Merge::absent());
+                builder.set_or_remove(to, value);
+            }
+            LandingTreeEdit::Rewrite { path, content } => {
+                let path = RepoPathBuf::from_internal_string(path.clone())
+                    .map_err(|error| error.to_string())?;
+                let current = tree
+                    .path_value(&path)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let (executable, copy_id) = match current.as_resolved() {
+                    Some(Some(TreeValue::File {
+                        executable,
+                        copy_id,
+                        ..
+                    })) => (*executable, copy_id.clone()),
+                    Some(None) => (false, CopyId::placeholder()),
+                    _ => return Err("landing rewrite path is not a regular file".into()),
+                };
+                let id = store
+                    .write_file(&path, &mut futures::io::Cursor::new(content.as_bytes()))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                builder.set_or_remove(
+                    path,
+                    Merge::resolved(Some(TreeValue::File {
+                        id,
+                        executable,
+                        copy_id,
+                    })),
+                );
+            }
+        }
+        tree = builder
+            .write_tree()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(tree)
+}
+
+/// Write one commit whose only parent is `parent` and whose tree is the
+/// parent's with `edits` applied (as a landing applies them), and create the
+/// local bookmark `branch` at it, in one operation. Refuses empty `edits` and a
+/// `branch` that already exists. The caller holds the store's writer guard.
+pub fn commit_edits_on_new_bookmark(
+    store: &Path,
+    branch: &str,
+    parent: &str,
+    message: &str,
+    edits: &[LandingTreeEdit],
+) -> Result<String, String> {
+    if edits.is_empty() {
+        return Err(format!("nothing to commit on `{branch}`"));
+    }
+    futures::executor::block_on(async {
+        let repo = crate::load_repo_at_head(store)
+            .await
+            .map_err(|error| error.to_string())?;
+        if repo
+            .view()
+            .get_local_bookmark(RefName::new(branch))
+            .is_present()
+        {
+            return Err(format!("bookmark `{branch}` already exists"));
+        }
+        let parent_id = CommitId::try_from_hex(parent)
+            .ok_or_else(|| format!("`{parent}` is not a commit id"))?;
+        let parent = repo
+            .store()
+            .get_commit(&parent_id)
+            .map_err(|error| error.to_string())?;
+        let tree = apply_landing_edits(repo.store(), parent.tree(), edits, &|| Ok(())).await?;
+        let mut tx = repo.start_transaction();
+        let commit = tx
+            .repo_mut()
+            .new_commit(vec![parent.id().clone()], tree)
+            .set_description(message)
+            .write()
+            .await
+            .map_err(|error| error.to_string())?;
+        tx.repo_mut().set_local_bookmark_target(
+            RefName::new(branch),
+            RefTarget::normal(commit.id().clone()),
+        );
+        tx.commit("commit edits on a new bookmark")
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(commit.id().hex())
     })
 }
 

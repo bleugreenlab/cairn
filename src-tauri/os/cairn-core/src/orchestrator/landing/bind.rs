@@ -27,6 +27,11 @@
 //! Nothing here renumbers at replay. A base advance carries `NEXT` through
 //! unchanged, and a child merged into an integration branch carries it to the
 //! integration branch's own landing.
+//!
+//! A merge made outside Cairn skips the binder and can leave a provisional
+//! identifier on the default branch itself. [`plan_repair`] binds those by the
+//! same rules, as if the tip were landing onto itself with its provisional
+//! identifiers set aside; `orchestrator::landing::repair` lands the result.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -52,6 +57,22 @@ pub(crate) enum FileEdit {
     Rename { from: String, to: String },
     /// Replace a file's whole content.
     Rewrite { path: String, content: String },
+}
+
+impl FileEdit {
+    /// The edit as the store applies it to a landing tree.
+    pub(crate) fn landing_tree_edit(&self) -> crate::jj::LandingTreeEdit {
+        match self {
+            FileEdit::Rename { from, to } => crate::jj::LandingTreeEdit::Rename {
+                from: from.clone(),
+                to: to.clone(),
+            },
+            FileEdit::Rewrite { path, content } => crate::jj::LandingTreeEdit::Rewrite {
+                path: path.clone(),
+                content: content.clone(),
+            },
+        }
+    }
 }
 
 /// One value a landing allocated.
@@ -613,6 +634,187 @@ fn changed_texts(
     Ok(texts)
 }
 
+// ── Repairing a tip that already carries provisional identifiers ─────────────────
+
+/// What a tree reads, for [`plan_repair_of`]: the names directly inside a
+/// directory, a file's text, and every text file naming one of some tokens as
+/// a whole token, with its content.
+pub(crate) struct TipReader<'a> {
+    pub names: &'a dyn Fn(&str) -> Result<BTreeSet<String>, String>,
+    pub text: &'a dyn Fn(&str) -> Result<Option<String>, String>,
+    pub naming: &'a dyn Fn(&[String]) -> Result<Vec<(String, String)>, String>,
+}
+
+/// The provisional names in one numbered directory's listing.
+fn provisional_names(names: &BTreeSet<String>, width: usize) -> BTreeSet<String> {
+    names
+        .iter()
+        .filter(|name| matches!(numbered(name, width), Some((Numbered::Provisional, _, _))))
+        .cloned()
+        .collect()
+}
+
+/// `text` without its `/// Version NEXT` heading lines in `anchor`'s block:
+/// what the tip's protocol file is with its provisional heading set aside.
+/// The block stays contiguous, so the ledger still reads it.
+fn without_provisional_headings(text: &str, anchor: &str) -> Option<String> {
+    let next: BTreeSet<usize> = ledger::block_headings(text, anchor)?
+        .into_iter()
+        .filter(|heading| heading.version == ledger::HeadingVersion::Next)
+        .map(|heading| heading.line_index)
+        .collect();
+    (!next.is_empty()).then(|| {
+        text.split_inclusive('\n')
+            .enumerate()
+            .filter(|(index, _)| !next.contains(index))
+            .map(|(_, line)| line)
+            .collect()
+    })
+}
+
+/// Every provisional identifier `tip` carries under `rules`, as a path (and
+/// for a heading, the heading): empty when the tip needs no repair.
+pub(crate) fn provisional_of(
+    rules: &[(String, IdentifierRule)],
+    tip: &TipReader<'_>,
+) -> Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    for (_, rule) in rules {
+        match rule {
+            IdentifierRule::NumberedFile { directory, width } => found.extend(
+                provisional_names(&(tip.names)(directory)?, *width)
+                    .into_iter()
+                    .map(|name| format!("{directory}/{name}")),
+            ),
+            IdentifierRule::VersionHeading { file, anchor } => {
+                if let Some(text) = (tip.text)(file)? {
+                    if without_provisional_headings(&text, anchor).is_some() {
+                        found.push(format!("{file} (`/// Version NEXT`)"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Plan binding every provisional identifier a default branch's tip already
+/// carries, by the landing's own rules: the tip is planned as if it were
+/// landing onto itself with its provisional names and headings set aside, so
+/// each takes the next free value after everything bound on it. Files move
+/// byte-identical, and each moved stem is rewritten as a whole token in every
+/// text file at the tip that names it. An empty plan means the tip needs
+/// nothing. Refused exactly where a landing would be (a provisional stem
+/// quoted alone in code, more than one NEXT heading).
+pub(crate) fn plan_repair_of(
+    rules: &[(String, IdentifierRule)],
+    tip: &TipReader<'_>,
+) -> Result<BindPlan, String> {
+    let mut plan = BindPlan::default();
+    for (kind, rule) in rules {
+        match rule {
+            IdentifierRule::NumberedFile { directory, width } => {
+                let tip_names = (tip.names)(directory)?;
+                let provisional = provisional_names(&tip_names, *width);
+                if provisional.is_empty() {
+                    continue;
+                }
+                let settled: BTreeSet<String> =
+                    tip_names.difference(&provisional).cloned().collect();
+                let stems: Vec<String> = provisional
+                    .iter()
+                    .filter_map(|name| numbered(name, *width).map(|(_, stem, _)| stem.to_string()))
+                    .collect();
+                let naming = (tip.naming)(&stems)?;
+                plan_numbered_file(
+                    kind, directory, *width, &tip_names, &settled, &naming, &mut plan,
+                )?;
+            }
+            IdentifierRule::VersionHeading { file, anchor } => {
+                let Some(text) = (tip.text)(file)? else {
+                    continue;
+                };
+                let Some(settled) = without_provisional_headings(&text, anchor) else {
+                    continue;
+                };
+                plan_version_heading(kind, file, anchor, &text, &settled, &mut plan)?;
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// Every text file at `rev` naming one of `tokens` as a whole token, with its
+/// content, found by the backing repository's `git grep` (a word there is
+/// `[A-Za-z0-9_]`, the same boundary [`replace_tokens`] keeps).
+fn texts_naming(
+    jj: &crate::jj::JjEnv,
+    store: &Path,
+    rev: &str,
+    tokens: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let git_dir = crate::jj::store_git_dir(store)
+        .ok_or_else(|| format!("resolve the backing repository of {}", store.display()))?;
+    let mut command = crate::env::git();
+    command
+        .arg(format!("--git-dir={}", git_dir.display()))
+        .args(["grep", "-l", "-I", "-w", "-F"]);
+    for token in tokens {
+        command.args(["-e", token]);
+    }
+    let output = command
+        .args([rev, "--"])
+        .output()
+        .map_err(|error| format!("git grep at {rev}: {error}"))?;
+    // `git grep` exits 1 when nothing matches.
+    if !output.status.success() && output.status.code() != Some(1) {
+        return Err(format!(
+            "git grep at {rev}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let prefix = format!("{rev}:");
+    let mut texts = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let path = line.strip_prefix(&prefix).unwrap_or(line);
+        if let Some(text) = crate::jj::text_at_revision(jj, store, rev, path)? {
+            if text.len() <= REWRITE_SIZE_LIMIT {
+                texts.push((path.to_string(), text));
+            }
+        }
+    }
+    Ok(texts)
+}
+
+/// [`TipReader`] over the store at `rev`, for [`provisional_of`] and
+/// [`plan_repair_of`].
+pub(crate) fn with_tip_reader<T>(
+    jj: &crate::jj::JjEnv,
+    store: &Path,
+    rev: &str,
+    read: impl FnOnce(&TipReader<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    read(&TipReader {
+        names: &|directory| names_in(jj, store, rev, directory),
+        text: &|path| crate::jj::text_at_revision(jj, store, rev, path),
+        naming: &|tokens| texts_naming(jj, store, rev, tokens),
+    })
+}
+
+/// [`plan_repair_of`] over the store at `tip`. The caller holds the store lock
+/// when it seals the plan, so nothing lands between the plan and the seal.
+pub(crate) fn plan_repair(
+    jj: &crate::jj::JjEnv,
+    store: &Path,
+    tip: &str,
+    rules: &[(String, IdentifierRule)],
+) -> Result<BindPlan, String> {
+    with_tip_reader(jj, store, tip, |reader| plan_repair_of(rules, reader))
+}
+
 /// Judge a bound head before it lands, off the store lock: every file the
 /// landing changes still parses where it parsed on the destination, and every
 /// declared identifier holds its invariant. Read-only over immutable commits,
@@ -981,6 +1183,149 @@ mod tests {
         plan_version_heading("p", PROTOCOL, ANCHOR, &tip, &target, &mut plan).unwrap();
         assert_eq!(plan.allocations[0].value, 158);
         assert_eq!(plan.allocations[0].provisional, "Version 157");
+    }
+
+    /// Plan the repair of a tip held in memory as `(path, text)` pairs, under
+    /// the migration and executor-protocol rules `.cairn/config.yaml` declares.
+    fn repair(files: &[(&str, &str)]) -> Result<BindPlan, String> {
+        let files: BTreeMap<String, String> = files
+            .iter()
+            .map(|(path, text)| ((*path).to_string(), (*text).to_string()))
+            .collect();
+        let names = |directory: &str| {
+            let prefix = format!("{directory}/");
+            Ok(files
+                .keys()
+                .filter_map(|path| path.strip_prefix(&prefix))
+                .filter(|name| !name.contains('/'))
+                .map(ToOwned::to_owned)
+                .collect())
+        };
+        let text = |path: &str| Ok(files.get(path).cloned());
+        let naming = |tokens: &[String]| {
+            let erase: BTreeMap<String, String> = tokens
+                .iter()
+                .map(|token| (token.clone(), String::new()))
+                .collect();
+            Ok(files
+                .iter()
+                .filter(|(_, text)| replace_tokens(text, &erase) != **text)
+                .map(|(path, text)| (path.clone(), text.clone()))
+                .collect())
+        };
+        let rules = [
+            (
+                "migration".to_string(),
+                IdentifierRule::NumberedFile {
+                    directory: DIR.into(),
+                    width: 4,
+                },
+            ),
+            (
+                "executor-protocol".to_string(),
+                IdentifierRule::VersionHeading {
+                    file: PROTOCOL.into(),
+                    anchor: ANCHOR.into(),
+                },
+            ),
+        ];
+        plan_repair_of(
+            &rules,
+            &TipReader {
+                names: &names,
+                text: &text,
+                naming: &naming,
+            },
+        )
+    }
+
+    const ROWID_SQL: &str = "CREATE TABLE placements (id INTEGER PRIMARY KEY);\n";
+
+    fn protocol(headings: &[&str]) -> String {
+        let block = headings
+            .iter()
+            .map(|heading| format!("/// Version {heading}.\n"))
+            .collect::<Vec<_>>()
+            .join("///\n");
+        format!("{block}{CONSTANT}")
+    }
+
+    /// cairn/8704 and cairn/8783: a merge outside Cairn left one NEXT
+    /// migration and one NEXT heading on the tip. Both take the next free
+    /// values in one plan, the migration moves byte-identical, its stem is
+    /// rewritten where the tip names it, and the repaired tip needs nothing.
+    #[test]
+    fn a_tip_carrying_a_next_migration_and_heading_binds_both_in_one_plan() {
+        let tip_protocol = protocol(&["157 (cairn/1) a", "NEXT (cairn/8783) b"]);
+        let notes = "see NEXT_rowid.sql\n";
+        let plan = repair(&[
+            (&format!("{DIR}/0283_old.sql"), "SELECT 1;\n"),
+            (&format!("{DIR}/NEXT_rowid.sql"), ROWID_SQL),
+            ("docs/notes.md", notes),
+            (PROTOCOL, &tip_protocol),
+        ])
+        .unwrap();
+        let bound_protocol = tip_protocol.replace("Version NEXT", "Version 158");
+        assert_eq!(
+            plan.edits,
+            vec![
+                FileEdit::Rename {
+                    from: format!("{DIR}/NEXT_rowid.sql"),
+                    to: format!("{DIR}/0284_rowid.sql"),
+                },
+                FileEdit::Rewrite {
+                    path: "docs/notes.md".into(),
+                    content: "see 0284_rowid.sql\n".into(),
+                },
+                FileEdit::Rewrite {
+                    path: PROTOCOL.into(),
+                    content: bound_protocol.clone(),
+                },
+            ],
+            "the migration is renamed, never rewritten"
+        );
+        assert_eq!(
+            plan.summary(),
+            "migration 0284_rowid, executor-protocol 158"
+        );
+        assert!(plan.commit_message().starts_with(BIND_SUBJECT));
+
+        let repaired = repair(&[
+            (&format!("{DIR}/0283_old.sql"), "SELECT 1;\n"),
+            (&format!("{DIR}/0284_rowid.sql"), ROWID_SQL),
+            ("docs/notes.md", "see 0284_rowid.sql\n"),
+            (PROTOCOL, &bound_protocol),
+        ])
+        .unwrap();
+        assert_eq!(
+            repaired,
+            BindPlan::default(),
+            "a repaired tip needs nothing"
+        );
+    }
+
+    /// A landing that was already in flight took 0284 and version 158 before
+    /// the repair planned: the repair plans against the tip that landing left,
+    /// so the stray identifiers take the next values after it.
+    #[test]
+    fn a_repair_after_an_in_flight_landing_binds_past_its_numbers() {
+        let plan = repair(&[
+            (&format!("{DIR}/0283_old.sql"), "SELECT 1;\n"),
+            (&format!("{DIR}/0284_landed.sql"), "SELECT 2;\n"),
+            (&format!("{DIR}/NEXT_rowid.sql"), ROWID_SQL),
+            (
+                PROTOCOL,
+                &protocol(&["157 a", "158 (cairn/2) landed", "NEXT (cairn/8783) b"]),
+            ),
+        ])
+        .unwrap();
+        let values: Vec<(&str, u64)> = plan
+            .allocations
+            .iter()
+            .map(|allocation| (allocation.kind.as_str(), allocation.value))
+            .collect();
+        assert_eq!(values, [("migration", 285), ("executor-protocol", 159)]);
+        assert_eq!(plan.allocations[0].provisional, "NEXT_rowid");
     }
 
     #[test]

@@ -29,7 +29,7 @@ pub(crate) const JJ_BRANCH_RECOVERY: Reporter = Reporter {
 pub(crate) const DEFAULT_BRANCH_WATCH: Reporter = Reporter {
     name: "default-branch watch",
     uri: "cairn://reporters/default-branch-watch",
-    reports: "Incidents where the store's default branch holds commits beyond origin that no Cairn landing produced.",
+    reports: "Incidents where the store's default branch holds commits beyond origin that no Cairn landing produced, and repairs of provisional identifiers (NEXT migrations and protocol headings) a merge outside Cairn left on it.",
     urgency: DeliveryUrgency::Steer,
     urgency_reason: "The incident blocks landings and risks carrying unreviewed commits into other work.",
 };

@@ -914,7 +914,9 @@ struct Prospect {
     merge: ProspectiveMerge,
     /// Whether the landing replays and binds the branch.
     binds: bool,
-    rules: Vec<(String, IdentifierRule)>,
+    /// The identifier rules whose invariants validation judges the result by:
+    /// every declared rule when the landing binds or touches an identifier.
+    judged: Vec<(String, IdentifierRule)>,
     plan: bind::BindPlan,
 }
 
@@ -1410,6 +1412,98 @@ pub(crate) async fn discard_request_branch(
     .await
 }
 
+/// The project's database and its jj store.
+async fn project_store(
+    orch: &Orchestrator,
+    project_id: &str,
+) -> Result<(std::sync::Arc<LocalDb>, PathBuf), String> {
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+        .await
+        .map_err(|error| format!("the project's database is unavailable: {error}"))?;
+    let repo_path = db
+        .query_opt_text(
+            "SELECT repo_path FROM projects WHERE id = ?1",
+            params![project_id],
+        )
+        .await
+        .map_err(|error| format!("the project is unreadable: {error}"))?
+        .ok_or_else(|| format!("project {project_id} is gone"))?;
+    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
+    Ok((db, store))
+}
+
+/// What [`seal_request_edits`] sealed.
+#[derive(Debug)]
+pub(crate) struct SealedEdits<T> {
+    pub(crate) commit: String,
+    /// The target's tip the commit sits on.
+    pub(crate) base: String,
+    /// What the plan said about the edits.
+    pub(crate) planned: T,
+}
+
+/// A plan for [`seal_request_edits`]: the commit message, the edits, and what
+/// the caller keeps about them; `None` when the tip needs nothing.
+pub(crate) type PlannedEdits<T> = Option<(String, Vec<crate::jj::LandingTreeEdit>, T)>;
+
+/// Seal one commit on the fresh request branch `branch` whose only parent is
+/// `target`'s tip, its edits planned by `plan` against that tip. The plan and
+/// the seal happen under one hold of the store lock, so no landing moves
+/// `target` between them, and the commit lands later through
+/// [`land_request_commit`] only if `target` is still that tip. `Ok(None)` when
+/// the plan needs nothing; then no branch is made.
+pub(crate) async fn seal_request_edits<T>(
+    orch: &Orchestrator,
+    project_id: &str,
+    branch: &str,
+    target: &str,
+    plan: impl FnOnce(&crate::jj::JjEnv, &Path, &str) -> Result<PlannedEdits<T>, String>,
+) -> Result<Option<SealedEdits<T>>, String> {
+    if !crate::jj::is_request_branch(branch) {
+        return Err(format!(
+            "refusing to seal `{branch}`: it is not a request branch"
+        ));
+    }
+    let (db, store) = project_store(orch, project_id).await?;
+    let what = "seal a request commit";
+    let reservation = orch
+        .reserve_branches(&store, &[branch], what, LANDING_RESERVATION_WAIT)
+        .await?;
+    let guard = orch
+        .acquire_jj_store_lock(
+            &store,
+            crate::orchestrator::StoreLockClass::Foreground,
+            format!("{what}: {branch}"),
+        )
+        .await;
+    let _lease = crate::jj::StoreObjectLease::for_store(&store)?;
+    let _permit = guard
+        .branch_write_permit(
+            &db,
+            &reservation,
+            project_id,
+            branch,
+            crate::orchestrator::BatchAdmission::None,
+        )
+        .await
+        .map_err(|refusal| refusal.to_string())?;
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    guard.blocking_phase(what, || {
+        let base = crate::jj::bookmark_commit(&jj, &store, target)
+            .ok_or_else(|| format!("the store has no `{target}`"))?;
+        let Some((message, edits, planned)) = plan(&jj, &store, &base)? else {
+            return Ok(None);
+        };
+        let commit =
+            crate::jj::commit_edits_on_new_bookmark(&store, branch, &base, &message, &edits)?;
+        Ok(Some(SealedEdits {
+            commit,
+            base,
+            planned,
+        }))
+    })
+}
+
 /// End a request branch's life with `end`, under the branch's reservation, the
 /// store lock, the store's object lease and the branch's write permit.
 async fn end_request_branch(
@@ -1424,18 +1518,7 @@ async fn end_request_branch(
             "refusing to {what}: `{branch}` is not a request branch"
         ));
     }
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
-        .await
-        .map_err(|error| format!("the project's database is unavailable: {error}"))?;
-    let repo_path = db
-        .query_opt_text(
-            "SELECT repo_path FROM projects WHERE id = ?1",
-            params![project_id],
-        )
-        .await
-        .map_err(|error| format!("the project is unreadable: {error}"))?
-        .ok_or_else(|| format!("project {project_id} is gone"))?;
-    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
+    let (db, store) = project_store(orch, project_id).await?;
     let reservation = orch
         .reserve_branches(&store, &[branch], what, LANDING_RESERVATION_WAIT)
         .await?;
@@ -1502,11 +1585,7 @@ async fn validate_prospect(
         merge_context.target_branch.clone(),
         merge_context.source_branch.clone(),
     );
-    let rules = if prospect.binds {
-        prospect.rules.clone()
-    } else {
-        Vec::new()
-    };
+    let rules = prospect.judged.clone();
     let expected = prospect.merge.tree_hash.clone();
     tokio::task::spawn_blocking(move || {
         let tree = crate::jj::sealed_tree_hash_via_git(&jj, &path, &head)?;
@@ -1921,26 +2000,28 @@ async fn build_prospect(
         &store.path,
         &target_tip,
     ))?;
-    let binds = mode.is_some()
-        || bind::touches_identifiers(&store.jj, &store.path, &source_tip, &target_tip, &rules)?;
+    // An exact source (a request branch) lands as exactly its sealed commit,
+    // so nothing binds it; one that touches an identifier is still judged by
+    // the identifier invariants. That is how a repair of provisional
+    // identifiers a merge left on the default branch lands
+    // (`orchestrator::landing::repair`).
+    let exact = matches!(
+        prepared.provenance,
+        crate::orchestrator::base_advance::preparation::Provenance::Exact { .. }
+    );
+    let touches =
+        bind::touches_identifiers(&store.jj, &store.path, &source_tip, &target_tip, &rules)?;
+    let binds = !exact && (mode.is_some() || touches);
     let plan = if binds {
         bind_prepared(store, merge_context, &prepared, &rules)?
     } else {
         bind::BindPlan::default()
     };
+    let judged = if binds || touches { rules } else { Vec::new() };
     let edits = plan
         .edits
         .iter()
-        .map(|edit| match edit {
-            bind::FileEdit::Rename { from, to } => crate::jj::LandingTreeEdit::Rename {
-                from: from.clone(),
-                to: to.clone(),
-            },
-            bind::FileEdit::Rewrite { path, content } => crate::jj::LandingTreeEdit::Rewrite {
-                path: path.clone(),
-                content: content.clone(),
-            },
-        })
+        .map(bind::FileEdit::landing_tree_edit)
         .collect::<Vec<_>>();
     let message = if method == "squash" {
         merge_context.title.clone()
@@ -1968,7 +2049,7 @@ async fn build_prospect(
         prepared,
         merge,
         binds,
-        rules,
+        judged,
         plan,
     })))
 }
@@ -2946,54 +3027,41 @@ pub(super) async fn record_allocations(
     if landed.plan.allocations.is_empty() {
         return;
     }
-    let now = chrono::Utc::now().timestamp();
-    for allocation in &landed.plan.allocations {
-        let written = orch
-            .db
-            .local
-            .execute(
-                "INSERT INTO landing_allocations
-                   (id, project_id, kind, value, name, provisional, issue_id, branch,
-                    landed_commit, allocated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                cairn_db::turso::params![
-                    uuid::Uuid::new_v4().to_string(),
-                    merge_context.project_id.as_str(),
-                    allocation.kind.as_str(),
-                    i64::try_from(allocation.value).unwrap_or(i64::MAX),
-                    allocation.name.as_str(),
-                    allocation.provisional.as_str(),
-                    merge_context.issue_id.as_deref(),
-                    merge_context.source_branch.as_str(),
-                    landed.landed_commit.as_deref(),
-                    now,
-                ],
-            )
-            .await;
-        if let Err(error) = written {
-            log::warn!(
-                "landing: `{}` landed as {} {}, but the allocation was not recorded: {error}",
-                merge_context.source_branch,
-                allocation.kind,
-                allocation.name
-            );
-        }
+    insert_allocations(
+        orch,
+        &merge_context.project_id,
+        merge_context.issue_id.as_deref(),
+        &merge_context.source_branch,
+        landed.landed_commit.as_deref(),
+        &landed.plan,
+    )
+    .await;
+    if let Some(issue_id) = merge_context.issue_id.as_deref() {
+        let content = format!("Landed as {}.", landed.plan.summary());
+        comment_on_issue(orch, db, issue_id, &content).await;
     }
-    let Some(issue_id) = merge_context.issue_id.clone() else {
-        return;
-    };
-    let content = format!("Landed as {}.", landed.plan.summary());
+}
+
+/// Add a Cairn-written comment to `issue_id`. A failure is logged: the comment
+/// reports something already done.
+pub(crate) async fn comment_on_issue(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    issue_id: &str,
+    content: &str,
+) {
+    let (issue, text) = (issue_id.to_string(), content.to_string());
     let commented = db
         .write(move |conn| {
-            let (issue_id, content) = (issue_id.clone(), content.clone());
+            let (issue, text) = (issue.clone(), text.clone());
             Box::pin(async move {
                 crate::issues::comments::insert_conn(
                     conn,
-                    &cairn_common::ids::mint_child(&issue_id),
-                    &issue_id,
-                    &content,
+                    &cairn_common::ids::mint_child(&issue),
+                    &issue,
+                    &text,
                     "agent",
-                    now,
+                    now_secs(),
                 )
                 .await
                 .map(|_| ())
@@ -3007,10 +3075,56 @@ pub(super) async fn record_allocations(
                 serde_json::json!({"table": "comments", "action": "insert"}),
             );
         }
-        Err(error) => log::warn!(
-            "landing: `{}` landed as {}, but the issue comment was not written: {error}",
-            merge_context.source_branch,
-            landed.plan.summary()
-        ),
+        Err(error) => log::warn!("the comment on issue {issue_id} was not written: {error}"),
+    }
+}
+
+fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// One `landing_allocations` row per value `plan` allocated, for the landing
+/// of `branch` that put `landed_commit` on the default branch. A failure is
+/// logged and never undoes the landing, whose commit already says what it
+/// bound.
+pub(crate) async fn insert_allocations(
+    orch: &Orchestrator,
+    project_id: &str,
+    issue_id: Option<&str>,
+    branch: &str,
+    landed_commit: Option<&str>,
+    plan: &bind::BindPlan,
+) {
+    let now = now_secs();
+    for allocation in &plan.allocations {
+        let written = orch
+            .db
+            .local
+            .execute(
+                "INSERT INTO landing_allocations
+                   (id, project_id, kind, value, name, provisional, issue_id, branch,
+                    landed_commit, allocated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                cairn_db::turso::params![
+                    uuid::Uuid::new_v4().to_string(),
+                    project_id,
+                    allocation.kind.as_str(),
+                    i64::try_from(allocation.value).unwrap_or(i64::MAX),
+                    allocation.name.as_str(),
+                    allocation.provisional.as_str(),
+                    issue_id,
+                    branch,
+                    landed_commit,
+                    now,
+                ],
+            )
+            .await;
+        if let Err(error) = written {
+            log::warn!(
+                "landing: `{branch}` landed as {} {}, but the allocation was not recorded: {error}",
+                allocation.kind,
+                allocation.name
+            );
+        }
     }
 }

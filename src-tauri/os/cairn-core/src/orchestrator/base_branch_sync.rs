@@ -236,6 +236,8 @@ pub(crate) struct BaseBranchSyncRegistry {
     idle: Notify,
     /// Default branches seen ahead of origin by commits no landing produced.
     pub(crate) unlanded: Arc<crate::orchestrator::unlanded_default::Sightings>,
+    /// Default-branch tips already examined for provisional identifiers.
+    pub(crate) examined: crate::orchestrator::landing::repair::Examined,
 }
 
 impl BaseBranchSyncRegistry {
@@ -1278,6 +1280,14 @@ pub(crate) async fn poll_once(orch: &Orchestrator) {
             }
             poll_project(&orch, &project.id, Path::new(&project.repo_path), &branches).await;
             crate::orchestrator::unlanded_default::check(
+                &orch,
+                &db,
+                &project.id,
+                Path::new(&project.repo_path),
+                &project.default_branch,
+            )
+            .await;
+            crate::orchestrator::landing::repair::check(
                 &orch,
                 &db,
                 &project.id,

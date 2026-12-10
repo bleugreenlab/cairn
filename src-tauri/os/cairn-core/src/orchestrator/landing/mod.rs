@@ -8,6 +8,7 @@
 //! branch being landed, so no branch can change the rules it lands by.
 
 pub(crate) mod bind;
+pub(crate) mod repair;
 pub(crate) mod structural_merge;
 
 use std::path::Path;
