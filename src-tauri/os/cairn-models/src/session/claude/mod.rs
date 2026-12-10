@@ -68,6 +68,14 @@ pub const CLAUDE_HARDENING_ENV: &[(&str, &str)] = &[
 ///
 /// [`AUTO_COMPACT_WINDOW_ENV`] is set so that Cairn, not a server experiment,
 /// decides when the CLI compacts on its own; see [`claude_auto_compact_window`].
+///
+/// `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` keeps multi-account rotation working:
+/// rotation resumes a session with `--resume` under a different managed
+/// account than the one that started it, and from CLI 2.1.341 `claude -p`
+/// stops before continuing another account's session unless this is set (or
+/// `--allow-account-switch` is passed). It is the variable rather than the
+/// flag because an older CLI ignores an unknown variable but refuses an
+/// unknown flag.
 pub fn claude_session_env() -> Vec<(&'static str, String)> {
     let tool_timeout_ms = AGENT_MCP_TOOL_TIMEOUT.as_millis().to_string();
     CLAUDE_HARDENING_ENV
@@ -82,6 +90,7 @@ pub fn claude_session_env() -> Vec<(&'static str, String)> {
                 AUTO_COMPACT_WINDOW_ENV,
                 claude_auto_compact_window().to_string(),
             ),
+            ("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "1".to_string()),
         ])
         .collect()
 }
@@ -635,6 +644,19 @@ mod tests {
         for model in ["opus", "opus[1m]", "claude-opus-4-6", "sonnet", "haiku"] {
             assert!(claude_auto_compact_window() >= claude_context_window(model));
         }
+    }
+
+    /// A session resumed under another managed account continues rather
+    /// than stopping at the CLI's account-switch check.
+    #[test]
+    fn every_session_may_resume_another_accounts_session() {
+        let env = claude_session_env();
+        let values: Vec<&str> = env
+            .iter()
+            .filter(|(name, _)| *name == "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(values, ["1"]);
     }
 
     /// A tool-free one-shot: an empty strict MCP config, no built-in tools,

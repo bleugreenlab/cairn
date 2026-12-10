@@ -2463,6 +2463,7 @@ mod launch_contract_tests {
                     tool_timeout_ms.as_str(),
                 ),
                 (AUTO_COMPACT_WINDOW_ENV, auto_compact_window.as_str()),
+                ("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "1"),
                 ("GIT_AUTHOR_NAME", "Cairn Agent"),
                 ("GIT_AUTHOR_EMAIL", "agent@example.com"),
                 ("GIT_COMMITTER_NAME", "Cairn Agent"),
