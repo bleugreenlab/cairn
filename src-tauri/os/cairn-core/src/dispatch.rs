@@ -424,6 +424,47 @@ fn resanitize_placed_envelope(
 /// target the native GUI, and the daemon cannot own that window.
 pub const NO_ATTACHED_UI_PID: &str = "No desktop UI is attached";
 
+/// Record authenticated runner ingress, not the later start of the handler.
+pub fn observe_callback_arrival(
+    orch: &crate::orchestrator::Orchestrator,
+    request: &crate::mcp::types::McpCallbackRequest,
+) {
+    if !request.is_model_facing() || request.relayed_job_process().is_some() {
+        return;
+    }
+    let resolved = resolve_pooled_thread_request(orch, request);
+    if request.thread_id.is_some() && resolved.is_none() {
+        return;
+    }
+    let request = resolved.as_ref().unwrap_or(request);
+    let tool = match request.tool.as_str() {
+        "read" | "read_batch" => "read",
+        "write" => "write",
+        "run" => "run",
+        _ => return,
+    };
+    if let Some(run_id) = request.run_id.as_deref() {
+        orch.process_state
+            .record_callback_arrival(run_id, tool, request.tool_use_id.as_deref());
+        if let Some(id) = request.tool_use_id.as_deref().filter(|id| !id.is_empty()) {
+            let (run_id, id) = (run_id.to_owned(), id.to_owned());
+            let arrived_at = chrono::Utc::now().timestamp();
+            let dbs = orch.db.clone();
+            cairn_common::task::spawn(async move {
+                if let Ok(db) = crate::execution::routing::owning_db_for_run(&dbs, &run_id).await {
+                    if let Err(error) = crate::orchestrator::lifecycle::record_late_callback(
+                        &db, &run_id, tool, &id, arrived_at,
+                    )
+                    .await
+                    {
+                        log::warn!("Late callback telemetry for {run_id}: {error}");
+                    }
+                }
+            });
+        }
+    }
+}
+
 /// Dispatch a tool call to the appropriate cairn-core handler.
 ///
 /// On the way out, queued user follow-ups, child side-channel notices, and this

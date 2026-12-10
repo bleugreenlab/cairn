@@ -327,6 +327,10 @@ impl CodexControl {
 }
 
 impl SessionControl for CodexControl {
+    fn correlates_mcp_callbacks(&self) -> bool {
+        true
+    }
+
     /// The first `turn/start`. Unlike a later turn it carries the output
     /// schema, and it leaves effort and service tier to the thread.
     fn open_turn(

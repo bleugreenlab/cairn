@@ -28,7 +28,7 @@ use crate::storage::{run_db_blocking, DbResult, LocalDb, RowExt};
 use crate::transcripts::stream_store::{self, EventInsert};
 use cairn_common::ids;
 use cairn_session::agent_process::stream::{ToolUseInfo, TranscriptJson};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Why a turn's open calls are being answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -477,6 +477,9 @@ pub(crate) fn lost_call_answer(
 #[derive(Debug, Clone)]
 struct RecordedCall {
     tool: ToolUseInfo,
+    issued_at: i64,
+    first_assistant_at: i64,
+    message_index: usize,
     session_id: Option<String>,
     parent_tool_use_id: Option<String>,
 }
@@ -487,7 +490,7 @@ struct RecordedCall {
 /// `event_type`, it walks every assistant and tool_result event in the table
 /// and filters run and turn afterwards (about 850 ms on a 4.4M-event database).
 /// A turn's own events are a seek on `idx_events_turn_id`.
-pub(crate) const RECORDED_CALLS_SQL: &str = "SELECT data
+pub(crate) const RECORDED_CALLS_SQL: &str = "SELECT data, created_at
      FROM events
      WHERE +run_id = ?1
        AND turn_id = ?2
@@ -499,7 +502,7 @@ async fn recorded_calls(
     db: &LocalDb,
     run_id: &str,
     turn_id: &str,
-) -> DbResult<(Vec<RecordedCall>, HashSet<String>)> {
+) -> DbResult<(Vec<RecordedCall>, HashMap<String, i64>)> {
     let run_id = run_id.to_string();
     let turn_id = turn_id.to_string();
     db.read(|conn| {
@@ -510,17 +513,25 @@ async fn recorded_calls(
                 .query(RECORDED_CALLS_SQL, (run_id.as_str(), turn_id.as_str()))
                 .await?;
             let mut calls = Vec::new();
-            let mut completed = HashSet::new();
+            let mut completed = HashMap::new();
+            let mut message_index = 0;
+            let mut first_assistant_at = None;
             while let Some(row) = rows.next().await? {
                 let data = row.text(0)?;
+                let at = row.i64(1)?;
                 let Ok(event) = serde_json::from_str::<TranscriptEvent>(&data) else {
                     continue;
                 };
                 match event.event_type.as_str() {
                     "assistant" => {
+                        message_index += 1;
+                        let first_assistant_at = *first_assistant_at.get_or_insert(at);
                         for tool in event.tool_uses.unwrap_or_default() {
                             calls.push(RecordedCall {
                                 tool,
+                                issued_at: at,
+                                first_assistant_at,
+                                message_index,
                                 session_id: event.session_id.clone(),
                                 parent_tool_use_id: event.parent_tool_use_id.clone(),
                             });
@@ -528,7 +539,7 @@ async fn recorded_calls(
                     }
                     "tool_result" => {
                         if let Some(tool_use_id) = event.tool_use_id {
-                            completed.insert(tool_use_id);
+                            completed.entry(tool_use_id).or_insert(at);
                         }
                     }
                     _ => {}
@@ -551,9 +562,129 @@ pub(crate) async fn open_call_names(
     let (calls, completed) = recorded_calls(db, run_id, turn_id).await?;
     Ok(calls
         .into_iter()
-        .filter(|call| !completed.contains(&call.tool.id))
+        .filter(|call| !completed.contains_key(&call.tool.id))
         .map(|call| normalized_tool_name(&call.tool.name).to_string())
         .collect())
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct MissingCallback {
+    pub(crate) tool: &'static str,
+    pub(crate) tool_use_id: String,
+    pub(crate) waited_seconds: i64,
+    pub(crate) eligible_since: i64,
+    pub(crate) preceding_siblings: Vec<String>,
+    pub(crate) undispatched_siblings: Vec<(&'static str, String)>,
+}
+
+fn tracked_callback_tool(call: &RecordedCall) -> Option<&'static str> {
+    if call.parent_tool_use_id.is_some() || call.tool.id.is_empty() {
+        return None;
+    }
+    match call.tool.name.as_str() {
+        "mcp__cairn__read" => Some("read"),
+        "mcp__cairn__write" => Some("write"),
+        "mcp__cairn__run" => Some("run"),
+        _ => None,
+    }
+}
+
+/// A serial client cannot dispatch later siblings while its first unanswered
+/// call is missing. Report it without classifying those later siblings as overdue.
+pub(crate) async fn missing_callback(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    run_id: &str,
+    turn_id: &str,
+    now: i64,
+) -> DbResult<Option<MissingCallback>> {
+    use cairn_session::agent_process::{
+        host_calls::{callback_eligible_since, CALLBACK_NEAR_BOUND_SECS},
+        process::CallbackArrival,
+    };
+    if !orch
+        .process_state
+        .can_detect_missing_callback(run_id, turn_id)
+    {
+        return Ok(None);
+    }
+    let (calls, completed) = recorded_calls(db, run_id, turn_id).await?;
+    let mut seen = HashSet::new();
+    let mut open = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| !completed.contains_key(&call.tool.id) && seen.insert(&call.tool.id));
+    let Some((index, call)) = open.next() else {
+        return Ok(None);
+    };
+    if !orch
+        .process_state
+        .callback_tracking_precedes(run_id, turn_id, call.first_assistant_at)
+    {
+        return Ok(None);
+    }
+    let Some(tool) = tracked_callback_tool(call) else {
+        return Ok(None);
+    };
+    let mut undispatched_siblings = Vec::new();
+    for (_, sibling) in open {
+        let Some(sibling_tool) = tracked_callback_tool(sibling) else {
+            return Ok(None);
+        };
+        if sibling.message_index != call.message_index
+            || orch
+                .process_state
+                .callback_arrival(run_id, turn_id, sibling_tool, &sibling.tool.id)
+                != CallbackArrival::NotObserved
+        {
+            return Ok(None);
+        }
+        undispatched_siblings.push((sibling_tool, sibling.tool.id.clone()));
+    }
+    if orch
+        .process_state
+        .callback_arrival(run_id, turn_id, tool, &call.tool.id)
+        != CallbackArrival::NotObserved
+    {
+        return Ok(None);
+    }
+    let preceding: Vec<_> = calls[..index]
+        .iter()
+        .rev()
+        .take_while(|sibling| sibling.message_index == call.message_index)
+        .collect();
+    let Some(eligible_since) = callback_eligible_since(
+        call.issued_at,
+        preceding
+            .iter()
+            .map(|sibling| completed.get(&sibling.tool.id).copied()),
+    ) else {
+        return Ok(None);
+    };
+    let waited_seconds = now.saturating_sub(eligible_since);
+    if waited_seconds < CALLBACK_NEAR_BOUND_SECS {
+        return Ok(None);
+    }
+    let owned = answered_or_actively_owned_ids(db, run_id).await?;
+    if owned.contains(&call.tool.id)
+        || undispatched_siblings
+            .iter()
+            .any(|(_, id)| owned.contains(id))
+    {
+        return Ok(None);
+    }
+    Ok(Some(MissingCallback {
+        tool,
+        tool_use_id: call.tool.id.clone(),
+        waited_seconds,
+        eligible_since,
+        preceding_siblings: preceding
+            .iter()
+            .rev()
+            .map(|call| call.tool.id.clone())
+            .collect(),
+        undispatched_siblings,
+    }))
 }
 
 async fn user_stop_results(
@@ -587,7 +718,7 @@ async fn user_stop_results(
     }
     // Outside the transcript read: a write still applying items is waited for.
     for call in writes {
-        if completed.contains(&call.tool.id) {
+        if completed.contains_key(&call.tool.id) {
             continue;
         }
         let result = stopped_write_result(
@@ -616,7 +747,7 @@ async fn user_stop_results(
     }
     Ok(candidates
         .into_iter()
-        .filter(|candidate| !completed.contains(&candidate.tool_use_id))
+        .filter(|candidate| !completed.contains_key(&candidate.tool_use_id))
         .collect())
 }
 

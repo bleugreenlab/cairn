@@ -42,9 +42,18 @@ pub(crate) const CHILD_THREADS: Reporter = Reporter {
     urgency_reason: "A failed child is stopped until its parent steers or closes it.",
 };
 
+pub(crate) const TOOL_CALLBACK_WATCHDOG: Reporter = Reporter {
+    name: "tool callback watchdog",
+    uri: "cairn://reporters/tool-callback-watchdog",
+    reports: "A live tool use with no recorded Cairn callback after the observation bound.",
+    urgency: DeliveryUrgency::Steer,
+    urgency_reason: "An owner's intervention may be needed to unblock the node.",
+};
+
 pub const ALL: &[Reporter] = &[
     MAIN_CADENCE,
     JJ_BRANCH_RECOVERY,
     DEFAULT_BRANCH_WATCH,
     CHILD_THREADS,
+    TOOL_CALLBACK_WATCHDOG,
 ];

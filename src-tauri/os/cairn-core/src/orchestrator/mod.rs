@@ -4306,6 +4306,7 @@ impl Orchestrator {
                     // only handle on its process; close both before the warm
                     // trim and promotion measure the lanes.
                     crate::execution::jobs::heal_settled_call_admissions(&orch, None);
+                    crate::orchestrator::lifecycle::sweep_missing_callbacks(&orch);
                     crate::orchestrator::lifecycle::sweep_stranded_watchdog_jobs(&orch);
                     // Before the warm trim, so a job whose warm process is the
                     // only thing that can continue it is continued on that

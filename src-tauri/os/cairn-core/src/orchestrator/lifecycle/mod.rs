@@ -112,7 +112,9 @@ pub(crate) use unowned_running::{render_unowned_push_body, sweep_unowned_running
 #[cfg(test)]
 pub(crate) use unowned_running::{sweep_unowned_running_in, UNOWNED_OWED_SECS};
 pub(crate) use watchdog_recovery::notify_watchdog_successor_started;
-pub(crate) use watchdog_recovery::sweep_stranded_watchdog_jobs;
+pub(crate) use watchdog_recovery::{
+    record_late_callback, sweep_missing_callbacks, sweep_stranded_watchdog_jobs,
+};
 pub(crate) use watchdog_recovery::{
     recover_provider_watchdog, ProviderWatchdogRecovery, ALREADY_TERMINAL_RECONCILED_REASON,
 };

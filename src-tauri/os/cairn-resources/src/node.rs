@@ -3078,6 +3078,26 @@ pub(super) async fn read_node(
     // the latest assistant line. Skipped entirely for a node with no events yet.
     if let Some(activity) = &activity {
         output.push_str(&render_node_activity(activity));
+        let waiting_seconds = db.query_opt(
+            "SELECT unixepoch() - json_extract(e.detail_json, '$.call.eligible_since')
+             FROM jobs j JOIN turns t ON t.id = j.current_turn_id
+             JOIN runner_events e ON json_extract(e.detail_json, '$.turn_id') = t.id
+             WHERE j.id = ?1 AND t.state = 'running' AND e.kind = 'tool_call_not_received'
+               AND json_extract(e.detail_json, '$.arrived_late_after_s') IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM events a WHERE a.turn_id = t.id
+                     AND +a.event_type = 'tool_result'
+                     AND json_extract(a.data, '$.toolUseId') = json_extract(e.detail_json, '$.call.tool_use_id')
+               )
+             ORDER BY e.occurred_at_ms DESC LIMIT 1",
+            (job.id.clone(),), |row| row.i64(0),
+        ).await.ok().flatten();
+        if let Some(seconds) = waiting_seconds {
+            output.push_str(&format!(
+                "\nWaiting on a tool call Cairn has no record of receiving ({} min).\n",
+                seconds.max(0) / 60,
+            ));
+        }
         output.push('\n');
     }
 

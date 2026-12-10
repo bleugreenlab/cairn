@@ -787,6 +787,11 @@ pub enum InterruptDisposition {
 
 /// The only writer to a live session.
 pub trait SessionControl: Send + Any {
+    /// The provider sends its streamed tool-use ID on Cairn MCP callbacks.
+    fn correlates_mcp_callbacks(&self) -> bool {
+        false
+    }
+
     /// The conversation's first turn. It is its own operation because each
     /// CLI's opening message differs from a later one (Claude's carries no
     /// session reference; Codex's first `turn/start` carries the output

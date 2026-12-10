@@ -269,6 +269,16 @@ impl GoalControl {
     }
 }
 
+/// Whether the runner observed the callback for a streamed tool use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallbackArrival {
+    Received(i64),
+    NotObserved,
+    Unknown,
+}
+
+const MAX_TRACKED_CALLBACKS_PER_TURN: usize = 4096;
+
 /// A live process attachment with the control that writes to its session.
 pub struct RunHandle {
     /// The child process handle
@@ -328,6 +338,11 @@ pub struct RunHandle {
     pub last_recommend_pos: Arc<Mutex<Option<Vec<u8>>>>,
     /// Turn-scoped polling counts for waiting nudges. Self-resets on turn change.
     turn_poll_counts: Arc<Mutex<TurnPollCounts>>,
+    /// None means observation was incomplete: absence cannot prove nondelivery.
+    callback_arrivals: Option<HashMap<(String, String), i64>>,
+    callback_turn_id: Option<String>,
+    callback_bound_at: Option<i64>,
+    correlates_mcp_callbacks: bool,
     /// Whether the backend driving this run owns its turn/tool loop in-process
     /// (OpenRouter). Owned-loop runs suspend on a foreground question or inline
     /// task instead of inline-waiting; warm-process backends (Claude/Codex)
@@ -393,6 +408,15 @@ impl RunHandle {
         session_id: Option<String>,
         job_id: Option<String>,
     ) -> Self {
+        let correlates_mcp_callbacks = control
+            .lock()
+            .ok()
+            .and_then(|control| {
+                control
+                    .as_ref()
+                    .map(|control| control.correlates_mcp_callbacks())
+            })
+            .unwrap_or(false);
         Self {
             child,
             control,
@@ -417,6 +441,10 @@ impl RunHandle {
             consumed_seeded: Arc::new(AtomicBool::new(false)),
             last_recommend_pos: Arc::new(Mutex::new(None)),
             turn_poll_counts: Arc::new(Mutex::new(TurnPollCounts::default())),
+            callback_arrivals: Some(HashMap::new()),
+            callback_turn_id: None,
+            callback_bound_at: None,
+            correlates_mcp_callbacks,
             owns_turn_loop: false,
             pending_suspend: Arc::new(Mutex::new(None)),
             seen_affordances: Arc::new(Mutex::new(HashSet::new())),
@@ -474,6 +502,15 @@ impl RunHandle {
         if self.current_turn_id() != Some(turn_id) {
             self.turn_accounting_only = Arc::new(AtomicBool::new(false));
             self.turn_forward = Arc::new(Mutex::new(ProviderOwnerLink::default()));
+        }
+        // The first callback can beat the first turn binding. Do not erase its
+        // receipt; only a distinct successor retires the previous turn's data.
+        if self.callback_turn_id.as_deref() != Some(turn_id) {
+            if self.callback_turn_id.is_some() {
+                self.callback_arrivals = Some(HashMap::new());
+            }
+            self.callback_turn_id = Some(turn_id.to_string());
+            self.callback_bound_at = Some(chrono::Utc::now().timestamp());
         }
         self.occupancy = RunOccupancy::ServingTurn(turn_id.to_string());
         self.last_activity = Instant::now();
@@ -1550,6 +1587,77 @@ impl AgentProcessState {
             .expect("registration checked under the same lock")
             .yield_for_host(&owner.turn_id);
         true
+    }
+
+    pub fn can_detect_missing_callback(&self, run_id: &str, turn_id: &str) -> bool {
+        self.processes.lock().ok().is_some_and(|processes| {
+            processes.get(run_id).is_some_and(|process| {
+                process.correlates_mcp_callbacks
+                    && matches!(&process.occupancy, RunOccupancy::ServingTurn(id) if id == turn_id)
+                    && process.callback_arrivals.is_some()
+            })
+        })
+    }
+
+    /// Whole-second transcript timestamps cannot prove ordering within a second.
+    pub fn callback_tracking_precedes(&self, run_id: &str, turn_id: &str, at: i64) -> bool {
+        self.processes.lock().ok().is_some_and(|processes| {
+            processes.get(run_id).is_some_and(|process| {
+                process.callback_turn_id.as_deref() == Some(turn_id)
+                    && process
+                        .callback_bound_at
+                        .is_some_and(|bound_at| bound_at < at)
+            })
+        })
+    }
+
+    /// Observe receipt before dispatch can queue, block, or reject the request.
+    pub fn record_callback_arrival(&self, run_id: &str, tool: &str, tool_use_id: Option<&str>) {
+        let Ok(mut processes) = self.processes.lock() else {
+            return;
+        };
+        let Some(process) = processes.get_mut(run_id) else {
+            return;
+        };
+        let Some(arrivals) = &mut process.callback_arrivals else {
+            return;
+        };
+        let Some(id) = tool_use_id.filter(|id| !id.is_empty()) else {
+            process.callback_arrivals = None;
+            return;
+        };
+        if arrivals.len() >= MAX_TRACKED_CALLBACKS_PER_TURN || id.len() > 1024 {
+            process.callback_arrivals = None;
+            return;
+        }
+        arrivals
+            .entry((tool.to_string(), id.to_string()))
+            .or_insert_with(|| chrono::Utc::now().timestamp());
+    }
+
+    pub fn callback_arrival(
+        &self,
+        run_id: &str,
+        turn_id: &str,
+        tool: &str,
+        tool_use_id: &str,
+    ) -> CallbackArrival {
+        let Ok(processes) = self.processes.lock() else {
+            return CallbackArrival::Unknown;
+        };
+        let Some(process) = processes.get(run_id) else {
+            return CallbackArrival::Unknown;
+        };
+        if process.current_turn_id() != Some(turn_id) {
+            return CallbackArrival::Unknown;
+        }
+        let Some(arrivals) = &process.callback_arrivals else {
+            return CallbackArrival::Unknown;
+        };
+        arrivals
+            .get(&(tool.to_string(), tool_use_id.to_string()))
+            .copied()
+            .map_or(CallbackArrival::NotObserved, CallbackArrival::Received)
     }
 
     /// Begin a turn on a process.
@@ -2725,6 +2833,45 @@ mod tests {
             assert_eq!(handle.last_activity, activity);
             assert!(flag.load(Ordering::Acquire));
         }
+    }
+
+    #[test]
+    fn callback_arrival_distinguishes_absence_from_incomplete_observation() {
+        let state = AgentProcessState::default();
+        state.processes.lock().unwrap().register(
+            "run-1".into(),
+            RunHandle::test_handle(Some("session-1"), Some("job-1")),
+        );
+        state.record_callback_arrival("run-1", "write", Some("call-1"));
+        state.begin_turn("run-1", "turn-1");
+        let arrival = |turn, tool, id| state.callback_arrival("run-1", turn, tool, id);
+        assert!(matches!(
+            arrival("turn-1", "write", "call-1"),
+            CallbackArrival::Received(_)
+        ));
+        assert_eq!(
+            arrival("turn-1", "run", "call-1"),
+            CallbackArrival::NotObserved
+        );
+        assert_eq!(
+            arrival("turn-1", "write", "call-2"),
+            CallbackArrival::NotObserved
+        );
+        state.record_callback_arrival("run-1", "write", None);
+        assert_eq!(
+            arrival("turn-1", "write", "call-2"),
+            CallbackArrival::Unknown
+        );
+
+        state.begin_turn("run-1", "turn-2");
+        assert_eq!(
+            arrival("turn-1", "write", "call-1"),
+            CallbackArrival::Unknown
+        );
+        assert_eq!(
+            arrival("turn-2", "write", "call-1"),
+            CallbackArrival::NotObserved
+        );
     }
 
     #[test]

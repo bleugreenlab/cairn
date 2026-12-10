@@ -91,10 +91,41 @@ impl Drop for HostCallGuard {
     }
 }
 
+/// Time from the persisted assistant event's creation timestamp (stream-open
+/// time for Claude), or the latest preceding sibling result, whichever is later.
+pub const CALLBACK_ARRIVAL_BOUND_SECS: i64 = 450;
+
+pub const CALLBACK_NEAR_BOUND_SECS: i64 = CALLBACK_ARRIVAL_BOUND_SECS - 60;
+
+/// Earlier calls in the same assistant message may hold a serial client's
+/// dispatch queue. A missing answer is different from a late answer: until it
+/// arrives, there is no eligible clock for its later siblings.
+pub fn callback_eligible_since(
+    issued_at: i64,
+    preceding_answers: impl IntoIterator<Item = Option<i64>>,
+) -> Option<i64> {
+    preceding_answers
+        .into_iter()
+        .try_fold(issued_at, |since, answered_at| {
+            answered_at.map(|answered_at| since.max(answered_at))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn serial_queue_time_is_not_counted_against_callback_delivery() {
+        assert_eq!(callback_eligible_since(100, []), Some(100));
+        assert_eq!(callback_eligible_since(100, [None]), None);
+        assert_eq!(
+            callback_eligible_since(100, [Some(80), Some(900)]),
+            Some(900)
+        );
+        assert_eq!(callback_eligible_since(100, [Some(900), None]), None);
+    }
 
     #[derive(Default)]
     struct Recording {

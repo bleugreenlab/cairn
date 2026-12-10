@@ -408,6 +408,10 @@ impl ClaudeControl {
 }
 
 impl SessionControl for ClaudeControl {
+    fn correlates_mcp_callbacks(&self) -> bool {
+        true
+    }
+
     fn open_turn(&mut self, content: &MessageContent, author: InputAuthor) -> Result<(), String> {
         let content = claude_stream::build_message_content(content)?;
         let mut initial_message = json!({

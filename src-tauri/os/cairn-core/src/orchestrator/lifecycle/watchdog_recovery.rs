@@ -1160,6 +1160,219 @@ pub(super) fn current_recovery_target(
     })
 }
 
+const MISSING_CALLBACK_KIND: &str = "tool_call_not_received";
+const NEAR_CALLBACK_KIND: &str = "tool_call_near_bound";
+
+pub(crate) async fn record_late_callback(
+    db: &LocalDb,
+    run_id: &str,
+    tool: &str,
+    id: &str,
+    arrived_at: i64,
+) -> crate::storage::DbResult<()> {
+    let args = (run_id.to_string(), tool.to_string(), id.to_string());
+    let predicate = "kind IN ('tool_call_not_received', 'tool_call_near_bound')
+        AND json_extract(detail_json, '$.run_id') = ?1
+        AND json_extract(detail_json, '$.call.tool') = ?2
+        AND json_extract(detail_json, '$.call.tool_use_id') = ?3
+        AND json_extract(detail_json, '$.arrived_late_after_s') IS NULL";
+    if db
+        .query_opt(
+            format!("SELECT 1 FROM runner_events WHERE {predicate} LIMIT 1"),
+            args.clone(),
+            |_| Ok(()),
+        )
+        .await?
+        .is_some()
+    {
+        db.execute(
+            format!("UPDATE runner_events SET detail_json = json_set(detail_json, '$.arrived_late_after_s',
+                       max(0, ?4 - json_extract(detail_json, '$.call.eligible_since')))
+                     WHERE {predicate}"),
+            (args.0, args.1, args.2, arrived_at),
+        ).await?;
+    }
+    Ok(())
+}
+
+pub(crate) fn sweep_missing_callbacks(orch: &Orchestrator) {
+    for run_id in orch.process_state.run_ids() {
+        if let Err(error) = detect_missing_callback(orch, &run_id, chrono::Utc::now().timestamp()) {
+            log::warn!("Missing callback observation for {run_id}: {error}");
+        }
+    }
+}
+
+pub(super) fn detect_missing_callback(
+    orch: &Orchestrator,
+    run_id: &str,
+    now: i64,
+) -> Result<(), String> {
+    use cairn_session::agent_process::{
+        host_calls::CALLBACK_ARRIVAL_BOUND_SECS, process::CallbackArrival,
+    };
+    let Some(turn_id) = orch.process_state.get_current_turn_id(run_id) else {
+        return Ok(());
+    };
+    if !orch
+        .process_state
+        .can_detect_missing_callback(run_id, &turn_id)
+    {
+        return Ok(());
+    }
+    let (db, candidate) = run_db_blocking(|| async {
+        let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let candidate = super::unanswered_calls::missing_callback(orch, &db, run_id, &turn_id, now)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok((db, candidate))
+    })?;
+    let Some(call) = candidate else {
+        return Ok(());
+    };
+    let Some(job_id) = run_db_blocking(|| async {
+        db.query_opt(
+            "SELECT job_id FROM runs WHERE id = ?1",
+            (run_id.to_string(),),
+            |row| row.opt_text(0),
+        )
+        .await
+        .map(Option::flatten)
+        .map_err(|error| error.to_string())
+    })?
+    else {
+        return Ok(());
+    };
+    let lock = orch.job_launch_lock(&job_id);
+    let Ok(guard) = lock.try_lock() else {
+        return Ok(());
+    };
+    let (kind, outcome) = if call.waited_seconds >= CALLBACK_ARRIVAL_BOUND_SECS {
+        (MISSING_CALLBACK_KIND, "detected")
+    } else {
+        (NEAR_CALLBACK_KIND, "near_bound")
+    };
+    if orch
+        .process_state
+        .callback_arrival(run_id, &turn_id, call.tool, &call.tool_use_id)
+        != CallbackArrival::NotObserved
+    {
+        return Ok(());
+    }
+    let event_id = uuid::Uuid::now_v7().to_string();
+    let saved =
+        run_db_blocking(|| async {
+            db.execute(
+            "INSERT INTO runner_events(id, runner_incarnation, kind, occurred_at_ms, detail_json)
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE EXISTS (
+               SELECT 1 FROM jobs j JOIN turns t ON t.id = j.current_turn_id
+               JOIN runs r ON r.id = t.run_id
+               WHERE j.id = ?9 AND t.id = ?7 AND r.id = ?6
+                 AND r.status = 'live' AND t.state = 'running'
+             ) AND NOT EXISTS (
+               SELECT 1 FROM runner_events WHERE kind = ?3
+               AND json_extract(detail_json, '$.run_id') = ?6
+               AND json_extract(detail_json, '$.turn_id') = ?7
+               AND json_extract(detail_json, '$.call.tool_use_id') = ?8
+             )",
+            cairn_db::turso::params![
+                event_id.as_str(), orch.fleet.runner_incarnation().unwrap_or("embedded"),
+                kind, now * 1000, serde_json::json!({
+                    "job_id": job_id, "run_id": run_id, "turn_id": turn_id,
+                    "call": call, "outcome": outcome,
+                }).to_string(),
+                run_id, turn_id.as_str(), call.tool_use_id.as_str(), job_id.as_str(),
+            ],
+        ).await.map_err(|error| error.to_string())
+        })?;
+    drop(guard);
+    if saved == 0 {
+        return Ok(());
+    }
+    // Ingress may have checked for a row just before we inserted it.
+    if let CallbackArrival::Received(at) =
+        orch.process_state
+            .callback_arrival(run_id, &turn_id, call.tool, &call.tool_use_id)
+    {
+        run_db_blocking(|| async {
+            record_late_callback(&db, run_id, call.tool, &call.tool_use_id, at)
+                .await
+                .map_err(|error| error.to_string())
+        })?;
+        return Ok(());
+    }
+    if kind == MISSING_CALLBACK_KIND {
+        let orch = orch.clone();
+        let db = db.clone();
+        cairn_common::task::spawn(async move {
+            if let Err(error) = notify_missing_callback(&orch, &db, &job_id, &event_id, &call).await
+            {
+                log::warn!("Missing callback notice for {job_id}: {error}");
+            }
+        });
+    }
+    Ok(())
+}
+
+async fn notify_missing_callback(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+    event_id: &str,
+    call: &super::unanswered_calls::MissingCallback,
+) -> Result<(), String> {
+    use crate::messages::{delivery, reporters::TOOL_CALLBACK_WATCHDOG};
+    let owner = db
+        .query_opt(
+            "SELECT j.parent_job_id, COALESCE(j.thread_id, i.parent_thread_id)
+         FROM jobs j LEFT JOIN issues i ON i.id = j.issue_id WHERE j.id = ?1",
+            (job_id.to_string(),),
+            |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some((parent, thread)) = owner else {
+        return Ok(());
+    };
+    let node = delivery::node_uri_for_job(db, job_id)
+        .await
+        .unwrap_or_else(|| job_id.to_string());
+    let message = format!(
+        "{node} has waited {} seconds on a `{}` call Cairn has no record of receiving. The call may be lost or merely unrecorded. You can interrupt or stop the node, or send it a message. Check what happened before retrying.",
+        call.waited_seconds, call.tool,
+    );
+    let reporter = TOOL_CALLBACK_WATCHDOG;
+    if let Some(parent) = parent {
+        delivery::queue_system_direct_once_to_job(
+            orch,
+            &parent,
+            &message,
+            reporter.urgency,
+            event_id,
+        )
+    } else if let Some(thread) = thread {
+        delivery::append_thread_message(
+            orch,
+            db,
+            &thread,
+            delivery::ThreadSender::System {
+                name: reporter.name,
+                uri: reporter.uri,
+            },
+            &message,
+            reporter.urgency,
+        )
+        .await
+        .map(|_| ())
+    } else {
+        log::warn!("{message}");
+        Ok(())
+    }
+}
+
 pub(crate) fn sweep_stranded_watchdog_jobs(orch: &Orchestrator) -> usize {
     const STRANDED_GRACE_SECS: i64 = 120;
     let db = orch.db.local.clone();

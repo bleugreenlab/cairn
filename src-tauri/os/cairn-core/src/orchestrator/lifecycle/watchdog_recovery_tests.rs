@@ -734,6 +734,125 @@ fn register_warm_codex_process(
     requests
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn callback_diagnostic_distinguishes_serial_delivery_from_nondelivery() {
+    use super::watchdog_recovery::{detect_missing_callback, record_late_callback};
+
+    let (orch, _) = active_watchdog_fixture("callback-diagnostic").await;
+    let db = &orch.db.local;
+    register_warm_codex_process(&orch, Some("provider-turn"));
+    orch.process_state.begin_turn("run", "turn");
+    let issued = chrono::Utc::now().timestamp() + 2;
+    let answered = issued + 798;
+    db.execute_script(format!(
+        r#"INSERT INTO events(id,run_id,turn_id,sequence,timestamp,event_type,data,created_at)
+        VALUES
+        ('calls','run','turn',1,{issued},'assistant',
+          '{{"eventType":"assistant","isError":false,"toolUses":[
+            {{"id":"first","name":"mcp__cairn__write","input":{{}}}},
+            {{"id":"second","name":"mcp__cairn__run","input":{{}}}}
+          ]}}',{issued}),
+        ('answer','run','turn',2,{answered},'tool_result',
+          '{{"eventType":"tool_result","isError":false,"toolUseId":"first","toolResult":"done"}}',{answered});"#,
+    )).await.unwrap();
+    orch.process_state
+        .record_callback_arrival("run", "write", Some("first"));
+    // 798 seconds elapsed in the predecessor, not in the second call's queue.
+    detect_missing_callback(&orch, "run", answered).unwrap();
+    let count = |kind: &'static str| async move {
+        db.query_opt(
+            "SELECT count(*) FROM runner_events WHERE kind = ?1",
+            (kind,),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    assert_eq!(count("tool_call_not_received").await, 0);
+    // The benign specimen's read arrived 14 ms after write release. Both
+    // observations are in the same transcript second, well below either bound.
+    orch.process_state
+        .record_callback_arrival("run", "read", Some("serial-read"));
+    db.execute(
+        "UPDATE events SET data = replace(replace(data, 'mcp__cairn__run', 'mcp__cairn__read'),
+         'second', 'serial-read') WHERE id = 'calls'",
+        (),
+    )
+    .await
+    .unwrap();
+    detect_missing_callback(&orch, "run", answered + 450).unwrap();
+    assert_eq!(count("tool_call_not_received").await, 0);
+    // In the loss specimen the preceding write answered, but the next run
+    // never reached ingress. Do not let the unrelated read satisfy its ID.
+    db.execute(
+        "UPDATE events SET data = replace(replace(data, 'mcp__cairn__read', 'mcp__cairn__run'),
+         'serial-read', 'second') WHERE id = 'calls'",
+        (),
+    )
+    .await
+    .unwrap();
+    detect_missing_callback(&orch, "run", answered + 390).unwrap();
+    assert_eq!(count("tool_call_near_bound").await, 1);
+    detect_missing_callback(&orch, "run", answered + 450).unwrap();
+    detect_missing_callback(&orch, "run", answered + 480).unwrap();
+    assert_eq!(count("tool_call_not_received").await, 1);
+    assert_eq!(
+        orch.process_state.get_current_turn_id("run").as_deref(),
+        Some("turn")
+    );
+    assert_eq!(
+        super::unanswered_calls::open_call_names(db, "run", "turn")
+            .await
+            .unwrap(),
+        ["run"]
+    );
+    record_late_callback(db, "run", "run", "second", answered + 477)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.query_opt(
+            "SELECT json_extract(detail_json, '$.arrived_late_after_s') FROM runner_events
+             WHERE kind = 'tool_call_not_received'",
+            (),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap(),
+        Some(477)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rebound_callback_tracking_cannot_diagnose_an_existing_assistant_event() {
+    let (orch, _) = active_watchdog_fixture("callback-rebound").await;
+    let db = &orch.db.local;
+    let issued = chrono::Utc::now().timestamp() - 600;
+    db.execute_script(format!(
+        r#"INSERT INTO events(id,run_id,turn_id,sequence,timestamp,event_type,data,created_at)
+        VALUES ('old-call','run','turn',1,{issued},'assistant',
+          '{{"eventType":"assistant","isError":false,"toolUses":[
+            {{"id":"old","name":"mcp__cairn__run","input":{{}}}}
+          ]}}',{issued});"#,
+    ))
+    .await
+    .unwrap();
+    register_warm_codex_process(&orch, Some("provider-turn"));
+    orch.process_state.begin_turn("run", "turn");
+    super::watchdog_recovery::detect_missing_callback(&orch, "run", chrono::Utc::now().timestamp())
+        .unwrap();
+    assert_eq!(
+        db.query_opt(
+            "SELECT count(*) FROM runner_events WHERE kind = 'tool_call_not_received'",
+            (),
+            |row| row.i64(0)
+        )
+        .await
+        .unwrap(),
+        Some(0)
+    );
+}
+
 /// The 11-07 specimen (cairn/6410), in its production row shape. A lease whose
 /// worker had stopped tending it passed its deadline while the turn was still
 /// working; the turn then completed, the run went warm and the job carried on,
