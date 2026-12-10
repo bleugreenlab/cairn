@@ -1961,16 +1961,13 @@ fn journal_line(row: &JournalRow) -> String {
 /// The live headlines, newest first. Live lines past the read are counted on
 /// one line with the query that lists them.
 fn render_headlines(record: &ThreadRecord) -> String {
-    let cursor = record.headline_cursor.as_ref();
-    let read_through = format!(
-        "{}\n",
-        cairn_core::threads::headlines::read_through_line(cursor, record.read_at)
-    );
+    let reader = &record.headline_reader;
+    let read_through = format!("{}\n", reader.read_through_line(record.read_at));
     if record.headlines.is_empty() && record.headlines_live == 0 {
-        // Past lines may all have expired; how far he read them still says
-        // whether he knows.
+        // Past lines may all have expired; how far the reader read them still
+        // says whether it knows.
         let mut out = format!("{HEADLINES_EMPTY_NOTICE}\n");
-        if cursor.is_some() {
+        if reader.cursor.is_some() {
             out.push_str(&read_through);
         }
         return out;
@@ -1980,7 +1977,7 @@ fn render_headlines(record: &ThreadRecord) -> String {
         record
             .headlines
             .iter()
-            .map(|row| headline_line(row, cursor)),
+            .map(|row| headline_line(row, reader)),
     );
     let hidden = record.headlines_live.saturating_sub(record.headlines.len());
     if hidden > 0 {
@@ -1990,14 +1987,14 @@ fn render_headlines(record: &ThreadRecord) -> String {
 }
 
 /// `- #3 · new — line (link) · expires in 5h`, on one line: `new` until the
-/// operator's cursor passes the line, then `seen`; the expiry only within
-/// [`HEADLINE_EXPIRY_NOTICE_SECS`].
+/// reader's cursor (the operator's, or a child's parent's) passes the line,
+/// then `seen`; the expiry only within [`HEADLINE_EXPIRY_NOTICE_SECS`].
 fn headline_line(
     row: &HeadlineRow,
-    cursor: Option<&cairn_core::threads::headlines::HeadlineCursor>,
+    reader: &cairn_core::threads::headlines::ReaderCursor,
 ) -> String {
     let text = row.line.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mark = if cursor.is_some_and(|cursor| cursor.has_seen(row.id)) {
+    let mark = if reader.has_seen(row.id) {
         "seen"
     } else {
         "new"
@@ -4305,7 +4302,7 @@ mod tests {
             journal_recent: Vec::new(),
             headlines: Vec::new(),
             headlines_live: 0,
-            headline_cursor: None,
+            headline_reader: cairn_core::threads::headlines::ReaderCursor::operator_unread(),
             read_at: 0,
             tenets,
             thread_id: "thread".into(),

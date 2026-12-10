@@ -1638,6 +1638,11 @@ const NOTIFICATION_INPUT_EXCEPTIONS: &[(&str, &str, &str)] = &[
         "starts a turn: running",
     ),
     (
+        "mcp/handlers/planning.rs",
+        "check_forward_conn",
+        "rewrites a source question's source_prompt_id to itself, so a forward conflicts with an answer of it; no state change",
+    ),
+    (
         "mcp/handlers/permission.rs",
         "yield_turn_for_host",
         "yields a running turn for the host: neither cancelled nor failed",

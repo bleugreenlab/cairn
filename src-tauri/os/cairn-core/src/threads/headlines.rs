@@ -1,7 +1,13 @@
-//! The operator's side of thread headlines: how far he has read each thread's
-//! `headlines` (a cursor in the main database, `headline_read_cursors`), and
-//! the merged view across a project's threads that `cairn://p/{project}/headlines`
-//! renders.
+//! The reader's side of thread headlines: how far a thread's reader has read
+//! its `headlines`, and the merged view across a project's threads that
+//! `cairn://p/{project}/headlines` renders.
+//!
+//! A top-level thread's headlines are read by the operator (his cursor is
+//! `headline_read_cursors`); a child thread's by its parent (tenet 1510; the
+//! parent's cursor is `parent_headline_cursors`). [`reporting_cursor`] is the
+//! one place that says which reader a thread has, and every reader-facing
+//! line (the seed, the root read, the live cap's retirement) reads through it.
+//! The two cursors never move each other.
 //!
 //! The lines themselves stay in each thread's own store (thread migration
 //! 0006). The merged read opens every active thread's store through the
@@ -119,16 +125,157 @@ pub async fn cursor_conn(
     }
 }
 
-/// The one line a thread reads about its reader: how far he has read, and how
-/// long ago, or that he never has.
-pub fn read_through_line(cursor: Option<&HeadlineCursor>, now: i64) -> String {
-    match cursor {
-        Some(cursor) => format!(
-            "Operator has read through #{}, {}",
-            cursor.seen_through_id,
-            ago(now.saturating_sub(cursor.seen_at))
-        ),
-        None => "Operator has never read your headlines".to_string(),
+/// Who reads a thread's headlines: the operator a top-level thread's, its
+/// parent a child thread's (tenet 1510).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadlineReader {
+    Operator,
+    Parent { parent_thread_id: String },
+}
+
+impl HeadlineReader {
+    /// How a reply to the thread names its reader.
+    pub fn noun(&self) -> &'static str {
+        match self {
+            HeadlineReader::Operator => "the operator",
+            HeadlineReader::Parent { .. } => "your parent",
+        }
+    }
+
+    fn subject(&self) -> &'static str {
+        match self {
+            HeadlineReader::Operator => "Operator",
+            HeadlineReader::Parent { .. } => "Parent",
+        }
+    }
+}
+
+/// A thread's reader and how far that reader has read its headlines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderCursor {
+    pub reader: HeadlineReader,
+    pub cursor: Option<HeadlineCursor>,
+}
+
+impl ReaderCursor {
+    /// The operator, who has never read: a thread with no record of a reader.
+    pub fn operator_unread() -> Self {
+        Self {
+            reader: HeadlineReader::Operator,
+            cursor: None,
+        }
+    }
+
+    /// The highest id the reader has been shown, 0 if none.
+    pub fn seen_through(&self) -> i64 {
+        self.cursor
+            .as_ref()
+            .map_or(0, |cursor| cursor.seen_through_id)
+    }
+
+    pub fn has_seen(&self, id: i64) -> bool {
+        id <= self.seen_through()
+    }
+
+    /// The one line a thread reads about its reader: how far it has read, and
+    /// how long ago, or that it never has.
+    pub fn read_through_line(&self, now: i64) -> String {
+        let subject = self.reader.subject();
+        match &self.cursor {
+            Some(cursor) => format!(
+                "{subject} has read through #{}, {}",
+                cursor.seen_through_id,
+                ago(now.saturating_sub(cursor.seen_at))
+            ),
+            None => format!("{subject} has never read your headlines"),
+        }
+    }
+}
+
+const PARENT_CURSOR_SQL: &str = "SELECT seen_through_id, seen_at, NULL FROM parent_headline_cursors
+                                 WHERE child_thread_id = ?1 AND parent_thread_id = ?2";
+
+/// How far `parent_thread_id` has read child `child_thread_id`'s headlines,
+/// or `None` if it never has.
+pub async fn parent_cursor(
+    db: &LocalDb,
+    child_thread_id: &str,
+    parent_thread_id: &str,
+) -> Result<Option<HeadlineCursor>, String> {
+    db.query_opt(
+        PARENT_CURSOR_SQL,
+        params![child_thread_id.to_string(), parent_thread_id.to_string()],
+        cursor_row,
+    )
+    .await
+    .map_err(|error| format!("failed to read the parent's headline cursor: {error}"))
+}
+
+/// [`parent_cursor`] on a connection a caller already holds.
+pub async fn parent_cursor_conn(
+    conn: &TrackedConnection,
+    child_thread_id: &str,
+    parent_thread_id: &str,
+) -> Result<Option<HeadlineCursor>, String> {
+    let mut rows = conn
+        .query(
+            PARENT_CURSOR_SQL,
+            params![child_thread_id, parent_thread_id],
+        )
+        .await
+        .map_err(|error| format!("failed to read the parent's headline cursor: {error}"))?;
+    match rows.next().await {
+        Ok(Some(row)) => cursor_row(&row)
+            .map(Some)
+            .map_err(|error| format!("failed to decode the parent's headline cursor: {error}")),
+        Ok(None) => Ok(None),
+        Err(error) => Err(format!(
+            "failed to read the parent's headline cursor: {error}"
+        )),
+    }
+}
+
+/// `thread_id`'s reader and that reader's cursor: the operator's for a
+/// top-level thread, its current parent's for a child.
+pub async fn reporting_cursor(db: &LocalDb, thread_id: &str) -> Result<ReaderCursor, String> {
+    let thread_id = thread_id.to_string();
+    db.read(move |conn| {
+        let thread_id = thread_id.clone();
+        Box::pin(async move { Ok(reporting_cursor_conn(conn, &thread_id).await) })
+    })
+    .await
+    .map_err(|error| format!("failed to read the headline reader: {error}"))?
+}
+
+/// [`reporting_cursor`] on a connection a caller already holds.
+pub async fn reporting_cursor_conn(
+    conn: &TrackedConnection,
+    thread_id: &str,
+) -> Result<ReaderCursor, String> {
+    let mut rows = conn
+        .query(
+            "SELECT parent_thread_id FROM threads WHERE id = ?1",
+            params![thread_id],
+        )
+        .await
+        .map_err(|error| format!("failed to read the thread's parent: {error}"))?;
+    let parent = match rows.next().await {
+        Ok(Some(row)) => row
+            .opt_text(0)
+            .map_err(|error| format!("failed to read the thread's parent: {error}"))?,
+        Ok(None) => return Err(format!("thread {thread_id} not found")),
+        Err(error) => return Err(format!("failed to read the thread's parent: {error}")),
+    };
+    drop(rows);
+    match parent {
+        None => Ok(ReaderCursor {
+            reader: HeadlineReader::Operator,
+            cursor: cursor_conn(conn, thread_id).await?,
+        }),
+        Some(parent_thread_id) => Ok(ReaderCursor {
+            cursor: parent_cursor_conn(conn, thread_id, &parent_thread_id).await?,
+            reader: HeadlineReader::Parent { parent_thread_id },
+        }),
     }
 }
 
@@ -174,20 +321,7 @@ pub async fn mark_seen(
             return Err(OPERATOR_ONLY_REFUSAL.to_string())
         }
     }
-    if through < 1 {
-        return Err(format!(
-            "seen.through must be a headline id (1 or more), not {through}"
-        ));
-    }
-    let newest = match super::db_store::open_existing(thread_id).await? {
-        Some(store) => store
-            .query_opt_i64("SELECT MAX(id) FROM headlines", ())
-            .await
-            .map_err(|error| format!("failed to read the thread's headlines: {error}"))?
-            .unwrap_or(0),
-        None => 0,
-    };
-    let through = through.min(newest);
+    let through = clamp_through(thread_id, through).await?;
     if through < 1 {
         return Ok(SeenOutcome {
             moved: false,
@@ -224,6 +358,79 @@ pub async fn mark_seen(
     Ok(SeenOutcome {
         moved,
         cursor: cursor(db, thread_id).await?,
+    })
+}
+
+/// `through` cut to `thread_id`'s newest headline id, so a cursor never claims
+/// a line not yet written (ids only grow, so it would otherwise mark that
+/// future line read). 0 when the thread has none.
+async fn clamp_through(thread_id: &str, through: i64) -> Result<i64, String> {
+    if through < 1 {
+        return Err(format!(
+            "seen.through must be a headline id (1 or more), not {through}"
+        ));
+    }
+    let newest = match super::db_store::open_existing(thread_id).await? {
+        Some(store) => store
+            .query_opt_i64("SELECT MAX(id) FROM headlines", ())
+            .await
+            .map_err(|error| format!("failed to read the thread's headlines: {error}"))?
+            .unwrap_or(0),
+        None => 0,
+    };
+    Ok(through.min(newest))
+}
+
+/// Advance parent `parent_thread_id`'s cursor on child `child_thread_id`'s
+/// headlines through headline `through`: monotonic and clamped as
+/// [`mark_seen`] is. The caller has established that the acting principal is
+/// that parent; the write itself also requires the child to report to it now,
+/// so a cursor is never written for a pair that is not a reporting line. It
+/// never touches the operator's cursor.
+pub async fn mark_parent_seen(
+    db: &LocalDb,
+    child_thread_id: &str,
+    parent_thread_id: &str,
+    through: i64,
+    now: i64,
+) -> Result<SeenOutcome, String> {
+    let through = clamp_through(child_thread_id, through).await?;
+    if through < 1 {
+        return Ok(SeenOutcome {
+            moved: false,
+            cursor: parent_cursor(db, child_thread_id, parent_thread_id).await?,
+        });
+    }
+    let (child, parent) = (child_thread_id.to_string(), parent_thread_id.to_string());
+    let moved = db
+        .write(|conn| {
+            let (child, parent) = (child.clone(), parent.clone());
+            Box::pin(async move {
+                let changed = conn
+                    .execute(
+                        "INSERT INTO parent_headline_cursors
+                                (child_thread_id, parent_thread_id, seen_through_id, seen_at)
+                         SELECT ?1, ?2, ?3, ?4
+                          WHERE EXISTS (SELECT 1 FROM threads
+                                         WHERE id = ?1 AND parent_thread_id = ?2)
+                         ON CONFLICT(child_thread_id, parent_thread_id) DO UPDATE SET
+                                seen_through_id = MAX(
+                                    parent_headline_cursors.seen_through_id,
+                                    excluded.seen_through_id
+                                ),
+                                seen_at = excluded.seen_at
+                         WHERE excluded.seen_through_id > parent_headline_cursors.seen_through_id",
+                        params![child.as_str(), parent.as_str(), through, now],
+                    )
+                    .await?;
+                Ok(changed > 0)
+            })
+        })
+        .await
+        .map_err(|error| format!("failed to move the parent's headline cursor: {error}"))?;
+    Ok(SeenOutcome {
+        moved,
+        cursor: parent_cursor(db, child_thread_id, parent_thread_id).await?,
     })
 }
 

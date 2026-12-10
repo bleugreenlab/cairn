@@ -266,8 +266,8 @@ async fn headline_request(
 /// Write a new headline through the thread store's one write path, so its
 /// table triggers hold it to the ref and until rules and its change is
 /// announced like any other headline's. Past the live cap it retires the
-/// oldest line the operator has read, as a row append does, and returns the
-/// `Adjusted:` line saying which.
+/// oldest line the thread's reader (the operator, or a child's parent) has
+/// read, as a row append does, and returns the `Adjusted:` line saying which.
 async fn write_headline(
     orch: &Orchestrator,
     thread: &SenderThread,

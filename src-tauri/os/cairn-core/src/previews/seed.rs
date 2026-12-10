@@ -106,6 +106,7 @@ const COPY: &[&str] = &[
     "operator_deliveries",
     "operator_messages",
     "operator_notifications",
+    "parent_headline_cursors",
     "post_comments",
     "posts",
     "pr_resolution_attributions",

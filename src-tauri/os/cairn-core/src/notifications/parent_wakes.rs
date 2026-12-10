@@ -227,7 +227,7 @@ async fn question_message(
         })
         .ok_or_else(|| format!("question {} has no address", wake.source_id))?;
     let content = format!(
-        "Child thread {child} asks you, not the operator: {asked}\nAnswer at {question_uri} (patch it with {{answer:\"...\"}}). If it needs the operator, ask your own question in your own words.",
+        "Child thread {child} asks you, not the operator: {asked}\nAnswer at {question_uri} (patch it with {{answer:\"...\"}}). If it needs the operator, ask your own question in your own words with source:\"{question_uri}\": his answer then reaches you and the child's question waits for yours, and if he answers the child directly your question closes as moot.",
         asked = first_question(&questions)
     );
     Ok(Some(Message {

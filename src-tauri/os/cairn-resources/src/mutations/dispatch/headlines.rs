@@ -8,14 +8,20 @@
 //! invoke path is the one writer: it calls
 //! [`cairn_core::threads::headlines::mark_seen`] with the principal it verified.
 //!
+//! A child thread's headlines are read by its parent, not the operator (tenet
+//! 1510), and `{seen:{through:N}}` patched on the child's own `db/headlines`
+//! is that parent's acknowledgement ([`parent_seen`]). Only the parent moves
+//! it, and it moves only the parent's cursor: the operator opening the child
+//! moves his own, and neither ever moves the other.
+//!
 //! A thread's own row writes to its `headlines` table get three things the
 //! generic row grammar does not give other tables:
 //!
-//! - An insert past the live cap retires the oldest line the operator has
-//!   already read ([`make_room`]), in the same transaction as the insert, and
-//!   says so. The cap itself is the store's insert trigger (thread migrations
-//!   0006 and 0008), which cannot see the operator's cursor in the main
-//!   database; this is the path that can.
+//! - An insert past the live cap retires the oldest line its reader (the
+//!   operator, or a child's parent) has already read ([`make_room`]), in the
+//!   same transaction as the insert, and says so. The cap itself is the
+//!   store's insert trigger (thread migrations 0006 and 0008), which cannot
+//!   see the reader's cursor in the main database; this is the path that can.
 //! - `{retire:true}` on a row patch sets `until` to now ([`take_retire`]), so
 //!   retiring needs no clock reading from the agent.
 //! - A patch leaving `until` in the future says the row is live and for how
@@ -23,7 +29,8 @@
 
 use super::super::build_failure;
 use cairn_common::adjustment::Adjustment;
-use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode};
+use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::threads::db_store::{
@@ -55,7 +62,13 @@ const TABLE: &str = "headlines";
 /// The store's clock to the second, in the shape `until` is compared in.
 const NOW_SQL: &str = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
 
-const RETIRED_TO_MAKE_ROOM: &str = "at most 10 headlines are live, so the oldest line the operator has already read gave way; patch its until to a later time to bring it back once another is retired";
+/// Why a line gave way, one fixed phrase per reader.
+fn retired_to_make_room(reader: &headlines::HeadlineReader) -> &'static str {
+    match reader {
+        headlines::HeadlineReader::Operator => "at most 10 headlines are live, so the oldest line the operator has already read gave way; patch its until to a later time to bring it back once another is retired",
+        headlines::HeadlineReader::Parent { .. } => "at most 10 headlines are live, so the oldest line your parent has already read gave way; patch its until to a later time to bring it back once another is retired",
+    }
+}
 
 /// How much of a line a reply quotes to name it.
 const FIRST_WORDS: usize = 60;
@@ -114,11 +127,13 @@ pub(super) struct Room {
 
 /// Make room for `adding` new headlines in `scope`'s thread.
 ///
-/// Under the cap this is nothing. Past it, the oldest live lines the operator
-/// has read (id at or below his cursor) are retired, one per line over. When
-/// too few have been read the append is refused naming the oldest line it
-/// would otherwise have had to retire: whether to drop a line he has not seen
-/// is the thread's call.
+/// Under the cap this is nothing. Past it, the oldest live lines the thread's
+/// reader has read (id at or below its cursor) are retired, one per line over.
+/// The reader is the operator for a top-level thread and the parent for a
+/// child: never the operator's cursor for a child, whose lines he is not the
+/// audience of. When too few have been read the append is refused naming the
+/// oldest line it would otherwise have had to retire: whether to drop a line
+/// the reader has not seen is the thread's call.
 pub(super) async fn make_room(
     main: &LocalDb,
     scope: &WriteScope,
@@ -138,24 +153,25 @@ pub(super) async fn make_room(
     let Some(oldest) = live.first().filter(|_| excess > 0) else {
         return Ok(room);
     };
-    let cursor = headlines::cursor(main, &scope.thread_id).await?;
-    let through = cursor.as_ref().map_or(0, |cursor| cursor.seen_through_id);
+    let cursor = headlines::reporting_cursor(main, &scope.thread_id).await?;
+    let through = cursor.seen_through();
+    let noun = cursor.reader.noun();
     let read: Vec<&LiveLine> = live.iter().filter(|line| line.id <= through).collect();
     if read.len() < excess {
-        let reader = headlines::read_through_line(cursor.as_ref(), chrono::Utc::now().timestamp());
+        let reader = cursor.read_through_line(chrono::Utc::now().timestamp());
         let live_count = live.len();
         let unread = live_count - read.len();
         let oldest_unread = live.iter().find(|line| line.id > through).unwrap_or(oldest);
         let retire = format!("patch {} {{retire:true}}", row_uri(scope, oldest_unread.id));
         return Err(if read.is_empty() {
             format!(
-                "{live_count} headlines are live and all {live_count} are unread ({reader}), so none was retired to make room: retiring a line the operator has not seen is your decision. The oldest is {} \"{}\"; retire it or another with {retire}, then append again.",
+                "{live_count} headlines are live and all {live_count} are unread ({reader}), so none was retired to make room: retiring a line {noun} has not seen is your decision. The oldest is {} \"{}\"; retire it or another with {retire}, then append again.",
                 row_uri(scope, oldest_unread.id),
                 first_words(&oldest_unread.line),
             )
         } else {
             format!(
-                "{live_count} headlines are live and {unread} of them unread ({reader}); adding {adding} needs {excess} retired, and retiring a line the operator has not seen is your decision. The oldest unread is {} \"{}\"; retire it with {retire}, or append fewer.",
+                "{live_count} headlines are live and {unread} of them unread ({reader}); adding {adding} needs {excess} retired, and retiring a line {noun} has not seen is your decision. The oldest unread is {} \"{}\"; retire it with {retire}, or append fewer.",
                 row_uri(scope, oldest_unread.id),
                 first_words(&oldest_unread.line),
             )
@@ -176,14 +192,128 @@ pub(super) async fn make_room(
             "payload",
             format!("a headline past the {LIVE_CAP} live"),
             format!(
-                "inserted after retiring {} \"{}\" (its until set to now), which the operator has read",
+                "inserted after retiring {} \"{}\" (its until set to now), which {noun} has read",
                 row_uri(scope, line.id),
                 first_words(&line.line)
             ),
-            RETIRED_TO_MAKE_ROOM,
+            retired_to_make_room(&cursor.reader),
         ));
     }
     Ok(room)
+}
+
+/// `payload.seen`'s headline id: `{seen:{through:N}}` and nothing beside it.
+fn seen_through(payload: &serde_json::Map<String, serde_json::Value>) -> Result<i64, String> {
+    const SHAPE: &str = "payload is {seen:{through:N}}, N the newest headline id you have read";
+    if let Some(other) = payload.keys().find(|key| key.as_str() != "seen") {
+        return Err(format!(
+            "{SHAPE}; {other} cannot ride with it (to change rows, patch a row URI or use where=)"
+        ));
+    }
+    let seen = payload
+        .get("seen")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| SHAPE.to_string())?;
+    if seen.len() != 1 {
+        return Err(SHAPE.to_string());
+    }
+    seen.get("through")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|through| *through >= 1)
+        .ok_or_else(|| SHAPE.to_string())
+}
+
+/// A parent marks its child's headlines read: `{seen:{through:N}}` on the
+/// child's `db/headlines` (tenet 1510). The child's seed then says "Parent has
+/// read through #N", and the live cap retires only lines the parent has read.
+///
+/// Authorized to the child's current parent alone, by the thread its run acts
+/// in (its session, a task it spawned, a service call it delegated), never by
+/// anything the request says. A top-level thread's headlines are the
+/// operator's to mark, which his app does; the operator's reading of a child
+/// moves only his own cursor, so he is refused here too rather than move the
+/// parent's.
+pub(super) async fn parent_seen(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    project: &str,
+    home: &cairn_uri::ThreadHome,
+    payload: &serde_json::Map<String, serde_json::Value>,
+    dry_run: bool,
+) -> Result<String, String> {
+    let through = seen_through(payload)?;
+    let child_uri = cairn_uri::build_thread_uri(project, home);
+    let (db, _) = super::threads::project_id(orch, project).await?;
+    let child_id = cairn_core::threads::thread_id_by_home(&db, project, home)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("{child_uri} not found"))?;
+    // The parent is the child's row's, not the address's: an address the
+    // child was once reached by can name a thread it no longer reports to.
+    let parent_id = match headlines::reporting_cursor(&db, &child_id).await?.reader {
+        headlines::HeadlineReader::Parent { parent_thread_id } => parent_thread_id,
+        headlines::HeadlineReader::Operator => {
+            return Err(format!(
+                "{child_uri} is a top-level thread, so its headlines are the operator's to mark read, which his app does as they come on screen. {{seen:{{through:N}}}} on db/headlines is a parent's acknowledgement of its child thread's lines"
+            ));
+        }
+    };
+    let parent_uri = top_level_thread_uri(&db, project, &parent_id).await?;
+    match super::threads::acting_thread(orch, request, project).await {
+        Some((acting, _)) if acting == parent_id => {}
+        acting => {
+            let acts_for = match acting {
+                Some((_, name)) => format!("this write acts for {name}"),
+                None => "this write acts for no thread".to_string(),
+            };
+            return Err(format!(
+                "only {parent_uri}, the reader {child_uri}'s headlines are written for, marks them read (from its session or a task it spawned); {acts_for}. The operator's reading of {child_uri} moves only his own cursor."
+            ));
+        }
+    }
+    let lines = format!("{child_uri}/db/headlines");
+    if dry_run {
+        return Ok(format!(
+            "Would mark {lines} read through #{through} for {parent_uri}"
+        ));
+    }
+    let outcome = headlines::mark_parent_seen(
+        &db,
+        &child_id,
+        &parent_id,
+        through,
+        chrono::Utc::now().timestamp(),
+    )
+    .await?;
+    Ok(match (outcome.moved, outcome.cursor) {
+        (true, Some(cursor)) => format!(
+            "Marked {lines} read through #{} for {parent_uri}; the child's seed now says so, and lines after it are unread. The operator's own reading of it did not move.",
+            cursor.seen_through_id
+        ),
+        (false, Some(cursor)) => format!(
+            "{parent_uri} had already read {lines} through #{}; nothing moved.",
+            cursor.seen_through_id
+        ),
+        (_, None) => format!("{child_uri} has written no headlines yet; nothing was marked."),
+    })
+}
+
+/// The address of `thread_id`, a child's parent. A parent is always top-level
+/// (a child thread has no children of its own), so its name is its address.
+async fn top_level_thread_uri(
+    db: &LocalDb,
+    project: &str,
+    thread_id: &str,
+) -> Result<String, String> {
+    let name = db
+        .query_opt_text(
+            "SELECT name FROM threads WHERE id = ?1",
+            (thread_id.to_string(),),
+        )
+        .await
+        .map_err(|error| format!("failed to read the parent thread: {error}"))?
+        .ok_or_else(|| format!("parent thread {thread_id} not found"))?;
+    Ok(format!("cairn://p/{project}/{name}"))
 }
 
 /// Turn `{retire:true}` in a headline row patch into `until` set to now,

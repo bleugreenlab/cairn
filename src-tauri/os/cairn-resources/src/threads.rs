@@ -279,13 +279,11 @@ pub(super) async fn read_thread(
             out.push_str(&format!(
                 "- [intent]({canonical}/db/intent/1) · [journal]({canonical}/db/journal)\n"
             ));
-            let read_through = match cairn_core::threads::headlines::cursor_conn(conn, &id).await {
-                Ok(cursor) => cairn_core::threads::headlines::read_through_line(
-                    cursor.as_ref(),
-                    chrono::Utc::now().timestamp(),
-                ),
-                Err(error) => format!("How far the operator has read is unknown: {error}"),
-            };
+            let read_through =
+                match cairn_core::threads::headlines::reporting_cursor_conn(conn, &id).await {
+                    Ok(reader) => reader.read_through_line(chrono::Utc::now().timestamp()),
+                    Err(error) => format!("How far its reader has read is unknown: {error}"),
+                };
             out.push_str(&format!(
                 "- [headlines]({canonical}/db/headlines) · {read_through}\n"
             ));

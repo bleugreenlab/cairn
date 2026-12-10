@@ -1005,6 +1005,19 @@ pub(super) async fn dispatch(
             };
             let params = target_query(item).map_err(|error| build_failure(index, item, error))?;
             let payload = row_payload(item).map_err(|error| build_failure(index, item, error))?;
+            // A parent's acknowledgement of its child's headlines writes no row
+            // of the child's store, so it is not the owner's row write below.
+            if mode == ChangeMode::Patch
+                && headlines::is_headlines(table)
+                && payload.contains_key("seen")
+            {
+                refuse_target_query(item, "An acknowledgement")
+                    .map_err(|error| build_failure(index, item, error))?;
+                return headlines::parent_seen(orch, request, project, home, &payload, dry_run)
+                    .await
+                    .map(Some)
+                    .map_err(|error| build_failure(index, item, error));
+            }
             let (scope, writer) = thread_write_scope(orch, request, project, home)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;

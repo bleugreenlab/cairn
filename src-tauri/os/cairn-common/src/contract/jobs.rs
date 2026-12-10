@@ -317,6 +317,11 @@ pub(crate) const NODE_QUESTIONS_CONTRACT: ResourceContract =
                     KeyType::Array(&KeyType::Object),
                     "gate clauses in the after: vocabulary (AND), criterion included; when all come true the question closes itself as moot and you are told, e.g. [{fact:\"pr_state\",issue:\"cairn://p/PROJECT/N\",state:\"merged\"}]",
                 ),
+                KeySpec::new(
+                    "source",
+                    KeyType::Str,
+                    "a parent thread forwarding a child thread's question to the operator: that question's canonical URI. Refused while another forward of it is open. An answer here reaches you and leaves the child's question open for you to answer in your own words; if the child's question is answered directly first, this one closes as moot and you are told",
+                ),
             ],
             label: "ask question",
             example: "write({changes:[{target:\"cairn:~/questions\",mode:\"append\",payload:{questions:[{question:\"...\",options:[{label:\"...\",description:\"...\"}],multiSelect:false}]}}]})",

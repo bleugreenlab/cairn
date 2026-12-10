@@ -148,6 +148,7 @@ pub(crate) async fn run_blocking_group(
                 cairn_core::internal::mcp::handlers::planning::AskExtras {
                     context: mode.context.clone(),
                     moot_when,
+                    source: mode.source.clone(),
                 },
             )
             .await;
@@ -173,9 +174,12 @@ pub(crate) async fn run_blocking_group(
                 Some(prompt_id) => vec![BlockingApplied {
                     index: indices[0],
                     summary: cairn_common::adjustment::with_summary(
-                        match outcome.uri.as_deref() {
-                            Some(uri) => format!("Asked question {uri}"),
-                            None => "Asked a question that has no addressable home".to_string(),
+                        match (outcome.uri.as_deref(), mode.source.as_deref()) {
+                            (Some(uri), Some(source)) => format!(
+                                "Asked question {uri}, forwarding {source}. Its answer reaches you, and {source} stays open for you to answer in your own words; if {source} is answered directly first, {uri} closes as moot and you are told."
+                            ),
+                            (Some(uri), None) => format!("Asked question {uri}"),
+                            (None, _) => "Asked a question that has no addressable home".to_string(),
                         },
                         &mode.adjustments,
                     ),
@@ -209,6 +213,8 @@ struct QuestionAskMode {
     ordinal: Option<i64>,
     context: Option<String>,
     moot_when: Option<serde_json::Value>,
+    /// The child thread question a parent's question forwards, as given.
+    source: Option<String>,
     /// What was read differently from how it was written.
     adjustments: Vec<cairn_common::adjustment::Adjustment>,
 }
@@ -302,11 +308,24 @@ impl QuestionAskMode {
             None | Some(serde_json::Value::Null) => None,
             Some(value) => Some(value.clone()),
         };
+        let source = match payload.get("source") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(source)) if !source.trim().is_empty() => {
+                Some(source.trim().to_string())
+            }
+            Some(_) => {
+                return Err(
+                    "payload.source is the URI of the child thread's question this forwards"
+                        .to_string(),
+                )
+            }
+        };
         Ok(Self {
             blocking,
             ordinal,
             context,
             moot_when,
+            source,
             adjustments,
         })
     }

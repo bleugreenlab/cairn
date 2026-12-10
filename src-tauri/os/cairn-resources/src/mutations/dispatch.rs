@@ -71,6 +71,8 @@ mod camp_mutation_tests;
 #[cfg(test)]
 mod child_thread_address_tests;
 #[cfg(test)]
+mod child_thread_reporting_tests;
+#[cfg(test)]
 mod issue_mutation_tests;
 #[cfg(test)]
 mod models_account_tests;

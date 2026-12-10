@@ -127,6 +127,33 @@ pub async fn reporting_line_conn(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> Result<ReportingLine, DbError> {
+    Ok(match owning_thread_conn(conn, job_id).await? {
+        Some(OwningThread {
+            thread_id,
+            parent_thread_id: Some(parent_thread_id),
+        }) => ReportingLine::Parent {
+            child_thread_id: thread_id,
+            parent_thread_id,
+        },
+        _ => ReportingLine::Operator,
+    })
+}
+
+/// The thread a job acts in, as its session, a task beneath it at any depth,
+/// or its service, with that thread's parent when it is a child thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwningThread {
+    pub thread_id: String,
+    pub parent_thread_id: Option<String>,
+}
+
+/// The walk [`reporting_line_conn`] answers from: `None` for a job an issue
+/// owns (at any generation before a thread) or that no thread owns. The same
+/// errors as there: a failed read, or a lineage past [`MAX_TASK_DEPTH`].
+pub async fn owning_thread_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+) -> Result<Option<OwningThread>, DbError> {
     let mut current = job_id.to_string();
     for _ in 0..MAX_TASK_DEPTH {
         let mut rows = conn
@@ -139,7 +166,7 @@ pub async fn reporting_line_conn(
             )
             .await?;
         let Some(row) = rows.next().await? else {
-            return Ok(ReportingLine::Operator);
+            return Ok(None);
         };
         let (parent_job, issue, thread, parent_thread) = (
             row.opt_text(0)?,
@@ -149,20 +176,17 @@ pub async fn reporting_line_conn(
         );
         drop(rows);
         if issue.is_some() {
-            return Ok(ReportingLine::Operator);
+            return Ok(None);
         }
-        if let Some(thread) = thread {
-            return Ok(match parent_thread {
-                Some(parent) => ReportingLine::Parent {
-                    child_thread_id: thread,
-                    parent_thread_id: parent,
-                },
-                None => ReportingLine::Operator,
-            });
+        if let Some(thread_id) = thread {
+            return Ok(Some(OwningThread {
+                thread_id,
+                parent_thread_id: parent_thread,
+            }));
         }
         match parent_job {
             Some(parent) => current = parent,
-            None => return Ok(ReportingLine::Operator),
+            None => return Ok(None),
         }
     }
     Err(DbError::internal(format!(

@@ -5484,6 +5484,43 @@ mod tests {
         let _ = second.execute("ROLLBACK", ()).await;
     }
 
+    /// An update that writes a row's own value back (`SET x = x`) is still a
+    /// write of that row: it conflicts with a concurrent real update of it, in
+    /// either order. Forwarding a child's question rests on this (the forward
+    /// rewrites the source question's `source_prompt_id` to itself so a
+    /// concurrent answer or second forward cannot also commit), so an engine
+    /// that skipped unchanged rows would silently drop that guard and fails
+    /// here instead.
+    #[tokio::test]
+    async fn an_identity_update_conflicts_with_a_concurrent_update() {
+        let db = test_db().await.unwrap();
+        db.execute("INSERT INTO counters(id, value) VALUES ('identity', 0)", ())
+            .await
+            .unwrap();
+        const IDENTITY: &str = "UPDATE counters SET value = value WHERE id = 'identity'";
+        const REAL: &str = "UPDATE counters SET value = 1 WHERE id = 'identity'";
+        for (first_sql, second_sql) in [(IDENTITY, REAL), (REAL, IDENTITY)] {
+            let first = db.connect().await.unwrap();
+            let second = db.connect().await.unwrap();
+            first.execute("BEGIN CONCURRENT", ()).await.unwrap();
+            second.execute("BEGIN CONCURRENT", ()).await.unwrap();
+            assert_eq!(first.execute(first_sql, ()).await.unwrap(), 1);
+            let lost: DbResult<()> = async {
+                second.execute(second_sql, ()).await?;
+                first.execute("COMMIT", ()).await?;
+                second.execute("COMMIT", ()).await?;
+                Ok(())
+            }
+            .await;
+            let error = lost.expect_err(&format!(
+                "`{first_sql}` and `{second_sql}` both committed on one row"
+            ));
+            assert!(error.is_retryable(), "{error:?}");
+            let _ = second.execute("ROLLBACK", ()).await;
+            let _ = first.execute("ROLLBACK", ()).await;
+        }
+    }
+
     #[tokio::test]
     async fn long_reader_does_not_block_unrelated_writer() {
         let db = test_db().await.unwrap();

@@ -195,6 +195,10 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("metric_readings", "metric_id IN (SELECT id FROM metrics WHERE project_id = ?1)"),
     owned("thread_read_positions", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     owned("headline_read_cursors", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
+    owned(
+        "parent_headline_cursors",
+        &[owner(OwnerSet::Threads, "child_thread_id IN {ids}")],
+    ),
     owned("thread_services", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     owned("wake_schedules", &[owner(OwnerSet::Threads, "home_kind = 'thread' AND home_id IN {ids}")]),
     owned("wake_conditions", &[owner(OwnerSet::Threads, "home_kind = 'thread' AND home_id IN {ids}")]),

@@ -11,7 +11,9 @@ use cairn_db::turso::params;
 
 /// A child's charter as one line in its parent's section.
 const CHARTER_CHARS: usize = 160;
-/// Live headlines shown per child; the rest are one link away.
+/// Unread live headlines shown per child, oldest first; the rest are one link
+/// away. Oldest first, so acknowledging through the last one shown never
+/// passes over an unread line that was not shown.
 const HEADLINES_PER_CHILD: usize = 3;
 /// Pending questions shown per child; the rest are one link away.
 const QUESTIONS_PER_CHILD: usize = 3;
@@ -22,6 +24,8 @@ struct Child {
     jurisdiction: Option<String>,
     open_issues: i64,
     questions: Vec<String>,
+    /// How far the parent has read the child's headlines (0: never).
+    seen_through: i64,
 }
 
 /// `text` cut to `max` characters on one line, with an ellipsis when cut.
@@ -128,12 +132,28 @@ async fn load(
             jurisdiction: row.opt_text(2)?,
             open_issues: row.i64(4)?,
             questions: Vec::new(),
+            seen_through: 0,
         });
     }
     drop(rows);
     if open.is_empty() && closed == 0 {
         return Ok(None);
     }
+    // The parent's own cursor on each child; the operator's never counts here.
+    let mut cursors = conn
+        .query(
+            "SELECT child_thread_id, seen_through_id FROM parent_headline_cursors
+              WHERE parent_thread_id = ?1",
+            params![thread_id],
+        )
+        .await?;
+    while let Some(row) = cursors.next().await? {
+        let (child_id, through) = (row.text(0)?, row.i64(1)?);
+        if let Some(child) = open.iter_mut().find(|child| child.id == child_id) {
+            child.seen_through = through;
+        }
+    }
+    drop(cursors);
     for child in &mut open {
         // A child's open questions, asked by its session or its tasks: each
         // is answered at its own address, so the address is what is listed.
@@ -176,7 +196,7 @@ fn reporting_section(
          You are a child thread of {parent_uri} (tenet 1510): you work inside its charter and report to it, not to the operator.\n\n\
          - Your charter: {own}\n\
          - Your parent's charter: {parent}\n\
-         - Your headlines (`cairn:~/db/headlines`) are read by your parent, not the operator. Write them for it.\n\
+         - Your headlines (`cairn:~/db/headlines`) are read by your parent, not the operator. Write them for it. Your parent marks them read, and your Headlines section says how far (\"Parent has read through #N\"); at the ten-line cap the oldest line your parent has read gives way, never one it has not.\n\
          - A question you ask (`cairn:~/questions`, or a background ask) is asked of your parent, which answers it or raises it with the operator itself.\n\
          - A claim you append to `cairn://operator`, or a tenet you append to `cairn:@/tenets`, is delivered to your parent as a message instead: nothing reaches the operator's channels and no tenet is proposed. Your parent raises it with the operator, or proposes it, under its own authority. You need not name a `via` channel, and one you name is not used. You may also simply append `{{content}}` to {parent_uri}.\n\
          - If one of your turns fails and nothing automatic restarts it, your parent is told, not the operator, and steers or closes you.\n\
@@ -190,7 +210,7 @@ fn reporting_section(
 async fn parent_section(uri: &str, open: Vec<Child>, closed: i64) -> String {
     let mut out = format!(
         "\n## Child threads\n\n\
-         _Each works inside your charter and reports to you: its headlines and questions come here, not to the operator. A new question wakes you with a message; headlines never do. Answer a child's question at its address; steer a child by appending `{{content}}` to it; create one by appending `{{name, jurisdiction}}` to {uri}/threads; close one by patching it with `{{status:\"closed\"}}`._\n\n"
+         _Each works inside your charter and reports to you: its headlines and questions come here, not to the operator. A new question wakes you with a message; headlines never do. Below are each child's unread headlines, oldest first: once read, patch the child's `db/headlines` with `{{seen:{{through:N}}}}` (N the last one you read), which is your cursor alone and lets the oldest read lines give way at the child's ten-line cap. Answer a child's question at its address, or, if it needs the operator, ask your own question with `source:\"<its address>\"`; steer a child by appending `{{content}}` to it; create one by appending `{{name, jurisdiction}}` to {uri}/threads; close one by patching it with `{{status:\"closed\"}}`._\n\n"
     );
     if open.is_empty() {
         out.push_str("_No open child threads._\n");
@@ -226,13 +246,22 @@ async fn parent_section(uri: &str, open: Vec<Child>, closed: i64) -> String {
                 child.questions.len() - QUESTIONS_PER_CHILD
             ));
         }
-        let (lines, more) = live_headlines(&child.id, &now).await;
-        for (line, reference) in lines {
-            out.push_str(&format!("  - {} ({reference})\n", one_line(&line, 250)));
+        let (lines, more) = unread_headlines(&child.id, child.seen_through, &now).await;
+        for (id, line, reference) in &lines {
+            out.push_str(&format!(
+                "  - #{id} · unread — {} ({reference})\n",
+                one_line(line, 250)
+            ));
         }
         if more > 0 {
             out.push_str(&format!(
-                "  - {more} more live headlines: {child_uri}/db/headlines\n"
+                "  - {more} more unread headlines: {child_uri}/db?sql=SELECT id, line, ref FROM headlines WHERE id > {} AND until > '{now}' ORDER BY id\n",
+                child.seen_through
+            ));
+        }
+        if let Some((last, _, _)) = lines.last() {
+            out.push_str(&format!(
+                "  - read them? patch {child_uri}/db/headlines with {{seen:{{through:{last}}}}}\n"
             ));
         }
     }
@@ -244,17 +273,22 @@ async fn parent_section(uri: &str, open: Vec<Child>, closed: i64) -> String {
     out
 }
 
-/// A child's newest live headlines, at most [`HEADLINES_PER_CHILD`], and how
-/// many more are live. A child whose store is not created yet has none.
-async fn live_headlines(thread_id: &str, now: &str) -> (Vec<(String, String)>, usize) {
+/// A child's oldest live headlines its parent has not read (id past
+/// `seen_through`), at most [`HEADLINES_PER_CHILD`], and how many more unread
+/// are live. A child whose store is not created yet has none.
+async fn unread_headlines(
+    thread_id: &str,
+    seen_through: i64,
+    now: &str,
+) -> (Vec<(i64, String, String)>, usize) {
     let Ok(Some(store)) = cairn_core::threads::db_store::open_existing(thread_id).await else {
         return (Vec::new(), 0);
     };
     let rows = store
         .query_all(
-            "SELECT line, ref FROM headlines WHERE until > ?1 ORDER BY id DESC",
-            params![now.to_string()],
-            |row| Ok((row.text(0)?, row.text(1)?)),
+            "SELECT id, line, ref FROM headlines WHERE until > ?1 AND id > ?2 ORDER BY id",
+            params![now.to_string(), seen_through],
+            |row| Ok((row.i64(0)?, row.text(1)?, row.text(2)?)),
         )
         .await
         .unwrap_or_default();
