@@ -15068,6 +15068,9 @@ fn environment_rebuild_text(eviction: &crate::fleet::EnvironmentEviction) -> Str
         crate::fleet::EvictionCause::Drained => {
             "is drained by an operator and nothing live held the environment there".to_string()
         }
+        crate::fleet::EvictionCause::CannotFence { detail } => {
+            format!("cannot run fenced processes ({detail})")
+        }
     };
     let lost = match (&eviction.cause, eviction.lost_processes.as_slice()) {
         // Released only because nothing was live in it, so there were no

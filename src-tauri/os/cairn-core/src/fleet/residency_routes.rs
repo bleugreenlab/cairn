@@ -143,6 +143,11 @@ pub(crate) enum EvictionCause {
     /// it. A bound batch finishes before executor-side release; the job's
     /// next acquisition moves to a machine that is not draining.
     Drained,
+    /// A service's process spawns fenced and the machine holding its
+    /// environment reported it cannot fence, so every start there would be
+    /// refused at spawn. `detail` is the machine's own reason. Only a
+    /// service's scratch-only cell is moved for this.
+    CannotFence { detail: String },
 }
 
 /// How long a machine stays withdrawn from an owner after refusing to provision
@@ -202,9 +207,15 @@ pub(crate) struct HomePrices {
     /// service, which an older executor still serves.
     pub(crate) required_peer_features: Vec<cairn_common::executor_protocol::PeerFeature>,
     /// [`CellRequest::fenced_spawn`] of the work the home is acquired for: an
-    /// agent batch whose fence dial applies a sandbox, so a fresh home is never
-    /// placed on a machine that cannot fence, where every such batch after it
-    /// would be refused. An existing home is never moved for it.
+    /// agent batch whose fence dial applies a sandbox, or a service whose
+    /// process spawns confined, so a fresh home is never placed on a machine
+    /// that cannot fence, where every such spawn after it would be refused.
+    /// The holder alone cannot say: a machine service or a channel helper
+    /// holds a service residency too and spawns unfenced.
+    ///
+    /// An existing job home is never moved for it. A service's existing home
+    /// is, because its cell is scratch only and a service that cannot start
+    /// there has nothing to keep.
     pub(crate) fenced_spawn: bool,
 }
 
@@ -1197,6 +1208,20 @@ impl Fleet {
                         .with_entry_by_identity(&identity, |_| ())
                         .is_some()
                     {
+                        continue;
+                    }
+                    if let Some(detail) = self.unfenceable_service_home(
+                        &acquisition.holder,
+                        &selected.executor_id,
+                        prices,
+                    ) {
+                        if let Err(failure) = self.evict_home(
+                            &acquisition.holder,
+                            &selected,
+                            EvictionCause::CannotFence { detail },
+                        ) {
+                            return failure;
+                        }
                         continue;
                     }
                     match self
@@ -3573,6 +3598,56 @@ impl Fleet {
             },
         );
         Ok(())
+    }
+
+    /// The machine's own reason it cannot fence, when `holder` is a service
+    /// acquired for a fenced spawn and its existing home is on that machine.
+    /// Reattaching there would only have every start refused at spawn.
+    fn unfenceable_service_home(
+        &self,
+        holder: &ResidencyHolder,
+        executor_id: &str,
+        prices: &HomePrices,
+    ) -> Option<String> {
+        if !prices.fenced_spawn || !matches!(holder, ResidencyHolder::Service { .. }) {
+            return None;
+        }
+        self.lock_connections()
+            .get(executor_id)?
+            .advertisement
+            .capabilities
+            .fence_unavailable
+            .clone()
+    }
+
+    /// Why the machine holding `holder`'s environment will not start a
+    /// process there for a reason no wait on it ends, or `None` when it
+    /// would or no live route names one: an operator drained it, or the
+    /// process spawns fenced and the machine cannot fence. A service lease
+    /// whose start such a home refuses re-acquires, which is where the home
+    /// is evicted and the environment placed elsewhere.
+    pub(crate) fn home_refusing_resident(
+        &self,
+        holder: &ResidencyHolder,
+        fenced_spawn: bool,
+    ) -> Option<String> {
+        let executor_id = self.live_residency_route_executor(holder)?;
+        let connections = self.lock_connections();
+        let entry = connections.get(&executor_id)?;
+        if drain_projection::entry_refuses(entry, true) {
+            return Some(drain_projection::rejection(entry).describe());
+        }
+        if fenced_spawn {
+            if let Some(reason) = &entry.advertisement.capabilities.fence_unavailable {
+                return Some(
+                    PlacementRejectionReason::FenceUnavailable {
+                        reason: reason.clone(),
+                    }
+                    .describe(),
+                );
+            }
+        }
+        None
     }
 
     /// Withdraw a drained home when no live process binds it and another

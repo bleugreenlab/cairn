@@ -1658,14 +1658,20 @@ impl Fleet {
         let surveyed = {
             let connections = self.lock_connections();
             survey_candidates(&connections, &unattached, request, now).map(|survey| {
-                survey
+                let waits = survey
                     .rejected
                     .iter()
-                    .any(|rejection| waits_on_machine(&rejection.reason))
+                    .any(|rejection| waits_on_machine(&rejection.reason));
+                let colocated_refused = survey.rejected.iter().any(|rejection| {
+                    connections
+                        .get(&rejection.executor_id)
+                        .is_some_and(|entry| entry.colocated)
+                });
+                (waits, colocated_refused.then_some(survey.rejected))
             })
         };
-        let something_to_wait_for = match surveyed {
-            Ok(waits) => waits,
+        let (something_to_wait_for, refused_everywhere) = match surveyed {
+            Ok(surveyed) => surveyed,
             Err(failure) => {
                 let refused = refused_placement(request, now, policy, None, failure);
                 return Some((
@@ -1724,6 +1730,41 @@ impl Fleet {
         }
         if PlacementScope::of(request).targeted() {
             return None;
+        }
+        // Every attached machine refused for a reason time does not end, the
+        // runner's own among them, so waiting on the colocated executor below
+        // would only run out the horizon. Say what each one answered, as a
+        // pinned request is told (a machine that cannot fence, say).
+        if let Some(rejected) = refused_everywhere {
+            let diagnostic = format!(
+                "no attached machine can take this work: {}",
+                rejected
+                    .iter()
+                    .map(|rejection| format!(
+                        "{}: {}",
+                        rejection.executor_name,
+                        rejection.reason.describe()
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            let refused = refused_placement(
+                request,
+                now,
+                policy,
+                None,
+                PlacementFailure {
+                    diagnostic,
+                    rejected,
+                },
+            );
+            return Some((
+                CellOutcome::Unavailable {
+                    reason: refused.reason,
+                    diagnostic: refused.diagnostic,
+                },
+                Some(refused.decision),
+            ));
         }
         let colocated = self.colocated_substrate();
         let generation_held = colocated

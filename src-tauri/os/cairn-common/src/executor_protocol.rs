@@ -11206,6 +11206,14 @@ pub struct LearnedResourceEstimate {
 /// the values the runner chooses for existing fields change, and every executor
 /// that can decode a branch-preview holder already accepts a colocated-path
 /// residency from dev instances; an older executor gets nothing wrong.
+///
+/// cairn/8836 does not move the number. A service residency whose process
+/// spawns confined is now placed with the existing `CellRequest::fenced_spawn`
+/// set, and a service's existing home on a machine that reports
+/// `fence_unavailable`, or that an operator drained, is released and acquired
+/// elsewhere through the existing Release and Acquire operations. All of it is
+/// runner-side placement; no frame, field or executor obligation changes, so
+/// an older executor gets nothing wrong talking to this runner.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 197;
 
 /// The version `build.rs` derived from the paragraphs above

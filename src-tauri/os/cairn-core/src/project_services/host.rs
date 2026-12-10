@@ -97,6 +97,18 @@ fn native_launch(native: &super::declaration::NativeLaunch) -> ResidentLaunch {
     )
 }
 
+/// Whether the service's process spawns under a fence, read from the launch
+/// it gets, so its residency is placed only on a machine that can apply one.
+/// A project or thread service always does; a machine service never does.
+fn spawns_fenced(spec: &LaunchSpec) -> bool {
+    match &spec.native {
+        Some(native) => native_launch(native),
+        None => process_for(spec),
+    }
+    .sandbox_mode
+    .applies_fence()
+}
+
 fn process_for(spec: &LaunchSpec) -> ResidentLaunch {
     let loader = format!(
         "await import(process.env.CAIRN_RUNTIME_ASSETS + \"/service/{}\")",
@@ -219,6 +231,7 @@ impl LeaseHost {
                     heartbeat_timeout_ms: 90_000,
                     reclaim_grace_ms: 30_000,
                 },
+                spawns_fenced(spec),
             )
             .await
             .map_err(launch_error)?,
@@ -250,6 +263,10 @@ impl ServiceHost for LeaseHost {
     ) -> Result<HostProcess, LaunchError> {
         let mut launch = launch_for(spec)?;
         let lease = self.lease(orch, spec).await?;
+        // Before the relay below is bound to the lease's machine: a home that
+        // will not start this process is left now, so the grant names the
+        // machine the process actually runs on.
+        lease.settle_home(&launch).await.map_err(launch_error)?;
         // Generation-keyed, so a replacement starts beside the generation it
         // replaces rather than over it.
         let key = format!("svc-{}", spec.generation);

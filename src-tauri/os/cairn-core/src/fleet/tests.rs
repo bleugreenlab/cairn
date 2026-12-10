@@ -22161,6 +22161,208 @@ async fn a_thread_home_prefers_the_runners_platform_over_a_fresh_machine() {
     .await;
 }
 
+const NO_LANDLOCK: &str = "its kernel has no Landlock (ABI none)";
+
+/// Give an attached machine `role` and have it report that it cannot fence,
+/// as bgsrv-apps did.
+fn cannot_fence(pool: &Fleet, id: &str, role: MachineRole) {
+    let mut connections = pool.lock_connections();
+    let entry = connections.get_mut(id).unwrap();
+    entry.machine_role = role;
+    Arc::make_mut(&mut entry.advertisement)
+        .capabilities
+        .fence_unavailable = Some(NO_LANDLOCK.into());
+}
+
+fn service_acquisition(service_id: &str) -> ResidencyAcquireRequest {
+    let mut request = residency_queue_untargeted("unused");
+    request.holder = ResidencyHolder::Service {
+        service_id: service_id.into(),
+    };
+    request
+}
+
+/// A service whose process spawns confined is never placed on a machine
+/// that cannot fence, even the services-only machine that ranks first for
+/// services; it lands on the general machine that can.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_service_passes_over_a_services_only_machine_that_cannot_fence() {
+    residency_queue_scenario(async {
+        let temp = tempfile::tempdir().unwrap();
+        let orch = test_orchestrator(temp.path()).await;
+        let (_, mut services) = residency_queue_attach(&orch.fleet, "a-services");
+        let (general_generation, mut general) = residency_queue_attach(&orch.fleet, "b-general");
+        cannot_fence(&orch.fleet, "a-services", MachineRole::ServicesOnly);
+        let request = service_acquisition("thread:p:t-1:bugs");
+
+        let placement = HomePrices {
+            fenced_spawn: true,
+            ..HomePrices::default()
+        }
+        .placement(&request);
+        {
+            let connections = orch.fleet.lock_connections();
+            let now = unix_time_ms();
+            assert_eq!(
+                candidate_rejection(
+                    &connections["a-services"],
+                    PlacementScope::of(&placement),
+                    now
+                ),
+                Some(PlacementRejectionReason::FenceUnavailable {
+                    reason: NO_LANDLOCK.into()
+                })
+            );
+            assert_eq!(
+                candidate_rejection(
+                    &connections["b-general"],
+                    PlacementScope::of(&placement),
+                    now
+                ),
+                None
+            );
+        }
+
+        let (placed, ()) = tokio::join!(
+            super::residency::acquire_service_residency(&orch, request.clone(), true, false),
+            residency_queue_accepts(&orch.fleet, "b-general", general_generation, &mut general)
+        );
+        assert!(placed.is_ok(), "{:?}", placed.err().map(|r| r.diagnostic));
+        assert_eq!(
+            orch.fleet
+                .residency_route_executor(&request.holder)
+                .as_deref(),
+            Some("b-general")
+        );
+        assert_never_offered(&mut services, "the services-only machine that cannot fence");
+    })
+    .await;
+}
+
+/// With no machine able to fence, the runner's own among them, the
+/// acquisition is refused saying why, before any machine is offered it and so
+/// before any spawn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_service_no_machine_can_fence_is_refused_naming_landlock() {
+    residency_queue_scenario(async {
+        let temp = tempfile::tempdir().unwrap();
+        let orch = test_orchestrator(temp.path()).await;
+        let (_, mut services) = residency_queue_attach(&orch.fleet, "a-services");
+        cannot_fence(&orch.fleet, "a-services", MachineRole::ServicesOnly);
+        let (_, mut colocated) = residency_queue_attach(&orch.fleet, COLOCATED_EXECUTOR_ID);
+        cannot_fence(&orch.fleet, COLOCATED_EXECUTOR_ID, MachineRole::General);
+        let request = service_acquisition("thread:p:t-1:bugs");
+
+        let refused =
+            super::residency::acquire_service_residency(&orch, request.clone(), true, false)
+                .await
+                .expect_err("no machine can fence it");
+        assert!(
+            refused.diagnostic.contains("Landlock"),
+            "{}",
+            refused.diagnostic
+        );
+        assert_never_offered(&mut services, "a services-only machine that cannot fence");
+        assert_never_offered(&mut colocated, "the runner's machine, which cannot fence");
+        assert!(orch.fleet.residency_routes.lock().unwrap().is_empty());
+    })
+    .await;
+}
+
+/// A service home already on a machine that cannot fence is not reattached,
+/// where every start would be refused at spawn: it is evicted and rebuilt on
+/// a machine that can.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_home_on_a_machine_that_cannot_fence_is_rebuilt_where_one_can() {
+    residency_queue_scenario(async {
+        let temp = tempfile::tempdir().unwrap();
+        let orch = test_orchestrator(temp.path()).await;
+        let (home_generation, mut home) = residency_queue_attach(&orch.fleet, "a-home");
+        let request = service_acquisition("thread:p:t-1:bugs");
+        let (placed, ()) = tokio::join!(
+            super::residency::acquire_service_residency(&orch, request.clone(), false, false),
+            residency_queue_accepts(&orch.fleet, "a-home", home_generation, &mut home)
+        );
+        assert!(placed.is_ok());
+        cannot_fence(&orch.fleet, "a-home", MachineRole::General);
+        let (general_generation, mut general) = residency_queue_attach(&orch.fleet, "b-general");
+        let holder = request.holder.clone();
+        assert_eq!(orch.fleet.home_refusing_resident(&holder, false), None);
+        assert!(orch
+            .fleet
+            .home_refusing_resident(&holder, true)
+            .is_some_and(|reason| reason.contains("Landlock")));
+
+        let (placed, ()) = tokio::join!(
+            super::residency::acquire_service_residency(&orch, request.clone(), true, false),
+            residency_queue_accepts(&orch.fleet, "b-general", general_generation, &mut general)
+        );
+        assert!(placed.is_ok(), "{:?}", placed.err().map(|r| r.diagnostic));
+        assert_eq!(
+            orch.fleet.residency_route_executor(&holder).as_deref(),
+            Some("b-general")
+        );
+        let eviction = orch
+            .fleet
+            .take_environment_eviction(&holder)
+            .expect("the move is recorded");
+        assert_eq!(eviction.executor, "a-home");
+        assert!(
+            matches!(&eviction.cause, EvictionCause::CannotFence { detail } if detail == NO_LANDLOCK),
+            "{:?}",
+            eviction.cause
+        );
+    })
+    .await;
+}
+
+/// A service whose home an operator drained is placed on the machine that is
+/// not draining when it acquires again, which is what a lease settling its
+/// home before a start does (`ServiceLease::settle_home`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_acquisition_leaves_its_drained_home() {
+    residency_queue_scenario(async {
+        let temp = tempfile::tempdir().unwrap();
+        let orch = test_orchestrator(temp.path()).await;
+        let (home_generation, mut home) = residency_queue_attach(&orch.fleet, "a-home");
+        let request = service_acquisition("thread:p:t-1:bugs");
+        let (placed, ()) = tokio::join!(
+            super::residency::acquire_service_residency(&orch, request.clone(), true, false),
+            residency_queue_accepts(&orch.fleet, "a-home", home_generation, &mut home)
+        );
+        assert!(placed.is_ok());
+        orch.fleet
+            .lock_connections()
+            .get_mut("a-home")
+            .unwrap()
+            .drained = true;
+        let (general_generation, mut general) = residency_queue_attach(&orch.fleet, "b-general");
+        assert!(
+            orch.fleet
+                .home_refusing_resident(&request.holder, false)
+                .is_some(),
+            "a drained home will not start the service, fenced or not"
+        );
+        let (placed, ()) = tokio::join!(
+            super::residency::acquire_service_residency(&orch, request.clone(), true, false),
+            residency_queue_accepts(&orch.fleet, "b-general", general_generation, &mut general)
+        );
+        assert!(placed.is_ok(), "{:?}", placed.err().map(|r| r.diagnostic));
+        assert_eq!(
+            orch.fleet
+                .residency_route_executor(&request.holder)
+                .as_deref(),
+            Some("b-general")
+        );
+        assert_eq!(
+            orch.fleet.home_refusing_resident(&request.holder, true),
+            None,
+            "its new home starts it"
+        );
+    })
+    .await;
+}
+
 /// A platform no test machine that means to lose is ever on by accident.
 fn another_platform() -> &'static str {
     match std::env::consts::OS {

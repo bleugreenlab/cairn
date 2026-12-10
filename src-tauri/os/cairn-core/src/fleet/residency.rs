@@ -393,15 +393,23 @@ pub async fn acquire(
     acquire_with_logging(orch, request, true, HomePrices::default()).await
 }
 
-/// Acquire residency without emitting the generic failure warning.
+/// Acquire a service's residency, only on a machine that can fence when its
+/// process spawns fenced (`fenced_spawn`).
 ///
-/// Supervisors that retry an ambient service own failure reporting so they can
-/// collapse an unchanged outage instead of amplifying it on every probe.
-pub(crate) async fn acquire_quietly(
+/// `log_failure` is false for a first acquisition: supervisors that retry an
+/// ambient service own failure reporting so they can collapse an unchanged
+/// outage instead of amplifying it on every probe.
+pub(crate) async fn acquire_service_residency(
     orch: &Orchestrator,
     request: ResidencyAcquireRequest,
+    fenced_spawn: bool,
+    log_failure: bool,
 ) -> Result<ResidencyFence, PlacementRefusal> {
-    acquire_with_logging(orch, request, false, HomePrices::default()).await
+    let prices = HomePrices {
+        fenced_spawn,
+        ..HomePrices::default()
+    };
+    acquire_with_logging(orch, request, log_failure, prices).await
 }
 
 async fn acquire_with_logging(

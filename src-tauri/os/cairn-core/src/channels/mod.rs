@@ -1629,6 +1629,9 @@ async fn spawn_imessage(
                 heartbeat_timeout_ms: 5 * 60 * 1000,
                 reclaim_grace_ms: 60 * 1000,
             },
+            // Its `imsg` helpers run unconfined (`ResidentLaunch::command`):
+            // they need the Messages account and its TCC grants.
+            false,
         )
         .await
         {

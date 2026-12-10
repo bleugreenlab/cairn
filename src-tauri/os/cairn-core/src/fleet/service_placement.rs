@@ -216,6 +216,10 @@ pub(crate) struct LeaseCore {
     /// pinned lease waits out an outage for that one machine; an unpinned one
     /// is re-placed by the fleet and may come back somewhere else.
     pinned_executor: Option<String>,
+    /// Whether the owner's process spawns fenced, so every acquisition of
+    /// this residency, first or recovered, is placed only where a fence can
+    /// be applied.
+    fenced_spawn: bool,
     /// Where the residency is placed now. Unpinned leases learn this after
     /// each acquisition, so it is state rather than configuration.
     executor_name: StdMutex<String>,
@@ -284,6 +288,7 @@ pub(crate) async fn acquire_service_lease(
     selector: ExecutorSelector,
     footprint: ResidencyFootprint,
     death_policy: OwnerDeathPolicy,
+    fenced_spawn: bool,
 ) -> Result<ServiceLease, ServicePlacementError> {
     validate_service_identity(service)?;
     // An empty selector lets the fleet choose; anything else must be a
@@ -296,9 +301,14 @@ pub(crate) async fn acquire_service_lease(
     let pinned_executor = selector.name.clone();
 
     let acquire_request = service_acquire_request(service.id, selector, footprint, death_policy);
-    let fence = super::residency::acquire_quietly(orch, acquire_request.clone())
-        .await
-        .map_err(acquire_refusal)?;
+    let fence = super::residency::acquire_service_residency(
+        orch,
+        acquire_request.clone(),
+        fenced_spawn,
+        false,
+    )
+    .await
+    .map_err(acquire_refusal)?;
     let executor_name = placed_executor_name(orch, &fence, pinned_executor.as_deref());
 
     let fence = Arc::new(RwLock::new(fence));
@@ -310,6 +320,7 @@ pub(crate) async fn acquire_service_lease(
             fence,
             acquire_request,
             pinned_executor,
+            fenced_spawn,
             executor_name: StdMutex::new(executor_name),
             service_label: service.label.trim().to_string(),
             one_shot: Mutex::new(()),
@@ -551,7 +562,13 @@ impl LeaseCore {
         let now = unix_time_ms();
         request.waiting_since_unix_ms = now;
         request.wait_horizon_unix_ms = now.saturating_add(ACQUIRE_WAIT.as_millis() as u64);
-        let acquired = super::residency::acquire(&self.orch, request).await;
+        let acquired = super::residency::acquire_service_residency(
+            &self.orch,
+            request,
+            self.fenced_spawn,
+            true,
+        )
+        .await;
         // An eviction is the fleet acting on the same grace, and may beat the
         // periodic check to it. Reported whether or not a machine was then
         // found, and before the routes drop below, so the owner hears about the
@@ -586,6 +603,39 @@ impl LeaseCore {
         *self.health.lock().unwrap() = ServicePlacementHealth::Ready;
         self.loss_reported.store(false, Ordering::Release);
         Ok(fence)
+    }
+
+    /// Move this lease off a home that will not start `launch`, before
+    /// anything is bound to where it runs.
+    ///
+    /// A lease is acquired once and reused for every start while its machine
+    /// answers, so a home an operator drained, or one that cannot fence a
+    /// fenced launch, would refuse every restart for as long as the lease
+    /// lived. Re-acquiring is what evicts such a home and places the
+    /// environment elsewhere, or refuses naming why nothing can take it. A
+    /// lease held to a named machine stays and waits for that machine, and so
+    /// does one with a process still routed, which the move would orphan.
+    ///
+    /// Anything bound to a machine, such as a relay grant, is minted only
+    /// after this, from [`Self::executor_id`].
+    pub(crate) async fn settle_home(
+        &self,
+        launch: &ResidentLaunch,
+    ) -> Result<(), ServicePlacementError> {
+        if self.pinned_executor.is_some() || !self.routes.lock().unwrap().is_empty() {
+            return Ok(());
+        }
+        let holder = self.current_fence().holder;
+        let Some(reason) = self
+            .orch
+            .fleet
+            .home_refusing_resident(&holder, launch.sandbox_mode.applies_fence())
+        else {
+            return Ok(());
+        };
+        tracing::info!(%holder, %reason, "the service's home will not start its process; placing it again");
+        *self.health.lock().unwrap() = ServicePlacementHealth::ResidencyGone;
+        self.recover().await.map(|_| ())
     }
 
     pub(crate) async fn release(&self) -> Result<(), ServicePlacementError> {
@@ -704,6 +754,7 @@ impl LeaseCore {
         if !matches!(self.health(), ServicePlacementHealth::Ready) {
             self.recover().await?;
         }
+        self.settle_home(launch).await?;
         match self.start_once(key, role, launch).await {
             Ok(subscription) => Ok(subscription),
             // The fence names an environment that is gone, so every start
@@ -1066,6 +1117,7 @@ pub(crate) mod tests {
                 heartbeat_timeout_ms: 30_000,
                 reclaim_grace_ms: 10_000,
             },
+            false,
         )
         .await
         .unwrap();
@@ -1118,6 +1170,7 @@ pub(crate) mod tests {
                 heartbeat_timeout_ms: 30_000,
                 reclaim_grace_ms: 10_000,
             },
+            false,
         )
         .await
         .expect("a named colocated executor must place a service residency");
@@ -1235,6 +1288,7 @@ pub(crate) mod tests {
             named_executor(LOCAL_EXECUTOR_NAME),
             no_footprint(),
             death_policy(),
+            false,
         )
         .await
         .unwrap();
@@ -1290,6 +1344,7 @@ pub(crate) mod tests {
             },
             no_footprint(),
             death_policy(),
+            false,
         )
         .await
         .unwrap();
@@ -1369,6 +1424,7 @@ pub(crate) mod tests {
                     heartbeat_timeout_ms: 30_000,
                     reclaim_grace_ms: 10_000,
                 },
+                false,
             )
             .await
             .expect("a named colocated executor must place a service residency"),
