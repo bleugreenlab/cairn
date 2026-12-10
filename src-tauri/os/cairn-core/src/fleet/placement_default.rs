@@ -699,23 +699,23 @@ pub(crate) fn label_landing(text: &str) -> String {
     format!("{} {NODE_DEFAULT_LABEL}{}", &text[..end], &text[end..])
 }
 
-/// Who is writing a default: the calling agent's canonical home, or
-/// `operator` for the app or CLI.
-pub(crate) async fn writer(
+/// Who is writing a default: `operator` for the verified desktop operator, or
+/// the authenticated run's canonical home. Anything else is refused rather than
+/// recorded as the operator's: a missing run, a run-less local process, and the
+/// CLI's payload stamp prove nothing about who stands behind a request.
+async fn writer(
     orch: &Orchestrator,
     request: &crate::mcp::types::McpCallbackRequest,
-) -> String {
-    let from_cli = request
-        .payload
-        .get("_cairn_origin")
-        .and_then(|value| value.as_str())
-        == Some("cli");
-    if from_cli || request.run_id.is_none() {
-        return "operator".to_string();
+) -> Result<String, String> {
+    if request.is_desktop_operator() {
+        return Ok("operator".to_string());
     }
-    crate::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request)
+    if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
+        return Err("Refused: a placement default is set by the desktop operator or by an authenticated run, and this request is neither. Nothing was changed.".to_string());
+    }
+    crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
         .await
-        .unwrap_or_else(|_| "operator".to_string())
+        .map(|agent| agent.home)
 }
 
 /// Apply a patch's `executor` value to `owner`: an object sets the default,
@@ -728,24 +728,31 @@ pub async fn apply_patch(
     value: &serde_json::Value,
     dry_run: bool,
 ) -> Result<String, String> {
-    let prepared = prepare_patch(orch, value)?;
-    commit_patch(orch, request, db, owner, prepared, dry_run).await
+    let prepared = prepare_patch(orch, request, value).await?;
+    commit_patch(db, owner, prepared, dry_run).await
 }
 
-/// A patch's `executor` value, validated: set this, or clear.
+/// A patch's `executor` value, validated: set this, attributed to `set_by`, or
+/// clear.
 #[derive(Debug, Clone)]
 pub enum PreparedPatch {
-    Set(ResolvedDefault),
+    Set {
+        resolved: Box<ResolvedDefault>,
+        set_by: String,
+    },
     Clear,
 }
 
-/// Validate a patch's `executor` value without writing anything, so a patch
-/// that carries it beside other keys can refuse before any of them applies.
-pub fn prepare_patch(
+/// Validate a patch's `executor` value and attribute it without writing
+/// anything, so a patch that carries it beside other keys can refuse before
+/// any of them applies.
+pub async fn prepare_patch(
     orch: &Orchestrator,
+    request: &crate::mcp::types::McpCallbackRequest,
     value: &serde_json::Value,
 ) -> Result<PreparedPatch, String> {
     if value.is_null() {
+        writer(orch, request).await?;
         return Ok(PreparedPatch::Clear);
     }
     if !value.is_object() {
@@ -754,13 +761,16 @@ pub fn prepare_patch(
                 .to_string(),
         );
     }
-    resolve(orch, value).map(PreparedPatch::Set)
+    let resolved = resolve(orch, value)?;
+    let set_by = writer(orch, request).await?;
+    Ok(PreparedPatch::Set {
+        resolved: Box::new(resolved),
+        set_by,
+    })
 }
 
 /// Write a prepared patch to `owner`. Answers the line the write result echoes.
 pub async fn commit_patch(
-    orch: &Orchestrator,
-    request: &crate::mcp::types::McpCallbackRequest,
     db: &LocalDb,
     owner: &DefaultOwner,
     prepared: PreparedPatch,
@@ -772,13 +782,12 @@ pub async fn commit_patch(
             true => "Placement default: none (cleared).".to_string(),
             false => "Placement default: none (there was none to clear).".to_string(),
         }),
-        PreparedPatch::Set(resolved) if dry_run => Ok(format!(
+        PreparedPatch::Set { resolved, .. } if dry_run => Ok(format!(
             "Would set the placement default to {}",
             resolved.selector.describe()
         )),
-        PreparedPatch::Set(resolved) => {
-            let set_by = writer(orch, request).await;
-            Ok(set(db, owner, resolved, &set_by).await?.summary())
+        PreparedPatch::Set { resolved, set_by } => {
+            Ok(set(db, owner, *resolved, &set_by).await?.summary())
         }
     }
 }

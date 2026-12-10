@@ -531,6 +531,8 @@ mod tests {
             }
             // Attributes are siblings of their item in the Rust grammar. Mask
             // only that item's range, never the remainder of the source file.
+            // Fixture files are scanned independently of their declaring module,
+            // so their origin constructors also carry an explicit cfg(test).
             let ast = parse(source, SupportLang::Rust);
             let mut ranges = Vec::new();
             test_items(&ast.root(), &mut ranges);

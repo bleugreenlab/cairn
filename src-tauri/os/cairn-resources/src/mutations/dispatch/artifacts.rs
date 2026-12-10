@@ -1,30 +1,13 @@
 //! Artifact resource mutation dispatch, relocated from dispatch.rs.
 
 use super::super::{build_failure, mode_name, payload_str};
+use super::{resolution_attribution, writer, Writer};
 use cairn_core::internal::mcp::handlers::comments_artifacts;
 use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_db::turso::params;
 use cairn_uri::CairnResource;
-
-async fn resolution_attribution(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-) -> Option<cairn_core::pr_data::actions::PrResolutionAttribution> {
-    if request
-        .payload
-        .get("_cairn_origin")
-        .and_then(|v| v.as_str())
-        == Some("cli")
-    {
-        return Some(cairn_core::pr_data::actions::PrResolutionAttribution::operator_cli());
-    }
-    cairn_core::internal::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request)
-        .await
-        .ok()
-        .map(cairn_core::pr_data::actions::PrResolutionAttribution::agent)
-}
 
 /// Refuse a confirm addressed to an artifact name the node's own job never
 /// wrote.
@@ -269,12 +252,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
                 let db = orch.db.for_project(project).await;
-                let created_by = if request
-                    .payload
-                    .get("_cairn_origin")
-                    .and_then(|v| v.as_str())
-                    == Some("cli")
-                {
+                let created_by = if request.is_desktop_operator() {
                     Some("operator".to_string())
                 } else {
                     cairn_core::internal::mcp::handlers::run_context::lookup_home_uri_routed(
@@ -367,20 +345,9 @@ pub(super) async fn dispatch(
                 let forge_refusal = |error: String| {
                     let job_id = job_id.clone();
                     async move {
-                        let caller = if request
-                            .payload
-                            .get("_cairn_origin")
-                            .and_then(|v| v.as_str())
-                            == Some("cli")
-                        {
-                            None
-                        } else {
-                            cairn_core::internal::mcp::handlers::run_context::lookup_run_routed(
-                                &orch.db, request,
-                            )
-                            .await
-                            .ok()
-                            .map(|(run, _)| run.job_id)
+                        let caller = match writer(orch, request).await {
+                            Ok(Writer::Run { job_id, .. }) => Some(job_id),
+                            Ok(Writer::Operator) | Err(_) => None,
                         };
                         cairn_core::pr_data::actions::forge_wait::refused_for_unreachable_forge(
                             orch,

@@ -2040,6 +2040,84 @@ async fn a_thread_writes_a_service_its_own_page_calls_and_a_patch_redeploys() {
     .await
     .unwrap();
 
+    for (run_id, origin) in [
+        (None, None),
+        (Some(""), None),
+        (
+            None,
+            Some(cairn_common::protocol::DispatchOrigin::UnverifiedLocal),
+        ),
+        (
+            Some("roadmap-run"),
+            Some(cairn_common::protocol::DispatchOrigin::UnverifiedLocal),
+        ),
+    ] {
+        let request = McpCallbackRequest {
+            run_id: run_id.map(str::to_string),
+            origin,
+            ..request()
+        };
+        for (mode, payload) in [
+            (ChangeMode::Patch, json!({"action": "start"})),
+            (ChangeMode::Append, json!({"method": "echo"})),
+        ] {
+            let item = ChangeItem {
+                target: service.into(),
+                mode,
+                payload: Some(payload),
+            };
+            let refused = cairn_resources::testing::mutations::dispatch_resource_change(
+                &orch, &request, 0, &item, false,
+            )
+            .await
+            .unwrap_err();
+            assert!(refused.error.contains("desktop operator"), "{refused:?}");
+        }
+    }
+    let start = ChangeItem {
+        target: service.into(),
+        mode: ChangeMode::Patch,
+        payload: Some(json!({"action": "start"})),
+    };
+    let desktop = McpCallbackRequest {
+        origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
+        ..request()
+    };
+    cairn_resources::testing::mutations::dispatch_resource_change(
+        &orch, &desktop, 0, &start, false,
+    )
+    .await
+    .expect("the desktop operator may start the service");
+    let foreign = McpCallbackRequest {
+        run_id: Some("devops-run".into()),
+        ..request()
+    };
+    let refused = cairn_resources::testing::mutations::dispatch_resource_change(
+        &orch, &foreign, 0, &start, false,
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.error.contains("not_owner"), "{refused:?}");
+    let call = ChangeItem {
+        target: service.into(),
+        mode: ChangeMode::Append,
+        payload: Some(json!({"method": "echo"})),
+    };
+    let refused = cairn_resources::testing::mutations::dispatch_resource_change(
+        &orch, &desktop, 0, &call, false,
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.error.contains("calling agent run"), "{refused:?}");
+    write(
+        &orch,
+        service,
+        ChangeMode::Append,
+        json!({"method": "echo"}),
+    )
+    .await
+    .expect("the owning agent may call its service");
+
     let page_uri = "cairn://p/prj/roadmap/pages/lesson";
     write(
         &orch,

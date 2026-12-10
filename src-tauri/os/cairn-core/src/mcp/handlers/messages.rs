@@ -1831,9 +1831,11 @@ async fn deliver_to_live(
     // node's issue a passive catch-up push (CAIRN-1894, CAIRN-3342): the watcher
     // is the one participant who would otherwise never see the operator intervene.
     // A sender with a run is an agent, and agent traffic inside a child is the
-    // child's own business. A sender without a run is the operator (an external
-    // CLI/MCP session or a remote intent; see `sender_context`).
-    if sender_run_id.is_none() {
+    // child's own business. External run-less callers are stamped at the
+    // bearer boundary and excluded here, as they are from the user mute source
+    // above. In-process operator messages may still have no origin; requiring
+    // the channels-only desktop stamp would drop their watcher catch-ups.
+    if sender_run_id.is_none() && !request.speaks_for_no_run() {
         for plan in &planned {
             let addressed_uri = &plan.recipient.addressed_uri;
             match crate::orchestrator::attention_delivery::create_catchup_pushes_for_watchers(

@@ -3,8 +3,8 @@
 //! A project service (`cairn://p/<project>/services/<id>`) is declared in the
 //! repository, so its resource takes `patch {action}` to start, stop, or
 //! restart it and `append {method, params?, timeoutSeconds?}` to call it.
-//! An agent run in the service's own project, or the operator (a request with
-//! no run), may act.
+//! An agent run in the service's own project, or the verified desktop
+//! operator, may act.
 //!
 //! A thread's service (`cairn://p/<project>/<thread>/services/<name>`) is
 //! written like a page: `create` replaces its package and `patch` revises it
@@ -40,7 +40,7 @@ const MAX_REPORTED_VALUE_BYTES: usize = 64 * 1024;
 /// The keys a revision carries, as against `{action}`.
 const REVISION_KEYS: &[&str] = &["title", "description", "files", "entry", "manifest"];
 
-/// Who is acting: the operator (no run) or an agent, with the caller frame a
+/// Who is acting: the verified desktop operator or an agent, with the caller frame a
 /// call from that agent carries and the agent's job.
 struct Actor {
     who: String,
@@ -53,13 +53,20 @@ async fn actor(
     request: &McpCallbackRequest,
     target: &ServiceRef,
 ) -> Result<Actor, String> {
-    let Some(run_id) = request.run_id.as_deref().filter(|run| !run.is_empty()) else {
+    if request.is_desktop_operator() {
         return Ok(Actor {
             who: "operator".to_string(),
             caller: None,
             job_id: None,
         });
-    };
+    }
+    let run_id = request.run_id.as_deref().filter(|run| !run.is_empty());
+    if run_id.is_none() || request.speaks_for_no_run() {
+        return Err(
+            "Only a thread's own run or the desktop operator may act on a service.".to_string(),
+        );
+    }
+    let run_id = run_id.unwrap();
     let agent =
         cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
             .await?;

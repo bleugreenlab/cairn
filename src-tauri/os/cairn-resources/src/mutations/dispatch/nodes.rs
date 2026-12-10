@@ -6,23 +6,7 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
-async fn resolution_attribution(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-) -> Option<cairn_core::pr_data::actions::PrResolutionAttribution> {
-    if request
-        .payload
-        .get("_cairn_origin")
-        .and_then(|v| v.as_str())
-        == Some("cli")
-    {
-        return Some(cairn_core::pr_data::actions::PrResolutionAttribution::operator_cli());
-    }
-    cairn_core::internal::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request)
-        .await
-        .ok()
-        .map(cairn_core::pr_data::actions::PrResolutionAttribution::agent)
-}
+use super::resolution_attribution;
 
 pub(super) async fn dispatch(
     orch: &Orchestrator,

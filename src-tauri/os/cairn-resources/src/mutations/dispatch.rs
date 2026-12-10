@@ -96,8 +96,8 @@ use cairn_platform::stack::off_frame;
 use cairn_uri::CairnResource;
 use cairn_uri::ResourceKind;
 
-/// Who a resource write acts for: the operator, for a write no run makes, or
-/// the run's job and that job's home URI.
+/// Who a resource write acts for: the verified desktop operator, or the run's
+/// job and that job's home URI.
 pub(super) enum Writer {
     Operator,
     Run { job_id: String, home: String },
@@ -117,20 +117,34 @@ pub(super) async fn writer(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> Result<Writer, String> {
-    if request.run_id.as_deref().is_none_or(str::is_empty) {
+    if request.is_desktop_operator() {
         return Ok(Writer::Operator);
     }
-    let (context, _) =
-        cairn_core::internal::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
+    if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
+        return Err("This write requires the desktop operator or an authenticated run".into());
+    }
+    let agent =
+        cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
             .await?;
-    let home =
-        cairn_core::internal::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request)
-            .await
-            .unwrap_or_else(|_| format!("run {}", context.run_id));
     Ok(Writer::Run {
-        job_id: context.job_id,
-        home,
+        job_id: agent.job_id,
+        home: agent.home,
     })
+}
+
+/// Who a pull-request merge or close journals as its actor: the verified
+/// desktop operator, or the authenticated run's home. `None` when the request
+/// is neither; the CLI's `_cairn_origin` stamp is never evidence of the
+/// operator, since an agent's own shell runs the CLI too.
+pub(super) async fn resolution_attribution(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+) -> Option<cairn_core::pr_data::actions::PrResolutionAttribution> {
+    use cairn_core::pr_data::actions::PrResolutionAttribution;
+    match writer(orch, request).await.ok()? {
+        Writer::Operator => Some(PrResolutionAttribution::operator_ui()),
+        Writer::Run { home, .. } => Some(PrResolutionAttribution::agent(home)),
+    }
 }
 
 fn append_payload(index: usize, item: &ChangeItem) -> ResourceMutationResult<&serde_json::Value> {

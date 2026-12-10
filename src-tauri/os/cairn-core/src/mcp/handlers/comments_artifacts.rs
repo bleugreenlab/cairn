@@ -1645,24 +1645,18 @@ async fn resolve_terminal_artifact_name(orch: &Orchestrator, job_id: &str) -> Op
 }
 
 /// The job whose authenticated agent run made this request, or `None` when no
-/// agent run did. A desktop operator's request carries no run, and a CLI
-/// request is attributed to the operator, as the pull-request resolution
-/// attribution reads it; when in doubt the answer is `None`, because a writer
-/// recorded here is a recipient the review push leaves out.
+/// agent run did. A desktop operator's request carries no run, and a caller
+/// that speaks for no run names none. The CLI's `_cairn_origin` stamp is not
+/// consulted: an agent's own shell runs the CLI under its run, and that write
+/// is still the agent's, so the review push must leave it out.
 async fn writing_agent_job(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<String> {
-    if request
-        .payload
-        .get("_cairn_origin")
-        .and_then(|origin| origin.as_str())
-        == Some("cli")
-    {
+    if request.speaks_for_no_run() {
         return None;
     }
-    request.run_id.as_deref().filter(|run| !run.is_empty())?;
-    super::run_context::lookup_run_routed(&orch.db, request)
+    super::run_context::authenticated_agent(&orch.db, request)
         .await
         .ok()
-        .map(|(run, _)| run.job_id)
+        .map(|agent| agent.job_id)
 }
 
 /// Store the next version of `(job_id, output_name)`. `written_by_job_id` is

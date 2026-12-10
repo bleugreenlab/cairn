@@ -1460,15 +1460,16 @@ pub(super) async fn dispatch(
                     // Validated (and a name resolved) before anything is
                     // written, like every other key here: a refused patch
                     // applies none of its keys.
-                    let placement_default = payload
-                        .get("executor")
-                        .map(|value| {
+                    let placement_default = match payload.get("executor") {
+                        Some(value) => Some(
                             cairn_core::internal::fleet::placement_default::prepare_patch(
-                                orch, value,
+                                orch, request, value,
                             )
-                        })
-                        .transpose()
-                        .map_err(|e| build_failure(index, item, e))?;
+                            .await
+                            .map_err(|e| build_failure(index, item, e))?,
+                        ),
+                        None => None,
+                    };
                     let placement_owner =
                         cairn_core::internal::fleet::placement_default::DefaultOwner::Thread(
                             thread.id.clone(),
@@ -1476,8 +1477,6 @@ pub(super) async fn dispatch(
                     if payload.len() == 1 {
                         if let Some(prepared) = placement_default {
                             return cairn_core::internal::fleet::placement_default::commit_patch(
-                                orch,
-                                request,
                                 &db,
                                 &placement_owner,
                                 prepared,
@@ -1598,8 +1597,6 @@ pub(super) async fn dispatch(
                         Some(prepared) => {
                             let line =
                                 cairn_core::internal::fleet::placement_default::commit_patch(
-                                    orch,
-                                    request,
                                     &db,
                                     &placement_owner,
                                     prepared,

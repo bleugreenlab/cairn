@@ -69,6 +69,9 @@ async fn a_committing_batch_waiting_for_its_home_detaches_parked_naming_its_pred
 fn write_request(run_id: Option<&str>) -> McpCallbackRequest {
     McpCallbackRequest {
         run_id: run_id.map(str::to_string),
+        origin: run_id
+            .is_none()
+            .then_some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
         tool: "write".into(),
         tool_use_id: Some("tool-write".into()),
         ..call_request(json!({}))

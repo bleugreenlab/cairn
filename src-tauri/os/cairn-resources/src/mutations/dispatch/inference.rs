@@ -511,17 +511,26 @@ fn pool_of(payload: &Value, key: &str) -> Result<(String, bool), String> {
     Ok((pool.to_string(), all))
 }
 
-async fn actor(orch: &Orchestrator, request: &McpCallbackRequest, named: Option<&str>) -> String {
-    match cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
-        .await
-    {
-        Ok(agent) => agent.home,
-        Err(_) => named
+async fn actor(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    named: Option<&str>,
+) -> Result<String, String> {
+    if request.is_desktop_operator() {
+        return Ok(named
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .unwrap_or("operator")
-            .to_string(),
+            .to_string());
     }
+    if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
+        return Err(
+            "Inference changes require the desktop operator or an authenticated run".into(),
+        );
+    }
+    cairn_core::internal::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
+        .await
+        .map(|agent| agent.home)
 }
 
 pub(super) async fn dispatch(
@@ -580,7 +589,7 @@ pub(super) async fn dispatch(
             if dry_run {
                 return Ok(Some(format!("Would patch pool {}", patch.pool)));
             }
-            let actor = actor(orch, request, None).await;
+            let actor = actor(orch, request, None).await.map_err(fail)?;
             patch_pool(orch, patch, &actor)
                 .await
                 .map(Some)
@@ -598,7 +607,9 @@ pub(super) async fn dispatch(
             if dry_run {
                 return Ok(Some(format!("Would request {model}")));
             }
-            let requester = actor(orch, request, payload_str(payload, "requester", &[])).await;
+            let requester = actor(orch, request, payload_str(payload, "requester", &[]))
+                .await
+                .map_err(fail)?;
             let inventory =
                 cairn_core::internal::orchestrator::inference_route::served_inventory(orch)
                     .await
@@ -636,7 +647,7 @@ pub(super) async fn dispatch(
             let project = run_project(orch, request, payload_str(payload, "project", &[]))
                 .await
                 .map_err(fail)?;
-            let by = actor(orch, request, None).await;
+            let by = actor(orch, request, None).await.map_err(fail)?;
             let view = cairn_core::internal::orchestrator::inference_run::start(
                 orch,
                 model,
@@ -669,7 +680,7 @@ pub(super) async fn dispatch(
             if dry_run {
                 return Ok(Some(format!("Would cancel run {id}")));
             }
-            let by = actor(orch, request, None).await;
+            let by = actor(orch, request, None).await.map_err(fail)?;
             cairn_core::internal::orchestrator::inference_run::cancel(orch, *id, &by)
                 .await
                 .map(Some)
@@ -687,7 +698,7 @@ pub(super) async fn dispatch(
             if dry_run {
                 return Ok(Some(format!("Would cancel verification {id}")));
             }
-            let by = actor(orch, request, None).await;
+            let by = actor(orch, request, None).await.map_err(fail)?;
             let row = inference_verify::load_verification(&orch.db.local, id)
                 .await
                 .map_err(fail)?
@@ -728,7 +739,7 @@ pub(super) async fn dispatch(
             if dry_run {
                 return Ok(Some(format!("Would cancel request #{id}")));
             }
-            let by = actor(orch, request, None).await;
+            let by = actor(orch, request, None).await.map_err(fail)?;
             models::cancel(orch, id, &by).await.map(Some).map_err(fail)
         }
         (CairnResource::InferenceDeployment { id }, ChangeMode::Patch) => {
@@ -752,7 +763,7 @@ pub(super) async fn dispatch(
                     if start { "start" } else { "stop" }
                 )));
             }
-            let by = actor(orch, request, None).await;
+            let by = actor(orch, request, None).await.map_err(fail)?;
             if start {
                 models::start_by_hand(orch, id, &by).await
             } else {
@@ -839,7 +850,7 @@ pub(super) async fn dispatch(
                     "model {name} has no container profile that suits pool {pool}; import one at cairn://inference/profiles, or generate one from Settings > Inference"
                 )));
             }
-            let requester = actor(orch, request, None).await;
+            let requester = actor(orch, request, None).await.map_err(fail)?;
             let count = profiles.len();
             let plan = inference_verify::spawn(orch, profiles, detected, &requester, all, None)
                 .await
@@ -1032,7 +1043,7 @@ pub(super) async fn dispatch(
                 }
             }
             let detected = detected_pool(orch, &pool).map_err(fail)?;
-            let requester = actor(orch, request, None).await;
+            let requester = actor(orch, request, None).await.map_err(fail)?;
             let plan = inference_verify::spawn(
                 orch,
                 vec![cairn_inference::InferenceProfileId::from(id.as_str())],
@@ -1063,6 +1074,40 @@ mod tests {
             mode,
             payload: Some(payload),
         }
+    }
+
+    #[tokio::test]
+    async fn actor_propagates_auth_errors_and_only_desktop_may_name_the_actor() {
+        use super::super::thread_adoption_tests::{add_thread, request, thread_run};
+        use cairn_common::protocol::DispatchOrigin;
+        let env =
+            cairn_core::internal::execution::gates::sweep::testing::env("inference-origin.db")
+                .await;
+        add_thread(&env, "actor-thread", "actor").await;
+        thread_run(&env, "actor-run", Some("actor-thread"), None).await;
+        for run in [None, Some(""), Some("missing-run")] {
+            assert!(actor(&env.orch, &request(run), Some("operator"))
+                .await
+                .is_err());
+        }
+        let mut call = request(Some("actor-run"));
+        assert_eq!(
+            actor(&env.orch, &call, Some("forged")).await.unwrap(),
+            "cairn://p/prj/actor"
+        );
+        call.origin = Some(DispatchOrigin::UnverifiedLocal);
+        assert!(actor(&env.orch, &call, Some("forged")).await.is_err());
+        call = request(None);
+        call.origin = Some(DispatchOrigin::DesktopOperator);
+        assert_eq!(actor(&env.orch, &call, None).await.unwrap(), "operator");
+        assert_eq!(
+            actor(&env.orch, &call, Some("  ")).await.unwrap(),
+            "operator"
+        );
+        assert_eq!(
+            actor(&env.orch, &call, Some(" named ")).await.unwrap(),
+            "named"
+        );
     }
 
     #[test]

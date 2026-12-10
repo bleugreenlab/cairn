@@ -671,13 +671,6 @@ impl PrResolutionAttribution {
             surface: "operator-ui",
         }
     }
-    pub fn operator_cli() -> Self {
-        Self {
-            actor_kind: "operator-cli",
-            actor_identity: None,
-            surface: "operator-cli",
-        }
-    }
     pub fn agent(uri: String) -> Self {
         Self {
             actor_kind: "agent",

@@ -76,6 +76,7 @@ async fn lifecycle(db: &LocalDb, id: &str, context: &Context) -> RequestLifecycl
     )
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
     let db = fixture("lifecycle-happy.db").await;
@@ -331,6 +332,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         async move {
             let request = cairn_core::internal::mcp::types::McpCallbackRequest {
                 tool: "write".into(),
+                origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
                 ..Default::default()
             };
             crate::mutations::dispatch_resource_change(&orch, &request, 0, &item, true)
