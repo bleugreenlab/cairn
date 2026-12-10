@@ -344,6 +344,33 @@ impl QueuePlacementSummary {
 
 pub const QUEUE_PLACEMENT_PREFIX: &str = "queue-placement:";
 
+/// A push that is context for its agent alone: a queue-placement note is a
+/// passive scheduling fact the agent reads with its next delivery, and nothing
+/// the operator could act on, so no operator surface (wake card, pending card)
+/// shows it.
+pub fn push_is_agent_only(push: &Push) -> bool {
+    push.key.starts_with(QUEUE_PLACEMENT_PREFIX)
+}
+
+/// The push key's kind prefix: everything before the first `:`.
+pub fn push_prefix(key: &str) -> &str {
+    key.split_once(':').map_or(key, |(prefix, _)| prefix)
+}
+
+/// The push's `content_ref` when it is an address a surface can link to (a
+/// resolvable cairn:// URI or an http(s) URL); `None` when it is inline
+/// content such as a serialized summary or prose.
+pub fn push_address(push: &Push) -> Option<&str> {
+    let reference = push.content_ref.as_str();
+    let addressable = if reference.starts_with("cairn://") {
+        parse_uri(reference).is_some()
+    } else {
+        url::Url::parse(reference)
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+    };
+    addressable.then_some(reference)
+}
+
 pub fn queue_placement_summary(push: &Push) -> Option<QueuePlacementSummary> {
     push.key.starts_with(QUEUE_PLACEMENT_PREFIX).then_some(())?;
     serde_json::from_str(&push.content_ref).ok()
@@ -385,8 +412,15 @@ pub fn render_push(push: &Push) -> String {
 /// card's resource link opens for the full resolved content. The agent's prompt
 /// still receives the resolved markdown separately ([`render_pushes_resolved`] in
 /// `attention_delivery`); this is the UI record.
-pub fn push_kind_headline(prefix: &str) -> (&str, &str) {
-    match prefix {
+///
+/// A kind's headline is the human sentence an operator surface shows for it.
+/// A kind with none (`None`) has nothing written for a person yet: the
+/// operator's pending-delivery stack leaves it out, so a kind becomes
+/// operator-visible by gaining a row here. Kinds deliberately absent are
+/// agent bookkeeping: `queue-placement` notes, `call-recovery` job lists, and
+/// the passive `main-cadence-bout` all-clear.
+pub fn push_kind_headline(prefix: &str) -> Option<(&'static str, &'static str)> {
+    Some(match prefix {
         "review" => ("review", "Work product ready for review"),
         "question" => ("question", "Question awaiting an answer"),
         "permission" => ("permission", "Permission awaiting a decision"),
@@ -401,24 +435,24 @@ pub fn push_kind_headline(prefix: &str) -> (&str, &str) {
         "resolved" => ("resolved", "Issue resolved"),
         "tasks" => ("tasks", "Tasks need attention"),
         "turn-checks" => ("checks", "Turn-end check results"),
-        "child-stalled" => ("child", "A child node has no viable session"),
-        "child-unresumed" => ("child", "A child's restart resume did not take"),
+        "handoff-checks" => ("checks", "Handoff check result"),
+        "turn-checks-infrastructure" => ("checks", "A child's check lanes failed to run"),
+        CHILD_STALL_PUSH_PREFIX => ("child", "A child node has no viable session"),
+        CHILD_UNRESUMED_PUSH_PREFIX => ("child", "A child's restart resume did not take"),
+        CHILD_UNOWNED_PUSH_PREFIX => ("child", "A child is stuck with nothing running it"),
+        CHILD_UNHANDED_PUSH_PREFIX => ("child", "A child stopped without handing off"),
         "child-safety" => ("child", "A child node paused for safety"),
         "queue" => ("queue", "Held work started or moved by someone else"),
-        other => (other, "Attention update"),
-    }
+        "measure" => ("measure", "Measurement settled"),
+        "ask-condition" => ("condition", "A deferred ask's condition settled"),
+        "service-failed" => ("service", "A service stopped after failing"),
+        "service-schedule" => ("service", "A scheduled service call keeps failing"),
+        _ => return None,
+    })
 }
 
 fn push_has_briefing_item(push: &Push) -> bool {
-    if push.key.starts_with(QUEUE_PLACEMENT_PREFIX) {
-        return false;
-    }
-    let reference = &push.content_ref;
-    if reference.starts_with("cairn://") {
-        return parse_uri(reference).is_some();
-    }
-    url::Url::parse(reference)
-        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+    !push_is_agent_only(push) && push_address(push).is_some()
 }
 
 /// Keep the carrying receipt durable even when no operator-facing item remains.
@@ -456,12 +490,8 @@ pub fn pushes_to_briefing_json_with_resolutions(
         if !push_has_briefing_item(push) {
             continue;
         }
-        let prefix = push
-            .key
-            .split_once(':')
-            .map(|(p, _)| p)
-            .unwrap_or(&push.key);
-        let (kind, headline) = push_kind_headline(prefix);
+        let prefix = push_prefix(&push.key);
+        let (kind, headline) = push_kind_headline(prefix).unwrap_or((prefix, "Attention update"));
         let mut item = serde_json::json!({
             "kind": kind,
             "headline": headline,

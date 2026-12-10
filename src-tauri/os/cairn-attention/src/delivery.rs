@@ -1935,12 +1935,8 @@ pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push
 /// The bare reference-first update: the push kind's headline and the address to
 /// read. What every detail lookup degrades to.
 fn pointer_update(header: &str, push: &crate::push::Push) -> String {
-    let prefix = push
-        .key
-        .split_once(':')
-        .map(|(prefix, _)| prefix)
-        .unwrap_or(&push.key);
-    let (_, headline) = super::push::push_kind_headline(prefix);
+    let headline = super::push::push_kind_headline(super::push::push_prefix(&push.key))
+        .map_or("Attention update", |(_, headline)| headline);
     format!(
         "{header}\n\n{headline}. Read {} for the current content.",
         push.content_ref

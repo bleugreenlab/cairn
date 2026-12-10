@@ -134,7 +134,9 @@ pub async fn list_pending_deliveries(
 
     let mut items = Vec::new();
     for push in pushes {
-        items.push(push_delivery(db, push).await);
+        if let Some(item) = push_delivery(db, push).await {
+            items.push(item);
+        }
     }
 
     items.extend(notices.into_iter().map(|notice| {
@@ -168,25 +170,28 @@ pub async fn list_pending_deliveries(
     Ok(items)
 }
 
-async fn push_delivery(db: &LocalDb, push: attention_push::Push) -> PendingDelivery {
-    let prefix = push
-        .key
-        .split_once(':')
-        .map(|(prefix, _)| prefix)
-        .unwrap_or(&push.key);
-    let (kind, headline) = attention_push::push_kind_headline(prefix);
+/// The operator's card for one push, or `None` when the push has nothing
+/// written for a person: an agent-only note, or a kind with no headline. A
+/// card's link is the push's address only; inline content never becomes text.
+async fn push_delivery(db: &LocalDb, push: attention_push::Push) -> Option<PendingDelivery> {
+    if attention_push::push_is_agent_only(&push) {
+        return None;
+    }
+    let prefix = attention_push::push_prefix(&push.key);
+    let is_direct = prefix == "direct";
+    let (kind, headline) = attention_push::push_kind_headline(prefix)?;
     let mut item = PendingDelivery {
         id: push.id.clone(),
         source: PendingDeliverySource::Push,
         kind: kind.to_string(),
         headline: headline.to_string(),
         detail: None,
-        uri: Some(push.content_ref.clone()),
+        uri: attention_push::push_address(&push).map(str::to_string),
         created_at: push.created_at,
     };
-    if prefix != "direct" {
-        return item;
-    }
+    // A direct push, and a system notice sent as a direct under a key of its
+    // own (`measure:`, `service-schedule:`...), carries its words in a message
+    // row; its `content_ref` is only the recipient's own home.
     let message = cairn_attention::delivery::direct_push_message(db, &push, |id| async move {
         crate::messages::db::get_message_by_id_async(db, &id)
             .await
@@ -194,25 +199,29 @@ async fn push_delivery(db: &LocalDb, push: attention_push::Push) -> PendingDeliv
             .flatten()
     })
     .await;
-    // A direct push's `content_ref` is the recipient's own home, so without its
-    // message the card can only fall back to naming the recipient.
+    // Without its message, a direct card can only fall back to naming the
+    // recipient.
     let Some(message) = message else {
-        return item;
+        return Some(item);
     };
     let sender = message.sender_name.trim();
     if sender.starts_with("cairn://") {
         // The chip beside the headline renders the sender's label and links to
         // it, completing the sentence; the URI label grammar lives in one place,
         // `formatResourceLabel` in `@cairn/ui`.
-        item.headline = "Message from".to_string();
+        if is_direct {
+            item.headline = "Message from".to_string();
+        }
         item.uri = Some(sender.to_string());
     } else if !sender.is_empty() {
-        item.headline = format!("Message from {sender}");
+        if is_direct {
+            item.headline = format!("Message from {sender}");
+        }
         item.uri = None;
     }
     let preview = cairn_attention::delivery::one_line_excerpt(&message.content);
     item.detail = (!preview.is_empty()).then_some(preview);
-    item
+    Some(item)
 }
 
 pub async fn dismiss_pending_delivery(
@@ -567,6 +576,44 @@ mod tests {
 
         assert_eq!(items.len(), 1, "{items:?}");
         assert_eq!(items[0].uri.as_deref(), Some("cairn://p/proj/1/1/builder"));
+        assert_eq!(items[0].detail, None);
+    }
+
+    /// A queue-placement note is the agent's scheduling context, and its
+    /// `content_ref` is a serialized summary: neither belongs on the operator's
+    /// card stack. A kind with no headline stays off it too, and a card whose
+    /// push carries inline content gets no link rather than the content as text.
+    #[tokio::test]
+    async fn agent_only_and_inline_pushes_never_show_raw_content() {
+        let db = seeded_direct_db("pending-agent-only.db").await;
+        for (content_ref, key) in [
+            (
+                r#"{"job_id":"rescore:x","generation":1,"text":"running 1/30","placements":{}}"#,
+                "queue-placement:rescore:x",
+            ),
+            ("Recovered 2 calls with no turn", "call-recovery:job-1"),
+            (
+                "inline check summary",
+                "turn-checks:cairn://p/proj/1/1/builder/checks",
+            ),
+        ] {
+            attention_push::push(
+                &db,
+                "job-1",
+                content_ref,
+                attention_push::Wake::Passive,
+                attention_push::Boundary::Event,
+                key,
+            )
+            .await
+            .unwrap();
+        }
+
+        let items = list_pending_deliveries(&db, "job-1").await.unwrap();
+
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].kind, "checks");
+        assert_eq!(items[0].uri, None);
         assert_eq!(items[0].detail, None);
     }
 
