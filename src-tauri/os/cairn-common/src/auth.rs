@@ -36,18 +36,35 @@ pub const SECRET_STORE_FILE: &str = "secrets.sealed";
 /// into a slot (the desktop's `secret_slot` file import).
 ///
 /// The sealed secret store is here although every value in it is sealed: its
-/// key on macOS is a keychain item whose access list a run's binaries cannot
-/// pass silently, and refusing the ciphertext too means a run holds neither
-/// half.
+/// key is a keychain item a run's binaries cannot pass silently (production
+/// macOS) or a key file any same-user process can read (Linux, dev on macOS),
+/// and refusing the ciphertext means a run never holds both halves.
 pub const CREDENTIAL_FILES: [&str; 3] = [OPERATOR_SECRET_FILE, MCP_SECRET_FILE, SECRET_STORE_FILE];
 
 /// The name every Cairn home directly inside the OS user's home begins with:
 /// `~/.cairn`, `~/.cairn-dev`, every `~/.cairn-dev-<key>`.
 pub const HOME_FAMILY_PREFIX: &str = ".cairn";
 
-/// Where Linux keeps the secret store's data key for one mode (`dev`, `prod`):
+/// Whether the secret store's data key for mode `env` (`dev`, `prod`) is held
+/// in a key file ([`secret_store_key_path`]) on operating system `os` (a
+/// `std::env::consts::OS` value), rather than in the platform keychain.
+///
+/// Linux and every other unix use the file in every mode. macOS uses it in dev
+/// mode only: its keychain item admits only the binary that created it, every
+/// dev build is a new binary, and so every dev launch prompted for the login
+/// password. Production macOS and Windows keep the keychain.
+pub fn secret_store_key_in_file(os: &str, env: &str) -> bool {
+    match os {
+        "macos" => env == "dev",
+        "windows" => false,
+        _ => true,
+    }
+}
+
+/// Where the secret store's data key for one mode (`dev`, `prod`) is kept when
+/// [`secret_store_key_in_file`] says a file holds it:
 /// `$XDG_CONFIG_HOME/cairn/secret-store-{env}.key`, defaulting to
-/// `~/.config/cairn/`.
+/// `~/.config/cairn/`, on macOS too.
 ///
 /// Deliberately outside every Cairn home, so copying or backing up a home does
 /// not carry the key that opens it. `None` when no config directory resolves.
@@ -70,21 +87,19 @@ pub fn secret_store_lock_dir() -> Option<std::path::PathBuf> {
     dirs::data_local_dir().map(|dir| dir.join("cairn"))
 }
 
-/// Every secret store data-key file this machine may hold: both modes' Linux
-/// key files. Empty elsewhere, where the key lives in the platform keychain.
+/// Every secret store data-key file this machine may hold: each mode whose key
+/// [`secret_store_key_in_file`] puts in a file (both on Linux, dev on macOS,
+/// none on Windows).
 ///
 /// A refusal list for anything that would read files on an agent's behalf: the
 /// key sits outside the Cairn home, so a rule that covers only home paths does
 /// not cover it.
 pub fn secret_store_key_paths() -> Vec<std::path::PathBuf> {
-    if cfg!(target_os = "linux") {
-        ["dev", "prod"]
-            .into_iter()
-            .filter_map(secret_store_key_path)
-            .collect()
-    } else {
-        Vec::new()
-    }
+    ["dev", "prod"]
+        .into_iter()
+        .filter(|env| secret_store_key_in_file(std::env::consts::OS, env))
+        .filter_map(secret_store_key_path)
+        .collect()
 }
 
 /// The HTTP header the desktop operator credential is presented in.
@@ -594,6 +609,20 @@ pub fn load_operator_token_from(home: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_secret_store_key_is_in_a_file_on_linux_and_in_macos_dev_mode_only() {
+        for (os, env, in_file) in [
+            ("linux", "dev", true),
+            ("linux", "prod", true),
+            ("macos", "dev", true),
+            ("macos", "prod", false),
+            ("windows", "dev", false),
+            ("windows", "prod", false),
+        ] {
+            assert_eq!(secret_store_key_in_file(os, env), in_file, "{os} {env}");
+        }
+    }
 
     #[test]
     fn a_secret_redacts_itself_in_every_formatting_path() {

@@ -3,9 +3,9 @@
 //! Every stored credential lives in one file per Cairn home, `secrets.sealed`.
 //! Each value in it is sealed with XChaCha20-Poly1305 under keys derived from a
 //! random 32-byte data-encryption key, and that key is the only secret the
-//! platform holds: a login-keychain item on macOS, a Credential Manager entry
-//! on Windows, a `0600` key file outside the Cairn home on Linux
-//! ([`custody`]). It is read once per process, on a dedicated thread with a
+//! platform holds: a login-keychain item on production macOS, a Credential
+//! Manager entry on Windows, a `0600` key file outside the Cairn home on Linux
+//! and in macOS dev mode ([`custody`]). It is read once per process, on a dedicated thread with a
 //! deadline, so a locked keychain is a degraded state rather than a hang.
 //!
 //! # Why a file and not a table

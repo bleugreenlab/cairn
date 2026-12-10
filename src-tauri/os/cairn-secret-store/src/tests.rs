@@ -597,6 +597,33 @@ mod key_file {
     }
 
     #[test]
+    fn a_store_sealed_under_a_keychain_key_opens_after_the_key_moves_to_the_file() {
+        use crate::custody::adopting::AdoptingKeyFile;
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let keychain = Arc::new(MemoryCustody::new());
+        let meta = ready(&home, keychain.clone())
+            .put(write(locator("linear", "KEY"), VALUE), &[])
+            .unwrap();
+
+        let path = root.path().join("key/secret-store-dev.key");
+        let moved = ready(
+            &home,
+            Arc::new(AdoptingKeyFile::new(
+                KeyFileCustody::new(&path),
+                keychain.clone(),
+            )),
+        );
+        assert_eq!(
+            plaintext(&moved, &meta.slot_ref).unwrap().as_deref(),
+            Some(VALUE)
+        );
+        assert!(path.exists());
+        assert_eq!(keychain.creates(), 1, "only the original mint");
+    }
+
+    #[test]
     fn backs_a_store_end_to_end() {
         let root = tempfile::tempdir().unwrap();
         let custody = Arc::new(KeyFileCustody::new(

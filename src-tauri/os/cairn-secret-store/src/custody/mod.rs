@@ -1,15 +1,23 @@
-//! Where the data key lives, per platform.
+//! Where the data key lives, per platform and mode
+//! (`cairn_common::auth::secret_store_key_in_file` decides).
 //!
 //! | Platform | Holder |
 //! |---|---|
-//! | macOS | login keychain item `computer.cairn.secret-store.{env}`, account `data-key`; its access list is the creating app, so another binary gets an OS prompt rather than a silent read |
-//! | Windows | Credential Manager generic credential of the same name, protected by DPAPI under the user's logon secret |
+//! | macOS, production | login keychain item `computer.cairn.secret-store.prod`, account `data-key`; its access list is the creating app, so another binary gets an OS prompt rather than a silent read |
+//! | macOS, dev | the key file below (`$XDG_CONFIG_HOME/cairn/secret-store-dev.key`, default `~/.config/cairn/`), so a freshly built dev binary opens it without a prompt; a key an older build left in the keychain item `computer.cairn.secret-store.dev` is moved into the file once ([`adopting`]) and the item is left in place |
+//! | Windows | Credential Manager generic credential `computer.cairn.secret-store.{env}`, protected by DPAPI under the user's logon secret |
 //! | Linux | `0600` key file in a `0700` directory outside the Cairn home (`cairn_common::auth::secret_store_key_path`) |
 //!
 //! Linux uses the file even where a Secret Service exists: an absent Secret
 //! Service and a broken one cannot be told apart (cairn/6176), and the
 //! unlocked collection is open to every same-user process over D-Bus, so
 //! against a local reader it is no stronger than the file.
+//!
+//! macOS dev mode accepts the same trade: any process running as the user
+//! reads the dev key file without a prompt, so the dev store is protected by
+//! file permissions alone. An agent shell is still refused every home's
+//! `secrets.sealed` by the operator credential floor, so it holds the key
+//! without the store.
 //!
 //! A custody answers in three ways and never guesses between them: the key is
 //! present, it is absent, or it cannot be read right now.
@@ -18,6 +26,8 @@ use std::sync::Arc;
 
 use crate::seal::Dek;
 
+#[cfg(all(unix, any(target_os = "macos", test)))]
+pub(crate) mod adopting;
 #[cfg(unix)]
 mod key_file;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -90,25 +100,45 @@ pub trait KeyCustody: Send + Sync {
 
 /// This platform's custody for one mode (`dev`, `prod`).
 pub fn for_platform(env: &str) -> Result<Arc<dyn KeyCustody>, String> {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        let lock_dir = cairn_common::auth::secret_store_lock_dir()
-            .ok_or("no local data directory resolves for the secret store key lock")?;
-        Ok(Arc::new(KeychainCustody::new(
-            keychain_service(env),
-            KEYCHAIN_ACCOUNT,
-            lock_dir,
-        )))
+    if cairn_common::auth::secret_store_key_in_file(std::env::consts::OS, env) {
+        key_file(env)
+    } else {
+        keychain(env)
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        cairn_common::auth::secret_store_key_path(env)
-            .map(|path| Arc::new(KeyFileCustody::new(path)) as Arc<dyn KeyCustody>)
-            .ok_or_else(|| "no config directory resolves for the secret store key file".into())
-    }
-    #[cfg(not(any(unix, target_os = "windows")))]
-    {
-        let _ = env;
-        Err("this platform has no secret store key custody".into())
-    }
+}
+
+#[cfg(unix)]
+fn key_file(env: &str) -> Result<Arc<dyn KeyCustody>, String> {
+    let path = cairn_common::auth::secret_store_key_path(env)
+        .ok_or("no config directory resolves for the secret store key file")?;
+    let file = KeyFileCustody::new(path);
+    // macOS held every mode's key in the keychain before dev mode moved to the
+    // file; a key already there is moved over rather than orphaned.
+    #[cfg(target_os = "macos")]
+    let custody: Arc<dyn KeyCustody> =
+        Arc::new(adopting::AdoptingKeyFile::new(file, keychain(env)?));
+    #[cfg(not(target_os = "macos"))]
+    let custody: Arc<dyn KeyCustody> = Arc::new(file);
+    Ok(custody)
+}
+
+#[cfg(not(unix))]
+fn key_file(_env: &str) -> Result<Arc<dyn KeyCustody>, String> {
+    Err("this platform keeps no secret store key file".into())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn keychain(env: &str) -> Result<Arc<dyn KeyCustody>, String> {
+    let lock_dir = cairn_common::auth::secret_store_lock_dir()
+        .ok_or("no local data directory resolves for the secret store key lock")?;
+    Ok(Arc::new(KeychainCustody::new(
+        keychain_service(env),
+        KEYCHAIN_ACCOUNT,
+        lock_dir,
+    )))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn keychain(_env: &str) -> Result<Arc<dyn KeyCustody>, String> {
+    Err("this platform has no keychain for the secret store key".into())
 }

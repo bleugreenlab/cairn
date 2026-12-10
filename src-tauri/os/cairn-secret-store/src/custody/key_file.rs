@@ -1,4 +1,4 @@
-//! The data key in a private file: Linux's custody, and usable on any unix.
+//! The data key in a private file: Linux's custody, and macOS dev mode's.
 //!
 //! What it protects against, stated plainly: another OS user (the file is
 //! `0600` in a `0700` directory) and an off-machine copy of the Cairn home (the
