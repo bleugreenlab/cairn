@@ -43,12 +43,17 @@ async fn seed_projects(orch: &Orchestrator) {
         .unwrap();
 }
 
+/// Stores the cap without `update_settings`'s spawned settle. On a bare
+/// orchestrator that pass runs on its own detached thread, which a loaded
+/// machine can start at any later point of the test: between a hand-written
+/// row and the executions filed after it, or right after a reparent, where it
+/// reinserts the moved subject and reopens a job the test holds leased. Every
+/// pass these tests depend on, they run themselves.
 fn set_cap(orch: &Orchestrator, cap: i64) {
-    orch.update_settings(crate::models::UpdateSettings {
+    orch.store_settings_unchecked_for_test(crate::models::UpdateSettings {
         max_concurrent_executions: Some(cap as _),
         ..Default::default()
-    })
-    .unwrap();
+    });
 }
 
 /// Runnable execution `id` on issue `i-{id}` in `project`; `n` is both its
@@ -949,22 +954,16 @@ async fn identities(db: &LocalDb) -> Vec<String> {
 async fn upgraded_rows_and_reruns_take_identity_without_ranking_work() {
     let orch = fixture().await;
     let db = orch.db.local.clone();
-    // Listed by an earlier build, by hand out of filing order. The fixture's
-    // cap change spawned a settle; seeded outside the list lock, that pass can
-    // read the empty list before these rows and the executions after them,
-    // plan all three as joiners in filing order and upsert those ranks.
-    queue::seeded_under_lock(async {
-        db.execute_script(
-            "INSERT INTO run_queue(execution_id,issue_id,rank,added_at)
-               VALUES('seat','i-seat',1,1),('a2','i-a2',2,1),('a1','i-a1',3,1);",
-        )
-        .await
-        .unwrap();
-        for (n, id) in [(1, "seat"), (2, "a1"), (3, "a2")] {
-            file(&db, n, id, "p").await;
-        }
-    })
-    .await;
+    // Listed by an earlier build, by hand out of filing order.
+    db.execute_script(
+        "INSERT INTO run_queue(execution_id,issue_id,rank,added_at)
+           VALUES('seat','i-seat',1,1),('a2','i-a2',2,1),('a1','i-a1',3,1);",
+    )
+    .await
+    .unwrap();
+    for (n, id) in [(1, "seat"), (2, "a1"), (3, "a2")] {
+        file(&db, n, id, "p").await;
+    }
     queue::read(&orch).await.unwrap();
     super::jobs::sweep(&orch).await.unwrap();
     assert_eq!(listed(&db).await, ["seat", "a2", "a1"]);
