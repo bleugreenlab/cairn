@@ -39,6 +39,110 @@ use crate::orchestrator::Orchestrator;
 use cairn_common::wire_vocabulary::ResidentRuntimeAsset;
 
 const WORKFLOW_BACKEND_NAME: &str = "Workflow";
+const STDERR_BYTES: usize = 8 * 1024;
+const STDERR_LINES: usize = 100;
+
+#[derive(Default)]
+struct StderrTail {
+    scrubber: crate::security::StreamingScrubber,
+    bytes: Vec<u8>,
+    cut: bool,
+}
+
+impl StderrTail {
+    fn push(&mut self, bytes: &[u8]) {
+        // Scrub the stream before eviction so a registered credential cannot
+        // straddle a transport chunk or the retained suffix's left edge.
+        let safe = self.scrubber.push(bytes);
+        self.retain(&safe);
+    }
+
+    fn retain(&mut self, bytes: &[u8]) {
+        let skip = bytes.len().saturating_sub(STDERR_BYTES);
+        let bytes = &bytes[skip..];
+        let evict = (self.bytes.len() + bytes.len()).saturating_sub(STDERR_BYTES);
+        self.cut |= skip > 0 || evict > 0;
+        self.bytes.drain(..evict);
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    fn reason(mut self, summary: &str) -> String {
+        let rest = self.scrubber.flush();
+        self.retain(&rest);
+        let decoded = String::from_utf8_lossy(&self.bytes);
+        let safe = sanitize_workflow_diagnostic(&decoded);
+        let mut start = safe.len().saturating_sub(STDERR_BYTES);
+        while !safe.is_char_boundary(start) {
+            start += 1;
+        }
+        // split_inclusive counts an unterminated last line, but not a phantom
+        // empty line after the final newline.
+        let extra_lines = safe
+            .split_inclusive('\n')
+            .count()
+            .saturating_sub(STDERR_LINES);
+        let line_start = safe
+            .split_inclusive('\n')
+            .take(extra_lines)
+            .map(str::len)
+            .sum();
+        start = start.max(line_start);
+        let tail = safe[start..].trim_end();
+        if tail.is_empty() {
+            return summary.to_owned();
+        }
+        let label = if self.cut || start > 0 {
+            format!("last {} lines of stderr (truncated)", tail.lines().count())
+        } else {
+            "stderr".to_string()
+        };
+        format!("{summary}\n\n{label}:\n{tail}")
+    }
+}
+
+/// Preserve stack-trace line breaks but remove terminal control sequences from
+/// the diagnostic, and apply the shared credential-shaped redaction as well.
+pub(crate) fn sanitize_workflow_diagnostic(text: &str) -> String {
+    use crate::security::sanitize::{RedactionPolicy, Sanitizer};
+    let policy = RedactionPolicy::default();
+    let mut scrubber = Sanitizer::structural(&policy);
+    let safe = scrubber.text(text);
+    let mut escaped = String::with_capacity(safe.len());
+    for ch in safe.chars() {
+        if ch.is_control() && ch != '\n' && ch != '\t' {
+            escaped.extend(ch.escape_debug());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
+#[derive(Default)]
+struct WorkflowProcessEvents {
+    confirmed_generation: Option<u64>,
+    observed_generation: u64,
+    early_exit: Option<(Option<i32>, bool)>,
+    stderr: Option<StderrTail>,
+}
+
+impl WorkflowProcessEvents {
+    fn accepts(&mut self, generation: u64) -> bool {
+        if let Some(expected) = self.confirmed_generation {
+            if generation != expected {
+                return false;
+            }
+        } else if generation < self.observed_generation {
+            return false;
+        }
+        if generation != self.observed_generation {
+            self.observed_generation = generation;
+            self.early_exit = None;
+            self.stderr = None;
+        }
+        true
+    }
+}
 
 /// Parameters required to dispatch a workflow into an executor lease.
 pub(crate) struct WorkflowSpawnParams {
@@ -67,7 +171,7 @@ pub(crate) async fn spawn_workflow_process(
 ) -> Result<(), String> {
     use cairn_common::executor_protocol::*;
     use cairn_common::wire_vocabulary::CellPriority;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let run_db = resolve_run_db(WORKFLOW_BACKEND_NAME, orch, &params.run_id)?;
     // Until its lease binds, the run has a row and no process, and residency
@@ -149,12 +253,11 @@ pub(crate) async fn spawn_workflow_process(
         .map_err(|_| "workflow entry is outside its package".to_string())?
         .to_string_lossy()
         .replace('\\', "/");
-    let generation = Arc::new(AtomicU64::new(0));
+    let process_events = Arc::new(Mutex::new(WorkflowProcessEvents::default()));
     let finished = Arc::new(AtomicBool::new(false));
-    let early_exit = Arc::new(Mutex::new(None::<(u64, Option<i32>, bool)>));
     let (event_orch, event_fence, event_key) = (orch.clone(), fence.clone(), params.run_id.clone());
-    let (event_generation, event_finished) = (generation.clone(), finished.clone());
-    let event_early_exit = early_exit.clone();
+    let event_finished = finished.clone();
+    let event_process_events = process_events.clone();
     let session_id = params.session_id.clone();
     let event_output_name = output_name.clone();
     // The subscription must outlive this function, until the runtime exits, so
@@ -164,35 +267,25 @@ pub(crate) async fn spawn_workflow_process(
     ));
     let event_subscription = subscription_slot.clone();
     let subscription = orch.fleet.subscribe_resident_process_events(move |event| {
-        let expected = event_generation.load(Ordering::Acquire);
         if event.holder != event_fence.holder
             || event.incarnation_id != event_fence.incarnation_id
             || event.cell_epoch != event_fence.cell_epoch
             || event.process_key != event_key
-            || (expected != 0 && event.process_generation != expected)
         {
             return;
         }
-        if expected == 0 {
-            if let ResidentProcessEventKind::State {
-                status:
-                    ResidentProcessStatus::Exited {
-                        exit_code,
-                        executor_lost,
-                        ..
-                    },
-            } = event.event
-            {
-                if let Ok(mut pending) = event_early_exit.lock() {
-                    *pending = Some((event.process_generation, exit_code, executor_lost));
-                }
-            }
+        let mut pending = event_process_events.lock().unwrap();
+        if !pending.accepts(event.process_generation) || event_finished.load(Ordering::Acquire) {
             return;
         }
         match event.event {
             ResidentProcessEventKind::Output { stream, data, .. } => {
                 let text = String::from_utf8_lossy(&data);
                 if stream == ResidentProcessStream::Stderr {
+                    pending
+                        .stderr
+                        .get_or_insert_with(StderrTail::default)
+                        .push(&data);
                     log::error!("workflow stderr: {text}")
                 } else if stream == ResidentProcessStream::Stdout {
                     log::info!("workflow stdout: {text}")
@@ -205,7 +298,14 @@ pub(crate) async fn spawn_workflow_process(
                         executor_lost,
                         ..
                     },
-            } if !event_finished.swap(true, Ordering::AcqRel) => {
+            } => {
+                if pending.confirmed_generation.is_none() {
+                    pending.early_exit = Some((exit_code, executor_lost));
+                    return;
+                }
+                event_finished.store(true, Ordering::Release);
+                let stderr = pending.stderr.take();
+                drop(pending);
                 let (orch, fence, run_id, session_id, output_name) = (
                     event_orch.clone(),
                     event_fence.clone(),
@@ -222,6 +322,7 @@ pub(crate) async fn spawn_workflow_process(
                         session_id.as_deref(),
                         &output_name,
                         if executor_lost { None } else { exit_code },
+                        stderr,
                     );
                     // Only once the row is terminal: until then the lease is
                     // what keeps the stale-run reaper from settling the run as
@@ -330,30 +431,36 @@ pub(crate) async fn spawn_workflow_process(
         crate::fleet::residency::rollback(orch, &fence, &params.run_id).await;
         return Err("workflow start returned no process generation".to_string());
     };
-    generation.store(process_generation, Ordering::Release);
     orch.process_state
         .bind_workflow_lease(params.run_id.clone(), fence.clone());
     // The bound lease now answers for the run's process.
     drop(launch_claim);
     let _ = transition_run_to_live(WORKFLOW_BACKEND_NAME, orch, &run_db, &params.run_id);
     let _ = crate::execution::jobs::start_turn(orch, &params.turn_id, &params.run_id);
-    if let Some((event_generation, exit_code, executor_lost)) = early_exit
-        .lock()
-        .ok()
-        .and_then(|mut pending| pending.take())
-    {
-        if event_generation == process_generation && !finished.swap(true, Ordering::AcqRel) {
-            finalize_workflow_run(
-                orch,
-                &params.run_id,
-                params.session_id.as_deref(),
-                &output_name,
-                if executor_lost { None } else { exit_code },
-            );
-            orch.process_state.clear_workflow_lease(&params.run_id);
-            let _ = crate::fleet::residency::release(orch, &fence).await;
-            return Ok(());
-        }
+    // A short-lived script can emit stderr and exit before StartProcess
+    // returns. Claim that exit under the same lock that accepts new events,
+    // after the run and turn have been bound and made live.
+    let early_exit = {
+        let mut pending = process_events.lock().unwrap();
+        pending.confirmed_generation = Some(process_generation);
+        pending.accepts(process_generation);
+        pending.early_exit.take().map(|(code, lost)| {
+            finished.store(true, Ordering::Release);
+            (code, lost, pending.stderr.take())
+        })
+    };
+    if let Some((exit_code, executor_lost, stderr)) = early_exit {
+        finalize_workflow_run(
+            orch,
+            &params.run_id,
+            params.session_id.as_deref(),
+            &output_name,
+            if executor_lost { None } else { exit_code },
+            stderr,
+        );
+        orch.process_state.clear_workflow_lease(&params.run_id);
+        let _ = crate::fleet::residency::release(orch, &fence).await;
+        return Ok(());
     }
     *subscription_slot.lock().unwrap() = Some(subscription);
     // An exit that finalized the run before the slot was filled found it empty.
@@ -515,6 +622,7 @@ fn finalize_workflow_run(
     session_id: Option<&str>,
     output_name: &str,
     exit_code: Option<i32>,
+    stderr: Option<StderrTail>,
 ) {
     // Check-and-clear the deliberate-stop marker first: a workflow Stop hard-kills
     // the (stdin-less) process, so its exit is indeterminate and would otherwise
@@ -546,23 +654,30 @@ fn finalize_workflow_run(
                 // the record (CAIRN-2516): a transient failure can be Restarted to
                 // replay its journal from the completed prefix; the sweep still
                 // skips it (terminal), so this is not a boot-loop.
-                let reason = "Workflow script exited 0 without writing its output artifact.";
-                insert_error_event(orch, run_id, session_id, reason);
-                crate::orchestrator::lifecycle::fail_run(orch, run_id, reason);
+                let summary = "Workflow script exited 0 without writing its output artifact.";
+                record_workflow_failure(orch, run_id, session_id, summary, stderr);
+                crate::orchestrator::lifecycle::fail_run(orch, run_id, summary);
             }
             Some(code) => {
                 // A script throw. KEEP the record so a Restart can re-run it after
                 // the underlying bug is fixed (CAIRN-2516); the sweep skips a
                 // terminal `failed` run, so it never auto-re-dispatches.
-                let reason = format!("Workflow script exited with code {code}.");
-                insert_error_event(orch, run_id, session_id, &reason);
-                crate::orchestrator::lifecycle::fail_run(orch, run_id, &reason);
+                let summary = format!("Workflow script exited with code {code}.");
+                record_workflow_failure(orch, run_id, session_id, &summary, stderr);
+                crate::orchestrator::lifecycle::fail_run(orch, run_id, &summary);
             }
             None => {
                 // Indeterminate exit (a genuine crash, not a deliberate stop):
                 // finalize Crashed, leaving the run resumable. The record is KEPT
                 // so startup re-dispatch re-spawns this run_id and its journal
                 // replays the calls already completed (CAIRN-2498).
+                record_workflow_failure(
+                    orch,
+                    run_id,
+                    session_id,
+                    "Workflow script exited without an exit code.",
+                    stderr,
+                );
                 crate::orchestrator::lifecycle::finalize_run(orch, run_id, RunStatus::Crashed);
             }
         }
@@ -570,6 +685,26 @@ fn finalize_workflow_run(
 
     if let Ok(mut processes) = orch.process_state.processes.lock() {
         processes.remove(run_id);
+    }
+}
+
+fn record_workflow_failure(
+    orch: &Orchestrator,
+    run_id: &str,
+    session_id: Option<&str>,
+    summary: &str,
+    stderr: Option<StderrTail>,
+) {
+    let reason = stderr.map_or_else(|| summary.to_owned(), |tail| tail.reason(summary));
+    // Persist before finalizing: finalization can resume a waiting caller.
+    match crate::orchestrator::lifecycle::record_run_failure_if_active(orch, run_id, None, &reason)
+    {
+        Ok(true) => insert_error_event(orch, run_id, session_id, &reason),
+        Ok(false) => {}
+        Err(error) => {
+            log::warn!("could not record workflow failure on {run_id}: {error}");
+            insert_error_event(orch, run_id, session_id, &reason);
+        }
     }
 }
 
@@ -646,6 +781,20 @@ mod finalize_tests {
         .unwrap()
     }
 
+    #[test]
+    fn stderr_tail_caps_bytes_even_without_newlines() {
+        let mut tail = StderrTail::default();
+        tail.push(b"discard this prefix");
+        tail.push(&vec![b'x'; 2 * STDERR_BYTES]);
+        tail.push(b" final error");
+        let reason = tail.reason("Failed.");
+        let (head, body) = reason.split_once(":\n").unwrap();
+        assert!(head.ends_with("last 1 lines of stderr (truncated)"));
+        assert_eq!(body.len(), STDERR_BYTES);
+        assert!(body.ends_with(" final error"));
+        assert!(!body.contains("discard this prefix"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_clean_exit_with_its_artifact_stored_completes_the_run() {
         let (orch, db) = orchestrator().await;
@@ -659,7 +808,7 @@ mod finalize_tests {
         .await
         .unwrap();
 
-        finalize_workflow_run(&orch, "wf-run", Some("sess"), "return", Some(0));
+        finalize_workflow_run(&orch, "wf-run", Some("sess"), "return", Some(0), None);
 
         assert_eq!(
             text(&db, "SELECT status FROM runs WHERE id = 'wf-run'")
@@ -685,7 +834,7 @@ mod finalize_tests {
         .await
         .unwrap();
 
-        finalize_workflow_run(&orch, "wf-run", Some("sess"), "return", Some(0));
+        finalize_workflow_run(&orch, "wf-run", Some("sess"), "return", Some(0), None);
 
         // `fail_run` settles the run row `crashed` and fails its turn
         // terminally, which is what the job and the suspended caller derive
@@ -796,7 +945,7 @@ mod launch_env_tests {
             format!(
                 // Held until the test has read it, so its capability is
                 // still registered while it is searched for.
-                "const fs = require('fs');\nawait Bun.write({part:?}, JSON.stringify(process.env));\nfs.renameSync({part:?}, {path:?});\nwhile (!fs.existsSync({release:?})) await Bun.sleep(100);\n",
+                "const fs = require('fs');\nawait Bun.write({part:?}, JSON.stringify(process.env));\nfs.renameSync({part:?}, {path:?});\nwhile (!fs.existsSync({release:?})) await Bun.sleep(100);\nconsole.error('discard this prefix');\nfor (let i = 0; i < 110; i++) console.error('earlier diagnostic ' + i);\nconsole.error('Error: input manifest is missing');\nconsole.error('Authorization: Bearer planted-canary-0123456789');\nprocess.exit(1);\n",
                 part = format!("{}.part", observed.display()),
                 path = observed.display().to_string(),
                 release = format!("{}.release", observed.display()),
@@ -858,5 +1007,36 @@ mod launch_env_tests {
             "a workflow runtime's launch environment carries a credential: {leaks:?}\n{env}"
         );
         launch_canary::assert_names_socket("a workflow runtime", &env, &socket);
+
+        let db = &orch.db.local;
+        let reason = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(reason) = db.query_opt_text(
+                    "SELECT error_message FROM runs WHERE id = 'workflow-probe' AND status = 'crashed'",
+                    (),
+                ).await.unwrap() {
+                    break reason;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("the script fails the run");
+        assert!(
+            reason.starts_with(
+                "Workflow script exited with code 1.\n\nlast 100 lines of stderr (truncated):\n"
+            ),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("Error: input manifest is missing"),
+            "{reason}"
+        );
+        assert!(!reason.contains("discard this prefix"), "{reason}");
+        assert!(!reason.contains("planted-canary-0123456789"), "{reason}");
+        let event = db.query_opt_text(
+            "SELECT data FROM events WHERE run_id = 'workflow-probe' AND event_type = 'system:error'",
+            (),
+        ).await.unwrap().expect("the failure event");
+        let event: serde_json::Value = serde_json::from_str(&event).unwrap();
+        assert_eq!(event["content"].as_str(), Some(reason.as_str()));
     }
 }

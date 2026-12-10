@@ -879,7 +879,7 @@ async fn reset_run_for_redispatch(db: &LocalDb, run_id: &str, job_id: &str) -> R
             // its grace from it, and the old value would leave a re-dispatched
             // run looking long dead before its spawn claims the launch.
             conn.execute(
-                "UPDATE runs SET status = 'starting', exit_reason = NULL, exited_at = NULL, \
+                "UPDATE runs SET status = 'starting', exit_reason = NULL, exited_at = NULL, error_message = NULL, \
                  started_at = ?1, updated_at = ?1 WHERE id = ?2",
                 params![now, run_id.as_str()],
             )

@@ -141,7 +141,11 @@ const LAUNCH_FAILURE_EXIT_REASONS: [&str; 3] = [
 /// never from its transcript: a `system:error` event can be informational, a
 /// retry, or another turn's, so only the cause recorded at the terminal
 /// decision is the failure's.
-async fn recorded_failure_cause(db: &LocalDb, run_id: Option<&str>) -> Option<FailureCause> {
+async fn recorded_failure_cause(
+    db: &LocalDb,
+    run_id: Option<&str>,
+    workflow: bool,
+) -> Option<FailureCause> {
     let (message, exit_reason) = db
         .query_opt(
             "SELECT error_message, exit_reason FROM runs WHERE id = ?1",
@@ -151,12 +155,18 @@ async fn recorded_failure_cause(db: &LocalDb, run_id: Option<&str>) -> Option<Fa
         .await
         .ok()
         .flatten()?;
-    Some(FailureCause {
-        text: crate::security::sanitize::failure_cause(&message?)?,
-        launch: exit_reason
-            .as_deref()
-            .is_some_and(|reason| LAUNCH_FAILURE_EXIT_REASONS.contains(&reason)),
-    })
+    let launch = exit_reason
+        .as_deref()
+        .is_some_and(|reason| LAUNCH_FAILURE_EXIT_REASONS.contains(&reason));
+    let message = message?;
+    let text = if workflow && !launch {
+        // The workflow backend already bounded the diagnostic; keep its stack
+        // trace rather than flattening it and dropping everything after 2 KiB.
+        crate::backends::workflow::sanitize_workflow_diagnostic(&message)
+    } else {
+        crate::security::sanitize::failure_cause(&message)?
+    };
+    Some(FailureCause { text, launch })
 }
 
 /// Read a delegated child's result. `artifact_name` is the artifact its
@@ -214,7 +224,14 @@ pub(super) async fn task_result(
         },
         (TaskOutcome::Failed, partial) => TaskResult::Failed {
             partial,
-            cause: recorded_failure_cause(db, run_id.as_deref()).await,
+            cause: recorded_failure_cause(
+                db,
+                run_id.as_deref(),
+                crate::execution::jobs::is_workflow_job(db, job_id)
+                    .await
+                    .unwrap_or(false),
+            )
+            .await,
         },
         (TaskOutcome::Cancelled, partial) => {
             match super::spawner_stop::task_stop_record(db, job_id).await {
@@ -887,6 +904,37 @@ mod callback_response_tests {
         db.execute("UPDATE jobs SET status = 'failed' WHERE id = 'j-task'", ())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn workflow_invocation_returns_its_full_stderr_diagnostic() {
+        let db = warm_completed_child().await;
+        db.execute("DELETE FROM artifacts WHERE job_id = 'j-task'", ())
+            .await
+            .unwrap();
+        db.execute(
+            "UPDATE jobs SET agent_config_id = 'workflow' WHERE id = 'j-task'",
+            (),
+        )
+        .await
+        .unwrap();
+        let summary = "Workflow script exited with code 1.";
+        let reason = format!(
+            "{summary}\n\nstderr:\nError: input manifest is missing\n{}\n    at main (main.ts:7:3)",
+            "x".repeat(3000),
+        );
+        fail_child(&db, summary, Some(&reason)).await;
+        let response =
+            build_task_callback_response(&db, "j-task", "Workflow: probe", "return").await;
+        assert!(response.result.contains(&reason), "{}", response.result);
+        // Print a short example in the same result path for inspection.
+        let short = format!(
+            "{summary}\n\nstderr:\nError: input manifest is missing\n    at main (main.ts:7:3)"
+        );
+        fail_child(&db, summary, Some(&short)).await;
+        let response =
+            build_task_callback_response(&db, "j-task", "Workflow: probe", "return").await;
+        println!("{}", response.result);
     }
 
     /// A cause is the failure's: a completed child whose run carries an error
