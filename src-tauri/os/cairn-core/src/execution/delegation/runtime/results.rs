@@ -101,6 +101,14 @@ pub(super) enum TaskResult {
     Cancelled {
         partial: Option<String>,
     },
+    /// Stopped through its own address by its spawner lineage or the operator
+    /// (`task_stops`). Neither a failure nor a result: what it had written and
+    /// last said are reported as exactly that.
+    Stopped {
+        stop: super::spawner_stop::TaskStopRecord,
+        partial: Option<String>,
+        last_message: Option<String>,
+    },
     /// Neither the job nor its run is terminal. `partial` is whatever the child
     /// has written so far, most often a `blocked` checkpoint awaiting approval.
     Unsettled {
@@ -208,7 +216,16 @@ pub(super) async fn task_result(
             partial,
             cause: recorded_failure_cause(db, run_id.as_deref()).await,
         },
-        (TaskOutcome::Cancelled, partial) => TaskResult::Cancelled { partial },
+        (TaskOutcome::Cancelled, partial) => {
+            match super::spawner_stop::task_stop_record(db, job_id).await {
+                Some(stop) => TaskResult::Stopped {
+                    stop,
+                    partial,
+                    last_message: last_message().await?,
+                },
+                None => TaskResult::Cancelled { partial },
+            }
+        }
         (TaskOutcome::Unsettled, partial) => TaskResult::Unsettled {
             job_status,
             run_status,
@@ -263,6 +280,28 @@ pub(super) fn render_task_result(
             task_uri,
             partial.as_deref(),
         ),
+        TaskResult::Stopped {
+            stop,
+            partial,
+            last_message,
+        } => {
+            let mut text = format!(
+                "Task '{title}' was stopped before it finished, {}. It did not return a \
+                 result, so nothing below is its answer.",
+                stop.describe()
+            );
+            if let Some(uri) = task_uri {
+                text.push_str(&format!("\n\nRead it at {uri}."));
+            }
+            text.push_str(&format!(
+                "\n\nIts last message was: {}",
+                last_message.as_deref().unwrap_or("none")
+            ));
+            if let Some(partial) = partial {
+                text.push_str(&format!("\n\nPartial result it had written:\n\n{partial}"));
+            }
+            text
+        }
         // Report what an unsettled child wrote — it is real — but never let it
         // read as the task's final answer.
         TaskResult::Unsettled {
@@ -584,6 +623,30 @@ mod callback_response_tests {
         assert!(
             !super::task_has_settled(&db, "j-task").await,
             "a created, unstarted child has not settled"
+        );
+    }
+
+    /// A task stopped through its address reports who stopped it, what it last
+    /// said and what it had written, and never reads as its answer.
+    #[tokio::test]
+    async fn a_stopped_child_names_its_stopper_and_what_it_left() {
+        let db = warm_completed_child().await;
+        db.execute_script(
+            "UPDATE jobs SET status = 'cancelled' WHERE id = 'j-task';
+             INSERT INTO task_stops (job_id, stopped_by, by_operator, reason, stopped_at)
+             VALUES ('j-task', 'cairn://p/cairn/7/1/builder', 0, 'doing it myself', 9);",
+        )
+        .await
+        .unwrap();
+        say(&db, "Halfway through the map").await;
+        let response = respond(&db).await;
+        assert_eq!(
+            response.result,
+            "Task 'explore it' was stopped before it finished, by its spawner \
+             (cairn://p/cairn/7/1/builder), reason: doing it myself. It did not return a \
+             result, so nothing below is its answer.\n\nRead it at cairn://p/cairn/7/1/builder/task/probe.\n\n\
+             Its last message was: Halfway through the map\n\nPartial result it had written:\n\n\
+             the explored answer"
         );
     }
 

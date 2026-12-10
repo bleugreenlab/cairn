@@ -10,6 +10,7 @@ mod codex_runtime;
 mod db_browser;
 mod delegation_return_followup;
 mod delegation_spawn;
+mod delegation_task_stop;
 mod durable_suspend;
 mod execution_queue;
 mod filing;

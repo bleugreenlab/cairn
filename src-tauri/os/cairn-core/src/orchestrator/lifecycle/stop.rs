@@ -1998,15 +1998,26 @@ fn cleanup_job_terminals(orch: &Orchestrator, run_id: &str) {
         return;
     };
 
-    let running_terminals = running_terminals_for_job(orch, &job_id);
+    finalize_job_terminals(orch, &job_id);
+}
 
-    for (_terminal_id, session_id) in running_terminals {
-        if let Err(error) =
-            crate::mcp::handlers::terminal::finalize_terminal_by_session_id(orch, &session_id)
-        {
-            log::warn!("failed to finalize terminal {session_id} on session kill: {error}");
-        }
-    }
+/// Finalize every running background terminal of `job_id` through the single
+/// terminal finalize sink, returning how many it ended. The terminals stay
+/// readable as `exited`.
+pub(crate) fn finalize_job_terminals(orch: &Orchestrator, job_id: &str) -> usize {
+    running_terminals_for_job(orch, job_id)
+        .into_iter()
+        .filter(|(_terminal_id, session_id)| {
+            match crate::mcp::handlers::terminal::finalize_terminal_by_session_id(orch, session_id)
+            {
+                Ok(_) => true,
+                Err(error) => {
+                    log::warn!("failed to finalize terminal {session_id} of job {job_id}: {error}");
+                    false
+                }
+            }
+        })
+        .count()
 }
 
 /// Forcefully kill a backend session and finalize.

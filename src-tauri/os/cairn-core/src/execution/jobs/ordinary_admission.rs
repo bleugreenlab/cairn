@@ -1246,11 +1246,7 @@ fn terminalize_failed_start(
             if let Err(error) = crate::execution::advancement::recompute_job(orch, job_id) {
                 log::error!("could not recompute job {job_id} after launch failure: {error}");
             }
-            super::wake_waiters_after_start_failure(
-                orch,
-                job_id,
-                (!preserve_run).then_some(run_id),
-            );
+            super::wake_waiters_of_settled_job(orch, job_id, (!preserve_run).then_some(run_id));
         }
         Err(mark_error) => {
             log::error!("could not mark promoted job {job_id} start failed: {mark_error}");

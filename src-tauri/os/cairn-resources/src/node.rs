@@ -4425,6 +4425,16 @@ pub(super) async fn read_task(
     if let Some(reason) = failure_reason {
         output.push_str(&format!("Failure: {reason}\n\n"));
     }
+    if task_job.status == "cancelled" {
+        if let Some(stop) =
+            cairn_core::internal::execution::delegation::task_stop_record(db, &task_job.id).await
+        {
+            output.push_str(&format!(
+                "Stopped {} before it finished; it did not return a result.\n\n",
+                stop.describe()
+            ));
+        }
+    }
     push_placement_default(&mut output, db, &task_job.id).await;
     if let Some(wait) = admission_wait.as_ref() {
         output.push_str(&wait.describe());

@@ -543,6 +543,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "skyline_vibe_mutations",
             "storage_census",
             "subscription_periods",
+            "task_stops",
             "tenet_ruling_imports",
             "thread_compaction_marks",
             "thread_compactions",

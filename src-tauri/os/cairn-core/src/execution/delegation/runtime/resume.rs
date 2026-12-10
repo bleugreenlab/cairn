@@ -655,10 +655,13 @@ pub(super) fn deliver_owed_batch_if_settled(orch: Orchestrator, child_job_id: St
     });
 }
 
+/// `stopped` names the packets whose task was stopped through its address: a
+/// stop its spawner chose is not an error of the call that waited on it.
 fn task_tool_result_deliveries(
     run_id: &str,
     session_id: &str,
     rendered_packets: &[(crate::models::DelegatedWorkPacket, String)],
+    stopped: &[String],
 ) -> Option<Vec<TaskToolResultDelivery>> {
     let mut groups: Vec<(String, Vec<(crate::models::DelegatedWorkPacket, String)>)> = Vec::new();
     for (packet, result) in rendered_packets.iter().cloned() {
@@ -678,7 +681,7 @@ fn task_tool_result_deliveries(
                     matches!(
                         packet.status,
                         DelegatedStatus::Failed | DelegatedStatus::Cancelled
-                    )
+                    ) && !stopped.contains(&packet.id)
                 });
                 TaskToolResultDelivery {
                     run_id: run_id.to_string(),
@@ -1119,9 +1122,20 @@ fn resume_parent_after_task_settled(
                 None
             };
 
+            let mut stopped = Vec::new();
+            for (packet, _) in &rendered_packets {
+                if let Some(job_id) = packet.result_artifact_job_id.as_deref() {
+                    if super::spawner_stop::task_stop_record(&db, job_id)
+                        .await
+                        .is_some()
+                    {
+                        stopped.push(packet.id.clone());
+                    }
+                }
+            }
             let tool_results = match (origin_run_id.as_deref(), session_id.as_deref()) {
                 (Some(run_id), Some(session_id)) => {
-                    task_tool_result_deliveries(run_id, session_id, &rendered_packets)
+                    task_tool_result_deliveries(run_id, session_id, &rendered_packets, &stopped)
                         .unwrap_or_default()
                 }
                 _ => Vec::new(),
@@ -1323,7 +1337,7 @@ mod tests {
             ),
         ];
 
-        let deliveries = task_tool_result_deliveries("run", "sess", &rendered).unwrap();
+        let deliveries = task_tool_result_deliveries("run", "sess", &rendered, &[]).unwrap();
 
         assert_eq!(deliveries.len(), 2);
         assert_eq!(deliveries[0].tool_use_id, "tool_a");
@@ -1338,7 +1352,7 @@ mod tests {
     #[test]
     fn task_tool_result_deliveries_falls_back_when_any_id_missing() {
         let rendered = vec![(packet("a", "builder", Some("T1")), "one".to_string())];
-        assert!(task_tool_result_deliveries("run", "sess", &rendered).is_none());
+        assert!(task_tool_result_deliveries("run", "sess", &rendered, &[]).is_none());
     }
 
     #[test]

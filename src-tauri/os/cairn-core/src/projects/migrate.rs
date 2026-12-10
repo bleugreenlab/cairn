@@ -231,6 +231,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("artifacts", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("job_artifact_inputs", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("artifact_reads", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
+    spec("task_stops", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("checkpoint_command_cache", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("checkpoint_runs", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("file_changes", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),

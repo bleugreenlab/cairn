@@ -191,10 +191,14 @@ pub(crate) const NODE_TASKS_CONTRACT: ResourceContract =
         kind: ResourceKind::NodeTasks,
         uri_template: "cairn://p/{project}/{number}/{exec}/{node}/tasks",
         name: "Node tasks",
-        description: "Delegated sub-agent tasks owned by a node job, or by a sub-agent task at .../task/{task}/tasks (read; spawn via change append)",
+        description: "Delegated sub-agent tasks owned by a node job, or by a sub-agent task at .../task/{task}/tasks (read; spawn via change append; stop one you spawned with a patch {action:\"stop\"} on its own task address)",
         read_projections: NO_PROJECTIONS,
         related: NO_RELATED,
-        cross_actions: NO_CROSS_ACTIONS,
+        cross_actions: &[CrossActionSpec {
+            kind: ResourceKind::Task,
+            mode: ChangeMode::Patch,
+            label: "stop a task you spawned (on its task address)",
+        }],
         mutations: &[MutationSpec {
             mode: ChangeMode::Append,
             required: &[SUBAGENT_TYPE, TASK_DESCRIPTION],

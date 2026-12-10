@@ -252,11 +252,31 @@ pub(super) async fn dispatch(
             },
             ChangeMode::Patch,
         ) => {
-            let value = item
+            let payload = item
                 .payload
                 .as_ref()
-                .and_then(|payload| payload.get("executor"))
-                .ok_or_else(|| build_failure(index, item, "payload.executor is required"))?;
+                .ok_or_else(|| build_failure(index, item, "mode=patch requires payload"))?;
+            // The contract gate admits `action` or `executor`, never both.
+            let Some(value) = payload.get("executor") else {
+                return stop_task(
+                    orch,
+                    request,
+                    index,
+                    item,
+                    dry_run,
+                    resource,
+                    TaskAddress {
+                        project,
+                        number: *number,
+                        exec_seq: *exec_seq,
+                        node_id,
+                        task_name,
+                    },
+                    payload,
+                )
+                .await
+                .map(Some);
+            };
             placement_default_patch(
                 orch,
                 request,
@@ -276,6 +296,144 @@ pub(super) async fn dispatch(
         _ => return Ok(None),
     };
     Ok(Some(summary))
+}
+
+/// The coordinate of a task address.
+struct TaskAddress<'a> {
+    project: &'a str,
+    number: i32,
+    exec_seq: i32,
+    node_id: &'a str,
+    task_name: &'a str,
+}
+
+/// `patch {action:"stop"}` on a task's address: end the task for its spawner
+/// lineage or the operator ([`cairn_core::internal::execution::delegation::stop_task`]).
+/// `cancel` and `abort` are taken as `stop`. Authority is the writer's verified
+/// run: a lookup that cannot confirm the lineage refuses.
+#[allow(clippy::too_many_arguments)]
+async fn stop_task(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    index: usize,
+    item: &ChangeItem,
+    dry_run: bool,
+    resource: &CairnResource,
+    address: TaskAddress<'_>,
+    payload: &serde_json::Value,
+) -> ResourceMutationResult<String> {
+    use cairn_core::internal::execution::delegation::{
+        is_spawner_lineage, stop_task, TaskStopOutcome, TaskStopRequest,
+    };
+    let fail = |error: String| build_failure(index, item, error);
+    let task_uri = resource.to_uri();
+    let mut adjusted = Vec::new();
+    match payload_str(payload, "action", &[]) {
+        Some("stop") => {}
+        Some(received @ ("cancel" | "abort")) => {
+            adjusted.push(cairn_common::adjustment::Adjustment::new(
+                "payload.action",
+                format!("`{received}`"),
+                "`stop`",
+                "a task is ended with stop, which is what cancel and abort ask for",
+            ))
+        }
+        other => {
+            return Err(fail(format!(
+                "unknown task action {}; expected stop (cancel and abort mean it too), or a patch with executor to set the task's placement default. Nothing was stopped.",
+                other.map_or_else(|| "(none)".to_string(), |action| format!("'{action}'"))
+            )))
+        }
+    }
+    let reason = match payload.get("reason") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(reason)) if reason.trim().is_empty() => None,
+        Some(serde_json::Value::String(reason)) => Some(reason.trim().to_string()),
+        Some(_) => return Err(fail("payload.reason must be a string".to_string())),
+    };
+    let db = orch.db.for_project(address.project).await;
+    let task_job_id =
+        cairn_core::internal::resource_support::node_owner::resolve_node_or_task_job_id(
+            &db,
+            address.project,
+            address.number,
+            address.exec_seq,
+            address.node_id,
+            Some(address.task_name),
+        )
+        .await
+        .map_err(fail)?;
+    let (stopped_by, by_operator) = match super::writer(orch, request).await.map_err(fail)? {
+        super::Writer::Operator => ("operator".to_string(), true),
+        super::Writer::Run { job_id, home } => {
+            let spawned_it = is_spawner_lineage(&db, &job_id, &home, &task_job_id)
+                .await
+                .map_err(|error| {
+                    fail(format!(
+                        "Refused: could not confirm that {home} spawned {task_uri} ({error}). Nothing was stopped."
+                    ))
+                })?;
+            if !spawned_it {
+                let instead = if job_id == task_job_id {
+                    "a task ends its own work by returning its result"
+                } else {
+                    "anyone else can message it at its address"
+                };
+                return Err(fail(format!(
+                    "Refused: {task_uri} was not spawned by {home}. Only the node or thread that spawned a task, that spawner's own spawner, and the operator may stop it; {instead}. Nothing was stopped."
+                )));
+            }
+            (home, false)
+        }
+    };
+    let on_behalf = match reason.as_deref() {
+        Some(reason) => format!("on behalf of {stopped_by} (reason: {reason})"),
+        None => format!("on behalf of {stopped_by}"),
+    };
+    if dry_run {
+        return Ok(cairn_common::adjustment::with_summary(
+            format!("Would stop task {task_uri} {on_behalf}"),
+            &adjusted,
+        ));
+    }
+    let outcome = stop_task(
+        orch,
+        TaskStopRequest {
+            task_job_id,
+            stopped_by,
+            by_operator,
+            reason,
+        },
+    )
+    .await
+    .map_err(fail)?;
+    let summary = match outcome {
+        TaskStopOutcome::AlreadyFinished { status } => {
+            format!("Nothing was stopped: task {task_uri} had already finished ({status}).")
+        }
+        TaskStopOutcome::Stopped(report) => {
+            let ran = report
+                .ran_for_secs
+                .map(|secs| format!(" after {}m {}s", secs / 60, secs % 60))
+                .unwrap_or_else(|| " before it started".to_string());
+            let sub_tasks = if report.sub_tasks.is_empty() {
+                "none".to_string()
+            } else {
+                report.sub_tasks.join(", ")
+            };
+            let mut summary = format!(
+                "Stopped task {task_uri} {on_behalf}{ran}. A call waiting on it returns now, saying it was stopped and carrying what it had produced. Ended: {} live run(s) interrupted, {} run batch(es) cancelled, {} terminal(s) closed; sub-tasks cancelled: {sub_tasks}.",
+                report.interrupted_runs, report.cancelled_batches, report.closed_terminals,
+            );
+            if let Some(error) = report.interrupt_error {
+                summary.push_str(&format!(
+                    " Its interrupt did not complete ({error}); it is cancelled regardless, and its retained process is ended by the process sweep."
+                ));
+            }
+            summary
+        }
+    };
+    Ok(cairn_common::adjustment::with_summary(summary, &adjusted))
 }
 
 /// The node or task coordinate an `executor` patch addresses.

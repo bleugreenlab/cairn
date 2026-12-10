@@ -449,6 +449,16 @@ pub(crate) const BATCH_ACTION: KeySpec = KeySpec::new(
     KeyType::Str,
     "cancel — stop this one run batch: its machine work ends, a call waiting on it resumes once with a result saying who cancelled it, and it releases its branch; nothing else on the node is touched. A batch already publishing its result is left to finish, and its commit stands. Any thread on the install (its sessions and their tasks), its owning node, a node sharing its branch, or the operator may cancel it",
 );
+pub(crate) const TASK_ACTION: KeySpec = KeySpec::new(
+    "action",
+    KeyType::Str,
+    "stop (cancel and abort mean it too) — end this task: its turn is interrupted the way the operator's Stop does it (child runs interrupted, in-flight batches cancelled, inline commands killed), then it and its unfinished sub-tasks are cancelled and their terminals closed. A call blocked on it returns at once saying it was stopped, with its last message and any partial artifact; a background task's notice says the same. Its spawner (or the spawner's own spawner) and the operator may stop it; the task itself, a sibling and any other node are refused. A task that already finished is left as it is",
+);
+pub(crate) const TASK_STOP_REASON: KeySpec = KeySpec::new(
+    "reason",
+    KeyType::Str,
+    "why the task is being stopped; recorded, and quoted to whoever waited on it",
+);
 pub(crate) const BATCH_CANCEL_REASON: KeySpec = KeySpec::new(
     "reason",
     KeyType::Str,
