@@ -1946,6 +1946,11 @@ mod production_lift_drain {
     /// The claim and effect a crashed runner would have left: claimed, with the
     /// config application committed but nothing reported.
     async fn claim(orch: &Orchestrator, accepted: &OperatorRequest) -> LiftApplication {
+        claim_at(orch, accepted, now()).await
+    }
+
+    /// [`claim`], claimed at second `at`.
+    async fn claim_at(orch: &Orchestrator, accepted: &OperatorRequest, at: i64) -> LiftApplication {
         let attempt = &accepted.attempts[0];
         let drain = attempt.acceptance.drain.clone().unwrap();
         cairn_db::storage::requests::claim_request(
@@ -1953,7 +1958,7 @@ mod production_lift_drain {
             &attempt.authorization_event_id,
             &attempt.acceptance,
             "claim-crash",
-            now(),
+            at,
         )
         .await
         .unwrap();
@@ -2570,19 +2575,49 @@ mod production_lift_drain {
         assert_eq!(state(&orch, &card.id).await.state, RequestState::Done);
     }
 
+    /// A runner over the same database and config, booted at second
+    /// `boot_at`, with a fresh lift-drain consumer.
+    ///
+    /// Whether a no-receipt claim is carried (tenet 1512) turns on whether its
+    /// acceptance's second precedes `boot_at`, so callers pin `boot_at`
+    /// against the acceptance's `accepted_at`, never the wall clock.
+    fn restart_at(
+        orch: Orchestrator,
+        consumer: Arc<LiftDrainConsumer>,
+        boot_at: i64,
+    ) -> (Orchestrator, Arc<LiftDrainConsumer>) {
+        let db = orch.db.clone();
+        let config_dir = orch.config_dir.clone();
+        drop(consumer);
+        drop(orch);
+        let restarted = OrchestratorBuilder::new(
+            db,
+            Arc::new(TestServicesBuilder::new().build()),
+            config_dir,
+            crate::resource_support::testing::port(),
+        )
+        .boot_at(boot_at)
+        .build();
+        assert_eq!(restarted.boot_at, boot_at);
+        let consumer = LiftDrainConsumer::new();
+        restarted
+            .operator_requests
+            .register(consumer.clone())
+            .unwrap();
+        (restarted, consumer)
+    }
+
+    /// Acceptance, claim and boot share one second: the acceptance was
+    /// written in this boot, so nothing is carried and recovery settles the
+    /// claim on its receipt, or reopens it without one.
     #[tokio::test]
     async fn same_second_reconstructed_runner_recovers_receipt_and_no_receipt_claims() {
         for committed in [false, true] {
             let (orch, consumer) = installed(false).await;
             let card = file_lift(&orch).await;
             let accepted = accept_card(&orch, &card).await.unwrap();
-            let application = claim(&orch, &accepted).await;
-            let claim_second =
-                store::get_attempt_by_event(&orch.db.local, &application.authorization_event_id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .updated_at;
+            let second = accepted.attempts[0].acceptance.accepted_at;
+            let application = claim_at(&orch, &accepted, second).await;
             if committed {
                 // Crash boundary: receipt persisted, publication/report absent.
                 cairn_config::settings::mutate_fleet(
@@ -2592,24 +2627,7 @@ mod production_lift_drain {
                 )
                 .unwrap();
             }
-            let db = orch.db.clone();
-            let config_dir = orch.config_dir.clone();
-            drop(consumer);
-            drop(orch);
-            let restarted = OrchestratorBuilder::new(
-                db,
-                Arc::new(TestServicesBuilder::new().build()),
-                config_dir,
-                crate::resource_support::testing::port(),
-            )
-            .boot_at(claim_second)
-            .build();
-            assert_eq!(restarted.boot_at, claim_second);
-            let consumer = LiftDrainConsumer::new();
-            restarted
-                .operator_requests
-                .register(consumer.clone())
-                .unwrap();
+            let (restarted, consumer) = restart_at(orch, consumer, second);
             let persisted = store::get_attempt_by_event(
                 &restarted.db.local,
                 &application.authorization_event_id,
@@ -2648,6 +2666,63 @@ mod production_lift_drain {
             consumer.recover(&restarted).await.unwrap();
             assert_eq!(state(&restarted, &card.id).await.state, RequestState::Done);
         }
+    }
+
+    /// Accepted in the second before the boot, claimed, and interrupted with
+    /// no receipt: the restart interrupted it before any drain was cleared,
+    /// so recovery carries the acceptance (tenet 1512) rather than reopening
+    /// the card, and the carried attempt lifts the drain with no second
+    /// acceptance.
+    #[tokio::test]
+    async fn an_acceptance_before_the_boot_second_with_no_receipt_is_carried_and_completes() {
+        let (orch, consumer) = installed(false).await;
+        let card = file_lift(&orch).await;
+        let accepted = accept_card(&orch, &card).await.unwrap();
+        let parent = accepted.attempts[0].clone();
+        let boot = parent.acceptance.accepted_at + 1;
+        claim_at(&orch, &accepted, boot).await;
+        let (restarted, consumer) = restart_at(orch, consumer, boot);
+
+        consumer.recover(&restarted).await.unwrap();
+        let carried = state(&restarted, &card.id).await;
+        assert_eq!(carried.state, RequestState::Accepted);
+        assert_eq!(carried.attempts.len(), 2);
+        let old = carried
+            .attempts
+            .iter()
+            .find(|attempt| attempt.id == parent.id)
+            .unwrap();
+        assert_eq!(old.outcome, Some(RequestAttemptOutcome::Cancelled));
+        let child = accepted_attempt(&carried).clone();
+        assert_ne!(child.id, parent.id);
+        assert_eq!(old.report.as_ref().unwrap()["carriedTo"], json!(child.id));
+        let from = child.acceptance.carried_from.as_ref().unwrap();
+        assert_eq!(from.parent_attempt_id, parent.id);
+        assert_eq!(
+            from.root_authorization_event_id,
+            parent.authorization_event_id
+        );
+        assert_eq!(child.acceptance.appearance, parent.acceptance.appearance);
+        assert_eq!(child.acceptance.accepted_at, parent.acceptance.accepted_at);
+        // Nothing was cleared: the operator's drain still stands.
+        assert!(restarted.fleet.is_drained(ID));
+        assert_eq!(standing(&restarted), vec![DrainOwner::Operator]);
+        let config = cairn_config::settings::read_fleet_strict(&restarted.config_dir).unwrap();
+        assert!(config.drains.lift_receipts().is_empty());
+
+        // The carry queued the child's dispatch; delivering it lifts the drain.
+        delivery::drain_once(&restarted).await.unwrap();
+        let done = state(&restarted, &card.id).await;
+        assert_eq!(done.state, RequestState::Done);
+        assert_eq!(done.attempts.len(), 2);
+        assert!(!restarted.fleet.is_drained(ID));
+        let config = cairn_config::settings::read_fleet_strict(&restarted.config_dir).unwrap();
+        assert_eq!(
+            config.drains.lift_receipts().keys().collect::<Vec<_>>(),
+            vec![&child.id]
+        );
+        consumer.recover(&restarted).await.unwrap();
+        assert_eq!(state(&restarted, &card.id).await.state, RequestState::Done);
     }
 
     #[tokio::test]
