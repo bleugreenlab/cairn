@@ -41,6 +41,26 @@ impl RepeatReporter {
     /// kind); `message` is what is logged when a report is due. A periodic
     /// report of an unchanged condition carries how many repeats it stands for.
     pub fn record(&mut self, now: Instant, signature: &str, message: &str) -> Option<String> {
+        self.record_with(now, signature, || message.to_owned())
+    }
+
+    /// [`Self::record`], building the message only when a report is due, so a
+    /// suppressed repeat costs no formatting.
+    pub fn record_with(
+        &mut self,
+        now: Instant,
+        signature: &str,
+        message: impl FnOnce() -> String,
+    ) -> Option<String> {
+        self.note(now, signature).map(|due| due.line(&message()))
+    }
+
+    /// Decide whether this occurrence is reported, without building its line.
+    ///
+    /// For a caller that holds a lock around the reporter: decide under the
+    /// lock, then build and log the line with [`DueReport::line`] after
+    /// releasing it.
+    pub fn note(&mut self, now: Instant, signature: &str) -> Option<DueReport> {
         self.last_seen_at = Some(now);
         let changed = self.last_signature.as_deref() != Some(signature);
         let report_due = self
@@ -50,15 +70,32 @@ impl RepeatReporter {
             self.suppressed = self.suppressed.saturating_add(1);
             return None;
         }
-        let suffix = if changed || self.suppressed == 0 {
-            String::new()
-        } else {
-            format!(" ({} identical attempts suppressed)", self.suppressed)
-        };
+        let suppressed = if changed { 0 } else { self.suppressed };
         self.last_signature = Some(signature.to_string());
         self.last_reported_at = Some(now);
         self.suppressed = 0;
-        Some(format!("{message}{suffix}"))
+        Some(DueReport { suppressed })
+    }
+}
+
+/// A report [`RepeatReporter::note`] found due: how many identical repeats of
+/// an unchanged condition it stands for (zero when the condition changed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DueReport {
+    suppressed: u64,
+}
+
+impl DueReport {
+    /// The line to log: `message`, with the repeats it summarizes.
+    pub fn line(self, message: &str) -> String {
+        if self.suppressed == 0 {
+            message.to_owned()
+        } else {
+            format!(
+                "{message} ({} identical attempts suppressed)",
+                self.suppressed
+            )
+        }
     }
 }
 
@@ -90,12 +127,29 @@ impl<K: Eq + Hash> KeyedRepeatReporter<K> {
         signature: &str,
         message: &str,
     ) -> Option<String> {
+        self.record_with(now, key, signature, || message.to_owned())
+    }
+
+    /// [`RepeatReporter::record_with`] for `key`.
+    pub fn record_with(
+        &mut self,
+        now: Instant,
+        key: K,
+        signature: &str,
+        message: impl FnOnce() -> String,
+    ) -> Option<String> {
+        self.note(now, key, signature)
+            .map(|due| due.line(&message()))
+    }
+
+    /// [`RepeatReporter::note`] for `key`.
+    pub fn note(&mut self, now: Instant, key: K, signature: &str) -> Option<DueReport> {
         self.prune(now);
         let interval = self.interval;
         self.reporters
             .entry(key)
             .or_insert_with(|| RepeatReporter::new(interval))
-            .record(now, signature, message)
+            .note(now, signature)
     }
 
     /// Forget every key `matches` selects, because what it tracked is over.
@@ -167,6 +221,39 @@ mod tests {
                 .as_deref(),
             Some("declined: cpu")
         );
+    }
+
+    /// A suppressed repeat never builds its message; a due report builds it
+    /// once and keeps the summary of what it stands for.
+    #[test]
+    fn the_message_is_built_only_when_a_report_is_due() {
+        let start = Instant::now();
+        let mut reporters = KeyedRepeatReporter::new(INTERVAL);
+        let mut built = 0;
+        let mut record = |at, signature: &str| {
+            reporters.record_with(at, "request", signature, || {
+                built += 1;
+                format!("rejected: {signature}")
+            })
+        };
+        assert_eq!(record(start, "stale").as_deref(), Some("rejected: stale"));
+        assert_eq!(record(start + Duration::from_secs(1), "stale"), None);
+        assert_eq!(record(start + Duration::from_secs(2), "stale"), None);
+        assert_eq!(
+            record(start + INTERVAL, "stale").as_deref(),
+            Some("rejected: stale (2 identical attempts suppressed)")
+        );
+        assert_eq!(
+            record(start + INTERVAL + Duration::from_secs(1), "stale"),
+            None
+        );
+        assert_eq!(
+            record(start + INTERVAL + Duration::from_secs(2), "drained").as_deref(),
+            Some("rejected: drained"),
+            "a changed signature reports at once, without the summary"
+        );
+        drop(record);
+        assert_eq!(built, 3, "only the three due reports built a message");
     }
 
     #[test]

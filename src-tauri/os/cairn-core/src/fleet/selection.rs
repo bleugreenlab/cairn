@@ -723,40 +723,45 @@ impl Fleet {
     /// with [`decision_signature`], for facts the decision does not carry.
     fn record_signed_placement_decision(&self, decision: PlacementDecision, signature: String) {
         self.queue.record_placement_signed(&decision, signature);
-        let now = std::time::Instant::now();
-        let mut logged = self.placement_rejection_log.lock().unwrap();
-        for rejection in &decision.rejected {
-            // The log is a witness to each verdict, not to each pass: a request
-            // re-placed every few hundred milliseconds would otherwise restate
-            // every machine's rejection every time. A verdict is logged when
-            // its kind changes and summarized periodically while it holds,
-            // with its typed numbers; the bounded placement record and the
-            // queue journal keep every pass.
-            let signature = placement_rejection_signature(&rejection.reason);
-            let line = match serde_json::to_string(rejection) {
-                Ok(rejection) => format!(
-                    "placement rejection request_id={} attempt_id={} rejection={}",
-                    decision.request_id, decision.attempt_id, rejection
-                ),
-                Err(error) => format!(
-                    "placement rejection request_id={} attempt_id={} serialization_error={}",
-                    decision.request_id, decision.attempt_id, error
-                ),
-            };
-            if let Some(line) = logged.record(
-                now,
-                (decision.request_id.clone(), rejection.executor_id.clone()),
-                &signature,
-                &line,
-            ) {
-                log::log!(
-                    target: "cairn::fleet::placement",
-                    placement_rejection_log_level(rejection),
-                    "{line}"
-                );
-            }
+        // The log is a witness to each verdict, not to each pass: a request
+        // re-placed every few hundred milliseconds would otherwise restate
+        // every machine's rejection every time. A verdict is logged when its
+        // kind changes and summarized periodically while it holds, with its
+        // typed numbers; the bounded placement record and the queue journal
+        // keep every pass. Only the decision is taken under the lock: every
+        // placement pass contends for it, so serializing and logging (which
+        // takes the logger's own lock and may write a file) happen after.
+        let due = if decision.rejected.is_empty() {
+            Vec::new()
+        } else {
+            let now = std::time::Instant::now();
+            let mut logged = self.placement_rejection_log.lock().unwrap();
+            decision
+                .rejected
+                .iter()
+                .filter_map(|rejection| {
+                    logged
+                        .note(
+                            now,
+                            (decision.request_id.clone(), rejection.executor_id.clone()),
+                            &placement_rejection_signature(&rejection.reason),
+                        )
+                        .map(|due| (rejection, due))
+                })
+                .collect()
+        };
+        for (rejection, due) in due {
+            let line = due.line(&placement_rejection_line(
+                &decision.request_id,
+                &decision.attempt_id,
+                rejection,
+            ));
+            log::log!(
+                target: "cairn::fleet::placement",
+                placement_rejection_log_level(rejection),
+                "{line}"
+            );
         }
-        drop(logged);
         let mut recent = self.recent_placements.lock().unwrap();
         if recent.len() >= RECENT_PLACEMENT_DECISIONS {
             recent.pop_front();
@@ -2484,6 +2489,23 @@ pub(super) type PlacementRejectionLog = crate::repeat_report::KeyedRepeatReporte
 
 /// How long an unchanged rejection goes between log lines.
 pub(super) const PLACEMENT_REJECTION_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The log line for one machine's rejection of one placement attempt, before
+/// any repeat summary is appended.
+pub(super) fn placement_rejection_line(
+    request_id: &str,
+    attempt_id: &str,
+    rejection: &PlacementRejection,
+) -> String {
+    match serde_json::to_string(rejection) {
+        Ok(rejection) => format!(
+            "placement rejection request_id={request_id} attempt_id={attempt_id} rejection={rejection}"
+        ),
+        Err(error) => format!(
+            "placement rejection request_id={request_id} attempt_id={attempt_id} serialization_error={error}"
+        ),
+    }
+}
 
 impl Default for crate::repeat_report::KeyedRepeatReporter<(String, String)> {
     fn default() -> Self {

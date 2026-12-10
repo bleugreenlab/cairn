@@ -212,7 +212,8 @@ use selection::{
     account_from_journal, aggregate_batch_learned_estimates, clamp_declared_concurrency,
     judge_process_evidence, kernel_kills_for_memory, model_room_rejection,
     no_matching_executor_diagnostic, own_label_refusal, pipe_health_rejection,
-    unresolved_rationale, RECENT_PLACEMENT_DECISIONS,
+    placement_rejection_line, unresolved_rationale, PLACEMENT_REJECTION_REPORT_INTERVAL,
+    RECENT_PLACEMENT_DECISIONS,
 };
 use selection::{
     candidate_rejection, memory_brake_exists, placement_decision, process_fit,

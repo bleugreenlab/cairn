@@ -9384,6 +9384,45 @@ fn naming_one_machine_runs_there_whether_or_not_it_can_be_measured() {
     assert_eq!(selection.executor_id, "bglab-ub");
 }
 
+/// A placement rejection is logged as its request, attempt and the rejection's
+/// JSON, and a periodic report of an unchanged verdict carries its repeats.
+#[test]
+fn a_placement_rejection_line_names_its_attempt_and_summarizes_repeats() {
+    let rejection = PlacementRejection {
+        unreadable_memory: Vec::new(),
+        drain_blockers: Vec::new(),
+        prediction: None,
+        executor_name: "mac".into(),
+        executor_id: "mac-id".into(),
+        reason: PlacementRejectionReason::Drained,
+    };
+    let mut log = PlacementRejectionLog::default();
+    let start = std::time::Instant::now();
+    let key = || ("req".to_string(), "mac-id".to_string());
+    let line = || placement_rejection_line("req", "att", &rejection);
+    let json = serde_json::to_string(&rejection).unwrap();
+    assert_eq!(
+        log.note(start, key(), "drained").unwrap().line(&line()),
+        format!("placement rejection request_id=req attempt_id=att rejection={json}")
+    );
+    assert!(log
+        .note(start + Duration::from_secs(1), key(), "drained")
+        .is_none());
+    assert_eq!(
+        log.note(
+            start + PLACEMENT_REJECTION_REPORT_INTERVAL,
+            key(),
+            "drained"
+        )
+        .unwrap()
+        .line(&line()),
+        format!(
+            "placement rejection request_id=req attempt_id=att rejection={json} \
+             (1 identical attempts suppressed)"
+        )
+    );
+}
+
 /// A machine's last decline replaces what the runner reads of it now, a
 /// structural reason is kept, and a decliner the rows no longer name is
 /// still accounted for.

@@ -7354,6 +7354,11 @@ pub struct LearnedResourceEstimate {
 /// carries its name, so a runner talking to an older executor gets nothing
 /// wrong.
 ///
+/// cairn/8785 does not move the number. The runner now decides which placement
+/// rejections to log while holding its rejection-log lock and serializes and
+/// logs them after releasing it. That is runner-side logging only: no frame,
+/// and no field an executor reads or sends, changes.
+///
 /// cairn/8663 does not move the number. Cancelling one check request now
 /// releases only that request's subscription to a shared execution, and the
 /// runner sends `Cancel` for the execution only when no other request still
