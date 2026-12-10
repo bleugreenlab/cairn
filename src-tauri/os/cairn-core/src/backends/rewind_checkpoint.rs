@@ -15,6 +15,10 @@
 //!   Its release is the one the run that emitted it reported in its
 //!   `system:init`, which is the binary that wrote that part of the
 //!   conversation, whatever has been installed since.
+//!
+//! Finding the checkpoint is a read of the job's history, so it runs on a
+//! pooled read; the pooled write that follows only records it, through the
+//! setter's compare-and-set, and holds no query.
 
 use std::sync::Arc;
 
@@ -25,6 +29,9 @@ use cairn_models::interface::rewind::{
 };
 
 use crate::storage::{LocalDb, RowExt};
+
+/// How many of the job's earlier runs one step of the Claude walk reads.
+const RUN_PAGE: i64 = 32;
 
 /// Bind the checkpoint for the input `run_id` just delivered to every
 /// operator delivery that input carried and that has none yet: `turn_id`'s
@@ -41,12 +48,9 @@ pub(crate) fn bind_delivered_turn(
     let db = db.clone();
     let (run, turn) = (run_id.to_string(), turn_id.map(str::to_string));
     let bound = crate::storage::run_db_blocking(move || async move {
-        db.write(|conn| {
-            let (run, turn, receipt) = (run.clone(), turn.clone(), receipt.clone());
-            Box::pin(async move { bind_conn(conn, &run, turn.as_deref(), receipt).await })
-        })
-        .await
-        .map_err(|error| error.to_string())
+        bind_delivery(&db, &run, turn.as_deref(), receipt)
+            .await
+            .map_err(|error| error.to_string())
     });
     match bound {
         Ok(0) => {}
@@ -59,12 +63,63 @@ pub(crate) fn bind_delivered_turn(
     }
 }
 
+/// Resolve the checkpoint on a pooled read, then record it in a pooled write
+/// that runs only the setter's update.
+///
+/// The two are separate transactions, so the delivery can change between
+/// them. The setter is a compare-and-set on the revision the read saw and on
+/// the delivery having no checkpoint (or this same one): a delivery replaced
+/// meanwhile, or bound meanwhile to a different checkpoint, is left as it is,
+/// and two binders that resolved the same checkpoint leave one binding.
+async fn bind_delivery(
+    db: &LocalDb,
+    run_id: &str,
+    turn_id: Option<&str>,
+    receipt: Option<DeliveryReceipt>,
+) -> DbResult<usize> {
+    let (run, turn) = (run_id.to_string(), turn_id.map(str::to_string));
+    let resolved = db
+        .read(move |conn| {
+            Box::pin(async move { resolve(conn, &run, turn.as_deref(), receipt).await })
+        })
+        .await?;
+    let Some(binding) = resolved else {
+        return Ok(0);
+    };
+    db.write(|conn| {
+        let binding = binding.clone();
+        Box::pin(async move { record(conn, &binding).await })
+    })
+    .await
+}
+
+/// A resolved checkpoint, keyed on the delivery revision it was resolved for.
+#[derive(Clone)]
+struct Binding {
+    delivery_id: String,
+    revision: i64,
+    checkpoint: ProviderCheckpoint,
+}
+
+/// The whole of what the pooled write does.
+async fn record(conn: &TrackedConnection, binding: &Binding) -> DbResult<usize> {
+    let bound = cairn_db::operator_deliveries::set_provider_checkpoint_conn(
+        conn,
+        &binding.delivery_id,
+        binding.revision,
+        &binding.checkpoint,
+    )
+    .await?;
+    Ok(usize::from(bound))
+}
+
 /// The delivery that opened the turn's input, with the session it rode in.
 struct Opening {
     id: String,
     revision: i64,
     event_id: String,
     item_ordinal: i64,
+    bound: bool,
     backend: String,
     backend_id: Option<String>,
     job_id: Option<String>,
@@ -73,16 +128,18 @@ struct Opening {
 /// Only the turn's first operator delivery, as the opening item of its event,
 /// can sit at the boundary a checkpoint describes: everything after it in the
 /// turn (a later bundle item, a steer) follows input the rewind would also
-/// drop, so it is left without one and replaced cold.
-async fn bind_conn(
+/// drop, so it is left without one and replaced cold. One that already has a
+/// checkpoint needs no search.
+async fn resolve(
     conn: &TrackedConnection,
     run_id: &str,
     turn_id: Option<&str>,
     receipt: Option<DeliveryReceipt>,
-) -> DbResult<usize> {
+) -> DbResult<Option<Binding>> {
     let mut rows = conn
         .query(
             "SELECT d.id, d.current_revision, d.event_id, d.item_ordinal,
+                    d.provider_checkpoint IS NOT NULL,
                     s.backend, s.backend_id, s.job_id
              FROM operator_deliveries d JOIN sessions s ON s.id = d.session_id
              WHERE d.run_id = ?1 AND (?2 IS NULL OR d.turn_id = ?2)
@@ -92,20 +149,21 @@ async fn bind_conn(
         )
         .await?;
     let Some(row) = rows.next().await? else {
-        return Ok(0);
+        return Ok(None);
     };
     let first = Opening {
         id: row.text(0)?,
         revision: row.i64(1)?,
         event_id: row.text(2)?,
         item_ordinal: row.i64(3)?,
-        backend: row.text(4)?,
-        backend_id: row.opt_text(5)?,
-        job_id: row.opt_text(6)?,
+        bound: row.i64(4)? != 0,
+        backend: row.text(5)?,
+        backend_id: row.opt_text(6)?,
+        job_id: row.opt_text(7)?,
     };
     drop(rows);
-    if first.item_ordinal != 0 {
-        return Ok(0);
+    if first.item_ordinal != 0 || first.bound {
+        return Ok(None);
     }
     let checkpoint = match RewindProvider::from_backend_key(&first.backend) {
         RewindProvider::Codex => {
@@ -126,17 +184,11 @@ async fn bind_conn(
         },
         RewindProvider::Antigravity | RewindProvider::Other => None,
     };
-    let Some(checkpoint) = checkpoint else {
-        return Ok(0);
-    };
-    let bound = cairn_db::operator_deliveries::set_provider_checkpoint_conn(
-        conn,
-        &first.id,
-        first.revision,
-        &checkpoint,
-    )
-    .await?;
-    Ok(usize::from(bound))
+    Ok(checkpoint.map(|checkpoint| Binding {
+        delivery_id: first.id,
+        revision: first.revision,
+        checkpoint,
+    }))
 }
 
 /// The Claude checkpoint for a message delivered as `event_id`: the last
@@ -150,6 +202,13 @@ async fn bind_conn(
 /// and events within a run by creation then rowid. Neither timestamps alone
 /// (which tie) nor a run's local sequence (which restarts per run) order a
 /// conversation that spans rotated sessions.
+///
+/// The search walks that order backwards and stops at the first hit: the
+/// delivered run's events before the delivered one, then the job's earlier
+/// runs newest first (the history reader's own run set), each probed for its
+/// last top-level reply in the conversation. Each probe is a seek on
+/// `idx_events_type_run` over one run, and the run walk a seek on
+/// `idx_runs_job_id` over one job, so no step reads past the job.
 async fn claude_checkpoint(
     conn: &TrackedConnection,
     job_id: &str,
@@ -158,29 +217,43 @@ async fn claude_checkpoint(
 ) -> DbResult<Option<ProviderCheckpoint>> {
     let mut rows = conn
         .query(
-            "SELECT e.run_id, e.data
-             FROM events e
-             JOIN runs r ON r.id = e.run_id
-             JOIN sessions s ON s.id = e.session_id
-             JOIN events d ON d.id = ?3
-             JOIN runs dr ON dr.id = d.run_id
-             WHERE s.job_id = ?1 AND s.backend_id = ?2
-               AND e.event_type = 'assistant' AND e.parent_tool_use_id IS NULL
-               AND (r.created_at < dr.created_at
-                    OR (r.created_at = dr.created_at AND r.rowid < dr.rowid)
-                    OR (r.id = dr.id
-                        AND (e.created_at < d.created_at
-                             OR (e.created_at = d.created_at AND e.rowid < d.rowid))))
-             ORDER BY r.created_at DESC, r.rowid DESC, e.created_at DESC, e.rowid DESC
-             LIMIT 1",
-            params![job_id, conversation, event_id],
+            "SELECT e.run_id, e.created_at, e.rowid, r.created_at, r.rowid
+             FROM events e JOIN runs r ON r.id = e.run_id
+             WHERE e.id = ?1",
+            params![event_id],
         )
         .await?;
     let Some(row) = rows.next().await? else {
         return Ok(None);
     };
-    let (anchor_run, data) = (row.text(0)?, row.text(1)?);
+    let delivered = (row.text(0)?, row.i64(1)?, row.i64(2)?);
+    let mut run_key = (row.i64(3)?, row.i64(4)?);
     drop(rows);
+    let mut found = last_reply_in_run(
+        conn,
+        &delivered.0,
+        job_id,
+        conversation,
+        Some((delivered.1, delivered.2)),
+    )
+    .await?
+    .map(|data| (delivered.0.clone(), data));
+    while found.is_none() {
+        let earlier = earlier_runs(conn, job_id, run_key).await?;
+        let Some(&(_, created_at, rowid)) = earlier.last() else {
+            break;
+        };
+        run_key = (created_at, rowid);
+        for (run, ..) in earlier {
+            if let Some(data) = last_reply_in_run(conn, &run, job_id, conversation, None).await? {
+                found = Some((run, data));
+                break;
+            }
+        }
+    }
+    let Some((anchor_run, data)) = found else {
+        return Ok(None);
+    };
     let Some(anchor) = serde_json::from_str::<crate::agent_process::stream::TranscriptEvent>(&data)
         .ok()
         .and_then(|event| event.claude_assistant_anchor().map(str::to_string))
@@ -195,6 +268,58 @@ async fn claude_checkpoint(
         conversation_id: conversation.to_string(),
         retained_assistant_uuid: anchor,
     }))
+}
+
+/// The data of `run_id`'s last top-level assistant event in `conversation`,
+/// before `before` (an event's `(created_at, rowid)`) when one is given.
+async fn last_reply_in_run(
+    conn: &TrackedConnection,
+    run_id: &str,
+    job_id: &str,
+    conversation: &str,
+    before: Option<(i64, i64)>,
+) -> DbResult<Option<String>> {
+    let (created_at, rowid) = before.unzip();
+    let mut rows = conn
+        .query(
+            "SELECT data FROM events
+             WHERE run_id = ?1 AND event_type = 'assistant' AND parent_tool_use_id IS NULL
+               AND session_id IN (SELECT id FROM sessions WHERE job_id = ?2 AND backend_id = ?3)
+               AND (?4 IS NULL OR created_at < ?4 OR (created_at = ?4 AND rowid < ?5))
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1",
+            params![run_id, job_id, conversation, created_at, rowid],
+        )
+        .await?;
+    let data = match rows.next().await? {
+        Some(row) => Some(row.text(0)?),
+        None => None,
+    };
+    drop(rows);
+    Ok(data)
+}
+
+/// The next page of the job's runs before `before` (a run's
+/// `(created_at, rowid)`), newest first.
+async fn earlier_runs(
+    conn: &TrackedConnection,
+    job_id: &str,
+    before: (i64, i64),
+) -> DbResult<Vec<(String, i64, i64)>> {
+    let mut rows = conn
+        .query(
+            "SELECT id, created_at, rowid FROM runs
+             WHERE job_id = ?1 AND (created_at < ?2 OR (created_at = ?2 AND rowid < ?3))
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?4",
+            params![job_id, before.0, before.1, RUN_PAGE],
+        )
+        .await?;
+    let mut runs = Vec::new();
+    while let Some(row) = rows.next().await? {
+        runs.push((row.text(0)?, row.i64(1)?, row.i64(2)?));
+    }
+    Ok(runs)
 }
 
 /// The release a Claude run's process reported in its `system:init`.
@@ -272,13 +397,103 @@ mod tests {
         turn_id: Option<&str>,
         receipt: Option<DeliveryReceipt>,
     ) -> usize {
-        let (run, turn) = (run_id.to_string(), turn_id.map(str::to_string));
+        bind_delivery(db, run_id, turn_id, receipt).await.unwrap()
+    }
+
+    async fn resolved(db: &LocalDb, run_id: &str, turn_id: &str) -> Option<Binding> {
+        let (run, turn) = (run_id.to_string(), turn_id.to_string());
+        db.read(move |conn| Box::pin(async move { resolve(conn, &run, Some(&turn), None).await }))
+            .await
+            .unwrap()
+    }
+
+    async fn recorded(db: &LocalDb, binding: &Binding) -> usize {
         db.write(|conn| {
-            let (run, turn, receipt) = (run.clone(), turn.clone(), receipt.clone());
-            Box::pin(async move { bind_conn(conn, &run, turn.as_deref(), receipt).await })
+            let binding = binding.clone();
+            Box::pin(async move { record(conn, &binding).await })
         })
         .await
         .unwrap()
+    }
+
+    /// The source text of the item that starts at `signature`, through the
+    /// closing brace at the start of a line.
+    fn item<'s>(source: &'s str, signature: &str) -> &'s str {
+        let start = source.find(signature).expect(signature);
+        let len = source[start..].find("\n}\n").expect("item end");
+        &source[start..start + len]
+    }
+
+    /// The history search runs on a pooled read, and the pooled write that
+    /// records its result issues no query at all, over `events` or anything
+    /// else: a write slot is never held across the search.
+    #[tokio::test]
+    async fn the_history_search_runs_on_a_read_and_the_write_only_records() {
+        let source = include_str!("rewind_checkpoint.rs");
+        let bind = item(source, "async fn bind_delivery(");
+        let (read_at, write_at) = (
+            bind.find(".read(").expect("bind_delivery reads"),
+            bind.find("db.write(").expect("bind_delivery writes"),
+        );
+        let resolve_at = bind.find("resolve(conn").expect("resolve is called");
+        assert!(
+            read_at < resolve_at && resolve_at < write_at,
+            "the search must run inside the read, before the write"
+        );
+        let write = &bind[write_at..];
+        assert!(write.contains("record(conn") && !write.contains("resolve("));
+        let record_body = item(source, "async fn record(");
+        assert!(!record_body.contains("query(") && !record_body.contains("events"));
+
+        let db = claude_conversation("claude_anchor_read_then_write").await;
+        let (reads, writes) = (db.read_statement_count(), db.write_transaction_count());
+        let binding = resolved(&db, "run-2", "turn-2").await.expect("resolved");
+        assert!(db.read_statement_count() > reads, "the search queried");
+        assert_eq!(db.write_transaction_count(), writes, "in no write");
+        let reads = db.read_statement_count();
+        assert_eq!(recorded(&db, &binding).await, 1);
+        assert_eq!(db.read_statement_count(), reads, "the write queried");
+    }
+
+    /// Between the read that resolves a checkpoint and the write that records
+    /// it, another binder may have recorded one or the delivery been replaced.
+    #[tokio::test]
+    async fn a_binding_resolved_before_a_concurrent_change_records_nothing() {
+        let db = claude_conversation("claude_anchor_race").await;
+        let stale = resolved(&db, "run-2", "turn-2").await.expect("resolved");
+        // Another binder resolved the same checkpoint and recorded it first:
+        // the delivery keeps one binding.
+        let first = resolved(&db, "run-2", "turn-2").await.expect("resolved");
+        assert_eq!(recorded(&db, &first).await, 1);
+        assert_eq!(checkpoint(&db, "d-0").await, Some(stale.checkpoint.clone()));
+        // A different checkpoint recorded meanwhile is never overwritten.
+        let other = ProviderCheckpoint::Claude {
+            pin: ProviderPin::new("2.1.999", cairn_models::managed::claude::CLAUDE_INTEGRATION),
+            conversation_id: "S".to_string(),
+            retained_assistant_uuid: "other".to_string(),
+        };
+        db.execute(
+            "UPDATE operator_deliveries SET provider_checkpoint = ?1 WHERE id = 'd-0'",
+            (serde_json::to_string(&other).unwrap(),),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recorded(&db, &stale).await, 0);
+        assert_eq!(checkpoint(&db, "d-0").await, Some(other));
+        // Nor is a delivery replaced since the read.
+        db.execute(
+            "UPDATE operator_deliveries
+             SET provider_checkpoint = NULL, current_revision = current_revision + 1
+             WHERE id = 'd-0'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recorded(&db, &stale).await, 0);
+        assert_eq!(checkpoint(&db, "d-0").await, None);
+        // And a delivery that already has one is not searched again.
+        assert_eq!(bind(&db, "run-2", Some("turn-2"), None).await, 1);
+        assert!(resolved(&db, "run-2", "turn-2").await.is_none());
     }
 
     async fn checkpoint(db: &LocalDb, delivery: &str) -> Option<ProviderCheckpoint> {
@@ -340,6 +555,102 @@ mod tests {
             .unwrap();
         assert_eq!(bind(&db, "run-2", Some("turn-2"), None).await, 0);
         assert_eq!(checkpoint(&db, "d-1").await, None);
+    }
+
+    /// What binding costs on a long Claude conversation in a store holding
+    /// many other replies: the read and the write timed apart. Run by name
+    /// with `--run-ignored only --no-capture`.
+    #[tokio::test]
+    #[ignore = "measurement: builds a large store"]
+    async fn binding_cost_on_a_long_conversation() {
+        const CONV_RUNS: usize = 300;
+        const CONV_EVENTS: usize = 100;
+        const OTHER_RUNS: usize = 300;
+        const OTHER_EVENTS: usize = 1000;
+        let db = crate::storage::migrated_test_db("rewind_binding_cost").await;
+        db.execute_script(format!(
+            "{JOB}
+             INSERT INTO jobs(id,project_id,issue_id,status,node_name,uri_segment,current_session_id,model,created_at,updated_at)
+               VALUES('j2','p','i','running','other','other','o-s','opus',1,1);
+             INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
+               VALUES('sess-1','j','claude','S','open',1,1,1),('o-s','j2','claude','O','open',1,1,1);"
+        ))
+        .await
+        .unwrap();
+        let reply = r#"{"eventType":"assistant","isError":false,"raw":{"uuid":"u"}}"#;
+        for (job, session, prefix, runs, events) in [
+            ("j2", "o-s", "o", OTHER_RUNS, OTHER_EVENTS),
+            ("j", "sess-1", "c", CONV_RUNS, CONV_EVENTS),
+        ] {
+            for r in 0..runs {
+                let run = format!("{prefix}-{r}");
+                let mut script = format!(
+                    "INSERT INTO runs(id,job_id,session_id,status,started_at,start_mode,created_at,updated_at)
+                       VALUES('{run}','{job}','{session}','exited',{r},'resume',{r},{r});
+                     INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,ended_at,updated_at)
+                       VALUES('t-{run}','{session}','{run}','{job}',{seq},'complete','follow_up',{r},{r},{r});
+                     INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,parent_tool_use_id,created_at) VALUES
+                       ('i-{run}','{run}','{session}','t-{run}',0,0,'system:init','{{\"raw\":{{\"claude_code_version\":\"2.1.337\"}}}}',NULL,{at})",
+                    at = r * 10_000,
+                    seq = r + 1,
+                );
+                for e in 1..=events {
+                    let (kind, data) = if e % 2 == 0 {
+                        ("assistant", reply)
+                    } else {
+                        ("user", "{}")
+                    };
+                    script.push_str(&format!(
+                        ",('e-{run}-{e}','{run}','{session}','t-{run}',{e},{e},'{kind}','{data}',NULL,{at})",
+                        at = r * 10_000 + e,
+                    ));
+                }
+                script.push(';');
+                db.execute_script(script).await.unwrap();
+            }
+        }
+        let last = format!("c-{}", CONV_RUNS - 1);
+        // Odd events are user events: the delivery is the run's last one.
+        let delivered = CONV_EVENTS - 1;
+        db.execute_script(format!(
+            "INSERT INTO operator_deliveries(id,job_id,source_payload,author_provenance,event_id,item_ordinal,run_id,session_id,turn_id,delivery_order,created_at)
+               VALUES('d-0','j','{{}}','{{}}','e-{last}-{delivered}',0,'{last}','sess-1','t-{last}',1,1);"
+        ))
+        .await
+        .unwrap();
+        let event_count = db
+            .query_opt_i64("SELECT count(*) FROM events", ())
+            .await
+            .unwrap()
+            .unwrap();
+        eprintln!(
+            "store: {event_count} events; conversation {CONV_RUNS} runs x {CONV_EVENTS}; other job {OTHER_RUNS} runs x {OTHER_EVENTS}"
+        );
+        for case in ["hit in the delivered run", "hit only in the oldest run"] {
+            if case == "hit only in the oldest run" {
+                db.execute(
+                    "DELETE FROM events WHERE session_id = 'sess-1' AND event_type = 'assistant' AND run_id != 'c-0'",
+                    (),
+                )
+                .await
+                .unwrap();
+            }
+            db.execute(
+                "UPDATE operator_deliveries SET provider_checkpoint = NULL",
+                (),
+            )
+            .await
+            .unwrap();
+            let started = std::time::Instant::now();
+            let binding = resolved(&db, &last, &format!("t-{last}"))
+                .await
+                .expect("resolved");
+            let read = started.elapsed();
+            let started = std::time::Instant::now();
+            assert_eq!(recorded(&db, &binding).await, 1);
+            let write = started.elapsed();
+            eprintln!("{case}: read {read:?}, write held {write:?}");
+        }
     }
 
     async fn codex_delivery(name: &str) -> LocalDb {
