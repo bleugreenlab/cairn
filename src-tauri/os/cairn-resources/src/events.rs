@@ -859,11 +859,12 @@ pub(crate) fn feedback_query(
                     FEEDBACK_OUTCOMES.join(", ")
                 ))
             }
-            "thread" => match cairn_uri::parse_uri(value) {
-                Some(cairn_uri::CairnResource::Thread { path, .. }) if path.is_empty() => {
-                    filter.thread = Some(cairn_uri::canonicalize_uri_identity(value))
-                }
-                _ => {
+            "thread" => match cairn_uri::parse_uri(value)
+                .as_ref()
+                .and_then(cairn_uri::thread_root)
+            {
+                Some(_) => filter.thread = Some(cairn_uri::canonicalize_uri_identity(value)),
+                None => {
                     return Err(format!(
                         "thread must be a thread URI such as cairn://p/PROJECT/THREAD for {FEEDBACK_URI}; got '{value}'"
                     ))

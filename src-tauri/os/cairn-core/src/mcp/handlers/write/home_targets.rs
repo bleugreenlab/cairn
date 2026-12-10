@@ -25,7 +25,7 @@ use crate::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::home::is_home_relative_target;
 use crate::resource_support::home::resolve_change_target_against_home;
-use cairn_uri::{canonicalize_uri_identity, parse_uri, CairnResource};
+use cairn_uri::{canonicalize_uri_identity, parse_uri};
 
 /// A rename of the run's own thread, sitting earlier in the same batch.
 #[derive(Clone)]
@@ -148,9 +148,6 @@ fn renamed_home(home_uri: &str, item: &ChangeItem) -> Option<RenamedHome> {
     // an uppercase-keyed project would otherwise never match its own thread.
     let parsed = parse_uri(home_uri)?;
     let (_, home, _) = cairn_uri::thread_home_path(&parsed)?;
-    if !matches!(parsed, CairnResource::Thread { .. }) {
-        return None;
-    }
     let path = home.path();
     let (key, rest) = home_uri.strip_prefix("cairn://p/")?.split_once('/')?;
     // Whatever hung beneath the thread in the home URI still hangs beneath it.

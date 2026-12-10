@@ -420,10 +420,12 @@ async fn deliver_wake(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(),
         .as_deref()
         .ok_or("request wake lacks destination")?;
     let content = format!("{}{}", wake_content(intent)?, outcomes(orch, intent).await?);
-    match parse_uri(destination) {
-        Some(CairnResource::Thread { path, .. }) if path.is_empty() => {
-            notify_owner(orch, destination, intent, &content, DeliveryUrgency::Steer).await
-        }
+    let parsed = parse_uri(destination);
+    // A thread's own session, top-level or a child, is woken at the thread.
+    if parsed.as_ref().and_then(cairn_uri::thread_root).is_some() {
+        return notify_owner(orch, destination, intent, &content, DeliveryUrgency::Steer).await;
+    }
+    match parsed {
         // Filed before a request's outcome reached its filer: the issue was
         // the parentless owner.
         Some(CairnResource::Issue { .. }) => {

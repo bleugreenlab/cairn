@@ -708,11 +708,10 @@ impl DirectAddress {
                 node_id,
                 Some(task_name),
             )),
-            resource @ CairnResource::Thread { .. } => {
+            resource => {
                 let (project, home) = cairn_uri::thread_root(resource)?;
                 Some(Self::new(&project, 0, 0, &home.session_coordinate(), None))
             }
-            _ => None,
         }
     }
 

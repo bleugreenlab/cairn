@@ -62,13 +62,12 @@ pub(crate) async fn addressed(dbs: &crate::db::DbState, uri: &str) -> Result<Add
                 None => Addressed::Nothing,
             })
         }
-        CairnResource::Node { .. } | CairnResource::Task { .. } | CairnResource::Thread { .. } => {
-            Ok(match home_recipient(&dbs.local, &resource).await? {
-                Some(recipient) => Addressed::Home(recipient),
-                None => Addressed::Nothing,
-            })
-        }
-        _ => Ok(Addressed::Nothing),
+        // A node, a task or a thread's home; anything else resolves to no
+        // home job, so it reaches nothing.
+        _ => Ok(match home_recipient(&dbs.local, &resource).await? {
+            Some(recipient) => Addressed::Home(recipient),
+            None => Addressed::Nothing,
+        }),
     }
 }
 
@@ -102,8 +101,8 @@ async fn home_recipient(
 pub(crate) fn names_home(resource: &CairnResource) -> bool {
     match resource {
         CairnResource::Node { .. } | CairnResource::Task { .. } => true,
-        CairnResource::Thread { path, .. } => thread_home_task(path).is_some(),
-        _ => false,
+        resource => cairn_uri::thread_home_path(resource)
+            .is_some_and(|(_, _, path)| thread_home_task(&path).is_some()),
     }
 }
 
@@ -156,7 +155,7 @@ async fn home_job_for_resource(
             )
             .await
         }
-        resource @ CairnResource::Thread { .. } => {
+        resource => {
             let Some((project, home, path)) = cairn_uri::thread_home_path(resource) else {
                 return Ok(None);
             };
@@ -180,7 +179,64 @@ async fn home_job_for_resource(
             })
             .await
         }
-        _ => return Ok(None),
     };
     resolved.map_err(|error| format!("Failed to resolve an addressed home: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A child thread's address, and its task's, is a home that resolves to
+    /// the child's own session; its parent's resolves to the parent's.
+    #[tokio::test]
+    async fn a_child_threads_address_is_its_own_home() {
+        let db = crate::storage::migrated_test_db("addressed-child.db").await;
+        db.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','Cairn','cairn','/tmp/cairn',1,1);
+             INSERT INTO threads(id,project_id,name,status,created_at,updated_at) VALUES('t','p','execution','active',1,1);",
+        )
+        .await
+        .unwrap();
+        let child = crate::threads::crud::create(
+            &db,
+            cairn_db::models::CreateThread {
+                project_id: "p".into(),
+                name: Some("latency".into()),
+                jurisdiction: Some("Latency metrics".into()),
+                definition: None,
+                migrated_from_number: None,
+                model: None,
+                parent_thread_id: Some("t".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let parent_session = crate::threads::ensure_thread_session(&db, "t")
+            .await
+            .unwrap();
+        let child_session = crate::threads::ensure_thread_session(&db, &child.id)
+            .await
+            .unwrap();
+        let parse = |uri: &str| cairn_uri::parse_uri(uri).unwrap();
+        for (uri, session) in [
+            ("cairn://p/cairn/execution/latency", &child_session),
+            ("cairn://p/cairn/execution", &parent_session),
+        ] {
+            assert!(names_home(&parse(uri)), "{uri}");
+            assert_eq!(
+                home_job_for_resource(&db, &parse(uri))
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(session),
+                "{uri}"
+            );
+        }
+        assert!(names_home(&parse(
+            "cairn://p/cairn/execution/latency/task/explore"
+        )));
+        assert!(!names_home(&parse("cairn://p/cairn/execution/latency/db")));
+    }
 }

@@ -546,6 +546,110 @@ fn credential_stores_are_reached_only_through_the_broker() {
     );
 }
 
+/// A child thread parses as `CairnResource::Thread { home: parent, path:
+/// [child, ..] }`, so a raw pattern on the variant reads the parent's home as
+/// the thread and the child's name as a sub-path: the child is refused or
+/// silently becomes its parent (cairn/8796). Outside the grammar crate a thread
+/// address is read only through `cairn_uri::thread_root`, `thread_home_path`
+/// or `owning_thread_home`, which split the child. Construction goes through
+/// `cairn_uri::build_thread_uri` or the parser, so nothing outside cairn-uri
+/// names the variant's fields at all.
+const RAW_THREAD_MATCH: &str = "CairnResource::Thread {";
+/// The one form allowed: it binds no field, so it cannot misread a child, and
+/// an exhaustive match over every variant (read dispatch) has to name it.
+const FIELDLESS_THREAD_MATCH: &str = "CairnResource::Thread { .. }";
+
+fn raw_thread_matches(files: &[(PathBuf, String)]) -> Vec<String> {
+    let test_only = test_only_module_files(files);
+    let mut found = Vec::new();
+    for (path, source) in files {
+        if !source.contains(RAW_THREAD_MATCH)
+            || test_only.contains(path)
+            || path.ends_with("tests/main/source_structure.rs")
+            || path
+                .components()
+                .any(|part| part.as_os_str() == "cairn-uri")
+        {
+            continue;
+        }
+        for (number, line) in non_test_lines(source) {
+            if line
+                .replace(FIELDLESS_THREAD_MATCH, "")
+                .contains(RAW_THREAD_MATCH)
+            {
+                found.push(format!("{}:{number}", path.display()));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn thread_addresses_are_read_only_through_the_grammars_child_split() {
+    let offenders = raw_thread_matches(&workspace_rust_files());
+    assert!(
+        offenders.is_empty(),
+        "a raw `{RAW_THREAD_MATCH}` pattern misreads a child thread's address as its \
+         parent's: read it through cairn_uri::thread_root (the thread itself), \
+         cairn_uri::thread_home_path (its home and the path beneath it) or \
+         cairn_uri::owning_thread_home instead (`{FIELDLESS_THREAD_MATCH}`, which \
+         binds no field, is allowed): {offenders:?}"
+    );
+}
+
+/// The ban above must see a live raw match outside cairn-uri and pass over the
+/// grammar crate, test modules and the field-less form, or it passes by
+/// matching nothing.
+#[test]
+fn the_raw_thread_match_detector_sees_live_code_outside_the_grammar() {
+    let live =
+        "fn f(r: CairnResource) {\n    if let CairnResource::Thread { path, .. } = r {}\n    \
+                let _ = matches!(r, CairnResource::Thread { .. });\n}\n";
+    let gated = format!("#[cfg(test)]\nmod tests {{\n{live}}}\n");
+    let files = vec![
+        (
+            PathBuf::from("/w/os/cairn-core/src/live.rs"),
+            live.to_string(),
+        ),
+        (PathBuf::from("/w/os/cairn-core/src/gated.rs"), gated),
+        (
+            PathBuf::from("/w/os/cairn-uri/src/thread.rs"),
+            live.to_string(),
+        ),
+    ];
+    assert_eq!(
+        raw_thread_matches(&files),
+        vec!["/w/os/cairn-core/src/live.rs:2".to_string()]
+    );
+}
+
+/// Every pattern that binds a field is caught, whatever surrounds it, and
+/// only the field-less form passes.
+#[test]
+fn the_raw_thread_match_detector_refuses_every_field_binding_shape() {
+    let scan = |body: &str| {
+        raw_thread_matches(&[(
+            PathBuf::from("/w/os/cairn-core/src/site.rs"),
+            format!("fn f(r: &CairnResource) {{\n{body}\n}}\n"),
+        )])
+    };
+    for binding in [
+        "    if let CairnResource::Thread { home, .. } = r {}",
+        "    if let CairnResource::Thread { path: p, .. } = r {}",
+        "    let _ = matches!(r, CairnResource::Thread { path, .. } if path.is_empty());",
+        "    match r {\n        CairnResource::Thread {\n            project,\n            home,\n            path,\n        } => {}\n        _ => {}\n    }",
+        "    let _ = matches!(r, CairnResource::Thread { .. } | CairnResource::Thread { home, .. });",
+    ] {
+        assert_eq!(scan(binding).len(), 1, "must be caught: {binding}");
+    }
+    for fieldless in [
+        "    let _ = matches!(r, CairnResource::Thread { .. });",
+        "    if let thread @ CairnResource::Thread { .. } = r { let _ = cairn_uri::thread_root(thread); }",
+    ] {
+        assert!(scan(fieldless).is_empty(), "binds no field: {fieldless}");
+    }
+}
+
 /// Every non-test `path:line` in workspace Rust whose line contains `needle`.
 fn sites_of(files: &[(PathBuf, String)], needle: &str) -> Vec<String> {
     Scan::new(files).sites_of(needle)

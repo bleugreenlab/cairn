@@ -527,12 +527,13 @@ pub fn canonicalize_parent_uri(value: &str) -> Result<String, String> {
             "payload.parent must be the parent's canonical URI; cairn:~/ resolves to the node making this write, not the parent: {trimmed}"
         ));
     }
-    match cairn_uri::parse_uri(trimmed) {
+    let parsed = cairn_uri::parse_uri(trimmed);
+    if let Some((project, home)) = parsed.as_ref().and_then(cairn_uri::thread_root) {
+        return Ok(cairn_uri::build_thread_uri(&project, &home));
+    }
+    match parsed {
         Some(cairn_uri::CairnResource::Issue { project, number }) => {
             Ok(cairn_uri::build_issue_uri(&project, number))
-        }
-        Some(cairn_uri::CairnResource::Thread { project, home, path }) if path.is_empty() => {
-            Ok(cairn_uri::build_thread_uri(&project, &home))
         }
         _ => Err(format!(
             "payload.parent must be a canonical issue URI like cairn://p/CAIRN/123 or a canonical thread URI like cairn://p/CAIRN/thread-name: {trimmed}"

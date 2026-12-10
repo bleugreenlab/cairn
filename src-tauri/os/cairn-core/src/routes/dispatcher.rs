@@ -90,8 +90,8 @@ fn resolve_message_target(target: &str) -> Result<(MessageTarget, String), Strin
                 canonical,
             ))
         }
-        Some(resource @ CairnResource::Thread { .. }) => {
-            let Some((project, home)) = cairn_uri::thread_root(&resource) else {
+        resource => {
+            let Some((project, home)) = resource.as_ref().and_then(cairn_uri::thread_root) else {
                 return Err(format!(
                     "message target must resolve to a project, issue, or thread: {target}"
                 ));
@@ -99,9 +99,6 @@ fn resolve_message_target(target: &str) -> Result<(MessageTarget, String), Strin
             let canonical = cairn_uri::build_thread_uri(&project, &home);
             Ok((MessageTarget::Thread { project, home }, canonical))
         }
-        _ => Err(format!(
-            "message target must resolve to a project, issue, or thread: {target}"
-        )),
     }
 }
 

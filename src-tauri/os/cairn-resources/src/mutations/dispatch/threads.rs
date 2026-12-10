@@ -1296,14 +1296,13 @@ pub(super) async fn dispatch(
                 format!("Created thread cairn://p/{project}/{}", thread.name)
             }
         }
-        (
-            CairnResource::Thread {
-                project,
-                home,
-                path,
-            },
-            mode,
-        ) if path.is_empty() => {
+        // The thread itself, top-level or a child. Dispatch delegated the
+        // address first, so a child arrives as its own home.
+        (_, mode) => {
+            let Some((project, home)) = cairn_uri::thread_root(resource) else {
+                return Ok(None);
+            };
+            let (project, home) = (&project, &home);
             let name = home.path();
             let name = name.as_str();
             let (db, project_id) = project_id(orch, project)
@@ -1615,7 +1614,6 @@ pub(super) async fn dispatch(
                 _ => return Ok(None),
             }
         }
-        _ => return Ok(None),
     };
     Ok(Some(summary))
 }

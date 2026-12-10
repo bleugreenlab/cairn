@@ -71,14 +71,12 @@ pub fn split_answer_key(key: &str) -> Option<(&str, &str)> {
 
 /// Whether a value is an address a message sink can deliver to.
 pub(crate) fn is_message_target(value: &str) -> bool {
-    matches!(
-        parse_uri(value),
-        Some(
-            CairnResource::Project { .. }
-                | CairnResource::Issue { .. }
-                | CairnResource::Thread { .. }
-        )
-    ) && !matches!(parse_uri(value), Some(CairnResource::Thread { path, .. }) if !path.is_empty())
+    parse_uri(value).is_some_and(|resource| {
+        matches!(
+            resource,
+            CairnResource::Project { .. } | CairnResource::Issue { .. }
+        ) || cairn_uri::thread_root(&resource).is_some()
+    })
 }
 
 fn choice_options(question: &DecisionQuestion) -> Option<&[DecisionOption]> {

@@ -30,9 +30,9 @@ pub async fn endorsing_thread(
     let agent = run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|_| ONLY_THREAD.to_string())?;
-    let thread_home = match cairn_uri::parse_uri(&agent.home) {
-        Some(CairnResource::ProjectService { .. }) => return Err(SERVICE.into()),
-        Some(CairnResource::Thread { path, .. }) => {
+    let parsed = cairn_uri::parse_uri(&agent.home);
+    let thread_home = match parsed.as_ref().and_then(cairn_uri::thread_home_path) {
+        Some((_, _, path)) => {
             if path.first().is_some_and(|p| p == "services") {
                 return Err(SERVICE.into());
             }
@@ -41,8 +41,11 @@ pub async fn endorsing_thread(
             }
             true
         }
-        Some(CairnResource::Node { .. } | CairnResource::Task { .. }) => false,
-        _ => return Err(ONLY_THREAD.into()),
+        None => match parsed {
+            Some(CairnResource::ProjectService { .. }) => return Err(SERVICE.into()),
+            Some(CairnResource::Node { .. } | CairnResource::Task { .. }) => false,
+            _ => return Err(ONLY_THREAD.into()),
+        },
     };
     let (context, db) = run_context::lookup_run_routed(&orch.db, request)
         .await

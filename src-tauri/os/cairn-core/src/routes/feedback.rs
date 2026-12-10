@@ -215,15 +215,31 @@ fn decision_from_entry(entry: &Value, route: &str, question: &str) -> Option<Thr
     })
 }
 
+/// Whether `uri` names a thread itself, top-level or a child, rather than
+/// something beneath one.
+fn names_thread(uri: &str) -> bool {
+    parse_uri(uri)
+        .as_ref()
+        .and_then(cairn_uri::thread_root)
+        .is_some()
+}
+
 fn routing_question(question: &Value) -> bool {
     if question.get("source").and_then(Value::as_str) == Some("chartered_threads") {
         return true;
     }
     // Resolved charter options replace the source declaration in the journal.
-    question.get("options").and_then(Value::as_array).is_some_and(|options| {
-        options.iter().any(|option| option.get("address").and_then(Value::as_str)
-            .is_some_and(|uri| matches!(parse_uri(uri), Some(CairnResource::Thread { path, .. }) if path.is_empty())))
-    })
+    question
+        .get("options")
+        .and_then(Value::as_array)
+        .is_some_and(|options| {
+            options.iter().any(|option| {
+                option
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .is_some_and(names_thread)
+            })
+        })
 }
 
 /// The thread decision any of `firings` journaled; every firing of one fact
@@ -274,8 +290,7 @@ pub(crate) fn delivered_threads(firings: &[RouteFiringRecord]) -> Vec<String> {
             continue;
         }
         if let Some(sink) = firing.sink_ref.as_deref() {
-            if !matches!(parse_uri(sink), Some(CairnResource::Thread { path, .. }) if path.is_empty())
-            {
+            if !names_thread(sink) {
                 continue;
             }
             let thread = cairn_uri::canonicalize_uri_identity(sink);
@@ -566,12 +581,14 @@ fn rows_for(
 }
 
 fn has_thread_sink(definition: &super::RouteDefinition) -> bool {
-    definition.nodes.iter().any(|node| matches!(&node.config,
+    definition.nodes.iter().any(|node| {
+        matches!(&node.config,
         super::RouteNodeConfig::Sink { sink: super::RouteSink::Message { target, .. } }
         if match target {
-            super::Bindable::Fixed(uri) => matches!(parse_uri(uri), Some(CairnResource::Thread { path, .. }) if path.is_empty()),
+            super::Bindable::Fixed(uri) => names_thread(uri),
             super::Bindable::Bound(_) => true,
-        }))
+        })
+    })
 }
 
 pub async fn current_routes(
@@ -1071,14 +1088,15 @@ pub async fn labeller(
         .map_err(|error| {
             format!("Only a chartered thread or the operator can label a decision routing, and this write's run could not be resolved: {error}")
         })?;
-    match parse_uri(&agent.home) {
-        Some(CairnResource::Thread { project, path, .. }) if path.is_empty() => {
-            Ok(Labeller::Thread {
-                uri: cairn_uri::canonicalize_uri_identity(&agent.home),
-                project_key: project,
-            })
-        }
-        _ => Err(format!(
+    match parse_uri(&agent.home)
+        .as_ref()
+        .and_then(cairn_uri::thread_root)
+    {
+        Some((project, _)) => Ok(Labeller::Thread {
+            uri: cairn_uri::canonicalize_uri_identity(&agent.home),
+            project_key: project,
+        }),
+        None => Err(format!(
             "Only a chartered thread can label a decision routing; this write came from {}, which is a task or node, not a thread.",
             agent.home
         )),
@@ -1225,21 +1243,22 @@ async fn reroute_target(
     to: &str,
     labeller: &Labeller,
 ) -> Result<(String, String), String> {
-    let Some(CairnResource::Thread {
-        project,
-        home,
-        path,
-    }) = parse_uri(to)
-    else {
-        return Err(format!(
-            "payload.to must be a thread URI such as cairn://p/{project_key}/THREAD; got {to}."
-        ));
+    let parsed = parse_uri(to);
+    let Some((project, home)) = parsed.as_ref().and_then(cairn_uri::thread_root) else {
+        return Err(
+            if parsed
+                .as_ref()
+                .and_then(cairn_uri::thread_home_path)
+                .is_some()
+            {
+                format!("payload.to must name a thread itself, not one of its tasks; got {to}.")
+            } else {
+                format!(
+                    "payload.to must be a thread URI such as cairn://p/{project_key}/THREAD; got {to}."
+                )
+            },
+        );
     };
-    if !path.is_empty() {
-        return Err(format!(
-            "payload.to must name a thread itself, not one of its tasks; got {to}."
-        ));
-    }
     if !project.eq_ignore_ascii_case(project_key) {
         return Err(format!(
             "payload.to names a thread of project {project}, but the event belongs to project {project_key}."

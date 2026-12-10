@@ -257,24 +257,22 @@ pub enum PrincipalRef {
 }
 
 fn is_canonical_agent_home(node: &str) -> bool {
-    match parse_uri(node) {
-        Some(
-            CairnResource::Node { .. }
-            | CairnResource::Task { .. }
-            | CairnResource::ProjectService { .. },
-        ) => true,
-        // The thread itself (top-level or a child, whose segment the outer
-        // parser leaves in `path`), one of its tasks, or a service it owns.
-        Some(resource @ CairnResource::Thread { .. }) => {
-            let Some((_, _, path)) = cairn_uri::thread_home_path(&resource) else {
-                return false;
-            };
-            path.is_empty()
-                || matches!(path.as_slice(), [task, name] if task == "task" && !name.is_empty())
-                || matches!(path.as_slice(), [services, name] if services == "services" && !name.is_empty())
-        }
-        _ => false,
+    let Some(resource) = parse_uri(node) else {
+        return false;
+    };
+    // The thread itself (top-level or a child), one of its tasks, or a
+    // service it owns.
+    if let Some((_, _, path)) = cairn_uri::thread_home_path(&resource) {
+        return path.is_empty()
+            || matches!(path.as_slice(), [task, name] if task == "task" && !name.is_empty())
+            || matches!(path.as_slice(), [services, name] if services == "services" && !name.is_empty());
     }
+    matches!(
+        resource,
+        CairnResource::Node { .. }
+            | CairnResource::Task { .. }
+            | CairnResource::ProjectService { .. }
+    )
 }
 
 impl PrincipalRef {

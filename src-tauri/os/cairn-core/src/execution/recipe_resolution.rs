@@ -544,9 +544,12 @@ impl ResolutionCreator {
         }
         match crate::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request).await {
             Ok(home) => Self {
-                kind: match cairn_uri::parse_uri(&home) {
-                    Some(cairn_uri::CairnResource::Thread { .. }) => CreatorKind::Thread,
-                    _ => CreatorKind::Agent,
+                kind: match cairn_uri::parse_uri(&home)
+                    .as_ref()
+                    .and_then(cairn_uri::thread_home_path)
+                {
+                    Some(_) => CreatorKind::Thread,
+                    None => CreatorKind::Agent,
                 },
                 uri: Some(home),
             },

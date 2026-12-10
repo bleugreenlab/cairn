@@ -273,12 +273,13 @@ pub enum ChannelReader {
 impl ChannelReader {
     pub fn from_home(home: &str, job_id: &str) -> Result<Self, String> {
         let canonical = |project: &str| cairn_uri::canonical_project(project);
-        match parse_uri(home) {
-            Some(CairnResource::Thread {
-                project,
-                home: thread_home,
-                ..
-            }) => Ok(Self::Thread {
+        let parsed = parse_uri(home);
+        // A thread's home or anything beneath it reads as that thread: a
+        // child as itself, never as its parent.
+        if let Some((project, thread_home, _)) =
+            parsed.as_ref().and_then(cairn_uri::thread_home_path)
+        {
+            return Ok(Self::Thread {
                 home: home.to_string(),
                 job_id: job_id.to_string(),
                 thread: cairn_uri::canonicalize_uri_identity(&cairn_uri::build_thread_uri(
@@ -286,7 +287,9 @@ impl ChannelReader {
                     &thread_home,
                 )),
                 project: canonical(&project),
-            }),
+            });
+        }
+        match parsed {
             Some(
                 CairnResource::Node {
                     project, number, ..

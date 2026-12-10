@@ -27,10 +27,12 @@ pub(crate) async fn request_actor(
         .await.map_err(|error| format!("Cannot authorize execution withdrawal: {error}. Use the verified operator or the execution's filing node/actual parent thread."))?;
     let (context, _) =
         crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request).await?;
-    let direct_thread = matches!(
-        cairn_uri::parse_uri(&agent.home),
-        Some(cairn_uri::CairnResource::Thread { path, .. }) if path.is_empty()
-    );
+    // The thread's own session, top-level or a child; a task it spawned acts
+    // as the node it is.
+    let direct_thread = cairn_uri::parse_uri(&agent.home)
+        .as_ref()
+        .and_then(cairn_uri::thread_root)
+        .is_some();
     Ok(match context.thread_id.filter(|_| direct_thread) {
         Some(id) => Actor {
             kind: "thread".into(),

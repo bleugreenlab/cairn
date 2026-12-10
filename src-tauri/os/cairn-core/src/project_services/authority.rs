@@ -792,14 +792,15 @@ fn writable(resource: &CairnResource, mode: &str) -> bool {
         CairnResource::IssueMessages { .. }
         | CairnResource::ProjectMessages { .. }
         | CairnResource::NodeMessages { .. } => mode == "append",
-        // The parser leaves a thread's sub-path for the thread resolver, so a
-        // thread's messages arrive as a path segment. A thread's database is
-        // writable only by the call acting for that thread (see
-        // `thread_db_writable` and the store's ownership rule).
-        CairnResource::Thread { path, .. } => {
-            mode == "append" && matches!(path.as_slice(), [messages] if messages == "messages")
+        // The parser leaves a thread's sub-path (a child's name first) for the
+        // thread resolver, so a thread's messages arrive as a path segment. A
+        // thread's database is writable only by the call acting for that
+        // thread (see `thread_db_writable` and the store's ownership rule).
+        resource => {
+            let messages = cairn_uri::thread_home_path(resource)
+                .is_some_and(|(_, _, path)| path == ["messages"]);
+            mode == "append" && messages
         }
-        _ => false,
     }
 }
 
@@ -1602,5 +1603,26 @@ mod tests {
         )
         .is_ok());
         assert!(classify(&call, "check_run", &json!({})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod child_thread_write_tests {
+    use super::*;
+
+    /// A delegated call appends to a child thread's messages as it does to a
+    /// top-level thread's, and writes nothing else beneath either.
+    #[test]
+    fn a_child_threads_messages_are_writable_as_a_top_level_threads_are() {
+        for thread in [
+            "cairn://p/cairn/execution",
+            "cairn://p/cairn/execution/latency",
+        ] {
+            let resource =
+                |suffix: &str| cairn_uri::parse_uri(&format!("{thread}/{suffix}")).unwrap();
+            assert!(writable(&resource("messages"), "append"), "{thread}");
+            assert!(!writable(&resource("messages"), "patch"), "{thread}");
+            assert!(!writable(&resource("chat"), "append"), "{thread}");
+        }
     }
 }

@@ -213,10 +213,8 @@ fn agent_label(node: &str) -> Option<String> {
             project.to_lowercase()
         )),
         // A thread has exactly one identifier: its name.
-        CairnResource::Thread { project, home, .. } => {
-            Some(format!("{}/{}", project.to_lowercase(), home.path()))
-        }
-        _ => None,
+        delegated => cairn_uri::thread_home_path(&delegated)
+            .map(|(project, home, _)| format!("{}/{}", project.to_lowercase(), home.path())),
     }
 }
 

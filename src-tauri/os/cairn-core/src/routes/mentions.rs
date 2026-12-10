@@ -5,8 +5,6 @@
 //! utterance alike. A reference is structural or it is nothing: there is no
 //! prose or keyword reading here.
 
-use cairn_uri::CairnResource;
-
 use crate::storage::LocalDb;
 
 /// Every structural reference in `text`, canonical and deduplicated, in the
@@ -15,7 +13,8 @@ use crate::storage::LocalDb;
 /// Two shapes count. Any candidate [`cairn_uri::scan_uris`] hands to
 /// the one URI parser and gets back a resource, so prose about "cairn://" that
 /// does not parse names nothing. And a project-qualified thread name
-/// (`project/thread`), which is how people name a thread in prose, included
+/// (`project/thread`, or `project/parent/child` for a child thread), which is
+/// how people name a thread in prose, included
 /// only when that thread exists: `src/lib` parses as a thread URI too, and a
 /// path is not a mention. A bare thread name is ordinary language and never a
 /// reference.
@@ -33,16 +32,17 @@ pub(crate) async fn structural_mentions(db: &LocalDb, text: &str) -> Vec<String>
     for candidate in text.split(|character: char| {
         !character.is_ascii_alphanumeric() && !matches!(character, '-' | '/')
     }) {
-        if candidate.split('/').count() != 2 {
+        if !matches!(candidate.split('/').count(), 2 | 3) {
             continue;
         }
-        let Some(resource @ CairnResource::Thread { .. }) =
-            cairn_uri::parse_uri(&format!("cairn://p/{candidate}"))
+        let Some((project, home)) = cairn_uri::parse_uri(&format!("cairn://p/{candidate}"))
+            .as_ref()
+            .and_then(cairn_uri::thread_root)
         else {
             continue;
         };
-        let uri = resource.to_uri();
-        if mentions.contains(&uri) || !thread_exists(db, &resource).await {
+        let uri = cairn_uri::build_thread_uri(&project, &home);
+        if mentions.contains(&uri) || !thread_exists(db, &project, &home).await {
             continue;
         }
         mentions.push(uri);
@@ -50,11 +50,8 @@ pub(crate) async fn structural_mentions(db: &LocalDb, text: &str) -> Vec<String>
     mentions
 }
 
-async fn thread_exists(db: &LocalDb, thread: &CairnResource) -> bool {
-    let Some((project, home)) = cairn_uri::thread_root(thread) else {
-        return false;
-    };
-    crate::threads::thread_id_by_home(db, &project, &home)
+async fn thread_exists(db: &LocalDb, project: &str, home: &cairn_uri::ThreadHome) -> bool {
+    crate::threads::thread_id_by_home(db, project, home)
         .await
         .ok()
         .flatten()
@@ -96,6 +93,35 @@ mod tests {
                 .await
                 .is_empty(),
             "a bare thread name and unparseable cairn:// prose name nothing"
+        );
+    }
+
+    /// A child is named in prose by its project and both its names, and the
+    /// mention is the child's address, not its parent's.
+    #[tokio::test]
+    async fn a_qualified_child_thread_name_mentions_the_child() {
+        let db = db().await;
+        crate::threads::crud::create(
+            &db,
+            cairn_db::models::CreateThread {
+                project_id: "p".into(),
+                name: Some("latency".into()),
+                jurisdiction: Some("Latency metrics".into()),
+                definition: None,
+                migrated_from_number: None,
+                model: None,
+                parent_thread_id: Some("t".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            structural_mentions(
+                &db,
+                "ask cairn/harness/latency, then cairn/harness, not cairn/harness/missing"
+            )
+            .await,
+            vec!["cairn://p/cairn/harness/latency", "cairn://p/cairn/harness"]
         );
     }
 }

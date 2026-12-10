@@ -468,6 +468,56 @@ async fn origins_are_authenticated_and_the_outcome_wakes_the_filer_while_its_own
 
 /// A filing that joins an open request says so and names who else waits on
 /// it, and its data is only the request's address, kind, state and join.
+/// A child thread's request is the child's: it is filed from, owned by and
+/// wakes the child's own address, which also counts as a waiting thread.
+#[tokio::test]
+async fn a_child_threads_request_is_owned_by_the_child() {
+    let orch = fixture().await;
+    register(&orch, RequestKind::Rebuild);
+    let child = crate::threads::crud::create(
+        &orch.db.local,
+        cairn_db::models::CreateThread {
+            project_id: "project".into(),
+            name: Some("latency".into()),
+            jurisdiction: Some("Latency metrics".into()),
+            definition: None,
+            migrated_from_number: None,
+            model: None,
+            parent_thread_id: Some("thread".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let session = crate::threads::ensure_thread_session(&orch.db.local, &child.id)
+        .await
+        .unwrap();
+    sql(
+        &orch,
+        &format!(
+            "INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at,start_mode) \
+             VALUES('latency-run','project','{session}','live',1,1,'resume')"
+        ),
+    )
+    .await;
+    let mut filing = input(RequestKind::Rebuild, None, "child origin");
+    filing.waiting = vec![
+        "cairn://p/project/devops/latency".into(),
+        "cairn://p/project/devops".into(),
+    ];
+    let card = file(&orch, &callback("latency-run"), filing)
+        .await
+        .unwrap()
+        .request;
+    let contribution = card
+        .requesters
+        .iter()
+        .find(|r| r.run_id == "latency-run")
+        .unwrap();
+    assert_eq!(contribution.origin_uri, "cairn://p/project/devops/latency");
+    assert_eq!(contribution.wake_destination, contribution.origin_uri);
+    assert_eq!(contribution.owner_uri, contribution.origin_uri);
+}
+
 #[tokio::test]
 async fn a_joined_filing_says_it_joined_and_who_else_is_waiting() {
     let orch = fixture().await;

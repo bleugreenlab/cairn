@@ -261,12 +261,10 @@ async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin
         return Err("Operator requests must be filed by an authenticated issue or thread run, not a page or service".into());
     }
     let agent = crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request).await?;
-    let service_home = match parse_uri(&agent.home) {
-        Some(CairnResource::ProjectService { .. }) => true,
-        Some(CairnResource::Thread { path, .. }) => {
-            path.first().is_some_and(|part| part == "services")
-        }
-        _ => false,
+    let parsed = parse_uri(&agent.home);
+    let service_home = match parsed.as_ref().and_then(cairn_uri::thread_home_path) {
+        Some((_, _, path)) => path.first().is_some_and(|part| part == "services"),
+        None => matches!(parsed, Some(CairnResource::ProjectService { .. })),
     };
     if service_home {
         return Err("Services cannot file operator requests as a thread".into());
@@ -295,8 +293,9 @@ async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin
                  SELECT
                    (SELECT 'cairn://p/'||LOWER(p.key)||'/'||i.number
                     FROM issues_up i JOIN projects p ON p.id=i.project_id ORDER BY i.depth LIMIT 1),
-                   (SELECT 'cairn://p/'||LOWER(p.key)||'/'||t.name
+                   (SELECT 'cairn://p/'||LOWER(p.key)||'/'||COALESCE(pt.name||'/','')||t.name
                     FROM threads t JOIN projects p ON p.id=t.project_id
+                    LEFT JOIN threads pt ON pt.id=t.parent_thread_id
                     WHERE t.id=COALESCE(
                       (SELECT thread_id FROM jobs_up WHERE thread_id IS NOT NULL ORDER BY depth LIMIT 1),
                       (SELECT parent_thread_id FROM issues_up WHERE parent_thread_id IS NOT NULL ORDER BY depth LIMIT 1)))",
@@ -332,11 +331,8 @@ fn waiting_uris(waiting: Vec<String>) -> Result<Vec<String>, String> {
         let resource = parse_uri(&uri).ok_or_else(|| {
             format!("Invalid waiting URI {uri}; use a canonical issue or thread URI")
         })?;
-        let allowed = match &resource {
-            CairnResource::Issue { .. } => true,
-            CairnResource::Thread { path, .. } => path.is_empty(),
-            _ => false,
-        };
+        let allowed = matches!(resource, CairnResource::Issue { .. })
+            || cairn_uri::thread_root(&resource).is_some();
         if !allowed {
             return Err(format!(
                 "Waiting URI {uri} must name a canonical issue or thread"

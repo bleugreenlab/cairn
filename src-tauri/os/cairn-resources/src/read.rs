@@ -3165,11 +3165,11 @@ async fn render_resource_body(
                 super::threads::read_project_threads(db, &project).await
             }
         }).await?,
-        CairnResource::Thread {
-            project,
-            home,
-            path,
-        } => off_frame(|| async move {
+        // Delegated above, so a child thread arrives as its own home.
+        thread @ CairnResource::Thread { .. } => off_frame(|| async move {
+            let Some((project, home, path)) = cairn_uri::thread_home_path(&thread) else {
+                return Err(format!("{} names no thread", thread.to_uri()));
+            };
             let name = home.path();
             let selection = match super::thread_seed::ChildSelection::from_query(
                 find_query_value(&params, "children"),

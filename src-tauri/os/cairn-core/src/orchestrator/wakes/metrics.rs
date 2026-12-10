@@ -27,7 +27,6 @@ use cairn_db::storage::metrics::{
 };
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::{params, Value};
-use cairn_uri::CairnResource;
 use tokio::sync::Notify;
 
 use super::measures::{self, DeferredValidation, APP_DB_SOURCE};
@@ -202,12 +201,11 @@ async fn resolve_thread(
     project_key: &str,
     uri: &str,
 ) -> Result<(String, String, bool), String> {
-    let home = match cairn_uri::parse_uri(uri.trim()) {
-        Some(CairnResource::Thread {
-            project,
-            home,
-            path,
-        }) if path.is_empty() && home.top_level().is_some() => {
+    let home = match cairn_uri::parse_uri(uri.trim())
+        .as_ref()
+        .and_then(cairn_uri::thread_root)
+    {
+        Some((project, home)) => {
             if cairn_uri::canonical_project(&project) != cairn_uri::canonical_project(project_key) {
                 return Err(format!(
                     "{uri} is a thread of another project; a metric's owner and recipients are threads of {project_key}"
@@ -1538,22 +1536,6 @@ pub async fn list_metrics(
         .await
         .map_err(|error| error.to_string())?;
     Ok((views, more))
-}
-
-/// The thread a home address belongs to, for `cairn:~/metrics`: `None` for
-/// a home that is not a thread's (an issue's node owns no metrics).
-pub async fn home_thread(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<String> {
-    let home = crate::resource_support::home::resolve_home_relative_resource_uri(
-        &orch.db, request, "cairn:~",
-    )
-    .await
-    .ok()?;
-    match cairn_uri::parse_uri(&home)? {
-        CairnResource::Thread { project, home, .. } => {
-            Some(cairn_uri::build_thread_uri(&project, &home))
-        }
-        _ => None,
-    }
 }
 
 /// One metric and a page of its history.

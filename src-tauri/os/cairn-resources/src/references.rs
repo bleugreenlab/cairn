@@ -107,7 +107,7 @@ pub async fn resolve_reference(orch: &Orchestrator, uri: &str) -> Option<Referen
         CairnResource::Issue { project, number } => {
             issue_preview(orch, &cite, &project, number).await
         }
-        ref thread @ CairnResource::Thread { .. } => {
+        ref thread if thread.kind() == cairn_uri::ResourceKind::Thread => {
             let (project, home) = cairn_uri::thread_root(thread)?;
             thread_preview(orch, &cite, &project, &home).await
         }

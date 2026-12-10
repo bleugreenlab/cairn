@@ -10,7 +10,7 @@ use cairn_core::models::{CommentSource, CreateComment, CreateIssue, CreateProjec
 use cairn_core::projects::crud as project_crud;
 use std::sync::Arc;
 
-async fn seeded_orch() -> Orchestrator {
+pub(super) async fn seeded_orch() -> Orchestrator {
     let local = LocalDb::open_migrated_for_test(tempfile::tempdir().unwrap().keep().join("t.db"))
         .await
         .unwrap();
@@ -444,7 +444,7 @@ async fn seed_issue(orch: &Orchestrator) -> (String, i32) {
     (issue.id, issue.number)
 }
 
-fn request() -> McpCallbackRequest {
+pub(super) fn request() -> McpCallbackRequest {
     McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
@@ -750,7 +750,10 @@ pub(super) fn change_item(
     }
 }
 
-async fn apply(orch: &Orchestrator, item: &ChangeItem) -> ResourceMutationResult<String> {
+pub(super) async fn apply(
+    orch: &Orchestrator,
+    item: &ChangeItem,
+) -> ResourceMutationResult<String> {
     dispatch_resource_change(orch, &request(), 0, item, false)
         .await
         .map(|change| change.summary)
@@ -758,7 +761,7 @@ async fn apply(orch: &Orchestrator, item: &ChangeItem) -> ResourceMutationResult
 
 /// Apply a change as if it came from `run_id`, so re-parenting records the
 /// caller's root job in `parent_job_id`.
-async fn apply_as_run(
+pub(super) async fn apply_as_run(
     orch: &Orchestrator,
     item: &ChangeItem,
     run_id: &str,
@@ -779,7 +782,7 @@ async fn apply_as_run(
 }
 
 /// Create an extra issue in `project_id`; returns (issue id, number).
-async fn add_issue(orch: &Orchestrator, project_id: &str, title: &str) -> (String, i32) {
+pub(super) async fn add_issue(orch: &Orchestrator, project_id: &str, title: &str) -> (String, i32) {
     let issue = issue_crud::create(
         &orch.db.local,
         &RealClock,
@@ -813,7 +816,7 @@ async fn parent_issue_id_of(orch: &Orchestrator, issue_id: &str) -> Option<Strin
         .parent_issue_id
 }
 
-async fn parent_thread_id_of(orch: &Orchestrator, issue_id: &str) -> Option<String> {
+pub(super) async fn parent_thread_id_of(orch: &Orchestrator, issue_id: &str) -> Option<String> {
     issue_crud::get(&orch.db.local, issue_id)
         .await
         .unwrap()
@@ -865,7 +868,7 @@ async fn parent_job_id_of(orch: &Orchestrator, issue_id: &str) -> Option<String>
 /// Seed a thread in `project_id` together with its session job and a live run
 /// on that session — the shape an agent actually holds a thread in. Returns
 /// (thread id, session job id, run id).
-async fn seed_thread_session_run(
+pub(super) async fn seed_thread_session_run(
     orch: &Orchestrator,
     project_id: &str,
     name: &str,
@@ -942,7 +945,7 @@ async fn parent_branch_of(orch: &Orchestrator, issue_id: &str) -> Option<String>
 }
 
 /// Run a SQL statement against the local db in a test.
-async fn exec_sql(orch: &Orchestrator, sql: String) {
+pub(super) async fn exec_sql(orch: &Orchestrator, sql: String) {
     orch.db
         .local
         .write(move |conn| {
@@ -4578,7 +4581,7 @@ async fn seed_running_task(orch: &Orchestrator) {
 }
 
 /// The jobs a stored message with `content` was delivered to, in order.
-async fn recipients_of(orch: &Orchestrator, content: &str) -> Vec<String> {
+pub(super) async fn recipients_of(orch: &Orchestrator, content: &str) -> Vec<String> {
     let content = content.to_string();
     orch.db
         .local

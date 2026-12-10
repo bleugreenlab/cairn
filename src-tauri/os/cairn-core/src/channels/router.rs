@@ -365,18 +365,19 @@ fn is_answerable_ask(record: &ledger::OutboundRecord) -> bool {
     )
 }
 
+/// The issue or thread a home or reference gates under. Anything beneath a
+/// thread gates under that thread, and a child's under the child's own
+/// address, never its parent's.
 fn routed_gate_target(uri: &str) -> Option<String> {
     let resource = parse_uri(uri)?;
-    match resource {
-        CairnResource::Thread { project, home, .. } => {
-            Some(cairn_uri::build_thread_uri(&project, &home))
-        }
-        resource => Some(format!(
-            "cairn://p/{}/{}",
-            resource.project()?,
-            resource.issue_number()?
-        )),
+    if let Some((project, home, _)) = cairn_uri::thread_home_path(&resource) {
+        return Some(cairn_uri::build_thread_uri(&project, &home));
     }
+    Some(format!(
+        "cairn://p/{}/{}",
+        resource.project()?,
+        resource.issue_number()?
+    ))
 }
 
 /// Why a sweep is running. It rides in the sweep's log line because a
@@ -942,13 +943,12 @@ fn route_subject(fact: &RouteFact) -> Option<BindingTarget> {
             name: home.top_level()?.to_string(),
         });
     }
-    match parsed {
-        CairnResource::Thread { .. } => None,
-        resource => Some(BindingTarget::Issue {
-            project: resource.project()?.to_string(),
-            number: resource.issue_number()?,
-        }),
-    }
+    // A thread address that is neither has no issue number, so it routes
+    // nowhere.
+    Some(BindingTarget::Issue {
+        project: parsed.project()?.to_string(),
+        number: parsed.issue_number()?,
+    })
 }
 
 fn cancel_resolved_attention(
@@ -3688,11 +3688,10 @@ impl ChannelRouter {
                     return Ok(false);
                 }
             }
-            Some(CairnResource::Thread {
-                project,
-                home,
-                path,
-            }) if path.is_empty() => {
+            Some(resource) => {
+                let Some((project, home)) = cairn_uri::thread_root(&resource) else {
+                    return Ok(false);
+                };
                 // Only a top-level thread has a Discord surface.
                 let Some(name) = home.top_level().map(str::to_string) else {
                     return Ok(false);
@@ -12967,5 +12966,33 @@ mod tests {
         .await
         .unwrap()
         .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod child_thread_gate_tests {
+    use super::*;
+
+    /// Anything a child thread says gates under the child, never its parent.
+    #[test]
+    fn a_child_threads_home_gates_under_the_child() {
+        for (home, gate) in [
+            (
+                "cairn://p/cairn/execution/latency",
+                "cairn://p/cairn/execution/latency",
+            ),
+            (
+                "cairn://p/cairn/execution/latency/task/probe",
+                "cairn://p/cairn/execution/latency",
+            ),
+            ("cairn://p/cairn/execution", "cairn://p/cairn/execution"),
+            (
+                "cairn://p/cairn/execution/task/probe",
+                "cairn://p/cairn/execution",
+            ),
+            ("cairn://p/cairn/42/1/builder", "cairn://p/cairn/42"),
+        ] {
+            assert_eq!(routed_gate_target(home).as_deref(), Some(gate), "{home}");
+        }
     }
 }
