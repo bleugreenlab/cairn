@@ -608,10 +608,9 @@ async fn trigger_scans(db: &LocalDb, on: Option<&str>) -> Vec<Scan> {
 /// Every trigger in the migrated schema, explained through a statement that fires it
 /// with its body inlined, walks no table. This covers 5907's class whether or
 /// not any test runs the statement that fires the trigger. The foreign-key
-/// cascades those statements fire are held to the same rule:
-/// `storage::migrations::tests::every_foreign_key_child_column_leads_an_index`
-/// keeps their child columns indexed at schema-write time, and this sweep
-/// proves the engine seeks them.
+/// cascades those statements fire are held to the same rule here; every
+/// parent delete's reference counts and actions, trigger or not, are held to
+/// it by `storage::migrations::tests::every_parent_delete_seeks_its_children`.
 #[tokio::test]
 async fn every_trigger_body_seeks() {
     let (_private_temp, private) = private_db().await;

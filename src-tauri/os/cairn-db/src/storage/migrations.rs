@@ -1946,9 +1946,12 @@ pub const TURSO_MIGRATIONS: &[Migration] = private_lineage![
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+
     use tempfile::tempdir;
 
     use super::*;
+    use crate::storage::plan_audit::{explain, Instr, Listing, Object, SchemaView};
     use crate::storage::{DbError, DbResult, LocalDb, MigrationRunner, RowExt};
 
     /// The name half of every `version_name` entry `MigrationRunner::run` reports.
@@ -4391,37 +4394,228 @@ mod tests {
         assert!(runner.run(&db).await.unwrap().is_empty());
     }
 
-    /// A foreign key as the census reads it: the child's referencing columns in
-    /// key order, the parent table, and the action a parent delete runs.
-    struct ChildKey {
+    /// How a parent delete reaches one foreign key's child rows, as the pinned
+    /// engine compiles it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ChildLookup {
+        /// An index or rowid seek on the child: the cost follows the rows that
+        /// reference the deleted parent.
+        Seek,
+        /// `Rewind` ... `Next` over the child: the cost follows the child
+        /// table's size, however few rows reference the parent.
+        Walk,
+    }
+
+    /// One child access in a parent delete's listing: the child table, the
+    /// columns it matches on, and how it reaches them.
+    #[derive(Debug)]
+    struct ChildAccess {
+        table: String,
+        columns: BTreeSet<String>,
+        lookup: ChildLookup,
+    }
+
+    /// What reading a child access needs beyond the listing: the column order
+    /// of every index (a seek names its index, not its columns) and each
+    /// table's `INTEGER PRIMARY KEY` rowid alias.
+    struct LookupSchema {
+        view: SchemaView,
+        index_columns: HashMap<String, Vec<Option<String>>>,
+        rowid_alias: HashMap<String, String>,
+    }
+
+    fn positions_a_cursor(opcode: &str) -> bool {
+        matches!(
+            opcode,
+            "Rewind"
+                | "Last"
+                | "SeekGE"
+                | "SeekGT"
+                | "SeekLE"
+                | "SeekLT"
+                | "SeekRowid"
+                | "NotExists"
+        )
+    }
+
+    /// The child access `program[at]` starts on `object`, read from its first
+    /// positioning instruction. A walk names its key by the `Column` reads it
+    /// compares before stepping; a seek by its index's leading columns, as
+    /// many as the seek key spans (`key=[a..b]`).
+    fn child_access(
+        program: &[Instr],
+        at: usize,
+        object: &Object,
+        schema: &LookupSchema,
+    ) -> Option<ChildAccess> {
+        let instr = &program[at];
+        let table = object.table().to_string();
+        let rowid = || {
+            schema
+                .rowid_alias
+                .get(&table)
+                .map(|alias| BTreeSet::from([alias.clone()]))
+        };
+        let (lookup, columns) = match (instr.opcode.as_str(), object) {
+            ("Rewind" | "Last", _) => {
+                let prefix = format!("{table}.");
+                let columns = program[at + 1..]
+                    .iter()
+                    .take_while(|next| {
+                        matches!(
+                            next.opcode.as_str(),
+                            "Column"
+                                | "IsNull"
+                                | "NotNull"
+                                | "Eq"
+                                | "Ne"
+                                | "Goto"
+                                | "Copy"
+                                | "Affinity"
+                        )
+                    })
+                    .filter(|next| next.opcode == "Column" && next.p1 == instr.p1)
+                    .filter_map(|next| {
+                        let (_, read) = next.comment.split_once('=')?;
+                        read.trim().strip_prefix(&prefix).map(str::to_string)
+                    })
+                    .collect();
+                (ChildLookup::Walk, columns)
+            }
+            ("SeekGE" | "SeekGT" | "SeekLE" | "SeekLT", Object::Index { name, .. }) => {
+                let span = instr.comment.split("key=[").nth(1)?.split(']').next()?;
+                let (first, last) = span.split_once("..")?;
+                let width =
+                    last.trim().parse::<usize>().ok()? + 1 - first.trim().parse::<usize>().ok()?;
+                let columns = schema
+                    .index_columns
+                    .get(name)?
+                    .iter()
+                    .take(width)
+                    .cloned()
+                    .collect::<Option<BTreeSet<String>>>()?;
+                (ChildLookup::Seek, columns)
+            }
+            (
+                "SeekGE" | "SeekGT" | "SeekLE" | "SeekLT" | "SeekRowid" | "NotExists",
+                Object::Table(_),
+            ) => (ChildLookup::Seek, rowid()?),
+            _ => return None,
+        };
+        Some(ChildAccess {
+            table,
+            columns,
+            lookup,
+        })
+    }
+
+    /// Every child access a parent delete's listing makes, from two places.
+    ///
+    /// The reference count: before it deletes the parent row, the main program
+    /// counts each child key's references to it, whatever the key's ON DELETE
+    /// action. Each count opens the child with an `OpenRead` whose comment
+    /// starts with `=` and bumps `FkCounter` by a positive amount (a negative
+    /// one is the deleted row's own outgoing key, looked up in its parent).
+    ///
+    /// The action: each CASCADE or SET NULL key runs a subprogram ending in a
+    /// `Halt` whose p4 reads `fk action`, and its first positioned cursor is
+    /// the lookup of the child rows to change.
+    fn child_accesses(listing: &Listing, schema: &LookupSchema) -> Vec<ChildAccess> {
+        let mut accesses = Vec::new();
+        let main = listing.main();
+        for (at, open) in main.iter().enumerate() {
+            if open.opcode != "OpenRead" || !open.comment.trim_start().starts_with('=') {
+                continue;
+            }
+            let Some(object) = schema.view.object_at_root(open.p2) else {
+                continue;
+            };
+            let end = main[at + 1..]
+                .iter()
+                .position(|instr| instr.opcode == "Close" && instr.p1 == open.p1)
+                .map_or(main.len(), |offset| at + 1 + offset);
+            let block = &main[at + 1..end];
+            if !block
+                .iter()
+                .any(|instr| instr.opcode == "FkCounter" && instr.p1 > 0)
+            {
+                continue;
+            }
+            if let Some(offset) = block
+                .iter()
+                .position(|instr| instr.p1 == open.p1 && positions_a_cursor(&instr.opcode))
+            {
+                accesses.extend(child_access(main, at + 1 + offset, object, schema));
+            }
+        }
+        for program in listing.subprograms() {
+            if !program
+                .iter()
+                .any(|instr| instr.opcode == "Halt" && instr.p4 == "fk action")
+            {
+                continue;
+            }
+            let mut cursors: HashMap<i64, &Object> = HashMap::new();
+            for (at, instr) in program.iter().enumerate() {
+                if matches!(instr.opcode.as_str(), "OpenRead" | "OpenWrite") {
+                    if let Some(object) = schema.view.object_at_root(instr.p2) {
+                        cursors.insert(instr.p1, object);
+                    }
+                } else if positions_a_cursor(&instr.opcode) {
+                    if let Some(object) = cursors.get(&instr.p1) {
+                        accesses.extend(child_access(program, at, object, schema));
+                    }
+                    break;
+                }
+            }
+        }
+        accesses
+    }
+
+    /// A foreign key and how its parent's delete reaches the child rows.
+    struct ForeignKeyLookup {
+        child: String,
+        /// The child's referencing columns in key order.
         columns: Vec<String>,
         parent: String,
         on_delete: String,
+        /// `None` when the parent delete's listing shows no access the key
+        /// could be matched to, which the census reports rather than guesses.
+        lookup: Option<ChildLookup>,
     }
 
-    /// Every foreign key on `db` whose child columns lead no full index, as
-    /// `child(columns) -> parent (ON DELETE action)`, sorted.
+    impl ForeignKeyLookup {
+        fn render(&self) -> String {
+            format!(
+                "{}({}) -> {} (ON DELETE {})",
+                self.child,
+                self.columns.join(", "),
+                self.parent,
+                self.on_delete
+            )
+        }
+    }
+
+    /// Every foreign key on `db`, with the child lookup its parent's delete
+    /// compiles to, sorted by child.
     ///
-    /// A parent delete runs each child key's action (for NO ACTION and RESTRICT,
-    /// its constraint check) as a lookup on the child columns. With an index
-    /// leading with them the lookup seeks; without one it walks the whole child
-    /// table once per deleted parent row, and a cascade multiplies that by the
-    /// rows it deletes (cairn/5956). A key is covered by an index with
-    /// `partial = 0` whose leading columns are the key's columns in any order (a
-    /// `sqlite_autoindex_*` counts, which is how a PRIMARY KEY or UNIQUE
-    /// constraint covers), or by the table's INTEGER PRIMARY KEY rowid alias. A
-    /// partial index never covers: the lookup's `col = ?` does not imply its
-    /// predicate to Turso.
+    /// The census measures the engine rather than inferring from the schema.
+    /// For each parent it compiles `DELETE FROM parent WHERE rowid = ?` and
+    /// reads the plain `EXPLAIN` listing (`EXPLAIN QUERY PLAN` shows neither the
+    /// reference count nor the actions) through `plan_audit`'s listing and
+    /// schema view. A key walks when either its reference count or its action
+    /// walks the child, and seeks when every access matched to it seeks.
     ///
-    /// One exemption, by rule rather than by list: a NO ACTION or RESTRICT key
-    /// that references its own table. The pinned engine checks that constraint
-    /// by scanning the table whatever indexes exist (cairn/5623), so an index
-    /// there costs every write and buys nothing.
-    /// `storage::retention::tests::the_engine_still_scans_for_self_referencing_children`
-    /// pins that behaviour; when it fails after an engine bump, this exemption
-    /// goes too. A self-referencing CASCADE or SET NULL key is not exempt: its
-    /// action is an ordinary child lookup and seeks through an index.
-    async fn uncovered_foreign_keys(db: &LocalDb) -> Vec<String> {
+    /// An index leading with the key's columns is not enough. On the Turso pin
+    /// of c33fc394 (cairn/8709) the reference count seeks only through an index
+    /// whose columns are exactly the key's: a dedicated index, or a
+    /// single-column key's own PRIMARY KEY or UNIQUE autoindex. A child covered
+    /// only by a wider index, a composite PRIMARY KEY or an ordinary index such
+    /// as `(project_id, branch)`, is walked, while the cascade through that
+    /// same index seeks (cairn/8859, cairn/8862). A self-referencing key
+    /// follows the same rule: with an index on its column it seeks
+    /// (`storage::retention::tests::the_engine_seeks_self_referencing_children`).
+    async fn foreign_key_lookups(db: &LocalDb) -> Vec<ForeignKeyLookup> {
         let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
         let tables = db
             .query_all(
@@ -4433,11 +4627,13 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut uncovered = Vec::new();
-        for table in tables {
+        let mut keys = Vec::new();
+        let mut index_columns = HashMap::new();
+        let mut rowid_alias = HashMap::new();
+        for table in &tables {
             let mut fk_rows = db
                 .query_all(
-                    format!("PRAGMA foreign_key_list({})", quote(&table)),
+                    format!("PRAGMA foreign_key_list({})", quote(table)),
                     (),
                     |row| {
                         Ok((
@@ -4451,36 +4647,30 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            if fk_rows.is_empty() {
-                continue;
-            }
             fk_rows.sort_by_key(|(id, seq, ..)| (*id, *seq));
-            let mut keys: std::collections::BTreeMap<i64, ChildKey> =
-                std::collections::BTreeMap::new();
+            let mut by_id: BTreeMap<i64, ForeignKeyLookup> = BTreeMap::new();
             for (id, _seq, parent, from, on_delete) in fk_rows {
-                keys.entry(id)
-                    .or_insert_with(|| ChildKey {
+                by_id
+                    .entry(id)
+                    .or_insert_with(|| ForeignKeyLookup {
+                        child: table.clone(),
                         columns: Vec::new(),
                         parent,
                         on_delete: on_delete.to_ascii_uppercase(),
+                        lookup: None,
                     })
                     .columns
                     .push(from);
             }
+            keys.extend(by_id.into_values());
 
-            // The ordered column names of every full index; an expression
-            // column reads as `None` and matches no key column.
             let indexes = db
-                .query_all(format!("PRAGMA index_list({})", quote(&table)), (), |row| {
-                    Ok((row.text(1)?, row.i64(4)?))
+                .query_all(format!("PRAGMA index_list({})", quote(table)), (), |row| {
+                    row.text(1)
                 })
                 .await
                 .unwrap();
-            let mut leads: Vec<Vec<Option<String>>> = Vec::new();
-            for (index, partial) in indexes {
-                if partial != 0 {
-                    continue;
-                }
+            for index in indexes {
                 let mut columns = db
                     .query_all(format!("PRAGMA index_info({})", quote(&index)), (), |row| {
                         Ok((row.i64(0)?, row.opt_text(2)?))
@@ -4488,10 +4678,10 @@ mod tests {
                     .await
                     .unwrap();
                 columns.sort_by_key(|(seqno, _)| *seqno);
-                leads.push(columns.into_iter().map(|(_, name)| name).collect());
+                index_columns.insert(index, columns.into_iter().map(|(_, name)| name).collect());
             }
             let primary_key = db
-                .query_all(format!("PRAGMA table_info({})", quote(&table)), (), |row| {
+                .query_all(format!("PRAGMA table_info({})", quote(table)), (), |row| {
                     Ok((row.text(1)?, row.text(2)?, row.i64(5)?))
                 })
                 .await
@@ -4499,94 +4689,274 @@ mod tests {
                 .into_iter()
                 .filter(|(_, _, pk)| *pk > 0)
                 .collect::<Vec<_>>();
-            let rowid_alias = match primary_key.as_slice() {
-                [(name, kind, _)] if kind.eq_ignore_ascii_case("INTEGER") => Some(name.clone()),
-                _ => None,
-            };
-
-            for key in keys.into_values() {
-                if key.parent == table && matches!(key.on_delete.as_str(), "NO ACTION" | "RESTRICT")
-                {
-                    continue;
-                }
-                let wanted: std::collections::BTreeSet<&str> =
-                    key.columns.iter().map(String::as_str).collect();
-                let width = key.columns.len();
-                let by_rowid =
-                    width == 1 && rowid_alias.as_deref() == Some(key.columns[0].as_str());
-                let by_index = leads.iter().any(|lead| {
-                    lead.len() >= width
-                        && lead[..width]
-                            .iter()
-                            .map(Option::as_deref)
-                            .collect::<Option<std::collections::BTreeSet<&str>>>()
-                            .is_some_and(|leading| leading == wanted)
-                });
-                if !by_rowid && !by_index {
-                    uncovered.push(format!(
-                        "{table}({}) -> {} (ON DELETE {})",
-                        key.columns.join(", "),
-                        key.parent,
-                        key.on_delete
-                    ));
+            if let [(name, kind, _)] = primary_key.as_slice() {
+                if kind.eq_ignore_ascii_case("INTEGER") {
+                    rowid_alias.insert(table.clone(), name.clone());
                 }
             }
         }
-        uncovered.sort();
-        uncovered
+
+        let parents: Vec<String> = keys
+            .iter()
+            .map(|key| key.parent.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let (view, listings) = db
+            .read(move |conn| {
+                Box::pin(async move {
+                    let view = SchemaView::load(conn, &[]).await?;
+                    let mut listings = HashMap::new();
+                    for parent in parents {
+                        let sql = format!("DELETE FROM {} WHERE rowid = ?", quote(&parent));
+                        listings.insert(parent, explain(conn, &sql).await?);
+                    }
+                    Ok((view, listings))
+                })
+            })
+            .await
+            .unwrap();
+        let schema = LookupSchema {
+            view,
+            index_columns,
+            rowid_alias,
+        };
+        let accesses: HashMap<&String, Vec<ChildAccess>> = listings
+            .iter()
+            .map(|(parent, listing)| (parent, child_accesses(listing, &schema)))
+            .collect();
+
+        for key in &mut keys {
+            let wanted: BTreeSet<String> = key.columns.iter().cloned().collect();
+            let matched = accesses[&key.parent].iter().filter(|access| {
+                access.table == key.child
+                    && match access.lookup {
+                        ChildLookup::Seek => access.columns == wanted,
+                        ChildLookup::Walk => wanted.is_subset(&access.columns),
+                    }
+            });
+            key.lookup = matched
+                .map(|access| access.lookup)
+                .max_by_key(|lookup| *lookup == ChildLookup::Walk);
+        }
+        keys.sort_by_key(ForeignKeyLookup::render);
+        keys
     }
 
-    /// Foreign keys whose index a named issue owes, as
-    /// `(lineage, child table, child column, issue)`. Only an index held back on
-    /// measured boot cost belongs here, until the table it would be built over
-    /// is small enough to build at boot. An entry whose key is covered fails the
-    /// census as stale, so the list only shrinks.
-    const PENDING_FOREIGN_KEY_INDEXES: &[(&str, &str, &str, &str)] = &[];
+    /// Foreign keys whose parent delete walks the child on the pinned engine,
+    /// as `(lineage, child table, child columns, parent, owner)`. Each is a
+    /// known cost a named issue owes a fix for, in the schema or the engine;
+    /// listing it keeps the census green while the gap stays visible. An entry
+    /// whose key seeks fails the census as stale, so the list only shrinks.
+    #[rustfmt::skip]
+    const PENDING_PARENT_DELETE_WALKS: &[(&str, &str, &str, &str, &str)] = &[
+        ("private", "agent_waits", "run_id", "runs", "cairn/8862"),
+        ("private", "artifact_reads", "job_id", "jobs", "cairn/8862"),
+        ("private", "attachments", "project_id", "projects", "cairn/8862"),
+        ("private", "attachments", "thread_id", "threads", "cairn/8862"),
+        ("private", "attention_read_cursors", "recipient", "jobs", "cairn/8862"),
+        ("private", "branch_advance_acceptances", "project_id", "projects", "cairn/8862"),
+        ("private", "branch_catch_up_events", "project_id", "projects", "cairn/8862"),
+        ("private", "branch_catch_up_modes", "project_id", "projects", "cairn/8862"),
+        ("private", "branch_conflict_clock", "project_id", "projects", "cairn/8862"),
+        ("private", "branch_regenerations", "project_id", "projects", "cairn/8862"),
+        ("private", "camps", "project_id", "projects", "cairn/8862"),
+        ("private", "check_audit_findings", "observation_id", "check_result_observations", "cairn/8859"),
+        ("private", "check_deferred_tests", "observation_id", "check_result_observations", "cairn/8859"),
+        ("private", "check_lane_adoption_waiters", "request_id, attempt_id", "check_lane_adoptions", "cairn/8862"),
+        ("private", "check_requests", "project_id", "projects", "cairn/8862"),
+        ("private", "check_result_cache", "project_id", "projects", "cairn/8862"),
+        ("private", "check_result_commit_aliases", "project_id", "projects", "cairn/8862"),
+        ("private", "check_result_observations", "project_id", "projects", "cairn/8862"),
+        ("private", "check_result_workspace_aliases", "project_id", "projects", "cairn/8862"),
+        ("private", "check_test_results", "observation_id", "check_result_observations", "cairn/8859"),
+        ("private", "check_test_roster", "project_id", "projects", "cairn/8862"),
+        ("private", "check_transport_owners", "project_id, digest", "check_transport_payloads", "cairn/8862"),
+        ("private", "checkpoint_runs", "job_id", "jobs", "cairn/8862"),
+        ("private", "codemap_cache", "project_id", "projects", "cairn/8862"),
+        ("private", "codex_watchdog_leases", "run_id", "runs", "cairn/8862"),
+        ("private", "codex_watchdog_leases", "session_id", "sessions", "cairn/8862"),
+        ("private", "codex_watchdog_lifecycle", "run_id", "runs", "cairn/8862"),
+        ("private", "delegated_packets", "execution_id", "executions", "cairn/8862"),
+        ("private", "disclosure_actions", "incident_id", "disclosure_incidents", "cairn/8862"),
+        ("private", "discord_surface", "parent_surface_id", "discord_surface", "cairn/8862"),
+        ("private", "executions", "issue_id", "issues", "cairn/8862"),
+        ("private", "headline_read_cursors", "thread_id", "threads", "cairn/8862"),
+        ("private", "human_base_merge_policy_events", "project_id", "projects", "cairn/8862"),
+        ("private", "image_refs", "project_id", "projects", "cairn/8862"),
+        ("private", "issue_criteria", "project_id", "projects", "cairn/8862"),
+        ("private", "issue_labels", "issue_id", "issues", "cairn/8862"),
+        ("private", "issue_workspaces", "issue_id", "issues", "cairn/8862"),
+        ("private", "jj_reconcile_incoming_files", "intent_id", "jj_reconcile_intents", "cairn/8862"),
+        ("private", "jj_reconcile_intents", "project_id", "projects", "cairn/8862"),
+        ("private", "jj_reconcile_items", "intent_id", "jj_reconcile_intents", "cairn/8862"),
+        ("private", "jj_reconcile_quarantines", "project_id", "projects", "cairn/8862"),
+        ("private", "job_artifact_inputs", "job_id", "jobs", "cairn/8862"),
+        ("private", "job_artifact_inputs", "producer_job_id", "jobs", "cairn/8862"),
+        ("private", "jobs", "project_id", "projects", "cairn/8862"),
+        ("private", "labels", "workspace_id", "workspaces", "cairn/8862"),
+        ("private", "main_incident_evidence", "project_id", "projects", "cairn/8862"),
+        ("private", "main_incident_sources", "project_id", "projects", "cairn/8862"),
+        ("private", "main_incidents", "project_id", "projects", "cairn/8862"),
+        ("private", "merge_attempt_events", "project_id", "projects", "cairn/8862"),
+        ("private", "merge_requests", "project_id", "projects", "cairn/8862"),
+        ("private", "message_replacements", "job_id", "jobs", "cairn/8862"),
+        ("private", "message_stream_chunks", "stream_id", "message_streams", "cairn/8859"),
+        ("private", "message_streams", "run_id", "runs", "cairn/8862"),
+        ("private", "metric_readings", "metric_id", "metrics", "cairn/8862"),
+        ("private", "metrics", "project_id", "projects", "cairn/8862"),
+        ("private", "operator_deliveries", "job_id", "jobs", "cairn/8862"),
+        ("private", "parent_wakes", "job_id", "jobs", "cairn/8862"),
+        ("private", "pipe_floor_releases", "engagement_id", "pipe_floor_engagements", "cairn/8862"),
+        ("private", "post_comments", "post_id", "posts", "cairn/8862"),
+        ("private", "posts", "project_id", "projects", "cairn/8862"),
+        ("private", "pr_conflict_probes", "project_id", "projects", "cairn/8862"),
+        ("private", "pr_node_port_fires", "execution_id", "executions", "cairn/8862"),
+        ("private", "pr_publish_attempts", "action_run_id", "action_runs", "cairn/8862"),
+        ("private", "pr_resolution_attributions", "merge_request_id", "merge_requests", "cairn/8862"),
+        ("private", "preview_captures", "project_id", "projects", "cairn/8862"),
+        ("private", "preview_events", "project_id", "projects", "cairn/8862"),
+        ("private", "previews", "project_id", "projects", "cairn/8862"),
+        ("private", "publication_legs", "publication_id", "publications", "cairn/8862"),
+        ("private", "recipe_option_sets", "project_id", "projects", "cairn/8862"),
+        ("private", "repl_exchanges", "repl_id", "job_repls", "cairn/8862"),
+        ("private", "replay_comparisons", "project_id", "projects", "cairn/8862"),
+        ("private", "replay_cost_samples", "project_id", "projects", "cairn/8862"),
+        ("private", "replay_timeout_blockers", "project_id", "projects", "cairn/8862"),
+        ("private", "request_attempt_members", "attempt_id", "request_attempts", "cairn/8862"),
+        ("private", "request_cohort_members", "cohort_id", "request_cohorts", "cairn/8862"),
+        ("private", "request_facts", "cohort_id", "request_cohorts", "cairn/8862"),
+        ("private", "request_requesters", "request_id", "requests", "cairn/8862"),
+        ("private", "request_waiting", "contribution_id", "request_requesters", "cairn/8862"),
+        ("private", "run_batch_detached", "job_id", "jobs", "cairn/8862"),
+        ("private", "security_key_events", "key_id", "security_keys", "cairn/8862"),
+        ("private", "service_log", "project_id", "projects", "cairn/8862"),
+        ("private", "service_schedules", "project_id", "projects", "cairn/8862"),
+        ("private", "session_skyline_cache_chunks", "session_id", "session_skyline_cache", "cairn/8862"),
+        ("private", "sessions", "replaced_by_id", "sessions", "cairn/8862"),
+        ("private", "suppressed_wakes", "job_id", "jobs", "cairn/8862"),
+        ("private", "tenet_errata", "tenet_id", "tenets", "cairn/8862"),
+        ("private", "tenet_evidence", "tenet_id", "tenets", "cairn/8862"),
+        ("private", "tenet_supersessions", "project_id", "projects", "cairn/8862"),
+        ("private", "tenet_supersessions", "tenet_id", "tenets", "cairn/8862"),
+        ("private", "tenets", "project_id", "projects", "cairn/8862"),
+        ("private", "tenets", "proposing_thread_id", "threads", "cairn/8862"),
+        ("private", "thread_compaction_entries", "job_id", "jobs", "cairn/8862"),
+        ("private", "thread_compaction_marks", "job_id", "jobs", "cairn/8862"),
+        ("private", "thread_compactions", "job_id", "jobs", "cairn/8862"),
+        ("private", "thread_era_children", "job_id", "jobs", "cairn/8862"),
+        ("private", "thread_eras", "job_id", "jobs", "cairn/8862"),
+        ("private", "thread_services", "thread_id", "threads", "cairn/8862"),
+        ("private", "threads", "parent_thread_id", "threads", "cairn/8862"),
+        ("private", "threads", "project_id", "projects", "cairn/8862"),
+        ("private", "turn_end_check_attempts", "job_id", "jobs", "cairn/8862"),
+        ("private", "turns", "predecessor_id", "turns", "cairn/8862"),
+        ("private", "wake_subscriptions", "camp_id", "camps", "cairn/8862"),
+        ("private", "wake_subscriptions", "job_id", "jobs", "cairn/8862"),
+        ("private", "workspace_config_cadence_passes", "project_id", "projects", "cairn/8862"),
+        ("private", "write_check_waves", "job_id", "jobs", "cairn/8862"),
+        ("private", "write_replay_ledger", "run_id", "runs", "cairn/8862"),
+    ];
 
-    /// `docs/database.md` ("Deleting Rows With Dependents"): every foreign-key
-    /// child column needs a full index. See
-    /// `uncovered_foreign_keys` for what covers a key and the one exemption,
-    /// and `PENDING_FOREIGN_KEY_INDEXES` for the indexes an issue owes.
+    /// `docs/database.md` ("Deleting Rows With Dependents"): a parent delete
+    /// reaches each foreign key's child rows by a seek, never a walk of the
+    /// child table. See `foreign_key_lookups` for how the engine's bytecode is
+    /// read, and `PENDING_PARENT_DELETE_WALKS` for the walks an issue owes.
     #[tokio::test]
-    async fn every_foreign_key_child_column_leads_an_index() {
+    async fn every_parent_delete_seeks_its_children() {
         let private = migrated_db().await.unwrap();
-        let mut uncovered = Vec::new();
-        let mut pending_seen = std::collections::BTreeSet::new();
+        let mut walking = Vec::new();
+        let mut unmeasured = Vec::new();
+        let mut pending_seen = BTreeSet::new();
         let lineage = "private";
-        let db = &private;
-        for key in uncovered_foreign_keys(db).await {
-            let pending = PENDING_FOREIGN_KEY_INDEXES.iter().position(
-                |(pending_lineage, table, column, _)| {
-                    *pending_lineage == lineage && key.starts_with(&format!("{table}({column}) ->"))
-                },
-            );
-            match pending {
-                Some(index) => {
-                    pending_seen.insert(index);
+        for key in foreign_key_lookups(&private).await {
+            match key.lookup {
+                Some(ChildLookup::Seek) => {}
+                None => unmeasured.push(format!("{lineage}: {}", key.render())),
+                Some(ChildLookup::Walk) => {
+                    let columns = key.columns.join(", ");
+                    let pending = PENDING_PARENT_DELETE_WALKS.iter().position(
+                        |(pending_lineage, child, pending_columns, parent, _)| {
+                            *pending_lineage == lineage
+                                && *child == key.child
+                                && *pending_columns == columns
+                                && *parent == key.parent
+                        },
+                    );
+                    match pending {
+                        Some(index) => {
+                            pending_seen.insert(index);
+                        }
+                        None => walking.push(format!("{lineage}: {}", key.render())),
+                    }
                 }
-                None => uncovered.push(format!("{lineage}: {key}")),
             }
         }
-        let stale: Vec<String> = PENDING_FOREIGN_KEY_INDEXES
+        let stale: Vec<String> = PENDING_PARENT_DELETE_WALKS
             .iter()
             .enumerate()
             .filter(|(index, _)| !pending_seen.contains(index))
-            .map(|(_, (lineage, table, column, issue))| {
-                format!("{lineage}: {table}({column}) ({issue})")
+            .map(|(_, (lineage, child, columns, parent, owner))| {
+                format!("{lineage}: {child}({columns}) -> {parent} ({owner})")
             })
             .collect();
         assert!(
-            stale.is_empty(),
-            "these pending foreign-key indexes now exist; remove them from \
-             PENDING_FOREIGN_KEY_INDEXES: {stale:?}"
+            unmeasured.is_empty(),
+            "the parent delete's EXPLAIN shows no child access for these foreign keys, so \
+             the census cannot say whether they seek; read the listing and teach \
+             `child_accesses` its shape:\n  {}",
+            unmeasured.join("\n  ")
         );
         assert!(
-            uncovered.is_empty(),
-            "{} foreign key(s) lead no full index, so each parent delete walks the \
-             whole child table. Add a full index (no WHERE) leading with the child \
-             column(s) in a migration:\n  {}",
-            uncovered.len(),
-            uncovered.join("\n  ")
+            stale.is_empty(),
+            "these pending parent-delete walks now seek; remove them from \
+             PENDING_PARENT_DELETE_WALKS: {stale:?}"
+        );
+        assert!(
+            walking.is_empty(),
+            "{} foreign key(s) are walked on a parent delete, so each delete reads the whole \
+             child table. Give the child a dedicated full index (no WHERE) on the key \
+             column(s) in a migration, and confirm the walk is gone:\n  {}",
+            walking.len(),
+            walking.join("\n  ")
+        );
+    }
+
+    /// The census's reader against a schema whose answer does not depend on
+    /// the engine's index choice: a child with a dedicated index on its key
+    /// seeks, and a child with no index on it walks.
+    #[tokio::test]
+    async fn the_census_reads_each_childs_lookup_from_the_bytecode() {
+        let db = migrated_db().await.unwrap();
+        db.execute_script(
+            "CREATE TABLE census_parent (id TEXT PRIMARY KEY);
+             CREATE TABLE census_indexed_child (
+                 id INTEGER PRIMARY KEY,
+                 parent_id TEXT REFERENCES census_parent(id) ON DELETE CASCADE
+             );
+             CREATE INDEX idx_census_indexed_child_parent ON census_indexed_child(parent_id);
+             CREATE TABLE census_unindexed_child (
+                 id INTEGER PRIMARY KEY,
+                 parent_id TEXT REFERENCES census_parent(id)
+             );",
+        )
+        .await
+        .unwrap();
+        let lookups: BTreeMap<String, Option<ChildLookup>> = foreign_key_lookups(&db)
+            .await
+            .into_iter()
+            .filter(|key| key.parent == "census_parent")
+            .map(|key| (key.child, key.lookup))
+            .collect();
+        assert_eq!(
+            lookups,
+            BTreeMap::from([
+                ("census_indexed_child".to_string(), Some(ChildLookup::Seek)),
+                (
+                    "census_unindexed_child".to_string(),
+                    Some(ChildLookup::Walk)
+                ),
+            ])
         );
     }
 
