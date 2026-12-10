@@ -28,14 +28,14 @@
 //!
 //! [`export_git_preserving_checkout`] wraps the export and, when it can PROVE the
 //! export itself caused the detach — HEAD was attached to `B` before, `B` moved
-//! during the export, and HEAD is detached after — re-attaches HEAD to `B` and
-//! fast-forwards the clean working tree. This is the one canonical repair,
+//! during the export, and HEAD is detached after — brings the clean working tree
+//! to `B`'s tip and re-attaches HEAD (`crate::checkout::repair_checkout`). This is the one canonical repair,
 //! invoked synchronously at the export choke point rather than in a deferred,
 //! success-path-only cleanup. The pre/post attribution is what makes it safe to
 //! run on EVERY export: it only ever repairs a detach the export caused, works
 //! for non-default branches, and never touches a user-deliberate detached HEAD.
 use super::*;
-use crate::checkout::{reattach_checkout_head, CheckoutGit, CheckoutRepairPolicy};
+use crate::checkout::{is_object_id, repair_checkout, CheckoutGit, CheckoutRepairPolicy};
 use cairn_platform::services::GitOutput;
 use jj_lib::object_id::ObjectId as _;
 use std::path::{Path, PathBuf};
@@ -1006,10 +1006,6 @@ fn read_checkout_head(repo: &Path) -> CheckoutHead {
     }
 }
 
-fn is_object_id(text: &str) -> bool {
-    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 /// The commit `refs/heads/<branch>` holds, read from the loose ref or, failing
 /// that, `packed-refs`. `None` when neither names it, or the repository keeps
 /// its refs in a reftable, which the caller treats as "ask git" rather than
@@ -1157,7 +1153,9 @@ fn repair_export_detach(
         return;
     }
 
-    if let Err(e) = reattach_checkout_head(git, repo, &before.branch, policy) {
+    // A failure here leaves HEAD detached behind the branch with a matching tree;
+    // the host's next checkout reconciliation finishes the repair.
+    if let Err(e) = repair_checkout(git, repo, &before.branch, policy) {
         log::warn!("failed to re-attach checkout HEAD after export detached it: {e}");
     }
 }
@@ -1334,8 +1332,7 @@ mod operation_budget_tests {
             git.checkout_run(temp.path(), vec!["status".into()])
                 .map(|_| String::new()),
             root_conflict_scaffolding(Some(&jj), temp.path(), "HEAD").map(|_| String::new()),
-            reattach_checkout_head(&git, temp.path(), "main", Default::default())
-                .map(|_| String::new()),
+            repair_checkout(&git, temp.path(), "main", Default::default()).map(|_| String::new()),
         ] {
             let error = result.unwrap_err();
             assert!(is_jj_timeout_error(&error), "{error}");

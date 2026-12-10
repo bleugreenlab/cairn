@@ -143,7 +143,7 @@ pub async fn pull_project_on_default_branch_push(
     // dirt skips only the user's main-checkout update; the caller still receives
     // `Pulled` so it can fetch origin into the shared jj store and reconcile
     // in-flight agent workspaces independently of the user's checkout state.
-    match assert_main_checkout_clean_for_default_merge(git, &project.repo_path) {
+    match assert_main_checkout_clean_for_default_merge(git, &project.repo_path, &default_branch) {
         Ok(()) => {
             if let Err(error) =
                 reconcile_main_checkout_after_merge(git, &project.repo_path, &default_branch, true)
@@ -330,6 +330,21 @@ mod tests {
         assert_eq!(outcome, PushRemoteSyncOutcome::IgnoredNonDefaultRef);
     }
 
+    /// The checkout repair probes HEAD with `git symbolic-ref --quiet HEAD`.
+    fn expect_head_attached(git: &mut MockGitClient, branch: &'static str) {
+        git.expect_run()
+            .withf(|repo, args| {
+                repo == Path::new("/repos/local") && *args == ["symbolic-ref", "--quiet", "HEAD"]
+            })
+            .returning(move |_, _| {
+                Ok(crate::services::GitOutput {
+                    success: true,
+                    stdout: format!("refs/heads/{branch}"),
+                    stderr: String::new(),
+                })
+            });
+    }
+
     #[tokio::test]
     async fn push_sync_pulls_matching_default_branch_project() {
         let db = migrated_db().await;
@@ -339,9 +354,7 @@ mod tests {
         git.expect_remote_get_url()
             .with(function(|path: &Path| path == Path::new("/repos/local")))
             .returning(|_| Ok("https://github.com/acme/workspace.git".to_string()));
-        git.expect_current_branch()
-            .with(function(|path: &Path| path == Path::new("/repos/local")))
-            .returning(|_| Ok("main".to_string()));
+        expect_head_attached(&mut git, "main");
         git.expect_status()
             .with(function(|path: &Path| path == Path::new("/repos/local")))
             .returning(|_| Ok(String::new()));
@@ -386,9 +399,7 @@ mod tests {
         git.expect_remote_get_url()
             .with(function(|path: &Path| path == Path::new("/repos/local")))
             .returning(|_| Ok("https://github.com/acme/workspace.git".to_string()));
-        git.expect_current_branch()
-            .with(function(|path: &Path| path == Path::new("/repos/local")))
-            .returning(|_| Ok("main".to_string()));
+        expect_head_attached(&mut git, "main");
         git.expect_status()
             .with(function(|path: &Path| path == Path::new("/repos/local")))
             .returning(|_| Ok(String::new()));
@@ -433,7 +444,6 @@ mod tests {
         git.expect_status()
             .with(function(|path: &Path| path == Path::new("/repos/local")))
             .returning(|_| Ok(" M src/lib.rs".to_string()));
-        git.expect_current_branch().never();
         git.expect_pull().never();
         git.expect_run().never();
 
@@ -472,9 +482,7 @@ mod tests {
         git.expect_status()
             .with(function(|path: &Path| path == Path::new("/repos/local")))
             .returning(|_| Ok(String::new()));
-        git.expect_current_branch()
-            .with(function(|path: &Path| path == Path::new("/repos/local")))
-            .returning(|_| Ok("develop".to_string()));
+        expect_head_attached(&mut git, "develop");
         git.expect_pull()
             .with(
                 function(|path: &Path| path == Path::new("/repos/local")),

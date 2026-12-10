@@ -376,8 +376,13 @@ pub async fn landing_readiness(
     } else {
         Ok(None)
     };
-    let main_checkout = crosses_base
-        .then(|| assert_main_checkout_clean_for_default_merge(&*orch.services.git, repo_path));
+    let main_checkout = crosses_base.then(|| {
+        assert_main_checkout_clean_for_default_merge(
+            &*orch.services.git,
+            repo_path,
+            &resolved_default,
+        )
+    });
     let base_conflict = crate::execution::checks_status::current_base_conflict(orch, job_id).await;
     let checks = crate::execution::checks_status::node_check_statuses(orch, job_id).await;
     let head = if requires_approval(&base_gate) {

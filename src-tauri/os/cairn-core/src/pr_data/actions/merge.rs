@@ -1196,7 +1196,11 @@ async fn merge_pr_for_job_past_barrier(
         // then validates the exact combined tree. The default landing judges
         // the configuration it would land on that same exact tree.
     if merge_context.target_branch == resolved_default {
-        assert_main_checkout_clean_for_default_merge(&*orch.services.git, &repo_path)?;
+        assert_main_checkout_clean_for_default_merge(
+            &*orch.services.git,
+            &repo_path,
+            &resolved_default,
+        )?;
     }
     let fold_started = std::time::Instant::now();
     // Serialize every fold behind the per-store mutex so a merge fold and a
@@ -2093,19 +2097,22 @@ mod tests {
 
         let mut clean = MockGitClient::new();
         clean.expect_status().returning(|_| Ok(String::new()));
-        assert!(assert_main_checkout_clean_for_default_merge(&clean, "/repo").is_ok());
+        assert!(assert_main_checkout_clean_for_default_merge(&clean, "/repo", "main").is_ok());
 
         let mut lockfile_only = MockGitClient::new();
         lockfile_only
             .expect_status()
             .returning(|_| Ok(" M src-tauri/Cargo.lock".to_string()));
-        assert!(assert_main_checkout_clean_for_default_merge(&lockfile_only, "/repo").is_ok());
+        assert!(
+            assert_main_checkout_clean_for_default_merge(&lockfile_only, "/repo", "main").is_ok()
+        );
 
         let mut real_edit = MockGitClient::new();
         real_edit
             .expect_status()
             .returning(|_| Ok(" M src-tauri/Cargo.lock\n M src/lib.rs".to_string()));
-        let error = assert_main_checkout_clean_for_default_merge(&real_edit, "/repo").unwrap_err();
+        let error =
+            assert_main_checkout_clean_for_default_merge(&real_edit, "/repo", "main").unwrap_err();
         assert!(error.contains("src/lib.rs"), "{error}");
         assert!(!error.contains("src-tauri/Cargo.lock"), "{error}");
     }

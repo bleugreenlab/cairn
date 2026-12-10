@@ -8,7 +8,8 @@ use crate::models::{Check, CheckState, ChecksStatus, MergeableState, PrState, Re
 use crate::security::broker::github::InstallationAuthority;
 use crate::services::{GitClient, HttpClient};
 use cairn_vcs::checkout::{
-    dirty_tracked_paths_from_porcelain, reattach_checkout_head, ReattachOutcome,
+    classify_checkout_changes, repair_checkout, repair_checkout_patiently,
+    stale_with_edits_recovery, CheckoutChanges, RepairOutcome, LOCK_PATIENCE,
 };
 use std::path::Path;
 use std::time::Duration;
@@ -353,27 +354,63 @@ pub async fn fetch_failure_logs_via_api(
 
 // ── Main Repo Update ───────────────────────────────────────────
 
+/// The merge gate on the user's project checkout before a landing moves
+/// `default_branch`: its tracked changes must be the policy's regenerable churn
+/// at most, since the landing's repair will reset over them.
+///
+/// The stale index an interrupted export repair leaves (staged changes that are
+/// exactly the reverse of commits Cairn landed) is not the user's work. The gate
+/// finishes that repair and lets the merge proceed, and refuses as "behind after
+/// a Cairn landing", never as "uncommitted changes", when it cannot.
 pub(crate) fn assert_main_checkout_clean_for_default_merge(
     git: &dyn GitClient,
     repo_path: &str,
+    default_branch: &str,
 ) -> Result<(), String> {
-    let dirty_paths = dirty_tracked_paths_from_porcelain(&git.status(Path::new(repo_path))?);
-    let blocking_paths: Vec<_> = dirty_paths
-        .into_iter()
-        .filter(|path| {
-            !crate::jj::CHECKOUT_REPAIR_POLICY
-                .regenerable_paths
-                .contains(&path.as_str())
-        })
-        .collect();
+    main_checkout_merge_gate(git, repo_path, default_branch, LOCK_PATIENCE)
+}
 
-    if blocking_paths.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
+fn main_checkout_merge_gate(
+    git: &dyn GitClient,
+    repo_path: &str,
+    default_branch: &str,
+    patience: &[Duration],
+) -> Result<(), String> {
+    let repo = Path::new(repo_path);
+    let policy = crate::jj::CHECKOUT_REPAIR_POLICY;
+    let uncommitted = |paths: &[String]| {
+        format!(
             "Refusing to merge: your project checkout at {repo_path} has uncommitted changes to {files}. Commit or discard them, then retry.",
-            files = blocking_paths.join(", ")
-        ))
+            files = paths.join(", ")
+        )
+    };
+    match classify_checkout_changes(git, repo, default_branch, policy)? {
+        CheckoutChanges::Clean => Ok(()),
+        CheckoutChanges::Edits(paths) => Err(uncommitted(&paths)),
+        CheckoutChanges::StaleWithEdits { edits, .. } => Err(format!(
+            "Refusing to merge: your checkout's files are behind {default_branch} after a Cairn \
+             landing, and you have also edited {files} in {repo_path}, so Cairn will not update \
+             them over your edits. {recovery}",
+            files = edits.join(", "),
+            recovery = stale_with_edits_recovery(repo, default_branch),
+        )),
+        CheckoutChanges::StaleAfterLanding { paths, .. } => {
+            match repair_checkout_patiently(git, repo, default_branch, policy, patience) {
+                Ok(RepairOutcome::Repaired | RepairOutcome::Current) => Ok(()),
+                Ok(RepairOutcome::OnOtherBranch | RepairOutcome::DeclinedDirty) => {
+                    Err(uncommitted(&paths))
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Updating checkout {repo_path} after a Cairn landing failed: {error}"
+                    );
+                    Err(format!(
+                        "Refusing to merge: your checkout's files are behind {default_branch} \
+                         after a Cairn landing; Cairn is updating them. Merge again in a moment."
+                    ))
+                }
+            }
+        }
     }
 }
 
@@ -384,18 +421,17 @@ pub(crate) fn assert_main_checkout_clean_for_default_merge(
 /// `jj git export` advances `refs/heads/<default>` to the merged tip but DETACHES
 /// the checkout's git HEAD: jj cannot leave HEAD a symref to a branch it is
 /// moving, so it pins HEAD at the pre-merge tip (which keeps the working tree
-/// clean). Left alone, the user's main checkout sits in detached HEAD after every
-/// merge into the default branch — for both local and remote merges, and the old
-/// pull-only path could not see it (`git branch --show-current` is empty when
-/// detached, so it read "not on default" and skipped).
+/// clean). The export wrapper repairs that at once; this pass finishes any
+/// repair it could not (another process held a git lock), for both local and
+/// remote merges.
 ///
-/// Repair: when HEAD is detached, re-attach it to `refs/heads/<default>` and
-/// hard-reset the working tree to the merged tip the export already wrote to that
-/// ref. A checkout deliberately on a *different* branch is never detached by the
-/// export (jj only rewrites HEAD when it points at the branch being moved), so it
-/// is left untouched. `pull` for a remote landing adds a `git pull origin
-/// <default>` to also absorb an external advance; it never gates the re-attach,
-/// which must restore the invariant regardless of the pull preference.
+/// The repair is the canonical [`repair_checkout`]: a detached HEAD, or an
+/// attached one over the stale index an interrupted repair leaves, is brought to
+/// the merged tip and attached. A checkout deliberately on a *different* branch
+/// is never detached by the export, so it is left untouched. `pull` for a remote
+/// landing adds a `git pull origin <default>` to also absorb an external advance;
+/// it never gates the repair, which must restore the invariant regardless of the
+/// pull preference, and it is skipped when the repair declined to protect edits.
 ///
 /// This path deliberately does not stash. Merges that advance the default branch
 /// pass through a pre-merge dirty-checkout gate, so any remaining tracked dirt is
@@ -408,78 +444,29 @@ pub(crate) fn reconcile_main_checkout_after_merge(
     pull: bool,
 ) -> Result<(), String> {
     let repo = Path::new(repo_path);
-
-    let current_branch = git.current_branch(repo)?;
-    let detached = current_branch.is_empty();
-
-    // A checkout deliberately on a non-default branch is never detached by the
-    // export, so there is nothing to repair and a pull would fight the user's
-    // branch choice.
-    if !detached && current_branch != default_branch {
-        log::info!(
-            "Main repo on '{}', not default '{}'; leaving checkout untouched",
-            current_branch,
-            default_branch
-        );
-        return Ok(());
+    match repair_checkout(git, repo, default_branch, crate::jj::CHECKOUT_REPAIR_POLICY)? {
+        RepairOutcome::OnOtherBranch => {
+            // A pull would fight the user's branch choice.
+            log::info!("Main repo not on default '{default_branch}'; leaving checkout untouched");
+            return Ok(());
+        }
+        RepairOutcome::DeclinedDirty => {
+            // The repair already warned with the manual commands. Do not claim a
+            // reconcile that did not happen, and do not pull into the edits.
+            log::warn!(
+                "Left main repo at {repo_path} as it was to preserve uncommitted changes; see the warning above"
+            );
+            return Ok(());
+        }
+        RepairOutcome::Repaired => {
+            log::info!("Reconciled main repo at {repo_path} onto {default_branch}")
+        }
+        RepairOutcome::Current => {}
     }
-
-    // Already attached to the default branch and no pull requested: nothing to do.
-    if !detached && !pull {
-        return Ok(());
-    }
-
-    let reconciled = reconcile_checkout_inner(git, repo, default_branch, detached, pull)?;
-    if reconciled {
-        log::info!(
-            "Reconciled main repo at {} onto {}",
-            repo_path,
-            default_branch
-        );
-    } else {
-        // The dirty guard declined the repair (it already warned with the manual
-        // re-attach commands); the checkout is intentionally left detached, so do
-        // not claim a reconcile that did not happen, and do not pull into it.
-        log::warn!(
-            "Left main repo at {} detached to preserve uncommitted changes; see the re-attach warning above",
-            repo_path
-        );
-    }
-    Ok(())
-}
-
-/// The HEAD-mutating core. Re-attaches a detached HEAD to the default branch
-/// (delegating to the canonical [`reattach_checkout_head`] repair) and then
-/// optionally pulls, returning whether the checkout ended ATTACHED. The re-attach
-/// runs before the pull so the invariant is restored even if the pull (network)
-/// fails; and the pull is skipped entirely when the dirty guard DECLINED the
-/// repair, so it never merges into a still-detached, dirty checkout.
-fn reconcile_checkout_inner(
-    git: &dyn GitClient,
-    repo: &Path,
-    default_branch: &str,
-    detached: bool,
-    pull: bool,
-) -> Result<bool, String> {
-    // `attached` = the checkout ends attached to the default branch. A detached
-    // checkout whose dirty guard declined the repair stays detached, and we must
-    // NOT pull into it: pulling into a detached, dirty checkout fights the edits
-    // the guard deliberately preserved (and can fast-forward or fail against a
-    // detached HEAD). Only pull once the checkout is genuinely on the branch.
-    let attached = if detached {
-        matches!(
-            reattach_checkout_head(git, repo, default_branch, crate::jj::CHECKOUT_REPAIR_POLICY)?,
-            ReattachOutcome::Reattached
-        )
-    } else {
-        true
-    };
-
-    if pull && attached {
+    if pull {
         git.pull(repo, "origin", default_branch)?;
     }
-
-    Ok(attached)
+    Ok(())
 }
 
 fn run_git(
@@ -934,35 +921,48 @@ mod tests {
 
     // ── reconcile_main_checkout_after_merge ─────────────────────
 
+    use crate::services::testing::MockGitClient;
     use crate::services::GitOutput;
 
-    fn ok_output() -> GitOutput {
+    fn git_output(success: bool, stdout: &str, stderr: &str) -> GitOutput {
         GitOutput {
-            success: true,
-            stdout: String::new(),
-            stderr: String::new(),
+            success,
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
         }
     }
 
-    /// Expect exactly one `git` invocation whose first arg equals `verb`.
-    fn expect_git_verb(git: &mut crate::services::testing::MockGitClient, verb: &'static str) {
+    /// HEAD attached to `branch`, or detached when `None`.
+    fn expect_head(git: &mut MockGitClient, branch: Option<&'static str>) {
         git.expect_run()
-            .withf(move |_, args| args.first().map(String::as_str) == Some(verb))
-            .times(1)
-            .returning(|_, _| Ok(ok_output()));
+            .withf(|_, args| *args == ["symbolic-ref", "--quiet", "HEAD"])
+            .returning(move |_, _| {
+                Ok(match branch {
+                    Some(branch) => git_output(true, &format!("refs/heads/{branch}"), ""),
+                    None => git_output(false, "", ""),
+                })
+            });
     }
+
+    /// Expect `args` exactly `times` times, succeeding.
+    fn expect_git(git: &mut MockGitClient, args: &'static [&'static str], times: usize) {
+        git.expect_run()
+            .withf(move |_, actual| actual.as_slice() == args)
+            .times(times)
+            .returning(|_, _| Ok(git_output(true, "", "")));
+    }
+
+    const RESET: &[&str] = &["reset", "--hard", "refs/heads/main"];
+    const ATTACH: &[&str] = &["symbolic-ref", "HEAD", "refs/heads/main"];
 
     #[test]
     fn reconcile_skips_if_on_non_default_branch() {
-        use crate::services::testing::MockGitClient;
-
         // A checkout deliberately on a feature branch is never detached by the
         // export, so nothing is touched even when a pull was requested.
         let mut git = MockGitClient::new();
-        git.expect_current_branch()
-            .returning(|_| Ok("feature-branch".to_string()));
+        expect_head(&mut git, Some("feature-branch"));
+        git.expect_status().never();
         git.expect_pull().never();
-        git.expect_run().never();
 
         let result = reconcile_main_checkout_after_merge(&git, "/repo", "main", true);
         assert!(result.is_ok());
@@ -970,15 +970,12 @@ mod tests {
 
     #[test]
     fn reconcile_attached_pulls_clean_tree() {
-        use crate::services::testing::MockGitClient;
-
         let mut git = MockGitClient::new();
-        git.expect_current_branch()
-            .returning(|_| Ok("main".to_string()));
-        git.expect_status().never();
-        git.expect_pull().returning(|_, _, _| Ok(()));
-        // Not detached: no HEAD re-attach.
-        git.expect_run().never();
+        expect_head(&mut git, Some("main"));
+        git.expect_status().returning(|_| Ok(String::new()));
+        git.expect_pull().times(1).returning(|_, _, _| Ok(()));
+        // Attached and clean: nothing to reset.
+        expect_git(&mut git, RESET, 0);
 
         let result = reconcile_main_checkout_after_merge(&git, "/repo", "main", true);
         assert!(result.is_ok());
@@ -986,18 +983,14 @@ mod tests {
 
     #[test]
     fn reconcile_reattaches_detached_head_local_merge() {
-        use crate::services::testing::MockGitClient;
-
-        // The core regression: after the fold's `jj git export`, HEAD is detached
-        // (`current_branch` empty). A LOCAL merge passes `pull = false`. The
-        // checkout must be re-attached to the default branch and fast-forwarded,
-        // with NO network pull. Before the fix this path was never reached.
+        // After the fold's `jj git export`, HEAD is detached. A LOCAL merge
+        // passes `pull = false`: the tree is brought to the tip, then HEAD is
+        // attached, with NO network pull.
         let mut git = MockGitClient::new();
-        git.expect_current_branch().returning(|_| Ok(String::new()));
-        // The canonical repair probes the tree; a clean tree proceeds to reset.
+        expect_head(&mut git, None);
         git.expect_status().returning(|_| Ok(String::new()));
-        expect_git_verb(&mut git, "symbolic-ref");
-        expect_git_verb(&mut git, "reset");
+        expect_git(&mut git, RESET, 1);
+        expect_git(&mut git, ATTACH, 1);
         git.expect_pull().never();
 
         let result = reconcile_main_checkout_after_merge(&git, "/repo", "main", false);
@@ -1006,15 +999,13 @@ mod tests {
 
     #[test]
     fn reconcile_reattaches_detached_head_then_pulls_remote_merge() {
-        use crate::services::testing::MockGitClient;
-
         // A remote landing re-attaches AND pulls because no local fold advanced
         // the checkout.
         let mut git = MockGitClient::new();
-        git.expect_current_branch().returning(|_| Ok(String::new()));
+        expect_head(&mut git, None);
         git.expect_status().returning(|_| Ok(String::new()));
-        expect_git_verb(&mut git, "symbolic-ref");
-        expect_git_verb(&mut git, "reset");
+        expect_git(&mut git, RESET, 1);
+        expect_git(&mut git, ATTACH, 1);
         git.expect_pull().times(1).returning(|_, _, _| Ok(()));
 
         let result = reconcile_main_checkout_after_merge(&git, "/repo", "main", true);
@@ -1023,17 +1014,15 @@ mod tests {
 
     #[test]
     fn reconcile_detached_dirty_reset_does_not_stash() {
-        use crate::services::testing::MockGitClient;
-
         // The dirty-checkout gate runs before default-branch merges, so only the
         // allowlisted lockfile churn can remain. The canonical repair treats it as
         // clean and resets away, without touching the stash stack.
         let mut git = MockGitClient::new();
-        git.expect_current_branch().returning(|_| Ok(String::new()));
+        expect_head(&mut git, None);
         git.expect_status()
             .returning(|_| Ok(" M src-tauri/Cargo.lock\n".to_string()));
-        expect_git_verb(&mut git, "symbolic-ref");
-        expect_git_verb(&mut git, "reset");
+        expect_git(&mut git, RESET, 1);
+        expect_git(&mut git, ATTACH, 1);
         git.expect_pull().never();
 
         let result = reconcile_main_checkout_after_merge(&git, "/repo", "main", false);
@@ -1041,48 +1030,165 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_fails_loud_when_reattach_command_fails() {
-        use crate::services::testing::MockGitClient;
-
-        // A failing `git symbolic-ref` (non-zero exit) must surface as an error,
-        // not be silently swallowed.
+    fn reconcile_fails_loud_when_the_tree_update_fails() {
+        // A failing `git reset` (non-zero exit, not lock contention) must surface
+        // as an error, and HEAD must not be attached over the stale tree.
         let mut git = MockGitClient::new();
-        git.expect_current_branch().returning(|_| Ok(String::new()));
+        expect_head(&mut git, None);
         git.expect_status().returning(|_| Ok(String::new()));
         git.expect_run()
-            .withf(|_, args| args.first().map(String::as_str) == Some("symbolic-ref"))
-            .returning(|_, _| {
-                Ok(GitOutput {
-                    success: false,
-                    stdout: String::new(),
-                    stderr: "fatal: boom".to_string(),
-                })
-            });
+            .withf(|_, args| args.as_slice() == RESET)
+            .times(1)
+            .returning(|_, _| Ok(git_output(false, "", "fatal: boom")));
+        expect_git(&mut git, ATTACH, 0);
 
         let result = reconcile_main_checkout_after_merge(&git, "/repo", "main", false);
         assert!(result.is_err());
     }
 
-    // ── reattach_checkout_head clean-tree guard ─────────────────
-
     #[test]
     fn reconcile_detached_dirty_with_pull_skips_pull_and_leaves_detached() {
-        use crate::services::testing::MockGitClient;
-
         // Reachable when the checkout is dirtied AFTER the pre-merge clean gate but
-        // BEFORE the reconcile (the merge path includes store + network work in
-        // that window). The export wrapper leaves HEAD detached to preserve the
-        // edits; the dirty guard then declines the re-attach here too, so the
-        // reconcile must NOT pull into the still-detached, dirty checkout even
-        // though `pull = true`.
+        // BEFORE the reconcile. The repair declines, so the reconcile must NOT
+        // pull into the still-detached, dirty checkout even though `pull = true`.
         let mut git = MockGitClient::new();
-        git.expect_current_branch().returning(|_| Ok(String::new()));
+        expect_head(&mut git, None);
         git.expect_status()
             .returning(|_| Ok(" M src/main.rs\n".to_string()));
-        git.expect_run().never(); // no symbolic-ref / reset
-        git.expect_pull().never(); // and crucially, no pull into a detached dirty checkout
+        expect_git(&mut git, RESET, 0);
+        expect_git(&mut git, ATTACH, 0);
+        git.expect_pull().never();
 
         let result = reconcile_main_checkout_after_merge(&git, "/repo", "main", true);
         assert!(result.is_ok());
+    }
+
+    // ── the merge gate over a stale index ───────────────────────────
+
+    /// A real checkout in the state the 12-10 repair failures left: a jj export
+    /// moved `main` from `before` to `tip` (as the reflog records), and HEAD is
+    /// attached at `tip` while the index and files are still `before`'s.
+    struct StaleCheckout {
+        temp: tempfile::TempDir,
+        tip: String,
+    }
+
+    impl StaleCheckout {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let checkout = Self {
+                temp,
+                tip: String::new(),
+            };
+            checkout.git(&["init", "-q", "-b", "main"]);
+            checkout.git(&["config", "core.logAllRefUpdates", "true"]);
+            checkout.write("kept.txt", "kept\n");
+            checkout.write("landed.txt", "before\n");
+            checkout.git(&["add", "-A"]);
+            checkout.git(&["commit", "-q", "-m", "before"]);
+            let before = checkout.git(&["rev-parse", "HEAD"]);
+            checkout.git(&["checkout", "-q", "--detach"]);
+            checkout.write("landed.txt", "after\n");
+            checkout.git(&["commit", "-q", "-am", "landing"]);
+            let tip = checkout.git(&["rev-parse", "HEAD"]);
+            checkout.git(&["checkout", "-q", &before]);
+            checkout.git(&[
+                "update-ref",
+                "-m",
+                cairn_vcs::checkout::JJ_EXPORT_REFLOG_MESSAGE,
+                "refs/heads/main",
+                &tip,
+                &before,
+            ]);
+            checkout.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+            Self { tip, ..checkout }
+        }
+
+        fn path(&self) -> &str {
+            self.temp.path().to_str().unwrap()
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.email=a@b", "-c", "user.name=a"])
+                .args(args)
+                .current_dir(self.temp.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        }
+
+        fn write(&self, path: &str, content: &str) {
+            std::fs::write(self.temp.path().join(path), content).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_merge_gate_heals_a_stale_index_and_lets_the_merge_proceed() {
+        let checkout = StaleCheckout::new();
+        assert_ne!(checkout.git(&["status", "--porcelain"]), "");
+        assert_eq!(
+            main_checkout_merge_gate(
+                &crate::services::RealGitClient,
+                checkout.path(),
+                "main",
+                &[]
+            ),
+            Ok(())
+        );
+        assert_eq!(checkout.git(&["status", "--porcelain"]), "");
+        assert_eq!(checkout.git(&["rev-parse", "HEAD"]), checkout.tip);
+        assert_eq!(checkout.git(&["symbolic-ref", "--short", "HEAD"]), "main");
+    }
+
+    #[test]
+    fn the_merge_gate_says_cairn_is_updating_a_stale_index_it_could_not_reset_yet() {
+        let checkout = StaleCheckout::new();
+        // Another process holds the index lock for the whole (empty) patience.
+        let lock = checkout.temp.path().join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        let refusal = main_checkout_merge_gate(
+            &crate::services::RealGitClient,
+            checkout.path(),
+            "main",
+            &[],
+        )
+        .unwrap_err();
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(
+            refusal,
+            "Refusing to merge: your checkout's files are behind main after a Cairn landing; \
+             Cairn is updating them. Merge again in a moment."
+        );
+    }
+
+    #[test]
+    fn the_merge_gate_names_a_stale_index_under_user_edits_and_leaves_it() {
+        let checkout = StaleCheckout::new();
+        checkout.write("kept.txt", "the user's edit\n");
+        let status = checkout.git(&["status", "--porcelain"]);
+        let refusal = main_checkout_merge_gate(
+            &crate::services::RealGitClient,
+            checkout.path(),
+            "main",
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            refusal.contains("your checkout's files are behind main after a Cairn landing"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("edited kept.txt"), "{refusal}");
+        assert!(
+            refusal.contains("Do not commit the staged changes"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("uncommitted changes"), "{refusal}");
+        assert_eq!(checkout.git(&["status", "--porcelain"]), status);
     }
 }

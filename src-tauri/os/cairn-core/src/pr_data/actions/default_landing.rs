@@ -1254,6 +1254,7 @@ pub(crate) async fn land_request_commit(
     if let Err(error) = crate::pr_data::helpers::assert_main_checkout_clean_for_default_merge(
         &*orch.services.git,
         &repo_path,
+        &default_branch,
     ) {
         terminal("failed", error.clone()).await;
         return Err(failed(error));
