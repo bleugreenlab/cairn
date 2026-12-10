@@ -14,7 +14,6 @@ use super::{
     NotificationKind, OperatorNotification, PermissionActionRequest, ProjectRef, RECENT_WINDOW_SECS,
 };
 use crate::storage::{DbError, LocalDb, RowExt};
-use cairn_db::stored_status::notifications::REPORTS_TO_OPERATOR_SQL;
 use cairn_db::turso::{params, Row};
 use std::collections::{HashMap, HashSet};
 
@@ -104,7 +103,7 @@ async fn questions(
            JOIN jobs j ON j.id = COALESCE(p.job_id, r.job_id)
            LEFT JOIN turns pt ON pt.id = p.turn_id
            {PLACE_JOINS}
-          WHERE j.project_id = ?1 AND {REPORTS_TO_OPERATOR_SQL}",
+          WHERE j.project_id = ?1",
         pending_question = cairn_db::pending_question_sql!()
     );
     let rows = open_and_recent(
@@ -128,7 +127,13 @@ async fn questions(
         },
     )
     .await?;
-    Ok(rows
+    let mut shown = Vec::with_capacity(rows.len());
+    for row in rows {
+        if operators(db, "question", &row.0, row.7.job_id.as_deref()).await? {
+            shown.push(row);
+        }
+    }
+    Ok(shown
         .into_iter()
         .filter_map(
             |(id, run_id, questions, created_at, closed_at, current, (segment, context), place)| {
@@ -391,9 +396,16 @@ async fn agent_failures(
         .map_err(db_error)?,
     );
     let mut seen = HashSet::new();
-    Ok(rows
+    let mut shown = Vec::with_capacity(rows.len());
+    for row in rows {
+        if seen.insert(row.0.clone())
+            && operators(db, "agent_failed", &row.0, row.4.job_id.as_deref()).await?
+        {
+            shown.push(row);
+        }
+    }
+    Ok(shown
         .into_iter()
-        .filter(|(turn_id, ..)| seen.insert(turn_id.clone()))
         .map(|(turn_id, ending, ended_at, next_turn_at, place)| {
             let resolved_at = next_turn_at.or(place.issue_resolved_at());
             super::derive::failure_entry(
@@ -408,6 +420,41 @@ async fn agent_failures(
             )
         })
         .collect())
+}
+
+/// Whether the operator is shown the `kind` entry from `source_id` on
+/// `job_id`: its job reports to the operator, or the wake owed to a child
+/// thread's parent instead fell back to him (tenet 1510).
+async fn operators(
+    db: &LocalDb,
+    kind: &'static str,
+    source_id: &str,
+    job_id: Option<&str>,
+) -> Result<bool, String> {
+    let Some(job_id) = job_id else {
+        return Ok(true);
+    };
+    let (source, job) = (source_id.to_string(), job_id.to_string());
+    db.read(move |conn| {
+        let (source, job) = (source.clone(), job.clone());
+        Box::pin(async move {
+            if cairn_db::lineage::reporting_line_conn(conn, &job).await?
+                == cairn_db::lineage::ReportingLine::Operator
+            {
+                return Ok(true);
+            }
+            let mut rows = conn
+                .query(
+                    "SELECT 1 FROM parent_wakes
+                      WHERE kind = ?1 AND source_id = ?2 AND state = 'fell_back'",
+                    params![kind, source.as_str()],
+                )
+                .await?;
+            Ok(rows.next().await?.is_some())
+        })
+    })
+    .await
+    .map_err(db_error)
 }
 
 async fn awaiting_review(

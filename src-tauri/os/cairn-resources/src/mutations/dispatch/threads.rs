@@ -381,8 +381,10 @@ thread_local! {
 ///
 /// This chooses between two recipients, so it never falls to the more
 /// privileged one on an error: `Ok(None)` only when the run is proven not to
-/// belong to a child thread (no run, no owning thread, or a top-level one), and
-/// any failed read is an `Err` that refuses the write with nothing sent.
+/// report to a parent (no run, or a job whose reporting line, read by the one
+/// walk `cairn_db::lineage::reporting_line_conn` that also routes questions
+/// and failures, is the operator's), and any failed read is an `Err` that
+/// refuses the write with nothing sent.
 pub(super) async fn child_reporting_line(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -399,23 +401,22 @@ pub(super) async fn child_reporting_line(
         cairn_core::internal::mcp::handlers::run_context::lookup_run_routed(&orch.db, request)
             .await
             .map_err(unread)?;
-    let Some(thread_id) = owning_thread_id(&db, &context.job_id)
-        .await
-        .map_err(unread)?
-    else {
-        return Ok(None);
-    };
     #[cfg(test)]
     if REPORTING_LINE_READ_FAILS.with(std::cell::Cell::get) {
         return Err(unread("injected read failure".to_string()));
     }
-    let Some(parent_id) = db
-        .query_opt_text(
-            "SELECT parent_thread_id FROM threads WHERE id = ?1 AND parent_thread_id IS NOT NULL",
-            (thread_id.clone(),),
-        )
+    let job_id = context.job_id.clone();
+    let line = db
+        .read(move |conn| {
+            let job_id = job_id.clone();
+            Box::pin(async move { cairn_db::lineage::reporting_line_conn(conn, &job_id).await })
+        })
         .await
-        .map_err(|error| unread(error.to_string()))?
+        .map_err(|error| unread(error.to_string()))?;
+    let cairn_db::lineage::ReportingLine::Parent {
+        child_thread_id: thread_id,
+        parent_thread_id: parent_id,
+    } = line
     else {
         return Ok(None);
     };
@@ -1638,14 +1639,33 @@ async fn create_child_thread(
     project: &str,
     home: &cairn_uri::ThreadHome,
 ) -> ResourceMutationResult<String> {
-    let payload = append_payload(index, item)?;
-    let Some(keys) = payload.as_object() else {
+    let mut payload = append_payload(index, item)?.clone();
+    let Some(keys) = payload.as_object_mut() else {
         return Err(build_failure(
             index,
             item,
             "the payload is an object: {name, jurisdiction, definition?, model?}",
         ));
     };
+    // A thread's charter is its jurisdiction (tenet 1464): the one meaning
+    // `charter` can have here.
+    let mut adjustments = Vec::new();
+    if let Some(charter) = keys.remove("charter") {
+        if keys.contains_key("jurisdiction") {
+            return Err(build_failure(
+                index,
+                item,
+                "the payload has both charter and jurisdiction, which are the same field; send the child's charter once, as jurisdiction",
+            ));
+        }
+        keys.insert("jurisdiction".to_string(), charter);
+        adjustments.push(cairn_common::adjustment::Adjustment::new(
+            "payload",
+            "charter",
+            "jurisdiction",
+            "a thread's charter is its jurisdiction key",
+        ));
+    }
     if let Some(key) = keys.keys().find(|key| {
         !matches!(
             key.as_str(),
@@ -1658,6 +1678,7 @@ async fn create_child_thread(
             format!("a child thread takes name, jurisdiction, definition and model, not {key}"),
         ));
     }
+    let payload = &payload;
     let name = payload_non_empty_str(payload, "name", &[])
         .ok_or_else(|| build_failure(index, item, "payload.name is required"))?;
     cairn_uri::thread_name::validate_child_thread_name(name)
@@ -1713,7 +1734,10 @@ async fn create_child_thread(
     let child_home = cairn_uri::ThreadHome::nested(parent.name.clone(), name);
     let child_uri = cairn_uri::build_thread_uri(project, &child_home);
     if dry_run {
-        return Ok(format!("Would create child thread {child_uri}"));
+        return Ok(cairn_common::adjustment::with_summary(
+            format!("Would create child thread {child_uri}"),
+            &adjustments,
+        ));
     }
     let thread = cairn_core::threads::crud::create_with_admission(
         orch,
@@ -1734,7 +1758,10 @@ async fn create_child_thread(
         "db-change",
         cairn_core::internal::notify::thread_db_change(&thread, "insert"),
     );
-    Ok(format!(
-        "Created child thread {child_uri}. It reports to {parent_uri}: its headlines and questions come here, not to the operator. Steer it by appending {{content}} to {child_uri}; close it by patching it with {{status:\"closed\"}}."
+    Ok(cairn_common::adjustment::with_summary(
+        format!(
+            "Created child thread {child_uri}. It reports to {parent_uri}: its headlines, questions and failed turns come here, not to the operator. Steer it by appending {{content}} to {child_uri}; close it by patching it with {{status:\"closed\"}}."
+        ),
+        &adjustments,
     ))
 }

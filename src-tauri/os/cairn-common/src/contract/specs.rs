@@ -31,7 +31,7 @@ pub(crate) const OPERATOR_CONTENT: KeySpec = KeySpec::new(
 pub(crate) const OPERATOR_VIA: KeySpec = KeySpec::new(
     "via",
     KeyType::Str,
-    "cairn://channels/app | cairn://channels/imessage | cairn://channels/telegram; a channel cairn://operator lists with a purpose line",
+    "cairn://channels/app | cairn://channels/imessage | cairn://channels/telegram; a channel cairn://operator lists with a purpose line. Required, except from a child thread, whose claim goes to its parent and uses no channel",
 );
 pub(crate) const OPERATOR_DEFAULT: KeySpec = KeySpec::new(
     "default",

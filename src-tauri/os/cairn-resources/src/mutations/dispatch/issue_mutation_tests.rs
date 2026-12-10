@@ -1950,7 +1950,9 @@ async fn only_the_parent_thread_creates_its_child_threads() {
 
 /// A child thread's claim to the operator and its tenet proposal are carried to
 /// its parent as messages from the child (tenet 1510): nothing reaches the
-/// operator's channels, `via` is not consulted, and no tenet is proposed.
+/// operator's channels, `via` is neither needed nor used, and no tenet is
+/// proposed. The child is created with `charter`, the one thing that key can
+/// mean being its jurisdiction.
 #[tokio::test]
 async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
     let orch = seeded_orch().await;
@@ -1964,27 +1966,39 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
         .unwrap();
     let (parent_id, _session, parent_run) =
         seed_thread_session_run(&orch, &project_id, "execution").await;
-    apply_as_run(
+    let created = apply_as_run(
         &orch,
         &change_item(
             "cairn://p/cairn/execution/threads",
             ChangeMode::Append,
-            Some(serde_json::json!({"name": "latency", "jurisdiction": "Latency metrics"})),
+            Some(serde_json::json!({"name": "latency", "charter": "Latency metrics"})),
         ),
         &parent_run,
     )
     .await
     .unwrap();
-    let child_id = orch
+    assert!(
+        created.starts_with("Created child thread cairn://p/cairn/execution/latency.")
+            && created.matches("Adjusted:").count() == 1
+            && created.contains("Adjusted: `payload` charter → jurisdiction"),
+        "{created}"
+    );
+    let (child_id, jurisdiction) = orch
         .db
         .local
-        .query_opt_text(
-            "SELECT id FROM threads WHERE parent_thread_id = ?1",
+        .query_one(
+            "SELECT id, jurisdiction FROM threads WHERE parent_thread_id = ?1",
             (parent_id.clone(),),
+            |row| {
+                Ok((
+                    cairn_core::internal::storage::RowExt::text(row, 0)?,
+                    cairn_core::internal::storage::RowExt::opt_text(row, 1)?,
+                ))
+            },
         )
         .await
-        .unwrap()
         .unwrap();
+    assert_eq!(jurisdiction.as_deref(), Some("Latency metrics"));
     let child_session = cairn_core::threads::ensure_thread_session(&orch.db.local, &child_id)
         .await
         .unwrap();
@@ -2138,17 +2152,19 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
             && claimed.contains(
                 "went to your parent cairn://p/cairn/execution as cairn://p/cairn/messages/"
             )
-            && claimed.contains("`via` was replaced"),
+            && claimed.matches("Adjusted:").count() == 1
+            && claimed.contains("Adjusted: `payload.via` cairn://channels/imessage → not used"),
         "{claimed}"
     );
+    // Without `via`, which a child need not send, the claim is delivered and
+    // nothing is adjusted.
     let from_task = apply_as_run(
         &orch,
         &change_item(
             "cairn://operator",
             ChangeMode::Append,
             Some(serde_json::json!({
-                "content": "The probe found a second slow route",
-                "via": "cairn://channels/app"
+                "content": "The probe found a second slow route"
             })),
         ),
         "run-latency-task",
@@ -2156,8 +2172,15 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
     .await
     .unwrap();
     assert!(
-        from_task.starts_with("The operator was not told."),
+        from_task.starts_with("The operator was not told.") && !from_task.contains("Adjusted:"),
         "a child's task reports to the parent too: {from_task}"
+    );
+    assert!(
+        to_parent()
+            .await
+            .iter()
+            .any(|message| message.contains("The probe found a second slow route")),
+        "delivered without via"
     );
     assert_eq!(
         count(&orch, "SELECT COUNT(*) FROM operator_messages").await,

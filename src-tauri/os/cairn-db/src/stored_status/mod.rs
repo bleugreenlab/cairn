@@ -19,6 +19,7 @@
 
 pub mod jobs;
 pub mod notifications;
+pub mod parent_wakes;
 pub mod threads;
 
 use std::sync::{Arc, PoisonError, RwLock};

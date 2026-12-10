@@ -412,7 +412,7 @@ async fn send(
     let via_uri = payload
         .get("via")
         .and_then(serde_json::Value::as_str)
-        .ok_or("payload.via is required: the channel's URI, as cairn://operator lists it")?;
+        .ok_or("payload.via is required: the channel's URI, as cairn://operator lists it (only a child thread, whose claim goes to its parent, sends none)")?;
     let via = admit_via(orch, via_uri).await?;
     let header = agent_message::context_header(&agent.home);
     let body = operator_message::render(content, default);
@@ -516,7 +516,9 @@ async fn send(
 /// operator: one message to the parent with the content, the default and the
 /// headline it links, from the child's own run. It comes before channel
 /// admission, so a child needs no phone channel to reach its parent, and it
-/// mints no operator message and no phone delivery; `via` is not consulted.
+/// mints no operator message and no phone delivery. `via` is not consulted, so
+/// a child need not send it (the contract leaves it optional and the operator
+/// path below requires it); one it does send is reported as not used.
 #[allow(clippy::too_many_arguments)]
 async fn claim_to_parent(
     orch: &Orchestrator,
@@ -567,9 +569,18 @@ async fn claim_to_parent(
         message.push_str(&format!("\n\nHeadline: {}", link.uri));
     }
     let uri = line.send_to_parent(orch, request, &message).await?;
+    let mut adjusted = adjusted;
+    if let Some(via) = payload.get("via").filter(|via| !via.is_null()) {
+        adjusted.push(cairn_common::adjustment::Adjustment::new(
+            "payload.via",
+            via.as_str().map_or_else(|| via.to_string(), str::to_string),
+            "not used",
+            "a child thread's claim goes to its parent as a message, which no channel carries; a child need not send via",
+        ));
+    }
     Ok(cairn_common::adjustment::with_summary(
         format!(
-            "The operator was not told. A child thread reports to its parent (tenet 1510), so this claim went to your parent {} as {uri} instead, and your parent decides whether to raise it with the operator. `via` was replaced by that delivery; no operator message or phone delivery was made{}.",
+            "The operator was not told. A child thread reports to its parent (tenet 1510), so this claim went to your parent {} as {uri} instead, and your parent decides whether to raise it with the operator. No operator message or phone delivery was made{}.",
             line.parent,
             link.map(|link| format!(", and it links {}", link.uri))
                 .unwrap_or_default()

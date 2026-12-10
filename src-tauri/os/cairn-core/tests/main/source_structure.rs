@@ -1535,6 +1535,23 @@ fn only_the_stored_status_setters_write_operator_notifications_and_job_input_cou
     );
 }
 
+/// A wake owed to a child thread's parent is written only by its setters: the
+/// notification setter that routes a cause to the parent owes it, and the
+/// delivery pass records what became of it. A second writer could owe a cause
+/// twice or drop one owed.
+#[test]
+fn only_the_stored_status_setters_write_parent_wakes() {
+    assert_only_in(
+        &[
+            "INTO parent_wakes",
+            "UPDATE parent_wakes",
+            "DELETE FROM parent_wakes",
+        ],
+        &["stored_status/parent_wakes.rs"],
+        "parent_wakes is written only by cairn_db::stored_status::parent_wakes",
+    );
+}
+
 /// The inputs a notification entry stands on, by the statement that writes
 /// them.
 const NOTIFICATION_INPUT_WRITES: &[&str] = &[

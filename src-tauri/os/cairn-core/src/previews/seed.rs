@@ -298,6 +298,7 @@ const OPERATIONAL: &[&str] = &[
     "node_scratches",
     "operator_notification_dismissals",
     "page_calls",
+    "parent_wakes",
     "pending_injections",
     "pipe_floor_engagements",
     "pipe_floor_releases",

@@ -299,6 +299,10 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
         "this install's notification-center projection of open causes, displayed by joins at read; a destination's operator gets their own",
     ),
     (
+        "parent_wakes",
+        "this install's outbox of wakes owed to a child thread's parent, delivered or fallen back here; a destination owes its own",
+    ),
+    (
         "pipe_floor_releases",
         "this host's fresh-pipe floor experiment; its parent engagement describes install hardware and is not exported",
     ),

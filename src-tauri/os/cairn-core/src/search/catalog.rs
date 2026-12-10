@@ -222,7 +222,11 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
     never(
         "Notifications",
         Reason::Derived,
-        &["operator_notifications", "operator_notification_dismissals"],
+        &[
+            "operator_notifications",
+            "operator_notification_dismissals",
+            "parent_wakes",
+        ],
     ),
     never(
         "Fact log and route firings",

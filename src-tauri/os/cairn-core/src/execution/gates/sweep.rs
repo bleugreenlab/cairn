@@ -172,6 +172,7 @@ pub(crate) async fn sweep_with(
     // An owed recovery's deadline rides this timer. First, so a part of the
     // pass that fails below cannot keep a lapsed failure from opening.
     crate::notifications::open_lapsed_recoveries(orch, now).await;
+    crate::notifications::parent_wakes::deliver_due(orch, now).await;
     crate::orchestrator::wakes::recover_held_work(orch, now).await?;
     let mut report = SweepReport::default();
     let mut held = Vec::new();
@@ -1182,12 +1183,14 @@ pub async fn next_gate_due_after(orch: &Orchestrator, now: i64) -> Option<i64> {
         }
     }
     // A `clock` deferral on a pending approval, a headline's expiry, and an
-    // owed recovery's deadline are due on the same bound.
+    // owed recovery's deadline, and a wake owed to a parent thread are due on
+    // the same bound.
     [
         soonest,
         super::ask_conditions::next_condition_due_after(orch, now).await,
         crate::threads::headlines::next_expiry_after(now),
         crate::notifications::next_recovery_due_after(orch, now).await,
+        crate::notifications::parent_wakes::next_due_after(orch, now).await,
     ]
     .into_iter()
     .flatten()

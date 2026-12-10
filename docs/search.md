@@ -75,7 +75,7 @@ address given.
 | Resource notices | the resource they annotate | Later: a small kind for authored standing notices. |
 | Tenet evidence | the quoted source documents | Never: evidence quotes documents that are indexed themselves. |
 | Check bookkeeping | `cairn://p/P/check-observations/N` | Never: audit findings, caches, rosters and lanes are regenerated per observation. |
-| Notifications | the ask, question or failure each points at | Never: machine pointers. |
+| Notifications | the ask, question or failure each points at, for the operator or (a child thread's own) for its parent | Never: machine pointers. |
 | Fact log and route firings | `cairn://p/P/events/ID` | Never: one machine record per state change of things that are indexed. |
 | Wake subscriptions | `.../NODE/wakes` | Never: machine state. |
 | Todos | `.../NODE/todos` | Never: working lists written through tool calls, readable in the transcript. |

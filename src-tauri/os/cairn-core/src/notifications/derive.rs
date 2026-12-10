@@ -496,6 +496,14 @@ pub(super) fn failure_entry(
         (Some("budget_spent"), _) => "; its automatic continuations are spent".to_string(),
         (Some("dispatch_failed"), _) => "; its automatic continuation did not start".to_string(),
         (Some("liveness_unknown"), _) => "; whether its provider is alive is unknown".to_string(),
+        (Some(cairn_db::stored_status::notifications::CAUSE_PARENT_UNREACHABLE), reason) => {
+            format!(
+                "{}; its parent thread could not be told",
+                reason
+                    .map(|reason| format!(": {reason}"))
+                    .unwrap_or_default()
+            )
+        }
         (_, Some(reason)) => format!(": {reason}"),
         _ => String::new(),
     };

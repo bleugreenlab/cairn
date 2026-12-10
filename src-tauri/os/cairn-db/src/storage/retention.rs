@@ -525,6 +525,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // Deleted with their parent.
     owned("operator_deliveries", "jobs"),
     owned("artifact_reads", "jobs"),
+    owned("parent_wakes", "jobs"),
     owned("attention_pushes", "jobs"),
     owned("attention_read_cursors", "jobs"),
     owned("checkpoint_command_cache", "jobs"),

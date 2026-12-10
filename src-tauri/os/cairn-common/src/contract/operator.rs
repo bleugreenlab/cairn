@@ -13,8 +13,12 @@ pub(crate) const OPERATOR_CONTRACT: ResourceContract = ResourceContract {
     cross_actions: NO_CROSS_ACTIONS,
     mutations: &[MutationSpec {
         mode: ChangeMode::Append,
-        required: &[OPERATOR_CONTENT, OPERATOR_VIA],
-        optional: &[OPERATOR_DEFAULT, OPERATOR_HEADLINE],
+        // `via` is required of every sender but a child thread, whose claim
+        // goes to its parent and names no channel (tenet 1510). Who is
+        // sending is known only once the run is authenticated, so the send
+        // itself requires it, not this static contract.
+        required: &[OPERATOR_CONTENT],
+        optional: &[OPERATOR_VIA, OPERATOR_DEFAULT, OPERATOR_HEADLINE],
         label: "send a message to the operator",
         example: "write({changes:[{target:\"cairn://operator\",mode:\"append\",payload:{content:\"...\",via:\"cairn://channels/app\",default:\"Assuming you want X, I'll do Y on Friday\"}}]})",
     }],

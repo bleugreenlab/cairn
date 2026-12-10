@@ -118,7 +118,7 @@ pub(crate) const THREAD_CHILDREN_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadChildren,
     uri_template: "cairn://p/{project}/{thread}/threads",
     name: "Child threads",
-    description: "A top-level thread's child threads (tenet 1510), one level deep. Each is a thread in every respect (its own session, record, database, pages, services and wakes) addressed beneath its parent at cairn://p/{project}/{thread}/{child}, working inside the parent's charter and reporting to it: its headlines and questions reach the parent, not the operator. Read it for each open child's charter, open questions, open issues and live headlines. Append to create one: only the parent thread itself may, from its session or a task it spawned; any other writer, including one acting for no thread, is refused, so the operator asks the parent. A child has no child threads, so a child's own address has no `threads` collection. Close a child by patching it with {status:\"closed\"}; closing the parent closes its children, and reopening the parent leaves them closed.",
+    description: "A top-level thread's child threads (tenet 1510), one level deep. Each is a thread in every respect (its own session, record, database, pages, services and wakes) addressed beneath its parent at cairn://p/{project}/{thread}/{child}, working inside the parent's charter and reporting to it: its headlines, questions and failed turns reach the parent, not the operator. Read it for each open child's charter, open questions, open issues and live headlines. Append to create one: only the parent thread itself may, from its session or a task it spawned; any other writer, including one acting for no thread, is refused, so the operator asks the parent. A child has no child threads, so a child's own address has no `threads` collection. Close a child by patching it with {status:\"closed\"}; closing the parent closes its children, and reopening the parent leaves them closed.",
     read_projections: NO_PROJECTIONS,
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
@@ -130,8 +130,9 @@ pub(crate) const THREAD_CHILDREN_CONTRACT: ResourceContract = ResourceContract {
                 KeyType::Str,
                 "the child's name, unique among this thread's children: a thread name that is not one of a thread's sub-addresses (chat, db, wakes, tasks, ...)",
             ),
-            KeySpec::new(
+            KeySpec::with_aliases(
                 "jurisdiction",
+                &["charter"],
                 KeyType::Str,
                 "the child's charter, which works inside this thread's own",
             ),

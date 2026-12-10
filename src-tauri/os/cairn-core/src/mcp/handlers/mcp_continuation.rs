@@ -864,7 +864,7 @@ mod tests {
     async fn db() -> LocalDb {
         let db = LocalDb::open(":memory:").await.unwrap();
         db.exclusive(|conn| Box::pin(async move {
-            conn.execute_batch("CREATE TABLE agent_waits(id TEXT PRIMARY KEY,job_id TEXT,state TEXT NOT NULL,condition_json TEXT NOT NULL,deadline_ms INTEGER,created_at INTEGER DEFAULT 0,kind TEXT,due_at_ms INTEGER,next_poll_at_ms INTEGER,pending_prompt_id TEXT); CREATE TABLE prompts(id TEXT PRIMARY KEY,response TEXT,answered_at INTEGER,mcp_wait_id TEXT REFERENCES agent_waits(id),mcp_consumed_at INTEGER,withdrawn_at INTEGER); CREATE TABLE operator_notifications(kind TEXT NOT NULL,source_id TEXT NOT NULL,project_id TEXT NOT NULL,job_id TEXT,cause_open INTEGER NOT NULL,resolved_at INTEGER,on_current_turn INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(kind,source_id));").await?;
+            conn.execute_batch("CREATE TABLE agent_waits(id TEXT PRIMARY KEY,job_id TEXT,state TEXT NOT NULL,condition_json TEXT NOT NULL,deadline_ms INTEGER,created_at INTEGER DEFAULT 0,kind TEXT,due_at_ms INTEGER,next_poll_at_ms INTEGER,pending_prompt_id TEXT); CREATE TABLE prompts(id TEXT PRIMARY KEY,response TEXT,answered_at INTEGER,mcp_wait_id TEXT REFERENCES agent_waits(id),mcp_consumed_at INTEGER,withdrawn_at INTEGER); CREATE TABLE parent_wakes(kind TEXT NOT NULL,source_id TEXT NOT NULL,state TEXT NOT NULL,finished_at INTEGER); CREATE TABLE operator_notifications(kind TEXT NOT NULL,source_id TEXT NOT NULL,project_id TEXT NOT NULL,job_id TEXT,cause_open INTEGER NOT NULL,resolved_at INTEGER,on_current_turn INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(kind,source_id));").await?;
             Ok(())
         })).await.unwrap();
         db

@@ -94,6 +94,82 @@ pub async fn is_dormant_thread_session(db: &crate::storage::LocalDb, job_id: &st
 
 pub const SESSION_JOB_SHAPE: &str = "j.parent_job_id IS NULL AND j.uri_segment = 'thread'";
 
+/// Who a job's own attention (its questions, its failed turns) is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReportingLine {
+    /// The operator: an issue's job or a task beneath one, a top-level
+    /// thread's session, task or service, or a job no thread owns.
+    Operator,
+    /// A child thread's session, a task beneath it at any depth, or its
+    /// service: a child reports to its parent (tenet 1510).
+    Parent {
+        child_thread_id: String,
+        parent_thread_id: String,
+    },
+}
+
+/// The one answer to "does this job report to the operator or to a parent
+/// thread", at any task depth. It walks `parent_job_id` up from the job: the
+/// first generation that belongs to an issue makes it the issue's (an issue
+/// under a child thread is still the operator's, as its attention always was),
+/// and the first that names a thread, as its session or task
+/// (`jobs.thread_id`) or as a service's owner (`jobs.service_thread_id`), is
+/// its owning thread. Every generation is stamped with its thread at creation
+/// ([`inherited_thread_id_conn`]), so the walk normally stops at the job
+/// itself; it does not depend on that.
+///
+/// A failed read is an error, never `Operator`: this chooses between two
+/// recipients, and an error must not route a child's attention to the
+/// operator. So is a lineage longer than [`MAX_TASK_DEPTH`], a cycle. A job,
+/// ancestor or thread that does not exist is `Operator`, the answer for any
+/// job no child thread owns.
+pub async fn reporting_line_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+) -> Result<ReportingLine, DbError> {
+    let mut current = job_id.to_string();
+    for _ in 0..MAX_TASK_DEPTH {
+        let mut rows = conn
+            .query(
+                "SELECT j.parent_job_id, j.issue_id, th.id, th.parent_thread_id
+                   FROM jobs j
+                   LEFT JOIN threads th ON th.id = COALESCE(j.thread_id, j.service_thread_id)
+                  WHERE j.id = ?1",
+                params![current.as_str()],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(ReportingLine::Operator);
+        };
+        let (parent_job, issue, thread, parent_thread) = (
+            row.opt_text(0)?,
+            row.opt_text(1)?,
+            row.opt_text(2)?,
+            row.opt_text(3)?,
+        );
+        drop(rows);
+        if issue.is_some() {
+            return Ok(ReportingLine::Operator);
+        }
+        if let Some(thread) = thread {
+            return Ok(match parent_thread {
+                Some(parent) => ReportingLine::Parent {
+                    child_thread_id: thread,
+                    parent_thread_id: parent,
+                },
+                None => ReportingLine::Operator,
+            });
+        }
+        match parent_job {
+            Some(parent) => current = parent,
+            None => return Ok(ReportingLine::Operator),
+        }
+    }
+    Err(DbError::internal(format!(
+        "job {job_id}'s lineage runs past {MAX_TASK_DEPTH} generations, so its reporting line cannot be read"
+    )))
+}
+
 /// The home of a thread row, from its own `name` and, for a child thread
 /// (tenet 1510), its parent's name: a query selects both, joining
 /// `threads parent ON parent.id = t.parent_thread_id`. Every place that turns

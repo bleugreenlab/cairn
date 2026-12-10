@@ -34,4 +34,17 @@ pub(crate) const DEFAULT_BRANCH_WATCH: Reporter = Reporter {
     urgency_reason: "The incident blocks landings and risks carrying unreviewed commits into other work.",
 };
 
-pub const ALL: &[Reporter] = &[MAIN_CADENCE, JJ_BRANCH_RECOVERY, DEFAULT_BRANCH_WATCH];
+pub(crate) const CHILD_THREADS: Reporter = Reporter {
+    name: "child threads",
+    uri: "cairn://reporters/child-threads",
+    reports: "A child thread's failed turn, told to its parent instead of the operator (tenet 1510). A child's questions come from its asking run instead.",
+    urgency: DeliveryUrgency::Steer,
+    urgency_reason: "A failed child is stopped until its parent steers or closes it.",
+};
+
+pub const ALL: &[Reporter] = &[
+    MAIN_CADENCE,
+    JJ_BRANCH_RECOVERY,
+    DEFAULT_BRANCH_WATCH,
+    CHILD_THREADS,
+];
