@@ -1640,7 +1640,7 @@ pub(crate) async fn retired_node_in(
             concat!(
                 "SELECT i.status,
                     (SELECT a.plan_json FROM turn_end_check_attempts a
-                      WHERE a.job_id = j.id AND a.plan_json IS NOT NULL
+                      WHERE a.job_id = j.id AND json_extract(a.plan_json, '$.head') IS NOT NULL
                       ORDER BY a.created_at DESC, a.id DESC LIMIT 1)
                FROM jobs j JOIN issues i ON i.id = j.issue_id
               WHERE j.id = ?1 AND i.status IN (",
@@ -2982,9 +2982,9 @@ const WAKE_ROLLUP_NAMES: usize = 12;
 
 /// The body a delivered `turn-checks:` attention push carries: the verdicts
 /// themselves, so a woken agent reads WHAT failed instead of a pointer to where
-/// the answer lives. `None` when no wave has recorded a plan for this job, or
-/// its head holds nothing to report, which leaves the caller its
-/// reference-only line.
+/// the answer lives. `None` when no wave has recorded a plan for this job
+/// ([`latest_recorded_wave_plan`]), the job has no branch, or the plan's head
+/// holds nothing to report, which leaves the caller its reference-only line.
 ///
 /// It speaks about the head the newest recorded wave plan judged, with that
 /// head's verdicts read by [`plan_verdict_rows`], the same read the live and
@@ -3146,6 +3146,11 @@ async fn latest_wave_cancellations(
     }))
 }
 
+/// The newest plan a wave for `job_id` recorded. A row whose `plan_json` has
+/// no head is not a plan: a wave whose best-effort plan record failed and
+/// that then recorded a durability error holds only `durabilityErrors`
+/// there, and it must not hide the plan an earlier wave did record.
+/// [`retired_node_in`] selects its plan by the same rule.
 async fn latest_recorded_wave_plan(
     db: &LocalDb,
     job_id: &str,
@@ -3153,7 +3158,7 @@ async fn latest_recorded_wave_plan(
     let plan_json = db
         .query_opt(
             "SELECT plan_json FROM turn_end_check_attempts
-              WHERE job_id = ?1 AND plan_json IS NOT NULL
+              WHERE job_id = ?1 AND json_extract(plan_json, '$.head') IS NOT NULL
               ORDER BY created_at DESC, id DESC LIMIT 1",
             (job_id.to_string(),),
             |row| row.text(0),
@@ -5790,6 +5795,44 @@ pub(crate) mod complete_input_projection_tests {
             "{wake}"
         );
         assert!(wake.contains("\u{2713} passing: lint, typecheck"), "{wake}");
+    }
+
+    /// A newer wave whose best-effort plan record failed, and which then
+    /// recorded a durability error, leaves an attempt row whose `plan_json`
+    /// holds only `durabilityErrors`. That row is no plan, so the wake still
+    /// inlines the newest plan that has a head instead of falling back to the
+    /// pointer, and agrees with `/checks` about it.
+    #[tokio::test]
+    async fn a_newer_waves_durability_errors_without_a_plan_leave_the_wake_on_the_recorded_plan() {
+        let (mut f, _older, head) = wake_head_fixture().await;
+        record_as(&mut f, "rust-fmt", &head, false, "job-a", 50).await;
+        f.db.execute(
+            "INSERT INTO turn_end_check_attempts(id,job_id,state,created_at,updated_at)
+               VALUES('wave-2','job-a','completed',2,2)",
+            (),
+        )
+        .await
+        .unwrap();
+        crate::execution::checks_turn_end::record_review_durability_error(
+            &f.db,
+            "job-a",
+            "wave-2",
+            crate::execution::checks_turn_end::ReviewDurabilityError {
+                member: "rust-fmt".into(),
+                step: "observation".into(),
+                error: "disk full".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let wake = wake_agreeing_with_checks(&f).await;
+
+        assert!(
+            wake.starts_with("Project checks on this node: 1 of 3 failing."),
+            "{wake}"
+        );
+        assert!(wake.contains("\u{2717} rust-fmt"), "{wake}");
     }
 }
 

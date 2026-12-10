@@ -4186,7 +4186,7 @@ pub(crate) async fn turn_end_durability_errors(
     .map_err(|error| error.to_string())
 }
 
-async fn record_review_durability_error(
+pub(crate) async fn record_review_durability_error(
     db: &LocalDb,
     job_id: &str,
     attempt_id: &str,

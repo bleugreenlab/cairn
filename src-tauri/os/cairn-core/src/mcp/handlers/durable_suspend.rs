@@ -7131,11 +7131,51 @@ mod tests {
             .unwrap();
         orch.process_state.transition_to_warm("run-1");
     }
+    /// Leaves what a settled turn-end wave has recorded by the time it pushes
+    /// `turn-checks:` (`run_turn_end_checks_inner` records its plan before its
+    /// lanes run): the job's branch, the wave's plan, and a red
+    /// `ownership-check` at the plan's head. Then delivers that push.
     async fn deliver_owned_check_push(orch: &Orchestrator) {
         use crate::orchestrator::attention_push::{push, Boundary, Wake};
         let uri = "cairn://p/prj/1/1/builder/checks";
+        let check: crate::config::project_settings::CheckCommand =
+            serde_yaml::from_str("command: bun run ownership-check\nwhen: review\n").unwrap();
+        let name = "ownership-check".to_string();
+        let plan = crate::execution::checks_turn_end::WavePlan {
+            capture: None,
+            governing_revision: None,
+            head: "head".into(),
+            base: "base".into(),
+            tree_hash: "tree".into(),
+            checks: [(name.clone(), check)].into_iter().collect(),
+            applicable_names: [name.clone()].into_iter().collect(),
+            input_hashes: [(name, "input".to_string())].into_iter().collect(),
+            expected_toolchain: String::new(),
+            unsupported: Default::default(),
+        };
+        orch.db
+            .local
+            .execute(
+                "UPDATE jobs SET branch='builder-branch' WHERE id='job-1'",
+                (),
+            )
+            .await
+            .unwrap();
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO turn_end_check_attempts
+                   (id,job_id,state,created_at,updated_at,sealed_commit,plan_json)
+                 VALUES ('wave-1','job-1','completed',1,1,?1,?2)",
+                (
+                    plan.head.as_str(),
+                    serde_json::to_string(&plan).unwrap().as_str(),
+                ),
+            )
+            .await
+            .unwrap();
         orch.db.local.execute(
-            "INSERT INTO check_result_cache(project_id,tree_hash,input_hash,check_name,exit_code,passed,output_tail,duration_ms,ran_at,job_id) VALUES('p','tree','input','ownership-check',0,1,'',1,1,'job-1')", ()
+            "INSERT INTO check_result_cache(project_id,tree_hash,input_hash,check_name,exit_code,passed,output_tail,duration_ms,ran_at,job_id) VALUES('p','tree','input','ownership-check',1,0,'ownership mismatch',1,1,'job-1')", ()
         ).await.unwrap();
         let (id, _) = push(
             &orch.db.local,
