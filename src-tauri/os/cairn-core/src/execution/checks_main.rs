@@ -5291,9 +5291,19 @@ struct RowFilter<'a> {
 }
 
 /// How many rows each of [`latest_complete_row`]'s reads returns, newest
-/// finish first. A read that returns this many may have left older candidates
-/// unread.
+/// finish first: the cadence's own rows, and each chain commit's. A read that
+/// returns this many may have left older candidates unread.
 const CANDIDATE_SCAN: i64 = 64;
+
+/// How many [`latest_complete_row`] lookups read the database at once. Every
+/// main advance arms all declared lanes together, and each opens with this
+/// lookup; unbounded, two dozen of them at once pinned the database's pooled
+/// read threads for seconds. The gate covers only the lookup, never the run it
+/// decides on, so how many lanes run on the fleet at once is unaffected.
+const CANDIDATE_READ_CONCURRENCY: usize = 4;
+
+static CANDIDATE_READS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(CANDIDATE_READ_CONCURRENCY);
 
 /// [`CANDIDATE_SCAN`] for a chain read from a branch's base: every main row
 /// recorded since the base is newer than the rows that can answer it.
@@ -5327,6 +5337,9 @@ pub(crate) const PER_TEST_WHOLE_SUITE: &str = "selection = 'full' AND deferred_c
 /// behind them (cairn/6244). `Ok(None)` is a finding that no row qualifies.
 /// When a read came back full and nothing qualified, older rows went unread and
 /// nothing was found: that is an error, never `Ok(None)`.
+///
+/// At most [`CANDIDATE_READ_CONCURRENCY`] lookups run at once, across every
+/// caller.
 async fn latest_complete_row(
     db: &LocalDb,
     project_id: &str,
@@ -5335,102 +5348,18 @@ async fn latest_complete_row(
     filter: RowFilter<'_>,
     names: ExecutorNames<'_>,
 ) -> Result<Option<CadenceRow>, String> {
-    use cairn_db::sql::{placeholders, IN_LIST_CHUNK};
+    use cairn_db::sql::placeholders;
     use cairn_db::turso::Value as SqlValue;
 
+    let _gate = CANDIDATE_READS
+        .acquire()
+        .await
+        .expect("the candidate read gate is never closed");
     let adopted = filter.adopted_observations.unwrap_or_default();
-    let whole_suite = match lane.verdict {
-        LaneVerdict::PerTest => PER_TEST_WHOLE_SUITE.to_string(),
-        LaneVerdict::Exit => {
-            let authority = if adopted.is_empty() {
-                "cadence IN ('main', 'manual')".to_string()
-            } else {
-                format!(
-                    "(cadence IN ('main', 'manual') OR id IN ({}))",
-                    placeholders(adopted.len())
-                )
-            };
-            format!("COALESCE(selection, '') NOT IN ('empty', 'partial', 'filtered') AND COALESCE(deferred_count, 0) = 0 AND {authority}")
-        }
-    };
-    let mut narrowing = format!(
-        "project_id = ? AND check_name = ? AND verdict_platform = ?
-           AND complete = 1 AND failure_kind IS NULL AND {whole_suite}"
-    );
-    let mut params = vec![
-        SqlValue::Text(project_id.to_string()),
-        SqlValue::Text(lane.check.clone()),
-        SqlValue::Text(lane.platform.clone()),
-    ];
-    if lane.verdict == LaneVerdict::Exit {
-        params.extend(adopted.iter().cloned().map(SqlValue::Text));
-    }
-    for (clause, value) in [
-        (" AND id != ?", filter.excluding),
-        (" AND input_hash = ?", filter.input_hash),
-        (" AND executor_id = ?", filter.executor_id),
-        (" AND commit_sha = ?", filter.commit),
-        (
-            " AND executor_id IS NOT NULL AND executor_id != ?",
-            filter.other_than_executor,
-        ),
-    ] {
-        if let Some(value) = value {
-            narrowing.push_str(clause);
-            params.push(SqlValue::Text(value.to_string()));
-        }
-    }
-    if let Some(project) = filter.workspace_project {
-        narrowing.push_str(" AND config_source='workspace' AND config_project_id=? AND config_store_sha IS NOT NULL AND config_store_sha!='' AND defined_by_commit_sha IS NULL AND result_schema_version=?");
-        params.push(SqlValue::Text(project.to_string()));
-        params.push(SqlValue::Integer(
-            crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
-        ));
-    }
-    if filter.workspace_project.is_some() {
-        if let Some((code, sha)) = filter
-            .workspace_target
-            .filter(|_| filter.workspace_completion)
-        {
-            narrowing.push_str(" AND (reusable=1 OR (commit_sha=? AND config_store_sha=?))");
-            params.extend(
-                [code, sha]
-                    .into_iter()
-                    .map(|value| SqlValue::Text(value.to_string())),
-            );
-        } else {
-            narrowing.push_str(" AND reusable=1");
-        }
-    }
-    if let Some((code, sha)) = filter.workspace_target {
-        narrowing.push_str(
-            " AND ((commit_sha=? AND config_store_sha=?) OR EXISTS (
-            SELECT 1 FROM check_result_workspace_aliases a
-            WHERE check_result_observations.reusable=1 AND a.project_id=check_result_observations.project_id
-              AND a.source_observation_id=check_result_observations.id
-              AND a.check_name=check_result_observations.check_name
-              AND a.commit_sha=? AND a.config_store_sha=?
-              AND a.input_hash=check_result_observations.input_hash
-              AND a.environment_fingerprint=check_result_observations.environment_fingerprint
-              AND a.result_schema_version=check_result_observations.result_schema_version))",
-        );
-        params.extend(
-            [code, sha, code, sha]
-                .into_iter()
-                .map(|value| SqlValue::Text(value.to_string())),
-        );
-    }
-    let scan = if filter.chain_only {
-        BASE_CANDIDATE_SCAN
-    } else {
-        CANDIDATE_SCAN
-    };
-    let read = |predicate: String, bound: Vec<SqlValue>| {
-        let sql = format!(
-            "SELECT id, commit_sha, cadence, ran_at FROM check_result_observations
-              WHERE {narrowing} AND {predicate}
-              ORDER BY ran_at DESC LIMIT {scan}"
-        );
+    let query = CandidateRead::new(project_id, lane, &filter);
+    let scan = query.scan;
+    let read = |predicate: &str, bound: Vec<SqlValue>| {
+        let sql = query.sql(predicate);
         async move {
             db.query_all(sql, bound, |row| {
                 Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.i64(3)?))
@@ -5442,29 +5371,47 @@ async fn latest_complete_row(
     let mut found = Vec::new();
     let mut saturated = false;
     if !filter.chain_only {
-        let rows = read("cadence = 'main'".to_string(), params.clone()).await?;
+        let rows = read("cadence = 'main'", query.params.clone()).await?;
         saturated |= rows.len() as i64 >= scan;
         found.extend(rows);
     }
     if let Some(chain) = filter.main_chain {
-        let commits: Vec<&str> = chain.commits().collect();
-        for chunk in commits.chunks(IN_LIST_CHUNK - params.len()) {
-            let mut bound = params.clone();
-            bound.extend(
-                chunk
-                    .iter()
-                    .map(|commit| SqlValue::Text((*commit).to_string())),
-            );
-            let predicate = format!("commit_sha IN ({})", placeholders(chunk.len()));
-            let rows = read(predicate, bound).await?;
-            saturated |= rows.len() as i64 >= scan;
-            found.extend(rows);
-        }
+        // One seek per commit, all in one read: Turso walks the whole lane
+        // for `commit_sha IN (...)` rather than seeking each listed commit.
+        let sql = query.on_commit_sql();
+        let reads: Vec<Vec<SqlValue>> = chain
+            .commits()
+            .map(|commit| {
+                let mut bound = query.params.clone();
+                bound.push(SqlValue::Text(commit.to_string()));
+                bound
+            })
+            .collect();
+        let (rows, full) = db
+            .read(move |conn| {
+                Box::pin(async move {
+                    let (mut found, mut full) = (Vec::new(), false);
+                    for bound in reads {
+                        let mut rows = conn.query(&sql, bound).await?;
+                        let mut read = 0;
+                        while let Some(row) = rows.next().await? {
+                            found.push((row.text(0)?, row.text(1)?, row.text(2)?, row.i64(3)?));
+                            read += 1;
+                        }
+                        full |= read >= scan;
+                    }
+                    Ok((found, full))
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        saturated |= full;
+        found.extend(rows);
     }
     if filter.workspace_project.is_some() && !adopted.is_empty() && !filter.chain_only {
-        let mut bound = params.clone();
+        let mut bound = query.params.clone();
         bound.extend(adopted.iter().cloned().map(SqlValue::Text));
-        found.extend(read(format!("id IN ({})", placeholders(adopted.len())), bound).await?);
+        found.extend(read(&format!("id IN ({})", placeholders(adopted.len())), bound).await?);
     }
     let mut seen = HashSet::new();
     let mut candidates: Vec<(String, (usize, std::cmp::Reverse<i64>))> = found
@@ -5495,6 +5442,147 @@ async fn latest_complete_row(
         ));
     }
     Ok(None)
+}
+
+/// The statement [`latest_complete_row`] reads its candidates with: the lane's
+/// complete whole-suite rows that pass its filter, under one more predicate
+/// that picks the cadence's own rows, one chain commit's, or adopted ones.
+/// `idx_check_observations_main_candidates` and
+/// `idx_check_observations_commit_candidates` answer the first two by seek,
+/// newest first.
+struct CandidateRead {
+    narrowing: String,
+    params: Vec<cairn_db::turso::Value>,
+    scan: i64,
+}
+
+impl CandidateRead {
+    fn new(project_id: &str, lane: &CadenceLane, filter: &RowFilter<'_>) -> Self {
+        use cairn_db::sql::placeholders;
+        use cairn_db::turso::Value as SqlValue;
+
+        let adopted = filter.adopted_observations.unwrap_or_default();
+        let whole_suite = match lane.verdict {
+            LaneVerdict::PerTest => PER_TEST_WHOLE_SUITE.to_string(),
+            LaneVerdict::Exit => {
+                let authority = if adopted.is_empty() {
+                    "cadence IN ('main', 'manual')".to_string()
+                } else {
+                    format!(
+                        "(cadence IN ('main', 'manual') OR id IN ({}))",
+                        placeholders(adopted.len())
+                    )
+                };
+                format!("COALESCE(selection, '') NOT IN ('empty', 'partial', 'filtered') AND COALESCE(deferred_count, 0) = 0 AND {authority}")
+            }
+        };
+        // `complete = 1 AND failure_kind IS NULL` is the candidate indexes'
+        // partial predicate, spelled identically so Turso can use them.
+        let mut narrowing = format!(
+            "project_id = ? AND check_name = ? AND verdict_platform = ?
+           AND complete = 1 AND failure_kind IS NULL AND {whole_suite}"
+        );
+        let mut params = vec![
+            SqlValue::Text(project_id.to_string()),
+            SqlValue::Text(lane.check.clone()),
+            SqlValue::Text(lane.platform.clone()),
+        ];
+        if lane.verdict == LaneVerdict::Exit {
+            params.extend(adopted.iter().cloned().map(SqlValue::Text));
+        }
+        for (clause, value) in [
+            (" AND id != ?", filter.excluding),
+            (" AND input_hash = ?", filter.input_hash),
+            (" AND executor_id = ?", filter.executor_id),
+            (" AND commit_sha = ?", filter.commit),
+            (
+                " AND executor_id IS NOT NULL AND executor_id != ?",
+                filter.other_than_executor,
+            ),
+        ] {
+            if let Some(value) = value {
+                narrowing.push_str(clause);
+                params.push(SqlValue::Text(value.to_string()));
+            }
+        }
+        if let Some(project) = filter.workspace_project {
+            narrowing.push_str(" AND config_source='workspace' AND config_project_id=? AND config_store_sha IS NOT NULL AND config_store_sha!='' AND defined_by_commit_sha IS NULL AND result_schema_version=?");
+            params.push(SqlValue::Text(project.to_string()));
+            params.push(SqlValue::Integer(
+                crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
+            ));
+        }
+        if filter.workspace_project.is_some() {
+            if let Some((code, sha)) = filter
+                .workspace_target
+                .filter(|_| filter.workspace_completion)
+            {
+                narrowing.push_str(" AND (reusable=1 OR (commit_sha=? AND config_store_sha=?))");
+                params.extend(
+                    [code, sha]
+                        .into_iter()
+                        .map(|value| SqlValue::Text(value.to_string())),
+                );
+            } else {
+                narrowing.push_str(" AND reusable=1");
+            }
+        }
+        if let Some((code, sha)) = filter.workspace_target {
+            narrowing.push_str(
+            " AND ((commit_sha=? AND config_store_sha=?) OR EXISTS (
+            SELECT 1 FROM check_result_workspace_aliases a
+            WHERE check_result_observations.reusable=1 AND a.project_id=check_result_observations.project_id
+              AND a.source_observation_id=check_result_observations.id
+              AND a.check_name=check_result_observations.check_name
+              AND a.commit_sha=? AND a.config_store_sha=?
+              AND a.input_hash=check_result_observations.input_hash
+              AND a.environment_fingerprint=check_result_observations.environment_fingerprint
+              AND a.result_schema_version=check_result_observations.result_schema_version))",
+        );
+            params.extend(
+                [code, sha, code, sha]
+                    .into_iter()
+                    .map(|value| SqlValue::Text(value.to_string())),
+            );
+        }
+        let scan = if filter.chain_only {
+            BASE_CANDIDATE_SCAN
+        } else {
+            CANDIDATE_SCAN
+        };
+        Self {
+            narrowing,
+            params,
+            scan,
+        }
+    }
+
+    fn sql(&self, predicate: &str) -> String {
+        self.select("check_result_observations", predicate)
+    }
+
+    /// One chain commit's rows, bound after [`Self::params`]. The index is
+    /// named because, planning without statistics, Turso prefers the cadence
+    /// index's three-column lane prefix and sorts the lane over seeking all
+    /// four columns here. The predicate is an equality: under `INDEXED BY` an
+    /// `IN` list would scan the index instead.
+    fn on_commit_sql(&self) -> String {
+        self.select(
+            "check_result_observations INDEXED BY idx_check_observations_commit_candidates",
+            "commit_sha = ?",
+        )
+    }
+
+    fn select(&self, from: &str, predicate: &str) -> String {
+        let Self {
+            narrowing, scan, ..
+        } = self;
+        format!(
+            "SELECT id, commit_sha, cadence, ran_at FROM {from}
+              WHERE {narrowing} AND {predicate}
+              ORDER BY ran_at DESC LIMIT {scan}"
+        )
+    }
 }
 
 /// The nearest complete whole-suite row of the per-test `check` on `platform`
@@ -11699,6 +11787,101 @@ mod tests {
             matches!(compared, Comparison::Unavailable { .. }),
             "{compared:?}"
         );
+    }
+
+    /// Every lane arms at once on a main advance. Each lane's candidate lookup
+    /// waits for the read gate, so no more than its permits read at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn candidate_lookups_wait_for_the_read_gate() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(cadence_db(&temp).await);
+        insert_observation(&db, "good", "bbs", 1, "main", &[("a", "passed")]).await;
+        let held = CANDIDATE_READS
+            .acquire_many(CANDIDATE_READ_CONCURRENCY as u32)
+            .await
+            .unwrap();
+        let lookups: Vec<_> = (0..6 * CANDIDATE_READ_CONCURRENCY)
+            .map(|_| {
+                let db = db.clone();
+                cairn_common::task::spawn(async move {
+                    let names = |executor: &str| executor.to_string();
+                    latest_complete_row(
+                        &db,
+                        "p",
+                        "cairn",
+                        &linux_lane(),
+                        RowFilter::default(),
+                        &names,
+                    )
+                    .await
+                })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            lookups.iter().all(|lookup| !lookup.is_finished()),
+            "a lookup read without a permit"
+        );
+        drop(held);
+        for lookup in lookups {
+            let row = lookup.await.unwrap().unwrap().expect("the main row");
+            assert_eq!(row.id, "good");
+        }
+    }
+
+    /// Each candidate read seeks its lane by index, newest first: none reads
+    /// the project's every row through its number index, and none sorts.
+    #[tokio::test]
+    async fn candidate_reads_seek_the_lane() {
+        use cairn_db::storage::query_plan;
+        use cairn_db::turso::Value as SqlValue;
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = cadence_db(&temp).await;
+        let chain = MainChain::from_log("c1\nc2\n");
+        let filters = [
+            ("default", RowFilter::default()),
+            (
+                "input",
+                RowFilter {
+                    input_hash: Some("i"),
+                    ..RowFilter::default()
+                },
+            ),
+            (
+                "base chain",
+                RowFilter {
+                    main_chain: Some(&chain),
+                    chain_only: true,
+                    ..RowFilter::default()
+                },
+            ),
+        ];
+        for lane in [linux_lane(), typecheck_lane()] {
+            for (label, filter) in &filters {
+                let query = CandidateRead::new("p", &lane, filter);
+                let mut on_commit = query.params.clone();
+                on_commit.push(SqlValue::Text("c1".into()));
+                for (seek, sql, params) in [
+                    (
+                        "idx_check_observations_main_candidates (project_id=? AND check_name=? AND verdict_platform=? AND cadence=?)",
+                        query.sql("cadence = 'main'"),
+                        query.params.clone(),
+                    ),
+                    (
+                        "idx_check_observations_commit_candidates (project_id=? AND check_name=? AND verdict_platform=? AND commit_sha=?)",
+                        query.on_commit_sql(),
+                        on_commit,
+                    ),
+                ] {
+                    let plan = query_plan(&db, &sql, params).await;
+                    let at = format!("{} {label}", lane.check);
+                    assert!(plan.contains(&format!("SEARCH check_result_observations USING INDEX {seek}")), "{at}:\n{plan}");
+                    assert!(!plan.contains("TEMP B-TREE"), "{at}:\n{plan}");
+                    assert!(!plan.contains("SORTER"), "{at}:\n{plan}");
+                }
+            }
+        }
     }
 
     /// A typecheck lane is in flight for a minute or two, so the overview
