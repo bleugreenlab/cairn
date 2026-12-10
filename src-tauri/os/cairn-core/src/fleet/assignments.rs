@@ -25,21 +25,75 @@
 //! takes the queue's lock while holding `placing`.
 
 use super::dispatcher::{Assignment, Candidate, Dispatcher, Effects, HardKey, Waiting};
+use super::placement_facts::{candidate_hard_key, HardKeyFacts};
+#[cfg(test)]
+use super::placement_facts::{HardKeyInputs, ProcessFit};
 use super::seat::Seat;
 use super::selection::{
     candidate_warmth, entry_process_capacity, executor_bound_rejection, hard_process_refusal,
     model_room_rejection, peer_protocol_rejection, placement_readings, policy_evidence,
-    process_demand_record, process_fit, refused_placement, unresolved_rationale, PlacementFailure,
-    ProcessFit,
+    process_demand_record, refused_placement, unresolved_rationale, PlacementFailure,
 };
 use super::*;
 use cairn_common::executor_protocol::{
-    AnnouncedRoom, CompileSlots, HeadroomAuthorization, HostPressureCondition, Need,
-    ObservationReuse, PlacementReason, PlacementSelection, PlacementSyncCost, RoomShort,
+    AnnouncedRoom, CellCommandClass, CompileSlots, HeadroomAuthorization, HostPressureCondition,
+    Need, ObservationReuse, PlacementReason, PlacementSelection, PlacementSyncCost, RoomShort,
 };
 use std::hash::{Hash, Hasher};
 #[path = "preference_inputs.rs"]
 mod preference_inputs;
+
+/// Resolved facts needed to assemble a candidate without I/O or a clock.
+/// Eligibility and profile lookup precede this boundary; restart forecasting
+/// may subsequently demote the assembled preference.
+pub(super) struct CandidateInputs<'a> {
+    pub(super) reservation: &'a ResourceReservation,
+    pub(super) command_class: CellCommandClass,
+    /// The kind the machine will judge the offer as, already judged against its peer.
+    pub(super) admission_kind: CellAdmissionKind,
+    pub(super) interactive: bool,
+    pub(super) work: PipeFloorWork,
+    pub(super) needs_build_volume: bool,
+    pub(super) provisions: Option<&'a str>,
+    pub(super) slots: CompileSlots,
+    pub(super) warm: bool,
+    pub(super) key: HardKey,
+    pub(super) away: bool,
+    pub(super) executor_id: &'a str,
+    pub(super) scratch_holder_executor_id: Option<&'a str>,
+    pub(super) publication: bool,
+    pub(super) work_class: PlacementWorkClass,
+    pub(super) machine_role: MachineRole,
+}
+
+/// The common admission need and initial preference policy for a resolved
+/// request-machine pair, shared by live placement and deterministic replay.
+pub(super) fn assemble_candidate(input: CandidateInputs<'_>) -> Candidate {
+    Candidate {
+        need: Need::of(
+            input.reservation,
+            input.command_class,
+            input.admission_kind,
+            input.interactive,
+            input.work,
+            input.needs_build_volume,
+            input.provisions,
+            input.slots,
+        ),
+        warm: input.warm,
+        preference: super::dispatcher::Preference {
+            restart_demoted: false,
+            scratch_holder: input.scratch_holder_executor_id == Some(input.executor_id),
+            role_affinity: preference_inputs::role_affinity(
+                input.publication,
+                input.work_class,
+                input.machine_role,
+            ),
+        },
+        key: input.key,
+        away: input.away,
+    }
+}
 
 /// What a waiting entry's own task is told.
 #[derive(Debug)]
@@ -673,51 +727,38 @@ fn away_for_now(reason: &PlacementRejectionReason) -> bool {
     )
 }
 
-/// Where `machine` stands on the dispatcher's memory-safety order for work
-/// resolved there as `resolved`: deferred on a class prior it cannot give
-/// one process, its single-process capacity for a Rust compile nothing has
-/// measured, and clamped below a measured demand. Work resolved against no
-/// profile is equal everywhere.
-fn hard_key(
-    machine: &ExecutorConnectionState,
-    resolved: Option<&resource_profiles::ResolvedResourceProfile>,
-) -> HardKey {
-    let Some(resolved) = resolved else {
-        return HardKey::default();
-    };
-    let evidence = &resolved.process_evidence;
-    HardKey {
-        deferred: matches!(
-            process_fit(evidence, machine),
-            Some(ProcessFit::Deferred(_))
-        ),
-        unmeasured_capacity: evidence
-            .unmeasured_compile
-            .then(|| entry_process_capacity(machine)),
-        clamped: resolved.memory_fit.ceiling().is_some(),
-    }
+#[derive(Debug, Clone)]
+pub(super) struct PlacementReplayInputs {
+    pub(super) process_evidence: resource_profiles::ProcessEvidence,
+    pub(super) hard_key: HardKeyFacts,
 }
 
-/// The admission kind `machine` will judge `request`'s offer as
-/// ([`Need::of`]). An executor older than
-/// [`PeerFeature::ResidencyBesideAlone`] judges an acquisition as it judges a
-/// command no class names, holding it behind a lane running alone, so it is
-/// figured there as that executor will decide it.
-fn judged_kind(
-    request: &CellRequest,
+fn hard_key_facts(
     machine: &ExecutorConnectionState,
-) -> cairn_common::wire_vocabulary::CellAdmissionKind {
-    use cairn_common::executor_protocol::PeerFeature;
-    use cairn_common::wire_vocabulary::CellAdmissionKind;
-    match super::residency_routes::admission_kind(request) {
-        CellAdmissionKind::Residency
-            if !machine
-                .peer_protocol
-                .supports(PeerFeature::ResidencyBesideAlone) =>
-        {
-            CellAdmissionKind::Command
-        }
-        kind => kind,
+    resolved: &resource_profiles::ResolvedResourceProfile,
+) -> HardKeyFacts {
+    HardKeyFacts {
+        total_bytes: machine
+            .health
+            .machine
+            .memory
+            .value()
+            .map(|memory| memory.total_bytes),
+        standing_bytes: super::selection::effective_standing_bytes(
+            machine,
+            super::host_memory::elapsed_ms(),
+        ),
+        memory_budget_bytes: machine.advertisement.capabilities.memory_budget_bytes,
+        bound_bytes: super::selection::executor_memory_bound(machine),
+        context: format!(
+            "{}:{}",
+            machine.identity.device_id, machine.identity.executor_id
+        ),
+        kernel_kills: super::selection::kernel_kills_for_memory(
+            &machine.advertisement.capabilities.os,
+        ),
+        memory_fit_demand_bytes: resolved.memory_fit_demand_bytes,
+        memory_fit_floor_bytes: resolved.memory_fit_floor_bytes,
     }
 }
 
@@ -1405,6 +1446,7 @@ impl Fleet {
             seen,
             ..Figured::default()
         };
+        let mut process_evidence = std::collections::BTreeMap::new();
         for (machine, away, returns) in &machines {
             let executor_id = machine.identity.executor_id.clone();
             let resolved = match plan {
@@ -1428,6 +1470,13 @@ impl Fleet {
                         )
                     })
                     .await;
+                    process_evidence.insert(
+                        executor_id.clone(),
+                        PlacementReplayInputs {
+                            process_evidence: resolved.process_evidence.clone(),
+                            hard_key: hard_key_facts(machine, &resolved),
+                        },
+                    );
                     self.record_memory_lookup_failures(&mut resolved, &executor_id);
                     Some(resolved)
                 }
@@ -1475,56 +1524,58 @@ impl Fleet {
                 &offered_repository(request, machine.colocated),
                 resident_here,
             );
-            let need = Need::of(
-                reservation,
-                request.command_class,
-                judged_kind(request, machine),
-                interactive,
-                pipe_floor_work(request),
-                cairn_common::executor_protocol::needs_build_volume(&offered_repository(
-                    request,
-                    machine.colocated,
-                )),
-                provisions.then_some(request.project_id.as_str()),
-                CompileSlots::net(
-                    machine
-                        .advertisement
-                        .capabilities
-                        .admission_concurrency_budget(),
-                    machine
-                        .room
-                        .as_ref()
-                        .map_or(0, |held| held.room.standing.cores),
-                ),
-            );
-            let warm = preferred_here(request, machine);
-            let key = hard_key(machine, resolved.as_ref());
             figured.candidates.insert(
                 executor_id.clone(),
-                Candidate {
-                    need,
-                    warm,
-                    preference: super::dispatcher::Preference {
-                        restart_demoted: false,
-                        scratch_holder: request
-                            .scratch_sync
+                assemble_candidate(CandidateInputs {
+                    reservation,
+                    command_class: request.command_class,
+                    admission_kind: cairn_common::executor_protocol::judged_admission_kind(
+                        super::residency_routes::admission_kind(request),
+                        machine.peer_protocol,
+                    ),
+                    interactive,
+                    work: pipe_floor_work(request),
+                    needs_build_volume: cairn_common::executor_protocol::needs_build_volume(
+                        &offered_repository(request, machine.colocated),
+                    ),
+                    provisions: provisions.then_some(request.project_id.as_str()),
+                    slots: CompileSlots::net(
+                        machine
+                            .advertisement
+                            .capabilities
+                            .admission_concurrency_budget(),
+                        machine
+                            .room
                             .as_ref()
-                            .and_then(|estimate| estimate.holder_executor_id.as_deref())
-                            == Some(executor_id.as_str()),
-                        role_affinity: preference_inputs::role_affinity(
-                            request.publication.is_some(),
-                            request.placement_work_class,
-                            machine.machine_role,
-                        ),
-                    },
-                    key,
+                            .map_or(0, |held| held.room.standing.cores),
+                    ),
+                    warm: preferred_here(request, machine),
+                    key: process_evidence.get(&executor_id).map_or_else(
+                        HardKey::default,
+                        |input| {
+                            candidate_hard_key(
+                                Some(&input.process_evidence),
+                                input.hard_key.as_inputs(),
+                            )
+                        },
+                    ),
                     away: *away,
-                },
+                    executor_id: executor_id.as_str(),
+                    scratch_holder_executor_id: request
+                        .scratch_sync
+                        .as_ref()
+                        .and_then(|estimate| estimate.holder_executor_id.as_deref()),
+                    publication: request.publication.is_some(),
+                    work_class: request.placement_work_class,
+                    machine_role: machine.machine_role,
+                }),
             );
             if let Some(resolved) = resolved {
                 figured.resolved.insert(executor_id, resolved);
             }
         }
+        self.queue
+            .record_process_evidence(request, &process_evidence, unix_time_ms());
         if lane.is_some() {
             let expected = preference_inputs::expected_exposed_run(
                 machines
@@ -3353,6 +3404,327 @@ mod room_short_tests {
              which nothing priced; compile-class work waits until it ends)"
         );
         assert!(!words.contains("of memory"));
+    }
+}
+
+#[cfg(test)]
+mod candidate_assembly_tests {
+    use super::super::dispatcher::Preference;
+    use super::super::resource_profiles::{
+        stamp_measured_reservation, ProcessDemand, ProcessEvidence, SlotTree,
+    };
+    use super::*;
+    use cairn_common::executor_protocol::ProcessDemandBasis;
+
+    #[test]
+    fn raw_memory_clamp_matches_previous_resolution_cases() {
+        use super::super::placement_facts::{memory_fit_clamped, MemoryFit};
+        const GIB: u64 = 1 << 30;
+        for budget in [None, Some(16 * GIB)] {
+            for (demand, floor) in [
+                (Some(4 * GIB), None),
+                (Some(32 * GIB), None),
+                (None, Some(4 * GIB)),
+                (None, Some(32 * GIB)),
+                (Some(4 * GIB), Some(32 * GIB)),
+                (Some(32 * GIB), Some(4 * GIB)),
+                (None, None),
+            ] {
+                let mut old = MemoryFit::of(demand, budget);
+                if let Some(floor) = floor {
+                    if let MemoryFit::Exceeds(ceiling) = MemoryFit::of(Some(floor), budget) {
+                        if !matches!(old, MemoryFit::Exceeds(held) if held.estimate_bytes > floor) {
+                            old = MemoryFit::Exceeds(ceiling);
+                        }
+                    }
+                }
+                assert_eq!(
+                    memory_fit_clamped(demand, floor, budget),
+                    old.ceiling().is_some(),
+                    "demand={demand:?}, floor={floor:?}, budget={budget:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hard_ordering_uses_resolved_evidence_and_machine_capacity() {
+        const GIB: u64 = 1 << 30;
+        for total in [None, Some(8 * GIB), Some(64 * GIB)] {
+            for standing in [None, Some(2 * GIB)] {
+                for bound in [None, Some(4 * GIB)] {
+                    for kernel_kills in [false, true] {
+                        for clamped in [false, true] {
+                            let evidence = ProcessEvidence {
+                                demand: Some(ProcessDemand {
+                                    peak_bytes: 12 * GIB,
+                                    name: Some("rustc".into()),
+                                    suite: None,
+                                    measured_on: None,
+                                    kills_here: None,
+                                    basis: ProcessDemandBasis::ClassPrior { platform: None },
+                                }),
+                                unmeasured_compile: true,
+                                ..ProcessEvidence::default()
+                            };
+                            let inputs = || HardKeyInputs {
+                                total_bytes: total,
+                                standing_bytes: standing,
+                                memory_budget_bytes: Some(16 * GIB),
+                                bound_bytes: bound,
+                                context: "device:executor",
+                                kernel_kills,
+                                memory_fit_demand_bytes: clamped.then_some(32 * GIB),
+                                memory_fit_floor_bytes: None,
+                            };
+                            let key = candidate_hard_key(Some(&evidence), inputs());
+                            let expected_fit = total.and_then(|total| {
+                                super::super::placement_facts::judge_process_evidence(
+                                    &evidence,
+                                    total,
+                                    standing,
+                                    Some(16 * GIB),
+                                    bound,
+                                    "device:executor",
+                                    kernel_kills,
+                                )
+                            });
+                            assert_eq!(
+                                key,
+                                HardKey {
+                                    deferred: matches!(expected_fit, Some(ProcessFit::Deferred(_))),
+                                    unmeasured_capacity: Some(total.map(|total| {
+                                        super::super::placement_facts::single_process_capacity(
+                                            total,
+                                            standing,
+                                            Some(16 * GIB),
+                                            bound,
+                                        )
+                                    })),
+                                    clamped,
+                                }
+                            );
+                            assert_eq!(candidate_hard_key(None, inputs()), HardKey::default());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_candidate_preserves_resolved_charge_and_unclassified_admission() {
+        use cairn_common::executor_protocol::{
+            fits, Allowance, AnnouncedRoom, MemoryRoom, RoomShort, StandingRoom,
+        };
+
+        const GIB: u64 = 1 << 30;
+        let slots = CompileSlots { slots: 1, width: 8 };
+        let mut room = AnnouncedRoom {
+            standing: StandingRoom::default(),
+            slots,
+            compiling: 0,
+            test_cores: 0,
+            cores: Allowance {
+                limit: 8,
+                committed: 8,
+            },
+            memory: Some(MemoryRoom {
+                available_bytes: GIB,
+                owed_bytes: 0,
+                total_bytes: 32 * GIB,
+            }),
+            memory_budget: None,
+            disk: None,
+            disk_budget: None,
+            reclaimable_memory_bytes: 0,
+            alone: None,
+            provisioning: vec![],
+            holds: vec![],
+            closures: vec![],
+        };
+        // These are already resolved charges, including a possible class prior.
+        // Assembly must not run resolution again or reduce a recorded charge. The
+        // kind arrives already judged, and assembly passes it to `Need::of` as is.
+        for (charge, kind) in [2 * GIB, 10 * GIB].into_iter().flat_map(|charge| {
+            [CellAdmissionKind::Command, CellAdmissionKind::Residency].map(|kind| (charge, kind))
+        }) {
+            let reservation = ResourceReservation {
+                memory_bytes: charge,
+                concurrency_units: 2,
+                source: ResourceReservationSource::Unmeasured,
+                ..ResourceReservation::default()
+            };
+            for class in [CellCommandClass::Other, CellCommandClass::CargoTest] {
+                let candidate = assemble_candidate(CandidateInputs {
+                    reservation: &reservation,
+                    command_class: class,
+                    admission_kind: kind,
+                    interactive: true,
+                    work: PipeFloorWork::Process,
+                    needs_build_volume: true,
+                    provisions: None,
+                    slots,
+                    warm: false,
+                    key: HardKey::default(),
+                    away: false,
+                    executor_id: "machine",
+                    scratch_holder_executor_id: None,
+                    publication: false,
+                    work_class: PlacementWorkClass::ReviewChecks,
+                    machine_role: MachineRole::General,
+                });
+                let expected = Need::of(
+                    &reservation,
+                    class,
+                    kind,
+                    true,
+                    PipeFloorWork::Process,
+                    true,
+                    None,
+                    slots,
+                );
+                assert_eq!(candidate.need, expected);
+                assert_eq!(candidate.need.budget_memory_bytes, charge);
+                // Only a command no class names is unclassified work.
+                assert_eq!(
+                    candidate.need.unclassified,
+                    class == CellCommandClass::Other && kind == CellAdmissionKind::Command
+                );
+                if candidate.need.unclassified {
+                    room.compiling = 0;
+                    assert_eq!(fits(&room, &candidate.need), Ok(()));
+                    room.compiling = 1;
+                    assert!(matches!(
+                        fits(&room, &candidate.need),
+                        Err(RoomShort::Memory(_))
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_candidate_matches_production_fields_after_measured_stamp() {
+        const GIB: u64 = 1 << 30;
+        for (budget, width, expected_peak) in [
+            (Some(24 * GIB), 8, 24 * GIB),
+            (Some(100 * GIB), 10, 30 * GIB),
+        ] {
+            let evidence = ProcessEvidence {
+                demand: Some(ProcessDemand {
+                    peak_bytes: 23 * GIB,
+                    name: Some("rustc".into()),
+                    suite: None,
+                    measured_on: None,
+                    kills_here: None,
+                    basis: ProcessDemandBasis::ThisPlatform,
+                }),
+                slot_tree: Some(SlotTree {
+                    jobs: 10,
+                    tree_bytes: 30 * GIB,
+                }),
+                ..ProcessEvidence::default()
+            };
+            let encoded = serde_json::to_vec(&evidence).unwrap();
+            let decoded: ProcessEvidence = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(decoded, evidence);
+            let mut reservation = ResourceReservation {
+                memory_bytes: 4 * GIB,
+                disk_growth_bytes: GIB,
+                concurrency_units: 2,
+                source: ResourceReservationSource::Declared,
+                ..ResourceReservation::default()
+            };
+            stamp_measured_reservation(&mut reservation, &decoded, budget, width);
+            assert_eq!(reservation.measured_peak_bytes, Some(expected_peak));
+            let slots = CompileSlots { slots: 1, width };
+            for (publication, class, role, role_affinity) in [
+                (
+                    true,
+                    PlacementWorkClass::Services,
+                    MachineRole::PublishOnly,
+                    true,
+                ),
+                (
+                    true,
+                    PlacementWorkClass::Services,
+                    MachineRole::ServicesOnly,
+                    false,
+                ),
+                (
+                    false,
+                    PlacementWorkClass::Services,
+                    MachineRole::ServicesOnly,
+                    true,
+                ),
+            ] {
+                for (warm, away, holder) in [
+                    (false, false, None),
+                    (true, true, Some("machine")),
+                    (true, false, Some("other")),
+                ] {
+                    let key = HardKey {
+                        deferred: away,
+                        unmeasured_capacity: Some(budget),
+                        clamped: !warm,
+                    };
+                    let actual = assemble_candidate(CandidateInputs {
+                        reservation: &reservation,
+                        command_class: CellCommandClass::CargoTest,
+                        admission_kind: CellAdmissionKind::Command,
+                        interactive: true,
+                        work: PipeFloorWork::Process,
+                        needs_build_volume: true,
+                        provisions: Some("project"),
+                        slots,
+                        warm,
+                        key,
+                        away,
+                        executor_id: "machine",
+                        scratch_holder_executor_id: holder,
+                        publication,
+                        work_class: class,
+                        machine_role: role,
+                    });
+                    let expected = Candidate {
+                        need: Need::of(
+                            &reservation,
+                            CellCommandClass::CargoTest,
+                            CellAdmissionKind::Command,
+                            true,
+                            PipeFloorWork::Process,
+                            true,
+                            Some("project"),
+                            slots,
+                        ),
+                        warm,
+                        preference: Preference {
+                            restart_demoted: false,
+                            role_affinity,
+                            scratch_holder: holder == Some("machine"),
+                        },
+                        key,
+                        away,
+                    };
+                    // Exhaustive destructuring also makes a new candidate field
+                    // require an explicit parity decision.
+                    let Candidate {
+                        need,
+                        warm,
+                        preference,
+                        key,
+                        away,
+                    } = actual;
+                    assert_eq!(need, expected.need);
+                    assert_eq!(warm, expected.warm);
+                    assert_eq!(preference, expected.preference);
+                    assert_eq!(key, expected.key);
+                    assert_eq!(away, expected.away);
+                    assert_eq!(need.budget_memory_bytes, expected_peak);
+                }
+            }
+        }
     }
 }
 

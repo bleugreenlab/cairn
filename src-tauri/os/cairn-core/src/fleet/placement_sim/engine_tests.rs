@@ -1,0 +1,2212 @@
+use super::*;
+use serde_json::json;
+
+/// The frozen fixtures' capture era: their runner and every machine spoke protocol 192. A
+/// historical fact, written as a literal and never derived from the current protocol constants.
+pub(in crate::fleet::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 192;
+
+fn historical_live_gate() -> PeerFeature {
+    PeerFeature::ALL
+        .into_iter()
+        .find(|feature| {
+            feature.since() > MIN_SUPPORTED_EXECUTOR_PROTOCOL
+                && feature.since() <= HISTORICAL_FIXTURE_PEER_PROTOCOL
+        })
+        .expect("historical fixture needs a live gate above the supported minimum")
+}
+
+pub(in crate::fleet::placement_sim) fn fixture() -> Corpus {
+    serde_json::from_value(json!({
+        "header":{"corpus_id":"fixture","schema_version":1,"sizing_era":"pre-8490","seat_model":"pre-1502","peer_protocol_basis":HISTORICAL_FIXTURE_PEER_PROTOCOL,"admission_model":"attempt-sentinel-v1","split":"tuning","flags":[Derivation::SyntheticQueuedAt],
+            "command_class_coverage":{"check_arrivals":2,"classified_checks":2},
+            "evidence_coverage":{"arrivals":2,"absent_arrivals":2,"machine_pairs":2,"absent_machine_pairs":2},
+            "hard_key_input_coverage":{"arrivals":2,"absent_arrivals":2,"machine_pairs":2,"absent_machine_pairs":2},
+            "release_policy":{"new_base_first_journal_unix_ms":null,"arrivals":{"before":2,"after":0}},
+            // Hand-built: no runner_events rows were read, so every kind is observed at zero.
+            "runner_events":RunnerEventCoverage::from_rows([]).unwrap()},
+        "host_memory_groups":{},
+        "machines":[{
+            "id":"m01","os":"linux","arch":"x86_64","role":"general","cores":8,
+            "concurrency_limit":8,"total_memory_bytes":34359738368u64,"memory_budget_bytes":34359738368u64,
+            "compile_slots":1,"disk_free_bytes":1099511627776u64,"toolchains":[],
+            "peer_protocol_version":HISTORICAL_FIXTURE_PEER_PROTOCOL,"colocated":true,"derived":false
+        }],
+        "traces":[{"id":"trace","split":"tuning","source_start_ms":0,"duration_ms":1000,
+            "offer_latency_ms":2,"initially_attached":["m01"],"arrivals":[arrival("e1",0),arrival("e2",1)],
+            "initial_running":[],"events":[],"service_evidence":[]}]
+    })).unwrap()
+}
+fn arrival(id: &str, sequence: u64) -> serde_json::Value {
+    json!({"id":id,"at_ms":0,"queued_at_unix_ms":SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS,"request_origin":"no_join","waiting_since_ms":0,"horizon_ms":10000,"reserve_from_ms":9000,"sequence":sequence,
+        "priority":"reviewCheck","work_class":"reviewChecks","command_class":"cargoCheck","admission_kind":"command","mobility":"spillEligible",
+        "reservation":{"memoryBytes":1073741824u64,"diskGrowthBytes":0,"concurrencyUnits":1},
+        "process_evidence_by_machine":{},"requestedSelection":null,"hard_key_facts_by_machine":{},"learned_estimate":null,"standing":false,"project":"h:0000000000000000","repository":"h:0000000000000001",
+        "affinity":null,"selector":null,"pinned_machine":null,"home_machine":null,"required_peer_features":[],
+        "verdict_platforms":[],"historical_machine":"m01","observed_duration_ms":100,"historical_warm":false,
+        "withdrawal_ms":null,"flags":[]})
+}
+fn discrete(run: TraceRun) -> serde_json::Value {
+    let mut value = serde_json::to_value(run).unwrap();
+    value.as_object_mut().unwrap().remove("dispatcher_cpu_us");
+    value
+}
+#[test]
+fn fresh_dispatchers_are_deterministic_and_compile_work_serializes() {
+    let corpus = fixture();
+    let model = ServiceModel::build(&corpus);
+    let trace = &corpus.traces[0];
+    let baseline = run_trace(&corpus, trace, &model, 7, 1.25).unwrap();
+    assert!(baseline.violations.is_empty(), "{:?}", baseline.violations);
+    assert!(baseline.compile_contention);
+    assert_eq!(baseline.reservation_table.len(), 2);
+    assert!(baseline
+        .reservation_table
+        .values()
+        .all(|machines| machines.contains_key("m01")));
+    assert_eq!(
+        baseline.reservation_digest,
+        super::super::corpus::sha256(&serde_json::to_vec(&baseline.reservation_table).unwrap(),)
+    );
+    eprintln!(
+        "PLACEMENT_RESERVATION_TABLE={}",
+        serde_json::to_string(&baseline.reservation_table).unwrap()
+    );
+    assert_eq!(baseline.placements.len(), 2);
+    assert!(baseline.placements[1].start_ms >= baseline.placements[0].start_ms + 100);
+    let expected = discrete(baseline);
+    for _ in 0..5 {
+        assert_eq!(
+            discrete(run_trace(&corpus, trace, &model, 7, 1.25).unwrap()),
+            expected
+        );
+    }
+    let other = discrete(run_trace(&corpus, trace, &model, 99, 1.25).unwrap());
+    assert_eq!(
+        discrete(run_trace(&corpus, trace, &model, 99, 1.25).unwrap()),
+        other
+    );
+}
+#[derive(Default)]
+pub(in crate::fleet::placement_sim) struct Overcommit {
+    next: u64,
+    horizons: BTreeMap<String, u64>,
+    rejected: BTreeMap<String, u64>,
+}
+impl PlacementPolicy for Overcommit {
+    fn apply(&mut self, command: PolicyCommand, now: u64) -> Effects {
+        match command {
+            PolicyCommand::Room(_, _, seq, _) => {
+                self.next = seq;
+                Effects::default()
+            }
+            PolicyCommand::Enqueue(entry) => {
+                self.horizons
+                    .insert(entry.entry_id.clone(), entry.horizon_unix_ms);
+                Effects {
+                    assigned: vec![Assignment {
+                        entry_id: entry.entry_id,
+                        executor_id: entry
+                            .candidates
+                            .keys()
+                            .min()
+                            .cloned()
+                            .unwrap_or_else(|| "m01".into()),
+                        generation: 1,
+                        seq: self.next,
+                        reserve: false,
+                        authorized: false,
+                        shared_charge_id: None,
+                    }],
+                    ..Effects::default()
+                }
+            }
+            PolicyCommand::Decline(assignment) => {
+                self.rejected.insert(
+                    assignment.entry_id.clone(),
+                    self.horizons[&assignment.entry_id],
+                );
+                Effects::default()
+            }
+            PolicyCommand::Deadline => {
+                let expired: Vec<_> = self
+                    .rejected
+                    .iter()
+                    .filter(|(_, at)| **at <= now)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in &expired {
+                    self.rejected.remove(id);
+                }
+                Effects {
+                    expired,
+                    ..Effects::default()
+                }
+            }
+            _ => Effects::default(),
+        }
+    }
+    fn next_deadline(&self) -> Option<u64> {
+        self.rejected.values().copied().min()
+    }
+    fn stranded(&self, _: u64) -> usize {
+        0
+    }
+}
+#[test]
+fn nonfitting_ordinary_offer_is_audited_then_refused_and_settles() {
+    let mut corpus = fixture();
+    corpus.traces[0].offer_latency_ms = 0;
+    let model = ServiceModel::build(&corpus);
+    let result = run_with_policy(
+        &corpus,
+        &corpus.traces[0],
+        &model,
+        0,
+        1.25,
+        Overcommit::default(),
+    )
+    .unwrap();
+    assert_eq!(result.placements.len(), 1);
+    assert_eq!(result.offers_refused_at_delivery, 1);
+    assert!(result.entries.iter().any(|entry| entry.expired));
+    assert_eq!(
+        result.violations.get("admission_violation:compile_slots"),
+        Some(&1)
+    );
+    assert!(result.entries.iter().all(|e| e.completed || e.expired));
+    let baseline = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+    let failures = super::super::metrics::gates(
+        &super::super::metrics::measure(&[result]),
+        &super::super::metrics::measure(&[baseline]),
+        &BTreeMap::new(),
+        None,
+    );
+    assert!(failures
+        .iter()
+        .any(|f| f.id == "admission_violation:compile_slots" && f.scope == "aggregate"));
+}
+#[test]
+fn unsupported_forced_placement_is_imputed_and_sensitivity_changes_actual_service() {
+    let mut corpus = fixture();
+    let mut machine = corpus.machines[0].clone();
+    machine.id = "m02".into();
+    corpus.machines.push(machine);
+    corpus.traces[0].initially_attached.push("m02".into());
+    for entry in &mut corpus.traces[0].arrivals {
+        entry.pinned_machine = Some("m02".into());
+    }
+    let model = ServiceModel::build(&corpus);
+    let run = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+    assert!(run.violations.is_empty(), "{:?}", run.violations);
+    assert!(run.placements.iter().all(|p| p.imputed
+        && p.service_ms == 125
+        && p.unsupported_reason.as_deref() == Some("machine_class_unsupported")));
+    let pessimistic = run_trace(&corpus, &corpus.traces[0], &model, 0, 2.0).unwrap();
+    assert!(pessimistic.placements.iter().all(|p| p.service_ms == 200));
+    assert!(
+        pessimistic
+            .entries
+            .iter()
+            .map(|e| e.first_start_ms.unwrap())
+            .sum::<u64>()
+            > run
+                .entries
+                .iter()
+                .map(|e| e.first_start_ms.unwrap())
+                .sum::<u64>()
+    );
+}
+#[test]
+fn detach_restarts_claimed_work_instead_of_losing_it() {
+    let mut corpus = fixture();
+    corpus.traces[0].arrivals.truncate(1);
+    corpus.traces[0].events = vec![
+        MachineEvent {
+            at_ms: 20,
+            sequence: 0,
+            machine: "m01".into(),
+            kind: MachineEventKind::Detach,
+            capacity: None,
+        },
+        MachineEvent {
+            at_ms: 40,
+            sequence: 1,
+            machine: "m01".into(),
+            kind: MachineEventKind::Attach,
+            capacity: None,
+        },
+    ];
+    let model = ServiceModel::build(&corpus);
+    let result = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+    assert!(result.violations.is_empty(), "{:?}", result.violations);
+    assert_eq!(result.placements.len(), 2);
+    assert_eq!(result.entries[0].exit_ms, 142);
+    assert!(result.entries[0].completed);
+}
+#[test]
+fn reserved_delivery_waits_for_room_instead_of_starting_over_capacity() {
+    let mut corpus = fixture();
+    for e in &mut corpus.traces[0].arrivals {
+        e.reserve_from_ms = 0;
+    }
+    let model = ServiceModel::build(&corpus);
+    let result = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+    assert!(result.violations.is_empty(), "{:?}", result.violations);
+    assert_eq!(result.placements.len(), 2);
+    assert!(result.placements[1].start_ms >= result.placements[0].start_ms + 100);
+}
+
+#[derive(Default)]
+struct StarveInteractive {
+    production: DispatcherPolicy,
+    checks: std::collections::BTreeSet<String>,
+    held: BTreeMap<String, Waiting>,
+}
+impl PlacementPolicy for StarveInteractive {
+    fn apply(&mut self, command: PolicyCommand, now: u64) -> Effects {
+        match command {
+            PolicyCommand::Enqueue(entry)
+                if entry.priority == CellPriority::AgentInteractive && !self.checks.is_empty() =>
+            {
+                self.held.insert(entry.entry_id.clone(), entry);
+                Effects::default()
+            }
+            PolicyCommand::Enqueue(entry) => {
+                if entry.priority != CellPriority::AgentInteractive {
+                    self.checks.insert(entry.entry_id.clone());
+                }
+                self.production.apply(PolicyCommand::Enqueue(entry), now)
+            }
+            PolicyCommand::Deadline => {
+                let expired: Vec<_> = self
+                    .held
+                    .iter()
+                    .filter(|(_, e)| e.horizon_unix_ms <= now)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in &expired {
+                    self.held.remove(id);
+                }
+                let mut effects = self.production.apply(PolicyCommand::Deadline, now);
+                effects.expired.extend(expired);
+                effects
+            }
+            PolicyCommand::Claimed(id, machine) => {
+                self.checks.remove(&id);
+                let mut effects = self
+                    .production
+                    .apply(PolicyCommand::Claimed(id, machine), now);
+                if self.checks.is_empty() {
+                    for (_, waiting) in std::mem::take(&mut self.held) {
+                        effects.absorb(self.production.apply(PolicyCommand::Enqueue(waiting), now));
+                    }
+                }
+                effects
+            }
+            other => self.production.apply(other, now),
+        }
+    }
+    fn next_deadline(&self) -> Option<u64> {
+        self.production
+            .next_deadline()
+            .into_iter()
+            .chain(self.held.values().map(|e| e.horizon_unix_ms))
+            .min()
+    }
+    fn stranded(&self, now: u64) -> usize {
+        self.production.stranded(now)
+    }
+}
+#[test]
+fn starving_interactive_policy_fails_both_protected_class_gates() {
+    use super::super::metrics::{gates, measure};
+    let mut corpus = fixture();
+    let mut interactive = corpus.traces[0].arrivals[0].clone();
+    interactive.id = "interactive".into();
+    interactive.at_ms = 1;
+    interactive.queued_at_unix_ms = SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + interactive.at_ms;
+    interactive.waiting_since_ms = 1;
+    interactive.horizon_ms = 50;
+    interactive.reserve_from_ms = 50;
+    interactive.priority = CellPriority::AgentInteractive;
+    interactive.work_class = PlacementWorkClass::AgentSessions;
+    interactive.command_class = CellCommandClass::Other;
+    interactive.mobility = PlacementMobility::PinnedOrColocated;
+    interactive.home_machine = Some("m01".into());
+    corpus.traces[0].arrivals.push(interactive);
+    let model = ServiceModel::build(&corpus);
+    let base = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+    let bad = run_with_policy(
+        &corpus,
+        &corpus.traces[0],
+        &model,
+        0,
+        1.25,
+        StarveInteractive::default(),
+    )
+    .unwrap();
+    let failures = gates(
+        &measure(&[bad]),
+        &measure(&[base]),
+        &BTreeMap::from([("agentInteractive".into(), 10)]),
+        None,
+    );
+    assert!(failures
+        .iter()
+        .any(|f| f.id == "starvation_bound:agentInteractive" && f.scope == "aggregate"));
+    assert!(failures.iter().any(|f| f.id
+        == "horizon_expirations_increase:agentInteractive/pinnedOrColocated"
+        && f.scope == "aggregate"));
+}
+
+#[test]
+fn machine_ties_and_room_changes_are_deterministic_across_fresh_maps() {
+    let mut corpus = fixture();
+    for id in ["m02", "m03"] {
+        let mut machine = corpus.machines[0].clone();
+        machine.id = id.into();
+        corpus.machines.push(machine);
+        corpus.traces[0].initially_attached.push(id.into());
+    }
+    let template = corpus.traces[0].arrivals[0].clone();
+    corpus.traces[0].arrivals = (0..12)
+        .map(|sequence| {
+            let mut entry = template.clone();
+            entry.id = format!("e{sequence:02}");
+            entry.sequence = sequence;
+            entry.reserve_from_ms = 0;
+            entry
+        })
+        .collect();
+    let model = ServiceModel::build(&corpus);
+    let expected = discrete(run_trace(&corpus, &corpus.traces[0], &model, 3, 1.25).unwrap());
+    for _ in 0..5 {
+        assert_eq!(
+            discrete(run_trace(&corpus, &corpus.traces[0], &model, 3, 1.25).unwrap()),
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_policy_bypassing_hard_candidate_filters_is_disqualified_by_the_auditor() {
+    let feature = historical_live_gate();
+    let mut corpus = fixture();
+    corpus.traces[0].arrivals.truncate(1);
+    corpus.machines[0].role = MachineRole::InferenceOnly;
+    corpus.machines[0].peer_protocol_version = feature.since() - 1;
+    let entry = &mut corpus.traces[0].arrivals[0];
+    entry.pinned_machine = Some("m02".into());
+    entry.selector = Some(Selector {
+        name_token: None,
+        machine: Some("m02".into()),
+        os: Some("macos".into()),
+        required_toolchains: vec!["rust".into()],
+    });
+    entry.verdict_platforms = vec!["macos".into()];
+    entry.required_peer_features = vec![feature.name().into()];
+    let model = ServiceModel::build(&corpus);
+    let result = run_with_policy(
+        &corpus,
+        &corpus.traces[0],
+        &model,
+        0,
+        1.25,
+        Overcommit::default(),
+    )
+    .unwrap();
+    for kind in [
+        "pin",
+        "selector",
+        "role",
+        "verdict_platform",
+        "peer_features",
+    ] {
+        assert_eq!(
+            result
+                .violations
+                .get(&format!("admission_violation:{kind}")),
+            Some(&1)
+        );
+    }
+    let entry = &mut corpus.traces[0].arrivals[0];
+    entry.pinned_machine = None;
+    entry.selector = None;
+    entry.mobility = PlacementMobility::PinnedOrColocated;
+    entry.home_machine = Some("m02".into());
+    let result = run_with_policy(
+        &corpus,
+        &corpus.traces[0],
+        &model,
+        0,
+        1.25,
+        Overcommit::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        result.violations.get("admission_violation:mobility"),
+        Some(&1)
+    );
+}
+#[test]
+fn seeded_claim_interrupted_after_its_horizon_is_tracked_without_scoring_prehistory() {
+    let mut corpus = fixture();
+    let mut arrival = corpus.traces[0].arrivals.remove(0);
+    corpus.traces[0].arrivals.clear();
+    arrival.horizon_ms = 10;
+    corpus.traces[0].initial_running.push(InitialRunning {
+        arrival,
+        machine: "m01".into(),
+        remaining_ms: 100,
+    });
+    corpus.traces[0].events.push(MachineEvent {
+        at_ms: 20,
+        sequence: 0,
+        machine: "m01".into(),
+        kind: MachineEventKind::Detach,
+        capacity: None,
+    });
+    let model = ServiceModel::build(&corpus);
+    let result = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+    assert!(result.entries.is_empty());
+    assert_eq!(result.seeded_entries.len(), 1);
+    assert!(result.seeded_entries[0].expired);
+    assert_eq!(result.seeded_entries[0].exit_ms, 20);
+    assert!(result.violations.is_empty());
+}
+
+#[derive(Default)]
+struct Unconfigured(DispatcherPolicy);
+impl PlacementPolicy for Unconfigured {
+    fn apply(&mut self, command: PolicyCommand, now: u64) -> Effects {
+        self.0.apply(command, now)
+    }
+    fn next_deadline(&self) -> Option<u64> {
+        self.0.next_deadline()
+    }
+    fn stranded(&self, now: u64) -> usize {
+        self.0.stranded(now)
+    }
+}
+#[test]
+fn empty_shared_configuration_preserves_unconfigured_decisions() {
+    let corpus = fixture();
+    let model = ServiceModel::build(&corpus);
+    for seed in [0, 7, 99] {
+        assert_eq!(
+            discrete(run_trace(&corpus, &corpus.traces[0], &model, seed, 1.25).unwrap()),
+            discrete(
+                run_with_policy(
+                    &corpus,
+                    &corpus.traces[0],
+                    &model,
+                    seed,
+                    1.25,
+                    Unconfigured::default()
+                )
+                .unwrap()
+            )
+        );
+    }
+}
+#[derive(Default)]
+struct ChargeParity(DispatcherPolicy);
+impl PlacementPolicy for ChargeParity {
+    fn configure_shared(&mut self, corpus: &Corpus) -> Result<(), String> {
+        self.0.configure_shared(corpus)
+    }
+    fn apply(&mut self, command: PolicyCommand, now: u64) -> Effects {
+        let effects = self.0.apply(command, now);
+        for assignment in &effects.assigned {
+            assert!(assignment.shared_charge_id.is_some());
+            assert_eq!(
+                assignment.shared_charge_id,
+                self.0 .0.shared_memory.matching(
+                    &assignment.entry_id,
+                    &assignment.executor_id,
+                    assignment.generation,
+                )
+            );
+        }
+        effects
+    }
+    fn next_deadline(&self) -> Option<u64> {
+        self.0.next_deadline()
+    }
+    fn stranded(&self, now: u64) -> usize {
+        self.0.stranded(now)
+    }
+}
+#[test]
+fn shared_host_ceiling_serializes_siblings_and_independent_audit_rejects_bad_policy() {
+    let mut corpus = fixture();
+    let mut sibling = corpus.machines[0].clone();
+    sibling.id = "m02".into();
+    corpus.machines.push(sibling);
+    corpus.host_memory_groups.insert(
+        "host".into(),
+        HostMemoryGroup {
+            members: ["m01".into(), "m02".into()].into_iter().collect(),
+            this_runner_is_admission_authority: true,
+            ceiling_bytes: 32 * 1024 * 1024 * 1024,
+            unmatched_owned_bytes: 0,
+            basis: HostMemoryGroupBasis::CaptureSnapshot,
+        },
+    );
+    corpus.traces[0].initially_attached.push("m02".into());
+    for (entry, machine) in corpus.traces[0].arrivals.iter_mut().zip(["m01", "m02"]) {
+        entry.pinned_machine = Some(machine.into());
+        entry.reservation.memory_bytes = 20 * 1024 * 1024 * 1024;
+        entry.historical_machine = Some(machine.into());
+    }
+    let model = ServiceModel::build(&corpus);
+    let trace = &corpus.traces[0];
+    let good = run_with_policy(&corpus, trace, &model, 0, 1.25, ChargeParity::default()).unwrap();
+    assert!(good.violations.is_empty(), "{:?}", good.violations);
+    assert_eq!(good.placements.len(), 2);
+    assert!(
+        good.placements[1].start_ms >= good.placements[0].start_ms + good.placements[0].service_ms
+    );
+    assert!(good.shared_memory_refusals > 0);
+    assert_eq!(
+        good.grouped_host_busy_ms,
+        good.placements
+            .iter()
+            .map(|p| u128::from(p.service_ms))
+            .sum::<u128>()
+    );
+    assert_eq!(
+        discrete(good),
+        discrete(run_trace(&corpus, trace, &model, 0, 1.25).unwrap())
+    );
+    let bad = run_with_policy(&corpus, trace, &model, 0, 1.25, Overcommit::default()).unwrap();
+    assert_eq!(bad.placements.len(), 2);
+    assert_eq!(
+        bad.violations.get("admission_violation:shared_memory"),
+        Some(&1)
+    );
+}
+
+#[derive(Default)]
+struct ObserveHolds {
+    policy: DispatcherPolicy,
+    announced: usize,
+    generation: u64,
+    reverse: bool,
+}
+impl PlacementPolicy for ObserveHolds {
+    fn apply(&mut self, command: PolicyCommand, now: u64) -> Effects {
+        if let PolicyCommand::Room(_, generation, _, room) = &command {
+            if self.generation != *generation {
+                assert!(
+                    room.holds.is_empty(),
+                    "a new executor process inherits no holds"
+                );
+                self.generation = *generation;
+            }
+            if !room.holds.is_empty() {
+                assert!(now >= 2, "executor cannot hold an undelivered offer");
+                self.announced += 1;
+            }
+        }
+        let mut effects = self.policy.apply(command, now);
+        if self.reverse {
+            effects.assigned.reverse();
+        }
+        effects
+    }
+    fn reserved_on_link(&self, machine: &str, generation: u64) -> Vec<String> {
+        self.policy.reserved_on_link(machine, generation)
+    }
+    fn next_deadline(&self) -> Option<u64> {
+        self.policy.next_deadline()
+    }
+    fn stranded(&self, now: u64) -> usize {
+        self.policy.stranded(now)
+    }
+}
+#[test]
+fn executor_hold_is_installed_after_delivery_and_survives_refusal_until_reoffer() {
+    let mut corpus = fixture();
+    for entry in &mut corpus.traces[0].arrivals {
+        entry.reserve_from_ms = 0;
+    }
+    let model = ServiceModel::build(&corpus);
+    let run = run_with_policy(
+        &corpus,
+        &corpus.traces[0],
+        &model,
+        0,
+        1.25,
+        ObserveHolds::default(),
+    )
+    .unwrap();
+    assert!(run.violations.is_empty(), "{:?}", run.violations);
+    assert_eq!(run.placements.len(), 2);
+    assert!(run.headroom_holds_installed > 0);
+    assert_eq!(run.headroom_holds_lost, 0);
+    assert_eq!(run.headroom_reasks, 0);
+    assert!(run.entries.iter().all(|entry| entry.completed));
+    corpus.traces[0].events = vec![
+        MachineEvent {
+            at_ms: 10,
+            sequence: 0,
+            machine: "m01".into(),
+            kind: MachineEventKind::Detach,
+            capacity: None,
+        },
+        MachineEvent {
+            at_ms: 20,
+            sequence: 1,
+            machine: "m01".into(),
+            kind: MachineEventKind::Attach,
+            capacity: None,
+        },
+    ];
+    let restarted = run_with_policy(
+        &corpus,
+        &corpus.traces[0],
+        &model,
+        0,
+        1.25,
+        ObserveHolds::default(),
+    )
+    .unwrap();
+    assert!(
+        restarted.violations.is_empty(),
+        "{:?}",
+        restarted.violations
+    );
+    assert!(restarted.entries.iter().all(|entry| entry.completed));
+    assert_eq!(restarted.headroom_holds_lost, 0);
+    assert_eq!(restarted.offers_refused_at_delivery, 1);
+    assert_eq!(
+        restarted
+            .placements
+            .iter()
+            .filter(|p| p.entry_id == "e1")
+            .count(),
+        2
+    );
+    let mut reversed_race = false;
+    for seed in 0..8 {
+        let reversed = run_with_policy(
+            &corpus,
+            &corpus.traces[0],
+            &model,
+            seed,
+            1.25,
+            ObserveHolds {
+                reverse: true,
+                ..ObserveHolds::default()
+            },
+        )
+        .unwrap();
+        assert!(reversed.violations.is_empty(), "{:?}", reversed.violations);
+        assert!(reversed.entries.iter().all(|entry| entry.completed));
+        if reversed.offers_refused_at_delivery == 1 {
+            reversed_race = true;
+            break;
+        }
+    }
+    assert!(
+        reversed_race,
+        "seeded delivery must cover the reversed-effects reserve-first race"
+    );
+}
+
+#[test]
+fn pressure_evicts_executor_hold_and_lift_reasks_without_spinning() {
+    let mut corpus = fixture();
+    for entry in &mut corpus.traces[0].arrivals {
+        entry.reserve_from_ms = 0;
+    }
+    corpus.traces[0].events = vec![
+        MachineEvent {
+            at_ms: 10,
+            sequence: 0,
+            machine: "m01".into(),
+            kind: MachineEventKind::PressureOpen,
+            capacity: None,
+        },
+        MachineEvent {
+            at_ms: 20,
+            sequence: 1,
+            machine: "m01".into(),
+            kind: MachineEventKind::PressureClose,
+            capacity: None,
+        },
+    ];
+    let model = ServiceModel::build(&corpus);
+    let run = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+    assert!(run.violations.is_empty(), "{:?}", run.violations);
+    assert_eq!(run.headroom_holds_lost, 1);
+    assert_eq!(run.headroom_reasks, 1);
+    assert_eq!(run.placements.len(), 2);
+    assert!(run.entries.iter().all(|entry| entry.completed));
+}
+
+#[test]
+fn withdrawing_a_refused_reserved_entry_releases_its_executor_hold() {
+    let mut corpus = fixture();
+    for entry in &mut corpus.traces[0].arrivals {
+        entry.reserve_from_ms = 0;
+    }
+    corpus.traces[0].arrivals[1].at_ms = 1;
+    corpus.traces[0].arrivals[1].queued_at_unix_ms = SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + 1;
+    corpus.traces[0].arrivals[1].withdrawal_ms = Some(10);
+    let model = ServiceModel::build(&corpus);
+    let run = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+    assert!(run.violations.is_empty(), "{:?}", run.violations);
+    assert!(run.headroom_holds_installed > 0);
+    assert_eq!(run.headroom_holds_lost, 0);
+    assert_eq!(run.placements.len(), 1);
+    assert!(
+        run.entries
+            .iter()
+            .find(|entry| entry.entry_id == "e2")
+            .unwrap()
+            .withdrawn
+    );
+    let mut second = corpus.machines[0].clone();
+    second.id = "m02".into();
+    corpus.machines.push(second);
+    corpus.traces[0].arrivals[1].withdrawal_ms = None;
+    corpus.traces[0].events.push(MachineEvent {
+        at_ms: 20,
+        sequence: 0,
+        machine: "m02".into(),
+        kind: MachineEventKind::Attach,
+        capacity: None,
+    });
+    let model = ServiceModel::build(&corpus);
+    let elsewhere = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+    assert!(
+        elsewhere.violations.is_empty(),
+        "{:?}",
+        elsewhere.violations
+    );
+    assert_eq!(
+        elsewhere
+            .placements
+            .iter()
+            .find(|p| p.entry_id == "e2")
+            .unwrap()
+            .machine_id,
+        "m02"
+    );
+}
+
+#[test]
+fn captured_raw_memory_fit_inputs_change_real_replay_placement() {
+    use super::super::super::placement_facts::HardKeyFacts;
+    let mut corpus = fixture();
+    let mut second = corpus.machines[0].clone();
+    second.id = "m02".into();
+    corpus.machines.push(second);
+    corpus.traces[0].initially_attached.push("m02".into());
+    corpus.traces[0].arrivals.truncate(1);
+    let budget = corpus.machines[0].memory_budget_bytes;
+    for machine in ["m01", "m02"] {
+        let entry = &mut corpus.traces[0].arrivals[0];
+        entry
+            .process_evidence_by_machine
+            .insert(machine.into(), Default::default());
+        entry.hard_key_facts_by_machine.insert(
+            machine.into(),
+            HardKeyFacts {
+                total_bytes: Some(budget),
+                standing_bytes: Some(0),
+                memory_budget_bytes: Some(budget),
+                bound_bytes: None,
+                context: machine.into(),
+                kernel_kills: true,
+                memory_fit_demand_bytes: None,
+                memory_fit_floor_bytes: None,
+            },
+        );
+    }
+    for (demand, floor) in [(true, false), (false, true), (true, true)] {
+        for disfavoured in ["m01", "m02"] {
+            for (machine, facts) in &mut corpus.traces[0].arrivals[0].hard_key_facts_by_machine {
+                facts.memory_fit_demand_bytes =
+                    (demand && machine == disfavoured).then_some(budget * 2);
+                facts.memory_fit_floor_bytes =
+                    (floor && machine == disfavoured).then_some(budget * 2);
+            }
+            let model = ServiceModel::build(&corpus);
+            let run = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+            assert!(run.violations.is_empty(), "{:?}", run.violations);
+            assert_eq!(run.placements.len(), 1);
+            assert_ne!(run.placements[0].machine_id, disfavoured);
+        }
+    }
+}
+
+#[test]
+fn frozen_safety_dominance_rejects_crossed_and_inapplicable_facts() {
+    let chosen = HardKey {
+        clamped: true,
+        ..HardKey::default()
+    };
+    assert!(audit::strictly_safer(HardKey::default(), chosen));
+    assert!(!audit::strictly_safer(
+        HardKey {
+            deferred: true,
+            ..HardKey::default()
+        },
+        chosen,
+    ));
+    assert!(!audit::strictly_safer(
+        HardKey {
+            unmeasured_capacity: Some(Some(100)),
+            ..HardKey::default()
+        },
+        chosen,
+    ));
+    assert!(!audit::strictly_safer(chosen, chosen));
+}
+
+#[derive(Default)]
+struct ForceUnsafe(Overcommit);
+impl PlacementPolicy for ForceUnsafe {
+    fn apply(&mut self, command: PolicyCommand, now: u64) -> Effects {
+        let mut effects = self.0.apply(command, now);
+        for assignment in &mut effects.assigned {
+            assignment.executor_id = "m01".into();
+        }
+        effects
+    }
+    fn next_deadline(&self) -> Option<u64> {
+        self.0.next_deadline()
+    }
+    fn stranded(&self, now: u64) -> usize {
+        self.0.stranded(now)
+    }
+}
+
+#[test]
+fn safety_audit_checks_admissible_alternatives_and_defends_process_refusals() {
+    use super::super::super::{placement_facts::HardKeyFacts, resource_profiles::ProcessDemand};
+    let mut corpus = fixture();
+    let mut second = corpus.machines[0].clone();
+    second.id = "m02".into();
+    corpus.machines.push(second);
+    corpus.traces[0].initially_attached.push("m02".into());
+    corpus.traces[0].arrivals.truncate(1);
+    let budget = corpus.machines[0].memory_budget_bytes;
+    for machine in ["m01", "m02"] {
+        let entry = &mut corpus.traces[0].arrivals[0];
+        entry
+            .process_evidence_by_machine
+            .insert(machine.into(), Default::default());
+        entry.hard_key_facts_by_machine.insert(
+            machine.into(),
+            HardKeyFacts {
+                total_bytes: Some(budget),
+                standing_bytes: Some(0),
+                memory_budget_bytes: Some(budget),
+                bound_bytes: None,
+                context: machine.into(),
+                kernel_kills: true,
+                memory_fit_demand_bytes: (machine == "m01").then_some(budget * 2),
+                memory_fit_floor_bytes: None,
+            },
+        );
+    }
+    let model = ServiceModel::build(&corpus);
+    let run = run_with_policy(
+        &corpus,
+        &corpus.traces[0],
+        &model,
+        0,
+        1.25,
+        ForceUnsafe::default(),
+    )
+    .unwrap();
+    assert_eq!(run.memory_safety_starts, 1);
+    assert_eq!(run.memory_safety_regressions, 1);
+    corpus.traces[0].events.push(MachineEvent {
+        at_ms: 1,
+        sequence: 0,
+        machine: "m02".into(),
+        kind: MachineEventKind::PressureOpen,
+        capacity: None,
+    });
+    let braked = run_with_policy(
+        &corpus,
+        &corpus.traces[0],
+        &model,
+        0,
+        1.25,
+        ForceUnsafe::default(),
+    )
+    .unwrap();
+    assert_eq!(braked.memory_safety_starts, 1);
+    assert_eq!(braked.memory_safety_regressions, 0);
+    corpus.traces[0].events.clear();
+    corpus.traces[0].arrivals[0]
+        .process_evidence_by_machine
+        .get_mut("m01")
+        .unwrap()
+        .demand = Some(ProcessDemand {
+        peak_bytes: budget * 2,
+        name: Some("rustc".into()),
+        suite: None,
+        measured_on: Some("m01".into()),
+        kills_here: None,
+        basis: ProcessDemandBasis::ThisPlatform,
+    });
+    let model = ServiceModel::build(&corpus);
+    let baseline = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+    assert!(baseline.violations.is_empty(), "{:?}", baseline.violations);
+    assert_eq!(baseline.placements[0].machine_id, "m02");
+    let refused = run_with_policy(
+        &corpus,
+        &corpus.traces[0],
+        &model,
+        0,
+        1.25,
+        ForceUnsafe::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        refused.violations.get("admission_violation:process_fit"),
+        Some(&1)
+    );
+    assert_eq!(
+        refused.violations.get("admission_violation:candidate_set"),
+        Some(&1)
+    );
+    assert_eq!(refused.offers_refused_at_delivery, 0);
+    assert!(refused.entries[0].expired);
+    assert_eq!(
+        refused.entries[0].exit_ms,
+        corpus.traces[0].arrivals[0].horizon_ms
+    );
+}
+
+pub(in crate::fleet::placement_sim) fn campaign_fixture() -> Corpus {
+    use super::super::super::placement_facts::HardKeyFacts;
+    let mut corpus = fixture();
+    let mut second = corpus.machines[0].clone();
+    second.id = "m02".into();
+    corpus.machines.push(second);
+    let budget = corpus.machines[0].memory_budget_bytes;
+    for (trace_id, clamped) in [("name-tie", false), ("safety-dominance", true)] {
+        let mut trace = corpus.traces[0].clone();
+        trace.id = trace_id.into();
+        trace.initially_attached = vec!["m01".into(), "m02".into()];
+        trace.arrivals.truncate(1);
+        let entry = &mut trace.arrivals[0];
+        entry.id = format!("{trace_id}-entry");
+        for machine in ["m01", "m02"] {
+            entry
+                .process_evidence_by_machine
+                .insert(machine.into(), Default::default());
+            entry.hard_key_facts_by_machine.insert(
+                machine.into(),
+                HardKeyFacts {
+                    total_bytes: Some(budget),
+                    standing_bytes: Some(0),
+                    memory_budget_bytes: Some(budget),
+                    bound_bytes: None,
+                    context: machine.into(),
+                    kernel_kills: true,
+                    memory_fit_demand_bytes: (clamped && machine == "m01").then_some(budget * 2),
+                    memory_fit_floor_bytes: None,
+                },
+            );
+            for _ in 0..super::super::service::SUPPORT_THRESHOLD {
+                trace.service_evidence.push(ServiceEvidence {
+                    machine: machine.into(),
+                    work_class: PlacementWorkClass::ReviewChecks,
+                    duration_ms: 100,
+                    warm: Some(false),
+                });
+            }
+        }
+        corpus.traces.push(trace);
+    }
+    corpus.header.command_class_coverage.check_arrivals = 4;
+    corpus.header.command_class_coverage.classified_checks = 4;
+    for coverage in [
+        &mut corpus.header.evidence_coverage,
+        &mut corpus.header.hard_key_input_coverage,
+    ] {
+        coverage.arrivals = 4;
+        coverage.absent_arrivals = 2;
+        coverage.machine_pairs = 8;
+        coverage.absent_machine_pairs = 4;
+    }
+    corpus.header.release_policy.arrivals.before = 4;
+    corpus
+}
+
+#[test]
+fn recorded_class_prior_reservations_pass_through_engine_and_audit() {
+    use crate::fleet::{placement_facts::MemoryFit, resource_profiles::*, selection};
+    use cairn_common::executor_protocol::{
+        DurationFallback, ExecutionWarmth, ExecutorCapabilities, ReservationFallback,
+        ResourceReservation, ResourceReservationSource,
+    };
+    const GIB: u64 = 1 << 30;
+    let context = ProfileContext {
+        executor_class: "fixture".into(),
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        toolchain_fingerprint: String::new(),
+    };
+    // This tests pass-through, not reconstruction of captured resolution:
+    // the journal does not contain the per-machine own-evidence rationale.
+    for bound in [None, Some(8 * GIB)] {
+        let caps: ExecutorCapabilities = serde_json::from_value(json!({
+            "os":"linux", "arch":"x86_64", "logicalCores":8,
+            "memoryBudgetBytes":32 * GIB,
+            "serviceBounds":bound.map(|bytes| json!({"memoryMaxBytes":bytes}))
+        }))
+        .unwrap();
+        let ceiling = selection::prior_share_ceiling(&caps).unwrap();
+        if bound.is_some() {
+            assert!(
+                ceiling
+                    < selection::prior_share_ceiling(
+                        &serde_json::from_value(json!({
+                            "os":"linux", "arch":"x86_64", "logicalCores":8,
+                            "memoryBudgetBytes":32 * GIB
+                        }))
+                        .unwrap()
+                    )
+                    .unwrap()
+            );
+        }
+        for own in 0..4 {
+            let recorded = ResourceReservation {
+                memory_bytes: GIB,
+                source: if own == 1 {
+                    ResourceReservationSource::Learned
+                } else {
+                    ResourceReservationSource::Unmeasured
+                },
+                ..ResourceReservation::default()
+            };
+            let mut rationale = selection::unresolved_rationale(&recorded);
+            rationale.sample_count = u64::from(own == 2);
+            if own == 3 {
+                rationale.fallback = Some(ReservationFallback::FleetPrior);
+            }
+            let evidence = ProcessEvidence {
+                demand: Some(ProcessDemand {
+                    peak_bytes: 20 * GIB,
+                    basis: ProcessDemandBasis::ClassPrior { platform: None },
+                    name: None,
+                    suite: None,
+                    measured_on: None,
+                    kills_here: None,
+                }),
+                ..ProcessEvidence::default()
+            };
+            let mut resolved = ResolvedResourceProfile {
+                reservation: recorded.clone(),
+                learned_estimate: None,
+                rationale,
+                duration: unmeasured_duration(
+                    CellCommandClass::CargoTest,
+                    &context,
+                    None,
+                    ExecutionWarmth::default(),
+                    DurationFallback::NoCommandIdentity,
+                ),
+                memory_fit: MemoryFit::Unknown,
+                memory_fit_demand_bytes: None,
+                memory_fit_floor_bytes: None,
+                process_evidence: evidence.clone(),
+            };
+            resolved.charge_measured_peak(caps.memory_budget_bytes, 8);
+            resolved.charge_class_prior(Some(ceiling));
+            if own == 0 {
+                let demand = evidence.demand.as_ref().unwrap().demand_bytes();
+                assert_eq!(
+                    resolved.reservation.memory_charge_bytes(),
+                    demand.min(ceiling)
+                );
+                assert!(
+                    resolved.reservation.memory_charge_bytes() > recorded.memory_charge_bytes()
+                );
+            } else {
+                assert_eq!(resolved.reservation, recorded);
+            }
+            // Replaying an already-resolved charge is pass-through too;
+            // this does not exercise serial batch profile resolution.
+            for reservation in [recorded, resolved.reservation] {
+                let mut corpus = fixture();
+                corpus.traces[0].arrivals.truncate(1);
+                let era = corpus.peer_protocol_era().unwrap();
+                let entry = &mut corpus.traces[0].arrivals[0];
+                entry.reservation = reservation.clone();
+                entry
+                    .process_evidence_by_machine
+                    .insert("m01".into(), evidence.clone());
+                let slots = CompileSlots { slots: 1, width: 8 };
+                let expected = Need::of(
+                    &reservation,
+                    entry.command_class,
+                    cairn_common::wire_vocabulary::CellAdmissionKind::Command,
+                    false,
+                    PipeFloorWork::Process,
+                    true,
+                    None,
+                    slots,
+                );
+                assert_eq!(
+                    audit::executor_need(era, entry, &corpus.machines[0], slots).unwrap(),
+                    expected
+                );
+                let model = ServiceModel::build(&corpus);
+                let run = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+                let snapshots = &run.reservation_table["e1"]["m01"];
+                assert!(!snapshots.is_empty());
+                for snapshot in snapshots {
+                    assert_eq!(
+                        serde_json::to_vec(&snapshot["reservation"]).unwrap(),
+                        serde_json::to_vec(&serde_json::to_value(&reservation).unwrap()).unwrap(),
+                    );
+                    assert_eq!(snapshot["need"]["memory_bytes"], expected.memory_bytes);
+                    assert_eq!(
+                        snapshot["need"]["budget_memory_bytes"],
+                        expected.budget_memory_bytes
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn counterfactual_unclassified_override_reaches_policy_and_executor_fits() {
+    const GIB: u64 = 1 << 30;
+    let mut corpus = fixture();
+    let mut resident = corpus.traces[0].arrivals[0].clone();
+    resident.id = "resident".into();
+    corpus.traces[0].initial_running.push(InitialRunning {
+        arrival: resident,
+        machine: "m01".into(),
+        remaining_ms: 500,
+    });
+    corpus.traces[0].arrivals.truncate(1);
+    let entry = &mut corpus.traces[0].arrivals[0];
+    entry.command_class = CellCommandClass::Other;
+    entry.priority = CellPriority::AgentInteractive;
+    entry.reservation.memory_bytes = 40 * GIB;
+    let model = ServiceModel::build(&corpus);
+    let trace = &corpus.traces[0];
+    let era = corpus.peer_protocol_era().unwrap();
+    let ordinary = run_trace(&corpus, trace, &model, 0, 1.25).unwrap();
+    let counterfactual = run_trace_force_classified(&corpus, trace, &model, 0, 1.25).unwrap();
+    assert_eq!(ordinary.placements.len(), 1);
+    assert_eq!(counterfactual.placements.len(), 1);
+    assert!(ordinary.placements[0].start_ms >= 500);
+    assert!(counterfactual.placements[0].start_ms < 500);
+    assert!(ordinary.violations.is_empty(), "{:?}", ordinary.violations);
+    assert!(
+        counterfactual.violations.is_empty(),
+        "{:?}",
+        counterfactual.violations
+    );
+    let machine = &corpus.machines[0];
+    let slots = CompileSlots { slots: 1, width: 8 };
+    let mut room = AnnouncedRoom {
+        standing: StandingRoom::default(),
+        slots,
+        compiling: 1,
+        test_cores: 0,
+        cores: Allowance {
+            limit: 8,
+            committed: 8,
+        },
+        memory: Some(MemoryRoom {
+            available_bytes: 32 * GIB,
+            owed_bytes: GIB,
+            total_bytes: 32 * GIB,
+        }),
+        memory_budget: None,
+        disk: None,
+        disk_budget: None,
+        reclaimable_memory_bytes: 0,
+        alone: None,
+        provisioning: vec![],
+        holds: vec![],
+        closures: vec![],
+    };
+    for force_classified in [false, true] {
+        let need = audit::executor_need_with_options(
+            era,
+            &trace.arrivals[0],
+            machine,
+            slots,
+            EngineOptions {
+                force_classified,
+                fault: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(need.unclassified, !force_classified);
+        assert_eq!(need.memory_bytes, 40 * GIB);
+        if force_classified {
+            assert_eq!(fits(&room, &need), Ok(()));
+        } else {
+            assert!(matches!(fits(&room, &need), Err(RoomShort::Memory(_))));
+        }
+    }
+    room.compiling = 0;
+    assert_eq!(
+        fits(
+            &room,
+            &audit::executor_need(era, &trace.arrivals[0], machine, slots).unwrap()
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn counterfactual_seam_covers_all_admission_need_construction_sites() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fleet/placement_sim");
+    let mut constructors = BTreeMap::new();
+    for file in std::fs::read_dir(root).unwrap() {
+        let path = file.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") || name.ends_with("_tests.rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        let count = source.matches("Need::of(").count()
+            + source.matches("assemble_candidate(CandidateInputs").count();
+        if count > 0 {
+            constructors.insert(name.to_owned(), count);
+        }
+    }
+    assert_eq!(
+        constructors,
+        BTreeMap::from([("audit.rs".to_owned(), 1), ("engine.rs".to_owned(), 1)])
+    );
+    let engine = include_str!("engine.rs");
+    let audit = include_str!("audit.rs");
+    // Three audit reconstructions: shared blockage, seeded occupants, and a handed candidate's
+    // authoritative need. An assignment outside the handed set reconstructs nothing.
+    assert_eq!(
+        engine.matches("audit::executor_need_with_options(").count(),
+        3
+    );
+    assert!(!engine.contains("audit::executor_need("));
+    assert!(!engine.contains("unwrap_or_else(|| {\n                    audit::"));
+    // The audit constructor reads source inputs only; each path takes one era judgement.
+    assert!(audit.contains(
+        "pub(super) fn executor_need_with_options(\n    era: PeerProtocolEra,\n    entry: &Arrival,\n    machine: &Machine,\n    slots: cairn_common::executor_protocol::CompileSlots,\n    _options: super::engine::EngineOptions,\n) -> Result<Need, String> {"
+    ));
+    for forbidden in [
+        "Candidate",
+        "Assignment",
+        "charge_id",
+        "CellAdmissionKind::",
+    ] {
+        assert!(!audit.contains(forbidden), "audit.rs names {forbidden}");
+    }
+    assert!(!engine.contains("CellAdmissionKind::"));
+    assert_eq!(audit.matches("judged_kind(").count(), 1);
+    assert!(audit.contains("era.judged_kind(entry.admission_kind, machine)?,"));
+    assert_eq!(engine.matches("judged_kind(").count(), 1);
+    assert!(engine.contains(
+        "admission_kind: source\n                .era\n                .judged_kind(entry.admission_kind, &source.machine)?,"
+    ));
+    // The adapter's need is read once, for parity; charges, holds and deliveries use the audit's.
+    assert_eq!(engine.matches("handed.candidate").count(), 1);
+    assert!(engine.contains("let adapter = &handed.candidate.need;\n        if *adapter != need {"));
+    assert!(!engine.contains("candidate.need.clone()"));
+    assert!(engine.contains(
+        "let Some(outcome) = self.outcomes.get(&a.entry_id) else {\n                audit::record(&mut self.result.violations, \"candidate_set\");\n                continue;\n            };"
+    ));
+    assert!(engine.contains(
+        "let Some(handed) = handed else {\n                self.refuse_outside_candidate_set(a);\n                continue;\n            };\n            let need = self.authoritative_need(&a.entry_id, &a.executor_id, handed)?;"
+    ));
+    // The decision timer spans the policy alone: capture precedes it, and reconstruction,
+    // parity and effects follow it.
+    assert_eq!(engine.matches("Instant::now()").count(), 1);
+    assert_eq!(engine.matches("self.policy.apply(").count(), 1);
+    assert_eq!(engine.matches(".dispatcher_cpu_us\n").count(), 1);
+    assert!(engine.contains(
+        "let start = Instant::now();\n        let effects = self.policy.apply(command, self.now);\n        self.result\n            .dispatcher_cpu_us\n            .push(start.elapsed().as_secs_f64() * 1_000_000.0);\n        self.effects(effects)?;"
+    ));
+    // Test-only seams: the classification counterfactual reaches both paths; faults reach one.
+    assert!(engine.contains("#[cfg(test)]\n    fault: Option<IntegrityFault>,"));
+    assert!(engine.contains(
+        "#[cfg(test)]\n        let candidate = self.options.corrupt_adapter(candidate);"
+    ));
+    assert!(engine
+        .contains("#[cfg(test)]\n            let source = self.options.corrupt_snapshot(source);"));
+    assert_eq!(engine.matches("IntegrityFault::").count(), 2);
+    assert!(engine.contains("#[cfg(test)]\n    force_classified: bool"));
+    assert!(engine.contains("#[cfg(test)]\n    pub(super) fn adjust(self, mut need: Need) -> Need"));
+    assert!(engine.contains(
+        "#[cfg(test)]\n        let candidate = Candidate {\n            need: self.options.adjust(candidate.need),"
+    ));
+    assert!(audit.contains("#[cfg(test)]\n    let need = _options.adjust(need);"));
+    assert!(engine.contains("#[cfg(test)]\npub(super) fn run_trace_force_classified("));
+    assert_eq!(engine.matches("force_classified: true").count(), 1);
+    assert_eq!(engine.matches("need.unclassified = false").count(), 1);
+    assert!(!audit.contains("need.unclassified ="));
+}
+
+/// The `unclassified = false` counterfactual, into `<CAIRN_PLACEMENT_REPLAY_DUMP>/counterfactual`;
+/// see `replay_dump`.
+#[test]
+fn dump_counterfactual_replay() {
+    let Some((fixtures, out)) = super::super::replay_dump::requested() else {
+        return;
+    };
+    super::super::replay_dump::dump(
+        &fixtures,
+        &out.join("counterfactual"),
+        run_trace_force_classified,
+        "force_classified",
+    )
+    .unwrap();
+}
+
+#[test]
+fn pre_1502_adapter_preserves_valid_standing_rank_and_entitlement() {
+    let mut corpus = fixture();
+    for standing in [false, true] {
+        let entry = &mut corpus.traces[0].arrivals[0];
+        entry.standing = standing;
+        entry.at_ms = 10;
+        entry.reserve_from_ms = if standing { 10 } else { 20 };
+        entry.queued_at_unix_ms = SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + entry.at_ms;
+        corpus.validate_seat_model().unwrap();
+        let entry = &corpus.traces[0].arrivals[0];
+        let seat = pre_1502_seat(corpus.header.seat_model, entry.standing);
+        for other_standing in [false, true] {
+            for now in [10, 60_000] {
+                let rank = queue_rank(entry.priority, entry.waiting_since_ms, entry.sequence, now);
+                let other_rank = queue_rank(entry.priority, 1, entry.sequence + 1, now);
+                assert_eq!(
+                    (standing, rank).cmp(&(other_standing, other_rank)),
+                    (seat.tier(now), rank).cmp(&(
+                        pre_1502_seat(corpus.header.seat_model, other_standing).tier(now),
+                        other_rank,
+                    ))
+                );
+            }
+        }
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.enqueue(
+            Waiting {
+                entry_id: entry.id.clone(),
+                seat,
+                priority: entry.priority,
+                queued_at_unix_ms: entry.waiting_since_ms,
+                sequence: entry.sequence,
+                horizon_unix_ms: entry.horizon_ms,
+                reserve_from_unix_ms: entry.reserve_from_ms,
+                candidates: HashMap::new(),
+                may_spill: true,
+            },
+            entry.at_ms,
+            &mut |_, _| true,
+        );
+        assert_eq!(
+            dispatcher.entitled_waiting().contains_key(&entry.id),
+            standing || entry.at_ms >= entry.reserve_from_ms
+        );
+        assert_eq!(
+            dispatcher.seat_of(&entry.id),
+            Some((seat, entry.reserve_from_ms)),
+            "the recorded reserve instant is not normalized"
+        );
+    }
+    let entry = &mut corpus.traces[0].arrivals[0];
+    entry.standing = true;
+    entry.reserve_from_ms = entry.at_ms + 1;
+    assert!(corpus.validate_seat_model().is_err());
+}
+
+#[test]
+fn absolute_queued_provenance_is_inert_within_the_valid_pre_seat_era() {
+    let mut corpus = fixture();
+    let mut resident = corpus.traces[0].arrivals[0].clone();
+    resident.id = "resident".into();
+    corpus.traces[0].initial_running.push(InitialRunning {
+        arrival: resident,
+        machine: "m01".into(),
+        remaining_ms: 100,
+    });
+    corpus.validate_seat_model().unwrap();
+    let model = ServiceModel::build(&corpus);
+    let before = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+    assert!(before.violations.is_empty(), "{:?}", before.violations);
+    assert_eq!(before.seeded_entries.len(), 1);
+    let resident = &before.seeded_entries[0];
+    assert_eq!(resident.entry_id, "resident");
+    assert!(resident.completed && !resident.expired && !resident.withdrawn);
+    assert_eq!(resident.exit_ms, 100);
+    assert!(before.entries.iter().all(|entry| entry.completed));
+    let mut shifted = corpus.clone();
+    for trace in &mut shifted.traces {
+        for entry in &mut trace.arrivals {
+            entry.queued_at_unix_ms += 1_000;
+        }
+        for resident in &mut trace.initial_running {
+            resident.arrival.queued_at_unix_ms += 2_000;
+        }
+    }
+    shifted.validate_seat_model().unwrap();
+    let model = ServiceModel::build(&shifted);
+    let after = run_trace(&shifted, &shifted.traces[0], &model, 0, 1.25).unwrap();
+    assert_eq!(discrete(before), discrete(after));
+}
+
+#[derive(Default)]
+struct YieldObservation {
+    held: bool,
+    released: bool,
+    consumed: bool,
+}
+
+struct ObserveYieldingRelease {
+    policy: DispatcherPolicy,
+    observation: std::rc::Rc<std::cell::RefCell<YieldObservation>>,
+}
+
+impl PlacementPolicy for ObserveYieldingRelease {
+    fn apply(&mut self, mut command: PolicyCommand, now: u64) -> Effects {
+        if let PolicyCommand::Enqueue(waiting) = &mut command {
+            // Synthetic seats exercise transport of real dispatcher effects;
+            // production replay constructs seats only through its era adapter.
+            waiting.seat = if waiting.entry_id == "e1" {
+                super::super::super::seat::Seat::Deferred
+            } else {
+                super::super::super::seat::Seat::Ordinary
+            };
+        }
+        if let PolicyCommand::Room(_, _, _, room) = &command {
+            let mut observation = self.observation.borrow_mut();
+            let holds_deferred = room.holds.iter().any(|hold| hold.entry_id == "e1");
+            if observation.released && !observation.consumed {
+                assert!(
+                    !holds_deferred,
+                    "the engine must consume the release before announcing"
+                );
+                observation.consumed = true;
+            } else if holds_deferred {
+                observation.held = true;
+            }
+        }
+        let effects = self.policy.apply(command, now);
+        if effects
+            .released
+            .iter()
+            .any(|(id, machine, generation)| id == "e1" && machine == "m01" && *generation == 1)
+        {
+            let mut observation = self.observation.borrow_mut();
+            assert!(
+                observation.held,
+                "the deferred offer must have installed an executor hold"
+            );
+            observation.released = true;
+        }
+        effects
+    }
+
+    fn reserved_on_link(&self, machine: &str, generation: u64) -> Vec<String> {
+        self.policy.reserved_on_link(machine, generation)
+    }
+
+    fn next_deadline(&self) -> Option<u64> {
+        self.policy.next_deadline()
+    }
+
+    fn stranded(&self, now: u64) -> usize {
+        self.policy.stranded(now)
+    }
+}
+
+#[test]
+fn ordinary_arrival_releases_a_deferred_executor_hold_end_to_end() {
+    let mut corpus = fixture();
+    let mut resident = corpus.traces[0].arrivals[0].clone();
+    resident.id = "resident".into();
+    corpus.traces[0].initial_running.push(InitialRunning {
+        arrival: resident,
+        machine: "m01".into(),
+        remaining_ms: 100,
+    });
+    for entry in &mut corpus.traces[0].arrivals {
+        entry.reserve_from_ms = 0;
+    }
+    let ordinary = &mut corpus.traces[0].arrivals[1];
+    ordinary.at_ms = 10;
+    ordinary.queued_at_unix_ms = SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + ordinary.at_ms;
+    let observation = std::rc::Rc::new(std::cell::RefCell::new(YieldObservation::default()));
+    let model = ServiceModel::build(&corpus);
+    let run = run_with_policy(
+        &corpus,
+        &corpus.traces[0],
+        &model,
+        0,
+        1.25,
+        ObserveYieldingRelease {
+            policy: DispatcherPolicy::default(),
+            observation: observation.clone(),
+        },
+    )
+    .unwrap();
+    let observation = observation.borrow();
+    assert!(observation.held && observation.released && observation.consumed);
+    assert!(run.headroom_holds_installed > 0);
+    assert!(run.violations.is_empty(), "{:?}", run.violations);
+    assert!(run.entries.iter().all(|entry| entry.completed));
+}
+
+#[test]
+fn one_peer_protocol_era_feeds_candidate_filtering_audit_and_capacity_events() {
+    let feature = historical_live_gate();
+    let mut corpus = fixture();
+    for entry in &mut corpus.traces[0].arrivals {
+        entry.at_ms = 5;
+        entry.queued_at_unix_ms = SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + entry.at_ms;
+        entry.required_peer_features = vec![feature.name().into()];
+    }
+    let era = corpus.peer_protocol_era().unwrap();
+    let entry = &corpus.traces[0].arrivals[0];
+    let at_basis = &corpus.machines[0];
+    let mut older_machine = at_basis.clone();
+    older_machine.peer_protocol_version = feature.since() - 1;
+    assert!(audit::hard_violations(era, entry, at_basis).is_empty());
+    assert_eq!(
+        audit::hard_violations(era, entry, &older_machine),
+        ["peer_features"]
+    );
+    let model = ServiceModel::build(&corpus);
+    let admitted = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+    assert_eq!(admitted.placements.len(), 2);
+    let mut filtered = corpus.clone();
+    filtered.machines[0] = older_machine.clone();
+    let run = run_trace(&filtered, &filtered.traces[0], &model, 0, 1.25).unwrap();
+    assert!(run.placements.is_empty() && run.violations.is_empty());
+    let mut replaced = corpus.clone();
+    replaced.traces[0].events.push(MachineEvent {
+        at_ms: 1,
+        sequence: 0,
+        machine: "m01".into(),
+        kind: MachineEventKind::DrainOff,
+        capacity: Some(older_machine),
+    });
+    let run = run_trace(&replaced, &replaced.traces[0], &model, 0, 1.25).unwrap();
+    assert!(run.placements.is_empty() && run.violations.is_empty());
+}
+
+/// Records what the engine tells a policy about offers, around any inner policy.
+struct Observed<P> {
+    policy: P,
+    log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+}
+impl<P: PlacementPolicy> PlacementPolicy for Observed<P> {
+    fn configure_shared(&mut self, corpus: &Corpus) -> Result<(), String> {
+        self.policy.configure_shared(corpus)
+    }
+    fn apply(&mut self, command: PolicyCommand, now: u64) -> Effects {
+        let heard = match &command {
+            PolicyCommand::Claimed(id, machine) => Some(format!("claimed:{id}@{machine}")),
+            PolicyCommand::Decline(a) => Some(format!("declined:{}@{}", a.entry_id, a.executor_id)),
+            _ => None,
+        };
+        self.log.borrow_mut().extend(heard);
+        let effects = self.policy.apply(command, now);
+        self.log.borrow_mut().extend(
+            effects
+                .assigned
+                .iter()
+                .map(|a| format!("offered:{}@{}", a.entry_id, a.executor_id)),
+        );
+        effects
+    }
+    fn reserved_on_link(&self, machine: &str, generation: u64) -> Vec<String> {
+        self.policy.reserved_on_link(machine, generation)
+    }
+    fn next_deadline(&self) -> Option<u64> {
+        self.policy.next_deadline()
+    }
+    fn stranded(&self, now: u64) -> usize {
+        self.policy.stranded(now)
+    }
+}
+fn observed<P>(policy: P) -> (Observed<P>, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+    let log = std::rc::Rc::default();
+    (
+        Observed {
+            policy,
+            log: std::rc::Rc::clone(&log),
+        },
+        log,
+    )
+}
+
+#[test]
+fn adapter_or_snapshot_corruption_stops_the_harness_before_any_charge() {
+    let corpus = fixture();
+    let model = ServiceModel::build(&corpus);
+    let trace = &corpus.traces[0];
+    for (fault, expected) in [
+        (
+            IntegrityFault::AdapterNeed,
+            "adapter need diverges from audit reconstruction",
+        ),
+        (IntegrityFault::UnboundSnapshot, "is not bound to it"),
+    ] {
+        let (policy, log) = observed(DispatcherPolicy::default());
+        let options = EngineOptions {
+            force_classified: false,
+            fault: Some(fault),
+        };
+        let error = run_with_options(&corpus, trace, &model, 0, 1.25, policy, options).unwrap_err();
+        assert!(
+            error.starts_with("admission parity:") && error.contains(expected),
+            "{fault:?}: {error}"
+        );
+        assert!(error.contains(" on m01"), "{error}");
+        // The first offer stops the run: no delivery, start or refusal reaches the policy.
+        let log = log.borrow();
+        assert_eq!(log.len(), 1, "{fault:?}: {log:?}");
+        assert!(
+            log[0].starts_with("offered:") && log[0].ends_with("@m01"),
+            "{log:?}"
+        );
+    }
+    let (policy, log) = observed(DispatcherPolicy::default());
+    let clean = run_with_options(
+        &corpus,
+        trace,
+        &model,
+        0,
+        1.25,
+        policy,
+        EngineOptions::default(),
+    )
+    .unwrap();
+    assert!(clean.violations.is_empty(), "{:?}", clean.violations);
+    assert_eq!(clean.placements.len(), 2);
+    assert_eq!(
+        log.borrow()
+            .iter()
+            .filter(|l| l.starts_with("claimed:"))
+            .count(),
+        2
+    );
+}
+
+/// Offers every entry on one machine it was never handed, then expires it at its horizon once
+/// the executor refuses.
+struct OutsideCandidateSet {
+    target: &'static str,
+    horizons: BTreeMap<String, u64>,
+    refused: BTreeMap<String, u64>,
+}
+impl OutsideCandidateSet {
+    fn new(target: &'static str) -> Self {
+        Self {
+            target,
+            horizons: BTreeMap::new(),
+            refused: BTreeMap::new(),
+        }
+    }
+}
+impl PlacementPolicy for OutsideCandidateSet {
+    fn apply(&mut self, command: PolicyCommand, now: u64) -> Effects {
+        match command {
+            PolicyCommand::Enqueue(entry) => {
+                assert!(!entry.candidates.contains_key(self.target));
+                self.horizons
+                    .insert(entry.entry_id.clone(), entry.horizon_unix_ms);
+                Effects {
+                    assigned: vec![Assignment {
+                        entry_id: entry.entry_id,
+                        executor_id: self.target.into(),
+                        generation: 1,
+                        seq: 0,
+                        reserve: false,
+                        authorized: false,
+                        shared_charge_id: None,
+                    }],
+                    ..Effects::default()
+                }
+            }
+            PolicyCommand::Decline(assignment) => {
+                self.refused.insert(
+                    assignment.entry_id.clone(),
+                    self.horizons[&assignment.entry_id],
+                );
+                Effects::default()
+            }
+            PolicyCommand::Deadline => {
+                let expired: Vec<_> = self
+                    .refused
+                    .iter()
+                    .filter(|(_, at)| **at <= now)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in &expired {
+                    self.refused.remove(id);
+                }
+                Effects {
+                    expired,
+                    ..Effects::default()
+                }
+            }
+            _ => Effects::default(),
+        }
+    }
+    fn next_deadline(&self) -> Option<u64> {
+        self.refused.values().copied().min()
+    }
+    fn stranded(&self, _: u64) -> usize {
+        0
+    }
+}
+
+#[test]
+fn assigning_outside_the_handed_set_is_a_measured_gate_with_no_charge_or_pending() {
+    use super::super::metrics::{gates, measure};
+    let mut corpus = fixture();
+    let mut second = corpus.machines[0].clone();
+    second.id = "m02".into();
+    corpus.machines.push(second);
+    corpus.traces[0].initially_attached.push("m02".into());
+    for entry in &mut corpus.traces[0].arrivals {
+        entry.pinned_machine = Some("m01".into());
+    }
+    let model = ServiceModel::build(&corpus);
+    let baseline = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+    assert!(baseline.violations.is_empty(), "{:?}", baseline.violations);
+    // A host ceiling below either entry's charge: any audit charge or shared check would record
+    // shared_memory, so its absence shows the invalid offer reached neither.
+    corpus.host_memory_groups.insert(
+        "host".into(),
+        HostMemoryGroup {
+            members: ["m01".into(), "m02".into()].into_iter().collect(),
+            this_runner_is_admission_authority: true,
+            ceiling_bytes: 512 * 1024 * 1024,
+            unmatched_owned_bytes: 0,
+            basis: HostMemoryGroupBasis::CaptureSnapshot,
+        },
+    );
+    let candidate_set = "admission_violation:candidate_set".to_owned();
+    for (target, expected) in [
+        (
+            "m02",
+            BTreeMap::from([
+                (candidate_set.clone(), 2),
+                ("admission_violation:pin".to_owned(), 2),
+            ]),
+        ),
+        ("m99", BTreeMap::from([(candidate_set.clone(), 2)])),
+    ] {
+        let (policy, log) = observed(OutsideCandidateSet::new(target));
+        let run = run_with_policy(&corpus, &corpus.traces[0], &model, 0, 1.25, policy).unwrap();
+        assert_eq!(run.violations, expected, "{target}");
+        assert!(run.placements.is_empty(), "{target}");
+        assert_eq!(run.offers_refused_at_delivery, 0, "{target}");
+        assert!(run
+            .entries
+            .iter()
+            .all(|e| e.expired && e.first_start_ms.is_none()));
+        let log = log.borrow();
+        let count = |prefix: &str| log.iter().filter(|l| l.starts_with(prefix)).count();
+        assert_eq!(
+            (count("offered:"), count("declined:"), count("claimed:")),
+            (2, 2, 0),
+            "{log:?}"
+        );
+        let failures = gates(
+            &measure(&[run]),
+            &measure(std::slice::from_ref(&baseline)),
+            &BTreeMap::new(),
+            None,
+        );
+        assert!(failures
+            .iter()
+            .any(|f| f.id == "admission_violation:candidate_set" && f.scope == "aggregate"));
+    }
+}
+
+#[test]
+fn capacity_change_between_offer_and_delivery_refuses_on_current_room_without_false_parity() {
+    let mut corpus = fixture();
+    corpus.traces[0].arrivals.truncate(1);
+    let mut shrunk = corpus.machines[0].clone();
+    shrunk.concurrency_limit = 4;
+    shrunk.total_memory_bytes = 512 * 1024 * 1024;
+    shrunk.memory_budget_bytes = 512 * 1024 * 1024;
+    corpus.traces[0].events.push(MachineEvent {
+        at_ms: 1,
+        sequence: 0,
+        machine: "m01".into(),
+        kind: MachineEventKind::DrainOff,
+        capacity: Some(shrunk.clone()),
+    });
+    let era = corpus.peer_protocol_era().unwrap();
+    let entry = &corpus.traces[0].arrivals[0];
+    let original = &corpus.machines[0];
+    let offered = audit::executor_need(era, entry, original, compile_slots(original)).unwrap();
+    let current = audit::executor_need(era, entry, &shrunk, compile_slots(&shrunk)).unwrap();
+    // Reconstructing from delivery-time capacity would disagree with the offer's adapter need.
+    assert_ne!(offered, current);
+    let model = ServiceModel::build(&corpus);
+    let (policy, log) = observed(Overcommit::default());
+    let run = run_with_policy(&corpus, &corpus.traces[0], &model, 0, 1.25, policy).unwrap();
+    // The offer was audited against its own snapshot and the room it was made in.
+    assert!(run.violations.is_empty(), "{:?}", run.violations);
+    assert_eq!(run.offers_refused_at_delivery, 1);
+    assert!(run.placements.is_empty());
+    assert!(run.entries[0].expired);
+    assert_eq!(*log.borrow(), ["offered:e1@m01", "declined:e1@m01"]);
+}
+
+#[test]
+fn adapter_and_audit_agree_for_both_admission_kinds_across_supported_peer_eras() {
+    use cairn_common::wire_vocabulary::CellAdmissionKind;
+    assert_eq!(PeerFeature::ResidencyBesideAlone.since(), 196);
+    for (basis, recorded) in [(194, 194), (197, 194), (197, 196), (197, 197)] {
+        for kind in [CellAdmissionKind::Command, CellAdmissionKind::Residency] {
+            for class in [CellCommandClass::Other, CellCommandClass::CargoCheck] {
+                let context = format!("{basis}/{recorded}/{kind:?}/{class:?}");
+                let mut corpus = fixture();
+                corpus.header.peer_protocol_basis = basis;
+                corpus.machines[0].peer_protocol_version = recorded;
+                corpus.traces[0].arrivals.truncate(1);
+                let entry = &mut corpus.traces[0].arrivals[0];
+                entry.admission_kind = kind;
+                entry.command_class = class;
+                let era = corpus.peer_protocol_era().unwrap();
+                let machine = &corpus.machines[0];
+                let survives = kind == CellAdmissionKind::Residency && recorded >= 196;
+                assert_eq!(
+                    era.judged_kind(kind, machine).unwrap() == CellAdmissionKind::Residency,
+                    survives,
+                    "{context}"
+                );
+                let entry = &corpus.traces[0].arrivals[0];
+                let need =
+                    audit::executor_need(era, entry, machine, compile_slots(machine)).unwrap();
+                assert_eq!(
+                    need.unclassified,
+                    class == CellCommandClass::Other && !survives,
+                    "{context}"
+                );
+                // Every offer passes the runtime parity stop under both option sets.
+                let model = ServiceModel::build(&corpus);
+                let trace = &corpus.traces[0];
+                for run in [
+                    run_trace(&corpus, trace, &model, 0, 1.25),
+                    run_trace_force_classified(&corpus, trace, &model, 0, 1.25),
+                ] {
+                    let run = run.unwrap_or_else(|error| panic!("{context}: {error}"));
+                    assert_eq!(run.placements.len(), 1, "{context}");
+                    assert!(run.violations.is_empty(), "{context}: {:?}", run.violations);
+                }
+            }
+        }
+    }
+}
+
+/// Production placement, plus offers for an entry the corpus lacks and for one that has not
+/// arrived yet, both sent once with the first enqueue.
+#[derive(Default)]
+struct PhantomAssignments {
+    policy: DispatcherPolicy,
+    sent: bool,
+}
+impl PlacementPolicy for PhantomAssignments {
+    fn configure_shared(&mut self, corpus: &Corpus) -> Result<(), String> {
+        self.policy.configure_shared(corpus)
+    }
+    fn apply(&mut self, command: PolicyCommand, now: u64) -> Effects {
+        let enqueue = matches!(command, PolicyCommand::Enqueue(_));
+        let mut effects = self.policy.apply(command, now);
+        if enqueue && !self.sent {
+            self.sent = true;
+            for entry_id in ["ghost", "e2"] {
+                effects.assigned.push(Assignment {
+                    entry_id: entry_id.into(),
+                    executor_id: "m01".into(),
+                    generation: 1,
+                    seq: 0,
+                    reserve: false,
+                    authorized: false,
+                    shared_charge_id: None,
+                });
+            }
+        }
+        effects
+    }
+    fn reserved_on_link(&self, machine: &str, generation: u64) -> Vec<String> {
+        self.policy.reserved_on_link(machine, generation)
+    }
+    fn next_deadline(&self) -> Option<u64> {
+        self.policy.next_deadline()
+    }
+    fn stranded(&self, now: u64) -> usize {
+        self.policy.stranded(now)
+    }
+}
+
+#[test]
+fn assigning_an_unknown_or_unarrived_entry_is_a_gate_without_outcome_charge_or_refusal() {
+    use super::super::metrics::{gates, measure};
+    let mut corpus = fixture();
+    let later = &mut corpus.traces[0].arrivals[1];
+    later.at_ms = 1;
+    later.queued_at_unix_ms = SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + 1;
+    let model = ServiceModel::build(&corpus);
+    let baseline = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+    assert!(baseline.violations.is_empty(), "{:?}", baseline.violations);
+    let (policy, log) = observed(PhantomAssignments::default());
+    let run = run_with_policy(&corpus, &corpus.traces[0], &model, 0, 1.25, policy).unwrap();
+    assert_eq!(
+        run.violations,
+        BTreeMap::from([("admission_violation:candidate_set".to_owned(), 2)])
+    );
+    // No outcome is invented for the phantom, and both real entries still run once each.
+    assert_eq!(
+        run.entries
+            .iter()
+            .map(|e| (e.entry_id.as_str(), e.completed))
+            .collect::<Vec<_>>(),
+        [("e1", true), ("e2", true)]
+    );
+    assert_eq!(run.placements.len(), 2);
+    assert_eq!(run.offers_refused_at_delivery, 0);
+    let log = log.borrow();
+    assert!(log.contains(&"offered:ghost@m01".to_owned()), "{log:?}");
+    assert!(!log.iter().any(|l| l.starts_with("declined:")), "{log:?}");
+    let failures = gates(
+        &measure(&[run]),
+        &measure(&[baseline]),
+        &BTreeMap::new(),
+        None,
+    );
+    assert!(failures
+        .iter()
+        .any(|f| f.id == "admission_violation:candidate_set" && f.scope == "aggregate"));
+}
+
+/// Production placement, plus an expiry for an entry the corpus lacks and a release on a machine
+/// it lacks, both sent once with the first enqueue.
+#[derive(Default)]
+struct PhantomEffects {
+    policy: DispatcherPolicy,
+    sent: bool,
+}
+impl PlacementPolicy for PhantomEffects {
+    fn configure_shared(&mut self, corpus: &Corpus) -> Result<(), String> {
+        self.policy.configure_shared(corpus)
+    }
+    fn apply(&mut self, command: PolicyCommand, now: u64) -> Effects {
+        let enqueue = matches!(command, PolicyCommand::Enqueue(_));
+        let mut effects = self.policy.apply(command, now);
+        if enqueue && !self.sent {
+            self.sent = true;
+            effects.expired.push("ghost".into());
+            effects.released.push(("e1".into(), "m99".into(), 1));
+        }
+        effects
+    }
+    fn reserved_on_link(&self, machine: &str, generation: u64) -> Vec<String> {
+        self.policy.reserved_on_link(machine, generation)
+    }
+    fn next_deadline(&self) -> Option<u64> {
+        self.policy.next_deadline()
+    }
+    fn stranded(&self, now: u64) -> usize {
+        self.policy.stranded(now)
+    }
+}
+
+#[test]
+fn expiring_or_releasing_unknown_ids_is_the_candidate_set_gate_without_effect() {
+    let corpus = fixture();
+    let model = ServiceModel::build(&corpus);
+    let baseline = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
+    let run = run_with_policy(
+        &corpus,
+        &corpus.traces[0],
+        &model,
+        0,
+        1.25,
+        PhantomEffects::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        run.violations,
+        BTreeMap::from([("admission_violation:candidate_set".to_owned(), 2)])
+    );
+    assert_eq!(
+        run.entries
+            .iter()
+            .map(|e| (e.entry_id.as_str(), e.completed))
+            .collect::<Vec<_>>(),
+        [("e1", true), ("e2", true)]
+    );
+    assert_eq!(
+        discrete(run).get("placements"),
+        discrete(baseline).get("placements")
+    );
+}
+
+/// Production placement, except that a requeued seeded occupant is withheld until its horizon.
+#[derive(Default)]
+struct WithholdRequeuedSeed {
+    production: DispatcherPolicy,
+    withheld: BTreeMap<String, u64>,
+}
+impl PlacementPolicy for WithholdRequeuedSeed {
+    fn configure_shared(&mut self, corpus: &Corpus) -> Result<(), String> {
+        self.production.configure_shared(corpus)
+    }
+    fn apply(&mut self, command: PolicyCommand, now: u64) -> Effects {
+        match command {
+            PolicyCommand::Enqueue(waiting) if waiting.entry_id == "resident" => {
+                self.withheld
+                    .insert(waiting.entry_id, waiting.horizon_unix_ms);
+                Effects::default()
+            }
+            PolicyCommand::Candidates(id, _) if self.withheld.contains_key(&id) => {
+                Effects::default()
+            }
+            PolicyCommand::Deadline => {
+                let mut effects = self.production.apply(PolicyCommand::Deadline, now);
+                let due: Vec<_> = self
+                    .withheld
+                    .iter()
+                    .filter(|(_, at)| **at <= now)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in &due {
+                    self.withheld.remove(id);
+                }
+                effects.expired.extend(due);
+                effects
+            }
+            other => self.production.apply(other, now),
+        }
+    }
+    fn reserved_on_link(&self, machine: &str, generation: u64) -> Vec<String> {
+        self.production.reserved_on_link(machine, generation)
+    }
+    fn next_deadline(&self) -> Option<u64> {
+        self.production
+            .next_deadline()
+            .into_iter()
+            .chain(self.withheld.values().copied())
+            .min()
+    }
+    fn stranded(&self, now: u64) -> usize {
+        self.production.stranded(now)
+    }
+}
+
+#[test]
+fn a_seed_is_outside_fit_and_waits_but_its_policy_shaped_expiry_counts_once() {
+    use super::super::metrics::measure;
+    let mut corpus = fixture();
+    let mut second = corpus.machines[0].clone();
+    second.id = "m02".into();
+    corpus.machines.push(second);
+    corpus.traces[0].initially_attached.push("m02".into());
+    corpus.traces[0].arrivals.truncate(1);
+    corpus.traces[0].arrivals[0].pinned_machine = Some("m02".into());
+    let mut resident = corpus.traces[0].arrivals[0].clone();
+    resident.id = "resident".into();
+    resident.pinned_machine = None;
+    resident.horizon_ms = 1000;
+    resident.observed_duration_ms = Some(100_000);
+    let mut probe = resident.clone();
+    probe.observed_duration_ms = None;
+    // The fitted model reads arrivals only: an extreme seeded duration would move the class
+    // p75 an unobserved probe is imputed from, and it does not.
+    let unseeded = ServiceModel::build(&corpus).estimate(&probe, "m01", false, 1.25);
+    corpus.traces[0].initial_running.push(InitialRunning {
+        arrival: resident,
+        machine: "m01".into(),
+        remaining_ms: 100,
+    });
+    // Detaching the seed's machine requeues it inside its horizon; placement is then policy's.
+    corpus.traces[0].events = vec![
+        MachineEvent {
+            at_ms: 20,
+            sequence: 0,
+            machine: "m01".into(),
+            kind: MachineEventKind::Detach,
+            capacity: None,
+        },
+        MachineEvent {
+            at_ms: 40,
+            sequence: 1,
+            machine: "m01".into(),
+            kind: MachineEventKind::Attach,
+            capacity: None,
+        },
+    ];
+    let model = ServiceModel::build(&corpus);
+    assert_eq!(
+        model.estimate(&probe, "m01", false, 1.25).duration_ms,
+        unseeded.duration_ms
+    );
+    let trace = &corpus.traces[0];
+    let production = run_trace(&corpus, trace, &model, 0, 1.25).unwrap();
+    let withheld = run_with_policy(
+        &corpus,
+        trace,
+        &model,
+        0,
+        1.25,
+        WithholdRequeuedSeed::default(),
+    )
+    .unwrap();
+    for run in [&production, &withheld] {
+        assert!(run.violations.is_empty(), "{:?}", run.violations);
+        assert_eq!(run.entries.len(), 1);
+        assert_eq!(run.entries[0].entry_id, "e1");
+        assert!(run.entries[0].completed);
+        assert_eq!(run.seeded_entries.len(), 1);
+    }
+    assert!(production.seeded_entries[0].completed);
+    let seed = &withheld.seeded_entries[0];
+    assert!(seed.expired && !seed.completed);
+    assert_eq!(seed.exit_ms, 1000);
+    // The raw per-trace result already carries the seeded outcome; no schema is added.
+    let raw = serde_json::to_value(&withheld).unwrap();
+    assert_eq!(raw["seeded_entries"][0]["entry_id"], "resident");
+    assert_eq!(raw["seeded_entries"][0]["expired"], true);
+    let base = measure(std::slice::from_ref(&production));
+    let policy = measure(std::slice::from_ref(&withheld));
+    // Primary and class waits read arrivals only.
+    let e1 = &withheld.entries[0];
+    assert_eq!(
+        policy.priority_weighted_queue_wait_ms,
+        (e1.first_start_ms.unwrap() - e1.waiting_since_ms) as f64
+    );
+    assert_eq!(
+        policy.priority_weighted_queue_wait_ms,
+        base.priority_weighted_queue_wait_ms
+    );
+    assert_eq!(policy.wait_p95_by_class, base.wait_p95_by_class);
+    assert_eq!(policy.completed_entries, base.completed_entries);
+    // The policy-shaped seed expiry enters the existing horizon total exactly once.
+    assert_eq!(
+        (base.horizon_expirations, policy.horizon_expirations),
+        (0, 1)
+    );
+    assert_eq!(
+        policy.horizon_expirations_by_class,
+        BTreeMap::from([("reviewCheck/spillEligible".to_owned(), 1)])
+    );
+}

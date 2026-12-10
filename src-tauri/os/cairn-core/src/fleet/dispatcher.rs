@@ -2677,7 +2677,7 @@ impl Dispatcher {
     /// held for a named better machine that could hold it, refused or turned
     /// away there under the current figures, or waiting for a machine that
     /// refused twice to announce. Empty at rest, whatever `admit` says.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "internal-api"))]
     pub(crate) fn stranded(&self, now_unix_ms: u64) -> Vec<(EntryId, MachineId)> {
         let mut stranded = Vec::new();
         let mut measured: HashMap<&str, AnnouncedRoom> = HashMap::new();
@@ -2764,7 +2764,7 @@ impl Dispatcher {
     /// own word: it is attached on the reservation's link, and its latest
     /// room carries the hold or may have been computed before it answered
     /// the ask.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "internal-api"))]
     fn may_hold(&self, entry_id: &str, reservation: &Reservation) -> bool {
         let Some(machine) = self
             .machines

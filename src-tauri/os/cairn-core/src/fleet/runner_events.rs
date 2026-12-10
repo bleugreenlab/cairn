@@ -87,6 +87,7 @@ pub enum RunnerEventKind {
     /// or no proof that a service manager would start it again.
     DatabaseWriteSelfRestartDeclined,
     ExecutorAttached,
+    ExecutorDrainChanged,
     ExecutorReachProbed,
     ExecutorAttachRefused,
     ExecutorProtocolIncompatible,
@@ -113,7 +114,7 @@ pub enum RunnerEventKind {
 }
 
 impl RunnerEventKind {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::RunnerStarted,
         Self::RunnerHandoff,
         Self::RuntimeStall,
@@ -123,6 +124,7 @@ impl RunnerEventKind {
         Self::DatabaseWriteSelfRestart,
         Self::DatabaseWriteSelfRestartDeclined,
         Self::ExecutorAttached,
+        Self::ExecutorDrainChanged,
         Self::ExecutorReachProbed,
         Self::ExecutorAttachRefused,
         Self::ExecutorProtocolIncompatible,
@@ -151,6 +153,7 @@ impl RunnerEventKind {
             Self::DatabaseWriteSelfRestart => "database_write_self_restart",
             Self::DatabaseWriteSelfRestartDeclined => "database_write_self_restart_declined",
             Self::ExecutorAttached => "executor_attached",
+            Self::ExecutorDrainChanged => "executor_drain_changed",
             Self::ExecutorReachProbed => "executor_reach_probed",
             Self::ExecutorAttachRefused => "executor_attach_refused",
             Self::ExecutorProtocolIncompatible => "executor_protocol_incompatible",
@@ -184,7 +187,45 @@ pub struct RunnerEvent {
     pub detail: Value,
 }
 
+/// Capacity known from Hello, not a measurement of currently free room.
+pub fn capacity_snapshot(
+    capabilities: &cairn_common::executor_protocol::ExecutorCapabilities,
+    role: cairn_common::executor_protocol::MachineRole,
+    protocol: cairn_common::executor_protocol::PeerProtocol,
+    colocated: bool,
+) -> Value {
+    let concurrency = capabilities.admission_concurrency_budget();
+    json!({
+        "os": capabilities.os,
+        "arch": capabilities.arch,
+        "role": role,
+        "logicalCores": capabilities.logical_cores,
+        "concurrencyLimit": concurrency,
+        // Hello carries a planning budget but no physical memory measurement.
+        "totalMemoryBytes": Value::Null,
+        "memoryBudgetBytes": capabilities.memory_budget_bytes,
+        "compileSlots": cairn_common::executor_protocol::CompileSlots::of(concurrency).slots,
+        "peerProtocolVersion": protocol.version(),
+        "colocated": colocated,
+    })
+}
+
 impl RunnerEvent {
+    pub(super) fn drain_changed(
+        executor_id: &str,
+        generation: u64,
+        state: &cairn_common::executor_protocol::ExecutorDrainState,
+    ) -> Self {
+        Self::new(RunnerEventKind::ExecutorDrainChanged)
+            .executor(executor_id)
+            .generation(generation)
+            .detail(json!({
+                "enabled": state.effective_refusal,
+                "admissionEffect": state.effective_effect,
+                "drainState": state,
+            }))
+    }
+
     pub fn new(kind: RunnerEventKind) -> Self {
         Self {
             kind,
@@ -1985,10 +2026,32 @@ mod tests {
         let db = test_db(&runtime, "runner_events_pre_attach.db");
         let events = RunnerEvents::default();
         events.record(RunnerEvent::new(RunnerEventKind::ListenerRestaged));
+        let capabilities = serde_json::from_value(json!({
+            "os": "linux", "arch": "aarch64", "logicalCores": 32,
+            "concurrencyCapacity": 16, "memoryBudgetBytes": 4096,
+        }))
+        .unwrap();
+        let capacity = capacity_snapshot(
+            &capabilities,
+            cairn_common::executor_protocol::MachineRole::General,
+            cairn_common::executor_protocol::PeerProtocol::CURRENT,
+            true,
+        );
+        assert_eq!(
+            capacity,
+            json!({
+                "os": "linux", "arch": "aarch64", "role": "general",
+                "logicalCores": 32, "concurrencyLimit": 16, "compileSlots": 2,
+                "totalMemoryBytes": null, "memoryBudgetBytes": 4096,
+                "peerProtocolVersion": cairn_common::executor_protocol::PeerProtocol::CURRENT.version(),
+                "colocated": true,
+            })
+        );
         events.record(
             RunnerEvent::new(RunnerEventKind::ExecutorAttached)
                 .executor("colocated")
-                .generation(1),
+                .generation(1)
+                .detail(json!({"capacity": capacity.clone()})),
         );
         assert_eq!(events.recent().len(), 2);
 
@@ -2013,6 +2076,7 @@ mod tests {
         assert_eq!(rows[0].3["runner_incarnation"], "runner-1");
         assert_eq!(rows[2].1.as_deref(), Some("colocated"));
         assert_eq!(rows[2].2, Some(1));
+        assert_eq!(rows[2].3["capacity"], capacity);
         // The incarnation's opening row predates everything it recorded, so
         // ordering by time keeps those events inside this incarnation.
         let times = runtime
@@ -2104,7 +2168,7 @@ mod tests {
         assert_eq!(after, before);
         assert_eq!(after.len(), 2);
 
-        assert_eq!(RunnerEventKind::ALL.len(), 24);
+        assert_eq!(RunnerEventKind::ALL.len(), 25);
         assert!(RunnerEventKind::ALL.contains(&RunnerEventKind::DatabaseWriteStalled));
         assert!(RunnerEventKind::ALL.contains(&RunnerEventKind::DatabaseWriteRecovered));
     }

@@ -1,3 +1,4 @@
+use super::placement_facts::ProcessFit;
 use super::*;
 
 const GIB: u64 = 1 << 30;

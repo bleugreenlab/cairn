@@ -444,6 +444,7 @@ checks:
     - src-tauri/os/cairn-core/src/fleet/dispatch.rs
     - src-tauri/os/cairn-core/src/fleet/dispatcher.rs
     - src-tauri/os/cairn-core/src/fleet/assignments.rs
+    - src-tauri/os/cairn-core/src/fleet/placement_facts.rs
     - src-tauri/os/cairn-core/src/fleet/health.rs
     - src-tauri/os/cairn-core/src/fleet/requirements.rs
     - src-tauri/os/cairn-core/src/fleet/operator_act.rs
@@ -1148,6 +1149,7 @@ checks:
     # A branch can ask: `bun run test:rust --profile source-scans --no-fail-fast`.
     impact:
     - src-tauri/**
+    - bench/execution-placement/preregistration.json
     - rust-toolchain*
     - .cairn/config.yaml
     - .cairn/services/echo/**
@@ -1482,6 +1484,7 @@ extraInputs:
   # project_settings.rs parses the live config.
   - .cairn/config.yaml
   rust:cairn-core:
+  - bench/execution-placement/preregistration.json
   - scripts/executor-wire-paths.json
   # ingress/seal.rs opens the shared relay sealed-v3 interop vectors.
   - fixtures/pq/**

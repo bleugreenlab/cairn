@@ -1,3 +1,4 @@
+use super::placement_facts::MemoryFit;
 use super::profile_reads::{Lookup, Writing};
 use super::{ResourceReservation, ResourceReservationSource};
 use crate::execution::selection::MemoryClass;
@@ -39,47 +40,7 @@ fn memory_peak_quarantined(peak_bytes: u64, memory_budget_bytes: Option<u64>) ->
     })
 }
 
-/// Whether this machine can ever hold the work's measured memory demand.
-///
-/// Three answers, because two of them are evidence and one is not. A missing
-/// measurement, or a machine that states no budget, is `Unknown`, and it is
-/// never read as either of the others: treating an absent ceiling as proof a
-/// machine can hold the work is how a smaller, colder machine would be named
-/// the safe alternative to one measurably too small.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum MemoryFit {
-    #[default]
-    Unknown,
-    /// A measured demand fits under this machine's reservation cap.
-    Holds,
-    /// A measured demand this machine's cap will never reach: the clamp as a
-    /// fact.
-    Exceeds(MemoryCeiling),
-}
-
 impl MemoryFit {
-    pub(super) fn of(demand_bytes: Option<u64>, memory_budget_bytes: Option<u64>) -> Self {
-        let (Some(estimate_bytes), Some(budget)) = (demand_bytes, memory_budget_bytes) else {
-            return Self::Unknown;
-        };
-        let ceiling_bytes = memory_reservation_cap(budget);
-        match estimate_bytes > ceiling_bytes {
-            true => Self::Exceeds(MemoryCeiling {
-                estimate_bytes,
-                ceiling_bytes,
-                killed_here: None,
-            }),
-            false => Self::Holds,
-        }
-    }
-
-    pub(super) fn ceiling(self) -> Option<MemoryCeiling> {
-        match self {
-            Self::Exceeds(ceiling) => Some(ceiling),
-            Self::Holds | Self::Unknown => None,
-        }
-    }
-
     /// The fit of a batch, which must hold its heaviest item: any item that
     /// exceeds decides it (the one measured furthest past the cap), and an item
     /// nothing is known about leaves the rest of the batch unknown.
@@ -362,8 +323,13 @@ pub(super) struct ResolvedResourceProfile {
     /// single-request share ([`memory_reservation_cap`]). `reservation`
     /// carries the whole demand either way (cairn/8084); placement reads this
     /// to prefer a machine that holds the work within that share, and to say
-    /// so when none does.
+    /// so when none does. This is an ordering label, never an input to
+    /// reservation sizing: charges are computed from measurements and kill
+    /// floors before this label is derived.
     pub memory_fit: MemoryFit,
+    /// Raw inputs retained independently of the planning ceiling policy.
+    pub memory_fit_demand_bytes: Option<u64>,
+    pub memory_fit_floor_bytes: Option<u64>,
     /// The largest single process this work is known to hold, which placement
     /// judges against what each machine can give one process, and any larger
     /// peak that names no process.
@@ -435,6 +401,8 @@ impl ResolvedResourceProfile {
             jobs: tree.jobs,
             tree_bytes: tree.tree_bytes,
         });
+        self.memory_fit_demand_bytes = Some(measured);
+        self.memory_fit_floor_bytes = self.rationale.memory_kill.as_ref().map(kill_floor);
         self.memory_fit = MemoryFit::of(Some(measured.max(floor)), memory_budget_bytes);
         if let MemoryFit::Exceeds(ceiling) = &mut self.memory_fit {
             ceiling.killed_here = self.rationale.memory_kill;
@@ -456,8 +424,12 @@ impl ResolvedResourceProfile {
         memory_budget_bytes: Option<u64>,
         slot_width: u32,
     ) {
-        let (_, measured) = self.measured_figure(memory_budget_bytes, slot_width);
-        self.reservation.measured_peak_bytes = self.reservation.measured_peak_bytes.max(measured);
+        stamp_measured_reservation(
+            &mut self.reservation,
+            &self.process_evidence,
+            memory_budget_bytes,
+            slot_width,
+        );
     }
 
     /// Charge work that nothing of itself has measured the single process its
@@ -558,25 +530,48 @@ impl ResolvedResourceProfile {
         memory_budget_bytes: Option<u64>,
         slot_width: u32,
     ) -> (Option<SlotTree>, Option<u64>) {
-        let slot = self
-            .process_evidence
-            .slot_tree
-            .filter(|tree| tree.jobs == slot_width);
-        let own_tree_peak = match slot {
-            Some(tree) => Some(tree.tree_bytes),
-            None => self.reservation.measured_peak_bytes,
-        };
-        (
-            slot,
-            measured_peak_bytes(own_tree_peak, &self.process_evidence, memory_budget_bytes),
+        measured_figure(
+            &self.reservation,
+            &self.process_evidence,
+            memory_budget_bytes,
+            slot_width,
         )
     }
+}
+
+/// Stamp a stated reservation from resolved evidence and one machine's facts.
+/// This boundary needs no profile store, clock, or host-group configuration.
+pub(super) fn stamp_measured_reservation(
+    reservation: &mut ResourceReservation,
+    evidence: &ProcessEvidence,
+    memory_budget_bytes: Option<u64>,
+    slot_width: u32,
+) {
+    let (_, measured) = measured_figure(reservation, evidence, memory_budget_bytes, slot_width);
+    reservation.measured_peak_bytes = reservation.measured_peak_bytes.max(measured);
+}
+
+fn measured_figure(
+    reservation: &ResourceReservation,
+    evidence: &ProcessEvidence,
+    memory_budget_bytes: Option<u64>,
+    slot_width: u32,
+) -> (Option<SlotTree>, Option<u64>) {
+    let slot = evidence.slot_tree.filter(|tree| tree.jobs == slot_width);
+    let own_tree_peak = match slot {
+        Some(tree) => Some(tree.tree_bytes),
+        None => reservation.measured_peak_bytes,
+    };
+    (
+        slot,
+        measured_peak_bytes(own_tree_peak, evidence, memory_budget_bytes),
+    )
 }
 
 /// A suite's tree as measured on one machine at the compile slot width that
 /// machine grants (cairn/7303): the jobs, and the tree peak runs at that
 /// width reached, rising at once and decaying slowly within the width.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct SlotTree {
     pub jobs: u32,
     pub tree_bytes: u64,
@@ -622,7 +617,7 @@ fn measured_peak_bytes(
 /// measurement from any machine of the same platform is as true on this one,
 /// and the largest is taken rather than a median: nothing beside one process
 /// can inflate its own working set, so it needs no saturation quarantine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ProcessDemand {
     /// The largest single process measured, or an out-of-memory victim's size,
     /// before headroom.
@@ -679,7 +674,7 @@ impl ProcessDemand {
 /// executor telemetry can establish both at the kill. What a kill decides is
 /// its victim's floor (`kill_floor`); crowded kills are named beside a size
 /// misfit so a reader does not take them for the machine's answer.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct SuiteKills {
     /// The newest kill as reported, with its recorded cause.
     pub event: Option<MemoryKillEvent>,
@@ -804,7 +799,7 @@ pub(super) struct SuiteKill {
 
 /// What is known about one process of a request's work, split by whether it
 /// can be judged as one process.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ProcessEvidence {
     pub unreadable_memory: Vec<cairn_common::executor_protocol::MemoryEvidenceFailure>,
     /// The largest single process measured: a peak the sampler named, or an
@@ -2952,6 +2947,8 @@ pub(super) async fn resolve_reservation(
             ),
             duration,
             memory_fit: MemoryFit::Unknown,
+            memory_fit_demand_bytes: None,
+            memory_fit_floor_bytes: None,
             process_evidence: ProcessEvidence::default(),
         };
     };
@@ -3024,6 +3021,8 @@ pub(super) async fn resolve_reservation(
                 ),
                 duration,
                 memory_fit: MemoryFit::Unknown,
+                memory_fit_demand_bytes: None,
+                memory_fit_floor_bytes: None,
                 process_evidence: ProcessEvidence::default(),
             }
         }
@@ -3034,6 +3033,8 @@ pub(super) async fn resolve_reservation(
                 rationale: rationale(Some(ReservationFallback::ProfileLookupFailed), None),
                 duration,
                 memory_fit: MemoryFit::Unknown,
+                memory_fit_demand_bytes: None,
+                memory_fit_floor_bytes: None,
                 process_evidence: ProcessEvidence::default(),
             }
         }
@@ -3080,6 +3081,12 @@ pub(super) async fn resolve_reservation(
         // This machine's own measurement only. A quarantined own peak measured
         // this machine's saturation, so it says nothing about fit and leaves
         // it unknown.
+        memory_fit_demand_bytes: measured_memory_demand(
+            &profile,
+            memory_quarantined,
+            memory_budget_bytes,
+        ),
+        memory_fit_floor_bytes: None,
         memory_fit: fit_for(measured_memory_demand(
             &profile,
             memory_quarantined,
@@ -3131,6 +3138,7 @@ fn floored_by_kill(
     // One process's own number, charged whole: a floor held under the
     // single-request share is a claim the killed compile already proved short.
     let floor = kill_floor(&kill);
+    resolved.memory_fit_floor_bytes = Some(floor);
     if floor > resolved.reservation.memory_bytes {
         resolved.reservation.memory_bytes = floor;
         resolved.reservation.source = ResourceReservationSource::Unmeasured;
@@ -4333,6 +4341,8 @@ mod process_peak_tests {
                 DurationFallback::NoCommandIdentity,
             ),
             memory_fit: MemoryFit::Unknown,
+            memory_fit_demand_bytes: None,
+            memory_fit_floor_bytes: None,
             process_evidence: ProcessEvidence {
                 slot_tree: Some(SlotTree {
                     jobs: 10,
@@ -4341,6 +4351,56 @@ mod process_peak_tests {
                 ..ProcessEvidence::default()
             },
         };
+        for tree in [40 * GIB, 90 * GIB] {
+            for floor in [None, Some(45 * GIB), Some(120 * GIB)] {
+                let prepare = || {
+                    let mut profile = resolved(tree);
+                    profile.rationale.memory_kill = floor.map(|victim_resident_bytes| MemoryKill {
+                        victim_resident_bytes,
+                        killed_at_unix_ms: 1,
+                        alone_on_machine_bytes: None,
+                        event: None,
+                    });
+                    profile
+                };
+                let need = |reservation: &ResourceReservation| {
+                    cairn_common::executor_protocol::Need::of(
+                        reservation,
+                        CellCommandClass::CargoTest,
+                        cairn_common::wire_vocabulary::CellAdmissionKind::Command,
+                        false,
+                        cairn_common::pipe_health::PipeFloorWork::Process,
+                        true,
+                        None,
+                        cairn_common::executor_protocol::CompileSlots {
+                            slots: 1,
+                            width: 10,
+                        },
+                    )
+                };
+                let mut baseline = prepare();
+                baseline.charge_measured_peak(Some(budget), 10);
+                let expected = serde_json::to_vec(&baseline.reservation).unwrap();
+                let expected_need = need(&baseline.reservation);
+                for label in [
+                    MemoryFit::Unknown,
+                    MemoryFit::of(Some(GIB), Some(budget)),
+                    MemoryFit::of(Some(200 * GIB), Some(budget)),
+                ] {
+                    let mut profile = prepare();
+                    profile.memory_fit = label;
+                    let _ = profile.memory_fit.ceiling();
+                    profile.charge_measured_peak(Some(budget), 10);
+                    let _ = profile.memory_fit.ceiling();
+                    assert_eq!(
+                        serde_json::to_vec(&profile.reservation).unwrap(),
+                        expected,
+                        "tree={tree}, floor={floor:?}, label={label:?}",
+                    );
+                    assert_eq!(need(&profile.reservation), expected_need);
+                }
+            }
+        }
         let mut priced = resolved(40 * GIB);
         priced.charge_measured_peak(Some(budget), 10);
         assert_eq!(priced.reservation.memory_charge_bytes(), 40 * GIB);
@@ -4424,6 +4484,8 @@ mod process_peak_tests {
                 DurationFallback::NoCommandIdentity,
             ),
             memory_fit: MemoryFit::Unknown,
+            memory_fit_demand_bytes: None,
+            memory_fit_floor_bytes: None,
             process_evidence: ProcessEvidence {
                 demand: Some(ProcessDemand {
                     peak_bytes: 23 * GIB,

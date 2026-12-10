@@ -1,3 +1,6 @@
+use super::placement_facts::{
+    judge_process_evidence, single_process_capacity, MemoryFit, ProcessFit,
+};
 use super::{
     acquired_residency_holder, applicable_refusal, build_prerequisite_deficiency,
     containment_deficiency, describe_preparation_rejections, executor_names_match,
@@ -2198,21 +2201,6 @@ pub(super) fn memory_brake_exists(entry: &ExecutorConnectionState) -> bool {
         .is_some()
 }
 
-/// What the single-process fit concluded on one machine, when it concluded
-/// anything but "fits".
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ProcessFit {
-    /// Not offered the work: a filter, never a clamp.
-    Refused(PlacementRejectionReason),
-    /// The fit would have refused, but one of its premises does not hold
-    /// here; offered at its reservation, with the refusal on the record.
-    Waived(cairn_common::executor_protocol::ProcessFitWaiver),
-    /// The demand is a class prior, not a measurement of the work, and this
-    /// machine cannot give one process that much: offered only when no
-    /// machine that can is selectable.
-    Deferred(cairn_common::executor_protocol::ProcessMisfit),
-}
-
 /// Whether this platform's kernel kills a process the machine cannot hold.
 /// Linux's OOM killer does, and Windows fails the allocation, which ends the
 /// compiler as surely. macOS has none: it compresses and swaps, so an
@@ -2243,123 +2231,6 @@ pub(super) fn process_fit(
         ),
         kernel_kills_for_memory(&entry.advertisement.capabilities.os),
     )
-}
-
-/// [`process_fit`] over the machine's numbers: its total, its standing use,
-/// its memory budget, its profile context (`device:executor`), and whether
-/// its kernel kills for memory.
-///
-/// The fit refuses only where both its premises hold: a single process was
-/// measured (a named peak, or a kill's victim), and the kernel here would kill
-/// it. A named demand on a platform that cannot kill, or an unnamed peak that
-/// would have misfit anywhere, is waived with the refusal kept for the record.
-/// A measurement of this work borrowed from another platform refuses like one
-/// taken here. A class prior defers instead: it is a number measured of other
-/// work (its command class's peak, or the project's largest rustc), so a
-/// machine too small for it is offered the work last rather than never, and
-/// the first run there measures the work itself.
-pub(super) fn judge_process_evidence(
-    evidence: &resource_profiles::ProcessEvidence,
-    total_bytes: u64,
-    standing_bytes: Option<u64>,
-    memory_budget_bytes: Option<u64>,
-    bound_bytes: Option<u64>,
-    here: &str,
-    kernel_kills: bool,
-) -> Option<ProcessFit> {
-    use cairn_common::executor_protocol::{ProcessFitWaiver, ProcessFitWaiverReason};
-    let judge = |demand: &resource_profiles::ProcessDemand| {
-        judge_process_fit(
-            demand,
-            total_bytes,
-            standing_bytes,
-            memory_budget_bytes,
-            bound_bytes,
-            here,
-        )
-    };
-    if let Some(misfit) = evidence.demand.as_ref().and_then(judge) {
-        let prior = misfit.basis.is_class_prior();
-        return Some(match (kernel_kills, prior) {
-            (false, _) => ProcessFit::Waived(ProcessFitWaiver {
-                misfit,
-                reason: ProcessFitWaiverReason::NoMemoryKiller,
-            }),
-            (true, true) => ProcessFit::Deferred(misfit),
-            (true, false) => ProcessFit::Refused(PlacementRejectionReason::ProcessTooLarge(misfit)),
-        });
-    }
-    let misfit = evidence.unattributed.as_ref().and_then(judge)?;
-    Some(ProcessFit::Waived(ProcessFitWaiver {
-        misfit,
-        reason: ProcessFitWaiverReason::UnattributedPeak,
-    }))
-}
-
-/// One measured demand against the machine's numbers, whatever the platform:
-/// the misfit the fit would name, or `None` when the process fits.
-pub(super) fn judge_process_fit(
-    demand: &resource_profiles::ProcessDemand,
-    total_bytes: u64,
-    standing_bytes: Option<u64>,
-    memory_budget_bytes: Option<u64>,
-    bound_bytes: Option<u64>,
-    here: &str,
-) -> Option<cairn_common::executor_protocol::ProcessMisfit> {
-    let unbounded = single_process_capacity(total_bytes, standing_bytes, memory_budget_bytes, None);
-    let capacity_bytes = single_process_capacity(
-        total_bytes,
-        standing_bytes,
-        memory_budget_bytes,
-        bound_bytes,
-    );
-    let too_large = demand.peak_bytes > 0 && demand.demand_bytes() > capacity_bytes;
-    if !too_large {
-        return None;
-    }
-    Some(cairn_common::executor_protocol::ProcessMisfit {
-        process_bytes: demand.demand_bytes(),
-        measured_bytes: (demand.peak_bytes > 0).then_some(demand.peak_bytes),
-        process_name: demand.name.clone(),
-        suite: demand.suite.clone(),
-        measured_on: demand.measured_on.as_deref().map(|context| {
-            context
-                .rsplit_once(':')
-                .map_or(context, |(_, executor)| executor)
-                .to_string()
-        }),
-        measured_here: demand.measured_on.as_deref() == Some(here),
-        capacity_bytes,
-        total_bytes,
-        standing_bytes,
-        bound_bytes: bound_bytes.filter(|bound| *bound < unbounded),
-        crowded_kills: demand
-            .kills_here
-            .as_ref()
-            .and_then(|kills| kills.crowded.clone()),
-        basis: demand.basis.clone(),
-    })
-}
-
-/// What a machine can give one process: its total less its standing use,
-/// or, from an executor that posts no standing use, its reservation cap; and
-/// never more than the memory bound its executor's service unit enforces,
-/// past which the kernel kills a cell's process whatever the machine has
-/// free (cairn/6994). A 15.4 GiB machine whose executor is bound at 11.25 GiB
-/// cannot finish a 21.6 GiB rustc, and saying 13 GiB would admit one that
-/// cannot fit there and is killed.
-pub fn single_process_capacity(
-    total_bytes: u64,
-    standing_bytes: Option<u64>,
-    memory_budget_bytes: Option<u64>,
-    bound_bytes: Option<u64>,
-) -> u64 {
-    let room = match (standing_bytes, memory_budget_bytes) {
-        (Some(standing), _) => total_bytes.saturating_sub(standing),
-        (None, Some(budget)) => resource_profiles::memory_reservation_cap(budget),
-        (None, None) => total_bytes,
-    };
-    bound_bytes.map_or(room, |bound| room.min(bound))
 }
 
 /// The memory bound a connected machine's executor unit enforces, when it
@@ -2920,7 +2791,7 @@ pub(super) fn unresolved_rationale(stated: &ResourceReservation) -> ReservationR
 /// executor's service unit enforces where it reports one, whichever is less.
 /// A prior charged to the bound itself could never be admitted, since the
 /// executor's own working set sits under the same bound.
-pub(super) fn prior_share_ceiling(capabilities: &ExecutorCapabilities) -> Option<u64> {
+pub(crate) fn prior_share_ceiling(capabilities: &ExecutorCapabilities) -> Option<u64> {
     let budget = capabilities
         .memory_budget_bytes
         .map(resource_profiles::memory_reservation_cap);
@@ -3361,7 +3232,9 @@ impl ReservationPlan {
                 duration: self.predict_duration(&context, duration_context).await,
                 // A stated reservation is the caller's own number, not a
                 // measurement this machine's cap could be hiding.
-                memory_fit: resource_profiles::MemoryFit::Unknown,
+                memory_fit: MemoryFit::Unknown,
+                memory_fit_demand_bytes: None,
+                memory_fit_floor_bytes: None,
                 process_evidence,
             };
             resolved.stamp_measured_peak(capabilities.memory_budget_bytes, slot_width);
@@ -3528,6 +3401,8 @@ impl ReservationPlan {
         // past the cap is the one that says this machine cannot hold it.
         let mut unreadable_memory = Vec::new();
         let mut memory_fits = Vec::with_capacity(self.batch_suites.len());
+        let mut memory_fit_demand_bytes = None;
+        let mut memory_fit_floor_bytes = None;
         let mut members = Vec::with_capacity(self.batch_suites.len());
         let mut process_evidence = None;
         let slot_width = cairn_common::executor_protocol::CompileSlots::net(
@@ -3601,10 +3476,12 @@ impl ReservationPlan {
                     unreadable_memory.push(failure.clone());
                 }
             }
+            memory_fit_demand_bytes = memory_fit_demand_bytes.max(item.memory_fit_demand_bytes);
+            memory_fit_floor_bytes = memory_fit_floor_bytes.max(item.memory_fit_floor_bytes);
             memory_fits.push(item.memory_fit);
             learned_estimates.push(item.learned_estimate);
         }
-        let mut memory_fit = resource_profiles::MemoryFit::of_batch(memory_fits);
+        let mut memory_fit = MemoryFit::of_batch(memory_fits);
         let mut evidence = process_evidence.unwrap_or_default();
         if self.parallel_width == 1 {
             // One member runs at a time, at this machine's one slot width, so
@@ -3627,15 +3504,15 @@ impl ReservationPlan {
                 reservation.test_phase = None;
                 evidence.test_phase = None;
             }
+            memory_fit_demand_bytes =
+                memory_fit_demand_bytes.max(Some(reservation.memory_charge_bytes()));
             if memory_budget_bytes.is_some_and(|budget| {
                 reservation.memory_charge_bytes()
                     > resource_profiles::memory_reservation_cap(budget)
-            }) && !matches!(memory_fit, resource_profiles::MemoryFit::Exceeds(_))
+            }) && !matches!(memory_fit, MemoryFit::Exceeds(_))
             {
-                memory_fit = resource_profiles::MemoryFit::of(
-                    Some(reservation.memory_charge_bytes()),
-                    memory_budget_bytes,
-                );
+                memory_fit =
+                    MemoryFit::of(Some(reservation.memory_charge_bytes()), memory_budget_bytes);
             }
         }
         resource_profiles::ResolvedResourceProfile {
@@ -3649,6 +3526,8 @@ impl ReservationPlan {
             },
             duration: self.predict_batch_duration(context, duration_context).await,
             memory_fit,
+            memory_fit_demand_bytes,
+            memory_fit_floor_bytes,
             process_evidence: evidence,
         }
     }

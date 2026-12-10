@@ -478,6 +478,12 @@ impl Fleet {
             connection.drain_state = projection.view(&executor_id);
             connection.drain_blockers = projection.blockers(&executor_id);
             connection.drained = !connection.drain_blockers.is_empty();
+            self.runner_events
+                .record(runner_events::RunnerEvent::drain_changed(
+                    &executor_id,
+                    generation,
+                    &connection.drain_state,
+                ));
             // Enqueue before releasing either boundary: a newer publication can
             // only enqueue after this frame and sees the inserted connection.
             let _ = connection.sender.send(ExecutorMessage::DrainModeRequest {

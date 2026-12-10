@@ -11101,6 +11101,11 @@ pub struct LearnedResourceEstimate {
 /// `Provisioning` as before and settles the batch exactly as it did.
 /// Older executors: gated by [`PeerFeature::ResidencySupersededRefusal`].
 ///
+/// cairn/8356 does not move the number. Placement research adds runner-local
+/// queue and lifecycle journal JSON and an offline simulator. Extracting pure
+/// candidate assembly preserves the same admission needs and preferences;
+/// no executor message, field, or peer interpretation changes.
+///
 /// Version 195 (cairn/8494) lets an inference start reuse a pinned file
 /// already on its machine wherever it lies, found by size and verified by
 /// its pin, before any peer or Hugging Face. The runner names the machine's
@@ -12475,6 +12480,31 @@ const _: () = assert!(
 /// so at the instant an executor answers its own horizon expiry the runner has
 /// just observed progress and is still listening.
 pub const RESIDENCY_ACQUIRE_ATTEMPT_ID: &str = "acquire";
+
+/// The admission kind a placement request's attempt id names: the
+/// residency-acquire sentinel is a residency, and every other attempt is a
+/// command.
+pub fn admission_kind_of_attempt(attempt_id: &str) -> CellAdmissionKind {
+    if attempt_id == RESIDENCY_ACQUIRE_ATTEMPT_ID {
+        CellAdmissionKind::Residency
+    } else {
+        CellAdmissionKind::Command
+    }
+}
+
+/// The admission kind an executor speaking `peer` gives an offer of `kind`,
+/// the kind its [`Need::of`] is figured with. An executor older than
+/// [`PeerFeature::ResidencyBesideAlone`] judges an acquisition as
+/// [`CellAdmissionKind::Command`], so [`Need::of`] applies that peer's
+/// command-era unclassified and alone-lane admission semantics.
+pub fn judged_admission_kind(kind: CellAdmissionKind, peer: PeerProtocol) -> CellAdmissionKind {
+    match kind {
+        CellAdmissionKind::Residency if !peer.supports(PeerFeature::ResidencyBesideAlone) => {
+            CellAdmissionKind::Command
+        }
+        kind => kind,
+    }
+}
 
 /// The public name reserved for the executor the runner supervises inside its
 /// own process tree. Every fleet has exactly one, and it is addressable under

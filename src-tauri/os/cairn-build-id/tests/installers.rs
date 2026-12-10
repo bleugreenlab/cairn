@@ -15,6 +15,9 @@ const INSTALL: &str = "cairn_build_id::install();";
 /// dev-dependencies, which every test target of that package takes too.
 const EXAMPLE_INSTALL: &str = "cairn_checkenv::install_checkout_identity(";
 
+// Frozen-input replay has no identity consumer and must not hash the checkout.
+const NO_IDENTITY_EXAMPLES: [(&str, &str); 1] = [("cairn-core", "execution_placement")];
+
 fn workspace_metadata() -> Value {
     let output = std::process::Command::new(env!("CARGO"))
         .args([
@@ -82,6 +85,7 @@ fn every_binary_that_reaches_the_identity_installs_it() {
     };
 
     let mut checked = Vec::new();
+    let mut exempted = HashSet::new();
     let mut missing = Vec::new();
     for member in graph["workspace_members"].as_array().unwrap() {
         let id = member.as_str().unwrap();
@@ -101,6 +105,18 @@ fn every_binary_that_reaches_the_identity_installs_it() {
                 target["name"].as_str().unwrap()
             );
             let source = std::fs::read_to_string(target["src_path"].as_str().unwrap()).unwrap();
+            let identity = (
+                package["name"].as_str().unwrap(),
+                target["name"].as_str().unwrap(),
+            );
+            if example && NO_IDENTITY_EXAMPLES.contains(&identity) {
+                assert!(
+                    !source.contains(EXAMPLE_INSTALL) && !source.contains(INSTALL),
+                    "{name} must not install an implementation identity"
+                );
+                exempted.insert(identity);
+                continue;
+            }
             if !source.contains(if example { EXAMPLE_INSTALL } else { INSTALL }) {
                 missing.push(name.clone());
             }
@@ -113,6 +129,12 @@ fn every_binary_that_reaches_the_identity_installs_it() {
          (a binary calls `{INSTALL}`, an example `{EXAMPLE_INSTALL}env!(\"CARGO_MANIFEST_DIR\"))`): \
          {missing:?}"
     );
+    for expected in NO_IDENTITY_EXAMPLES {
+        assert!(
+            exempted.contains(&expected),
+            "{expected:?} was not visited as an example reaching cairn-checkenv"
+        );
+    }
     for expected in [
         "cairn-orch cairn-orch",
         "cairn-server cairn-server",

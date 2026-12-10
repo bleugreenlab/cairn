@@ -76,7 +76,7 @@ pub(crate) struct HeadroomPlan {
 impl HeadroomPlan {
     const MAX_WAIT_MS: u64 = 15 * 60_000;
 
-    fn new(waiting_since_unix_ms: u64) -> Self {
+    pub(crate) fn new(waiting_since_unix_ms: u64) -> Self {
         Self {
             reserve_from_unix_ms: waiting_since_unix_ms.saturating_add(Self::MAX_WAIT_MS),
         }
@@ -221,6 +221,9 @@ pub(crate) struct QueueEntry {
     /// The placement read `seat` was last set from; see
     /// [`ExecutionQueue::set_seat`]. Zero for the seat it was queued with.
     seat_read: u64,
+    /// First resolution per arrival and candidate, before later profile learning.
+    process_evidence_by_executor:
+        std::collections::BTreeMap<String, super::assignments::PlacementReplayInputs>,
     pub(crate) state: EntryState,
     /// The latest answer each machine that declined gave, keyed by executor id.
     ///
@@ -688,6 +691,9 @@ const BINDING_TAIL: usize = 16;
 /// journaled again when it recurs.
 const JOURNALED_SIGNATURES: usize = 8;
 
+/// Identifies the journal release that captures machine-specific replay inputs.
+const PLACEMENT_REPLAY_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Default)]
 struct SettledBindings {
     order: VecDeque<RequestIdentity>,
@@ -935,7 +941,11 @@ impl ExecutionQueue {
                 "projectId": request.project_id, "repository": request.repository.identity(),
             })
             .to_string(),
-            scoring_json: serde_json::json!({ "placementDecision": decision }).to_string(),
+            scoring_json: serde_json::json!({
+                "placementDecision": decision,
+                "placement_replay_schema_version": PLACEMENT_REPLAY_SCHEMA_VERSION,
+            })
+            .to_string(),
             horizon_unix_ms: request.wait_horizon_unix_ms,
             created_at: decision.decided_at_unix_ms,
         }]);
@@ -973,6 +983,7 @@ impl ExecutionQueue {
             sequence,
             seat: new.seat,
             seat_read: 0,
+            process_evidence_by_executor: Default::default(),
             requesting_job_id: new.request.requesting_job_id.clone(),
             headroom: HeadroomPlan::new(match new.request.waiting_since_unix_ms {
                 0 => now_unix_ms,
@@ -1009,6 +1020,62 @@ impl ExecutionQueue {
         drop(state);
         self.journal(vec![row]);
         Ok((id, receiver))
+    }
+
+    /// Retain first resolved inputs, including candidates that process fit refuses.
+    /// Only new pairs are journaled, once per survey while the arrival is queued.
+    pub(super) fn record_process_evidence(
+        &self,
+        request: &CellRequest,
+        evidence_by_executor: &std::collections::BTreeMap<
+            String,
+            super::assignments::PlacementReplayInputs,
+        >,
+        now_unix_ms: u64,
+    ) {
+        let identity = (request.request_id.clone(), request.attempt_id.clone());
+        let mut state = self.entries.lock().unwrap();
+        let Some(id) = state.by_identity.get(&identity).cloned() else {
+            return;
+        };
+        let Some(entry) = state.entries.get_mut(&id) else {
+            return;
+        };
+        if entry.state != EntryState::Queued {
+            return;
+        }
+        let mut newly_seen = std::collections::BTreeMap::new();
+        for (executor_id, evidence) in evidence_by_executor {
+            if !entry.process_evidence_by_executor.contains_key(executor_id) {
+                entry
+                    .process_evidence_by_executor
+                    .insert(executor_id.clone(), evidence.clone());
+                newly_seen.insert(executor_id.clone(), evidence.clone());
+            }
+        }
+        if newly_seen.is_empty() {
+            return;
+        }
+        let mut row = journal_row(entry, EntryState::Queued.name(), None, None, now_unix_ms);
+        let mut scoring: serde_json::Value =
+            serde_json::from_str(&row.scoring_json).expect("journal scoring is JSON");
+        scoring["processEvidenceByExecutor"] = serde_json::to_value(
+            newly_seen
+                .iter()
+                .map(|(id, input)| (id, &input.process_evidence))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )
+        .expect("process evidence is JSON");
+        scoring["hardKeyFactsByExecutor"] = serde_json::to_value(
+            newly_seen
+                .iter()
+                .map(|(id, input)| (id, &input.hard_key))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )
+        .expect("hard-key facts are JSON");
+        row.scoring_json = scoring.to_string();
+        drop(state);
+        self.journal(vec![row]);
     }
 
     /// Whether this identity is live in the queue at all.
@@ -1784,13 +1851,23 @@ fn journal_row(
             "pinnedExecutorId": entry.request.pinned_executor_id,
             "verdictPlatforms": entry.request.verdict_platforms,
             "mobility": entry.request.placement_mobility,
+            "requiredPeerFeatures": entry.request.required_peer_features.iter().map(|feature| feature.name()).collect::<Vec<_>>(),
+            "homeAffinity": entry.request.home_affinity.as_ref().map(|affinity| serde_json::json!({
+                "previousExecutorId": affinity.previous_executor_id,
+            })),
         })
         .to_string(),
         scoring_json: serde_json::json!({
+            "placement_replay_schema_version": PLACEMENT_REPLAY_SCHEMA_VERSION,
             "affinityKey": entry.request.affinity_key,
             "priority": entry.request.priority,
             "seat": entry.seat.describe(now_unix_ms),
             "reservation": entry.request.resource_reservation,
+            "workClass": entry.request.placement_work_class,
+            "commandClass": entry.request.command_class,
+            "waitingSinceUnixMs": entry.queued_at_unix_ms,
+            "learnedEstimate": entry.request.learned_estimate,
+            "standing": entry.seat.stands(now_unix_ms),
         })
         .to_string(),
         horizon_unix_ms: entry.horizon_unix_ms,
@@ -1821,7 +1898,10 @@ fn placement_row(entry: &mut QueueEntry, decision: &super::PlacementDecision) ->
         None,
         decision.decided_at_unix_ms,
     );
-    let mut scoring = serde_json::json!({ "placementDecision": decision });
+    let mut scoring = serde_json::json!({
+        "placementDecision": decision,
+        "placement_replay_schema_version": PLACEMENT_REPLAY_SCHEMA_VERSION,
+    });
     if entry.unchanged_evaluations > 0 {
         scoring["unchangedEvaluations"] = entry.unchanged_evaluations.into();
     }
@@ -2786,8 +2866,188 @@ pub(super) mod tests {
         let queue = ExecutionQueue::default();
         let (sender, mut receiver) = mpsc::unbounded_channel();
         queue.attach_journal(sender);
-        let (_entry, _waiter) = enqueue(&queue, "stable-batch", PlacementMobility::SpillEligible);
-        receiver.try_recv().unwrap();
+        let mut rich_request = request("stable-batch", PlacementMobility::SpillEligible);
+        let feature = cairn_common::executor_protocol::PeerFeature::ALL[0];
+        rich_request.required_peer_features = vec![feature];
+        rich_request.home_affinity = Some(cairn_common::executor_protocol::HomeAffinity {
+            runner_os: "linux".into(),
+            previous_executor_id: Some("previous-machine".into()),
+        });
+        rich_request.learned_estimate =
+            Some(cairn_common::executor_protocol::LearnedResourceEstimate {
+                sample_count: 7,
+                upper_duration_ms: Some(123),
+                ..Default::default()
+            });
+        rich_request.waiting_since_unix_ms = 500;
+        let (_entry, _waiter) = queue
+            .enqueue(
+                NewEntry {
+                    request: rich_request.clone(),
+                    admission_kind: CellAdmissionKind::Command,
+                    interactive: false,
+                    execution_residency: None,
+                    seat: Seat::cadence(0),
+                },
+                100,
+            )
+            .unwrap();
+        let queued = receiver.try_recv().unwrap();
+        let constraints: serde_json::Value =
+            serde_json::from_str(&queued[0].constraints_json).unwrap();
+        let scoring: serde_json::Value = serde_json::from_str(&queued[0].scoring_json).unwrap();
+        assert_eq!(
+            constraints["requiredPeerFeatures"],
+            serde_json::json!([feature.name()])
+        );
+        assert_eq!(
+            constraints["homeAffinity"]["previousExecutorId"],
+            "previous-machine"
+        );
+        assert_eq!(
+            scoring["workClass"],
+            serde_json::to_value(rich_request.placement_work_class).unwrap()
+        );
+        assert_eq!(
+            scoring["commandClass"],
+            serde_json::to_value(rich_request.command_class).unwrap()
+        );
+        assert_eq!(scoring["waitingSinceUnixMs"], 100);
+        assert_eq!(scoring["learnedEstimate"]["sampleCount"], 7);
+        assert_eq!(scoring["learnedEstimate"]["upperDurationMs"], 123);
+        assert_eq!(scoring["standing"], true);
+        assert_eq!(scoring["placement_replay_schema_version"], 2);
+        assert!(scoring.get("processEvidenceByExecutor").is_none());
+        assert!(scoring.get("hardKeyFactsByExecutor").is_none());
+        let evidence = super::super::resource_profiles::ProcessEvidence {
+            unmeasured_compile: true,
+            slot_tree: Some(super::super::resource_profiles::SlotTree {
+                jobs: 8,
+                tree_bytes: 1234,
+            }),
+            ..Default::default()
+        };
+        let replay_input = |process_evidence| super::super::assignments::PlacementReplayInputs {
+            process_evidence,
+            hard_key: super::super::placement_facts::HardKeyFacts {
+                total_bytes: Some(64 << 30),
+                standing_bytes: Some(8 << 30),
+                memory_budget_bytes: Some(48 << 30),
+                bound_bytes: None,
+                context: "device:machine".into(),
+                kernel_kills: true,
+                memory_fit_demand_bytes: Some(1234),
+                memory_fit_floor_bytes: None,
+            },
+        };
+        let mut survey = std::collections::BTreeMap::from([
+            ("machine-a".to_string(), replay_input(evidence.clone())),
+            ("machine-b".to_string(), replay_input(Default::default())),
+        ]);
+        for index in 2..12 {
+            survey.insert(
+                format!("machine-{index:02}"),
+                replay_input(evidence.clone()),
+            );
+        }
+        queue.record_process_evidence(&rich_request, &survey, 101);
+        let captured = receiver.try_recv().unwrap();
+        assert_eq!(captured[0].entry_id, queued[0].entry_id);
+        assert_eq!(captured[0].sequence, queued[0].sequence + 1);
+        assert_eq!(captured[0].created_at, 101);
+        let scoring: serde_json::Value = serde_json::from_str(&captured[0].scoring_json).unwrap();
+        let recorded: super::super::resource_profiles::ProcessEvidence =
+            serde_json::from_value(scoring["processEvidenceByExecutor"]["machine-a"].clone())
+                .unwrap();
+        assert_eq!(recorded, evidence);
+        assert_eq!(
+            scoring["reservation"],
+            serde_json::to_value(&rich_request.resource_reservation).unwrap()
+        );
+        assert_eq!(captured.len(), 1, "one row covers the whole survey");
+        assert_eq!(
+            scoring["processEvidenceByExecutor"]
+                .as_object()
+                .unwrap()
+                .len(),
+            12
+        );
+        assert_eq!(
+            scoring["hardKeyFactsByExecutor"].as_object().unwrap().len(),
+            12
+        );
+        assert_eq!(
+            scoring["hardKeyFactsByExecutor"]["machine-a"]["total_bytes"],
+            64u64 << 30
+        );
+        let payload_bytes = captured[0].constraints_json.len() + captured[0].scoring_json.len();
+        eprintln!(
+            "12-machine survey: 1 supplemental row, {payload_bytes} constraints+scoring JSON bytes"
+        );
+        assert!(receiver.try_recv().is_err());
+        let mut refreshed = replay_input(Default::default());
+        refreshed.hard_key.memory_fit_demand_bytes = Some(9999);
+        survey.insert("machine-a".to_string(), refreshed);
+        queue.record_process_evidence(&rich_request, &survey, 102);
+        assert!(receiver.try_recv().is_err(), "seen pairs emit no row");
+        survey.insert("machine-c".to_string(), replay_input(Default::default()));
+        queue.record_process_evidence(&rich_request, &survey, 103);
+        let captured = receiver.try_recv().unwrap();
+        assert_eq!(captured.len(), 1);
+        let scoring: serde_json::Value = serde_json::from_str(&captured[0].scoring_json).unwrap();
+        assert_eq!(
+            scoring["processEvidenceByExecutor"]
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            scoring["hardKeyFactsByExecutor"].as_object().unwrap().len(),
+            1
+        );
+        assert!(scoring["hardKeyFactsByExecutor"]["machine-a"].is_null());
+        assert!(scoring["processEvidenceByExecutor"]["machine-a"].is_null());
+        assert!(scoring["processEvidenceByExecutor"]["machine-c"].is_object());
+        let rich_id = queued[0].entry_id.clone();
+        queue
+            .with_entry(&rich_id, |entry| {
+                assert_eq!(
+                    entry.process_evidence_by_executor["machine-a"]
+                        .hard_key
+                        .memory_fit_demand_bytes,
+                    Some(1234)
+                );
+                assert_eq!(
+                    entry.process_evidence_by_executor["machine-a"].process_evidence,
+                    evidence
+                );
+            })
+            .unwrap();
+        assert!(queue.offer(&rich_id, "machine-a", "machine-a", 1, 104));
+        let offered = receiver.try_recv().unwrap();
+        let scoring: serde_json::Value = serde_json::from_str(&offered[0].scoring_json).unwrap();
+        assert!(scoring.get("processEvidenceByExecutor").is_none());
+        assert!(scoring.get("hardKeyFactsByExecutor").is_none());
+        survey.insert("machine-d".to_string(), replay_input(Default::default()));
+        queue.record_process_evidence(&rich_request, &survey, 105);
+        assert!(
+            receiver.try_recv().is_err(),
+            "offered entries emit no evidence row"
+        );
+        assert_eq!(
+            queue.claim(&rich_id, "machine-a", 1, 106),
+            ClaimVerdict::Granted
+        );
+        let claimed = receiver.try_recv().unwrap();
+        let scoring: serde_json::Value = serde_json::from_str(&claimed[0].scoring_json).unwrap();
+        assert!(scoring.get("processEvidenceByExecutor").is_none());
+        assert!(scoring.get("hardKeyFactsByExecutor").is_none());
+        queue.record_process_evidence(&rich_request, &survey, 107);
+        assert!(
+            receiver.try_recv().is_err(),
+            "claimed entries emit no evidence row"
+        );
         let request = request("stable-batch", PlacementMobility::SpillEligible);
         for outcome in [
             super::super::PlacementOutcome::Waiting {
@@ -2824,8 +3084,9 @@ pub(super) mod tests {
             let rows = receiver.try_recv().unwrap();
             assert_eq!(rows[0].request_id, "stable-batch");
             assert_eq!(rows[0].attempt_id, "attempt");
-            assert_eq!(rows[0].state, "queued");
+            assert_eq!(rows[0].state, "claimed");
             let json: serde_json::Value = serde_json::from_str(&rows[0].scoring_json).unwrap();
+            assert_eq!(json["placement_replay_schema_version"], 2);
             let restored: super::super::PlacementDecision =
                 serde_json::from_value(json["placementDecision"].clone()).unwrap();
             assert_eq!(restored, decision);

@@ -94,7 +94,7 @@ pub(crate) fn check_resource_identity(name: &str, check: &CheckCommand) -> Comma
     })
 }
 
-fn configured_check_resource_key(name: &str, check: &CheckCommand) -> String {
+pub(crate) fn configured_check_resource_key(name: &str, check: &CheckCommand) -> String {
     fn field(hasher: &mut Sha256, value: &str) {
         hasher.update(value.len().to_be_bytes());
         hasher.update(value.as_bytes());
@@ -401,6 +401,17 @@ pub(crate) fn declared_batch_reservation(items: &[PlannedCheckBatchItem]) -> Res
 /// Classification must inspect commands rather than the display-only joined
 /// check names, which do not match the learned resource-profile patterns.
 pub(crate) fn batch_command_class(items: &[PlannedCheckBatchItem]) -> CellCommandClass {
+    heaviest_command_class(
+        items
+            .iter()
+            .map(|item| CellCommandClass::classify(&item.command)),
+    )
+}
+
+/// The admission class of combined work, independent of request construction.
+pub(crate) fn heaviest_command_class(
+    classes: impl IntoIterator<Item = CellCommandClass>,
+) -> CellCommandClass {
     fn weight(class: CellCommandClass) -> u8 {
         match class {
             CellCommandClass::Other => 0,
@@ -412,9 +423,8 @@ pub(crate) fn batch_command_class(items: &[PlannedCheckBatchItem]) -> CellComman
             CellCommandClass::CargoTest => 6,
         }
     }
-    items
-        .iter()
-        .map(|item| CellCommandClass::classify(&item.command))
+    classes
+        .into_iter()
         .max_by_key(|class| weight(*class))
         .unwrap_or_default()
 }

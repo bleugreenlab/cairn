@@ -233,3 +233,7 @@ required-features = ["internal-api"]
 [[example]]
 name = "token_forecast_replay"
 required-features = ["internal-api"]
+
+[[example]]
+name = "execution_placement"
+required-features = ["internal-api"]

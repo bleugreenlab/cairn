@@ -31,6 +31,9 @@ pub(crate) mod operator_act;
 pub(crate) mod output_guard;
 pub mod placement;
 pub mod placement_default;
+mod placement_facts;
+#[cfg(any(test, feature = "internal-api"))]
+pub mod placement_sim;
 pub mod pools;
 pub(crate) mod preparation;
 mod preview_batch;
@@ -173,6 +176,9 @@ pub use listener::{
     ListenerRotationControl, ListenerRotationPendingMachine, ListenerRotationStatus,
     StalledLinkAbandonment,
 };
+#[cfg(test)]
+use placement_facts::judge_process_evidence;
+pub use placement_facts::single_process_capacity;
 pub use purpose::default_wait_horizon_unix_ms;
 pub use purpose::BlockedQuestion;
 use purpose::{PurposeDebtsLoaded, PurposeJoiners};
@@ -206,20 +212,17 @@ use residency_routes::{HomePrices, WithdrawnHome, ENVIRONMENT_LEASE_GRACE_MS};
 #[cfg(test)]
 use residency_routes::{MaterializationReadCandidate, HOME_WITHDRAWAL_MS};
 pub use selection::publisher_ineligibility;
-pub use selection::single_process_capacity;
 #[cfg(test)]
 use selection::{
     account_from_journal, aggregate_batch_learned_estimates, clamp_declared_concurrency,
-    judge_process_evidence, kernel_kills_for_memory, model_room_rejection,
-    no_matching_executor_diagnostic, own_label_refusal, pipe_health_rejection,
-    placement_rejection_line, unresolved_rationale, PLACEMENT_REJECTION_REPORT_INTERVAL,
-    RECENT_PLACEMENT_DECISIONS,
+    kernel_kills_for_memory, model_room_rejection, no_matching_executor_diagnostic,
+    own_label_refusal, pipe_health_rejection, placement_rejection_line, unresolved_rationale,
+    PLACEMENT_REJECTION_REPORT_INTERVAL, RECENT_PLACEMENT_DECISIONS,
 };
 use selection::{
     candidate_rejection, memory_brake_exists, placement_decision, process_fit,
     queued_placement_evidence, repository_is_transferable, selected_executor, survey_candidates,
-    waits_on_machine, Placement, PlacementRejectionLog, ProcessFit, ReservationPlan,
-    SelectedExecutor,
+    waits_on_machine, Placement, PlacementRejectionLog, ReservationPlan, SelectedExecutor,
 };
 pub(crate) use selection::{
     project_config_refusal, publication_role_rejection, PlacementScope, PROJECT_CONFIG_REFUSAL,

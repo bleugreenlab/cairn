@@ -558,9 +558,18 @@ impl Fleet {
         let mut connections = self.lock_connections();
         for (executor_id, entry) in connections.iter_mut() {
             let told = protocol_refusal(&entry.drain_blockers);
+            let previous = entry.drain_state.clone();
             entry.drain_state = projection.view(executor_id);
             entry.drain_blockers = projection.blockers(executor_id);
             entry.drained = !entry.drain_blockers.is_empty();
+            if entry.drain_state != previous {
+                self.runner_events
+                    .record(runner_events::RunnerEvent::drain_changed(
+                        executor_id,
+                        entry.generation,
+                        &entry.drain_state,
+                    ));
+            }
             let refusal = protocol_refusal(&entry.drain_blockers);
             if refusal != told {
                 let _ = entry.sender.send(ExecutorMessage::DrainModeRequest {
@@ -1405,7 +1414,7 @@ mod owned_tests {
         assert!(drain_frames(&mut inbox).is_empty());
 
         // Owned facts change while the boolean holds: diagnostics restamp.
-        config
+        let runtime_drain = config
             .drains
             .impose_runtime(
                 COLOCATED_EXECUTOR_ID,
@@ -1445,5 +1454,38 @@ mod owned_tests {
         fleet.publish_drain_projection(&config);
         assert_eq!(drain_frames(&mut reattached), vec![false]);
         assert!(fleet.is_drained(COLOCATED_EXECUTOR_ID));
+        let journal: Vec<_> = fleet
+            .runner_events()
+            .recent()
+            .into_iter()
+            .filter(|event| event.kind == runner_events::RunnerEventKind::ExecutorDrainChanged)
+            .collect();
+        assert_eq!(
+            journal.len(),
+            5,
+            "initial, impose, kind change, reattach, clear"
+        );
+        assert_eq!(journal[0].detail["enabled"], false);
+        assert_eq!(journal[1].detail["enabled"], true);
+        assert_eq!(
+            journal[2].detail["drainState"]["records"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(journal[3].generation, Some(2));
+        assert_eq!(
+            journal[4].detail["enabled"], true,
+            "self-update still blocks new environments"
+        );
+        assert_eq!(
+            journal[4].detail["admissionEffect"],
+            serde_json::to_value(ExecutorDrainAdmissionEffect::RefuseNewEnvironments).unwrap()
+        );
+        config.drains.release_runtime(&runtime_drain).unwrap();
+        fleet.publish_drain_projection(&config);
+        let last = fleet.runner_events().recent().into_iter().last().unwrap();
+        assert_eq!(last.detail["enabled"], false);
     }
 }

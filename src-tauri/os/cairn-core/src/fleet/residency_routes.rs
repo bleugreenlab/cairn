@@ -1,3 +1,4 @@
+use super::placement_facts::ProcessFit;
 use super::{
     applicable_refusal, candidate_rejection, executor_names_match, executor_public_name,
     executor_unavailable, matches_selector, memory_brake_exists, note_slow_section, oneshot,
@@ -12,9 +13,9 @@ use super::{
     MutationPolicy, ObjectTransferCoordinate, OfferAnswer, Orchestrator, Path, PathBuf,
     PendingLifetimeResult, PendingMaterializationRead, PersistentCellState, PipeFloorWork,
     Placement, PlacementMobility, PlacementOutcome, PlacementRejectionReason, PlacementScope,
-    PlacementWorkClass, PredictedJobHome, ProcessFit, RemoteConnectionTransition,
-    RepositoryLocator, ReservationPlan, ResidencyAcquireRequest, ResidencyFailureKind,
-    ResidencyFence, ResidencyHolder, ResidencyOperation, ResidencyResult, ResidencyRuntimeConfig,
+    PlacementWorkClass, PredictedJobHome, RemoteConnectionTransition, RepositoryLocator,
+    ReservationPlan, ResidencyAcquireRequest, ResidencyFailureKind, ResidencyFence,
+    ResidencyHolder, ResidencyOperation, ResidencyResult, ResidencyRuntimeConfig,
     ScratchSyncEstimate, SelectedExecutor, Serialize, EXECUTOR_PROGRESS_FRESHNESS_MS,
     LOCAL_EXECUTOR_NAME, RESIDENCY_ACQUIRE_ATTEMPT_ID, RESIDENCY_RESPONSE_FLOOR_MS,
 };
@@ -3917,11 +3918,7 @@ pub(super) fn pipe_floor_work(request: &CellRequest) -> PipeFloorWork {
 /// What a placement request asks the machine to admit: an acquisition is a
 /// residency, everything else a command. Its offer carries the same kind.
 pub(super) fn admission_kind(request: &CellRequest) -> CellAdmissionKind {
-    if request.attempt_id == RESIDENCY_ACQUIRE_ATTEMPT_ID {
-        CellAdmissionKind::Residency
-    } else {
-        CellAdmissionKind::Command
-    }
+    cairn_common::executor_protocol::admission_kind_of_attempt(&request.attempt_id)
 }
 
 pub(super) fn acquired_residency_holder(request: &CellRequest) -> Option<ResidencyHolder> {
