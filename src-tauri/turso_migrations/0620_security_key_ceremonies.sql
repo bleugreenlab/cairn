@@ -10,7 +10,7 @@
 -- unsalted commitment. At most one ceremony is open per installation and
 -- desktop operator credential, across every purpose; it lives at most 120 s and
 -- leaves 'open' exactly once. No foreign key reaches the registry, so this file
--- and NEXT_security_keys apply in either order; key_id is the registry's
+-- and 0619_security_keys apply in either order; key_id is the registry's
 -- opaque reference. Both tables are refused to every generic read alongside the
 -- registry.
 CREATE TABLE security_key_ceremonies (
