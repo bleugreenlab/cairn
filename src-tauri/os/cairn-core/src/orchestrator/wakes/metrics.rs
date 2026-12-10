@@ -545,6 +545,44 @@ async fn validate_sql(
     Ok((Validation::Validated, issue, None))
 }
 
+/// How a definition's reply says the metric will be read.
+fn schedule_phrase(source: SourceKind, cadence: Option<i64>, validation: Validation) -> String {
+    match (source, cadence) {
+        (SourceKind::Sql, Some(cadence)) if validation == Validation::Pending => {
+            format!("read every {} once validated", describe_cadence(cadence))
+        }
+        (SourceKind::Sql, Some(cadence)) => {
+            format!("read every {}, first now", describe_cadence(cadence))
+        }
+        _ => "told by push: append {value, n?, at?, revision?} to it".to_string(),
+    }
+}
+
+/// What a definition accepted with its validation pending does until then.
+const PENDING_READS: &str = "It is not read, and records no reading, until that boot validates it; it is read at once then.";
+
+/// What an SQL metric's unsettled validation means, as its health and its
+/// page say it: waiting for a build, or invalid with the error. `None` once
+/// validated.
+pub fn validation_state(metric: &Metric) -> Option<String> {
+    let issue = metric
+        .validation_issue_uri
+        .as_deref()
+        .map(measures::issue_label)
+        .unwrap_or_else(|| "its issue".to_string());
+    match metric.validation {
+        Validation::Validated => None,
+        Validation::Pending => Some(format!("waiting for a build that contains {issue}")),
+        Validation::Failed => Some(format!(
+            "**invalid** on a build containing {issue}: {}",
+            metric
+                .validation_error
+                .as_deref()
+                .unwrap_or("unknown error")
+        )),
+    }
+}
+
 pub fn describe_cadence(seconds: i64) -> String {
     match seconds {
         s if s % 86_400 == 0 => format!("{}d", s / 86_400),
@@ -615,7 +653,7 @@ pub async fn define_metric(
     };
     let uri = metric_uri(project_key, &definition.name);
     let pending = deferred
-        .map(|deferred| format!(" {}", deferred.describe()))
+        .map(|deferred| format!(" {} {PENDING_READS}", deferred.describe()))
         .unwrap_or_default();
     let new = NewMetric {
         project_id: project_id.clone(),
@@ -635,12 +673,7 @@ pub async fn define_metric(
             Actor::Thread { .. } => "agent".to_string(),
         },
     };
-    let how = match (source, cadence) {
-        (SourceKind::Sql, Some(cadence)) => {
-            format!("read every {}, first now", describe_cadence(cadence))
-        }
-        _ => "told by push: append {value, n?, at?, revision?} to it".to_string(),
-    };
+    let how = schedule_phrase(source, cadence, validation);
     if dry_run {
         return Ok(format!(
             "Would define {uri}, owned by {owner_name}, {how}.{pending}"
@@ -749,7 +782,7 @@ pub async fn patch_metric(
         change.validation_issue_uri = Some(issue);
         change.validation = Some(validation);
         if let Some(deferred) = deferred {
-            notes.push(deferred.describe());
+            notes.push(format!("{} {PENDING_READS}", deferred.describe()));
         }
     }
     if change.is_empty() {
@@ -1270,9 +1303,11 @@ pub async fn fire_due_metrics(orch: &Orchestrator, now: i64) -> bool {
 
 // ---- boot validation ------------------------------------------------------
 
-/// Prepare every metric accepted before its issue's deployment, once a boot
-/// contains that issue: silently `validated`, or `failed` with one message to
-/// the owner. A failure does not touch the alert.
+/// Validate every metric accepted before its issue's deployment, once a boot
+/// contains that issue, with the checks a definition gets: silently
+/// `validated` and due at once, or `failed` (unscheduled) with one message to
+/// the owner. Until then a pending metric has no due time, so it is never
+/// read and its alert sees no evidence.
 pub async fn validate_pending_metrics(
     orch: &Orchestrator,
     boot: &super::rebuild::RunnerBoot,
@@ -1294,50 +1329,89 @@ pub async fn validate_pending_metrics(
             ) {
                 continue;
             }
-            let sql = metric.sql.clone().unwrap_or_default();
-            let error = measures::validate_measure_sql(orch, APP_DB_SOURCE, &sql)
-                .await
-                .err()
-                .map(|error| error.message);
-            let (id, generation) = (metric.id, metric.generation);
+            let error = validation_error(orch, &db, &metric).await;
+            let (id, generation, now) = (metric.id, metric.generation, now_ms());
             let nudges = db
                 .write(move |conn| {
                     let error = error.clone();
                     Box::pin(async move {
-                        let Some(metric) = store::metric_by_id_conn(conn, id).await? else {
-                            return Ok(Vec::new());
-                        };
-                        if metric.generation != generation || metric.validation != Validation::Pending {
-                            return Ok(Vec::new());
-                        }
-                        let Some(error) = error else {
-                            conn.execute(
-                                "UPDATE metrics SET validation = 'validated' WHERE id = ?1",
-                                params![id],
-                            )
-                            .await?;
-                            return Ok(Vec::new());
-                        };
-                        conn.execute(
-                            "UPDATE metrics SET validation = 'failed', validation_error = ?2 WHERE id = ?1",
-                            params![id, store::bounded_error(&error).as_str()],
+                        let Some(metric) = store::settle_validation_conn(
+                            conn,
+                            id,
+                            generation,
+                            error.as_deref(),
+                            now,
                         )
-                        .await?;
-                        tell_owner_conn(conn, &metric, &validation_failure(&metric, &error), &format!("metric-validation:{id}:{generation}")).await
+                        .await?
+                        else {
+                            return Ok(Vec::new());
+                        };
+                        let Some(error) = error else {
+                            return Ok(Vec::new());
+                        };
+                        tell_owner_conn(
+                            conn,
+                            &metric,
+                            &validation_failure(&metric, &error),
+                            &format!("metric-validation:{id}:{generation}"),
+                        )
+                        .await
                     })
                 })
                 .await
                 .map_err(|error| error.to_string())?;
             nudge_all(orch, nudges);
+            announce(orch, &metric.project_id);
             settled += 1;
         }
+    }
+    if settled > 0 {
+        wake_scheduler();
     }
     Ok(settled)
 }
 
+/// Why a pending metric's query fails on this build, if it does: it must
+/// prepare, and then a trial read as its owner must return a reading, as a
+/// definition's does. An owner with no run to read as yet leaves preparing as
+/// the whole check, and the first scheduled read is the trial.
+async fn validation_error(orch: &Orchestrator, db: &LocalDb, metric: &Metric) -> Option<String> {
+    let sql = metric.sql.clone().unwrap_or_default();
+    if let Err(error) = measures::validate_measure_sql(orch, APP_DB_SOURCE, &sql).await {
+        return Some(error.message);
+    }
+    let owner = metric.clone();
+    let run = match db
+        .read(move |conn| {
+            let owner = owner.clone();
+            Box::pin(async move { owner_run_conn(conn, &owner).await })
+        })
+        .await
+    {
+        Ok(OwnerRun::Run(run)) => run,
+        Ok(OwnerRun::Waiting | OwnerRun::Unavailable) => return None,
+        Err(error) => {
+            log::warn!(
+                "metric {}: its owner's run could not be read for a trial read ({error}); validated on preparing alone",
+                metric.name
+            );
+            return None;
+        }
+    };
+    let request = measures::thread_read_request(&run);
+    match tokio::time::timeout(EVALUATION_CEILING, read_metric_sql(orch, &request, &sql)).await {
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => Some(format!("a trial read failed: {error}")),
+        Err(_) => Some(format!(
+            "a trial read did not return within {}s",
+            EVALUATION_CEILING.as_secs()
+        )),
+    }
+}
+
 fn validation_failure(metric: &Metric, error: &str) -> String {
     format!(
-        "Metric `{}` was accepted before {} was deployed, and the running build contains it now, but its query still does not prepare:\n```\n{error}\n```\nIts scheduled reads will fail until it is patched with corrected sql.",
+        "Metric `{}` was accepted before {} was deployed, and the running build contains it now, but its query still fails there:\n```\n{error}\n```\nIt is not read until it is patched with corrected sql.",
         metric.name,
         metric.validation_issue_uri.as_deref().unwrap_or("its issue"),
     )

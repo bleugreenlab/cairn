@@ -155,11 +155,12 @@ fn health(view: &MetricView, now: i64) -> String {
         MetricStatus::Active => {}
     }
     let mut notes = Vec::new();
-    if metric.validation == Validation::Pending {
-        notes.push("validation pending its issue's deployment".to_string());
-    }
-    if metric.validation == Validation::Failed {
-        notes.push("does not prepare on the deployed build".to_string());
+    if let Some(state) = metrics::validation_state(metric) {
+        // Neither healthy nor failing: nothing has been read.
+        if metric.validation == Validation::Pending {
+            return state;
+        }
+        notes.push(state);
     }
     if let Some(latest) = &view.latest {
         match latest.status {
@@ -447,28 +448,13 @@ fn render_metric(
     if let Some(unit) = &metric.unit {
         let _ = writeln!(out, "- **Unit:** {unit}");
     }
-    match metric.validation {
-        Validation::Validated => {}
-        Validation::Pending => {
-            let _ = writeln!(
-                out,
-                "- **Validation:** pending until a build contains {}",
-                metric
-                    .validation_issue_uri
-                    .as_deref()
-                    .unwrap_or("its issue")
-            );
-        }
-        Validation::Failed => {
-            let _ = writeln!(
-                out,
-                "- **Validation:** failed on a build containing its issue: {}",
-                metric
-                    .validation_error
-                    .as_deref()
-                    .unwrap_or("unknown error")
-            );
-        }
+    if let Some(state) = metrics::validation_state(metric) {
+        let reads = if metric.validation == Validation::Pending {
+            "not read, and no reading recorded, until that boot validates it; read at once then"
+        } else {
+            "not read until its sql is patched"
+        };
+        let _ = writeln!(out, "- **Validation:** {state}; {reads}");
     }
     if metric.source == SourceKind::Sql && metric.status == MetricStatus::Active {
         if let Some(due) = metric.scheduled_due_at_ms {

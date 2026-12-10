@@ -324,7 +324,7 @@ pub async fn validate_measure_sql(
 }
 
 /// `cairn://p/cairn/8251` as `cairn/8251`.
-fn issue_label(issue_uri: &str) -> String {
+pub fn issue_label(issue_uri: &str) -> String {
     match cairn_uri::classify_uri(issue_uri) {
         Ok(CairnResource::Issue { project, number }) => {
             format!("{}/{number}", cairn_uri::canonical_project(&project))

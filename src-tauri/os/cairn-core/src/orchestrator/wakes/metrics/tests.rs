@@ -838,3 +838,17 @@ async fn one_owners_backlog_does_not_hide_another_owners_due_work() {
         "a freed slot makes the owner's backlog due again at once"
     );
 }
+
+/// A metric accepted pending its issue's deployment is not promised a read
+/// now: its reply says when it will be read instead.
+#[test]
+fn a_pending_definition_is_not_promised_a_read_now() {
+    let week = 7 * 86_400;
+    assert_eq!(
+        schedule_phrase(SourceKind::Sql, Some(week), Validation::Validated),
+        "read every 7d, first now"
+    );
+    let pending = schedule_phrase(SourceKind::Sql, Some(week), Validation::Pending);
+    assert_eq!(pending, "read every 7d once validated");
+    assert!(PENDING_READS.contains("records no reading"));
+}

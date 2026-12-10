@@ -463,8 +463,10 @@ fn recipients_json(alert: Option<&AlertRule>) -> Option<String> {
 
 /// Insert a definition, refusing a taken name (retired names stay taken) and
 /// a project already at [`MAX_METRICS_PER_SOURCE`]. Run it in the exclusive
-/// writer so two concurrent definitions cannot both pass the count. An SQL
-/// metric is due at once.
+/// writer so two concurrent definitions cannot both pass the count. A
+/// validated SQL metric is due at once; one whose validation is pending has
+/// no due time, so it is never admitted, until [`settle_validation_conn`]
+/// validates it.
 pub async fn insert_metric_conn(
     conn: &TrackedConnection,
     new: &NewMetric,
@@ -488,7 +490,8 @@ pub async fn insert_metric_conn(
             new.source.as_str()
         )));
     }
-    let due = (new.source == SourceKind::Sql).then_some(now_ms);
+    let due = (new.source == SourceKind::Sql && new.validation == Validation::Validated)
+        .then_some(now_ms);
     let alert = new.alert.as_ref();
     let mut rows = conn
         .query(
@@ -587,8 +590,9 @@ pub fn changes_reading(metric: &Metric, change: &MetricChange) -> bool {
 /// changed fields, and start a new generation when the change alters what a
 /// reading means ([`changes_reading`]). A replaced or removed alert rule
 /// resets the alert silently: an edit is not a recovery. A transfer keeps
-/// the alert's state. A changed query or cadence is due at once; otherwise
-/// the schedule stands, less the fenced attempt's lease.
+/// the alert's state. A changed query or cadence, or one newly validated, is
+/// due at once; otherwise the schedule stands, less the fenced attempt's
+/// lease. A metric left unvalidated (pending or failed) is unscheduled.
 pub async fn apply_change_conn(
     conn: &TrackedConnection,
     metric: &Metric,
@@ -622,6 +626,7 @@ pub async fn apply_change_conn(
         next.validation_issue_uri = issue.clone();
     }
     if let Some(validation) = change.validation {
+        reschedule |= validation == Validation::Validated && metric.validation != validation;
         next.validation = validation;
         next.validation_error = None;
     }
@@ -638,7 +643,10 @@ pub async fn apply_change_conn(
             reschedule = true;
         }
     }
-    if reschedule && next.source == SourceKind::Sql && next.status == MetricStatus::Active {
+    if next.source == SourceKind::Sql && next.validation != Validation::Validated {
+        next.scheduled_due_at_ms = None;
+        next.next_due_at_ms = None;
+    } else if reschedule && next.source == SourceKind::Sql && next.status == MetricStatus::Active {
         next.scheduled_due_at_ms = Some(now_ms);
         next.next_due_at_ms = Some(now_ms);
     }
@@ -1341,6 +1349,45 @@ pub async fn validation_pending_conn(conn: &TrackedConnection) -> DbResult<Vec<M
         metric_from_row,
     )
     .await
+}
+
+/// Settle a pending validation at the boot whose build contains its issue:
+/// with no `error` the metric is `validated` and due at once; otherwise it is
+/// `failed` with the error and stays unscheduled until a patch corrects it.
+/// The metric as it was, or `None` when the row moved on meanwhile (a new
+/// generation, or no longer pending), which settles nothing.
+pub async fn settle_validation_conn(
+    conn: &TrackedConnection,
+    id: i64,
+    generation: i64,
+    error: Option<&str>,
+    now_ms: i64,
+) -> DbResult<Option<Metric>> {
+    let Some(metric) = metric_by_id_conn(conn, id).await? else {
+        return Ok(None);
+    };
+    if metric.generation != generation || metric.validation != Validation::Pending {
+        return Ok(None);
+    }
+    match error {
+        None => {
+            conn.execute(
+                "UPDATE metrics SET validation = 'validated', validation_error = NULL, \
+                 scheduled_due_at_ms = ?2, next_due_at_ms = ?2 WHERE id = ?1",
+                params![id, now_ms],
+            )
+            .await?
+        }
+        Some(error) => {
+            conn.execute(
+                "UPDATE metrics SET validation = 'failed', validation_error = ?2, \
+                 scheduled_due_at_ms = NULL, next_due_at_ms = NULL WHERE id = ?1",
+                params![id, bounded_error(error).as_str()],
+            )
+            .await?
+        }
+    };
+    Ok(Some(metric))
 }
 
 #[cfg(test)]

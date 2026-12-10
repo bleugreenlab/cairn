@@ -352,3 +352,226 @@ async fn only_the_desktop_operator_writes_without_a_run() {
         Some(1)
     );
 }
+
+mod pending_validation {
+    use super::*;
+    use cairn_core::internal::orchestrator::wakes::{Containment, RunnerBoot};
+    use cairn_db::storage::metrics::{self as store, NewMetric, SourceKind, Validation};
+    use std::future::Future;
+    use std::pin::Pin;
+
+    const MERGED: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const CONTAINING: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const OLDER: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+    /// `CONTAINING` contains `MERGED`; `OLDER` contains nothing.
+    struct Graph;
+
+    impl Containment for Graph {
+        fn contains<'a>(
+            &'a self,
+            _project: &'a str,
+            target_commit: &'a str,
+            boot_commit: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+            let answer = target_commit == boot_commit
+                || (target_commit == MERGED && boot_commit == CONTAINING);
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    fn boot(source_commit: &str) -> RunnerBoot {
+        RunnerBoot {
+            booted_at: 1_800_000_000,
+            version: "0.13.9".to_string(),
+            build_id: "content-v2:test".to_string(),
+            source_commit: Some(source_commit.to_string()),
+            build_change: None,
+        }
+    }
+
+    /// The metrics fixture, with issue 7 merged as `MERGED`.
+    async fn merged_fixture(name: &str) -> (Orchestrator, Arc<LocalDb>) {
+        let (orch, db) = fixture(name).await;
+        let job = db
+            .query_opt_text("SELECT id FROM jobs WHERE thread_id = 't-exec'", ())
+            .await
+            .unwrap()
+            .unwrap();
+        db.execute_script(format!(
+            "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
+               VALUES('issue-7','p',7,'Adds later','merged',1,1);
+             INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch,
+                                        target_branch, status, opened_at, updated_at,
+                                        merged_commit, merged_at)
+               VALUES ('mr', '{job}', 'p', 'issue-7', 'Adds later', 'agent/b', 'main',
+                       'merged', 1, 5, '{MERGED}', 5);"
+        ))
+        .await
+        .unwrap();
+        (orch, db)
+    }
+
+    /// Accepted as a definition naming issue 7 is when the running build
+    /// lacks what `sql` reads.
+    async fn insert_pending(db: &LocalDb, name: &str, sql: &str) -> i64 {
+        let new = NewMetric {
+            project_id: "p".into(),
+            name: name.into(),
+            owner_thread_id: "t-exec".into(),
+            owner_name: "execution".into(),
+            source: SourceKind::Sql,
+            sql: Some(sql.into()),
+            cadence_seconds: Some(7 * 86_400),
+            unit: None,
+            description: None,
+            validation_issue_uri: Some("cairn://p/p/7".into()),
+            validation: Validation::Pending,
+            alert: None,
+            created_by: "agent".into(),
+        };
+        db.exclusive(move |conn| {
+            let new = new.clone();
+            Box::pin(async move { store::insert_metric_conn(conn, &new, now_ms()).await })
+        })
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    async fn readings(db: &LocalDb) -> Vec<(String, Option<f64>)> {
+        db.query_all(
+            "SELECT status, value FROM metric_readings ORDER BY id",
+            (),
+            |row| Ok((row.text(0)?, row.opt_f64(1)?)),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn validation(db: &LocalDb, name: &str) -> (String, Option<i64>) {
+        db.query_all(
+            "SELECT validation, next_due_at_ms FROM metrics WHERE name = ?1",
+            (name.to_string(),),
+            |row| Ok((row.text(0)?, row.opt_i64(1)?)),
+        )
+        .await
+        .unwrap()
+        .remove(0)
+    }
+
+    async fn owner_messages(db: &LocalDb) -> Vec<String> {
+        db.query_all(
+            "SELECT m.content FROM messages m
+               JOIN message_recipients mr ON mr.message_id = m.id
+               JOIN jobs j ON j.id = mr.recipient_job_id
+              WHERE m.id LIKE 'reconcile:metric-validation:%' AND j.thread_id = 't-exec'",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn read(orch: &Orchestrator, uri: &str) -> String {
+        orch.resources()
+            .read_resource(orch, &thread_read_request("run-exec"), uri)
+            .await
+    }
+
+    /// Pending, the metric is never admitted, records no reading and says
+    /// what it waits for; a boot that predates its issue leaves it waiting,
+    /// and the first that contains it validates it, after which it is due at
+    /// once and its first reading is a real one.
+    #[tokio::test]
+    async fn a_pending_metric_waits_unread_then_reads_at_the_boot_containing_its_issue() {
+        let (orch, db) = merged_fixture("metrics-pending-ok.db").await;
+        insert_pending(&db, "later.count", "SELECT count(*), count(*) FROM later").await;
+        assert_eq!(
+            validation(&db, "later.count").await,
+            ("pending".into(), None)
+        );
+        let far = now_ms() + 30 * 86_400_000;
+        assert!(admit(&db, far).await.unwrap().started.is_empty());
+        assert!(readings(&db).await.is_empty());
+        for uri in ["cairn://p/p/metrics", "cairn://p/p/metrics/later.count"] {
+            let page = read(&orch, uri).await;
+            assert!(
+                page.contains("waiting for a build that contains p/7"),
+                "{page}"
+            );
+            assert!(!page.contains("last read failed"), "{page}");
+        }
+
+        assert_eq!(
+            validate_pending_metrics(&orch, &boot(OLDER), &Graph)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(validation(&db, "later.count").await.0, "pending");
+
+        db.execute_script(
+            "CREATE TABLE later(id INTEGER PRIMARY KEY); INSERT INTO later VALUES (1), (2), (3);",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            validate_pending_metrics(&orch, &boot(CONTAINING), &Graph)
+                .await
+                .unwrap(),
+            1
+        );
+        let (state, due) = validation(&db, "later.count").await;
+        assert_eq!(state, "validated");
+        let admission = admit(&db, due.expect("due at once")).await.unwrap();
+        assert_eq!(admission.started.len(), 1);
+        evaluate(orch.clone(), db.clone(), admission.started[0].clone()).await;
+        assert_eq!(readings(&db).await, vec![("ok".to_string(), Some(3.0))]);
+        assert!(owner_messages(&db).await.is_empty());
+    }
+
+    /// At the boot containing its issue, a query that still does not prepare,
+    /// or that prepares but whose trial read fails, is marked invalid, tells
+    /// its owner once with the error, and is never read.
+    #[tokio::test]
+    async fn a_pending_metric_still_invalid_at_its_boot_tells_its_owner_once() {
+        let (orch, db) = merged_fixture("metrics-pending-fail.db").await;
+        insert_pending(&db, "later.count", "SELECT count(*) FROM later").await;
+        insert_pending(&db, "shapes.label", "SELECT label FROM shapes").await;
+        db.execute_script("CREATE TABLE shapes(label TEXT); INSERT INTO shapes VALUES ('x');")
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            validate_pending_metrics(&orch, &boot(CONTAINING), &Graph)
+                .await
+                .unwrap();
+        }
+        let messages = owner_messages(&db).await;
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        let missing = messages
+            .iter()
+            .find(|m| m.contains("`later.count`"))
+            .unwrap();
+        assert!(missing.contains("no such table"), "{missing}");
+        let shape = messages
+            .iter()
+            .find(|m| m.contains("`shapes.label`"))
+            .unwrap();
+        assert!(shape.contains("a trial read failed"), "{shape}");
+        for name in ["later.count", "shapes.label"] {
+            assert_eq!(validation(&db, name).await, ("failed".into(), None));
+        }
+        assert!(admit(&db, now_ms() + 30 * 86_400_000)
+            .await
+            .unwrap()
+            .started
+            .is_empty());
+        assert!(readings(&db).await.is_empty());
+        let page = read(&orch, "cairn://p/p/metrics/later.count").await;
+        assert!(
+            page.contains("**invalid** on a build containing p/7"),
+            "{page}"
+        );
+    }
+}
