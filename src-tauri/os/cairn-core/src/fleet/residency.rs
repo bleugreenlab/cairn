@@ -499,7 +499,19 @@ pub(crate) async fn refresh(
     fence: &ResidencyFence,
     commit: &str,
 ) -> Result<(), String> {
-    operation(
+    refreshed_cell(orch, fence, commit).await.map(|_| ())
+}
+
+/// Move the residency's checkout to `commit`, and return the cell as the
+/// executor holding it reports it once the move is done. The executor answers
+/// only after aligning the tree, so this reply, not the fleet snapshot, is
+/// what says the checkout has reached the commit.
+pub(crate) async fn refreshed_cell(
+    orch: &Orchestrator,
+    fence: &ResidencyFence,
+    commit: &str,
+) -> Result<cairn_common::executor_protocol::PersistentCellState, String> {
+    match operation(
         orch,
         ResidencyOperation::RefreshCheckout {
             fence: fence.clone(),
@@ -509,8 +521,13 @@ pub(crate) async fn refresh(
         },
         "checkout refresh",
     )
-    .await?;
-    Ok(())
+    .await?
+    {
+        ResidencyResult::State { cell } => Ok(cell),
+        other => Err(format!(
+            "execution environment checkout refresh answered without its cell: {other:?}"
+        )),
+    }
 }
 
 pub(crate) async fn renew(orch: &Orchestrator, fence: &ResidencyFence) -> Result<(), String> {

@@ -9115,21 +9115,31 @@ fn unpinned_job_residency_uses_transferable_placement_identity() {
     ));
 }
 
+/// A dev instance and a branch preview both serve the operator's localhost, so
+/// neither may spill: a preview placed on another machine had its cell read
+/// from a path that does not exist here.
 #[test]
-fn dev_instance_residency_remains_colocated_and_nontransferable() {
-    let placement = residency_placement_request(&dev_instance_request("dev"));
-    assert!(matches!(
-        placement.repository,
-        RepositoryLocator::ColocatedPath { .. }
-    ));
-    assert_eq!(
-        placement.pinned_executor_id.as_deref(),
-        Some(COLOCATED_EXECUTOR_ID)
-    );
-    assert_eq!(
-        placement.placement_mobility,
-        PlacementMobility::PinnedOrColocated
-    );
+fn localhost_residencies_remain_colocated_and_nontransferable() {
+    for acquisition in [
+        dev_instance_request("dev"),
+        fleet_residency_request(ResidencyHolder::BranchPreview {
+            preview_id: "preview".into(),
+        }),
+    ] {
+        let placement = residency_placement_request(&acquisition);
+        assert!(matches!(
+            placement.repository,
+            RepositoryLocator::ColocatedPath { .. }
+        ));
+        assert_eq!(
+            placement.pinned_executor_id.as_deref(),
+            Some(COLOCATED_EXECUTOR_ID)
+        );
+        assert_eq!(
+            placement.placement_mobility,
+            PlacementMobility::PinnedOrColocated
+        );
+    }
 }
 
 #[test]

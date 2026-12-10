@@ -11197,6 +11197,15 @@ pub struct LearnedResourceEstimate {
 /// into the existing ExecutorConfig and process environment. Older executors
 /// ignore the optional metadata and receive the same setup, population and
 /// environment fields; no executor obligation or frame variant changes.
+///
+/// cairn/8822 does not move the number. The runner now places a
+/// [`ResidencyHolder::BranchPreview`] acquisition as it already placed a dev
+/// instance's: `pinned_executor_id` names the colocated executor, mobility is
+/// `PinnedOrColocated`, and the repository stays `ColocatedPath`, which is
+/// what makes version 197's "placed on the colocated executor alone" true. Only
+/// the values the runner chooses for existing fields change, and every executor
+/// that can decode a branch-preview holder already accepts a colocated-path
+/// residency from dev instances; an older executor gets nothing wrong.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 197;
 
 /// The version `build.rs` derived from the paragraphs above

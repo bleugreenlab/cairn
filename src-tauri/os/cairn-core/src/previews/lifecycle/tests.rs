@@ -672,6 +672,67 @@ fn branch_process_output_cannot_claim_an_infrastructure_failure() {
     );
 }
 
+/// The preview's tree is read only from a cell the colocated executor has
+/// reported at the branch head. A cell short of the head, another residency's
+/// cell, or one held on another machine is Cairn's failure, never the branch's:
+/// a preview placed on a remote executor once had its `bun.lock` looked up at a
+/// path that did not exist on this machine, and was blamed on the branch.
+#[test]
+fn a_cell_is_read_only_once_the_colocated_executor_reports_it_at_the_head() {
+    let head = "1be995c4da70f00d";
+    assert_eq!(
+        checked_out_cell("/cell", Some(head), Some("colocated"), "colocated", head).unwrap(),
+        PathBuf::from("/cell")
+    );
+    for (reported, held_by) in [
+        (Some("d37c960d228af00d"), Some("colocated")),
+        (None, Some("colocated")),
+        (Some(head), Some("bginf-sp1")),
+        (Some(head), None),
+    ] {
+        let failure = checked_out_cell("/cell", reported, held_by, "colocated", head).unwrap_err();
+        assert_eq!(failure.attribution, Attribution::Cairn, "{failure}");
+    }
+}
+
+/// Whether a branch has a `bun.lock` is read from its commit, not from the
+/// checkout Cairn prepared for it.
+#[test]
+fn a_missing_bun_lock_is_the_branch_s_only_when_its_commit_has_none() {
+    let repo = tempfile::tempdir().unwrap();
+    init_project(repo.path());
+    let commit = |path: &str, body: &str| {
+        std::fs::write(repo.path().join(path), body).unwrap();
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", path]);
+        crate::jj::tests::git_stdout(repo.path(), &["rev-parse", "HEAD"])
+    };
+    let without = commit("package.json", "{}");
+    let with = commit("bun.lock", "lock");
+    let cell = tempfile::tempdir().unwrap();
+    let judged = |commit: &str| {
+        missing_lockfile(
+            commit_has_path(repo.path(), commit, "bun.lock"),
+            cell.path(),
+            commit,
+        )
+    };
+
+    let checkout_lost_it = judged(&with);
+    assert_eq!(checkout_lost_it.attribution, Attribution::Cairn);
+    assert!(
+        checkout_lost_it
+            .message
+            .contains(&cell.path().join("bun.lock").display().to_string()),
+        "{checkout_lost_it}"
+    );
+    assert_eq!(judged(&without).attribution, Attribution::Branch);
+    assert_eq!(
+        missing_lockfile(Err("no store".into()), cell.path(), &with).attribution,
+        Attribution::Cairn
+    );
+}
+
 #[test]
 fn unnamed_previews_do_not_acquire_synthetic_route_evidence() {
     assert!(named_routes(&[], None).is_empty());

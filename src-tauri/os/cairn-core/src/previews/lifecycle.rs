@@ -22,13 +22,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cairn_common::cow::{self, CloneOptions};
 use cairn_common::executor_protocol::{
-    CellCommandClass, CellOutcome, CellRequest, OwnerDeathPolicy, PeerFeature, PlacementMobility,
-    PlacementWorkClass, PreviewProcessRole, PreviewSandbox, ProcessBatch, ProcessBatchExecution,
-    ProcessBatchItem, ProcessSandboxMode, RepositoryLocator, ResidencyAcquireRequest,
-    ResidencyFence, ResidencyFootprint, ResidencyHolder, ResidencyOperation, ResidencyResult,
-    ResidentProcessCwdRoot, ResidentProcessEventKind, ResidentProcessIoMode, ResidentProcessKind,
-    ResidentProcessSpec, ResidentProcessStatus, ResidentStreamFraming, ResourceReservation,
-    ResourceReservationSource,
+    CellCommandClass, CellOutcome, CellRequest, OwnerDeathPolicy, PeerFeature, PersistentCellState,
+    PlacementMobility, PlacementWorkClass, PreviewProcessRole, PreviewSandbox, ProcessBatch,
+    ProcessBatchExecution, ProcessBatchItem, ProcessSandboxMode, RepositoryLocator,
+    ResidencyAcquireRequest, ResidencyFence, ResidencyFootprint, ResidencyHolder,
+    ResidencyOperation, ResidencyResult, ResidentProcessCwdRoot, ResidentProcessEventKind,
+    ResidentProcessIoMode, ResidentProcessKind, ResidentProcessSpec, ResidentProcessStatus,
+    ResidentStreamFraming, ResourceReservation, ResourceReservationSource,
 };
 use cairn_common::wire_vocabulary::CellPriority;
 use serde::{Deserialize, Serialize};
@@ -1500,7 +1500,7 @@ async fn launch(orch: &Orchestrator, id: &str) -> Result<(), Failure> {
         }
     }
 
-    let fence = acquire_residency(
+    let (fence, checkout) = acquire_residency(
         orch,
         holder_for(id),
         &project_id,
@@ -1528,8 +1528,15 @@ async fn launch(orch: &Orchestrator, id: &str) -> Result<(), Failure> {
         live.keepalive = Some(keepalive);
     })
     .await;
-    let cell = cell_path(orch, &fence)
-        .ok_or_else(|| cairn_failure("the preview's cell is not in the executor's snapshot"))?;
+    let cell = checked_out_cell(
+        &checkout.path,
+        reported_checkout(&checkout, &fence),
+        orch.fleet
+            .residency_route_executor(&fence.holder)
+            .as_deref(),
+        &executor_id,
+        &resolved.head,
+    )?;
 
     let taken = taken_ports().await;
     let vite_port = allocate_port(
@@ -1675,14 +1682,56 @@ fn backend_key_at(repo: &Path, commit: &str) -> Result<String, String> {
     select::backend_tree_key(&store, commit)
 }
 
-fn cell_path(orch: &Orchestrator, fence: &ResidencyFence) -> Option<PathBuf> {
-    orch.fleet.snapshot().cells.into_iter().find_map(|cell| {
-        let residency = cell.residency.as_ref()?;
-        (residency.holder == fence.holder && residency.incarnation_id == fence.incarnation_id)
-            .then(|| PathBuf::from(&cell.path))
-    })
+fn short(commit: &str) -> &str {
+    commit.get(..12).unwrap_or(commit)
 }
 
+/// The commit the executor reports the fenced residency's checkout at, from
+/// its own reply; `None` when the reply is another residency's cell.
+fn reported_checkout<'a>(cell: &'a PersistentCellState, fence: &ResidencyFence) -> Option<&'a str> {
+    cell.residency
+        .as_ref()
+        .filter(|residency| {
+            residency.holder == fence.holder && residency.incarnation_id == fence.incarnation_id
+        })
+        .map(|residency| residency.current_base_commit.as_str())
+}
+
+/// The preview's checkout directory, once it may be read. This process reads
+/// it from its own filesystem, so the cell must be held by the colocated
+/// executor, and it holds the branch's tree only once that executor has
+/// reported the checkout at `commit`. Short of either, reading it would judge
+/// the branch by a directory Cairn has not finished preparing, so the failure
+/// is Cairn's: nothing in a branch decides where its cell lands or when its
+/// checkout completes.
+fn checked_out_cell(
+    path: &str,
+    reported: Option<&str>,
+    held_by: Option<&str>,
+    colocated: &str,
+    commit: &str,
+) -> Result<PathBuf, Failure> {
+    if held_by != Some(colocated) {
+        return Err(cairn_failure(format!(
+            "the preview's cell is held by {}, not this machine's executor, so its checkout cannot be read here",
+            held_by.unwrap_or("no executor")
+        )));
+    }
+    match reported {
+        Some(reported) if reported == commit => Ok(PathBuf::from(path)),
+        Some(reported) => Err(cairn_failure(format!(
+            "the executor reports the preview's checkout at {}, not the branch head {}",
+            short(reported),
+            short(commit)
+        ))),
+        None => Err(cairn_failure(
+            "the executor answered the preview's checkout with another residency's cell",
+        )),
+    }
+}
+
+/// Acquire a preview residency and move its checkout to `commit`, returning
+/// the cell as the executor reported it once the checkout was done.
 async fn acquire_residency(
     orch: &Orchestrator,
     holder: ResidencyHolder,
@@ -1691,7 +1740,7 @@ async fn acquire_residency(
     repo: &Path,
     commit: &str,
     footprint: ResidencyFootprint,
-) -> Result<ResidencyFence, Failure> {
+) -> Result<(ResidencyFence, PersistentCellState), Failure> {
     let request = ResidencyAcquireRequest {
         holder,
         repository: RepositoryLocator::ColocatedPath {
@@ -1722,13 +1771,15 @@ async fn acquire_residency(
                 refusal.diagnostic
             ))
         })?;
-    if let Err(diagnostic) = crate::fleet::residency::refresh(orch, &fence, commit).await {
-        let _ = crate::fleet::residency::release(orch, &fence).await;
-        return Err(cairn_failure(format!(
-            "checking out {branch} for its preview: {diagnostic}"
-        )));
+    match crate::fleet::residency::refreshed_cell(orch, &fence, commit).await {
+        Ok(cell) => Ok((fence, cell)),
+        Err(diagnostic) => {
+            let _ = crate::fleet::residency::release(orch, &fence).await;
+            Err(cairn_failure(format!(
+                "checking out {branch} for its preview: {diagnostic}"
+            )))
+        }
     }
-    Ok(fence)
 }
 
 async fn start_process(
@@ -2047,7 +2098,7 @@ async fn shared_runner(
     let _ = build::touch_target(&target);
 
     let holder_id = shared_holder_id(context.project_id);
-    let fence = acquire_residency(
+    let (fence, checkout) = acquire_residency(
         orch,
         holder_for(&holder_id),
         context.project_id,
@@ -2061,6 +2112,16 @@ async fn shared_runner(
     )
     .await?;
     let started = async {
+        // The runner answers on this machine's loopback, so its cell must be here.
+        checked_out_cell(
+            &checkout.path,
+            reported_checkout(&checkout, &fence),
+            orch.fleet
+                .residency_route_executor(&fence.holder)
+                .as_deref(),
+            context.executor_id,
+            context.main_head,
+        )?;
         let (home, token) =
             prepare_home(context.root, &holder_id, context.seed_dir).map_err(cairn_failure)?;
         let mut taken = taken_ports().await;
@@ -2388,7 +2449,11 @@ async fn install_dependencies(
 ) -> Result<(), Failure> {
     let branch_manifests = dependency_manifests(cell);
     if !branch_manifests.contains_key("bun.lock") {
-        return Err(branch_failure("the branch has no bun.lock to install from"));
+        return Err(missing_lockfile(
+            commit_has_path(&resolved.repo, &resolved.head, "bun.lock"),
+            cell,
+            &resolved.head,
+        ));
     }
     for existing in node_modules_dirs(cell) {
         let _ = std::fs::remove_dir_all(cell.join(existing));
@@ -2464,6 +2529,41 @@ async fn install_dependencies(
     )
     .await;
     process_result(installed, Attribution::Branch, "preview dependency install").map(|_| ())
+}
+
+fn commit_has_path(repo: &Path, commit: &str, path: &str) -> Result<bool, String> {
+    let store = crate::storage::ObjectStore::new(repo, None)
+        .map_err(|error| format!("opening the object store: {error}"))?;
+    select::commit_has_path(&store, commit, path)
+}
+
+/// Who owns a checkout with no readable `bun.lock`, decided from the commit
+/// (`in_commit`, read from its tree in the store) and never from the
+/// directory Cairn prepared: the branch only when its commit has none. A
+/// commit that has one, or whose tree could not be read, makes the absence
+/// Cairn's, since the checkout failed to show what the branch holds.
+fn missing_lockfile(in_commit: Result<bool, String>, cell: &Path, commit: &str) -> Failure {
+    let lock = cell.join("bun.lock");
+    let read = std::fs::read(&lock).err().map_or_else(
+        || "it appeared after the read".to_string(),
+        |e| e.to_string(),
+    );
+    match in_commit {
+        Ok(false) => branch_failure(format!(
+            "the branch has no bun.lock to install from (commit {} has none at its root)",
+            short(commit)
+        )),
+        Ok(true) => cairn_failure(format!(
+            "the preview's checkout has no readable bun.lock at {} ({read}), though commit {} has one",
+            lock.display(),
+            short(commit)
+        )),
+        Err(error) => cairn_failure(format!(
+            "the preview's checkout has no readable bun.lock at {} ({read}), and commit {}'s tree could not be read to say whether the branch has one: {error}",
+            lock.display(),
+            short(commit)
+        )),
+    }
 }
 
 /// Clone each of main's `node_modules` trees into the cell. False, with

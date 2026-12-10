@@ -3856,14 +3856,27 @@ pub(crate) fn residency_placement_request_for_test(
     residency_placement_request(request)
 }
 
+/// Whether a residency serves the operator's own machine: its ports, its
+/// browser, its localhost. A dev instance does, and so does a branch preview,
+/// whose runner and Vite answer on `127.0.0.1` and whose cell the runner reads
+/// from its own filesystem. Such a residency runs only on the colocated
+/// executor, against the colocated repository.
+fn serves_operator_localhost(holder: &ResidencyHolder) -> bool {
+    matches!(
+        holder,
+        ResidencyHolder::DevInstance { .. } | ResidencyHolder::BranchPreview { .. }
+    )
+}
+
 /// The queue entry an acquisition creates, named deterministically so the runner
 /// can report that it is still waiting for this exact entry.
 pub(super) fn residency_placement_request(acquisition: &ResidencyAcquireRequest) -> CellRequest {
+    let colocated = serves_operator_localhost(&acquisition.holder);
     CellRequest {
         request_id: residency_queue_entry_id(&acquisition.holder),
         attempt_id: RESIDENCY_ACQUIRE_ATTEMPT_ID.into(),
         project_id: acquisition.repository.project_id().to_string(),
-        repository: if matches!(acquisition.holder, ResidencyHolder::DevInstance { .. }) {
+        repository: if colocated {
             acquisition.repository.clone()
         } else {
             match &acquisition.repository {
@@ -3910,14 +3923,10 @@ pub(super) fn residency_placement_request(acquisition: &ResidencyAcquireRequest)
         requesting_job_id: None,
         affinity_key: Some(format!("residency:{}", acquisition.holder.storage_key())),
         executor: acquisition.executor.clone(),
-        // A dev instance serves the operator's own machine: its ports, its
-        // browser, its localhost. It has to run where they are.
-        pinned_executor_id: matches!(acquisition.holder, ResidencyHolder::DevInstance { .. })
-            .then(|| COLOCATED_EXECUTOR_ID.to_string()),
+        pinned_executor_id: colocated.then(|| COLOCATED_EXECUTOR_ID.to_string()),
         // A residency stays on the executor that acquires it, but an unpinned
-        // acquisition may choose any compatible live executor. Dev instances are
-        // pinned above because their localhost surface is inherently colocated.
-        placement_mobility: if matches!(acquisition.holder, ResidencyHolder::DevInstance { .. }) {
+        // acquisition may choose any compatible live executor.
+        placement_mobility: if colocated {
             PlacementMobility::PinnedOrColocated
         } else {
             PlacementMobility::SpillEligible

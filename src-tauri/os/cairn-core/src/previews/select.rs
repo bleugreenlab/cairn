@@ -153,6 +153,16 @@ pub fn tree_key_over<'a>(
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Whether `commit`'s tree has an entry at `path`: a fact about the commit,
+/// whatever any checkout of it holds.
+pub fn commit_has_path(store: &ObjectStore, commit: &str, path: &str) -> Result<bool, String> {
+    let limits = ObjectReadLimits::default();
+    let root = store
+        .commit_root_tree(commit, &limits)
+        .map_err(|error| format!("reading the root tree of {commit}: {error}"))?;
+    Ok(path_object_id(store, &root, path, &limits)?.is_some())
+}
+
 /// The object id at `path` beneath `root`, or `None` when the tree has no such
 /// entry.
 fn path_object_id(
