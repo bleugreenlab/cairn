@@ -65,6 +65,7 @@ pub mod report_resolution;
 pub(crate) mod resolution_cleanups;
 pub mod routing;
 pub mod scheduler;
+pub mod seeding;
 pub mod selection;
 pub(crate) mod skill_prompt_sharing;
 pub mod snapshot_edit;

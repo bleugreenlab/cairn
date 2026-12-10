@@ -367,7 +367,13 @@ mod jobs_base_commit_sql_reach {
     ///   freshness notice says so and counts commits from the planner's recorded
     ///   base, labelled as an approximate ceiling. It names no changed files from
     ///   it, and the comparison's end is the live fork point, never this column.
+    /// - `execution/seeding.rs` — the replay harness records the commit a seeded
+    ///   planner's plan was written against as that job's archival anchor, the
+    ///   same fact a live planner's row carries, so the seeded builder's stale-plan
+    ///   notice compares against it. It is written once and never read as a
+    ///   current coordinate.
     const SANCTIONED_SQL_SITES: &[&str] = &[
+        "os/cairn-core/src/execution/seeding.rs",
         "os/cairn-core/src/effects/dag/delegation.rs",
         "os/cairn-workflow/src/advancement/job_creation.rs",
         "os/cairn-workflow/src/effects/dag/delegation.rs",

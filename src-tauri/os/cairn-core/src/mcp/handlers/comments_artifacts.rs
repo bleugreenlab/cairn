@@ -400,7 +400,7 @@ fn compose_artifact_payload(
 /// Hold a composed artifact write to its resolved contract: a schema (when the
 /// contract has one) refuses undeclared keys and validates the full resulting
 /// object.
-fn enforce_artifact_schema(
+pub(crate) fn enforce_artifact_schema(
     orch: &Orchestrator,
     schema: Option<&crate::models::OutputSchema>,
     payload: &serde_json::Value,
@@ -1163,12 +1163,12 @@ pub(crate) async fn capture_call_structured_output(
 
 pub(crate) struct StoredArtifact {
     pub(crate) artifact_id: String,
-    artifact_type: String,
-    version: i32,
-    parent_version_id: Option<String>,
-    output_name: Option<String>,
-    created_at: i32,
-    updated_at: i32,
+    pub(crate) artifact_type: String,
+    pub(crate) version: i32,
+    pub(crate) parent_version_id: Option<String>,
+    pub(crate) output_name: Option<String>,
+    pub(crate) created_at: i32,
+    pub(crate) updated_at: i32,
 }
 
 async fn append_issue_comment_db(

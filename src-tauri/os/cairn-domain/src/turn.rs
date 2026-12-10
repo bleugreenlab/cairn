@@ -276,6 +276,11 @@ pub enum TurnStartReason {
     /// whose interrupted turn chain no model is known to have answered. The
     /// reason is the turn's durable ownership of that correction.
     CorrectionRecovery,
+    /// A completed work turn a launch recorded for a seeded node, which never
+    /// ran: the node's output was supplied (`execution::seeding` in cairn-core).
+    /// It is the seeded node's provenance, and it projects as the completed
+    /// work turn it stands in for.
+    Seeded,
 }
 
 impl std::fmt::Display for TurnStartReason {
@@ -290,6 +295,7 @@ impl std::fmt::Display for TurnStartReason {
             TurnStartReason::DependencyUnblock => write!(f, "dependency_unblock"),
             TurnStartReason::WaitResolved => write!(f, "wait_resolved"),
             TurnStartReason::CorrectionRecovery => write!(f, "correction_recovery"),
+            TurnStartReason::Seeded => write!(f, "seeded"),
         }
     }
 }
@@ -308,6 +314,7 @@ impl std::str::FromStr for TurnStartReason {
             "dependency_unblock" => Ok(TurnStartReason::DependencyUnblock),
             "wait_resolved" => Ok(TurnStartReason::WaitResolved),
             "correction_recovery" => Ok(TurnStartReason::CorrectionRecovery),
+            "seeded" => Ok(TurnStartReason::Seeded),
             _ => Err(format!("Unknown start reason: {}", s)),
         }
     }
@@ -379,6 +386,7 @@ mod tests {
             TurnStartReason::DependencyUnblock,
             TurnStartReason::WaitResolved,
             TurnStartReason::CorrectionRecovery,
+            TurnStartReason::Seeded,
         ] {
             let s = reason.to_string();
             let parsed: TurnStartReason = s.parse().unwrap();
