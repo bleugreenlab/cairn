@@ -1742,6 +1742,73 @@ pub mod unstarted_child_tests {
             .set_current_turn_id("run-parent", Some(ANCHOR));
         (requests, provider_turn)
     }
+    /// Make `job` a task mid-turn on a live provider process: an open session,
+    /// a `live` run `run-<name>` on turn `turn-<name>`, and a registered codex
+    /// process whose every app-server request is recorded and answered.
+    /// Returns those requests.
+    pub async fn register_live_task_process(
+        orch: &Orchestrator,
+        job: &str,
+        name: &str,
+    ) -> Arc<Mutex<Vec<serde_json::Value>>> {
+        let (session, run, turn) = (
+            format!("session-{name}"),
+            format!("run-{name}"),
+            format!("turn-{name}"),
+        );
+        orch.db
+            .local
+            .execute_script(format!(
+                "INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
+                   VALUES('{session}','{job}','codex','thread-{name}','open',1,3,3);
+                 INSERT INTO runs(id,job_id,issue_id,project_id,session_id,status,start_mode,created_at,started_at,updated_at)
+                   VALUES('{run}','{job}','i','p','{session}','live','resume',3,3,3);
+                 INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
+                   VALUES('{turn}','{session}','{run}','{job}',1,'running','initial',3,3,3);
+                 UPDATE jobs SET status='running', started_at=3,
+                        current_session_id='{session}', current_turn_id='{turn}'
+                  WHERE id='{job}';"
+            ))
+            .await
+            .unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let client = Arc::new(
+            cairn_models::codex::app_server::AppServerClient::for_test_responding(
+                |request| {
+                    Ok(match request["method"].as_str() {
+                        Some("thread/goal/get") => serde_json::json!({"result": {"goal": null}}),
+                        _ => serde_json::Value::Null,
+                    })
+                },
+                requests.clone(),
+            ),
+        );
+        let stdin = cairn_models::session::codex::CodexControl::new(
+            client,
+            format!("thread-{name}"),
+            "/tmp/project".to_string(),
+            None,
+            None,
+            None,
+            Arc::new(Mutex::new(Some(format!("provider-{name}")))),
+        );
+        let mut handle = RunHandle::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(Some(Box::new(stdin)))),
+            Some(session),
+            Some(job.to_string()),
+        );
+        handle.backend = Some("codex".into());
+        handle.model = Some("gpt-5.6-sol".into());
+        handle.begin_turn(&turn);
+        orch.process_state
+            .processes
+            .lock()
+            .unwrap()
+            .register(run.clone(), handle);
+        orch.process_state.set_current_turn_id(&run, Some(&turn));
+        requests
+    }
     pub async fn successor_count(orch: &Orchestrator) -> i64 {
         count(
             orch,

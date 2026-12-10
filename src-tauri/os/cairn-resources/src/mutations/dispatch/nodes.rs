@@ -421,13 +421,23 @@ async fn stop_task(
             } else {
                 report.sub_tasks.join(", ")
             };
+            let runs = if report.interrupt_error.is_none() {
+                format!("{} live run(s) interrupted", report.live_runs)
+            } else {
+                format!("{} live run(s) not confirmed interrupted", report.live_runs)
+            };
             let mut summary = format!(
-                "Stopped task {task_uri} {on_behalf}{ran}. A call waiting on it returns now, saying it was stopped and carrying what it had produced. Ended: {} live run(s) interrupted, {} run batch(es) cancelled, {} terminal(s) closed; sub-tasks cancelled: {sub_tasks}.",
-                report.interrupted_runs, report.cancelled_batches, report.closed_terminals,
+                "Stopped task {task_uri} {on_behalf}{ran}. A call waiting on it returns now, saying it was stopped and carrying what it had produced. Ended: {runs}, {} provider process(es) killed, {} run batch(es) cancelled, {} terminal(s) closed; sub-tasks cancelled: {sub_tasks}.",
+                report.ended_processes, report.cancelled_batches, report.closed_terminals,
             );
             if let Some(error) = report.interrupt_error {
                 summary.push_str(&format!(
-                    " Its interrupt did not complete ({error}); it is cancelled regardless, and its retained process is ended by the process sweep."
+                    " Its interrupt did not complete ({error}); it is cancelled regardless, and its processes were killed instead."
+                ));
+            }
+            if let Some(error) = report.end_error {
+                summary.push_str(&format!(
+                    " Some of its processes could not be killed ({error}) and may still be running."
                 ));
             }
             summary

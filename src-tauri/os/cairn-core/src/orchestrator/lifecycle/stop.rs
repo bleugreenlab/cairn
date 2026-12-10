@@ -1396,6 +1396,33 @@ pub fn stop_job_for_resolution_preserving_run(
     }
 }
 
+/// End every provider process this host holds for a run of `jobs`, whatever its
+/// run's row says, as [`TerminalPolicy::Finalize`] kills recorded `user_stop`.
+///
+/// For jobs a stop has already cancelled and whose sessions it closed: nothing
+/// resumes them, so the warm park an operator Stop leaves would only keep a
+/// registered process, and the dispatch ownership fence serves the tool calls
+/// of any run whose process is registered. Returns how many processes were
+/// ended and the error of each that could not be.
+pub(crate) fn end_processes_of_cancelled_jobs(
+    orch: &Orchestrator,
+    jobs: &[String],
+) -> (usize, Vec<String>) {
+    let mut ended = 0;
+    let mut errors = Vec::new();
+    for run in orch.process_state.run_ids() {
+        if !job_id_for_run(orch, &run).is_some_and(|job| jobs.contains(&job)) {
+            continue;
+        }
+        orch.write_stops.raise(&run);
+        match kill_session_with_reason(orch, &run, "user_stop", TerminalPolicy::Finalize) {
+            Ok(()) => ended += 1,
+            Err(error) => errors.push(format!("run {run}: {error}")),
+        }
+    }
+    (ended, errors)
+}
+
 /// Called only at the provider's acknowledged terminal-tool boundary. Resolution
 /// already revoked authority; the typed cause retained with its transport now
 /// determines final cleanup.

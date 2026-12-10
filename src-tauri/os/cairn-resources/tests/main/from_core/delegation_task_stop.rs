@@ -2,7 +2,7 @@
 
 use cairn_core::internal::execution::delegation::runtime::spawn::unstarted_child_testing::*;
 use cairn_core::internal::execution::delegation::runtime::spawn::unstarted_child_tests::{
-    delivered_tool_result, spawn_and_park,
+    delivered_tool_result, register_live_task_process, spawn_and_park,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 
@@ -134,4 +134,111 @@ async fn a_spawner_stops_its_blocking_task_and_its_parked_call_returns() {
     .await;
     let summary = again["applied"][0]["summary"].as_str().unwrap_or_default();
     assert!(summary.contains("had already finished"), "{again}");
+}
+
+/// The interrupt of a stop reaches live provider processes even though the
+/// stop has already cancelled their jobs and closed their sessions: a task
+/// mid-turn and its sub-task mid-turn each receive `turn/interrupt`, their
+/// processes are then killed and their runs end, a later tool call from the
+/// task's process is refused before any handler, and the parked call returns
+/// saying its spawner stopped it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_interrupts_and_ends_the_live_processes_of_a_task_and_its_sub_task() {
+    let (orch, child, _requests) = spawn_and_park("spawner-stops-live-task.db").await;
+    let task_uri = cairn_core::jobs::queries::home_uri_for_job(&orch.db.local, &child)
+        .await
+        .unwrap()
+        .expect("the task's address");
+    orch.db
+        .local
+        .execute_script(format!(
+            "INSERT INTO jobs(id,parent_job_id,execution_id,project_id,issue_id,status,uri_segment,
+                              node_name,agent_config_id,created_at,updated_at)
+               VALUES('j-sub','{child}','e','p','i','running','deeper','deeper','Explore',3,3);"
+        ))
+        .await
+        .unwrap();
+    let task_requests = register_live_task_process(&orch, &child, "task").await;
+    let sub_requests = register_live_task_process(&orch, "j-sub", "sub").await;
+
+    let stopped = patch_task(
+        &orch,
+        "run-parent",
+        &task_uri,
+        serde_json::json!({"action": "stop"}),
+    )
+    .await;
+    assert!(stopped.get("failures").is_none(), "{stopped}");
+    let summary = stopped["applied"][0]["summary"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        summary.contains("2 live run(s) interrupted, 2 provider process(es) killed"),
+        "{stopped}"
+    );
+    assert!(!summary.contains("did not complete"), "{stopped}");
+
+    for (run, requests) in [("run-task", &task_requests), ("run-sub", &sub_requests)] {
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request["method"] == "turn/interrupt"),
+            "{run}'s provider was interrupted: {:?}",
+            requests.lock().unwrap()
+        );
+        assert_eq!(
+            orch.process_state.has_process(run),
+            Some(false),
+            "{run}'s process is gone"
+        );
+        let status = text(
+            &orch,
+            &format!("SELECT status FROM runs WHERE id = '{run}'"),
+        )
+        .await;
+        assert!(
+            matches!(status.as_deref(), Some("exited" | "crashed" | "failed")),
+            "{run} ended: {status:?}"
+        );
+    }
+    for job in [child.as_str(), "j-sub"] {
+        assert_eq!(
+            text(
+                &orch,
+                &format!("SELECT status FROM jobs WHERE id = '{job}'")
+            )
+            .await
+            .as_deref(),
+            Some("cancelled"),
+            "{job}"
+        );
+    }
+
+    let late = cairn_core::internal::mcp::types::McpCallbackRequest {
+        answer_bound_ms: None,
+        thread_id: None,
+        cwd: "/tmp".to_string(),
+        run_id: Some("run-task".to_string()),
+        tool: "read".to_string(),
+        tool_use_id: Some("late-read".to_string()),
+        payload: serde_json::json!({"paths": ["cairn:~/todos"]}),
+        origin: None,
+    };
+    let cursors = std::sync::Mutex::new(std::collections::HashMap::new());
+    let answer = cairn_core::dispatch::dispatch_tool(&orch, &late, &cursors).await;
+    assert!(
+        answer.refusal.is_some(),
+        "a call from the stopped task's process is refused: {}",
+        answer.content
+    );
+
+    let result = delivered_tool_result(&orch)
+        .await
+        .expect("the parked call is answered");
+    assert!(
+        result.contains("was stopped before it finished, by its spawner"),
+        "{result}"
+    );
 }

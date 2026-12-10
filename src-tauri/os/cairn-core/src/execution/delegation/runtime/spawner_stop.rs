@@ -4,16 +4,33 @@
 //! The operator's Stop on a task ([`operator_stop_job`]) interrupts its turn
 //! and parks it warm, steerable by a later message. Its job stays
 //! non-terminal, so a parent blocked on the task would keep waiting for a
-//! result that never comes. This stop runs that same operator path for the
-//! interrupt and its cascade (child runs interrupted, in-flight batches
-//! cancelled at their machines, inline commands killed, check requests
-//! withdrawn), and then ends what nothing will resume: the task and each of its
-//! unfinished sub-tasks are cancelled (sticky, sessions closed) and their
-//! background terminals finalized. The `task_stops` row it writes in the same
-//! transaction is what the parent's result, a background notice and the task's
-//! summary read to say who stopped it and why.
+//! result that never comes. This stop ends what nothing will resume, in this
+//! order:
+//!
+//! 1. One transaction cancels the task and each of its unfinished sub-tasks
+//!    (sticky, sessions closed) and writes the `task_stops` row the parent's
+//!    result, a background notice and the task's summary read to say who
+//!    stopped it and why.
+//! 2. The operator stop path interrupts the task's run and cascades (sub-task
+//!    runs interrupted, in-flight batches cancelled at their machines, inline
+//!    commands killed, check requests withdrawn). It finds runs by their own
+//!    status and the process map, never by the job's or session's, so the
+//!    cancellation before it does not hide them.
+//! 3. Background terminals are finalized, and every provider process the
+//!    stopped jobs still hold is killed ([`end_processes_of_cancelled_jobs`]),
+//!    whether or not the interrupt was delivered: the warm park would
+//!    otherwise leave a registered process whose tool calls the dispatch
+//!    ownership fence still serves.
+//!
+//! Cancelling first is what makes a crash between the steps safe. A host that
+//! dies after step 1 leaves processes whose runs predate the next boot, which
+//! the ownership fence refuses and startup reconciliation finalizes, and the
+//! closed sessions and cancelled jobs take no further turn. Interrupting first
+//! would leave, after a crash, a non-terminal job with a warm session that a
+//! later message resumes, and the stop would be lost.
 //!
 //! [`operator_stop_job`]: crate::orchestrator::lifecycle::operator_stop_job
+//! [`end_processes_of_cancelled_jobs`]: crate::orchestrator::lifecycle::end_processes_of_cancelled_jobs
 
 use crate::models::JobStatus;
 use crate::orchestrator::Orchestrator;
@@ -45,17 +62,23 @@ pub enum TaskStopOutcome {
 pub struct TaskStopReport {
     /// Seconds between the task's start and the stop; `None` if it never started.
     pub ran_for_secs: Option<i64>,
-    /// Live runs (the task's and its sub-tasks') the stop interrupted.
-    pub interrupted_runs: usize,
+    /// Runs of the task and its sub-tasks that were live when it was stopped.
+    /// They were interrupted only when `interrupt_error` is `None`.
+    pub live_runs: usize,
+    /// Provider processes of the task and its sub-tasks killed after the
+    /// interrupt.
+    pub ended_processes: usize,
     /// In-flight run batches cancelled at their machines.
     pub cancelled_batches: usize,
     /// Background terminals finalized.
     pub closed_terminals: usize,
     /// The addresses of unfinished sub-tasks cancelled with the task.
     pub sub_tasks: Vec<String>,
-    /// The interrupt did not complete; the task is cancelled regardless and its
-    /// retained process is ended by the process-lifetime sweep.
+    /// The interrupt did not complete. The task is cancelled regardless and its
+    /// processes are killed instead.
     pub interrupt_error: Option<String>,
+    /// Processes that could not be killed, which may still be running.
+    pub end_error: Option<String>,
 }
 
 /// The `task_stops` row of a stopped task.
@@ -118,8 +141,9 @@ enum Settled {
 }
 
 /// Stop a task: cancel it and its unfinished sub-tasks durably, run the
-/// operator's stop path for the interrupt, finalize their terminals, and wake
-/// whoever waits on it. The caller has already authorized the request.
+/// operator's stop path for the interrupt, finalize their terminals, kill their
+/// processes, and wake whoever waits on it. The module docs give the order and
+/// why. The caller has already authorized the request.
 pub async fn stop_task(
     orch: &Orchestrator,
     request: TaskStopRequest,
@@ -240,7 +264,7 @@ pub async fn stop_task(
                 .cancel_job_requests(job, crate::fleet::CancelCause::JobStopped)
         })
         .sum();
-    let (interrupt_error, closed_terminals) = {
+    let (interrupt_error, closed_terminals, ended_processes, end_errors) = {
         let orch = orch.clone();
         let ending = ending.clone();
         tokio::task::spawn_blocking(move || {
@@ -250,7 +274,9 @@ pub async fn stop_task(
                 .iter()
                 .map(|job| crate::orchestrator::lifecycle::finalize_job_terminals(&orch, job))
                 .sum::<usize>();
-            (stopped, closed)
+            let (ended, errors) =
+                crate::orchestrator::lifecycle::end_processes_of_cancelled_jobs(&orch, &ending);
+            (stopped, closed, ended, errors)
         })
         .await
         .map_err(|error| format!("task stop panicked: {error}"))?
@@ -277,11 +303,13 @@ pub async fn stop_task(
     }
     Ok(TaskStopOutcome::Stopped(TaskStopReport {
         ran_for_secs: started_at.map(|started| (stopped_at - started).max(0)),
-        interrupted_runs: live_runs,
+        live_runs,
+        ended_processes,
         cancelled_batches,
         closed_terminals,
         sub_tasks: homes,
         interrupt_error,
+        end_error: (!end_errors.is_empty()).then(|| end_errors.join("; ")),
     }))
 }
 
