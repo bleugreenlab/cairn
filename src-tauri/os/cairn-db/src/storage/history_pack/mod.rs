@@ -166,8 +166,9 @@ impl Section {
 
 /// Candidate tables a pack deliberately leaves out, and why. Stated in every
 /// manifest so a reader of the pack knows they were considered.
-pub const NOT_PACKED: [(&str, &str); 3] = [
+pub const NOT_PACKED: [(&str, &str); 4] = [
     ("session_skyline_cache", "a rebuildable cache"),
+    ("session_skyline_cache_chunks", "a rebuildable cache"),
     (
         "message_stream_chunks",
         "cairn/5585 evicts a terminal stream's chunks on its own",

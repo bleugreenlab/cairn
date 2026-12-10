@@ -121,6 +121,7 @@ const COPY: &[&str] = &[
     "search_backfills",
     "session_positions",
     "session_skyline_cache",
+    "session_skyline_cache_chunks",
     "session_skyline_watermarks",
     "sessions",
     "skill_configs",

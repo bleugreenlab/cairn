@@ -246,7 +246,10 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     tiered("turn_embeddings").budget(1_024),
     // Evicted with its execution but not packed: a rebuildable cache, as every
     // history pack's manifest states.
-    tiered("session_skyline_cache").budget(768),
+    // The header is a few KB per session; the bars live in its chunks, which go
+    // with it by cascade.
+    tiered("session_skyline_cache").budget(64),
+    owned("session_skyline_cache_chunks", "session_skyline_cache").budget(704),
     keep("session_skyline_watermarks", "persistent session mutation identity, including deletion tombstones"),
     keep("skyline_vibe_mutations", "last vibe mutation per session/event, including deletion tombstones"),
     keep(

@@ -1181,6 +1181,7 @@ struct HistoryPayloads {
     events: String,
     tool_invocations: String,
     skyline: String,
+    skyline_chunks: String,
     turn_embeddings: String,
 }
 
@@ -1191,6 +1192,7 @@ impl HistoryPayloads {
             "events",
             "tool_invocations",
             "session_skyline_cache",
+            "session_skyline_cache_chunks",
             "turn_embeddings",
         ] {
             let cols = clock
@@ -1204,6 +1206,7 @@ impl HistoryPayloads {
             events: next(),
             tool_invocations: next(),
             skyline: next(),
+            skyline_chunks: next(),
             turn_embeddings: next(),
         })
     }
@@ -1471,6 +1474,12 @@ async fn issue_history(
         payload.skyline
     );
     tally.bytes += sum_in(db, clock, "skyline rows", &skyline, &sessions).await?;
+    // The bars themselves live in the chunks; the header holds only watermarks.
+    let skyline_chunks = format!(
+        "SELECT coalesce(sum({}), 0) FROM session_skyline_cache_chunks WHERE session_id IN",
+        payload.skyline_chunks
+    );
+    tally.bytes += sum_in(db, clock, "skyline chunks", &skyline_chunks, &sessions).await?;
     let embeddings = format!(
         "SELECT coalesce(sum({}), 0) FROM turn_embeddings WHERE turn_id IN",
         payload.turn_embeddings

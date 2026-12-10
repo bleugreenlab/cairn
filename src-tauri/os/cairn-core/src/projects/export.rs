@@ -176,6 +176,7 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("queue_placement_jobs", "runner-local leases and throttle state; durable results are in placements"),
     ("queue_position_locks", "runner-local membership protection, not portable ordering authority"),
     ("session_skyline_cache", "derived skyline data stamped with the source database clock; rebuild from imported events and vibes"),
+    ("session_skyline_cache_chunks", "derived skyline data stamped with the source database clock; rebuild from imported events and vibes"),
     ("session_skyline_watermarks", "database-local event/vibe summaries and ABA tombstones; destination inserts maintain their own summaries"),
     ("skyline_vibe_mutations", "database-local vibe mutation journal including deletion tombstones; destination vibe inserts maintain their own journal"),
     ("requests", "install-local operator authorization/runtime evidence; must not export or delete with project"),

@@ -56,9 +56,9 @@ pub const WIDE_ROW_TABLES: &[WideRowTable] = &[
         "cached per-target check verdicts",
     ),
     wide(
-        "session_skyline_cache",
+        "session_skyline_cache_chunks",
         &["bars_json"],
-        "a session's rendered skyline bars",
+        "128 of a session's rendered skyline bars per row",
     ),
     wide("artifacts", &["data"], "artifact bodies"),
     wide(

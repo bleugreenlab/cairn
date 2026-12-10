@@ -32,7 +32,7 @@
 //!    document. When nothing is left, `hot_drained_at` is stamped.
 //!
 //! Kept, deliberately: `turn_embeddings` (semantic search scans them hot),
-//! `session_skyline_cache` and `session_skyline_watermarks` (an archived event
+//! `session_skyline_cache` with its chunks, and `session_skyline_watermarks` (an archived event
 //! still exists, so no counter moves), `tool_invocation_runs` (the
 //! reconciliation watermark), the rollups, and `tool_invocations`: the
 //! time-composition view intersects their spans with `run_activity_minutes`

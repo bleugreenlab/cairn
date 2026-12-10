@@ -391,6 +391,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "history_tier_sessions",
             "resource_embeddings",
             "session_skyline_cache",
+            "session_skyline_cache_chunks",
             "turn_embeddings",
         ],
     ),

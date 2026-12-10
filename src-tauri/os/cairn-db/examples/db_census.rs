@@ -694,6 +694,14 @@ async fn history(path: &str, as_of: i64) -> Res<Json> {
     let embeddings = per_key(&conn, "turn_embeddings", "job_id", &embed_payload).await?;
     let sky_payload = payload_of(&conn, "session_skyline_cache").await?;
     let skyline = per_key(&conn, "session_skyline_cache", "session_id", &sky_payload).await?;
+    let sky_chunk_payload = payload_of(&conn, "session_skyline_cache_chunks").await?;
+    let skyline_chunks = per_key(
+        &conn,
+        "session_skyline_cache_chunks",
+        "session_id",
+        &sky_chunk_payload,
+    )
+    .await?;
     eprintln!("derived scanned at {:.1}s", started.elapsed().as_secs_f64());
     for (run, (_, bytes)) in tools {
         per_run.entry(run).or_default().derived_bytes += bytes;
@@ -711,7 +719,7 @@ async fn history(path: &str, as_of: i64) -> Res<Json> {
     for (job, (_, bytes)) in embeddings {
         *per_job.entry(job).or_default() += bytes;
     }
-    for (session, (_, bytes)) in skyline {
+    for (session, (_, bytes)) in skyline.into_iter().chain(skyline_chunks) {
         let job = session_job.get(&session).cloned().unwrap_or_default();
         *per_job.entry(job).or_default() += bytes;
     }
