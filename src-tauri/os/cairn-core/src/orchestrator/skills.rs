@@ -408,6 +408,11 @@ impl Orchestrator {
         let project = project_id
             .map(|pid| self.project_write(pid, principal))
             .transpose()?;
+        // A skill is instructions agents load: a versioned checkout's skills
+        // arrive through a reviewed branch, like every other project definition.
+        crate::config::ensure_project_config_write_allowed(
+            project.as_ref().and_then(ProjectWrite::reviewed_checkout),
+        )?;
 
         let installed_dir = crate::config::skill_package::install_fetched_skill(
             &fetched,

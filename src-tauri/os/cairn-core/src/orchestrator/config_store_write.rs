@@ -227,3 +227,7 @@ fn collect(root: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) -> Re
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "project_write_guard_tests.rs"]
+mod project_write_guard_tests;
