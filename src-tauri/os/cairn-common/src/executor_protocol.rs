@@ -7348,6 +7348,12 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8764 does not move the number. The executor names a command's cell
+/// temp `t<12 hex>` instead of `cairn-cell-tmp-<uuid>`. The directory is made,
+/// exported as `CAIRN_CELL_TMPDIR`, and removed by the executor alone; no frame
+/// carries its name, so a runner talking to an older executor gets nothing
+/// wrong.
+///
 /// cairn/8663 does not move the number. Cancelling one check request now
 /// releases only that request's subscription to a shared execution, and the
 /// runner sends `Cancel` for the execution only when no other request still
