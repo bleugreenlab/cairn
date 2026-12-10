@@ -26,11 +26,9 @@ async fn cancel_ends_a_choosing_waiting_or_ready_run_cancelled() {
         .unwrap()
     };
     let state_of = |id: i64| async move {
-        models::store::load_requests(db)
+        models::store::load_request(db, id)
             .await
             .unwrap()
-            .into_iter()
-            .find(|request| request.id == id)
             .unwrap()
             .state
     };

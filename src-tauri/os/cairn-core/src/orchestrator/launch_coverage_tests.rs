@@ -1185,7 +1185,7 @@ async fn every_catalog_provider_launches_through_the_facet() {
 
     // Every Cairn inference launch asked placement for its model by its real
     // name, which answered each from the resident it adopted.
-    let requests = crate::fleet::models::store::load_requests(&orch.db.local)
+    let requests = crate::fleet::models::store::load_every_request(&orch.db.local)
         .await
         .unwrap();
     let requesters: Vec<&str> = requests

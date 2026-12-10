@@ -391,7 +391,7 @@ mod host {
         .await
         .unwrap();
         assert_eq!(handle.deployment.as_str(), "z-selected");
-        let requests = store::load_requests(&db).await.unwrap();
+        let requests = store::load_every_request(&db).await.unwrap();
         assert!(requests
             .iter()
             .all(|request| request.deployment.as_str() == "z-selected"));
@@ -407,7 +407,7 @@ mod host {
         .await
         .is_err());
         assert_eq!(
-            store::load_requests(&db).await.unwrap().len(),
+            store::load_every_request(&db).await.unwrap().len(),
             requests.len()
         );
     }
@@ -613,7 +613,7 @@ mod host {
             .await
             .unwrap();
         assert!(store::load_pins(&db).await.unwrap().is_empty());
-        let requests = store::load_requests(&db).await.unwrap();
+        let requests = store::load_every_request(&db).await.unwrap();
         let request = requests.iter().find(|r| r.id == request).unwrap();
         assert!(
             matches!(request.state, RequestState::Cancelled { .. }),
@@ -937,6 +937,34 @@ mod host {
             .unwrap();
         let uses = deployment_use_with(&db, &host).await.unwrap();
         assert_eq!(uses[&DeploymentId::from(DSV4F)], used(5_000));
+
+        // A week of another deployment's answered calls: its last use is its
+        // newest answer, and the view carries only the newest of them.
+        let week: Vec<String> = (0..2_000)
+            .map(|i| format!("('{SPARKS}', 'other', 'm', 'a decision', {i}, 'ready', {i})"))
+            .collect();
+        db.execute(
+            format!(
+                "INSERT INTO inference_requests
+                   (pool, deployment, model, requester, created_at, state, state_at)
+                 VALUES {}",
+                week.join(", ")
+            ),
+            (),
+        )
+        .await
+        .unwrap();
+        let uses = deployment_use_with(&db, &host).await.unwrap();
+        assert_eq!(uses[&DeploymentId::from(DSV4F)], used(5_000));
+        assert_eq!(uses[&DeploymentId::from("other")].last_used_at, Some(1_999));
+        let view = view_with(&db, &host).await.unwrap();
+        assert_eq!(
+            view.requests.len(),
+            cairn_core::internal::fleet::models::ANSWERED_SHOWN
+        );
+        assert_eq!(view.requests.last().unwrap().request.at, 1_999);
+        let status = status_with(&db, &host, handle.id).await.unwrap();
+        assert_eq!(status.request.state, RequestState::Ready { at: 1_000 });
     }
 
     /// The fixture's profiles state no memory and only their description

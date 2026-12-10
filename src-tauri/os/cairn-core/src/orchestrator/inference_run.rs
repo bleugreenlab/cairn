@@ -729,15 +729,10 @@ async fn pending_prompts(orch: &Orchestrator, job_id: &str) -> Vec<Pending> {
 /// The request run `run` holds: the one bound to it, else the newest made for
 /// it (a kept verification's handover records one before the run knows it).
 async fn request_of(db: &LocalDb, run: &RunRow) -> Result<Option<Request>, String> {
-    let requests = models::store::load_requests(db).await?;
-    let mine = requester(run.id);
-    Ok(match run.request_id {
-        Some(id) => requests.into_iter().find(|request| request.id == id),
-        None => requests
-            .into_iter()
-            .filter(|request| request.requester == mine)
-            .max_by_key(|request| request.id),
-    })
+    match run.request_id {
+        Some(id) => models::store::load_request(db, id).await,
+        None => models::store::newest_request_of(db, &requester(run.id), false).await,
+    }
 }
 
 async fn facts(orch: &Orchestrator, run: &RunRow) -> Result<Facts, String> {
@@ -1120,17 +1115,7 @@ where
 {
     let _held = REQUESTING.lock().await;
     let mine = requester(run.id);
-    let existing = models::store::load_requests(db)
-        .await?
-        .into_iter()
-        .filter(|request| {
-            request.requester == mine
-                && matches!(
-                    request.state,
-                    RequestState::Waiting | RequestState::Ready { .. }
-                )
-        })
-        .max_by_key(|request| request.id);
+    let existing = models::store::newest_request_of(db, &mine, true).await?;
     let (id, deployment) = match existing {
         Some(request) => (request.id, request.deployment.to_string()),
         None => make().await?,
@@ -1993,7 +1978,7 @@ mod tests {
                 .await;
         assert!(results.iter().all(Result::is_ok), "{results:?}");
         assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let requests = models::store::load_requests(&db).await.unwrap();
+        let requests = models::store::load_every_request(&db).await.unwrap();
         assert_eq!(requests.len(), 1, "{requests:?}");
         let bound = get_run(&db, run.id).await.unwrap().unwrap();
         assert_eq!(bound.request_id, Some(requests[0].id));

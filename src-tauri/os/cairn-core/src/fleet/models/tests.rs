@@ -20,6 +20,17 @@ pub(crate) async fn seed_catalog_placement(orch: &crate::orchestrator::Orchestra
     book.pools.push(pool(&["catalog-box"]));
 }
 const MIN: Ms = 60_000;
+/// What `store::last_answered` reads from the table, over requests in memory.
+fn last_answered(requests: &[Request]) -> BTreeMap<DeploymentId, Ms> {
+    let mut last: BTreeMap<DeploymentId, Ms> = BTreeMap::new();
+    for request in requests {
+        if let RequestState::Ready { at } = request.state {
+            let entry = last.entry(request.deployment.clone()).or_default();
+            *entry = (*entry).max(at);
+        }
+    }
+    last
+}
 /// Every window ten minutes, so the arithmetic is legible.
 fn ten_minutes() -> EffectiveSettings {
     let setting = Setting {
@@ -77,6 +88,13 @@ impl Harness {
     }
 
     fn tick(&mut self, now: Ms) -> Plan {
+        let waiting: Vec<Request> = self
+            .requests
+            .iter()
+            .filter(|r| r.state == RequestState::Waiting)
+            .cloned()
+            .collect();
+        let demand = last_answered(&self.requests);
         let plan = plan(
             &self.state,
             Input {
@@ -84,7 +102,8 @@ impl Harness {
                 pools: &self.pools,
                 catalog: &self.catalog,
                 phases: &self.phases,
-                requests: &self.requests,
+                waiting: &waiting,
+                demand: &demand,
                 pins: &self.pins,
                 preferences: &self.preferences,
                 settings: &self.settings,

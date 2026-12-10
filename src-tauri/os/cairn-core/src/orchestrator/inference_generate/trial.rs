@@ -46,7 +46,6 @@ use serde_json::{json, Value};
 use super::lifecycle::VERIFIED;
 use super::promotion::Gate;
 use super::{list_generations, GenerationRow};
-use crate::fleet::models::requests::{Request, RequestState};
 use crate::fleet::models::settings::{duration_label, Ms};
 use crate::fleet::models::{self};
 use crate::fleet::pools::PoolKey;
@@ -340,21 +339,10 @@ pub fn due(now: Ms, idle_since: Ms, window: Ms, streaming: bool) -> bool {
     !streaming && now >= idle_since.saturating_add(window)
 }
 
-/// When `generation`'s trial on `deployment` last saw use: its pass, its
-/// latest request, or the end of its latest playground call.
-fn idle_since(
-    pass: &VerificationRow,
-    requests: &[Request],
-    generation: &str,
-    deployment: &DeploymentId,
-    last_end: Option<Ms>,
-) -> Ms {
-    let mine = requester(generation);
-    let requested = requests
-        .iter()
-        .filter(|request| &request.deployment == deployment && request.requester == mine)
-        .map(|request| request.at)
-        .max();
+/// When a trial last saw use: its pass, its own latest request for its
+/// deployment (`requested`, [`models::store::last_asked_by`]), or the end of
+/// its latest playground call.
+fn idle_since(pass: &VerificationRow, requested: Option<Ms>, last_end: Option<Ms>) -> Ms {
     [
         Some(pass.finished_at.unwrap_or(pass.started_at)),
         requested,
@@ -463,7 +451,7 @@ async fn sweep(orch: &Orchestrator) -> Result<Vec<String>, String> {
         .map(|row| (row.id.clone(), row))
         .collect();
     let phases = deployment_phases(db).await?;
-    let requests = models::store::load_requests(db).await?;
+    let waiting = models::store::load_waiting(db).await?;
     let mut stops: BTreeMap<DeploymentId, (String, String)> = BTreeMap::new();
     let mut kept: BTreeSet<DeploymentId> = BTreeSet::new();
     for generation in list_generations(db).await? {
@@ -483,23 +471,20 @@ async fn sweep(orch: &Orchestrator) -> Result<Vec<String>, String> {
         };
         let mine = requester(&generation.id);
         let loaded = phases.get(&id).is_some_and(Phase::reserves)
-            || requests.iter().any(|request| {
-                request.deployment == id
-                    && request.requester == mine
-                    && request.state == RequestState::Waiting
-            });
+            || waiting
+                .iter()
+                .any(|request| request.deployment == id && request.requester == mine);
         if !loaded {
             continue;
         }
         let since_pass = pass.finished_at.unwrap_or(pass.started_at);
-        let others_asked = requests.iter().any(|request| {
-            request.deployment == id && request.requester != mine && request.at >= since_pass
-        });
+        let others_asked = models::store::others_asked_since(db, &id, &mine, since_pass).await?;
+        let requested = models::store::last_asked_by(db, &mine, &id).await?;
         let used = activity_of(&generation.id);
         let clock = Clock {
             now,
             window: models::idle_window(orch, &PoolKey::from(pass.pool.as_str())).await,
-            idle_since: idle_since(pass, &requests, &generation.id, &id, used.last_end),
+            idle_since: idle_since(pass, requested, used.last_end),
             streaming: used.streaming > 0,
         };
         match verdict(
@@ -629,23 +614,15 @@ pub async fn status(orch: &Orchestrator, artifact_id: &str) -> Result<TrialStatu
     };
     let pool = PoolKey::from(card.pass.pool.as_str());
     let id = &card.deployment.id;
-    let requests = models::store::load_requests(db).await?;
     let mine = requester(&card.generation.id);
     let window = models::idle_window(orch, &pool).await;
     let used = activity_of(&card.generation.id);
-    let stop_at = idle_since(
-        &card.pass,
-        &requests,
-        &card.generation.id,
-        id,
-        used.last_end,
-    )
-    .saturating_add(window);
-    let waiting = requests.iter().any(|request| {
-        &request.deployment == id
-            && request.requester == mine
-            && request.state == RequestState::Waiting
-    });
+    let requested = models::store::last_asked_by(db, &mine, id).await?;
+    let stop_at = idle_since(&card.pass, requested, used.last_end).saturating_add(window);
+    let waiting = models::store::load_waiting(db)
+        .await?
+        .iter()
+        .any(|request| &request.deployment == id && request.requester == mine);
     let words = duration_label((window / 1_000).max(0) as u64);
     let (state, detail) = match deployment_phases(db).await?.get(id) {
         Some(Phase::Healthy { .. }) => (
@@ -907,24 +884,9 @@ requirements: {{machines: 1}}
     fn the_idle_clock_runs_from_the_latest_pass_request_or_stream() {
         let draft = profile("");
         let pass = pass("v", "verify-d-box", &draft);
-        let id = DeploymentId::from("verify-d-box");
-        let request = |requester: &str, at: Ms| Request {
-            id: at,
-            pool: "box".into(),
-            deployment: id.clone(),
-            model: "chat/Model".into(),
-            requester: requester.into(),
-            at,
-            state: RequestState::Ready { at },
-        };
-        assert_eq!(idle_since(&pass, &[], "g", &id, None), 1_000);
-        let requests = [request("trial:g", 5_000), request("run:1", 9_000)];
-        assert_eq!(
-            idle_since(&pass, &requests, "g", &id, None),
-            5_000,
-            "another requester's demand is not the playground's"
-        );
-        assert_eq!(idle_since(&pass, &requests, "g", &id, Some(7_000)), 7_000);
+        assert_eq!(idle_since(&pass, None, None), 1_000);
+        assert_eq!(idle_since(&pass, Some(5_000), None), 5_000);
+        assert_eq!(idle_since(&pass, Some(5_000), Some(7_000)), 7_000);
     }
 
     #[test]

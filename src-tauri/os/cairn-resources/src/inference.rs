@@ -993,7 +993,8 @@ pub(crate) fn render_pools(view: &InferenceView, params: &[QueryParam]) -> Resul
 }
 
 /// `cairn://inference/requests`: every waiting request with what it waits on,
-/// then the last week's answered ones, newest first.
+/// then the newest answered ones (placement's view carries a bounded window of
+/// the week it keeps), newest first.
 pub(crate) fn render_requests(
     view: &InferenceView,
     params: &[QueryParam],
@@ -1018,9 +1019,9 @@ pub(crate) fn render_requests(
     }
     let _ = writeln!(
         out,
-        "\n## Answered in the last {} ({})\n",
-        age(ANSWERED_KEPT_MS / 1_000),
-        answered.len()
+        "\n## Answered recently ({}; the newest are shown, and answered requests are kept {})\n",
+        answered.len(),
+        age(ANSWERED_KEPT_MS / 1_000)
     );
     if answered.is_empty() {
         out.push_str("None.\n");

@@ -879,7 +879,8 @@ async fn pass_locked(
     let inventory = load_inventory(db).await?;
     let phases = deployment_phases(db).await?;
     let history = load_history(db).await?;
-    let requests = store::load_requests(db).await?;
+    let waiting = store::load_waiting(db).await?;
+    let demand = store::last_answered(db).await?;
     let stored_pins = store::load_pins(db).await?;
     let preferences = store::load_preferences(db).await?;
     let (pools, catalog) = catalog_now(db, &inventory, host).await?;
@@ -907,7 +908,8 @@ async fn pass_locked(
             pools: &pools,
             catalog: &catalog,
             phases: &phases,
-            requests: &requests,
+            waiting: &waiting,
+            demand: &demand,
             pins: &pins,
             preferences: &preferences,
             settings: &settings,
@@ -1189,10 +1191,8 @@ pub async fn status_with(
     host: &dyn Host,
     id: RequestId,
 ) -> Result<RequestStatus, String> {
-    let request = store::load_requests(db)
+    let request = store::load_request(db, id)
         .await?
-        .into_iter()
-        .find(|r| r.id == id)
         .ok_or_else(|| format!("there is no request #{id}"))?;
     let book = host.models().book.lock().await;
     Ok(RequestStatus {
@@ -1614,8 +1614,8 @@ pub async fn unload_with(
             stored.pin.holder, stored.model
         ));
     }
-    for request in store::load_requests(db).await? {
-        if &request.deployment == deployment && request.state == RequestState::Waiting {
+    for request in store::load_waiting(db).await? {
+        if &request.deployment == deployment {
             lines.push(store::cancel_request(db, request.id, by, now).await?);
         }
     }
@@ -1806,7 +1806,7 @@ pub async fn deployment_use_with(
     host: &dyn Host,
 ) -> Result<BTreeMap<DeploymentId, DeploymentUse>, String> {
     let phases = deployment_phases(db).await?;
-    let requests = store::load_requests(db).await?;
+    let last_answered = store::last_answered(db).await?;
     let residents: BTreeSet<DeploymentId> = host
         .models()
         .book
@@ -1823,7 +1823,7 @@ pub async fn deployment_use_with(
             uses.entry(id).or_default().loaded = true;
         }
     }
-    for (id, at) in rules::last_requested(&requests) {
+    for (id, at) in last_answered {
         uses.entry(id).or_default().last_used_at = Some(at);
     }
     Ok(uses)
@@ -1910,6 +1910,8 @@ pub struct ModelsView {
     /// The deployment an unconstrained request for each model and verb would
     /// select now, using the same chooser as the request door.
     pub routes: BTreeMap<String, BTreeMap<cairn_models::types::catalog::VerbKind, DeploymentId>>,
+    /// Every waiting request and the newest [`ANSWERED_SHOWN`] answered ones,
+    /// in id order.
     pub requests: Vec<RequestView>,
     /// Newest first.
     pub departures: Vec<Departure>,
@@ -1931,6 +1933,12 @@ impl ModelsView {
     }
 }
 
+/// How many answered requests the view carries. Every model call is a
+/// request and answered ones are kept a week, so the view shows the newest
+/// rather than the week; demand itself is read per deployment
+/// ([`store::last_answered`]).
+pub const ANSWERED_SHOWN: usize = 100;
+
 pub async fn view(orch: &Orchestrator) -> Result<ModelsView, String> {
     view_with(&orch.db.local, orch.fleet.as_ref()).await
 }
@@ -1938,7 +1946,9 @@ pub async fn view(orch: &Orchestrator) -> Result<ModelsView, String> {
 pub async fn view_with(db: &LocalDb, host: &dyn Host) -> Result<ModelsView, String> {
     let inventory = load_inventory(db).await?;
     let phases = deployment_phases(db).await?;
-    let requests = store::load_requests(db).await?;
+    let mut requests = store::load_waiting(db).await?;
+    requests.extend(store::recent_answered(db, ANSWERED_SHOWN).await?);
+    requests.sort_by_key(|request| request.id);
     let pins = store::load_pins(db).await?;
     let preferences = store::load_preferences(db).await?;
     let book = host.models().book.lock().await.clone();

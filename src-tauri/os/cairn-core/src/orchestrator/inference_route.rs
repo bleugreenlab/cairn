@@ -228,13 +228,12 @@ pub(crate) async fn ask(
 ) -> Result<Asked, String> {
     let inventory = served_inventory(orch).await?;
     let real = resolve_model(&inventory, model)?;
-    let queued = models::store::load_requests(&orch.db.local)
+    let queued = models::store::load_waiting(&orch.db.local)
         .await?
         .into_iter()
         .find(|request| {
             request.model.eq_ignore_ascii_case(&real)
                 && request.requester == requester
-                && request.state == RequestState::Waiting
                 && deployment_serves(&inventory, &request.deployment, verb)
         });
     let handle = match queued {

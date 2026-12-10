@@ -614,9 +614,11 @@ pub struct Input<'a> {
     pub pools: &'a [Pool],
     pub catalog: &'a BTreeMap<DeploymentId, Acquirable>,
     pub phases: &'a BTreeMap<DeploymentId, Phase>,
-    /// Requests in any state: waiting ones are planned, answered ones count
-    /// as demand.
-    pub requests: &'a [Request],
+    /// The waiting requests, which are planned.
+    pub waiting: &'a [Request],
+    /// When each deployment last answered a request
+    /// ([`super::store::last_answered`]): the clock its idle window runs from.
+    pub demand: &'a BTreeMap<DeploymentId, Ms>,
     pub pins: &'a BTreeMap<DeploymentId, Pin>,
     pub preferences: &'a BTreeMap<PoolKey, Preference>,
     /// Each pool's windows; a pool missing here runs the built-in ones.
@@ -663,8 +665,6 @@ struct Pass<'a> {
     input: Input<'a>,
     /// Waiting requests per deployment.
     wanted: BTreeMap<DeploymentId, u32>,
-    /// The last request each deployment answered or received.
-    demand: BTreeMap<DeploymentId, Ms>,
 }
 
 impl Pass<'_> {
@@ -700,6 +700,7 @@ impl Pass<'_> {
         };
         let residency_end = healthy_since + settings.min_residency.ms();
         let idle_since = self
+            .input
             .demand
             .get(id)
             .copied()
@@ -740,6 +741,7 @@ impl Pass<'_> {
         };
         let residency_end = healthy_since + settings.min_residency.ms();
         let idle_since = self
+            .input
             .demand
             .get(id)
             .copied()
@@ -753,22 +755,6 @@ impl Pass<'_> {
             .filter_map(|resident| self.hold(resident))
             .collect()
     }
-}
-
-/// When each deployment last answered a request: the clock its idle window
-/// runs from, and its last use as the served API lists it. Only an answered
-/// request counts; a waiting one holds its resident instead. Answered requests
-/// are kept a week ([`super::store::ANSWERED_KEPT_MS`]), so a deployment
-/// nothing asked for since has no entry.
-pub fn last_requested(requests: &[Request]) -> BTreeMap<DeploymentId, Ms> {
-    let mut last: BTreeMap<DeploymentId, Ms> = BTreeMap::new();
-    for request in requests {
-        if let RequestState::Ready { at } = request.state {
-            let entry = last.entry(request.deployment.clone()).or_default();
-            *entry = (*entry).max(at.max(request.at));
-        }
-    }
-    last
 }
 
 fn overlapping(
@@ -894,11 +880,7 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
         }
     }
 
-    let mut waiting: Vec<&Request> = input
-        .requests
-        .iter()
-        .filter(|r| r.state == RequestState::Waiting)
-        .collect();
+    let mut waiting: Vec<&Request> = input.waiting.iter().collect();
     waiting.sort_by_key(|r| (r.at, r.id));
     waiting.retain(|r| {
         let reason = match input.catalog.get(&r.deployment) {
@@ -1032,7 +1014,6 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
     let mut pass = Pass {
         input,
         wanted: BTreeMap::new(),
-        demand: last_requested(input.requests),
     };
     for request in &waiting {
         *pass.wanted.entry(request.deployment.clone()).or_default() += 1;
@@ -1326,7 +1307,7 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
                 (Some(&behind), true) => Wait::Queued {
                     behind,
                     deployment: input
-                        .requests
+                        .waiting
                         .iter()
                         .find(|r| r.id == behind)
                         .map(|r| r.deployment.clone())
