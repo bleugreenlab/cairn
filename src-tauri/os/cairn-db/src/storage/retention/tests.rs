@@ -3194,7 +3194,9 @@ async fn observation_windows_cascade_but_do_not_delete_independent_receipts_or_p
     .unwrap();
     let report = run_observation_retention(&db).await;
     assert!(report.rules[0].error.is_none(), "{report}");
-    assert_eq!(report.rules[0].rows, 6, "{report}");
+    // Six observations, write-old's six detail rows, and the three records
+    // that outlive it (the pinned cache verdict and two requests) detached.
+    assert_eq!(report.rules[0].rows, 15, "{report}");
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM check_result_observations").await,
         12
@@ -3455,4 +3457,314 @@ async fn check_retention_age_and_tie_pages_seek_their_indexes() {
         "idx_check_result_cache_job_check_recency",
     )
     .await;
+}
+
+// --- Bounded parent deletes (cairn/8859). ---
+
+/// Every foreign key in the schema: (child, column, parent, parent column,
+/// on delete).
+async fn foreign_keys(db: &LocalDb) -> Vec<(String, String, String, String, String)> {
+    db.query_all(
+        "SELECT m.name, p.\"from\", p.\"table\", COALESCE(p.\"to\", ''), p.on_delete
+           FROM sqlite_schema m, pragma_foreign_key_list(m.name) p
+          WHERE m.type = 'table' ORDER BY 1, 2",
+        (),
+        |row| {
+            Ok((
+                row.text(0)?,
+                row.text(1)?,
+                row.text(2)?,
+                row.text(3)?,
+                row.text(4)?,
+            ))
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// Whether `column` alone is a unique key of `table`, so at most one row
+/// references any one parent.
+async fn unique_alone(db: &LocalDb, table: &str, column: &str) -> bool {
+    db.query_one(
+        "SELECT count(*) FROM pragma_index_list(?1) il
+          WHERE il.\"unique\" = 1 AND il.partial = 0
+            AND (SELECT count(*) FROM pragma_index_info(il.name)) = 1
+            AND (SELECT name FROM pragma_index_info(il.name)) = ?2",
+        (table.to_string(), column.to_string()),
+        |row| row.i64(0),
+    )
+    .await
+    .unwrap()
+        > 0
+}
+
+/// With enforcement off nothing but the rule clears a child, so each unchecked
+/// parent names exactly the foreign keys the schema gives it.
+#[tokio::test]
+async fn an_unchecked_parent_names_every_child_in_the_schema() {
+    let (_temp, db) = private_db().await;
+    let keys = foreign_keys(&db).await;
+    for parent in UNCHECKED_PARENTS {
+        let schema: BTreeSet<(String, String)> = keys
+            .iter()
+            .filter(|(.., to, _, _)| to == parent.table)
+            .map(|(child, column, _, to_column, _)| {
+                assert!(
+                    to_column.is_empty() || to_column == parent.key,
+                    "{child}.{column} references {}.{to_column}, not its key {}",
+                    parent.table,
+                    parent.key
+                );
+                (child.clone(), column.clone())
+            })
+            .collect();
+        let named: BTreeSet<(String, String)> = parent
+            .children
+            .iter()
+            .map(|child| (child.table.to_string(), child.column.to_string()))
+            .collect();
+        assert_eq!(named, schema, "{} children", parent.table);
+    }
+}
+
+/// Cascades whose bound is the product's use rather than a unique key.
+const ONE_PER_PARENT_IN_USE: &[(&str, &str, &str)] = &[
+    (
+        "agent_waits",
+        "prompts",
+        "an MCP continuation wait owns the one prompt that answers it",
+    ),
+    (
+        "events",
+        "message_streams",
+        "a stream names one final event; SET NULL on that one row",
+    ),
+];
+
+/// The guard: no table a retention rule deletes from can cascade into an
+/// unbounded number of child rows. Every cascading child is cleared by the
+/// rule itself in pages ([`UncheckedParent`]), holds at most one row per
+/// parent by a unique key, or is listed with the reason its use bounds it. A
+/// migration that gives a retention target a new many-row child fails here
+/// until the rule pages it.
+#[tokio::test]
+async fn every_cascade_from_a_retention_delete_is_paged_or_one_per_parent() {
+    let (_temp, db) = private_db().await;
+    let keys = foreign_keys(&db).await;
+    let targets: BTreeSet<&str> = Eviction::ALL
+        .iter()
+        .flat_map(|rule| rule.tables().iter().copied())
+        .collect();
+    let mut unbounded = Vec::new();
+    for (child, column, parent, _, on_delete) in &keys {
+        if !targets.contains(parent.as_str())
+            || matches!(on_delete.as_str(), "NO ACTION" | "RESTRICT")
+        {
+            continue;
+        }
+        let paged = unchecked_parent(parent).is_some_and(|unchecked| {
+            unchecked
+                .children
+                .iter()
+                .any(|named| named.table == child && named.column == column)
+        });
+        let in_use = ONE_PER_PARENT_IN_USE
+            .iter()
+            .any(|(p, c, _)| p == parent && c == child);
+        if !paged && !in_use && !unique_alone(&db, child, column).await {
+            unbounded.push(format!("{parent} -> {child}.{column} ({on_delete})"));
+        }
+    }
+    assert!(
+        unbounded.is_empty(),
+        "a retention delete cascades into unbounded children; page them in the rule \
+         (UncheckedParent) or state the bound: {unbounded:#?}"
+    );
+}
+
+/// Walks the engine makes on a retention delete that are bounded by what the
+/// walked table can hold, with that bound. Each is a `NO ACTION` key the
+/// engine must check, so the rule keeps enforcement on.
+const BOUNDED_WALKS: &[(&str, &str, &str)] = &[(
+    "check_transport_payloads",
+    "check_transport_owners",
+    "one edge per open request or undelivered wave: tens of rows, ~0 on 12-10; the key \
+     (project_id, digest) does not match idx_check_transport_owners_digest's column order",
+)];
+
+/// The bytecode of `DELETE FROM table WHERE rowid IN (?1)` on `conn`.
+async fn delete_program(conn: &TrackedConnection, table: &str) -> Vec<(String, String)> {
+    let mut rows = conn
+        .query(
+            &format!("EXPLAIN DELETE FROM {table} WHERE rowid IN (?1)"),
+            vec![Value::Integer(1)],
+        )
+        .await
+        .unwrap();
+    let mut ops = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        ops.push((row.text(1).unwrap(), row.text(7).unwrap()));
+    }
+    ops
+}
+
+/// Every delete the evictor issues, compiled as it issues it (an unchecked
+/// parent with enforcement off), and every foreign-key subprogram it calls,
+/// reaches other rows by seek. The pinned engine walks a child whose key
+/// leads only a composite index (`Rewind check_test_results`) when
+/// enforcement is on; an engine bump that brings such a walk to any rule's
+/// delete fails here.
+#[tokio::test]
+async fn no_retention_delete_walks_a_table() {
+    let (_temp, db) = private_db().await;
+    let targets: BTreeSet<&str> = Eviction::ALL
+        .iter()
+        .flat_map(|rule| rule.tables().iter().copied())
+        .collect();
+    let mut walks = Vec::new();
+    for table in targets {
+        let conn = db.connect().await.unwrap();
+        if unchecked_parent(table).is_some() {
+            conn.execute("PRAGMA foreign_keys = OFF", ()).await.unwrap();
+        }
+        for (op, comment) in delete_program(&conn, table).await {
+            let walked = comment.trim_start_matches("Rewind").trim();
+            let bounded = BOUNDED_WALKS
+                .iter()
+                .any(|(parent, child, _)| *parent == table && *child == walked);
+            if op == "Rewind" && !comment.contains("ephemeral") && !bounded {
+                walks.push(format!("DELETE FROM {table}: {comment}"));
+            }
+        }
+    }
+    assert!(walks.is_empty(), "{walks:#?}");
+}
+
+#[tokio::test]
+async fn an_unchecked_parents_children_are_reached_by_seek() {
+    let (_temp, db) = private_db().await;
+    for parent in UNCHECKED_PARENTS {
+        for child in parent.children {
+            assert_seeks(&db, &child_rows_sql(child), 2, "USING").await;
+        }
+    }
+}
+
+/// An observation owning 20,000 test rows goes over several passes, a
+/// bounded page at a time, and one owning nothing goes after it. No page
+/// writes more than [`OBSERVATION_PAGE_ROWS`] rows, so no statement in it
+/// does; nothing is left dangling, the records that outlive an observation
+/// are detached, and pooled connections keep enforcement on.
+#[tokio::test]
+async fn an_observation_with_20000_test_rows_is_removed_over_several_bounded_passes() {
+    const TESTS: i64 = 20_000;
+    let (_temp, db) = private_db().await;
+    seed_owners(&db).await;
+    insert_retention_observations(
+        &db,
+        vec![
+            ("big".into(), "write".into(), 40, "failed".into()),
+            ("bare".into(), "write".into(), 41, "failed".into()),
+            ("young".into(), "write".into(), 10, "failed".into()),
+        ],
+    )
+    .await;
+    db.execute(
+        "WITH RECURSIVE k(x) AS (SELECT 0 UNION ALL SELECT x + 1 FROM k WHERE x < ?1)
+         INSERT INTO check_test_results (observation_id, test_id, status)
+         SELECT 'big', 'crate::module::test_' || x, 'failed' FROM k",
+        (TESTS - 1,),
+    )
+    .await
+    .unwrap();
+    db.execute_script(
+        "INSERT INTO check_test_results (observation_id, test_id, status)
+             VALUES ('young', 'a', 'failed'), ('young', 'b', 'skipped');
+         INSERT INTO check_deferred_tests (observation_id, test_id) VALUES ('big', 'd1'), ('big', 'd2');
+         INSERT INTO check_audit_findings (observation_id, finding_id, status, rule, table_name, file, statement)
+             VALUES ('big', 'f', 'failed', 'rule', 't', 'f.rs', 's');
+         INSERT INTO check_observation_passes (observation_id, passed, bitmap, durations)
+             VALUES ('big', 1, X'01', X'01');
+         INSERT INTO check_result_commit_aliases
+             (project_id, commit_sha, check_name, environment_fingerprint, result_schema_version,
+              source_observation_id, tree_hash, input_hash, disposition, evaluated_at)
+             VALUES ('p', 'c', 'suite', 'env', 1, 'big', 't', 'i', 'fresh', 1);",
+    )
+    .await
+    .unwrap();
+    insert_retention_cache(&db, "verdict", (OBS_NOW - DAY_S) * 1_000, None, Some("big")).await;
+
+    let budget = EvictorBudget {
+        pass_rows: 3 * OBSERVATION_PAGE_ROWS,
+        ..UNBOUNDED
+    };
+    let mut state = EvictorState::default();
+    let mut passes = 0;
+    let mut removed = 0;
+    loop {
+        passes += 1;
+        assert!(passes <= 40, "retention does not converge");
+        let report = run_rules(
+            &db,
+            OBS_NOW,
+            budget,
+            &mut state,
+            &[Eviction::OldCheckObservations],
+        )
+        .await;
+        let rule = &report.rules[0];
+        assert!(rule.error.is_none(), "{report}");
+        assert!(rule.max_page_rows <= OBSERVATION_PAGE_ROWS, "{report}");
+        removed += rule.rows;
+        if report.end == PassEnd::Complete {
+            break;
+        }
+        assert_eq!(report.end, PassEnd::RowBudget, "{report}");
+    }
+    assert!(passes > 5, "{passes} passes");
+    // The test rows, two deferrals, a finding, a pass set, an alias, the
+    // detached cache verdict, and the two observations.
+    assert_eq!(removed, TESTS as usize + 2 + 1 + 1 + 1 + 1 + 2);
+    assert_eq!(
+        ids(&db, "SELECT id FROM check_result_observations ORDER BY id").await,
+        vec!["young"]
+    );
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT test_id FROM check_test_results ORDER BY test_id"
+        )
+        .await,
+        vec!["a", "b"]
+    );
+    for table in [
+        "check_deferred_tests",
+        "check_audit_findings",
+        "check_observation_passes",
+        "check_result_commit_aliases",
+    ] {
+        let left = db
+            .query_one(format!("SELECT count(*) FROM {table}"), (), |row| {
+                row.i64(0)
+            })
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "{table}");
+    }
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM check_result_cache
+              WHERE source_observation_id IS NULL AND source_observation_evicted = 1"
+        )
+        .await,
+        1
+    );
+    assert!(db
+        .query_all("PRAGMA foreign_key_check", (), |row| row.text(0))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(count(&db, "PRAGMA foreign_keys").await, 1);
 }

@@ -335,7 +335,7 @@ async fn attempt_restore(
         .ok();
     let unlock = match Unlock::recovery_code(&request.code) {
         Ok(unlock) => unlock,
-        Err(refusal) => return Ok(Err(refusal.into())),
+        Err(refusal) => return Ok(Err(refusal)),
     };
     let grant_generations =
         match cairn_db::storage::authority::slot_grant_generations(&orch.db.local, WORKSPACE_ID)
