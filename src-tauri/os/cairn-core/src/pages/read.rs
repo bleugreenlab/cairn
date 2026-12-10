@@ -155,7 +155,7 @@ pub enum PageReader {
     /// An agent run reading the page's rendered view.
     Agent(AgentReader),
     /// An enrolled outside agent (tenets 1334, 1407), narrowed by the same
-    /// per-target rule its own reads meet ([`api_client::read_target_refusal`]).
+    /// per-target rule its own reads meet ([`api_client::origin_read_target_refusal`]).
     /// A page reads only databases, which that grant never covers, so every
     /// read is refused.
     Client(Box<ApiClientOrigin>),
@@ -281,7 +281,9 @@ impl PageReader {
         };
         match self {
             Self::FrameViewer | Self::Operator | Self::Agent(_) => Ok(()),
-            Self::Client(client) => refuse(&|uri| api_client::read_target_refusal(client, uri)),
+            Self::Client(client) => {
+                refuse(&|uri| api_client::origin_read_target_refusal(client, uri))
+            }
             Self::Unattributed(_) => refuse(&|uri| {
                 (!is_run_less_readable(uri)).then(|| RUN_LESS_HOST_READ_REFUSAL.to_string())
             }),

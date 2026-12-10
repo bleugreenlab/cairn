@@ -221,18 +221,24 @@ pub(crate) fn database_read_refusal(request: &McpCallbackRequest) -> Option<&'st
     request.api_client().map(|_| DB_READ_REFUSAL)
 }
 
+/// Apply the client's read rule to a callback request, if it has a client origin.
+pub fn read_target_refusal(request: &McpCallbackRequest, target: &str) -> Option<String> {
+    request
+        .api_client()
+        .and_then(|origin| origin_read_target_refusal(origin, target))
+}
+
 /// Why a client may not read `target`, judged before it is resolved, at every
 /// read entry point a client reaches: a deictic address, a database
 /// projection, or anything a run-less request may not read (a host file, the
 /// web, a web search, an MCP server).
-pub fn read_target_refusal(request: &McpCallbackRequest, target: &str) -> Option<String> {
+pub(crate) fn origin_read_target_refusal(origin: &ApiClientOrigin, target: &str) -> Option<String> {
     use crate::mcp::handlers::read::batch::{is_run_less_readable, RUN_LESS_HOST_READ_REFUSAL};
-    let origin = request.api_client()?;
     if is_deictic(target) {
         return Some(deictic(origin, target, false));
     }
     if is_database_read(target) {
-        return database_read_refusal(request).map(str::to_owned);
+        return Some(DB_READ_REFUSAL.to_owned());
     }
     (!is_run_less_readable(target)).then(|| RUN_LESS_HOST_READ_REFUSAL.to_string())
 }
@@ -480,6 +486,14 @@ mod tests {
         );
         assert!(grant_missing(&origin, &clients::read_scope(), NOTHING_RAN)
             .contains("workspace/default:read, so it cannot read or watch"));
+        let page = crate::pages::PageAddress::parse("cairn://p/prj/roadmap/pages/board").unwrap();
+        let targets =
+            crate::pages::read::gate_targets(&page, &["cairn:~/db/attempts".into()]).unwrap();
+        assert_eq!(
+            crate::pages::read::PageReader::Client(Box::new(origin.clone())).narrow(&targets),
+            Err(vec![format!("{}: {DB_READ_REFUSAL}", targets[0].uri)])
+        );
+
         let mut request = McpCallbackRequest::default();
         bind(&mut request, origin);
         assert_eq!(
