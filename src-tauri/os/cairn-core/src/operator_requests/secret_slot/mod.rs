@@ -29,7 +29,8 @@ use cairn_common::authorization::{
     AuthorityConstraintSet, AuthorityGrant, AuthorityLifetime, AuthorityPlace, AuthorityPrincipal,
     AuthorityProvenance, AuthorityScope, SlotConsumer,
 };
-use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
+use cairn_common::identity::{AppearanceSnapshot, PrincipalRef, VerificationMethod};
+use cairn_common::requests::materiality;
 use cairn_common::requests::materiality::{compare, needs_reask, summary, Current, Shown};
 use cairn_common::requests::{
     AcceptOutcome, ActorFacts, OperatorRequest, RequestAcceptance, RequestKind, RequestState,
@@ -39,9 +40,19 @@ use cairn_common::secret_slot::{
     HttpOrigin, SecretSlotBinding, SecretSlotFacts, SecretSlotPresence, SecretSlotSpec,
     SecretSlotTarget, SlotConsumerSpec, SlotMcpFacts, SlotScope, SlotSource,
 };
+use cairn_common::security_key::{ActAssertion, ActChallenge};
 use cairn_db::storage::secret_slots::{self, SecretSlotRow};
+use cairn_db::storage::security_key_ceremonies::{
+    CeremonyContext, CeremonyId, RequestCeremony, SlotSupplyCeremony,
+};
+use cairn_db::storage::security_key_effect_claims::{self as effect_claims, ClaimOutcome};
+use cairn_db::storage::security_keys::SecurityKeyScope;
 use serde_json::Value;
 use zeroize::Zeroizing;
+
+use crate::security::security_key_acts::{
+    self as key_acts, SecretAct, SECRET_ACT_ENCODING_VERSION,
+};
 
 use super::registry::{ConsumerReport, ExecutorTarget};
 use super::AcceptedRequestContext;
@@ -294,6 +305,12 @@ fn presence_of(
             },
         },
         audience: audience.map(ToString::to_string),
+        verified_by: meta
+            .provenance
+            .supplier_appearance
+            .clone()
+            .and_then(|value| serde_json::from_value::<AppearanceSnapshot>(value).ok())
+            .map(|appearance| appearance.evidence().verification.method()),
     }
 }
 
@@ -379,6 +396,170 @@ pub struct Supply {
     /// Field name to value. Never logged, serialized or stored outside the
     /// credential store.
     pub values: BTreeMap<String, Zeroizing<String>>,
+    /// The security-key tap that authorizes this supply, when the operator
+    /// chose the key; `None` for the device-owner check.
+    pub security_key: Option<SupplyKey>,
+}
+
+/// A key's assertion over a supply's issued challenge, and the operator
+/// credential's key scope it was issued in.
+pub struct SupplyKey {
+    pub scope: SecurityKeyScope,
+    pub presented: ActAssertion,
+}
+
+/// The non-secret terms a key signs for a supply, in the text the encoding
+/// takes. The consumer is encoded as [`act_digest`] encodes it.
+struct SupplyTerms {
+    scope: String,
+    consumer: String,
+    audience: Option<String>,
+    source: String,
+}
+
+impl SupplyTerms {
+    fn new(
+        scope: &SlotScope,
+        consumer: &SlotConsumer,
+        audience: Option<&HttpOrigin>,
+        source: SlotSource,
+    ) -> Self {
+        Self {
+            scope: scope.key(),
+            consumer: serde_json::to_string(consumer).unwrap_or_default(),
+            audience: audience.map(ToString::to_string),
+            source: serde_json::to_value(source)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_default(),
+        }
+    }
+
+    fn act<'a>(&'a self, projection: [u8; 32], name: &'a str, input: &'a Supply) -> SecretAct<'a> {
+        SecretAct::SlotSupply {
+            request_projection: projection,
+            scope: &self.scope,
+            name,
+            consumer: &self.consumer,
+            audience: self.audience.as_deref(),
+            source: &self.source,
+            source_path: input.source_path.as_deref(),
+            values: &input.values,
+        }
+    }
+
+    fn ceremony(
+        &self,
+        request: &OperatorRequest,
+        facts_version: i64,
+        spec: &SecretSlotSpec,
+    ) -> CeremonyContext {
+        CeremonyContext::SecretSlotSupply(SlotSupplyCeremony {
+            request: RequestCeremony {
+                workspace_id: request.workspace_id.clone(),
+                cohort_id: request.cohort_id.clone(),
+                request_id: request.id.clone(),
+                kind: RequestKind::SecretSlot,
+                target_identity: request.target_identity.clone(),
+                revision: request.revision,
+                facts_version,
+                coverage: cairn_common::identity::SignedCoverage::SecretAct {
+                    purpose: cairn_common::identity::SecretActPurpose::Slot,
+                    version: SECRET_ACT_ENCODING_VERSION,
+                },
+            },
+            scope: self.scope.clone(),
+            name: spec.name.clone(),
+            source: self.source.clone(),
+            field_names: spec.field_names(),
+        })
+    }
+}
+
+/// The supplied values in the card's field order: every field the card names
+/// has a nonblank value and no other is named.
+fn supplied_fields(
+    spec: &SecretSlotSpec,
+    input: &Supply,
+) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+    let mut fields = Vec::with_capacity(spec.fields.len());
+    for field in &spec.fields {
+        let value = input
+            .values
+            .get(&field.name)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| format!("{} has no value", field.label))?;
+        fields.push((field.name.clone(), value.clone()));
+    }
+    if input.values.len() != spec.fields.len() {
+        return Err("The supply names a field the card does not".into());
+    }
+    if input.source == SlotSource::File && input.source_path.is_none() {
+        return Err("A file supply names its file".into());
+    }
+    Ok(fields)
+}
+
+/// Issue the security-key challenge for a supply of exactly these values,
+/// binding and source to the card as the operator saw it (`facts_version`).
+/// Nothing is stored; [`supply`] with the same input and the key's assertion
+/// does that, and refuses any input that differs.
+pub async fn prepare_supply_with_key(
+    orch: &Orchestrator,
+    input: &Supply,
+    scope: &SecurityKeyScope,
+) -> Result<ActChallenge, String> {
+    let request = super::require_request(orch, &input.id).await?;
+    if request.kind != RequestKind::SecretSlot || request.state != RequestState::Open {
+        return Err("Only an open secret_slot request can be supplied".into());
+    }
+    if request.revision != input.revision {
+        return Err(super::FACTS_REPLACED.into());
+    }
+    let (row, shown) = cairn_db::storage::requests::get_facts_version(
+        &orch.db.local,
+        &request.id,
+        input.facts_version,
+    )
+    .await
+    .map_err(|error| error.to_string())?
+    .filter(|row| row.schema_version == 1)
+    .and_then(|row| {
+        serde_json::from_value::<ActorFacts>(row.document.clone())
+            .ok()
+            .map(|facts| (row, facts))
+    })
+    .ok_or(super::FACTS_REPLACED)?;
+    let target = spec_of(&request)?;
+    let spec = &target.slot;
+    supplied_fields(spec, input)?;
+    let (consumer, audience, _) = bind(orch, &input.binding, &spec.name).await?;
+    let terms = SupplyTerms::new(
+        &input.binding.scope,
+        &consumer,
+        audience.as_ref(),
+        input.source,
+    );
+    let id = CeremonyId::mint();
+    let projection = materiality::project(
+        RequestKind::SecretSlot,
+        &Current {
+            facts: &shown,
+            unavailable: row.unavailable.as_deref(),
+            revision: input.revision,
+            uncovered_commits: &[],
+        },
+        id.as_str(),
+    )
+    .map_err(|error| error.to_string())?;
+    key_acts::prepare(
+        &orch.db.local,
+        scope,
+        id,
+        terms.ceremony(&request, input.facts_version, spec),
+        &terms.act(projection.digest(), &spec.name, input),
+    )
+    .await
 }
 
 /// One lock per destination slot (scope and name), held by a supply from its
@@ -410,7 +591,12 @@ pub async fn supply(
 ) -> Result<AcceptOutcome, String> {
     super::validate_operator(principal, appearance)?;
     let now_ms = chrono::Utc::now().timestamp_millis();
-    super::meets_policy(RequestKind::SecretSlot, appearance, Some(now_ms))?;
+    // A key tap is checked below against the challenge it answers, once the
+    // card and the slot are read under the slot's lock; `appearance` is then
+    // the desktop credential's, which the key raises.
+    if input.security_key.is_none() {
+        super::meets_policy(RequestKind::SecretSlot, appearance, Some(now_ms))?;
+    }
     // The destination is the slot's name on the card and the scope the card
     // shows now; everything below is read fresh under that slot's lock.
     let name = spec_of(&super::require_request(orch, &input.id).await?)?
@@ -474,8 +660,19 @@ pub async fn supply(
         let line = summary(&changes);
         return super::changed(orch, &request, changes, line).await;
     }
-    let signs = appearance.evidence().verification.method().signs_act();
-    if needs_reask(&changes) || (signs && !changes.is_empty()) {
+    let resign = super::signature_reasks(
+        RequestKind::SecretSlot,
+        appearance,
+        &changes,
+        &Current {
+            facts: &now_facts.facts,
+            unavailable: now_facts.unavailable.as_deref(),
+            revision: request.revision,
+            uncovered_commits: &[],
+        },
+    )
+    .map_err(|error| super::refused(orch, &request, error))?;
+    if needs_reask(&changes) || resign {
         let line = summary(&changes);
         return super::changed(orch, &request, changes, line).await;
     }
@@ -517,21 +714,7 @@ pub async fn supply(
         }
     }
     let scope = input.binding.scope.clone();
-    let mut fields = Vec::with_capacity(spec.fields.len());
-    for field in &spec.fields {
-        let value = input
-            .values
-            .get(&field.name)
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| format!("{} has no value", field.label))?;
-        fields.push((field.name.clone(), value.clone()));
-    }
-    if input.values.len() != spec.fields.len() {
-        return Err("The supply names a field the card does not".into());
-    }
-    if input.source == SlotSource::File && input.source_path.is_none() {
-        return Err("A file supply names its file".into());
-    }
+    let fields = supplied_fields(spec, &input)?;
     let requester = request
         .requesters
         .iter()
@@ -541,44 +724,126 @@ pub async fn supply(
     let previous = secret_slots::get_slot(&orch.db.local, WORKSPACE_ID, &scope, &spec.name)
         .await
         .map_err(|error| error.to_string())?;
-    // Registered before it is stored: a value the registry cannot protect is
-    // refused, never stored unprotected.
-    for (name, value) in &fields {
-        let label = spec
-            .fields
-            .iter()
-            .find(|field| field.name == *name)
-            .map_or(name.as_str(), |field| field.label.as_str());
-        crate::security::broker::slot::register_supplied(&scope, &spec.name, name, value)
-            .map_err(|reason| format!("{label} was not stored: {reason}."))?;
-    }
-    let at = chrono::Utc::now().timestamp();
-    // The supplier is whoever the invoke carrying the press was attributed to,
-    // with the press as its evidence; the asking agent is the requester, and
-    // this runner wrote the bytes.
-    let provenance = cairn_secret_store::Provenance {
-        requester: Some(requester.principal.clone()),
-        supplier: Some(principal.clone()),
-        supplier_appearance: Some(
-            serde_json::to_value(appearance).map_err(|error| error.to_string())?,
-        ),
-        writer: PrincipalRef::Machine {
-            device_id: orch.anon_device_manager.device_id(),
-        },
-        supplied_at: at,
-        via: cairn_secret_store::Via::Request,
+    // The key signed these exact values, binding, source and material facts
+    // under its ceremony; any difference ends the ceremony before anything is
+    // stored. A verified tap is then claimed (ceremony consumed, key checked
+    // active, counter applied) before the sealed store is written, so a
+    // revoked key, an expired ceremony or a replay stops here with nothing
+    // written. A duplicate completion waits on this slot's lock and then finds
+    // its ceremony spent.
+    let keyed = match &input.security_key {
+        None => None,
+        Some(key) => {
+            let terms = SupplyTerms::new(&scope, &consumer, audience.as_ref(), input.source);
+            let projection = materiality::project(
+                RequestKind::SecretSlot,
+                &Current {
+                    facts: &now_facts.facts,
+                    unavailable: now_facts.unavailable.as_deref(),
+                    revision: request.revision,
+                    uncovered_commits: &[],
+                },
+                &key.presented.ceremony_id,
+            )
+            .map_err(|error| super::refused(orch, &request, error.to_string()))?;
+            match key_acts::verify(
+                &orch.db.local,
+                &key.scope,
+                &key.presented,
+                &terms.ceremony(&request, input.facts_version, spec),
+                &terms.act(projection.digest(), &spec.name, &input),
+                appearance,
+            )
+            .await
+            {
+                Ok(verified) => {
+                    let expected = terms.ceremony(&request, input.facts_version, spec);
+                    if let Err(error) =
+                        effect_claims::claim(&orch.db.local, &key.scope, &verified.proof, &expected)
+                            .await
+                    {
+                        key_acts::abandon(&orch.db.local, &key.scope, &verified.proof.ceremony_id)
+                            .await;
+                        return Err(format!(
+                            "The security-key approval could not be recorded, so nothing was stored: {error}"
+                        ));
+                    }
+                    Some(verified)
+                }
+                Err(key_acts::Refusal::Changed) => {
+                    let line = summary(&changes);
+                    return super::changed(orch, &request, changes, line).await;
+                }
+                Err(key_acts::Refusal::Refused(why)) => return Err(why),
+            }
+        }
     };
-    // The store assigns the reference and the generation. A write that lands
-    // here but not in the transaction below leaves the slot refused, and not
-    // filled, until it is supplied again.
-    let meta = crate::security::broker::slot::store_fields(
-        &scope,
-        &spec.name,
-        &spec.label,
-        audience.as_ref(),
-        provenance,
-        &fields,
-    )?;
+    let (principal, appearance) = match &keyed {
+        Some(verified) => (&verified.principal, &verified.appearance),
+        None => (principal, appearance),
+    };
+    let at = chrono::Utc::now().timestamp();
+    let stored_meta = (|| {
+        // Registered before it is stored: a value the registry cannot protect
+        // is refused, never stored unprotected.
+        for (name, value) in &fields {
+            let label = spec
+                .fields
+                .iter()
+                .find(|field| field.name == *name)
+                .map_or(name.as_str(), |field| field.label.as_str());
+            crate::security::broker::slot::register_supplied(&scope, &spec.name, name, value)
+                .map_err(|reason| format!("{label} was not stored: {reason}."))?;
+        }
+        // The supplier is whoever the invoke carrying the press was
+        // attributed to, with the press as its evidence; the asking agent is
+        // the requester, and this runner wrote the bytes.
+        let provenance = cairn_secret_store::Provenance {
+            requester: Some(requester.principal.clone()),
+            supplier: Some(principal.clone()),
+            supplier_appearance: Some(
+                serde_json::to_value(appearance).map_err(|error| error.to_string())?,
+            ),
+            writer: PrincipalRef::Machine {
+                device_id: orch.anon_device_manager.device_id(),
+            },
+            supplied_at: at,
+            via: cairn_secret_store::Via::Request,
+        };
+        // The store assigns the reference and the generation. A write that
+        // lands here but not in the transaction below leaves the slot
+        // refused, and not filled, until it is supplied again. A returned
+        // error comes before the store publishes anything.
+        crate::security::broker::slot::store_fields(
+            &scope,
+            &spec.name,
+            &spec.label,
+            audience.as_ref(),
+            provenance,
+            &fields,
+        )
+    })();
+    let meta = match stored_meta {
+        Ok(meta) => meta,
+        Err(error) => {
+            if let Some(verified) = &keyed {
+                let now = chrono::Utc::now().timestamp_millis();
+                if let Err(settle) = effect_claims::settle(
+                    &orch.db.local,
+                    &verified.proof.ceremony_id,
+                    ClaimOutcome::Refused,
+                    now,
+                )
+                .await
+                {
+                    log::warn!(
+                        "a refused key-authorized slot supply's claim was not settled: {settle}"
+                    );
+                }
+            }
+            return Err(error);
+        }
+    };
     drop(fields);
     let slot_ref = meta.slot_ref.to_string();
     let generation = meta.generation;
@@ -676,16 +941,29 @@ pub async fn supply(
         appearance: appearance.clone(),
         accepted_at: at,
     };
-    let supplied = cairn_db::storage::requests::supply_secret_slot(
-        &orch.db.local,
-        &cairn_db::storage::requests::SecretSlotSupply {
-            acceptance,
-            slot,
-            grant,
-            evidence,
-        },
-    )
-    .await;
+    let supply = cairn_db::storage::requests::SecretSlotSupply {
+        acceptance,
+        slot,
+        grant,
+        evidence,
+    };
+    let supplied = match (&keyed, &input.security_key) {
+        // A failure here leaves the claim open: the store was written but the
+        // slot is not bound, so it stays refused until supplied again, and
+        // the claim reads as outcome unknown. The spent ceremony cannot retry.
+        (Some(verified), Some(key)) => {
+            cairn_db::storage::requests::supply_secret_slot_with_key_proof(
+                &orch.db.local,
+                &supply,
+                &cairn_db::storage::requests::KeyProofSettlement {
+                    scope: key.scope.clone(),
+                    proof: verified.proof.clone(),
+                },
+            )
+            .await
+        }
+        _ => cairn_db::storage::requests::supply_secret_slot(&orch.db.local, &supply).await,
+    };
     match supplied {
         Ok(_) => {
             super::delivery::kick();
@@ -695,7 +973,15 @@ pub async fn supply(
         }
         // A republish or a join landed after the comparison.
         Err(error) if error.to_string().contains("stale") => {
-            super::changed(orch, &request, vec![], super::FACTS_REPLACED.into()).await
+            let summary = if keyed.is_some() {
+                format!(
+                    "{} The values reached the sealed store, but this generation was not bound to the slot and no grant was issued. The approval was spent; review the current card before trying again.",
+                    super::FACTS_REPLACED
+                )
+            } else {
+                super::FACTS_REPLACED.into()
+            };
+            super::changed(orch, &request, vec![], summary).await
         }
         Err(error) => Err(super::refused(orch, &request, error.to_string())),
     }
@@ -723,8 +1009,15 @@ pub(crate) fn render_presence(presence: &SecretSlotPresence) -> String {
         Some(audience) => format!("audience {audience}"),
         None => "no audience".to_string(),
     };
+    let verified = match presence.verified_by {
+        Some(VerificationMethod::DeviceOwnerAuthentication) => {
+            "desktop, Touch ID or the Mac password"
+        }
+        Some(VerificationMethod::Fido2SecurityKeyUserPresence) => "desktop, security key",
+        _ => "desktop",
+    };
     format!(
-        "Secret slot {} ({}) is configured: fields {}; generation {}; set {set_at} by the operator (desktop, Touch ID); consumer {}; {audience}. Reference it as {reference}.",
+        "Secret slot {} ({}) is configured: fields {}; generation {}; set {set_at} by the operator ({verified}); consumer {}; {audience}. Reference it as {reference}.",
         presence.name,
         presence.scope.label(),
         presence.fields.join(", "),

@@ -844,7 +844,25 @@ fn secret_store_escrow_is_reached_only_from_the_desktop_operator_path() {
         .and_then(|rest| rest.split("#[cfg(test)]").next())
         .expect("the handler is where it was");
     let arms: Vec<&str> = body.split("\n        \"secret_store_").skip(1).collect();
-    assert_eq!(arms.len(), 5, "one arm per command");
+    let mut names: Vec<&str> = arms
+        .iter()
+        .map(|arm| arm.split('"').next().unwrap_or_default())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "issue_recovery_code",
+            "issue_recovery_code_key_prepare",
+            "recovery_code_dismissed",
+            "reset",
+            "reset_key_prepare",
+            "restore",
+            "restore_key_prepare",
+            "status_detail",
+        ],
+        "one arm per command"
+    );
     for arm in arms {
         let name = arm.split('"').next().unwrap_or_default();
         let first_act = arm

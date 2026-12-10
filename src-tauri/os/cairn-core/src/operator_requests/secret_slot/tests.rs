@@ -12,6 +12,7 @@ fn presence() -> SecretSlotPresence {
         set_at: 1_765_000_000,
         consumer: SlotConsumerSpec::StorageBackend,
         audience: Some("http://s3.bglab.lan:9000".into()),
+        verified_by: Some(cairn_common::identity::VerificationMethod::DeviceOwnerAuthentication),
     }
 }
 
@@ -23,8 +24,15 @@ fn the_resume_text_names_presence_and_never_a_value_or_digest() {
         "{text}"
     );
     assert!(
-        text.ends_with("by the operator (desktop, Touch ID); consumer storage_backend; audience http://s3.bglab.lan:9000. Reference it as credentials: { slot: \"s3.cairn\" }."),
+        text.ends_with("by the operator (desktop, Touch ID or the Mac password); consumer storage_backend; audience http://s3.bglab.lan:9000. Reference it as credentials: { slot: \"s3.cairn\" }."),
         "{text}"
+    );
+    let mut keyed = presence();
+    keyed.verified_by =
+        Some(cairn_common::identity::VerificationMethod::Fido2SecurityKeyUserPresence);
+    assert!(
+        render_presence(&keyed).contains("by the operator (desktop, security key);"),
+        "names the method the supplier actually used"
     );
     for absent in [
         "sha256",

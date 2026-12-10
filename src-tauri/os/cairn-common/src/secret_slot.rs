@@ -251,6 +251,10 @@ pub struct SecretSlotPresence {
     pub consumer: SlotConsumerSpec,
     #[serde(default)]
     pub audience: Option<String>,
+    /// How the supplying operator was verified, read from the store's
+    /// provenance; absent when it is not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_by: Option<crate::identity::VerificationMethod>,
 }
 
 /// The MCP server a card's consumer names, as the runner resolved it.

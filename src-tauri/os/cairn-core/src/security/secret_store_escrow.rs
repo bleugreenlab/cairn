@@ -2,9 +2,20 @@
 //!
 //! Every act here is reached only from the runner's desktop-operator invoke
 //! (`sync_commands/secret_store.rs` in `cairn-transport`, behind
-//! `require_desktop_operator`), which the desktop calls after Touch ID on
-//! macOS. Each one is attributed to the principal and appearance that invoke
-//! proved, and written to `secret_store_escrow_events` with non-secret detail.
+//! `require_desktop_operator`), which the desktop calls after Touch ID or an
+//! enrolled security key's tap on macOS. Each one is attributed to the
+//! principal and appearance that invoke proved, and written to
+//! `secret_store_escrow_events` with non-secret detail.
+//!
+//! # A key tap claims the act first
+//!
+//! The sealed store is a file, so no transaction spans it and the database. A
+//! key-authorized act (`*_with_key`) resolves the store first, so a store not
+//! yet open spends no tap, and is then durably claimed, consuming its
+//! single-use ceremony, before the file is touched; the claim then records
+//! whether the store did it or refused. A retry of the same tap is refused
+//! and never repeats the effect; a claim left open means its outcome is
+//! unknown, not that nothing happened.
 //!
 //! # The recovery code on screen
 //!
@@ -33,9 +44,15 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+use cairn_common::security_key::{ActAssertion, ActChallenge};
+use cairn_db::storage::security_key_ceremonies::{CeremonyContext, CeremonyId, SecretStoreAct};
+use cairn_db::storage::security_key_effect_claims::{self as effect_claims, ClaimOutcome};
+use cairn_db::storage::security_keys::SecurityKeyScope;
+
 use super::registry::registry;
 use super::secret::{SecretCategory, SecretId, SecretMaterial};
 use super::secret_store;
+use super::security_key_acts::{self as key_acts, SecretAct};
 use crate::authorization::WORKSPACE_ID;
 use crate::orchestrator::Orchestrator;
 use cairn_common::security::shown::{recovery_code_forms, ShownHold, SHOWN_FOR};
@@ -106,11 +123,30 @@ pub async fn issue_recovery_code(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<IssuedRecoveryCode, String> {
+    issue(
+        orch,
+        secret_store::sealed()?,
+        replacing,
+        principal,
+        appearance,
+        None,
+    )
+    .await
+}
+
+async fn issue(
+    orch: &Orchestrator,
+    store: Arc<SealedFileStore>,
+    replacing: Option<String>,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+    claim: Option<&CeremonyId>,
+) -> Result<IssuedRecoveryCode, String> {
     let issued_by = issuer(principal, appearance)?;
-    let store = secret_store::sealed()?;
-    let code = blocking(move || store.issue_recovery_code(&issued_by, replacing.as_deref()))
-        .await?
-        .map_err(|error| error.to_string())?;
+    let code =
+        blocking(move || store.issue_recovery_code(&issued_by, replacing.as_deref())).await?;
+    settle_claim(orch, claim, code.is_ok()).await;
+    let code = code.map_err(|error| error.to_string())?;
     let shown = Zeroizing::new(code.display().to_string());
     let issuance = SHOWN.hold(
         SHOWN_ID,
@@ -201,6 +237,22 @@ pub async fn restore(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<RestoreReport, RestoreRefused> {
+    let store = secret_store::sealed().map_err(unavailable)?;
+    restore_claimed(orch, store, request, principal, appearance, None).await
+}
+
+fn unavailable(message: String) -> RestoreRefused {
+    RestoreRefusal::Unavailable(message).into()
+}
+
+async fn restore_claimed(
+    orch: &Orchestrator,
+    store: Arc<SealedFileStore>,
+    request: RestoreRequest,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+    claim: Option<&CeremonyId>,
+) -> Result<RestoreReport, RestoreRefused> {
     crate::operator_requests::validate_operator(principal, appearance).map_err(|message| {
         RestoreRefused {
             reason: "unattributed",
@@ -209,7 +261,17 @@ pub async fn restore(
         }
     })?;
     let file_name = request.file_name.clone();
-    let attempt = attempt_restore(orch, request).await;
+    // Only a typed refusal says the store was left as it was. A restore task
+    // that died mid-way leaves the claim open, outcome unknown, and is not
+    // journaled as refused.
+    let attempt = attempt_restore(orch, store, request)
+        .await
+        .map_err(|message| RestoreRefused {
+            reason: "outcomeUnknown",
+            message: format!("{message}; whether the sealed store changed is unknown"),
+            needs: None,
+        })?;
+    settle_claim(orch, claim, attempt.is_ok()).await;
     match attempt {
         Ok(report) => {
             journal(
@@ -255,10 +317,13 @@ pub async fn restore(
     }
 }
 
+/// The restore's typed outcome, or `Err` when the blocking task failed and
+/// whether the store changed is unknown.
 async fn attempt_restore(
     orch: &Orchestrator,
+    store: Arc<SealedFileStore>,
     request: RestoreRequest,
-) -> Result<RestoreReport, RestoreRefusal> {
+) -> Result<Result<RestoreReport, RestoreRefusal>, String> {
     // Typed by the operator, so held like the shown code while it is in hand.
     let _typed = registry()
         .register(
@@ -268,25 +333,28 @@ async fn attempt_restore(
             SecretMaterial::from_string(request.code.trim().to_string()),
         )
         .ok();
-    let unlock = Unlock::recovery_code(&request.code)?;
-    let store = secret_store::sealed().map_err(RestoreRefusal::Unavailable)?;
+    let unlock = match Unlock::recovery_code(&request.code) {
+        Ok(unlock) => unlock,
+        Err(refusal) => return Ok(Err(refusal.into())),
+    };
     let grant_generations =
-        cairn_db::storage::authority::slot_grant_generations(&orch.db.local, WORKSPACE_ID)
+        match cairn_db::storage::authority::slot_grant_generations(&orch.db.local, WORKSPACE_ID)
             .await
-            .map_err(|error| {
-                RestoreRefusal::Unavailable(format!(
+        {
+            Ok(generations) => generations,
+            Err(error) => {
+                return Ok(Err(RestoreRefusal::Unavailable(format!(
                     "this install's grants cannot be read: {error}"
-                ))
-            })?;
+                ))))
+            }
+        };
     let options = RestoreOptions {
         allow_older: request.allow_older,
         replace_existing: request.replace_existing,
         grant_generations,
     };
     let backup = request.backup;
-    blocking(move || apply(&store, &backup, &unlock, options))
-        .await
-        .map_err(RestoreRefusal::Unavailable)?
+    blocking(move || apply(&store, &backup, &unlock, options)).await
 }
 
 fn apply(
@@ -330,9 +398,20 @@ pub async fn reset(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<String, String> {
+    reset_claimed(orch, secret_store::sealed()?, principal, appearance, None).await
+}
+
+async fn reset_claimed(
+    orch: &Orchestrator,
+    store: Arc<SealedFileStore>,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+    claim: Option<&CeremonyId>,
+) -> Result<String, String> {
     crate::operator_requests::validate_operator(principal, appearance)?;
-    let store = secret_store::sealed()?;
-    let orphan = blocking(move || secret_store::reset_after_key_loss(&store)).await??;
+    let orphan = blocking(move || secret_store::reset_after_key_loss(&store)).await?;
+    settle_claim(orch, claim, orphan.is_ok()).await;
+    let orphan = orphan?;
     let kept = orphan
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -347,6 +426,192 @@ pub async fn reset(
     )
     .await?;
     Ok(kept)
+}
+
+/// A store act a security-key tap may authorize, with the arguments the
+/// native side froze for it.
+pub enum KeyedAct<'a> {
+    IssueRecoveryCode { replacing_code_id: Option<&'a str> },
+    Reset,
+    Restore(&'a RestoreRequest),
+}
+
+impl KeyedAct<'_> {
+    fn stored(&self) -> SecretStoreAct {
+        match self {
+            Self::IssueRecoveryCode { replacing_code_id } => SecretStoreAct::IssueRecoveryCode {
+                replacing_code_id: replacing_code_id.map(str::to_string),
+            },
+            Self::Reset => SecretStoreAct::Reset,
+            Self::Restore(request) => SecretStoreAct::Restore {
+                allow_older: request.allow_older,
+                replace_existing: request.replace_existing,
+            },
+        }
+    }
+
+    fn encoded(&self) -> SecretAct<'_> {
+        match self {
+            Self::IssueRecoveryCode { replacing_code_id } => SecretAct::IssueRecoveryCode {
+                replacing_code_id: *replacing_code_id,
+            },
+            Self::Reset => SecretAct::Reset,
+            Self::Restore(request) => SecretAct::Restore {
+                backup: &request.backup,
+                code: &request.code,
+                file_name: request.file_name.as_deref(),
+                allow_older: request.allow_older,
+                replace_existing: request.replace_existing,
+            },
+        }
+    }
+}
+
+/// One key tap for one store act: the operator credential's key scope, the
+/// assertion the native side presented, and the desktop operator's
+/// credential-proven appearance the key raises.
+pub struct KeyApproval<'a> {
+    pub scope: &'a SecurityKeyScope,
+    pub presented: &'a ActAssertion,
+    pub template: &'a AppearanceSnapshot,
+}
+
+/// Issue the challenge for `act`. Nothing is touched until it is answered.
+pub async fn prepare_with_key(
+    orch: &Orchestrator,
+    scope: &SecurityKeyScope,
+    act: KeyedAct<'_>,
+) -> Result<ActChallenge, String> {
+    key_acts::prepare(
+        &orch.db.local,
+        scope,
+        CeremonyId::mint(),
+        CeremonyContext::SecretStore(act.stored()),
+        &act.encoded(),
+    )
+    .await
+}
+
+/// Verify the key's assertion for `act` and durably claim the act, consuming
+/// the ceremony, before any file is touched. From here the ceremony is spent:
+/// a retry is refused and the effect never runs twice.
+async fn claim_with_key(
+    orch: &Orchestrator,
+    key: &KeyApproval<'_>,
+    act: &KeyedAct<'_>,
+) -> Result<(PrincipalRef, AppearanceSnapshot, CeremonyId), String> {
+    let db = &orch.db.local;
+    let expected = CeremonyContext::SecretStore(act.stored());
+    let verified = key_acts::verify(
+        db,
+        key.scope,
+        key.presented,
+        &expected,
+        &act.encoded(),
+        key.template,
+    )
+    .await?;
+    let id = verified.proof.ceremony_id.clone();
+    if let Err(error) = effect_claims::claim(db, key.scope, &verified.proof, &expected).await {
+        key_acts::abandon(db, key.scope, &id).await;
+        return Err(format!(
+            "The security-key approval could not be recorded, so nothing was done: {error}"
+        ));
+    }
+    Ok((verified.principal, verified.appearance, id))
+}
+
+/// Record how a claimed act's effect ended. A claim that cannot be settled
+/// stays `claimed`, which reads as outcome unknown, never as nothing done.
+async fn settle_claim(orch: &Orchestrator, claim: Option<&CeremonyId>, done: bool) {
+    let Some(id) = claim else { return };
+    let outcome = if done {
+        ClaimOutcome::Done
+    } else {
+        ClaimOutcome::Refused
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    if let Err(error) = effect_claims::settle(&orch.db.local, id, outcome, now).await {
+        log::warn!("a key-authorized secret store act's outcome was not recorded: {error}");
+    }
+}
+
+/// [`issue_recovery_code`], authorized by a security-key tap.
+pub async fn issue_recovery_code_with_key(
+    orch: &Orchestrator,
+    replacing: Option<String>,
+    key: KeyApproval<'_>,
+) -> Result<IssuedRecoveryCode, String> {
+    issue_recovery_code_with_key_on(orch, secret_store::sealed()?, replacing, key).await
+}
+
+/// [`issue_recovery_code_with_key`] on `store`.
+pub(crate) async fn issue_recovery_code_with_key_on(
+    orch: &Orchestrator,
+    store: Arc<SealedFileStore>,
+    replacing: Option<String>,
+    key: KeyApproval<'_>,
+) -> Result<IssuedRecoveryCode, String> {
+    let (principal, appearance, claim) = claim_with_key(
+        orch,
+        &key,
+        &KeyedAct::IssueRecoveryCode {
+            replacing_code_id: replacing.as_deref(),
+        },
+    )
+    .await?;
+    issue(
+        orch,
+        store,
+        replacing,
+        &principal,
+        &appearance,
+        Some(&claim),
+    )
+    .await
+}
+
+/// [`reset`], authorized by a security-key tap.
+pub async fn reset_with_key(orch: &Orchestrator, key: KeyApproval<'_>) -> Result<String, String> {
+    reset_with_key_on(orch, secret_store::sealed()?, key).await
+}
+
+/// [`reset_with_key`] on `store`.
+pub(crate) async fn reset_with_key_on(
+    orch: &Orchestrator,
+    store: Arc<SealedFileStore>,
+    key: KeyApproval<'_>,
+) -> Result<String, String> {
+    let (principal, appearance, claim) = claim_with_key(orch, &key, &KeyedAct::Reset).await?;
+    reset_claimed(orch, store, &principal, &appearance, Some(&claim)).await
+}
+
+/// [`restore`], authorized by a security-key tap over exactly these backup
+/// bytes, code and flags.
+pub async fn restore_with_key(
+    orch: &Orchestrator,
+    request: RestoreRequest,
+    key: KeyApproval<'_>,
+) -> Result<RestoreReport, RestoreRefused> {
+    let store = secret_store::sealed().map_err(unavailable)?;
+    restore_with_key_on(orch, store, request, key).await
+}
+
+/// [`restore_with_key`] on `store`.
+pub(crate) async fn restore_with_key_on(
+    orch: &Orchestrator,
+    store: Arc<SealedFileStore>,
+    request: RestoreRequest,
+    key: KeyApproval<'_>,
+) -> Result<RestoreReport, RestoreRefused> {
+    let (principal, appearance, claim) = claim_with_key(orch, &key, &KeyedAct::Restore(&request))
+        .await
+        .map_err(|message| RestoreRefused {
+            reason: "securityKey",
+            message,
+            needs: None,
+        })?;
+    restore_claimed(orch, store, request, &principal, &appearance, Some(&claim)).await
 }
 
 /// What agents may know of the store's escrow: whether each kind is set up

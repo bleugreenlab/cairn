@@ -1,10 +1,13 @@
 //! Which differences between the facts a card showed and the facts standing at
-//! the press matter, and how. One function rules for every consumer: whether a
+//! the press matter, and how. One ruling serves every consumer: whether a
 //! recomputation republishes, whether an acceptance binds to current facts or
-//! answers `changed`, the line that says what changed, and any signed material
-//! projection. Every typed facts record is destructured with no `..`, so a new
-//! field fails to compile until it has a ruling; a JSON document key nobody
-//! ruled on is [`FactField::UnknownField`], which is material.
+//! answers `changed`, the line that says what changed, and the signed material
+//! projection ([`project`]). One walk reaches every fact, and both [`compare`]
+//! and [`project`] are sinks of that walk, so the two can never disagree about
+//! which fact a field is. Every typed facts record is destructured with no
+//! `..`, so a new field fails to compile until it has a ruling; a JSON
+//! document key nobody ruled on is [`FactField::UnknownField`], which is
+//! material and which no projection will sign.
 //!
 //! The same table rules an acceptance a runner restart interrupted before any
 //! machine was sent its act (tenet 1512): the facts it bound are compared
@@ -21,11 +24,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
 
 use super::{
     ActorFacts, DrainAcceptance, ExecutorFloorWitness, FencedCommandAcceptance, FencedCommandAct,
     FencedCommandCommitFacts, FencedCommandExecutorFacts, FencedCommandFacts, RequestKind,
 };
+use crate::approvals::put_text;
+use crate::identity::{IdentityValidationError, SignedCoverage, SignedDigest};
 use crate::secret_slot::SecretSlotFacts;
 
 /// What a difference does to an acceptance.
@@ -44,6 +51,21 @@ pub enum Class {
     /// Neither printed nor authorised; accepted, bound to current facts, and
     /// never a reason to publish a facts version.
     Immaterial,
+}
+
+impl Class {
+    /// Whether the signed material projection covers facts of this class: what
+    /// the operator authorises, and what makes the act unacceptable. A label
+    /// (`Printed`) or an unprinted witness (`Immaterial`) is left out, so a
+    /// difference in those alone leaves the signed bytes identical. The printed
+    /// confinement (credential floor, interpreter, sandbox mode) is `Material`,
+    /// so it is signed by this rule, not by an exception.
+    pub const fn signed(self) -> bool {
+        match self {
+            Class::Frozen | Class::Unacceptable | Class::Material => true,
+            Class::Printed | Class::Immaterial => false,
+        }
+    }
 }
 
 /// One fact a card's facts carry, named by what it means to the operator.
@@ -265,11 +287,27 @@ pub struct Current<'a> {
     pub uncovered_commits: &'a [String],
 }
 
+/// What the one walk over a card's facts reports to. Every fact it reaches
+/// arrives once, named by its ruling and by its place in the facts (`key`), as
+/// shown and as standing now. [`compare`] keeps the differences; [`project`]
+/// walks one set of facts against itself and encodes what the ruling signs.
+trait Walk {
+    fn typed<T: PartialEq + Serialize>(
+        &mut self,
+        field: FactField,
+        key: &str,
+        shown: &T,
+        current: &T,
+    );
+    fn json(&mut self, field: FactField, key: &str, shown: Option<&Value>, current: Option<&Value>);
+    /// A fact the walk renders itself, in the words the change line uses.
+    fn text(&mut self, field: FactField, key: &str, shown: String, current: String);
+}
+
 struct Diff(Vec<FactChange>);
 
 impl Diff {
-    fn push(&mut self, field: FactField, from: impl Into<String>, to: impl Into<String>) {
-        let (from, to) = (from.into(), to.into());
+    fn push(&mut self, field: FactField, from: String, to: String) {
         if from != to
             && !self
                 .0
@@ -284,17 +322,23 @@ impl Diff {
             });
         }
     }
+}
 
-    fn eq<T: PartialEq + Serialize>(&mut self, field: FactField, from: &T, to: &T) {
+impl Walk for Diff {
+    fn typed<T: PartialEq + Serialize>(&mut self, field: FactField, _: &str, from: &T, to: &T) {
         if from != to {
             self.push(field, show(from), show(to));
         }
     }
 
-    fn json(&mut self, field: FactField, from: Option<&Value>, to: Option<&Value>) {
+    fn json(&mut self, field: FactField, _: &str, from: Option<&Value>, to: Option<&Value>) {
         if from != to {
             self.push(field, text(from), text(to));
         }
+    }
+
+    fn text(&mut self, field: FactField, _: &str, from: String, to: String) {
+        self.push(field, from, to);
     }
 }
 
@@ -315,37 +359,45 @@ fn text(value: Option<&Value>) -> String {
 /// Every difference between `shown` and `current`, classed.
 pub fn compare(kind: RequestKind, shown: &Shown<'_>, current: &Current<'_>) -> Vec<FactChange> {
     let mut diff = Diff(Vec::new());
-    match (shown.unavailable, current.unavailable) {
-        (None, None) => {}
-        (from, to) if from == to => {}
-        (from, to) => diff.push(
-            FactField::Availability,
-            from.map_or("available".into(), |why| format!("unavailable: {why}")),
-            to.map_or("available".into(), |why| format!("unavailable: {why}")),
-        ),
-    }
-    if shown.revision != current.revision {
-        diff.push(
-            FactField::Requesters,
-            shown.revision.to_string(),
-            current.revision.to_string(),
-        );
-    }
-    if !current.uncovered_commits.is_empty() {
-        diff.push(
-            FactField::RequiredCommits,
-            "contained in the candidate",
-            format!(
-                "the candidate lacks {}",
-                current.uncovered_commits.join(", ")
-            ),
-        );
-    }
-    actor_facts(&mut diff, kind, shown.facts, current.facts);
+    walk(&mut diff, kind, shown, current);
     diff.0
 }
 
-fn actor_facts(diff: &mut Diff, kind: RequestKind, shown: &ActorFacts, current: &ActorFacts) {
+fn walk<W: Walk>(w: &mut W, kind: RequestKind, shown: &Shown<'_>, current: &Current<'_>) {
+    let availability = |why: Option<&str>| {
+        why.map_or_else(|| "available".into(), |why| format!("unavailable: {why}"))
+    };
+    w.text(
+        FactField::Availability,
+        "availability",
+        availability(shown.unavailable),
+        availability(current.unavailable),
+    );
+    w.text(
+        FactField::Requesters,
+        "revision",
+        shown.revision.to_string(),
+        current.revision.to_string(),
+    );
+    let covered = "contained in the candidate".to_string();
+    let uncovered = if current.uncovered_commits.is_empty() {
+        covered.clone()
+    } else {
+        format!(
+            "the candidate lacks {}",
+            current.uncovered_commits.join(", ")
+        )
+    };
+    w.text(
+        FactField::RequiredCommits,
+        "uncovered_commits",
+        covered,
+        uncovered,
+    );
+    actor_facts(w, kind, shown.facts, current.facts);
+}
+
+fn actor_facts<W: Walk>(w: &mut W, kind: RequestKind, shown: &ActorFacts, current: &ActorFacts) {
     let ActorFacts {
         document,
         running_version,
@@ -356,45 +408,54 @@ fn actor_facts(diff: &mut Diff, kind: RequestKind, shown: &ActorFacts, current: 
         drain,
         fenced_command,
     } = shown;
-    diff.eq(
+    w.typed(
         FactField::RunningBuild,
+        "running_version",
         running_version,
         &current.running_version,
     );
-    diff.eq(
+    w.typed(
         FactField::CandidateCommit,
+        "main_commit",
         main_commit,
         &current.main_commit,
     );
-    diff.eq(
+    w.typed(
         FactField::CandidateCommit,
+        "candidate_commit",
         candidate_commit,
         &current.candidate_commit,
     );
-    diff.eq(FactField::SourceProject, base_commit, &current.base_commit);
-    diff.eq(
+    w.typed(
         FactField::SourceProject,
+        "base_commit",
+        base_commit,
+        &current.base_commit,
+    );
+    w.typed(
+        FactField::SourceProject,
+        "policy_project_id",
         policy_project_id,
         &current.policy_project_id,
     );
     match (drain, &current.drain) {
-        (Some(from), Some(to)) => drain_acceptance(diff, from, to),
-        (from, to) => diff.eq(FactField::DrainTarget, from, to),
+        (Some(from), Some(to)) => drain_acceptance(w, from, to),
+        (from, to) => w.typed(FactField::DrainTarget, "drain", from, to),
     }
     match (fenced_command, &current.fenced_command) {
-        (Some(from), Some(to)) => fenced_acceptance(diff, from, to),
-        (from, to) => diff.eq(FactField::FrozenAct, from, to),
+        (Some(from), Some(to)) => fenced_acceptance(w, from, to),
+        (from, to) => w.typed(FactField::FrozenAct, "fenced_command", from, to),
     }
     match kind {
-        RequestKind::FencedCommand => fenced_document(diff, document, &current.document),
-        RequestKind::LiftDrain => drain_document(diff, document, &current.document),
-        RequestKind::Rebuild => rebuild_document(diff, document, &current.document),
-        RequestKind::SecretSlot => slot_document(diff, document, &current.document),
+        RequestKind::FencedCommand => fenced_document(w, document, &current.document),
+        RequestKind::LiftDrain => drain_document(w, document, &current.document),
+        RequestKind::Rebuild => rebuild_document(w, document, &current.document),
+        RequestKind::SecretSlot => slot_document(w, document, &current.document),
     }
 }
 
-fn fenced_acceptance(
-    diff: &mut Diff,
+fn fenced_acceptance<W: Walk>(
+    w: &mut W,
     shown: &FencedCommandAcceptance,
     current: &FencedCommandAcceptance,
 ) {
@@ -403,7 +464,7 @@ fn fenced_acceptance(
         witness,
         scratch_head,
     } = shown;
-    frozen_act(diff, act, &current.act);
+    frozen_act(w, act, &current.act);
     let ExecutorFloorWitness {
         connection_generation,
         executor_build_id,
@@ -412,35 +473,45 @@ fn fenced_acceptance(
         floor_measured_at_unix_ms,
     } = witness;
     let now = &current.witness;
-    diff.eq(
+    w.typed(
         FactField::ConnectionGeneration,
+        "fenced_command.witness.connection_generation",
         connection_generation,
         &now.connection_generation,
     );
-    diff.eq(
+    w.typed(
         FactField::ExecutorBuild,
+        "fenced_command.witness.executor_build_id",
         executor_build_id,
         &now.executor_build_id,
     );
-    diff.eq(
+    w.typed(
         FactField::BootGeneration,
+        "fenced_command.witness.boot_generation",
         boot_generation,
         &now.boot_generation,
     );
-    diff.eq(
+    w.typed(
         FactField::FloorFingerprint,
+        "fenced_command.witness.floor_fingerprint",
         floor_fingerprint,
         &now.floor_fingerprint,
     );
-    diff.eq(
+    w.typed(
         FactField::FloorMeasuredAt,
+        "fenced_command.witness.floor_measured_at_unix_ms",
         floor_measured_at_unix_ms,
         &now.floor_measured_at_unix_ms,
     );
-    diff.eq(FactField::ScratchHead, scratch_head, &current.scratch_head);
+    w.typed(
+        FactField::ScratchHead,
+        "fenced_command.scratch_head",
+        scratch_head,
+        &current.scratch_head,
+    );
 }
 
-fn frozen_act(diff: &mut Diff, shown: &FencedCommandAct, current: &FencedCommandAct) {
+fn frozen_act<W: Walk>(w: &mut W, shown: &FencedCommandAct, current: &FencedCommandAct) {
     let FencedCommandAct {
         executor_id,
         device_id,
@@ -455,27 +526,75 @@ fn frozen_act(diff: &mut Diff, shown: &FencedCommandAct, current: &FencedCommand
         sandbox,
     } = shown;
     let field = FactField::FrozenAct;
-    diff.eq(field, executor_id, &current.executor_id);
-    diff.eq(field, device_id, &current.device_id);
-    diff.eq(field, project_id, &current.project_id);
-    diff.eq(field, branch, &current.branch);
-    diff.eq(field, commit, &current.commit);
-    diff.eq(field, cwd, &current.cwd);
-    diff.eq(field, command, &current.command);
-    diff.eq(field, timeout_ms, &current.timeout_ms);
-    diff.eq(field, node, &current.node);
-    diff.eq(field, declaration, &current.declaration);
-    diff.eq(field, sandbox, &current.sandbox);
+    let key = |name: &str| format!("fenced_command.act.{name}");
+    w.typed(
+        field,
+        &key("executor_id"),
+        executor_id,
+        &current.executor_id,
+    );
+    w.typed(field, &key("device_id"), device_id, &current.device_id);
+    w.typed(field, &key("project_id"), project_id, &current.project_id);
+    w.typed(field, &key("branch"), branch, &current.branch);
+    w.typed(field, &key("commit"), commit, &current.commit);
+    w.typed(field, &key("cwd"), cwd, &current.cwd);
+    w.typed(field, &key("command"), command, &current.command);
+    w.typed(field, &key("timeout_ms"), timeout_ms, &current.timeout_ms);
+    w.typed(field, &key("node"), node, &current.node);
+    w.typed(
+        field,
+        &key("declaration"),
+        declaration,
+        &current.declaration,
+    );
+    w.typed(field, &key("sandbox"), sandbox, &current.sandbox);
 }
 
-fn fenced_document(diff: &mut Diff, shown: &Value, current: &Value) {
+/// The document keys [`FencedCommandFacts`] reads, by level. Serde drops any
+/// other key silently, so [`unruled_keys`] names it instead.
+const FENCED_DOCUMENT_KEYS: [&str; 10] = [
+    "executor",
+    "commit",
+    "cwd",
+    "command",
+    "interpreter",
+    "sandbox",
+    "timeoutMs",
+    "node",
+    "consequence",
+    "declaration",
+];
+const FENCED_EXECUTOR_KEYS: [&str; 5] = ["name", "os", "executorId", "deviceId", "credentialFloor"];
+const FENCED_COMMIT_KEYS: [&str; 3] = ["id", "branch", "diffUri"];
+
+fn fenced_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     let (Ok(shown_card), Ok(current_card)) = (
         FencedCommandFacts::deserialize(shown),
         FencedCommandFacts::deserialize(current),
     ) else {
-        diff.json(FactField::UnknownField, Some(shown), Some(current));
+        w.json(
+            FactField::UnknownField,
+            "document",
+            Some(shown),
+            Some(current),
+        );
         return;
     };
+    unruled_keys(w, "document", shown, current, &FENCED_DOCUMENT_KEYS);
+    unruled_keys(
+        w,
+        "document.executor",
+        &shown["executor"],
+        &current["executor"],
+        &FENCED_EXECUTOR_KEYS,
+    );
+    unruled_keys(
+        w,
+        "document.commit",
+        &shown["commit"],
+        &current["commit"],
+        &FENCED_COMMIT_KEYS,
+    );
     let FencedCommandFacts {
         executor,
         commit,
@@ -496,16 +615,33 @@ fn fenced_document(diff: &mut Diff, shown: &Value, current: &Value) {
         device_id,
         credential_floor,
     } = executor;
-    diff.eq(FactField::ExecutorName, name, &now.executor.name);
-    diff.eq(FactField::ExecutorOs, os, &now.executor.os);
-    diff.eq(FactField::FrozenAct, executor_id, &now.executor.executor_id);
-    diff.eq(
+    w.typed(
+        FactField::ExecutorName,
+        "document.executor.name",
+        name,
+        &now.executor.name,
+    );
+    w.typed(
+        FactField::ExecutorOs,
+        "document.executor.os",
+        os,
+        &now.executor.os,
+    );
+    w.typed(
+        FactField::FrozenAct,
+        "document.executor.executorId",
+        executor_id,
+        &now.executor.executor_id,
+    );
+    w.typed(
         FactField::ExecutorDevice,
+        "document.executor.deviceId",
         device_id,
         &now.executor.device_id,
     );
-    diff.eq(
+    w.typed(
         FactField::CredentialFloor,
+        "document.executor.credentialFloor",
         credential_floor,
         &now.executor.credential_floor,
     );
@@ -514,20 +650,65 @@ fn fenced_document(diff: &mut Diff, shown: &Value, current: &Value) {
         branch,
         diff_uri,
     } = commit;
-    diff.eq(FactField::FrozenAct, id, &now.commit.id);
-    diff.eq(FactField::FrozenAct, branch, &now.commit.branch);
-    diff.eq(FactField::FrozenAct, diff_uri, &now.commit.diff_uri);
-    diff.eq(FactField::FrozenAct, cwd, &now.cwd);
-    diff.eq(FactField::FrozenAct, command, &now.command);
-    diff.eq(FactField::Interpreter, interpreter, &now.interpreter);
-    diff.eq(FactField::SandboxMode, sandbox, &now.sandbox);
-    diff.eq(FactField::FrozenAct, timeout_ms, &now.timeout_ms);
-    diff.eq(FactField::FrozenAct, node, &now.node);
-    diff.eq(FactField::Consequence, consequence, &now.consequence);
-    diff.eq(FactField::FrozenAct, declaration, &now.declaration);
+    w.typed(
+        FactField::FrozenAct,
+        "document.commit.id",
+        id,
+        &now.commit.id,
+    );
+    w.typed(
+        FactField::FrozenAct,
+        "document.commit.branch",
+        branch,
+        &now.commit.branch,
+    );
+    w.typed(
+        FactField::FrozenAct,
+        "document.commit.diffUri",
+        diff_uri,
+        &now.commit.diff_uri,
+    );
+    w.typed(FactField::FrozenAct, "document.cwd", cwd, &now.cwd);
+    w.typed(
+        FactField::FrozenAct,
+        "document.command",
+        command,
+        &now.command,
+    );
+    w.typed(
+        FactField::Interpreter,
+        "document.interpreter",
+        interpreter,
+        &now.interpreter,
+    );
+    w.typed(
+        FactField::SandboxMode,
+        "document.sandbox",
+        sandbox,
+        &now.sandbox,
+    );
+    w.typed(
+        FactField::FrozenAct,
+        "document.timeoutMs",
+        timeout_ms,
+        &now.timeout_ms,
+    );
+    w.typed(FactField::FrozenAct, "document.node", node, &now.node);
+    w.typed(
+        FactField::Consequence,
+        "document.consequence",
+        consequence,
+        &now.consequence,
+    );
+    w.typed(
+        FactField::FrozenAct,
+        "document.declaration",
+        declaration,
+        &now.declaration,
+    );
 }
 
-fn drain_acceptance(diff: &mut Diff, shown: &DrainAcceptance, current: &DrainAcceptance) {
+fn drain_acceptance<W: Walk>(w: &mut W, shown: &DrainAcceptance, current: &DrainAcceptance) {
     let DrainAcceptance {
         executor_id,
         drain_key,
@@ -535,12 +716,28 @@ fn drain_acceptance(diff: &mut Diff, shown: &DrainAcceptance, current: &DrainAcc
         generation,
         machine_revision,
     } = shown;
-    diff.eq(FactField::DrainTarget, executor_id, &current.executor_id);
-    diff.eq(FactField::DrainTarget, drain_key, &current.drain_key);
-    diff.eq(FactField::DrainTarget, owner, &current.owner);
-    diff.eq(FactField::DrainGeneration, generation, &current.generation);
-    diff.eq(
+    w.typed(
+        FactField::DrainTarget,
+        "drain.executor_id",
+        executor_id,
+        &current.executor_id,
+    );
+    w.typed(
+        FactField::DrainTarget,
+        "drain.drain_key",
+        drain_key,
+        &current.drain_key,
+    );
+    w.typed(FactField::DrainTarget, "drain.owner", owner, &current.owner);
+    w.typed(
+        FactField::DrainGeneration,
+        "drain.generation",
+        generation,
+        &current.generation,
+    );
+    w.typed(
         FactField::DrainMachineRevision,
+        "drain.machine_revision",
         machine_revision,
         &current.machine_revision,
     );
@@ -561,7 +758,25 @@ fn keys<'a>(
     shown.keys().chain(current.keys()).copied().collect()
 }
 
-fn drain_document(diff: &mut Diff, shown: &Value, current: &Value) {
+/// Reports, as [`FactField::UnknownField`], every key of either object that
+/// the typed record read beside it does not name. Serde drops such a key
+/// silently, so without this a fact nobody ruled on would neither re-ask nor
+/// stop a projection.
+fn unruled_keys<W: Walk>(w: &mut W, at: &str, shown: &Value, current: &Value, ruled: &[&str]) {
+    let (from, to) = (object(shown), object(current));
+    for key in keys(&from, &to) {
+        if !ruled.contains(&key) {
+            w.json(
+                FactField::UnknownField,
+                &format!("{at}.{key}"),
+                from.get(key).copied(),
+                to.get(key).copied(),
+            );
+        }
+    }
+}
+
+fn drain_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     let (from, to) = (object(shown), object(current));
     for key in keys(&from, &to) {
         let (a, b) = (from.get(key).copied(), to.get(key).copied());
@@ -577,17 +792,27 @@ fn drain_document(diff: &mut Diff, shown: &Value, current: &Value) {
                         "id" | "drainKey" => FactField::DrainTarget,
                         _ => FactField::UnknownField,
                     };
-                    diff.json(field, ea.get(inner).copied(), eb.get(inner).copied());
+                    w.json(
+                        field,
+                        &format!("document.executor.{inner}"),
+                        ea.get(inner).copied(),
+                        eb.get(inner).copied(),
+                    );
                 }
             }
-            "machineRevision" => diff.json(FactField::DrainMachineRevision, a, b),
-            "owners" => drain_owners(diff, a, b),
-            _ => diff.json(FactField::UnknownField, a, b),
+            "machineRevision" => w.json(
+                FactField::DrainMachineRevision,
+                "document.machineRevision",
+                a,
+                b,
+            ),
+            "owners" => drain_owners(w, a, b),
+            _ => w.json(FactField::UnknownField, &format!("document.{key}"), a, b),
         }
     }
 }
 
-fn drain_owners(diff: &mut Diff, shown: Option<&Value>, current: Option<&Value>) {
+fn drain_owners<W: Walk>(w: &mut W, shown: Option<&Value>, current: Option<&Value>) {
     let by_owner = |value: Option<&Value>| -> BTreeMap<String, Value> {
         value
             .and_then(Value::as_array)
@@ -597,23 +822,24 @@ fn drain_owners(diff: &mut Diff, shown: Option<&Value>, current: Option<&Value>)
             .collect()
     };
     let (from, to) = (by_owner(shown), by_owner(current));
-    let others = |map: &BTreeMap<String, Value>| -> Vec<String> {
-        map.keys()
+    let others = |map: &BTreeMap<String, Value>| -> String {
+        let owners: Vec<&str> = map
+            .keys()
             .filter(|owner| *owner != "operator")
-            .cloned()
-            .collect()
+            .map(String::as_str)
+            .collect();
+        if owners.is_empty() {
+            "none".to_string()
+        } else {
+            owners.join(", ")
+        }
     };
-    let (others_from, others_to) = (others(&from), others(&to));
-    if others_from != others_to {
-        let list = |owners: &[String]| {
-            if owners.is_empty() {
-                "none".to_string()
-            } else {
-                owners.join(", ")
-            }
-        };
-        diff.push(FactField::DrainOwners, list(&others_from), list(&others_to));
-    }
+    w.text(
+        FactField::DrainOwners,
+        "document.owners",
+        others(&from),
+        others(&to),
+    );
     for (owner, record) in &from {
         let Some(now) = to.get(owner) else { continue };
         let (ra, rb) = (object(record), object(now));
@@ -627,12 +853,17 @@ fn drain_owners(diff: &mut Diff, shown: Option<&Value>, current: Option<&Value>)
                 "reason" | "provenance" => FactField::DrainOwnerDetail,
                 _ => FactField::UnknownField,
             };
-            diff.json(field, ra.get(key).copied(), rb.get(key).copied());
+            w.json(
+                field,
+                &format!("document.owners.{owner}.{key}"),
+                ra.get(key).copied(),
+                rb.get(key).copied(),
+            );
         }
     }
 }
 
-fn rebuild_document(diff: &mut Diff, shown: &Value, current: &Value) {
+fn rebuild_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     let (from, to) = (object(shown), object(current));
     for key in keys(&from, &to) {
         let (a, b) = (from.get(key).copied(), to.get(key).copied());
@@ -646,16 +877,16 @@ fn rebuild_document(diff: &mut Diff, shown: &Value, current: &Value) {
             "expectedDuration" => FactField::ExpectedDuration,
             "signingIdentity" => FactField::SigningIdentity,
             "checks" => {
-                checks(diff, a, b);
+                checks(w, a, b);
                 continue;
             }
             "compile" => {
-                compile(diff, a, b);
+                compile(w, a, b);
                 continue;
             }
             _ => FactField::UnknownField,
         };
-        diff.json(field, a, b);
+        w.json(field, &format!("document.{key}"), a, b);
     }
 }
 
@@ -687,7 +918,7 @@ fn check_name((check, platform): &CheckKey) -> String {
     }
 }
 
-fn checks(diff: &mut Diff, shown: Option<&Value>, current: Option<&Value>) {
+fn checks<W: Walk>(w: &mut W, shown: Option<&Value>, current: Option<&Value>) {
     let (from, to) = (check_rows(shown), check_rows(current));
     let names: BTreeSet<&CheckKey> = from.keys().chain(to.keys()).collect();
     for name in names {
@@ -695,21 +926,22 @@ fn checks(diff: &mut Diff, shown: Option<&Value>, current: Option<&Value>) {
         let verdict =
             |row: Option<&Value>| row.map_or("absent".to_string(), |r| text(r.get("verdict")));
         let (va, vb) = (verdict(a), verdict(b));
-        if va != vb {
-            // Only a verdict that is now `passed` is better and printed;
-            // every other difference (failed, pending, or a check appearing
-            // failing or vanishing) is worse and re-asks.
-            let field = if vb == "passed" {
-                FactField::CheckBetter
-            } else {
-                FactField::CheckWorse
-            };
-            diff.push(
-                field,
-                format!("{} {va}", check_name(name)),
-                format!("{} {vb}", check_name(name)),
-            );
-        }
+        // Only a verdict that is now `passed` is better and printed; every
+        // other verdict (failed, pending, or a check appearing failing or
+        // vanishing) is worse and re-asks. So a projection signs exactly the
+        // checks that are not passing.
+        let field = if vb == "passed" {
+            FactField::CheckBetter
+        } else {
+            FactField::CheckWorse
+        };
+        let label = check_name(name);
+        w.text(
+            field,
+            &format!("document.checks.{label}.verdict"),
+            format!("{label} {va}"),
+            format!("{label} {vb}"),
+        );
         let (ra, rb) = (
             a.map(object).unwrap_or_default(),
             b.map(object).unwrap_or_default(),
@@ -724,13 +956,18 @@ fn checks(diff: &mut Diff, shown: Option<&Value>, current: Option<&Value>) {
                 } else {
                     FactField::UnknownField
                 };
-                diff.json(field, ra.get(key).copied(), rb.get(key).copied());
+                w.json(
+                    field,
+                    &format!("document.checks.{label}.{key}"),
+                    ra.get(key).copied(),
+                    rb.get(key).copied(),
+                );
             }
         }
     }
 }
 
-fn compile(diff: &mut Diff, shown: Option<&Value>, current: Option<&Value>) {
+fn compile<W: Walk>(w: &mut W, shown: Option<&Value>, current: Option<&Value>) {
     let verdicts = |value: Option<&Value>| -> Value {
         match value {
             Some(Value::Array(rows)) => Value::Array(
@@ -742,21 +979,42 @@ fn compile(diff: &mut Diff, shown: Option<&Value>, current: Option<&Value>) {
         }
     };
     let (va, vb) = (verdicts(shown), verdicts(current));
-    if va != vb {
-        diff.json(FactField::CompileStatus, Some(&va), Some(&vb));
-    } else if shown != current {
-        diff.json(FactField::CheckRun, shown, current);
+    w.json(
+        FactField::CompileStatus,
+        "document.compile.verdicts",
+        Some(&va),
+        Some(&vb),
+    );
+    // With the verdicts unchanged, anything else that moved is a re-run.
+    if va == vb {
+        w.json(FactField::CheckRun, "document.compile", shown, current);
     }
 }
 
-fn slot_document(diff: &mut Diff, shown: &Value, current: &Value) {
+/// The document keys [`SecretSlotFacts`] reads.
+const SLOT_DOCUMENT_KEYS: [&str; 6] = [
+    "spec",
+    "suggestedImport",
+    "replace",
+    "current",
+    "nextGeneration",
+    "mcp",
+];
+
+fn slot_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     let (Ok(from), Ok(to)) = (
         SecretSlotFacts::deserialize(shown),
         SecretSlotFacts::deserialize(current),
     ) else {
-        diff.json(FactField::UnknownField, Some(shown), Some(current));
+        w.json(
+            FactField::UnknownField,
+            "document",
+            Some(shown),
+            Some(current),
+        );
         return;
     };
+    unruled_keys(w, "document", shown, current, &SLOT_DOCUMENT_KEYS);
     let SecretSlotFacts {
         spec,
         suggested_import,
@@ -765,36 +1023,50 @@ fn slot_document(diff: &mut Diff, shown: &Value, current: &Value) {
         next_generation,
         mcp,
     } = &from;
-    diff.eq(FactField::SlotSpec, spec, &to.spec);
-    diff.eq(
+    w.typed(FactField::SlotSpec, "document.spec", spec, &to.spec);
+    w.typed(
         FactField::SlotSuggestedImport,
+        "document.suggestedImport",
         suggested_import,
         &to.suggested_import,
     );
-    if replace != &to.replace {
-        let state = |replace: bool| {
-            if replace {
-                "a value is stored"
-            } else {
-                "no value is stored"
-            }
-        };
-        diff.push(FactField::SlotPresence, state(*replace), state(to.replace));
-    } else {
-        diff.eq(FactField::SlotPresence, presence, &to.current);
+    let state = |replace: bool| {
+        if replace {
+            "a value is stored"
+        } else {
+            "no value is stored"
+        }
+        .to_string()
+    };
+    w.text(
+        FactField::SlotPresence,
+        "document.replace",
+        state(*replace),
+        state(to.replace),
+    );
+    // A value appearing or vanishing is said once, above.
+    if replace == &to.replace {
+        w.typed(
+            FactField::SlotPresence,
+            "document.current",
+            presence,
+            &to.current,
+        );
     }
-    diff.eq(
+    w.typed(
         FactField::SlotNextGeneration,
+        "document.nextGeneration",
         next_generation,
         &to.next_generation,
     );
     match (mcp, &to.mcp) {
-        (Some(a), Some(b)) if a != b => diff.push(
+        (Some(a), Some(b)) if a != b => w.text(
             FactField::SlotMcp,
+            "document.mcp",
             format!("{} {}", a.server, a.fingerprint),
             format!("{} {}", b.server, b.fingerprint),
         ),
-        (a, b) => diff.eq(FactField::SlotMcp, a, b),
+        (a, b) => w.typed(FactField::SlotMcp, "document.mcp", a, b),
     }
 }
 
@@ -838,20 +1110,30 @@ pub fn carries_after_acceptance(kind: RequestKind, changes: &[FactChange]) -> Re
 }
 
 /// Whether the ceremony behind an interrupted acceptance lets the runner bind
-/// it to other facts than the ones it covered. A method that signs the act
-/// covered exactly the facts shown, and a restart always moves some of them
-/// (the executor's boot, at least), so it is asked again. The one gate every
-/// carry passes through.
+/// it to other facts than the ones it covered. The one gate every carry
+/// passes through, read from what the signature covers
+/// ([`VerificationRecord::signed_act`](crate::identity::VerificationRecord::signed_act))
+/// so a phone approval and a security-key tap answer alike.
+///
+/// A signature covered exactly the facts shown, and a restart always moves
+/// some of them (the executor's boot, at least), so a signed acceptance whose
+/// facts moved at all is asked again, whatever its coverage: a carry is the
+/// runner asserting on the operator's behalf, so it never rebinds a signature
+/// the way the press may when the material projection still matches. A
+/// signing method that recorded no coverage shows nothing about what it
+/// signed and is asked again the same way.
 pub fn method_permits_carry(
     appearance: &crate::identity::AppearanceSnapshot,
     changes: &[FactChange],
 ) -> Result<(), String> {
-    if appearance.evidence().verification.method().signs_act() && !changes.is_empty() {
-        return Err(
+    use crate::identity::SignedAct;
+    match appearance.evidence().verification.signed_act() {
+        SignedAct::Unsigned => Ok(()),
+        SignedAct::Covers(_) | SignedAct::Unrecorded if changes.is_empty() => Ok(()),
+        SignedAct::Covers(_) | SignedAct::Unrecorded => Err(
             "the acceptance was signed over this machine's measurement, and the runner restarted since; accept again".into(),
-        );
+        ),
     }
-    Ok(())
 }
 
 /// The one line that says what changed, for the card and the logs.
@@ -890,9 +1172,274 @@ pub fn summary(changes: &[FactChange]) -> String {
     lines.join("; ")
 }
 
+/// The material projection version this runner computes. A verification record
+/// stores the version its signature covered beside its proof algorithm, and a
+/// version other than this one is refused, never carried. It changes together
+/// with [`MATERIAL_PROJECTION_DOMAIN_V1`] and only when the bytes change.
+pub const MATERIAL_PROJECTION_VERSION: u32 = 1;
+
+/// Opens every projection, in the NUL-terminated form of the phone approval
+/// domains (`approvals`), so these bytes can never be read as another signed
+/// act.
+const MATERIAL_PROJECTION_DOMAIN_V1: &[u8] = b"cairn.request.material_projection.v1\0";
+
+const MAX_CHALLENGE_ID_LEN: usize = 256;
+
+/// Why a projection could not be computed or carried. Each one refuses.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ProjectionError {
+    /// A fact no ruling names: it cannot be signed, and leaving it out would
+    /// sign less than the card shows.
+    #[error("the card carries a fact no ruling names ({key}), so it cannot be signed")]
+    UnruledFact { key: String },
+    #[error("the projection's challenge id must be nonblank printable text of at most {MAX_CHALLENGE_ID_LEN} bytes")]
+    InvalidChallengeId,
+    #[error("a fact is too long to encode")]
+    LengthOverflow,
+    #[error("a fact could not be encoded: {0}")]
+    Unencodable(String),
+    #[error("the signature covers material projection version {version}, which this runner does not compute")]
+    UnsupportedVersion { version: u32 },
+    /// The signature covers another act encoding (a secret act), which never
+    /// carries an operator request, whatever its version.
+    #[error("the signature covers a secret act, not an operator request's material projection")]
+    NotAMaterialProjection,
+}
+
+/// The canonical bytes a signed acceptance covers: the act's material facts
+/// under one kind and version domain, and the single-use challenge that makes
+/// them one ceremony's. The phone and the security key sign these bytes (or
+/// their [`Self::digest`]); nothing else encodes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterialProjection {
+    kind: RequestKind,
+    challenge_id: String,
+    bytes: Vec<u8>,
+}
+
+impl MaterialProjection {
+    pub fn version(&self) -> u32 {
+        MATERIAL_PROJECTION_VERSION
+    }
+    pub fn kind(&self) -> RequestKind {
+        self.kind
+    }
+    pub fn challenge_id(&self) -> &str {
+        &self.challenge_id
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    /// SHA-256 of [`Self::bytes`]: what a security key's client-data hash or
+    /// the phone's digest-form signature covers.
+    pub fn digest(&self) -> [u8; 32] {
+        Sha256::digest(&self.bytes).into()
+    }
+    /// What a signature over these bytes covers, for its verification record.
+    pub fn signed(&self) -> Result<SignedDigest, IdentityValidationError> {
+        SignedDigest::new(
+            SignedCoverage::MaterialProjection {
+                version: MATERIAL_PROJECTION_VERSION,
+            },
+            self.digest(),
+        )
+    }
+}
+
+/// The signed material projection of `current` for one challenge.
+///
+/// It is the same walk [`compare`] diffs, so it covers exactly the facts whose
+/// class [`Class::signed`]: the frozen act (device and sandbox included), the
+/// device behind the executor, the floor verdict and the rest of the printed
+/// confinement, the availability sentence, and the commits the candidate lacks.
+/// Labels (`Printed`) and witnesses (`Immaterial`) are left out, so facts that
+/// differ only there project to identical bytes. Any fact no ruling names
+/// refuses the whole projection.
+///
+/// Layout, every length a big-endian `u32` as in `approvals::put_text`: the
+/// domain `cairn.request.material_projection.v1\0`, the kind, the challenge id,
+/// the entry count, then each entry in walk order as its field's wire name, its
+/// key in the facts, and its value. A value is a tag byte and its body: `0`
+/// null, `1` false, `2` true, `3` a number's decimal text, `4` a string, `5` an
+/// array (count, then items), `6` an object (count, then key and value pairs in
+/// byte order of key). No JSON is parsed or emitted, so no serializer's
+/// whitespace or key order reaches the signed bytes.
+pub fn project(
+    kind: RequestKind,
+    current: &Current<'_>,
+    challenge_id: &str,
+) -> Result<MaterialProjection, ProjectionError> {
+    if challenge_id.trim().is_empty()
+        || challenge_id.len() > MAX_CHALLENGE_ID_LEN
+        || challenge_id.chars().any(char::is_control)
+    {
+        return Err(ProjectionError::InvalidChallengeId);
+    }
+    let mut projector = Projector::default();
+    let shown = Shown {
+        facts: current.facts,
+        unavailable: current.unavailable,
+        revision: current.revision,
+    };
+    walk(&mut projector, kind, &shown, current);
+    if let Some(error) = projector.refused {
+        return Err(error);
+    }
+    let mut bytes = Vec::with_capacity(projector.entries.len() + 128);
+    bytes.extend_from_slice(MATERIAL_PROJECTION_DOMAIN_V1);
+    put(&mut bytes, kind.as_str())?;
+    put(&mut bytes, challenge_id)?;
+    bytes.extend_from_slice(&projector.count.to_be_bytes());
+    bytes.extend_from_slice(&projector.entries);
+    Ok(MaterialProjection {
+        kind,
+        challenge_id: challenge_id.to_string(),
+        bytes,
+    })
+}
+
+/// Whether a signature over `signed` still covers the facts standing `now`:
+/// it covers a material projection of this runner's version, and `now`
+/// projects under the same challenge to the digest it signed. A signature over
+/// a secret act never carries, by its coverage and not by its version. A label-only difference carries; a
+/// floor, confinement or act difference does not. This is only the
+/// signature's half of a carry: the server's own checks (the scratch head, the
+/// claim-time executor witness) still have to pass, and the acceptance still
+/// binds the facts it settles on itself, never under the key's name.
+pub fn projection_carries(
+    signed: &SignedDigest,
+    kind: RequestKind,
+    now: &Current<'_>,
+    challenge_id: &str,
+) -> Result<bool, ProjectionError> {
+    match *signed.coverage() {
+        SignedCoverage::MaterialProjection {
+            version: MATERIAL_PROJECTION_VERSION,
+        } => {}
+        SignedCoverage::MaterialProjection { version } => {
+            return Err(ProjectionError::UnsupportedVersion { version })
+        }
+        SignedCoverage::SecretAct { .. } => return Err(ProjectionError::NotAMaterialProjection),
+    }
+    Ok(hex::encode(project(kind, now, challenge_id)?.digest()) == signed.digest_sha256())
+}
+
+fn put(out: &mut Vec<u8>, value: &str) -> Result<(), ProjectionError> {
+    put_text(out, value).map_err(|_| ProjectionError::LengthOverflow)
+}
+
+fn put_count(out: &mut Vec<u8>, count: usize) -> Result<(), ProjectionError> {
+    let count = u32::try_from(count).map_err(|_| ProjectionError::LengthOverflow)?;
+    out.extend_from_slice(&count.to_be_bytes());
+    Ok(())
+}
+
+fn put_value(out: &mut Vec<u8>, value: &Value) -> Result<(), ProjectionError> {
+    match value {
+        Value::Null => out.push(0),
+        Value::Bool(false) => out.push(1),
+        Value::Bool(true) => out.push(2),
+        Value::Number(number) => {
+            out.push(3);
+            put(out, &number.to_string())?;
+        }
+        Value::String(text) => {
+            out.push(4);
+            put(out, text)?;
+        }
+        Value::Array(items) => {
+            out.push(5);
+            put_count(out, items.len())?;
+            for item in items {
+                put_value(out, item)?;
+            }
+        }
+        Value::Object(map) => {
+            out.push(6);
+            put_count(out, map.len())?;
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
+            for (key, value) in entries {
+                put(out, key)?;
+                put_value(out, value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The projection's sink: encodes the current side of every signed fact, and
+/// refuses on the first fact no ruling names.
+#[derive(Default)]
+struct Projector {
+    entries: Vec<u8>,
+    count: u32,
+    refused: Option<ProjectionError>,
+}
+
+impl Projector {
+    fn entry(
+        &mut self,
+        field: FactField,
+        key: &str,
+        value: impl FnOnce() -> Result<Value, String>,
+    ) {
+        if self.refused.is_some() {
+            return;
+        }
+        if field == FactField::UnknownField {
+            self.refused = Some(ProjectionError::UnruledFact { key: key.into() });
+            return;
+        }
+        if !field.class().signed() {
+            return;
+        }
+        let encoded = value()
+            .map_err(ProjectionError::Unencodable)
+            .and_then(|value| {
+                let mut entry = Vec::new();
+                put(&mut entry, &show(&field))?;
+                put(&mut entry, key)?;
+                put_value(&mut entry, &value)?;
+                Ok(entry)
+            })
+            .and_then(|entry| {
+                let count = self
+                    .count
+                    .checked_add(1)
+                    .ok_or(ProjectionError::LengthOverflow)?;
+                Ok((entry, count))
+            });
+        match encoded {
+            Ok((entry, count)) => {
+                self.entries.extend_from_slice(&entry);
+                self.count = count;
+            }
+            Err(error) => self.refused = Some(error),
+        }
+    }
+}
+
+impl Walk for Projector {
+    fn typed<T: PartialEq + Serialize>(&mut self, field: FactField, key: &str, _: &T, now: &T) {
+        self.entry(field, key, || {
+            serde_json::to_value(now).map_err(|error| error.to_string())
+        });
+    }
+
+    fn json(&mut self, field: FactField, key: &str, _: Option<&Value>, now: Option<&Value>) {
+        self.entry(field, key, || Ok(now.cloned().unwrap_or(Value::Null)));
+    }
+
+    fn text(&mut self, field: FactField, key: &str, _: String, now: String) {
+        self.entry(field, key, || Ok(Value::String(now)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::SecretActPurpose;
     use serde_json::json;
 
     fn ordinal(field: FactField) -> usize {
@@ -1266,5 +1813,319 @@ mod tests {
         let mut current = shown.clone();
         current.document["somethingNew"] = json!(true);
         assert!(needs_reask(&run(RequestKind::Rebuild, &shown, &current)));
+        // A typed document's reader would drop the key silently; it is named.
+        let shown = fenced(1, "refused", "mbp", None);
+        let mut current = shown.clone();
+        current.document["executor"]["somethingNew"] = json!(true);
+        assert!(needs_reask(&run(
+            RequestKind::FencedCommand,
+            &shown,
+            &current
+        )));
+    }
+
+    const CHALLENGE: &str = "chl_7d1f0c2e9b8a46f3a5c4e2d1b0f9e8d7";
+
+    fn standing(facts: &ActorFacts) -> Current<'_> {
+        Current {
+            facts,
+            unavailable: None,
+            revision: 1,
+            uncovered_commits: &[],
+        }
+    }
+
+    fn projected(facts: &ActorFacts) -> MaterialProjection {
+        project(RequestKind::FencedCommand, &standing(facts), CHALLENGE).unwrap()
+    }
+
+    #[test]
+    fn labels_witnesses_and_requesters_leave_the_projection_identical() {
+        let shown = projected(&fenced(1, "refused", "mbp", Some("h1")));
+        // A rename, a re-measurement with the same verdict, a reconnect and a
+        // scratch write: printed or unprinted, never signed.
+        let moved = fenced(2, "refused", "studio", Some("h2"));
+        assert_eq!(projected(&moved), shown);
+        let joined = Current {
+            revision: 9,
+            ..standing(&moved)
+        };
+        assert_eq!(
+            project(RequestKind::FencedCommand, &joined, CHALLENGE)
+                .unwrap()
+                .bytes(),
+            shown.bytes()
+        );
+    }
+
+    #[test]
+    fn the_floor_confinement_act_availability_and_challenge_each_change_the_projection() {
+        let base = fenced(1, "refused", "mbp", None);
+        let shown = projected(&base);
+        let mut variants = vec![("floor", fenced(1, "unmeasured", "mbp", None))];
+        let mut interpreter = base.clone();
+        interpreter.document["interpreter"] = json!("zsh");
+        variants.push(("interpreter", interpreter));
+        let mut sandbox = base.clone();
+        sandbox.fenced_command.as_mut().unwrap().act.sandbox =
+            Some(super::super::FencedCommandSandbox::Unsandboxed);
+        variants.push(("act sandbox", sandbox));
+        let mut device = base.clone();
+        device.fenced_command.as_mut().unwrap().act.device_id = "device-0000".into();
+        variants.push(("act device", device));
+        let mut card_device = base.clone();
+        card_device.document["executor"]["deviceId"] = json!("device-0000");
+        variants.push(("card device", card_device));
+        let mut command = base.clone();
+        command.fenced_command.as_mut().unwrap().act.command = "rm -rf /".into();
+        variants.push(("command", command));
+        for (label, facts) in &variants {
+            assert_ne!(projected(facts).bytes(), shown.bytes(), "{label}");
+        }
+        let unavailable = Current {
+            unavailable: Some("mbp is not connected"),
+            ..standing(&base)
+        };
+        assert_ne!(
+            project(RequestKind::FencedCommand, &unavailable, CHALLENGE)
+                .unwrap()
+                .bytes(),
+            shown.bytes()
+        );
+        let other = project(RequestKind::FencedCommand, &standing(&base), "chl_other").unwrap();
+        assert_ne!(other.digest(), shown.digest());
+        assert_eq!(other.challenge_id(), "chl_other");
+    }
+
+    #[test]
+    fn a_signature_carries_only_under_its_version_and_digest() {
+        let shown = fenced(1, "refused", "mbp", None);
+        let signed = projected(&shown).signed().unwrap();
+        let carries = |facts: &ActorFacts, challenge: &str| {
+            projection_carries(
+                &signed,
+                RequestKind::FencedCommand,
+                &standing(facts),
+                challenge,
+            )
+        };
+        assert!(carries(&fenced(3, "refused", "studio", Some("h")), CHALLENGE).unwrap());
+        assert!(!carries(&fenced(1, "unmeasured", "mbp", None), CHALLENGE).unwrap());
+        assert!(!carries(&shown, "chl_another_ceremony").unwrap());
+        let future = SignedDigest::new(
+            SignedCoverage::MaterialProjection {
+                version: MATERIAL_PROJECTION_VERSION + 1,
+            },
+            projected(&shown).digest(),
+        )
+        .unwrap();
+        // A secret act never carries a request, even at the same version and
+        // over the very digest the request projects to.
+        for purpose in [
+            SecretActPurpose::Slot,
+            SecretActPurpose::Issue,
+            SecretActPurpose::Reset,
+            SecretActPurpose::Restore,
+        ] {
+            let secret = SignedDigest::new(
+                SignedCoverage::SecretAct {
+                    purpose,
+                    version: MATERIAL_PROJECTION_VERSION,
+                },
+                projected(&shown).digest(),
+            )
+            .unwrap();
+            assert_eq!(
+                projection_carries(
+                    &secret,
+                    RequestKind::FencedCommand,
+                    &standing(&shown),
+                    CHALLENGE
+                )
+                .unwrap_err(),
+                ProjectionError::NotAMaterialProjection
+            );
+        }
+        assert_eq!(
+            projection_carries(
+                &future,
+                RequestKind::FencedCommand,
+                &standing(&shown),
+                CHALLENGE
+            )
+            .unwrap_err(),
+            ProjectionError::UnsupportedVersion {
+                version: MATERIAL_PROJECTION_VERSION + 1
+            }
+        );
+    }
+
+    #[test]
+    fn an_unruled_fact_or_a_malformed_challenge_refuses_the_projection() {
+        let mut facts = fenced(1, "refused", "mbp", None);
+        facts.document["somethingNew"] = json!(true);
+        assert_eq!(
+            project(RequestKind::FencedCommand, &standing(&facts), CHALLENGE).unwrap_err(),
+            ProjectionError::UnruledFact {
+                key: "document.somethingNew".into()
+            }
+        );
+        let mut facts = rebuild("a", json!([]), 1);
+        facts.document["somethingNew"] = json!(true);
+        assert!(project(RequestKind::Rebuild, &standing(&facts), CHALLENGE).is_err());
+        let facts = fenced(1, "refused", "mbp", None);
+        for bad in ["", " ", "chl\n1", &"c".repeat(257)] {
+            assert_eq!(
+                project(RequestKind::FencedCommand, &standing(&facts), bad).unwrap_err(),
+                ProjectionError::InvalidChallengeId
+            );
+        }
+    }
+
+    #[test]
+    fn every_kind_projects_under_its_own_domain() {
+        let op = json!({"owner": "operator", "reason": "r", "generation": 1, "provenance": null});
+        let check = json!([{"check": "api", "platform": "linux", "verdict": "failed", "commit": "c", "ranAt": 1, "ageSeconds": 5}]);
+        let mut kinds = vec![];
+        for (kind, facts) in [
+            (RequestKind::LiftDrain, drain(1, 3, json!([op]))),
+            (RequestKind::Rebuild, rebuild("a", check, 1)),
+            (RequestKind::SecretSlot, slot(Some("~/.config/linear.env"))),
+            (
+                RequestKind::FencedCommand,
+                fenced(1, "refused", "mbp", None),
+            ),
+        ] {
+            let projection = project(kind, &standing(&facts), CHALLENGE).unwrap();
+            assert_eq!(projection.kind(), kind);
+            assert_eq!(projection.version(), MATERIAL_PROJECTION_VERSION);
+            let mut head = MATERIAL_PROJECTION_DOMAIN_V1.to_vec();
+            put(&mut head, kind.as_str()).unwrap();
+            assert!(projection.bytes().starts_with(&head), "{kind:?}");
+            kinds.push(projection.digest());
+        }
+        assert_eq!(kinds.iter().collect::<BTreeSet<_>>().len(), kinds.len());
+    }
+
+    /// The wire contract: the phone and the key sign these exact bytes, so an
+    /// encoding change must change this digest and the version together.
+    #[test]
+    fn the_projection_encoding_is_pinned() {
+        let projection = projected(&fenced(1, "refused", "mbp", Some("h1")));
+        assert_eq!(
+            hex::encode(projection.digest()),
+            "69952781d03116240eded1d5b925c2e2d4b55dd65be8c0039cf38960069c8c99",
+            "{}",
+            String::from_utf8_lossy(projection.bytes())
+        );
+    }
+
+    /// The carry gate reads what the signature covers, so a security-key tap
+    /// answers exactly as a phone approval does: any signed acceptance, or a
+    /// signing method that recorded no coverage, is asked again once a restart
+    /// moved a fact, whatever the coverage; only an unsigned one carries.
+    #[test]
+    fn a_restart_carries_only_an_unsigned_acceptance_past_a_moved_fact() {
+        use crate::identity::{
+            Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, CredentialRef,
+            PrincipalRef, ProofAlgorithm, SignedAct, VerificationMethod, VerificationRecord,
+            VerificationStatus, VerificationStrength,
+        };
+        fn appearance(verification: VerificationRecord) -> AppearanceSnapshot {
+            AppearanceSnapshot::new(
+                PrincipalRef::Human {
+                    issuer: "https://issuer.example".into(),
+                    subject: "operator".into(),
+                    organization: None,
+                },
+                AppearanceEvidence::new(
+                    AppearanceTransport::AuthenticatedDesktop,
+                    Address::Resource {
+                        node: "cairn://p/demo/1/1/builder".into(),
+                    },
+                    verification,
+                    1,
+                    None,
+                )
+                .unwrap(),
+                Vec::new(),
+                None,
+            )
+            .unwrap()
+        }
+        let projection =
+            SignedDigest::new(SignedCoverage::MaterialProjection { version: 1 }, [7; 32]).unwrap();
+        let key = |signed: SignedDigest| {
+            VerificationRecord::security_key_user_presence(
+                "ceremony-1".into(),
+                CredentialRef::new("security-key:sk_33c0dabe7ef94071a321966b3819b3e5").unwrap(),
+                ProofAlgorithm::P256EcdsaSha256,
+                signed,
+                1,
+            )
+            .unwrap()
+        };
+        let phone = VerificationRecord::new(
+            VerificationMethod::SecureEnclaveUserPresence,
+            VerificationStatus::Verified,
+            Some("approvals.cairn.computer".into()),
+            Some("enrollment-1".into()),
+            Some("ceremony-1".into()),
+            Some(CredentialRef::new("approval-key-1").unwrap()),
+            VerificationStrength::new("service-verified-phone-approval").unwrap(),
+            1,
+            vec![ProofAlgorithm::P256EcdsaSha256, ProofAlgorithm::Ed25519],
+        )
+        .unwrap();
+        let session = VerificationRecord::new(
+            VerificationMethod::NodeSession,
+            VerificationStatus::Verified,
+            None,
+            None,
+            Some("session-1".into()),
+            None,
+            VerificationStrength::new("session-bound").unwrap(),
+            1,
+            Vec::new(),
+        )
+        .unwrap();
+        // The executor came back in a new connection: the restart moved facts.
+        let moved = run(
+            RequestKind::FencedCommand,
+            &fenced(1, "floor", "mac", None),
+            &fenced(2, "floor", "mac", None),
+        );
+        assert!(!moved.is_empty());
+
+        let signed = [
+            ("phone, no recorded coverage", phone.clone()),
+            (
+                "phone, material projection",
+                phone.with_signed(projection.clone()).unwrap(),
+            ),
+            ("key, material projection", key(projection)),
+            (
+                "key, secret act",
+                key(SignedDigest::new(
+                    SignedCoverage::SecretAct {
+                        purpose: SecretActPurpose::Slot,
+                        version: 1,
+                    },
+                    [7; 32],
+                )
+                .unwrap()),
+            ),
+        ];
+        for (label, verification) in signed {
+            assert_ne!(verification.signed_act(), SignedAct::Unsigned, "{label}");
+            let appearance = appearance(verification);
+            assert_eq!(method_permits_carry(&appearance, &[]), Ok(()), "{label}");
+            let refused = method_permits_carry(&appearance, &moved).unwrap_err();
+            assert!(refused.contains("signed"), "{label}: {refused}");
+        }
+        assert_eq!(session.signed_act(), SignedAct::Unsigned);
+        let unsigned = appearance(session);
+        assert_eq!(method_permits_carry(&unsigned, &[]), Ok(()));
+        assert_eq!(method_permits_carry(&unsigned, &moved), Ok(()));
     }
 }

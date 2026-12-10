@@ -528,6 +528,10 @@ impl Holder {
         self.0.plan_audit_exempt.load(Ordering::Relaxed)
     }
 
+    fn is_ad_hoc(&self) -> bool {
+        self.0.ad_hoc.is_some()
+    }
+
     fn start_statement(&self) -> InFlight {
         self.0.in_flight.fetch_add(1, Ordering::Relaxed);
         InFlight(self.clone())
@@ -3501,6 +3505,7 @@ impl TrackedConnection {
         #[cfg(any(test, feature = "test-utils"))]
         self.slot.gate.count_read_statement();
         self.slot.holder.set_statement(at, sql);
+        let refused = self.protected_refusal(sql);
         let audit = self.plan_audit(at, sql);
         let in_flight = self.slot.holder.start_statement();
         let watch = may_commit(sql).then(|| RowCommitWatch {
@@ -3509,6 +3514,9 @@ impl TrackedConnection {
         });
         let sql = sql.to_owned();
         async move {
+            if let Some(refused) = refused {
+                return Err(refused);
+            }
             if let Some(audit) = audit {
                 audit.await;
             }
@@ -3544,11 +3552,15 @@ impl TrackedConnection {
             .statement_count
             .fetch_add(1, Ordering::Relaxed);
         self.slot.holder.set_statement(at, sql);
+        let refused = self.protected_refusal(sql);
         let audit = self.plan_audit(at, sql);
         let in_flight = self.slot.holder.start_statement();
         let watch = may_commit(sql);
         let sql = sql.to_owned();
         async move {
+            if let Some(refused) = refused {
+                return Err(refused);
+            }
             if let Some(audit) = audit {
                 audit.await;
             }
@@ -3582,9 +3594,13 @@ impl TrackedConnection {
         #[cfg(any(test, feature = "test-utils"))]
         self.slot.gate.count_read_statement();
         self.slot.holder.set_statement(at, sql);
+        let refused = self.protected_refusal(sql);
         let audit = self.plan_audit(at, sql);
         let sql = sql.to_owned();
         async move {
+            if let Some(refused) = refused {
+                return Err(refused);
+            }
             if let Some(audit) = audit {
                 audit.await;
             }
@@ -3615,10 +3631,14 @@ impl TrackedConnection {
             .statement_count
             .fetch_add(1, Ordering::Relaxed);
         self.slot.holder.set_statement(at, sql);
+        let refused = self.protected_refusal(sql);
         let schema_change = plan_audit::is_schema_change(sql);
         let in_flight = self.slot.holder.start_statement();
         let sql = sql.to_owned();
         async move {
+            if let Some(refused) = refused {
+                return Err(refused);
+            }
             let ran = watched_commit(self.conn.execute_batch(&sql), &self.slot).await;
             drop(in_flight);
             if schema_change && ran.is_ok() {
@@ -3626,6 +3646,20 @@ impl TrackedConnection {
             }
             ran
         }
+    }
+
+    /// The refusal for an ad hoc read's statement that names a protected table
+    /// ([`super::PROTECTED_TABLES`]). SQL an agent wrote never reaches their
+    /// rows, whichever resource carried it.
+    fn protected_refusal(&self, sql: &str) -> Option<turso::Error> {
+        if !self.slot.holder.is_ad_hoc() {
+            return None;
+        }
+        super::names_protected_table(sql).map(|table| {
+            turso::Error::Error(format!(
+                "`{table}` is protected: it holds credential material no ad hoc read may reach"
+            ))
+        })
     }
 
     /// Leave every statement for the rest of this database call out of the

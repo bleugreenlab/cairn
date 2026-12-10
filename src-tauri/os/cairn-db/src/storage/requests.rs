@@ -2,10 +2,13 @@
 //! registered consumers and content scrubbing; this module owns atomic state.
 //! Every mutable decision reads and writes through the same exclusive transaction.
 use super::authority;
+use super::security_key_ceremonies::KeyProof;
+use super::security_keys::SecurityKeyScope;
 use super::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::params;
 use cairn_common::identity::{
-    AppearanceSnapshot, AppearanceTransport, PrincipalRef, VerificationStatus,
+    AppearanceSnapshot, AppearanceTransport, PrincipalRef, ProofAlgorithm, VerificationMethod,
+    VerificationStatus,
 };
 use cairn_common::requests::*;
 use serde::{de::DeserializeOwned, Serialize};
@@ -1041,11 +1044,134 @@ pub async fn accept_request(db: &LocalDb, a: &RequestAcceptance) -> DbResult<Req
             "a secret_slot request is answered only by its supply, never the generic accept",
         ));
     }
+    refuse_unsettled_key_verification(&a.appearance)?;
     db.exclusive(move |conn| {
         let a = a_owned.clone();
         Box::pin(async move { accept_conn(conn, &a).await })
     })
     .await
+}
+
+fn key_verified(appearance: &AppearanceSnapshot) -> bool {
+    appearance.evidence().verification.method() == VerificationMethod::Fido2SecurityKeyUserPresence
+}
+
+/// A security-key appearance is evidence only beside the proof its ceremony
+/// settled, so no path but [`accept_request_with_key_proof`] writes one.
+fn refuse_unsettled_key_verification(appearance: &AppearanceSnapshot) -> DbResult<()> {
+    if key_verified(appearance) {
+        return Err(error(
+            "a security-key acceptance is written only with its verified ceremony's proof",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `appearance` claims exactly the verification `proof` records: the
+/// same ceremony, key, algorithm and signed projection, proven undelegated over
+/// the authenticated desktop.
+fn key_proof_matches(appearance: &AppearanceSnapshot, proof: &KeyProof) -> bool {
+    use cairn_common::security_key::KeyAlgorithm;
+    let evidence = appearance.evidence();
+    let verification = &evidence.verification;
+    let algorithm = match proof.algorithm {
+        KeyAlgorithm::Es256 => ProofAlgorithm::P256EcdsaSha256,
+        KeyAlgorithm::Ed25519 => ProofAlgorithm::Ed25519,
+    };
+    key_verified(appearance)
+        && verification.status() == VerificationStatus::Verified
+        && evidence.transport == AppearanceTransport::AuthenticatedDesktop
+        && appearance.delegation().is_empty()
+        && verification.session() == Some(proof.ceremony_id.as_str())
+        && verification.credential_ref().map(|r| r.as_str()) == Some(proof.key_id.as_str())
+        && verification.algorithms() == [algorithm]
+        && verification.signed().is_some_and(|signed| {
+            *signed.coverage() == proof.coverage
+                && signed.digest_sha256()
+                    == super::security_key_ceremonies::lower_hex(&proof.client_data_hash)
+        })
+}
+
+/// A key-verified acceptance: the proof the runner checked and the scope its
+/// ceremony and key belong to. Expiry and the key's last use are judged by
+/// the clock read inside the settling transaction, never a caller's time, so
+/// waiting for the database cannot stretch a ceremony past its deadline.
+#[derive(Debug, Clone)]
+pub struct KeyProofSettlement {
+    pub scope: SecurityKeyScope,
+    pub proof: KeyProof,
+}
+
+fn settlement_now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// Accept a request on a verified security-key tap, in one exclusive
+/// transaction: consume the ceremony the card's challenge was issued under,
+/// recheck that it names this request and the facts version shown, recheck the
+/// key is active and apply its counter, write the acceptance exactly as the
+/// generic accept does, and record the proof. Any refusal rolls back all of
+/// it, so a ceremony is consumed only by the acceptance it authorizes, and a
+/// concurrent or replayed completion finds it already consumed.
+pub async fn accept_request_with_key_proof(
+    db: &LocalDb,
+    a: &RequestAcceptance,
+    settlement: &KeyProofSettlement,
+) -> DbResult<RequestAttempt> {
+    validate_acceptance(a)?;
+    if a.chained_from.is_some() || a.kind == RequestKind::SecretSlot {
+        return Err(error(
+            "a security-key proof settles only an operator's own acceptance of a card",
+        ));
+    }
+    if !key_proof_matches(&a.appearance, &settlement.proof)
+        || a.install_id != settlement.scope.installation_id()
+    {
+        return Err(error(
+            "the acceptance's security-key verification is not the proof it settles",
+        ));
+    }
+    let (a, settlement) = (a.clone(), settlement.clone());
+    db.exclusive(move |conn| {
+        let (a, settlement) = (a.clone(), settlement.clone());
+        Box::pin(async move { settle_key_proof_conn(conn, &a, &settlement).await })
+    })
+    .await
+}
+
+async fn settle_key_proof_conn(
+    conn: &TrackedConnection,
+    a: &RequestAcceptance,
+    settlement: &KeyProofSettlement,
+) -> DbResult<RequestAttempt> {
+    use super::security_key_ceremonies::{
+        consume_for_proof_conn, insert_proof_conn, CeremonyContext, CeremonyPurpose,
+    };
+    let (scope, proof) = (&settlement.scope, &settlement.proof);
+    let now_ms = settlement_now_ms();
+    let ceremony =
+        consume_for_proof_conn(conn, scope, proof, CeremonyPurpose::OperatorRequest, now_ms)
+            .await?;
+    let CeremonyContext::OperatorRequest(issued) = &ceremony.context else {
+        return Err(error(
+            "the security-key ceremony was issued for another purpose",
+        ));
+    };
+    if issued.workspace_id != a.workspace_id
+        || issued.cohort_id != a.cohort_id
+        || issued.kind != a.kind
+        || issued.target_identity != a.target_identity
+        || !a.request_ids.contains(&issued.request_id)
+        || a.shown_facts_version.unwrap_or(a.facts_version) != issued.facts_version
+        || issued.coverage != proof.coverage
+    {
+        return Err(error(
+            "the security-key ceremony was issued for another card or facts version",
+        ));
+    }
+    let attempt = accept_conn(conn, a).await?;
+    insert_proof_conn(conn, proof, &a.attempt_id, &attempt.authorization_event_id).await?;
+    Ok(attempt)
 }
 
 /// Everything one `secret_slot` supply commits, after the runner has written
@@ -1076,6 +1202,19 @@ pub async fn supply_secret_slot(
     db: &LocalDb,
     supply: &SecretSlotSupply,
 ) -> DbResult<OperatorRequest> {
+    refuse_unsettled_key_verification(&supply.acceptance.appearance)?;
+    check_supply(supply)?;
+    let supply = supply.clone();
+    db.exclusive(move |conn| {
+        let supply = supply.clone();
+        Box::pin(async move { supply_conn(conn, &supply).await })
+    })
+    .await
+}
+
+/// The checks every supply passes before its transaction: one standing grant
+/// binding exactly the stored slot.
+fn check_supply(supply: &SecretSlotSupply) -> DbResult<()> {
     use cairn_common::authorization::{AuthorityConstraint, AuthorityLifetime, AuthorityPlace};
     let a = &supply.acceptance;
     validate_acceptance(a)?;
@@ -1119,10 +1258,108 @@ pub async fn supply_secret_slot(
             "secret_slot supply must bind one standing grant to exactly the stored slot",
         ));
     }
-    let supply = supply.clone();
+    Ok(())
+}
+
+/// Settle a `secret_slot` supply a security-key tap authorized: everything
+/// [`supply_secret_slot`] commits, plus, in the same transaction, the
+/// ceremony's consumption, the key's counter and the proof. The ceremony must
+/// have been issued for this card's request, facts version, destination,
+/// source and fields; the values themselves were bound by the issued hash,
+/// which the runner checked before writing the store.
+pub async fn supply_secret_slot_with_key_proof(
+    db: &LocalDb,
+    supply: &SecretSlotSupply,
+    settlement: &KeyProofSettlement,
+) -> DbResult<OperatorRequest> {
+    let a = &supply.acceptance;
+    if !key_proof_matches(&a.appearance, &settlement.proof)
+        || a.install_id != settlement.scope.installation_id()
+    {
+        return Err(error(
+            "the supply's security-key verification is not the proof it settles",
+        ));
+    }
+    check_supply(supply)?;
+    let (supply, settlement) = (supply.clone(), settlement.clone());
     db.exclusive(move |conn| {
-        let supply = supply.clone();
-        Box::pin(async move { supply_conn(conn, &supply).await })
+        let (supply, settlement) = (supply.clone(), settlement.clone());
+        Box::pin(async move {
+            use super::security_key_ceremonies::{
+                get_conn as ceremony_conn, insert_proof_conn, CeremonyContext, CeremonyState,
+            };
+            use super::security_key_effect_claims::{self as claims, ClaimOutcome};
+            let (a, proof, scope) = (&supply.acceptance, &settlement.proof, &settlement.scope);
+            // The ceremony was consumed, the key checked and its counter
+            // applied by the claim taken before the sealed store was written;
+            // this settles that claim and consumes or advances nothing again.
+            let unclaimed = || error("the supply has no open security-key claim to settle");
+            let ceremony = ceremony_conn(conn, scope, &proof.ceremony_id)
+                .await?
+                .filter(|c| {
+                    c.state == CeremonyState::Consumed
+                        && c.client_data_hash == proof.client_data_hash
+                })
+                .ok_or_else(unclaimed)?;
+            claims::get_conn(conn, scope, &proof.ceremony_id)
+                .await?
+                .filter(|claim| {
+                    claim.outcome == ClaimOutcome::Claimed
+                        && claim.act == "secret_slot_supply"
+                        && claim.key_id == proof.key_id
+                        && claim.coverage == proof.coverage
+                        && claim.client_data_hash == proof.client_data_hash
+                })
+                .ok_or_else(unclaimed)?;
+            let stored = a
+                .secret_slot
+                .as_ref()
+                .ok_or_else(|| error("secret_slot supply without its slot"))?;
+            let CeremonyContext::SecretSlotSupply(issued) = &ceremony.context else {
+                return Err(error(
+                    "the security-key ceremony was issued for another purpose",
+                ));
+            };
+            let source = serde_json::to_value(stored.source)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string));
+            if issued.request.workspace_id != a.workspace_id
+                || issued.request.cohort_id != a.cohort_id
+                || issued.request.kind != RequestKind::SecretSlot
+                || issued.request.target_identity != a.target_identity
+                || !a.request_ids.contains(&issued.request.request_id)
+                || a.shown_facts_version.unwrap_or(a.facts_version) != issued.request.facts_version
+                || issued.request.coverage != proof.coverage
+                || issued.scope != stored.scope.key()
+                || issued.name != stored.name
+                || source.as_deref() != Some(issued.source.as_str())
+                || issued.field_names != stored.fields
+            {
+                return Err(error(
+                    "the security-key ceremony was issued for another card, slot or source",
+                ));
+            }
+            let request = supply_conn(conn, &supply).await?;
+            let event = text(
+                conn,
+                "SELECT authorization_event_id FROM request_attempts WHERE id=?1",
+                params![a.attempt_id.clone()],
+            )
+            .await?
+            .ok_or_else(|| error("supplied attempt missing"))?;
+            insert_proof_conn(conn, proof, &a.attempt_id, &event).await?;
+            if !claims::settle_conn(
+                conn,
+                &proof.ceremony_id,
+                ClaimOutcome::Done,
+                settlement_now_ms(),
+            )
+            .await?
+            {
+                return Err(unclaimed());
+            }
+            Ok(request)
+        })
     })
     .await
 }
@@ -1387,10 +1624,73 @@ async fn checked_record(
     chained_provenance(conn, expected).await?;
     // A carried acceptance's authority is its root operator acceptance, proven
     // the same way, together with the parent it continues.
-    if let Some(from) = &expected.carried_from {
-        carried_provenance(conn, expected, from).await?;
-    }
+    let root = match &expected.carried_from {
+        Some(from) => Some(carried_provenance(conn, expected, from).await?),
+        None => None,
+    };
+    key_proof_provenance(conn, event, expected, root.as_ref()).await?;
     checked_membership(conn, a, expected, current).await
+}
+
+/// A key-verified appearance is authority only beside its settled proof,
+/// proven again on every checked read. A chained or carried acceptance
+/// inherits its origin's appearance unchanged (its provenance, checked before
+/// this, proves that), so its proof is the origin's and never its own:
+/// inheritance is not a new touch. The origin is the acceptance whose tap
+/// consumed the ceremony: an operator acceptance itself, a chained child's
+/// parent, or a carried attempt's journal-verified `root` (that root's parent
+/// when the root is chained). Chains are one deep, since a chained
+/// acceptance's parent is always an operator acceptance. The stored proof must
+/// name that origin's attempt and journal event exactly.
+async fn key_proof_provenance(
+    conn: &TrackedConnection,
+    event: &str,
+    expected: &RequestAcceptance,
+    root: Option<&RequestAcceptance>,
+) -> DbResult<()> {
+    if !key_verified(&expected.appearance) {
+        return Ok(());
+    }
+    let session = expected
+        .appearance
+        .evidence()
+        .verification
+        .session()
+        .unwrap_or_default();
+    let Some(stored) =
+        super::security_key_ceremonies::proof_for_ceremony_conn(conn, session).await?
+    else {
+        return Err(error(
+            "a security-key acceptance has no settled proof for its ceremony",
+        ));
+    };
+    let origin = match (&expected.carried_from, &expected.chained_from, root) {
+        (None, None, _) => Some((expected.attempt_id.as_str(), event)),
+        (None, Some(parent), _) => Some((
+            parent.parent_attempt_id.as_str(),
+            parent.parent_authorization_event_id.as_str(),
+        )),
+        (Some(from), _, Some(root)) => Some(match &root.chained_from {
+            Some(parent) => (
+                parent.parent_attempt_id.as_str(),
+                parent.parent_authorization_event_id.as_str(),
+            ),
+            None => (
+                root.attempt_id.as_str(),
+                from.root_authorization_event_id.as_str(),
+            ),
+        }),
+        (Some(_), _, None) => None,
+    };
+    let attributed = origin.is_some_and(|(attempt, origin_event)| {
+        stored.attempt_id == attempt && stored.authorization_event_id == origin_event
+    });
+    if !key_proof_matches(&expected.appearance, &stored.proof) || !attributed {
+        return Err(error(
+            "a security-key acceptance has no settled proof for its ceremony",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the journal row `event` records exactly `expected`, as the
@@ -1484,12 +1784,13 @@ async fn chained_provenance(conn: &TrackedConnection, a: &RequestAcceptance) -> 
 /// A carried acceptance stands only while its carry row names it, its parent
 /// is the attempt it superseded with the binding it names, and its root is a
 /// verified operator (or chained) acceptance of the same frozen act, by the
-/// same operator, accepted at the moment this acceptance says.
+/// same operator, accepted at the moment this acceptance says. Returns that
+/// root as its journal row froze it.
 async fn carried_provenance(
     conn: &TrackedConnection,
     a: &RequestAcceptance,
     from: &CarriedFrom,
-) -> DbResult<()> {
+) -> DbResult<RequestAcceptance> {
     let refuse = |why: &str| error(format!("carried acceptance refused: {why}"));
     let mut rows = conn
         .query(
@@ -1573,7 +1874,8 @@ async fn carried_provenance(
             "it does not continue the root acceptance's act, operator and moment",
         ));
     }
-    chained_provenance(conn, &root).await
+    chained_provenance(conn, &root).await?;
+    Ok(root)
 }
 
 /// Record that `attempt`'s act is about to be sent to a machine, under the
@@ -4542,6 +4844,19 @@ mod tests {
             then: Option<RequestKind>,
             commit: &str,
         ) -> RequestAcceptance {
+            let a = declared_parent(db, origin, then).await;
+            let attempt = accept_request(db, &a).await.unwrap();
+            land(db, &a, &attempt, commit).await;
+            a
+        }
+
+        /// The acceptance of a declared fenced act filed by `origin`, as the
+        /// operator would accept it.
+        pub(super) async fn declared_parent(
+            db: &LocalDb,
+            origin: &str,
+            then: Option<RequestKind>,
+        ) -> RequestAcceptance {
             let act = declared(then);
             let encoded = serde_json::to_string(&act).unwrap();
             let mut filing = input(RequestKind::FencedCommand, origin, None);
@@ -4567,8 +4882,18 @@ mod tests {
                 },
                 scratch_head: None,
             });
-            let attempt = accept_request(db, &a).await.unwrap();
-            claim_request(db, &attempt.authorization_event_id, &a, "claim", 4)
+            a
+        }
+
+        /// `a`, accepted as `attempt`, claimed and reported `Done` on
+        /// `commit` at time 5.
+        pub(super) async fn land(
+            db: &LocalDb,
+            a: &RequestAcceptance,
+            attempt: &RequestAttempt,
+            commit: &str,
+        ) {
+            claim_request(db, &attempt.authorization_event_id, a, "claim", 4)
                 .await
                 .unwrap();
             report_request(
@@ -4583,7 +4908,6 @@ mod tests {
             )
             .await
             .unwrap();
-            a
         }
 
         pub(super) fn rebuild_input() -> NormalizedRequest {
@@ -5160,5 +5484,627 @@ mod tests {
             }))
             .await
             .is_err());
+    }
+
+    /// Settling an acceptance on a security-key tap. Storage verifies no
+    /// cryptography (the runner's verifier does), so the proofs here are
+    /// shaped, not signed; what is under test is that the ceremony, the key's
+    /// counter, the acceptance and the proof commit together or not at all.
+    mod key_proof {
+        use super::*;
+        use crate::storage::security_key_ceremonies::{
+            self as ceremonies, CeremonyContext, CeremonyId, CeremonyState, KeyProof, NewCeremony,
+            RequestCeremony, CEREMONY_LIFETIME_MS,
+        };
+        use crate::storage::security_keys::{
+            self as keys, CredentialMaterial, NewSecurityKey, PendingInsert, SecurityKeyId,
+            SecurityKeyLabel, UnverifiedAttestation,
+        };
+        use cairn_common::identity::{
+            CredentialRef, SignedCoverage, SignedDigest, DEVICE_OWNER_AUTHENTICATION_ISSUER,
+        };
+        use cairn_common::security_key::{KeyAlgorithm, PublicKey};
+
+        const INSTALL: &str = "test-install";
+        const DESKTOP: &str = "desktop_operator_credential";
+        const PROJECTION: SignedCoverage = SignedCoverage::MaterialProjection { version: 1 };
+
+        fn scope() -> SecurityKeyScope {
+            SecurityKeyScope::new(INSTALL, DESKTOP).unwrap()
+        }
+
+        fn now_ms() -> i64 {
+            chrono::Utc::now().timestamp_millis()
+        }
+
+        fn desktop(verification: VerificationRecord) -> (PrincipalRef, AppearanceSnapshot) {
+            let principal = PrincipalRef::Machine {
+                device_id: INSTALL.into(),
+            };
+            let evidence = AppearanceEvidence::new(
+                AppearanceTransport::AuthenticatedDesktop,
+                Address::Desktop {
+                    device_id: INSTALL.into(),
+                },
+                verification,
+                5,
+                None,
+            )
+            .unwrap();
+            (
+                principal.clone(),
+                AppearanceSnapshot::new(principal, evidence, vec![], None).unwrap(),
+            )
+        }
+
+        /// The desktop operator after a fresh device-owner check, as key
+        /// enrollment and removal require.
+        fn device_owner() -> (PrincipalRef, AppearanceSnapshot) {
+            desktop(
+                VerificationRecord::new(
+                    VerificationMethod::DeviceOwnerAuthentication,
+                    VerificationStatus::Verified,
+                    Some(DEVICE_OWNER_AUTHENTICATION_ISSUER.into()),
+                    None,
+                    None,
+                    Some(CredentialRef::new(DESKTOP).unwrap()),
+                    VerificationStrength::new("device").unwrap(),
+                    5,
+                    vec![],
+                )
+                .unwrap(),
+            )
+        }
+
+        async fn revoke(db: &LocalDb, key: &SecurityKeyId) {
+            let id = key.clone();
+            let revoked = db
+                .write(move |c| {
+                    let id = id.clone();
+                    let (principal, appearance) = device_owner();
+                    Box::pin(async move {
+                        keys::revoke_conn(c, &scope(), &id, &principal, &appearance, 3_000).await
+                    })
+                })
+                .await
+                .unwrap();
+            assert!(matches!(revoked, keys::Revocation::Revoked(_)));
+        }
+
+        /// An active key whose counter high-water mark is `counter`.
+        async fn enrolled(db: &LocalDb, counter: u32) -> SecurityKeyId {
+            let key = NewSecurityKey {
+                scope: scope(),
+                label: SecurityKeyLabel::new("Desk key").unwrap(),
+                material: CredentialMaterial::new(
+                    vec![0x55; 32],
+                    &PublicKey::Ed25519 { x: [7; 32] }.to_cose(),
+                    KeyAlgorithm::Ed25519,
+                )
+                .unwrap(),
+                registration_counter: 0,
+                attestation: UnverifiedAttestation::new("packed", [0xab; 16], None).unwrap(),
+                created_at_ms: 1_000,
+            };
+            let PendingInsert::Inserted(id) = keys::insert_pending(db, &key).await.unwrap() else {
+                panic!("key not inserted");
+            };
+            let (principal, appearance) = device_owner();
+            let activated = id.clone();
+            db.write(move |c| {
+                let (id, principal, appearance) =
+                    (activated.clone(), principal.clone(), appearance.clone());
+                Box::pin(async move {
+                    keys::activate_conn(c, &scope(), &id, counter, &principal, &appearance, 2_000)
+                        .await
+                })
+            })
+            .await
+            .unwrap();
+            id
+        }
+
+        /// A ceremony issued for the card `a` shows, created at `created_at_ms`.
+        async fn issued(
+            db: &LocalDb,
+            a: &RequestAcceptance,
+            hash: [u8; 32],
+            created_at_ms: i64,
+        ) -> CeremonyId {
+            let id = CeremonyId::mint();
+            ceremonies::prepare(
+                db,
+                &NewCeremony {
+                    id: id.clone(),
+                    scope: scope(),
+                    context: CeremonyContext::OperatorRequest(RequestCeremony {
+                        workspace_id: a.workspace_id.clone(),
+                        cohort_id: a.cohort_id.clone(),
+                        request_id: a.request_ids[0].clone(),
+                        kind: a.kind,
+                        target_identity: a.target_identity.clone(),
+                        revision: a.revision,
+                        facts_version: a.facts_version,
+                        coverage: PROJECTION,
+                    }),
+                    client_data_hash: hash,
+                    created_at_ms,
+                    expires_at_ms: created_at_ms + CEREMONY_LIFETIME_MS,
+                },
+            )
+            .await
+            .unwrap();
+            id
+        }
+
+        /// `a` accepted on `key`'s tap over `ceremony`, and its settlement.
+        fn tapped(
+            mut a: RequestAcceptance,
+            ceremony: &CeremonyId,
+            key: &SecurityKeyId,
+            hash: [u8; 32],
+            counter: u32,
+        ) -> (RequestAcceptance, KeyProofSettlement) {
+            let (operator, appearance) = desktop(
+                VerificationRecord::security_key_user_presence(
+                    ceremony.as_str().into(),
+                    CredentialRef::new(key.as_str()).unwrap(),
+                    ProofAlgorithm::Ed25519,
+                    SignedDigest::new(PROJECTION, hash).unwrap(),
+                    now_ms(),
+                )
+                .unwrap(),
+            );
+            a.install_id = INSTALL.into();
+            a.operator = operator;
+            a.appearance = appearance;
+            a.attempt_id = id();
+            let proof = KeyProof {
+                ceremony_id: ceremony.clone(),
+                key_id: key.clone(),
+                algorithm: KeyAlgorithm::Ed25519,
+                user_verified: false,
+                sign_count: counter,
+                coverage: PROJECTION,
+                client_data_hash: hash,
+                authenticator_data: vec![0; 37],
+                signature: vec![1; 64],
+                verified_at_ms: now_ms(),
+            };
+            (
+                a,
+                KeyProofSettlement {
+                    scope: scope(),
+                    proof,
+                },
+            )
+        }
+
+        async fn state(db: &LocalDb, ceremony: &CeremonyId) -> CeremonyState {
+            ceremonies::get(db, &scope(), ceremony)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+        }
+
+        async fn high_water(db: &LocalDb, key: &SecurityKeyId) -> u32 {
+            keys::active_keys(db, &scope())
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|k| &k.id == key)
+                .unwrap()
+                .sign_count
+        }
+
+        async fn nothing_accepted(db: &LocalDb, request: &str) {
+            assert_eq!(count(db, "request_attempts").await, 0);
+            assert_eq!(count(db, "authorization_events").await, 0);
+            assert_eq!(count(db, "security_key_proofs").await, 0);
+            assert_eq!(
+                get_request(db, request).await.unwrap().unwrap().state,
+                RequestState::Open
+            );
+        }
+
+        /// The appearance alone authorizes nothing; with its proof it settles
+        /// once, and a second completion of the same ceremony, racing or late,
+        /// accepts nothing more.
+        #[tokio::test]
+        async fn a_tap_settles_one_acceptance_and_a_duplicate_settles_nothing() {
+            let db = db().await;
+            let filed = file_request(&db, &input(RequestKind::Rebuild, "a", None), 1)
+                .await
+                .unwrap();
+            let key = enrolled(&db, 3).await;
+            let shown = envelope(&db, &filed.request.id).await;
+            let hash = [0x42; 32];
+            let ceremony = issued(&db, &shown, hash, now_ms()).await;
+            let (a, settlement) = tapped(shown.clone(), &ceremony, &key, hash, 9);
+            let (b, duplicate) = tapped(shown.clone(), &ceremony, &key, hash, 9);
+
+            assert!(accept_request(&db, &a).await.is_err());
+            nothing_accepted(&db, &filed.request.id).await;
+
+            let (first, second) = tokio::join!(
+                accept_request_with_key_proof(&db, &a, &settlement),
+                accept_request_with_key_proof(&db, &b, &duplicate),
+            );
+            assert!(first.is_ok() != second.is_ok(), "exactly one settles");
+            let (winner, attempt) = match (first, second) {
+                (Ok(attempt), _) => (&a, attempt),
+                (_, Ok(attempt)) => (&b, attempt),
+                _ => unreachable!(),
+            };
+            assert_eq!(state(&db, &ceremony).await, CeremonyState::Consumed);
+            assert_eq!(high_water(&db, &key).await, 9);
+            assert_eq!(count(&db, "request_attempts").await, 1);
+            assert_eq!(count(&db, "security_key_proofs").await, 1);
+            let stored = ceremonies::proof_for_attempt(&db, &winner.attempt_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.authorization_event_id,
+                attempt.authorization_event_id
+            );
+            assert_eq!(stored.proof.ceremony_id, ceremony);
+
+            // The proof is checked again at the claim.
+            claim_request(&db, &attempt.authorization_event_id, winner, "claim", 4)
+                .await
+                .unwrap();
+        }
+
+        /// A refusal anywhere in settlement, before or after the ceremony is
+        /// consumed, leaves the ceremony open and the counter where it was.
+        #[tokio::test]
+        async fn a_refused_settlement_rolls_back_the_ceremony_and_the_counter() {
+            let db = db().await;
+            let filed = file_request(&db, &input(RequestKind::Rebuild, "a", None), 1)
+                .await
+                .unwrap();
+            let key = enrolled(&db, 10).await;
+            let shown = envelope(&db, &filed.request.id).await;
+            let hash = [0x24; 32];
+            let ceremony = issued(&db, &shown, hash, now_ms()).await;
+
+            for rolled_back in [5, 10] {
+                let (a, settlement) = tapped(shown.clone(), &ceremony, &key, hash, rolled_back);
+                assert!(accept_request_with_key_proof(&db, &a, &settlement)
+                    .await
+                    .is_err());
+            }
+            assert_eq!(state(&db, &ceremony).await, CeremonyState::Open);
+            assert_eq!(high_water(&db, &key).await, 10);
+            nothing_accepted(&db, &filed.request.id).await;
+
+            // Fails after the ceremony and counter were written: all of it
+            // rolls back.
+            db.exclusive(|c| Box::pin(async move {
+                c.execute_batch("CREATE TRIGGER reject_dispatch BEFORE INSERT ON request_outbox WHEN NEW.kind='dispatch' BEGIN SELECT RAISE(ABORT,'injected dispatch failure'); END;").await?;
+                Ok(())
+            }))
+            .await
+            .unwrap();
+            let (a, settlement) = tapped(shown.clone(), &ceremony, &key, hash, 11);
+            assert!(accept_request_with_key_proof(&db, &a, &settlement)
+                .await
+                .is_err());
+            assert_eq!(state(&db, &ceremony).await, CeremonyState::Open);
+            assert_eq!(high_water(&db, &key).await, 10);
+            nothing_accepted(&db, &filed.request.id).await;
+            db.exclusive(|c| {
+                Box::pin(async move {
+                    c.execute_batch("DROP TRIGGER reject_dispatch;").await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+
+            accept_request_with_key_proof(&db, &a, &settlement)
+                .await
+                .unwrap();
+            assert_eq!(high_water(&db, &key).await, 11);
+
+            // An expired ceremony never settles, even unused.
+            let other = file_request(
+                &db,
+                &NormalizedRequest {
+                    workspace_id: "other".into(),
+                    coalescing_key: Some("other".into()),
+                    ..input(RequestKind::Rebuild, "b", None)
+                },
+                5,
+            )
+            .await
+            .unwrap();
+            let shown = envelope(&db, &other.request.id).await;
+            let stale = issued(&db, &shown, hash, now_ms() - CEREMONY_LIFETIME_MS - 1).await;
+            let (a, settlement) = tapped(shown, &stale, &key, hash, 0);
+            assert!(accept_request_with_key_proof(&db, &a, &settlement)
+                .await
+                .is_err());
+            assert_eq!(count(&db, "security_key_proofs").await, 1);
+        }
+
+        /// A consumed tap never authorizes another card: neither by naming its
+        /// spent ceremony, nor by carrying its signed hash under a fresh one.
+        /// Holds for a key that keeps no counter, where only the single-use
+        /// ceremony stands between a recorded assertion and a replay.
+        #[tokio::test]
+        async fn a_consumed_tap_never_settles_another_card() {
+            let db = db().await;
+            let first = file_request(&db, &input(RequestKind::Rebuild, "a", None), 1)
+                .await
+                .unwrap();
+            let second = file_request(
+                &db,
+                &NormalizedRequest {
+                    workspace_id: "other".into(),
+                    coalescing_key: Some("other".into()),
+                    ..input(RequestKind::Rebuild, "b", None)
+                },
+                2,
+            )
+            .await
+            .unwrap();
+            let key = enrolled(&db, 0).await;
+            let shown = envelope(&db, &first.request.id).await;
+            let hash = [0x77; 32];
+            let spent = issued(&db, &shown, hash, now_ms()).await;
+            let (a, settlement) = tapped(shown, &spent, &key, hash, 0);
+            accept_request_with_key_proof(&db, &a, &settlement)
+                .await
+                .unwrap();
+            assert_eq!(high_water(&db, &key).await, 0);
+
+            let target = envelope(&db, &second.request.id).await;
+            let (b, replay) = tapped(target.clone(), &spent, &key, hash, 0);
+            assert!(accept_request_with_key_proof(&db, &b, &replay)
+                .await
+                .is_err());
+
+            let fresh = issued(&db, &target, [0x78; 32], now_ms()).await;
+            let (c, moved) = tapped(target, &fresh, &key, hash, 0);
+            assert!(accept_request_with_key_proof(&db, &c, &moved)
+                .await
+                .is_err());
+            assert_eq!(state(&db, &fresh).await, CeremonyState::Open);
+            assert_eq!(count(&db, "security_key_proofs").await, 1);
+            assert_eq!(
+                get_request(&db, &second.request.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                RequestState::Open
+            );
+        }
+
+        /// A key revoked after its tap was verified but before settlement
+        /// commits settles nothing: the ceremony stays open, the card stays
+        /// open, and no proof is recorded.
+        #[tokio::test]
+        async fn a_key_revoked_before_settlement_settles_nothing() {
+            let db = db().await;
+            let filed = file_request(&db, &input(RequestKind::Rebuild, "a", None), 1)
+                .await
+                .unwrap();
+            let key = enrolled(&db, 0).await;
+            let shown = envelope(&db, &filed.request.id).await;
+            let hash = [0x31; 32];
+            let ceremony = issued(&db, &shown, hash, now_ms()).await;
+            let (a, settlement) = tapped(shown, &ceremony, &key, hash, 4);
+            revoke(&db, &key).await;
+            assert!(accept_request_with_key_proof(&db, &a, &settlement)
+                .await
+                .is_err());
+            assert_eq!(state(&db, &ceremony).await, CeremonyState::Open);
+            nothing_accepted(&db, &filed.request.id).await;
+        }
+
+        /// A declared fenced act accepted on `key`'s tap, with its attempt.
+        async fn tapped_parent(
+            db: &LocalDb,
+            key: &SecurityKeyId,
+            then: Option<RequestKind>,
+            hash: [u8; 32],
+        ) -> (RequestAcceptance, RequestAttempt, CeremonyId) {
+            let shown = chain::declared_parent(db, "a", then).await;
+            let ceremony = issued(db, &shown, hash, now_ms()).await;
+            let (parent, settlement) = tapped(shown, &ceremony, key, hash, 0);
+            let attempt = accept_request_with_key_proof(db, &parent, &settlement)
+                .await
+                .unwrap();
+            (parent, attempt, ceremony)
+        }
+
+        /// The chained rebuild a tapped, landed parent files, accepted.
+        async fn chained_child(
+            db: &LocalDb,
+            parent: &RequestAcceptance,
+        ) -> (RequestAcceptance, RequestAttempt) {
+            let child = file_chained_request(db, &parent.attempt_id, &chain::rebuild_input(), 6)
+                .await
+                .unwrap();
+            let mut good = chain::chained(db, parent, &child).await;
+            good.install_id = parent.install_id.clone();
+            let attempt = accept_chained_request(db, &good).await.unwrap();
+            (good, attempt)
+        }
+
+        /// `parent` carried across a runner restart with nothing changed, as
+        /// `carry::evaluate` builds the carry, naming `root` as its root.
+        fn carried(parent: &RequestAttempt, root: &str) -> RequestAcceptance {
+            let accepted = &parent.acceptance;
+            RequestAcceptance {
+                attempt_id: id(),
+                binding: ActBinding::fresh(&ActDigest::of("request", |e| {
+                    e.field("id", &accepted.attempt_id)
+                })),
+                shown_facts_version: Some(accepted.facts_version),
+                rebound: vec![],
+                chained_from: None,
+                carried_from: Some(CarriedFrom {
+                    parent_attempt_id: accepted.attempt_id.clone(),
+                    parent_authorization_event_id: parent.authorization_event_id.clone(),
+                    parent_binding_digest: accepted.binding.digest.clone(),
+                    root_authorization_event_id: root.into(),
+                    reason: CarryReason::RunnerRestart,
+                    carried_at: 9,
+                }),
+                ..accepted.clone()
+            }
+        }
+
+        /// The proof row of `ceremony` re-pointed at an acceptance it never
+        /// authorized, as a corrupted store would hold it.
+        async fn misattribute(db: &LocalDb, ceremony: &CeremonyId) {
+            let sql = format!(
+                "DROP TRIGGER security_key_proofs_no_update; UPDATE security_key_proofs SET attempt_id='unrelated-attempt',authorization_event_id='unrelated-event' WHERE ceremony_id='{}';",
+                ceremony.as_str()
+            );
+            db.exclusive(move |c| {
+                let sql = sql.clone();
+                Box::pin(async move {
+                    c.execute_batch(&sql).await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+        }
+
+        fn unproven(result: DbResult<()>) {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("no settled proof"), "{error}");
+        }
+
+        /// A chained child inherits its parent's tap, so its proof is the
+        /// parent's: the child is claimed and rechecked on the ancestor's
+        /// settled proof, no proof is minted for it, and the settlement path
+        /// never writes a chained acceptance. A proof that names any other
+        /// acceptance than the parent proves nothing.
+        #[tokio::test]
+        async fn a_chained_child_is_proven_by_its_ancestors_tap() {
+            let db = db().await;
+            let key = enrolled(&db, 0).await;
+            let (parent, attempt, ceremony) =
+                tapped_parent(&db, &key, Some(RequestKind::Rebuild), [0x51; 32]).await;
+            chain::land(&db, &parent, &attempt, &chain::landed()).await;
+            let child = file_chained_request(&db, &parent.attempt_id, &chain::rebuild_input(), 6)
+                .await
+                .unwrap();
+            let mut good = chain::chained(&db, &parent, &child).await;
+            good.install_id = parent.install_id.clone();
+            let (_, settlement) = tapped(good.clone(), &ceremony, &key, [0x51; 32], 0);
+            assert!(accept_request_with_key_proof(&db, &good, &settlement)
+                .await
+                .is_err());
+
+            let child_attempt = accept_chained_request(&db, &good).await.unwrap();
+            let event = child_attempt.authorization_event_id.clone();
+            claim_request(&db, &event, &good, "child-claim", 8)
+                .await
+                .unwrap();
+            recheck_request(&db, &event, &good, "child-claim")
+                .await
+                .unwrap();
+            assert_eq!(count(&db, "security_key_proofs").await, 1);
+            assert!(ceremonies::proof_for_attempt(&db, &good.attempt_id)
+                .await
+                .unwrap()
+                .is_none());
+            let stored = ceremonies::proof_for_attempt(&db, &parent.attempt_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.proof.ceremony_id, ceremony);
+            assert_eq!(state(&db, &ceremony).await, CeremonyState::Consumed);
+
+            misattribute(&db, &ceremony).await;
+            unproven(
+                recheck_request(&db, &event, &good, "child-claim")
+                    .await
+                    .map(|_| ()),
+            );
+        }
+
+        /// A carry of a key-tapped acceptance mints no proof: the carried
+        /// attempt is proven by its root's tap, bound to the root's attempt
+        /// and journal event. When the root is itself a chained child, its tap
+        /// is the root's own parent's, and that proves the carry. A proof that
+        /// names any other acceptance proves nothing.
+        #[tokio::test]
+        async fn a_carried_acceptance_is_proven_by_its_roots_tap() {
+            // The root is the operator's own tapped acceptance.
+            let db = db().await;
+            let key = enrolled(&db, 0).await;
+            let (_, root, ceremony) = tapped_parent(&db, &key, None, [0x61; 32]).await;
+            let child = carried(&root, &root.authorization_event_id);
+            let attempt = carry_attempt(&db, None, &child, 9).await.unwrap();
+            claim_request(
+                &db,
+                &attempt.authorization_event_id,
+                &child,
+                "carry-claim",
+                10,
+            )
+            .await
+            .unwrap();
+            assert_eq!(count(&db, "security_key_proofs").await, 1);
+            assert!(ceremonies::proof_for_attempt(&db, &child.attempt_id)
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                ceremonies::proof_for_attempt(&db, &root.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .proof
+                    .ceremony_id,
+                ceremony
+            );
+            misattribute(&db, &ceremony).await;
+            unproven(
+                recheck_request(&db, &attempt.authorization_event_id, &child, "carry-claim")
+                    .await
+                    .map(|_| ()),
+            );
+
+            // The root is a chained child of a tapped parent: the proof is
+            // the parent's, under neither the root's attempt nor its event.
+            let db = super::db().await;
+            let key = enrolled(&db, 0).await;
+            let (parent, landed, ceremony) =
+                tapped_parent(&db, &key, Some(RequestKind::Rebuild), [0x62; 32]).await;
+            chain::land(&db, &parent, &landed, &chain::landed()).await;
+            let (_, root) = chained_child(&db, &parent).await;
+            let child = carried(&root, &root.authorization_event_id);
+            let attempt = carry_attempt(&db, None, &child, 9).await.unwrap();
+            claim_request(
+                &db,
+                &attempt.authorization_event_id,
+                &child,
+                "carry-claim",
+                10,
+            )
+            .await
+            .unwrap();
+            recheck_request(&db, &attempt.authorization_event_id, &child, "carry-claim")
+                .await
+                .unwrap();
+            assert_eq!(count(&db, "security_key_proofs").await, 1);
+            misattribute(&db, &ceremony).await;
+            unproven(
+                recheck_request(&db, &attempt.authorization_event_id, &child, "carry-claim")
+                    .await
+                    .map(|_| ()),
+            );
+        }
     }
 }

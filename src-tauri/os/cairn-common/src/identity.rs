@@ -33,6 +33,8 @@ pub enum IdentityValidationError {
     InvalidVerification,
     #[error("verification proof algorithms are inconsistent with its method or status")]
     InvalidProofAlgorithms,
+    #[error("verification signed digest is malformed or inconsistent with its method or status")]
+    InvalidSignedDigest,
     #[error("delegation exceeds {MAX_DELEGATION_HOPS} hops")]
     DelegationTooDeep,
     #[error("delegation chain is discontinuous")]
@@ -429,6 +431,21 @@ impl Address {
 /// names today.
 pub const DEVICE_OWNER_AUTHENTICATION_ISSUER: &str = "macos_local_authentication";
 
+/// The only scheme a [`VerificationMethod::Fido2SecurityKeyUserPresence`]
+/// record names: a CTAP2 assertion obtained natively over USB HID.
+pub const FIDO2_SECURITY_KEY_ISSUER: &str = "native_ctap2_security_key";
+
+/// The descriptive strength of a security-key record. Not a rank.
+pub const SECURITY_KEY_USER_PRESENCE_STRENGTH: &str = "security_key_user_presence";
+
+/// What every security-key credential reference starts with. The rest is the
+/// enrolment registry's record id, `sk_` and 32 lowercase hex digits, never
+/// the FIDO credential id: for a non-resident credential that id is the
+/// authenticator-wrapped private key.
+pub const SECURITY_KEY_CREDENTIAL_REF_PREFIX: &str = "security-key:";
+
+const SECURITY_KEY_RECORD_PREFIX: &str = "sk";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationMethod {
@@ -464,25 +481,39 @@ pub enum VerificationMethod {
     /// never stands in for [`Self::SecureEnclaveUserPresence`] or satisfies a
     /// provably-human gate.
     DeviceOwnerAuthentication,
-}
-
-impl VerificationMethod {
-    /// Whether the ceremony signs a digest of the act it approves. A signed
-    /// act is never rebound to facts other than the ones signed: an
-    /// acceptance whose facts moved at all is asked again. Exhaustive, so a
-    /// new method has no answer until one is written.
-    pub const fn signs_act(self) -> bool {
-        match self {
-            VerificationMethod::SecureEnclaveUserPresence => true,
-            VerificationMethod::JwtOperator
-            | VerificationMethod::DesktopCredential
-            | VerificationMethod::ChannelAllowlist
-            | VerificationMethod::NodeSession
-            | VerificationMethod::SourceCredential
-            | VerificationMethod::ApiClientCredential
-            | VerificationMethod::DeviceOwnerAuthentication => false,
-        }
-    }
+    /// The desktop asked an enrolled USB security key, natively over CTAP2,
+    /// to sign one runner-issued challenge with user presence, and the runner
+    /// verified the assertion. `issuer` names the scheme
+    /// ([`FIDO2_SECURITY_KEY_ISSUER`]), `session` the single-use ceremony,
+    /// `credential_ref` the enrolment registry record
+    /// (`security-key:sk_<32 hex>`, never the FIDO credential id), and
+    /// `signed` the named, versioned act encoding the signature covers and its
+    /// digest ([`SignedDigest`]). `subject` is absent: the key is evidence on the desktop
+    /// operator's appearance, never a principal, and no key-derived person is
+    /// produced.
+    ///
+    /// The runner writes `Verified` only after it has checked that the
+    /// client-data hash is the SHA-256 of the act encoding it issued (the
+    /// material projection for an operator request, the typed,
+    /// domain-separated, salted secret-act encoding for a secret act), carrying
+    /// its one-time challenge id and nothing the webview supplied; that the authenticator data's rpIdHash is the hash
+    /// of Cairn's fixed relying-party id (native CTAP enforces no origin, so
+    /// this is all the rp id proves); that the user-presence flag is set; that
+    /// the signature verifies against the enrolled public key with the
+    /// enrolled algorithm; and that a nonzero signature counter is above the
+    /// stored one (zero means the key keeps no counter, and the single-use
+    /// challenge is the replay defence). User verification is recorded but not
+    /// required.
+    ///
+    /// It shows that someone touched an enrolled key for the act encoding the
+    /// runner issued. It does not show who, that they read the act, that the
+    /// card was displayed faithfully (it is rendered on a Mac an agent may be
+    /// driving), or that the key is genuine hardware: enrolment captures
+    /// attestation without verifying it. Exactly one algorithm stands behind
+    /// it, `P256EcdsaSha256` or `Ed25519`, and CTAP offers no post-quantum
+    /// one. It never stands in for [`Self::SecureEnclaveUserPresence`] or
+    /// satisfies a provably-human gate.
+    Fido2SecurityKeyUserPresence,
 }
 
 /// The cryptography behind one proof a [`VerificationRecord`] rests on.
@@ -592,6 +623,17 @@ impl CredentialRef {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+    /// Whether this names a security-key enrolment record, exactly
+    /// `security-key:sk_<32 lowercase hex>`.
+    pub fn is_security_key(&self) -> bool {
+        self.0
+            .strip_prefix(SECURITY_KEY_CREDENTIAL_REF_PREFIX)
+            .is_some_and(|id| {
+                is_record_id_segment(id)
+                    && id.split_once('_').map(|(prefix, _)| prefix)
+                        == Some(SECURITY_KEY_RECORD_PREFIX)
+            })
+    }
 }
 
 /// Whether one `/`- or `:`-delimited segment of a credential reference is a
@@ -653,6 +695,152 @@ impl TryFrom<DurableSequenceWire> for DurableSequence {
     }
 }
 
+/// Which secret act a secret-act encoding names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretActPurpose {
+    /// Storing a value into a secret slot.
+    Slot,
+    /// Issuing a secret-store recovery code.
+    Issue,
+    /// Resetting the secret store.
+    Reset,
+    /// Restoring the secret store from a backup.
+    Restore,
+}
+
+/// The named, versioned act encoding a signature covers. Each encoding has its
+/// own version space, so a reader learns what was signed from the name, never
+/// from a version number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "encoding", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SignedCoverage {
+    /// An operator request's material projection (`requests::materiality`).
+    MaterialProjection { version: u32 },
+    /// A secret act's typed, domain-separated, salted encoding.
+    SecretAct {
+        purpose: SecretActPurpose,
+        version: u32,
+    },
+}
+
+impl SignedCoverage {
+    pub fn version(&self) -> u32 {
+        match *self {
+            Self::MaterialProjection { version } | Self::SecretAct { version, .. } => version,
+        }
+    }
+}
+
+/// What a signature covered: the named act encoding and the SHA-256 of its
+/// bytes, in lowercase hex. The bytes include a single-use challenge id, so
+/// the digest commits to no fact that could be guessed back from it alone.
+/// On the wire it is flat and tagged by `encoding`, for example
+/// `{"encoding":"secret_act","purpose":"restore","version":1,"digest_sha256":"…"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SignedDigestWire", into = "SignedDigestWire")]
+pub struct SignedDigest {
+    coverage: SignedCoverage,
+    digest_sha256: String,
+}
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SignedEncodingWire {
+    MaterialProjection,
+    SecretAct,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedDigestWire {
+    encoding: SignedEncodingWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    purpose: Option<SecretActPurpose>,
+    version: u32,
+    digest_sha256: String,
+}
+impl SignedDigest {
+    /// The one constructor. A version of 0 is refused in every encoding.
+    pub fn new(
+        coverage: SignedCoverage,
+        digest: [u8; 32],
+    ) -> Result<Self, IdentityValidationError> {
+        Self::validated(coverage, hex::encode(digest))
+    }
+    fn validated(
+        coverage: SignedCoverage,
+        digest_sha256: String,
+    ) -> Result<Self, IdentityValidationError> {
+        if coverage.version() == 0
+            || digest_sha256.len() != 64
+            || !digest_sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(IdentityValidationError::InvalidSignedDigest);
+        }
+        Ok(Self {
+            coverage,
+            digest_sha256,
+        })
+    }
+    pub fn coverage(&self) -> &SignedCoverage {
+        &self.coverage
+    }
+    pub fn digest_sha256(&self) -> &str {
+        &self.digest_sha256
+    }
+}
+impl TryFrom<SignedDigestWire> for SignedDigest {
+    type Error = IdentityValidationError;
+    fn try_from(v: SignedDigestWire) -> Result<Self, Self::Error> {
+        let coverage = match (v.encoding, v.purpose) {
+            (SignedEncodingWire::MaterialProjection, None) => {
+                SignedCoverage::MaterialProjection { version: v.version }
+            }
+            (SignedEncodingWire::SecretAct, Some(purpose)) => SignedCoverage::SecretAct {
+                purpose,
+                version: v.version,
+            },
+            _ => return Err(IdentityValidationError::InvalidSignedDigest),
+        };
+        Self::validated(coverage, v.digest_sha256)
+    }
+}
+impl From<SignedDigest> for SignedDigestWire {
+    fn from(v: SignedDigest) -> Self {
+        let (encoding, purpose) = match v.coverage {
+            SignedCoverage::MaterialProjection { .. } => {
+                (SignedEncodingWire::MaterialProjection, None)
+            }
+            SignedCoverage::SecretAct { purpose, .. } => {
+                (SignedEncodingWire::SecretAct, Some(purpose))
+            }
+        };
+        Self {
+            encoding,
+            purpose,
+            version: v.coverage.version(),
+            digest_sha256: v.digest_sha256,
+        }
+    }
+}
+
+/// What a verified signature binds an acceptance to, read from its record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedAct<'a> {
+    /// The method signs nothing about the act, so the acceptance binds to
+    /// current facts under the materiality ruling.
+    Unsigned,
+    /// The signature covers this named act encoding and digest. An operator
+    /// request carries to current facts only when the coverage is its
+    /// material projection and they project to the same digest.
+    Covers(&'a SignedDigest),
+    /// A signing method whose record names nothing it covered: a phone
+    /// approval written before coverage was recorded. Nothing shows what it
+    /// signed, so any difference is asked again.
+    Unrecorded,
+}
+
 /// How one appearance was verified.
 ///
 /// `algorithms` lists the cryptography each proof rests on, ordered from the
@@ -677,6 +865,11 @@ pub struct VerificationRecord {
     /// exact shape it had before the field existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     algorithms: Vec<ProofAlgorithm>,
+    /// What the signature covers, beside the algorithm that signed it.
+    /// Required on a verified security-key record, optional on a phone
+    /// approval, and absent everywhere else. Omitted when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signed: Option<SignedDigest>,
 }
 #[derive(Deserialize)]
 struct VerificationRecordWire {
@@ -690,6 +883,8 @@ struct VerificationRecordWire {
     verified_at: i64,
     #[serde(default)]
     algorithms: Vec<ProofAlgorithm>,
+    #[serde(default)]
+    signed: Option<SignedDigest>,
 }
 
 /// Whether a decoded record may be a legacy one: a signature-backed record
@@ -708,12 +903,56 @@ fn signature_proof_count(method: VerificationMethod) -> Option<usize> {
     match method {
         VerificationMethod::JwtOperator => Some(1),
         VerificationMethod::SecureEnclaveUserPresence => Some(2),
+        VerificationMethod::Fido2SecurityKeyUserPresence => Some(1),
         VerificationMethod::DesktopCredential
         | VerificationMethod::ChannelAllowlist
         | VerificationMethod::NodeSession
         | VerificationMethod::SourceCredential
         | VerificationMethod::ApiClientCredential
         | VerificationMethod::DeviceOwnerAuthentication => None,
+    }
+}
+
+/// Whether `method` can sign with these algorithms. A security key signs with
+/// what CTAP offers: ES256 or EdDSA, matching its enrolled key.
+fn admits_algorithms(method: VerificationMethod, algorithms: &[ProofAlgorithm]) -> bool {
+    match method {
+        VerificationMethod::Fido2SecurityKeyUserPresence => algorithms
+            .iter()
+            .all(|a| matches!(a, ProofAlgorithm::P256EcdsaSha256 | ProofAlgorithm::Ed25519)),
+        _ => true,
+    }
+}
+
+/// Whether records of `method` were stored before `algorithms` existed, and so
+/// may decode with none. A method added after it never may.
+fn predates_algorithms(method: VerificationMethod) -> bool {
+    !matches!(method, VerificationMethod::Fido2SecurityKeyUserPresence)
+}
+
+/// A signed digest belongs only on a verified record of a method that signs
+/// one: required for a security key, which signs both encodings, and optional
+/// for a phone approval, which may predate it and signs only material
+/// projections.
+fn validate_signed(
+    method: VerificationMethod,
+    status: VerificationStatus,
+    signed: Option<&SignedDigest>,
+) -> Result<(), IdentityValidationError> {
+    let valid = match (status, method) {
+        (VerificationStatus::Verified, VerificationMethod::Fido2SecurityKeyUserPresence) => {
+            signed.is_some()
+        }
+        (VerificationStatus::Verified, VerificationMethod::SecureEnclaveUserPresence) => signed
+            .is_none_or(|signed| {
+                matches!(signed.coverage(), SignedCoverage::MaterialProjection { .. })
+            }),
+        _ => signed.is_none(),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(IdentityValidationError::InvalidSignedDigest)
     }
 }
 
@@ -730,7 +969,10 @@ fn validate_algorithms(
     let valid = match expected {
         None => algorithms.is_empty(),
         Some(count) => {
-            algorithms.len() == count || (rule == AlgorithmsRule::Decoded && algorithms.is_empty())
+            (algorithms.len() == count && admits_algorithms(method, algorithms))
+                || (rule == AlgorithmsRule::Decoded
+                    && algorithms.is_empty()
+                    && predates_algorithms(method))
         }
     };
     if valid {
@@ -744,6 +986,8 @@ impl VerificationRecord {
     /// A record being written now. A verified `JwtOperator` record names its
     /// one token algorithm and a verified `SecureEnclaveUserPresence` record its
     /// phone and service-assertion algorithms; every other record names none.
+    /// It names no signed digest, so a security-key record, which must, is
+    /// written through [`Self::security_key_user_presence`].
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         method: VerificationMethod,
@@ -766,8 +1010,45 @@ impl VerificationRecord {
             strength,
             verified_at,
             algorithms,
+            None,
             AlgorithmsRule::Written,
         )
+    }
+
+    /// A verified security-key record, written by the runner after it has
+    /// verified the assertion: `session` is the single-use ceremony,
+    /// `credential_ref` the enrolment record, `algorithm` the enrolled key's,
+    /// and `signed` what the signature covered.
+    pub fn security_key_user_presence(
+        session: String,
+        credential_ref: CredentialRef,
+        algorithm: ProofAlgorithm,
+        signed: SignedDigest,
+        verified_at: i64,
+    ) -> Result<Self, IdentityValidationError> {
+        Self::validated(
+            VerificationMethod::Fido2SecurityKeyUserPresence,
+            VerificationStatus::Verified,
+            Some(FIDO2_SECURITY_KEY_ISSUER.to_string()),
+            None,
+            Some(session),
+            Some(credential_ref),
+            VerificationStrength::new(SECURITY_KEY_USER_PRESENCE_STRENGTH)?,
+            verified_at,
+            vec![algorithm],
+            Some(signed),
+            AlgorithmsRule::Written,
+        )
+    }
+
+    /// This record with the material projection its signature covered, for a
+    /// phone approval that signs one.
+    pub fn with_signed(self, signed: SignedDigest) -> Result<Self, IdentityValidationError> {
+        validate_signed(self.method, self.status, Some(&signed))?;
+        Ok(Self {
+            signed: Some(signed),
+            ..self
+        })
     }
 
     /// This record with its proof algorithms stated, under the rule for a
@@ -796,6 +1077,7 @@ impl VerificationRecord {
         strength: VerificationStrength,
         verified_at: i64,
         algorithms: Vec<ProofAlgorithm>,
+        signed: Option<SignedDigest>,
         rule: AlgorithmsRule,
     ) -> Result<Self, IdentityValidationError> {
         for (v, field) in [
@@ -854,12 +1136,22 @@ impl VerificationRecord {
                         && session.is_none()
                         && credential_ref.is_some()
                 }
+                VerificationMethod::Fido2SecurityKeyUserPresence => {
+                    issuer.as_deref() == Some(FIDO2_SECURITY_KEY_ISSUER)
+                        && subject.is_none()
+                        && session.is_some()
+                        && credential_ref
+                            .as_ref()
+                            .is_some_and(CredentialRef::is_security_key)
+                        && strength.as_str() == SECURITY_KEY_USER_PRESENCE_STRENGTH
+                }
             },
         };
         if !method_fields_valid {
             return Err(IdentityValidationError::InvalidVerification);
         }
         validate_algorithms(method, status, &algorithms, rule)?;
+        validate_signed(method, status, signed.as_ref())?;
         Ok(Self {
             method,
             status,
@@ -870,6 +1162,7 @@ impl VerificationRecord {
             strength,
             verified_at,
             algorithms,
+            signed,
         })
     }
     pub fn method(&self) -> VerificationMethod {
@@ -901,6 +1194,30 @@ impl VerificationRecord {
     pub fn algorithms(&self) -> &[ProofAlgorithm] {
         &self.algorithms
     }
+    /// What the signature covers, when the record names it.
+    pub fn signed(&self) -> Option<&SignedDigest> {
+        self.signed.as_ref()
+    }
+    /// What the signature behind this record binds the acceptance to.
+    /// Exhaustive over methods, so a new method has no answer until one is
+    /// written. A signing method answers by its method, whatever its status,
+    /// so a record that names no coverage is never mistaken for an unsigned one.
+    pub fn signed_act(&self) -> SignedAct<'_> {
+        match self.method {
+            VerificationMethod::SecureEnclaveUserPresence
+            | VerificationMethod::Fido2SecurityKeyUserPresence => match &self.signed {
+                Some(signed) => SignedAct::Covers(signed),
+                None => SignedAct::Unrecorded,
+            },
+            VerificationMethod::JwtOperator
+            | VerificationMethod::DesktopCredential
+            | VerificationMethod::ChannelAllowlist
+            | VerificationMethod::NodeSession
+            | VerificationMethod::SourceCredential
+            | VerificationMethod::ApiClientCredential
+            | VerificationMethod::DeviceOwnerAuthentication => SignedAct::Unsigned,
+        }
+    }
 }
 impl TryFrom<VerificationRecordWire> for VerificationRecord {
     type Error = IdentityValidationError;
@@ -915,6 +1232,7 @@ impl TryFrom<VerificationRecordWire> for VerificationRecord {
             v.strength,
             v.verified_at,
             v.algorithms,
+            v.signed,
             AlgorithmsRule::Decoded,
         )
     }
@@ -1292,6 +1610,7 @@ mod tests {
             VerificationMethod::ChannelAllowlist,
             VerificationMethod::NodeSession,
             VerificationMethod::DeviceOwnerAuthentication,
+            VerificationMethod::Fido2SecurityKeyUserPresence,
         ] {
             VerificationRecord::new(
                 method,
@@ -1350,6 +1669,298 @@ mod tests {
         )
         .is_err());
         assert!(record(Some(DEVICE_OWNER_AUTHENTICATION_ISSUER), None, None).is_err());
+    }
+
+    const SECURITY_KEY_REF: &str = "security-key:sk_33c0dabe7ef94071a321966b3819b3e5";
+
+    fn signed_projection() -> SignedDigest {
+        SignedDigest::new(SignedCoverage::MaterialProjection { version: 1 }, [7; 32]).unwrap()
+    }
+
+    fn signed_secret(purpose: SecretActPurpose) -> SignedDigest {
+        SignedDigest::new(
+            SignedCoverage::SecretAct {
+                purpose,
+                version: 1,
+            },
+            [7; 32],
+        )
+        .unwrap()
+    }
+
+    fn security_key(algorithm: ProofAlgorithm) -> VerificationRecord {
+        VerificationRecord::security_key_user_presence(
+            "ceremony-1".into(),
+            CredentialRef::new(SECURITY_KEY_REF).unwrap(),
+            algorithm,
+            signed_projection(),
+            10,
+        )
+        .unwrap()
+    }
+
+    /// A security-key record names the CTAP2 scheme, its ceremony, its registry
+    /// record, one ES256 or EdDSA algorithm and the projection it signed, and
+    /// no subject; every malformed variant of its wire form is refused.
+    #[test]
+    fn a_security_key_record_round_trips_and_refuses_every_malformed_field() {
+        let record = security_key(ProofAlgorithm::P256EcdsaSha256);
+        let wire = serde_json::to_value(&record).unwrap();
+        assert_eq!(wire["method"], "fido2_security_key_user_presence");
+        assert_eq!(wire["issuer"], FIDO2_SECURITY_KEY_ISSUER);
+        assert_eq!(wire["strength"], SECURITY_KEY_USER_PRESENCE_STRENGTH);
+        assert_eq!(
+            wire["signed"],
+            json!({"encoding": "material_projection", "version": 1, "digest_sha256": "07".repeat(32)})
+        );
+        assert_eq!(
+            serde_json::from_value::<VerificationRecord>(wire.clone()).unwrap(),
+            record
+        );
+        assert_eq!(record.signed_act(), SignedAct::Covers(&signed_projection()));
+        let eddsa = security_key(ProofAlgorithm::Ed25519);
+        assert_eq!(eddsa.algorithms(), [ProofAlgorithm::Ed25519]);
+        // A key also signs secret acts, each named with its purpose.
+        for (purpose, wire_purpose) in [
+            (SecretActPurpose::Slot, "slot"),
+            (SecretActPurpose::Issue, "issue"),
+            (SecretActPurpose::Reset, "reset"),
+            (SecretActPurpose::Restore, "restore"),
+        ] {
+            let secret = VerificationRecord::security_key_user_presence(
+                "ceremony-2".into(),
+                CredentialRef::new(SECURITY_KEY_REF).unwrap(),
+                ProofAlgorithm::Ed25519,
+                signed_secret(purpose),
+                10,
+            )
+            .unwrap();
+            let encoded = serde_json::to_value(&secret).unwrap();
+            assert_eq!(
+                encoded["signed"],
+                json!({"encoding": "secret_act", "purpose": wire_purpose, "version": 1, "digest_sha256": "07".repeat(32)})
+            );
+            assert_eq!(
+                serde_json::from_value::<VerificationRecord>(encoded).unwrap(),
+                secret
+            );
+        }
+
+        let digest = "07".repeat(32);
+        for (label, field, value) in [
+            (
+                "wrong issuer",
+                "issuer",
+                json!(DEVICE_OWNER_AUTHENTICATION_ISSUER),
+            ),
+            ("subject", "subject", json!("mitch")),
+            ("no session", "session", json!(null)),
+            ("no credential", "credential_ref", json!(null)),
+            (
+                "raw credential id",
+                "credential_ref",
+                json!("security-key:mN3kq0Zp-7wX_bYv2LrT9sQeUa4HcJgDf6iOlK1nBzRy"),
+            ),
+            (
+                "bare registry id",
+                "credential_ref",
+                json!("sk_33c0dabe7ef94071a321966b3819b3e5"),
+            ),
+            (
+                "another record kind",
+                "credential_ref",
+                json!("security-key:cae_33c0dabe7ef94071a321966b3819b3e5"),
+            ),
+            (
+                "other strength",
+                "strength",
+                json!("device_owner_authentication"),
+            ),
+            ("no algorithm", "algorithms", json!([])),
+            (
+                "two algorithms",
+                "algorithms",
+                json!(["p256_ecdsa_sha256", "ed25519"]),
+            ),
+            ("post-quantum algorithm", "algorithms", json!(["ml_dsa_65"])),
+            ("no coverage", "signed", json!(null)),
+            (
+                "version 0",
+                "signed",
+                json!({"encoding": "material_projection", "version": 0, "digest_sha256": digest}),
+            ),
+            (
+                "no encoding",
+                "signed",
+                json!({"version": 1, "digest_sha256": digest}),
+            ),
+            (
+                "unknown encoding",
+                "signed",
+                json!({"encoding": "act_digest", "version": 1, "digest_sha256": digest}),
+            ),
+            (
+                "secret act without purpose",
+                "signed",
+                json!({"encoding": "secret_act", "version": 1, "digest_sha256": digest}),
+            ),
+            (
+                "material projection with purpose",
+                "signed",
+                json!({"encoding": "material_projection", "purpose": "slot", "version": 1, "digest_sha256": digest}),
+            ),
+            (
+                "unknown purpose",
+                "signed",
+                json!({"encoding": "secret_act", "purpose": "export", "version": 1, "digest_sha256": digest}),
+            ),
+            (
+                "short digest",
+                "signed",
+                json!({"encoding": "material_projection", "version": 1, "digest_sha256": "07".repeat(31)}),
+            ),
+            (
+                "uppercase digest",
+                "signed",
+                json!({"encoding": "material_projection", "version": 1, "digest_sha256": "AB".repeat(32)}),
+            ),
+            (
+                "coverage carrying bytes",
+                "signed",
+                json!({"encoding": "material_projection", "version": 1, "digest_sha256": digest, "bytes": "x"}),
+            ),
+        ] {
+            let mut malformed = wire.clone();
+            malformed[field] = value;
+            assert!(
+                serde_json::from_value::<VerificationRecord>(malformed).is_err(),
+                "accepted a security-key record with {label}"
+            );
+        }
+        for missing in ["algorithms", "signed"] {
+            let mut value = wire.clone();
+            value.as_object_mut().unwrap().remove(missing);
+            assert!(
+                serde_json::from_value::<VerificationRecord>(value).is_err(),
+                "a security-key record without {missing} decoded"
+            );
+        }
+        // The generic constructor names no coverage, so it cannot write one.
+        assert_eq!(
+            VerificationRecord::new(
+                VerificationMethod::Fido2SecurityKeyUserPresence,
+                VerificationStatus::Verified,
+                Some(FIDO2_SECURITY_KEY_ISSUER.into()),
+                None,
+                Some("ceremony-1".into()),
+                Some(CredentialRef::new(SECURITY_KEY_REF).unwrap()),
+                VerificationStrength::new(SECURITY_KEY_USER_PRESENCE_STRENGTH).unwrap(),
+                10,
+                vec![ProofAlgorithm::P256EcdsaSha256],
+            )
+            .unwrap_err(),
+            IdentityValidationError::InvalidSignedDigest
+        );
+    }
+
+    /// The registry form is admitted by the shared `CredentialRef` rule as a
+    /// record id; a raw credential id never is a security-key reference.
+    #[test]
+    fn a_security_key_ref_is_the_registry_record_never_the_credential_id() {
+        assert!(CredentialRef::new(SECURITY_KEY_REF)
+            .unwrap()
+            .is_security_key());
+        // A credential id rendered as hex is refused outright, labelled or not.
+        for raw in [
+            "ab".repeat(48),
+            format!("security-key:{}", "ab".repeat(16)),
+            format!("security-key:sk_{}", "AB".repeat(16)),
+        ] {
+            assert_eq!(
+                CredentialRef::new(&raw).unwrap_err(),
+                IdentityValidationError::UnsafeCredentialRef,
+                "{raw}"
+            );
+        }
+        for not_a_key in [
+            "desktop_operator_credential",
+            "security-key:mN3kq0Zp-7wX_bYv2LrT9sQeUa4HcJgDf6iOlK1nBzRy",
+            "security-key:cae_33c0dabe7ef94071a321966b3819b3e5",
+            "security-key/sk_33c0dabe7ef94071a321966b3819b3e5",
+            "sk_33c0dabe7ef94071a321966b3819b3e5",
+        ] {
+            assert!(
+                !CredentialRef::new(not_a_key).unwrap().is_security_key(),
+                "{not_a_key}"
+            );
+        }
+    }
+
+    /// Only a signing method's verified record names what it signed. Every
+    /// other record, or a record that verified nothing, cannot claim one.
+    #[test]
+    fn only_a_verified_signing_record_may_name_what_it_signed() {
+        let device_owner = VerificationRecord::new(
+            VerificationMethod::DeviceOwnerAuthentication,
+            VerificationStatus::Verified,
+            Some(DEVICE_OWNER_AUTHENTICATION_ISSUER.into()),
+            None,
+            None,
+            Some(CredentialRef::new("desktop_operator_credential").unwrap()),
+            VerificationStrength::new("device_owner_authentication").unwrap(),
+            10,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(device_owner.signed_act(), SignedAct::Unsigned);
+        let unverified = VerificationRecord::new(
+            VerificationMethod::Fido2SecurityKeyUserPresence,
+            VerificationStatus::None,
+            None,
+            None,
+            None,
+            None,
+            VerificationStrength::new("none").unwrap(),
+            10,
+            Vec::new(),
+        )
+        .unwrap();
+        // A signing method with nothing to show is never read as unsigned.
+        assert_eq!(unverified.signed_act(), SignedAct::Unrecorded);
+        for record in [device_owner, verification(), unverified] {
+            for signed in [signed_projection(), signed_secret(SecretActPurpose::Slot)] {
+                assert_eq!(
+                    record.clone().with_signed(signed.clone()).unwrap_err(),
+                    IdentityValidationError::InvalidSignedDigest
+                );
+                let mut wire = serde_json::to_value(&record).unwrap();
+                wire["signed"] = serde_json::to_value(signed).unwrap();
+                assert!(serde_json::from_value::<VerificationRecord>(wire).is_err());
+            }
+        }
+
+        // A phone approval written before coverage was recorded names none and
+        // never carries; one that names its material projection round-trips
+        // with it. A phone never signs a secret act.
+        let phone: VerificationRecord = serde_json::from_value(json!({"method":"secure_enclave_user_presence","status":"verified","issuer":"iss","subject":"sub","session":"ceremony-1","credential_ref":"companion-enrollment/e-1","strength":"service-verified-phone-approval","verified_at":1})).unwrap();
+        assert_eq!(phone.signed_act(), SignedAct::Unrecorded);
+        assert_eq!(
+            phone
+                .clone()
+                .with_signed(signed_secret(SecretActPurpose::Restore))
+                .unwrap_err(),
+            IdentityValidationError::InvalidSignedDigest
+        );
+        let projected = phone.with_signed(signed_projection()).unwrap();
+        assert_eq!(
+            projected.signed_act(),
+            SignedAct::Covers(&signed_projection())
+        );
+        assert_eq!(
+            serde_json::from_value::<VerificationRecord>(serde_json::to_value(&projected).unwrap())
+                .unwrap(),
+            projected
+        );
     }
 
     #[test]

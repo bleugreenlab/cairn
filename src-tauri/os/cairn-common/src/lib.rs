@@ -58,6 +58,7 @@ pub mod runtime;
 pub mod scratch;
 pub mod secret_slot;
 pub mod security;
+pub mod security_key;
 pub mod service;
 pub mod shell_words;
 pub mod skip_ledger;

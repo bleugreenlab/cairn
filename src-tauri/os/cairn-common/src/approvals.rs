@@ -1050,7 +1050,9 @@ pub fn validate_display_text(
     Ok(())
 }
 
-fn put_text(out: &mut Vec<u8>, value: &str) -> Result<(), ApprovalContractError> {
+/// A `u32` big-endian length and the UTF-8 bytes: the field encoding every
+/// signed act shares, the request material projection included.
+pub(crate) fn put_text(out: &mut Vec<u8>, value: &str) -> Result<(), ApprovalContractError> {
     let len = u32::try_from(value.len()).map_err(|_| ApprovalContractError::LengthOverflow)?;
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(value.as_bytes());

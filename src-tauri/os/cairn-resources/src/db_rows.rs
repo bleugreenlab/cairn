@@ -1421,6 +1421,14 @@ pub(crate) async fn produce(
     if table == RESERVED_TABLE_SEGMENT {
         return line(reserved_table_segment_refusal(&store.root), affordance);
     }
+    if let Some(table) = cairn_db::storage::names_protected_table(table) {
+        return RenderedResource::failed(
+            format!(
+                "`{table}` is protected: it holds credential material no resource read reaches"
+            ),
+            affordance,
+        );
+    }
     let shape = match load_shape(store.db, table).await {
         Ok(Some(shape)) => shape,
         Ok(None) => return line(no_table(&store.root, table), affordance),

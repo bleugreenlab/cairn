@@ -3169,7 +3169,7 @@ mod fenced_command_acceptance {
     }
 
     /// The card's printed document, as `fenced_command::facts` builds it.
-    fn card_document(floor: &str) -> serde_json::Value {
+    pub(super) fn card_document(floor: &str) -> serde_json::Value {
         let act = act();
         json!({
             "executor": {"name": "studio", "os": "macos", "executorId": act.executor_id, "deviceId": act.device_id, "credentialFloor": floor},
@@ -3727,7 +3727,10 @@ mod restart_carry {
 
     /// A new runner over the same database, booted in a later second than
     /// everything written above, with a fresh consumer of `kind`.
-    async fn restart(orch: Orchestrator, kind: RequestKind) -> (Orchestrator, Arc<TestConsumer>) {
+    pub(super) async fn restart(
+        orch: Orchestrator,
+        kind: RequestKind,
+    ) -> (Orchestrator, Arc<TestConsumer>) {
         let db = orch.db.clone();
         let config = orch.config_dir.clone();
         drop(orch);
@@ -3749,7 +3752,7 @@ mod restart_carry {
 
     /// The executor as it measures after its own restart: a new boot and
     /// build, the floor re-measured, and `scratch` as the node's head.
-    fn remeasured(consumer: &TestConsumer, scratch: Option<&str>) {
+    pub(super) fn remeasured(consumer: &TestConsumer, scratch: Option<&str>) {
         *consumer.facts.lock().unwrap() = ActorFacts {
             document: json!({"source":"test-only physical evidence"}),
             running_version: None,
@@ -3772,7 +3775,7 @@ mod restart_carry {
         };
     }
 
-    fn machine_back(
+    pub(super) fn machine_back(
         orch: &Orchestrator,
     ) -> tokio::sync::mpsc::UnboundedReceiver<cairn_common::executor_protocol::ExecutorMessage>
     {
@@ -4487,6 +4490,7 @@ mod secret_slot_supply {
                     binding,
                     source: SlotSource::Typed,
                     source_path: None,
+                    security_key: None,
                     values: BTreeMap::from([
                         (
                             "accessKeyId".to_string(),
@@ -4583,6 +4587,181 @@ mod secret_slot_supply {
                 .expose()
                 .to_string()
         })
+    }
+
+    /// A keyed supply through the production path. A tap over a hash the
+    /// runner never issued is refused before the claim, so the store, the
+    /// slot row and the grants are untouched. A tap whose final transaction
+    /// fails after the store write leaves its claim open (outcome unknown),
+    /// the slot unbound and the card open; presented again it writes nothing,
+    /// and a fresh tap still supplies. A valid tap claims, writes and settles
+    /// once: the claim ends `done`, one proof names the attempt, the store's
+    /// provenance and the resume text name the key. Presented again, the
+    /// spent tap writes nothing.
+    #[tokio::test]
+    async fn a_key_tap_claims_its_slot_supply_before_writing_and_settles_once() {
+        use super::security_key_acceptance::{
+            desktop, enroll, proof_attempts, scope as key_scope, Authenticator,
+        };
+        use cairn_db::storage::security_key_ceremonies::CeremonyId;
+        use cairn_db::storage::security_key_effect_claims::{self as claims, ClaimOutcome};
+        use sha2::{Digest, Sha256};
+
+        let orch = installed().await;
+        let name = "s3.keyed";
+        let filed = file_slot(&orch, name, false).await;
+        let [authenticator, _] = Authenticator::both();
+        enroll(&orch, &authenticator).await;
+        let card = get(&orch, &filed.request.id).await.unwrap().unwrap();
+        let scope = key_scope(&orch);
+        let input = |key: Option<secret_slot::SupplyKey>| secret_slot::Supply {
+            id: card.id.clone(),
+            revision: card.revision,
+            facts_version: card.facts.as_ref().unwrap().version,
+            binding: binding(),
+            source: SlotSource::Typed,
+            source_path: None,
+            security_key: key,
+            values: BTreeMap::from([
+                (
+                    "accessKeyId".to_string(),
+                    Zeroizing::new(ACCESS.to_string()),
+                ),
+                (
+                    "secretAccessKey".to_string(),
+                    Zeroizing::new(SECRET.to_string()),
+                ),
+            ]),
+        };
+        let keyed = |presented| {
+            Some(secret_slot::SupplyKey {
+                scope: scope.clone(),
+                presented,
+            })
+        };
+        let (principal, template) = desktop();
+        let untouched = |orch: &Orchestrator| {
+            let db = orch.db.local.clone();
+            async move {
+                let stored = crate::security::broker::slot::stored(&SlotScope::Workspace, name);
+                let row = cairn_db::storage::secret_slots::get_slot(
+                    &db,
+                    crate::authorization::WORKSPACE_ID,
+                    &SlotScope::Workspace,
+                    name,
+                )
+                .await
+                .unwrap();
+                stored.unwrap().is_none() && row.is_none()
+            }
+        };
+
+        let challenge = secret_slot::prepare_supply_with_key(&orch, &input(None), &scope)
+            .await
+            .unwrap();
+        let mut forged = challenge.clone();
+        forged.client_data_hash = Sha256::digest(b"").into();
+        let refused = secret_slot::supply(
+            &orch,
+            input(keyed(authenticator.tap(&forged, 1))),
+            &principal,
+            &template,
+        )
+        .await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(untouched(&orch).await);
+        let id = CeremonyId::parse(&challenge.ceremony_id).unwrap();
+        assert!(claims::get(&orch.db.local, &scope, &id)
+            .await
+            .unwrap()
+            .is_none());
+
+        // The final transaction fails after the sealed store was written.
+        orch.db
+            .local
+            .exclusive(|c| Box::pin(async move {
+                c.execute_batch("CREATE TRIGGER fail_key_proof BEFORE INSERT ON security_key_proofs BEGIN SELECT RAISE(ABORT,'injected proof failure'); END;").await?;
+                Ok(())
+            }))
+            .await
+            .unwrap();
+        let challenge = secret_slot::prepare_supply_with_key(&orch, &input(None), &scope)
+            .await
+            .unwrap();
+        let lost = authenticator.tap(&challenge, 3);
+        let failed =
+            secret_slot::supply(&orch, input(keyed(lost.clone())), &principal, &template).await;
+        assert!(failed.is_err(), "{failed:?}");
+        sql(&orch, "DROP TRIGGER fail_key_proof").await;
+        let id = CeremonyId::parse(&challenge.ceremony_id).unwrap();
+        let claim = claims::get(&orch.db.local, &scope, &id).await.unwrap();
+        assert_eq!(claim.unwrap().outcome, ClaimOutcome::Claimed);
+        assert_eq!(stored(name).generation, 1, "the store was written");
+        let unbound = cairn_db::storage::secret_slots::get_slot(
+            &orch.db.local,
+            crate::authorization::WORKSPACE_ID,
+            &SlotScope::Workspace,
+            name,
+        )
+        .await
+        .unwrap();
+        assert!(unbound.is_none());
+        assert!(proof_attempts(&orch).await.is_empty());
+        let card_now = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(card_now.state, RequestState::Open);
+        assert!(
+            secret_slot::supply(&orch, input(keyed(lost)), &principal, &template)
+                .await
+                .is_err()
+        );
+        assert_eq!(stored(name).generation, 1, "the spent tap wrote again");
+        let claim = claims::get(&orch.db.local, &scope, &id).await.unwrap();
+        assert_eq!(claim.unwrap().outcome, ClaimOutcome::Claimed);
+
+        let challenge = secret_slot::prepare_supply_with_key(&orch, &input(None), &scope)
+            .await
+            .unwrap();
+        let presented = authenticator.tap(&challenge, 5);
+        let done = accepted(
+            secret_slot::supply(
+                &orch,
+                input(keyed(presented.clone())),
+                &principal,
+                &template,
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(done.state, RequestState::Done);
+        let id = CeremonyId::parse(&challenge.ceremony_id).unwrap();
+        let claim = claims::get(&orch.db.local, &scope, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.outcome, ClaimOutcome::Done);
+        assert_eq!(claim.act, "secret_slot_supply");
+        assert_eq!(proof_attempts(&orch).await.len(), 1);
+        let meta = stored(name);
+        assert_eq!(meta.generation, 2);
+        let supplier: AppearanceSnapshot =
+            serde_json::from_value(meta.provenance.supplier_appearance.clone().unwrap()).unwrap();
+        assert_eq!(
+            supplier.evidence().verification.method(),
+            VerificationMethod::Fido2SecurityKeyUserPresence
+        );
+        assert!(
+            wait::render_outcome(&done).contains("security key"),
+            "{}",
+            wait::render_outcome(&done)
+        );
+
+        assert!(
+            secret_slot::supply(&orch, input(keyed(presented)), &principal, &template)
+                .await
+                .is_err()
+        );
+        assert_eq!(stored(name).generation, 2);
+        assert_eq!(proof_attempts(&orch).await.len(), 1);
     }
 
     #[test]
@@ -5019,6 +5198,7 @@ mod secret_slot_supply {
                         binding,
                         source: SlotSource::Typed,
                         source_path: None,
+                        security_key: None,
                         values: BTreeMap::from([(
                             "token".to_string(),
                             Zeroizing::new(token.into()),
@@ -5358,6 +5538,7 @@ mod secret_slot_supply {
                     },
                     source: SlotSource::Typed,
                     source_path: None,
+                    security_key: None,
                     values: BTreeMap::from([(
                         "token".to_string(),
                         Zeroizing::new(LINEAR_TOKEN.into()),
@@ -6119,6 +6300,787 @@ mod outcome_delivery {
         let line = &sent.iter().find(|n| n.0 == "thread-job").unwrap().2;
         for builder in &homes {
             assert!(line.contains(builder.as_str()), "{line}");
+        }
+    }
+}
+
+/// A security-key tap accepting an operator request, end to end through the
+/// production prepare, verifier and settlement, with a software authenticator
+/// producing real ES256 and Ed25519 signatures over CTAP2 authenticator data.
+mod security_key_acceptance {
+    use super::fenced_command_acceptance::{act, card_document, device_owner, filed_with};
+    use super::restart_carry::{machine_back, remeasured, restart};
+    use super::*;
+    use crate::security::security_key_acts::DESKTOP_OPERATOR_CREDENTIAL_REF;
+    use cairn_common::identity::SignedCoverage;
+    use cairn_common::requests::materiality::FactField;
+    use cairn_common::security_key::{
+        ActAssertion, ActChallenge, Assertion, Attachment, Protocol, PublicKey, RP_ID,
+    };
+    use cairn_db::storage::security_key_ceremonies::{
+        self as ceremonies, CeremonyId, CeremonyState,
+    };
+    use cairn_db::storage::security_keys::{
+        self as keys, CredentialMaterial, NewSecurityKey, PendingInsert, SecurityKeyLabel,
+        SecurityKeyScope, UnverifiedAttestation,
+    };
+    use security_key::{
+        accept_request_key_verification, prepare_request_key_verification, RequestKeyChallenge,
+    };
+    use sha2::{Digest, Sha256};
+
+    const CREDENTIAL: [u8; 48] = [0x5a; 48];
+    const SECOND_CREDENTIAL: [u8; 48] = [0x6b; 48];
+
+    pub(super) enum Authenticator {
+        Es256(p256::ecdsa::SigningKey),
+        Ed25519(ed25519_dalek::SigningKey),
+    }
+
+    impl Authenticator {
+        pub(super) fn both() -> [Self; 2] {
+            [
+                Self::Es256(p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap()),
+                Self::Ed25519(ed25519_dalek::SigningKey::from_bytes(&[9; 32])),
+            ]
+        }
+
+        /// The credential id it was registered under; each software key has
+        /// its own, so both can be enrolled at once.
+        pub(super) fn credential(&self) -> Vec<u8> {
+            match self {
+                Self::Es256(_) => CREDENTIAL.to_vec(),
+                Self::Ed25519(_) => SECOND_CREDENTIAL.to_vec(),
+            }
+        }
+
+        fn public(&self) -> PublicKey {
+            match self {
+                Self::Es256(key) => {
+                    let point = key.verifying_key().to_encoded_point(false);
+                    PublicKey::Es256 {
+                        x: point.x().unwrap().as_slice().try_into().unwrap(),
+                        y: point.y().unwrap().as_slice().try_into().unwrap(),
+                    }
+                }
+                Self::Ed25519(key) => PublicKey::Ed25519 {
+                    x: key.verifying_key().to_bytes(),
+                },
+            }
+        }
+
+        /// A CTAP2 assertion with user presence over the issued hash.
+        pub(super) fn tap(&self, challenge: &ActChallenge, counter: u32) -> ActAssertion {
+            let mut data = Sha256::digest(RP_ID.as_bytes()).to_vec();
+            data.push(0x01);
+            data.extend_from_slice(&counter.to_be_bytes());
+            let mut message = data.clone();
+            message.extend_from_slice(&challenge.client_data_hash);
+            let signature = match self {
+                Self::Es256(key) => {
+                    use p256::ecdsa::signature::Signer;
+                    let signature: p256::ecdsa::Signature = key.sign(&message);
+                    signature.to_der().as_bytes().to_vec()
+                }
+                Self::Ed25519(key) => ed25519_dalek::Signer::sign(key, &message)
+                    .to_bytes()
+                    .to_vec(),
+            };
+            ActAssertion {
+                ceremony_id: challenge.ceremony_id.clone(),
+                assertion: Assertion {
+                    credential_id: self.credential(),
+                    authenticator_data: data,
+                    signature,
+                    protocol: Protocol::Ctap2,
+                    attachment: Attachment::CrossPlatform,
+                },
+            }
+        }
+    }
+
+    pub(super) fn scope(orch: &Orchestrator) -> SecurityKeyScope {
+        SecurityKeyScope::new(
+            orch.anon_device_manager.device_id(),
+            DESKTOP_OPERATOR_CREDENTIAL_REF,
+        )
+        .unwrap()
+    }
+
+    /// The desktop operator's credential-proven appearance a tap raises.
+    pub(super) fn desktop() -> (PrincipalRef, AppearanceSnapshot) {
+        let principal = PrincipalRef::Machine {
+            device_id: "test-device".into(),
+        };
+        let verification = VerificationRecord::new(
+            VerificationMethod::DesktopCredential,
+            VerificationStatus::Verified,
+            None,
+            None,
+            None,
+            Some(CredentialRef::new(DESKTOP_OPERATOR_CREDENTIAL_REF).unwrap()),
+            VerificationStrength::new("desktop_credential").unwrap(),
+            1,
+            Vec::new(),
+        )
+        .unwrap();
+        let evidence = AppearanceEvidence::new(
+            AppearanceTransport::AuthenticatedDesktop,
+            Address::Desktop {
+                device_id: "test-device".into(),
+            },
+            verification,
+            1,
+            None,
+        )
+        .unwrap();
+        let appearance =
+            AppearanceSnapshot::new(principal.clone(), evidence, vec![], None).unwrap();
+        (principal, appearance)
+    }
+
+    pub(super) async fn enroll(orch: &Orchestrator, authenticator: &Authenticator) {
+        let public = authenticator.public();
+        let key = NewSecurityKey {
+            scope: scope(orch),
+            label: SecurityKeyLabel::new("Desk key").unwrap(),
+            material: CredentialMaterial::new(
+                authenticator.credential(),
+                &public.to_cose(),
+                public.algorithm(),
+            )
+            .unwrap(),
+            registration_counter: 0,
+            attestation: UnverifiedAttestation::new("packed", [1; 16], None).unwrap(),
+            created_at_ms: 1,
+        };
+        let PendingInsert::Inserted(id) = keys::insert_pending(&orch.db.local, &key).await.unwrap()
+        else {
+            panic!("key not inserted");
+        };
+        let (principal, appearance) = device_owner(chrono::Utc::now().timestamp_millis());
+        let scope = scope(orch);
+        orch.db
+            .local
+            .write(move |conn| {
+                let (scope, id, principal, appearance) = (
+                    scope.clone(),
+                    id.clone(),
+                    principal.clone(),
+                    appearance.clone(),
+                );
+                Box::pin(async move {
+                    keys::activate_conn(conn, &scope, &id, 0, &principal, &appearance, 2).await
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A fenced-command card whose facts document is the printed card, as
+    /// production builds it: every fact in it has a ruling, so it can be
+    /// projected and signed.
+    async fn filed_card(orch: &Orchestrator) -> (OperatorRequest, Arc<TestConsumer>) {
+        let (card, consumer) = filed_with(orch, act()).await;
+        consumer.facts.lock().unwrap().document = card_document("holds");
+        refresh_facts(orch, &card.id).await.unwrap();
+        (get(orch, &card.id).await.unwrap().unwrap(), consumer)
+    }
+
+    async fn prepare(orch: &Orchestrator, card: &OperatorRequest) -> Result<ActChallenge, String> {
+        let (principal, template) = desktop();
+        match prepare_request_key_verification(
+            orch,
+            &card.id,
+            card.revision,
+            card.facts.as_ref().unwrap().version,
+            &principal,
+            &template,
+        )
+        .await?
+        {
+            RequestKeyChallenge::Issued(challenge) => Ok(challenge),
+            RequestKeyChallenge::Changed(outcome) => Err(format!("changed: {outcome:?}")),
+        }
+    }
+
+    async fn submit(
+        orch: &Orchestrator,
+        card: &OperatorRequest,
+        presented: &ActAssertion,
+    ) -> Result<AcceptOutcome, String> {
+        let (principal, template) = desktop();
+        accept_request_key_verification(
+            orch,
+            &card.id,
+            card.revision,
+            card.facts.as_ref().unwrap().version,
+            &principal,
+            &template,
+            presented,
+        )
+        .await
+    }
+
+    async fn ceremony(orch: &Orchestrator, challenge: &ActChallenge) -> CeremonyState {
+        let id = CeremonyId::parse(&challenge.ceremony_id).unwrap();
+        ceremonies::get(&orch.db.local, &scope(orch), &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+    }
+
+    pub(super) async fn proof_attempts(orch: &Orchestrator) -> Vec<String> {
+        orch.db
+            .local
+            .query_all("SELECT attempt_id FROM security_key_proofs", (), |row| {
+                row.text(0)
+            })
+            .await
+            .unwrap()
+    }
+
+    /// A real tap accepts the card it signed, exactly once. The executor
+    /// witness and the node's scratch moved between issue and touch, which
+    /// the projection leaves out: they carry, the acceptance binds the
+    /// current witness and scratch under a fresh binding and records both
+    /// moves, and the record names the digest the key signed. The consumed
+    /// assertion, presented again, accepts nothing.
+    #[tokio::test]
+    async fn a_real_tap_accepts_its_card_once_and_carries_a_witness_and_scratch_move() {
+        for authenticator in Authenticator::both() {
+            let orch = fixture().await;
+            let (card, consumer) = filed_card(&orch).await;
+            enroll(&orch, &authenticator).await;
+            let challenge = prepare(&orch, &card).await.unwrap();
+            assert_eq!(
+                challenge.allow_credentials,
+                vec![authenticator.credential()]
+            );
+
+            {
+                let mut facts = consumer.facts.lock().unwrap();
+                let current = facts.fenced_command.as_mut().unwrap();
+                current.witness.connection_generation = 5;
+                current.scratch_head = Some("h2".into());
+            }
+            let presented = authenticator.tap(&challenge, 7);
+            let accepted = accepted(submit(&orch, &card, &presented).await).unwrap();
+            assert_eq!(accepted.state, RequestState::Accepted);
+            assert_eq!(ceremony(&orch, &challenge).await, CeremonyState::Consumed);
+
+            let attempts = proof_attempts(&orch).await;
+            assert_eq!(attempts.len(), 1);
+            let attempt = store::get_attempt(&orch.db.local, &attempts[0])
+                .await
+                .unwrap()
+                .unwrap();
+            let acceptance = &attempt.acceptance;
+            let record = &acceptance.appearance.evidence().verification;
+            assert_eq!(
+                record.method(),
+                VerificationMethod::Fido2SecurityKeyUserPresence
+            );
+            assert_eq!(record.session(), Some(challenge.ceremony_id.as_str()));
+            let signed = record.signed().unwrap();
+            assert_eq!(
+                *signed.coverage(),
+                SignedCoverage::MaterialProjection { version: 1 }
+            );
+            assert_eq!(
+                signed.digest_sha256(),
+                hex::encode(challenge.client_data_hash)
+            );
+            let fenced = acceptance.fenced_command.as_ref().unwrap();
+            assert_eq!(fenced.witness.connection_generation, 5);
+            assert!(acceptance.binding.names(&registry::act_digest(
+                acceptance.kind,
+                acceptance.target.as_deref(),
+                Some(fenced),
+            )));
+            assert_eq!(fenced.scratch_head.as_deref(), Some("h2"));
+            for field in [FactField::ConnectionGeneration, FactField::ScratchHead] {
+                assert!(
+                    acceptance
+                        .rebound
+                        .iter()
+                        .any(|change| change.field == field),
+                    "{field:?}: {:?}",
+                    acceptance.rebound
+                );
+            }
+
+            assert!(submit(&orch, &card, &presented).await.is_err());
+            assert_eq!(proof_attempts(&orch).await.len(), 1);
+        }
+    }
+
+    /// No key, no ceremony: the press fails rather than asking for Touch ID.
+    /// A ceremony whose card can no longer be accepted as shown answers
+    /// `changed` and ends unconsumed; a tap over another card's challenge or
+    /// a hash the runner never issued accepts nothing.
+    #[tokio::test]
+    async fn only_the_issued_challenge_for_the_card_as_shown_accepts() {
+        let orch = fixture().await;
+        let (card, consumer) = filed_card(&orch).await;
+        assert!(prepare(&orch, &card).await.is_err());
+        let [authenticator, _] = Authenticator::both();
+        enroll(&orch, &authenticator).await;
+
+        let challenge = prepare(&orch, &card).await.unwrap();
+        let mut forged = challenge.clone();
+        forged.client_data_hash = Sha256::digest(b"").into();
+        assert!(submit(&orch, &card, &authenticator.tap(&forged, 1))
+            .await
+            .is_err());
+        assert_eq!(ceremony(&orch, &challenge).await, CeremonyState::Failed);
+
+        let challenge = prepare(&orch, &card).await.unwrap();
+        *consumer.facts_error.lock().unwrap() = Some("studio is offline".into());
+        let outcome = submit(&orch, &card, &authenticator.tap(&challenge, 2))
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, AcceptOutcome::Changed { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(ceremony(&orch, &challenge).await, CeremonyState::Changed);
+        assert!(proof_attempts(&orch).await.is_empty());
+        assert_eq!(
+            get(&orch, &card.id).await.unwrap().unwrap().state,
+            RequestState::Open
+        );
+    }
+
+    /// A confinement fact the projection covers, moved between issue and
+    /// tap, never carries: the tap answers `changed` and ends its ceremony
+    /// unconsumed, the republished card refuses the spent tap, and only a
+    /// fresh ceremony over the new facts accepts.
+    #[tokio::test]
+    async fn a_moved_floor_or_sandbox_is_asked_again_under_a_fresh_ceremony() {
+        let [authenticator, _] = Authenticator::both();
+        let mut unconfined = card_document("holds");
+        unconfined["sandbox"] = json!("unconfined");
+        for (field, moved) in [
+            (
+                FactField::CredentialFloor,
+                card_document("cannot be applied"),
+            ),
+            (FactField::SandboxMode, unconfined),
+        ] {
+            let orch = fixture().await;
+            let (card, consumer) = filed_card(&orch).await;
+            enroll(&orch, &authenticator).await;
+            let challenge = prepare(&orch, &card).await.unwrap();
+            consumer.facts.lock().unwrap().document = moved;
+            let (request, changes) =
+                match submit(&orch, &card, &authenticator.tap(&challenge, 1)).await {
+                    Ok(AcceptOutcome::Changed {
+                        request, changes, ..
+                    }) => (request, changes),
+                    other => panic!("{field:?} must be read again: {other:?}"),
+                };
+            assert!(changes.iter().any(|c| c.field == field), "{changes:?}");
+            assert_eq!(ceremony(&orch, &challenge).await, CeremonyState::Changed);
+            assert!(proof_attempts(&orch).await.is_empty());
+            assert!(request.facts.as_ref().unwrap().version > card.facts.as_ref().unwrap().version);
+
+            assert!(submit(&orch, &request, &authenticator.tap(&challenge, 2))
+                .await
+                .is_err());
+            let fresh = prepare(&orch, &request).await.unwrap();
+            assert_ne!(fresh.ceremony_id, challenge.ceremony_id);
+            assert_ne!(fresh.client_data_hash, challenge.client_data_hash);
+            let accepted =
+                accepted(submit(&orch, &request, &authenticator.tap(&fresh, 3)).await).unwrap();
+            assert_eq!(accepted.state, RequestState::Accepted);
+            assert_eq!(proof_attempts(&orch).await.len(), 1);
+        }
+    }
+
+    async fn revoke(orch: &Orchestrator, authenticator: &Authenticator) {
+        let scope = scope(orch);
+        let id = keys::protected_by_credential(&orch.db.local, &scope, &authenticator.credential())
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let (principal, appearance) = device_owner(chrono::Utc::now().timestamp_millis());
+        let revoked = orch
+            .db
+            .local
+            .write(move |conn| {
+                let (scope, id, principal, appearance) = (
+                    scope.clone(),
+                    id.clone(),
+                    principal.clone(),
+                    appearance.clone(),
+                );
+                Box::pin(async move {
+                    keys::revoke_conn(conn, &scope, &id, &principal, &appearance, 3).await
+                })
+            })
+            .await
+            .unwrap();
+        assert!(matches!(revoked, keys::Revocation::Revoked(_)));
+    }
+
+    async fn high_water(orch: &Orchestrator) -> u32 {
+        keys::active_keys(&orch.db.local, &scope(orch))
+            .await
+            .unwrap()[0]
+            .sign_count
+    }
+
+    /// A key revoked after its ceremony was issued approves nothing, and a
+    /// revocation reaches only the key it names. With two keys enrolled a
+    /// press offers both; once one is revoked its tap is refused, the
+    /// ceremony ends unconsumed and the card stays open, and the next press
+    /// offers only the other, whose tap accepts.
+    #[tokio::test]
+    async fn a_revoked_key_accepts_nothing_and_another_key_still_does() {
+        let [kept, revoked] = Authenticator::both();
+        let orch = fixture().await;
+        let (card, _consumer) = filed_card(&orch).await;
+        enroll(&orch, &kept).await;
+        enroll(&orch, &revoked).await;
+        let challenge = prepare(&orch, &card).await.unwrap();
+        let mut offered = challenge.allow_credentials.clone();
+        offered.sort();
+        let mut enrolled = vec![kept.credential(), revoked.credential()];
+        enrolled.sort();
+        assert_eq!(offered, enrolled);
+
+        revoke(&orch, &revoked).await;
+        assert!(submit(&orch, &card, &revoked.tap(&challenge, 1))
+            .await
+            .is_err());
+        assert_eq!(ceremony(&orch, &challenge).await, CeremonyState::Failed);
+        assert!(proof_attempts(&orch).await.is_empty());
+        assert_eq!(
+            get(&orch, &card.id).await.unwrap().unwrap().state,
+            RequestState::Open
+        );
+
+        let challenge = prepare(&orch, &card).await.unwrap();
+        assert_eq!(challenge.allow_credentials, vec![kept.credential()]);
+        let accepted = accepted(submit(&orch, &card, &kept.tap(&challenge, 1)).await).unwrap();
+        assert_eq!(accepted.state, RequestState::Accepted);
+        assert_eq!(proof_attempts(&orch).await.len(), 1);
+    }
+
+    /// The card a rebuild prints, observed at `observed_at`.
+    fn rebuild_document(observed_at: i64) -> serde_json::Value {
+        json!({"observedAt": observed_at, "candidate": {"branch": "main", "commit": commit('b')}, "checks": []})
+    }
+
+    /// The card a machine lift prints, at machine revision `revision`.
+    fn drain_document(revision: u64) -> serde_json::Value {
+        json!({
+            "executor": {
+                "uri": "cairn://executors/machine",
+                "id": "machine",
+                "drainKey": cairn_config::fleet::FleetConfig::drain_key("machine").to_string(),
+            },
+            "machineRevision": revision,
+            "owners": [{"owner": "operator", "reason": "r", "generation": 7, "provenance": null}],
+        })
+    }
+
+    /// A card of `kind` whose facts document is the card that kind prints,
+    /// so it can be projected and signed.
+    async fn printed_card(
+        orch: &Orchestrator,
+        kind: RequestKind,
+    ) -> (OperatorRequest, Arc<TestConsumer>) {
+        match kind {
+            RequestKind::FencedCommand => filed_card(orch).await,
+            RequestKind::Rebuild => {
+                let consumer = register(orch, kind);
+                consumer.facts.lock().unwrap().document = rebuild_document(1);
+                (file_rebuild(orch, "run", "ship it").await, consumer)
+            }
+            RequestKind::LiftDrain => {
+                let consumer = register(orch, kind);
+                consumer.facts.lock().unwrap().document = drain_document(9);
+                (file_machine_lift(orch).await, consumer)
+            }
+            RequestKind::SecretSlot => unreachable!("a slot is supplied, never accepted"),
+        }
+    }
+
+    /// A key-tapped acceptance a runner restart interrupted is never re-bound
+    /// to the facts measured after it, in any kind. The restart moved only
+    /// facts the card does not print, and still the shared carry gate reopens
+    /// the request, because the key signed what was shown. Nothing is carried
+    /// or run, no proof is minted, the root's ceremony and the key's counter
+    /// stay where the tap left them, and accepting again takes a fresh
+    /// ceremony.
+    #[tokio::test]
+    async fn a_restart_asks_a_key_tapped_acceptance_again_in_every_kind() {
+        let [authenticator, _] = Authenticator::both();
+        for kind in [
+            RequestKind::FencedCommand,
+            RequestKind::Rebuild,
+            RequestKind::LiftDrain,
+        ] {
+            let orch = fixture().await;
+            let (card, _) = printed_card(&orch, kind).await;
+            enroll(&orch, &authenticator).await;
+            let challenge = prepare(&orch, &card).await.unwrap();
+            let presented = authenticator.tap(&challenge, 7);
+            let accepted = accepted(submit(&orch, &card, &presented).await).unwrap();
+            let parent = accepted.attempts[0].clone();
+
+            let (orch, consumer) = restart(orch, kind).await;
+            let _executor = match kind {
+                RequestKind::FencedCommand => {
+                    remeasured(&consumer, None);
+                    consumer.facts.lock().unwrap().document = card_document("holds");
+                    Some(machine_back(&orch))
+                }
+                RequestKind::Rebuild => {
+                    consumer.facts.lock().unwrap().document = rebuild_document(2);
+                    None
+                }
+                _ => {
+                    let mut facts = consumer.facts.lock().unwrap();
+                    facts.document = drain_document(10);
+                    facts.drain.as_mut().unwrap().machine_revision = 10;
+                    None
+                }
+            };
+            let outcome = carry::evaluate_gated(&orch, &parent).await.unwrap();
+            let carry::Carry::Reopened(why) = outcome else {
+                panic!("{kind:?}: a key-tapped acceptance is asked again: {outcome:?}");
+            };
+            assert!(why.contains("signed"), "{kind:?}: {why}");
+            let after = get(&orch, &card.id).await.unwrap().unwrap();
+            assert_eq!(after.state, RequestState::Open, "{kind:?}");
+            assert!(after
+                .attempts
+                .iter()
+                .all(|attempt| attempt.acceptance.carried_from.is_none()));
+            assert!(consumer.contexts.lock().unwrap().is_empty());
+            assert_eq!(proof_attempts(&orch).await, vec![parent.id.clone()]);
+            assert_eq!(ceremony(&orch, &challenge).await, CeremonyState::Consumed);
+            assert_eq!(high_water(&orch).await, 7, "{kind:?}");
+
+            assert!(submit(&orch, &after, &presented).await.is_err());
+            let fresh = prepare(&orch, &after).await.unwrap();
+            assert_ne!(fresh.ceremony_id, challenge.ceremony_id);
+            let renewed =
+                super::accepted(submit(&orch, &after, &authenticator.tap(&fresh, 8)).await)
+                    .unwrap();
+            assert_eq!(renewed.state, RequestState::Accepted, "{kind:?}");
+            assert_eq!(proof_attempts(&orch).await.len(), 2);
+        }
+    }
+}
+
+/// The secret-store acts a key tap authorizes, through their production paths
+/// on stores of their own: the process store is shared, and a reset needs one
+/// whose key is lost.
+mod keyed_secret_store_acts {
+    use super::security_key_acceptance::{desktop, enroll, scope as key_scope, Authenticator};
+    use super::*;
+    use crate::security::secret_store_escrow::{
+        self as escrow, KeyApproval, KeyedAct, RestoreRequest,
+    };
+    use cairn_common::security_key::{ActAssertion, ActChallenge};
+    use cairn_db::storage::secret_store_events;
+    use cairn_db::storage::security_key_ceremonies::CeremonyId;
+    use cairn_db::storage::security_key_effect_claims::{self as claims, ClaimOutcome};
+    use cairn_secret_store::custody::MemoryCustody;
+    use cairn_secret_store::{IssuedBy, SealedFileStore, SecretBackend, StoreState};
+    use sha2::{Digest, Sha256};
+    use zeroize::Zeroizing;
+
+    enum Act {
+        Issue,
+        Reset,
+        Restore { backup: Vec<u8>, code: String },
+    }
+
+    fn restore_request(backup: &[u8], code: &str) -> RestoreRequest {
+        RestoreRequest {
+            backup: backup.to_vec(),
+            code: Zeroizing::new(code.to_string()),
+            file_name: Some("store.cairnbackup".into()),
+            allow_older: false,
+            replace_existing: false,
+        }
+    }
+
+    fn open(home: &std::path::Path, custody: &Arc<MemoryCustody>) -> Arc<SealedFileStore> {
+        Arc::new(SealedFileStore::open(
+            home,
+            custody.clone(),
+            std::time::Duration::from_secs(10),
+        ))
+    }
+
+    fn ready() -> Arc<SealedFileStore> {
+        let home = tempfile::tempdir().unwrap().keep();
+        let store = open(&home, &Arc::new(MemoryCustody::new()));
+        assert_eq!(store.state(), StoreState::Ready);
+        store
+    }
+
+    fn lost() -> Arc<SealedFileStore> {
+        let home = tempfile::tempdir().unwrap().keep();
+        let custody = Arc::new(MemoryCustody::new());
+        drop(open(&home, &custody));
+        custody.forget();
+        let store = open(&home, &custody);
+        assert_eq!(store.state(), StoreState::KeyLost);
+        store
+    }
+
+    fn on_disk(store: &SealedFileStore) -> Option<Vec<u8>> {
+        std::fs::read(store.path()).ok()
+    }
+
+    async fn challenge_for(orch: &Orchestrator, act: &Act) -> ActChallenge {
+        let scope = key_scope(orch);
+        match act {
+            Act::Issue => {
+                let act = KeyedAct::IssueRecoveryCode {
+                    replacing_code_id: None,
+                };
+                escrow::prepare_with_key(orch, &scope, act).await
+            }
+            Act::Reset => escrow::prepare_with_key(orch, &scope, KeyedAct::Reset).await,
+            Act::Restore { backup, code } => {
+                let request = restore_request(backup, code);
+                escrow::prepare_with_key(orch, &scope, KeyedAct::Restore(&request)).await
+            }
+        }
+        .unwrap()
+    }
+
+    async fn perform(
+        orch: &Orchestrator,
+        store: &Arc<SealedFileStore>,
+        act: &Act,
+        presented: &ActAssertion,
+    ) -> Result<(), String> {
+        let scope = key_scope(orch);
+        let (_, template) = desktop();
+        let key = KeyApproval {
+            scope: &scope,
+            presented,
+            template: &template,
+        };
+        let store = store.clone();
+        match act {
+            Act::Issue => escrow::issue_recovery_code_with_key_on(orch, store, None, key)
+                .await
+                .map(drop),
+            Act::Reset => escrow::reset_with_key_on(orch, store, key).await.map(drop),
+            Act::Restore { backup, code } => {
+                escrow::restore_with_key_on(orch, store, restore_request(backup, code), key)
+                    .await
+                    .map(drop)
+                    .map_err(|refused| refused.message)
+            }
+        }
+    }
+
+    async fn claim_of(
+        orch: &Orchestrator,
+        challenge: &ActChallenge,
+    ) -> Option<(ClaimOutcome, String)> {
+        let id = CeremonyId::parse(&challenge.ceremony_id).unwrap();
+        claims::get(&orch.db.local, &key_scope(orch), &id)
+            .await
+            .unwrap()
+            .map(|claim| (claim.outcome, claim.act.to_string()))
+    }
+
+    /// For each act: a tap over a hash the runner never issued is refused
+    /// before any claim and leaves the store's file byte for byte. A valid tap
+    /// claims the act and settles the claim from what the store did: `done`
+    /// for an issue, a reset of a lost key and a restore, `refused` for a
+    /// reset the store declines because its key is not lost. The same tap
+    /// presented again changes neither the file nor the claim. Each act done
+    /// is journaled as the key's.
+    #[tokio::test]
+    async fn a_key_tap_claims_each_store_act_once_and_settles_it_from_the_store() {
+        let orch = fixture().await;
+        let [authenticator, _] = Authenticator::both();
+        enroll(&orch, &authenticator).await;
+        let (principal, appearance) = desktop();
+        let source = ready();
+        let code = source
+            .issue_recovery_code(
+                &IssuedBy {
+                    principal,
+                    appearance,
+                },
+                None,
+            )
+            .unwrap()
+            .display()
+            .to_string();
+        let backup = source.snapshot_bytes().unwrap();
+        let cases = [
+            (
+                Act::Issue,
+                ready(),
+                ClaimOutcome::Done,
+                "issue_recovery_code",
+            ),
+            (Act::Reset, ready(), ClaimOutcome::Refused, "reset"),
+            (Act::Reset, lost(), ClaimOutcome::Done, "reset"),
+            (
+                Act::Restore { backup, code },
+                ready(),
+                ClaimOutcome::Done,
+                "restore",
+            ),
+        ];
+        let mut counter = 0;
+        for (act, store, outcome, name) in cases {
+            let before = on_disk(&store);
+            let challenge = challenge_for(&orch, &act).await;
+            let mut forged = challenge.clone();
+            forged.client_data_hash = Sha256::digest(b"").into();
+            counter += 1;
+            let refused = perform(&orch, &store, &act, &authenticator.tap(&forged, counter)).await;
+            assert!(refused.is_err(), "{name}: {refused:?}");
+            assert_eq!(
+                on_disk(&store),
+                before,
+                "{name}: a refused tap touched the store"
+            );
+            assert_eq!(claim_of(&orch, &challenge).await, None, "{name}");
+
+            let challenge = challenge_for(&orch, &act).await;
+            counter += 1;
+            let presented = authenticator.tap(&challenge, counter);
+            let result = perform(&orch, &store, &act, &presented).await;
+            assert_eq!(
+                result.is_ok(),
+                outcome == ClaimOutcome::Done,
+                "{name}: {result:?}"
+            );
+            let settled = Some((outcome, name.to_string()));
+            assert_eq!(claim_of(&orch, &challenge).await, settled, "{name}");
+            let after = on_disk(&store);
+            let replayed = perform(&orch, &store, &act, &presented).await;
+            assert!(replayed.is_err(), "{name}: {replayed:?}");
+            assert_eq!(on_disk(&store), after, "{name}: a replayed tap acted again");
+            assert_eq!(claim_of(&orch, &challenge).await, settled, "{name}");
+        }
+        let journaled = secret_store_events::list(&orch.db.local, 20).await.unwrap();
+        assert_eq!(journaled.len(), 3, "one entry per act done");
+        for event in journaled {
+            assert_eq!(
+                event.appearance.evidence().verification.method(),
+                VerificationMethod::Fido2SecurityKeyUserPresence
+            );
         }
     }
 }

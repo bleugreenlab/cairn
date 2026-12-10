@@ -640,13 +640,29 @@ mod tests {
             // in JavaScript arguments or the returned runner payload. Tests use
             // throwaway credentials to verify that header and exact payload.
             "src-tauri/src/commands/requests.rs",
-            // Secret slot supply: the same native proxy shape as `requests.rs`.
-            // It forwards through `runner_client::invoke_as_operator` after its
-            // own device-owner check, so the credential travels only in the
-            // operator header, never in the webview's arguments, the returned
-            // payload, a log line or a spawn environment. It runs in the
-            // desktop process, outside every agent process tree.
-            "src-tauri/src/commands/secret_slot.rs",
+            // The one verification chooser for acts that need the operator
+            // present (request acceptance, secret slot supply, the secret
+            // store's acts): Touch ID or the Mac password, then
+            // `invoke_as_operator`, or a hand-off to the security key
+            // workflow. The runner command and its prepare step are
+            // `&'static str` literals each caller names after
+            // `require_operator_webview`, so no webview string chooses what is
+            // forwarded, and the credential stays in the request header.
+            // `secret_slot.rs` forwards only through here.
+            "src-tauri/src/commands/local_auth.rs",
+            // The security key workflows, run natively in the desktop process:
+            // `api.rs` reads the scope's redacted key summaries (label, state,
+            // claimed model, timestamps; no credential id or key material) and
+            // forwards a removal after Touch ID; `approval.rs` prepares, taps
+            // and submits one act under the physical lease, then cancels or
+            // reads its own ceremony; `enrollment.rs` drives prepare, stage
+            // and finish of an enrollment. Each names only `invoke_as_operator`
+            // with literal command names; registration and assertion bodies
+            // never cross IPC, and only the runner's redacted answer returns
+            // to the webview.
+            "src-tauri/src/commands/security_keys/api.rs",
+            "src-tauri/src/commands/security_keys/approval.rs",
+            "src-tauri/src/commands/security_keys/enrollment.rs",
             // The secret store's escrow and restore acts (Settings -> Secret
             // store): the same shape as `secret_slot.rs`. Each forwards through
             // `invoke_as_operator` after Touch ID, so the credential is only in

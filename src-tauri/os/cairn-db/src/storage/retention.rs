@@ -724,6 +724,18 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // performs by hand on the desktop. The record of who could reach every
     // stored secret, so kept.
     keep("secret_store_escrow_events", IDENTITY),
+    // One row per security key the operator enrolls by hand. Revoked keys are
+    // tombstones kept so old acceptances that name them stay explicable.
+    keep("security_keys", IDENTITY),
+    // At most one enrollment and one revocation per key.
+    keep("security_key_events", IDENTITY),
+    // One row per physical key tap the runner issued a challenge for: human
+    // paced, at most one open per installation and operator credential.
+    keep("security_key_ceremonies", IDENTITY),
+    // One row per key-verified acceptance; explains old acceptances.
+    keep("security_key_proofs", IDENTITY),
+    // One row per key-authorized secret-store act; explains its journal entry.
+    keep("security_key_effect_claims", IDENTITY),
     keep("served_api_clients", IDENTITY),
     keep("subscription_periods", IDENTITY),
     keep("github_app", IDENTITY),

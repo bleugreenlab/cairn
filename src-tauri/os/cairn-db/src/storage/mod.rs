@@ -49,6 +49,9 @@ pub mod requests;
 pub mod route_feedback;
 pub mod secret_slots;
 pub mod secret_store_events;
+pub mod security_key_ceremonies;
+pub mod security_key_effect_claims;
+pub mod security_keys;
 pub mod served_api;
 pub mod skill_prompts;
 pub mod skyline_watermarks;
@@ -155,6 +158,31 @@ pub async fn migrated_test_db(name: &str) -> LocalDb {
     };
     let path = temp.keep().join(file);
     LocalDb::open_migrated_for_test(path).await.unwrap()
+}
+
+/// Tables whose rows hold credential material: no agent-facing read reaches
+/// them. Every ad hoc read refuses a statement naming one
+/// ([`LocalDb::read_ad_hoc`], the path `cairn://db?sql=`, wake conditions and
+/// search SQL take), and the `cairn://db/<table>` row engine refuses the table.
+/// Only their storage module reads them.
+pub const PROTECTED_TABLES: &[&str] = &[
+    "security_keys",
+    "security_key_events",
+    "security_key_ceremonies",
+    "security_key_proofs",
+    "security_key_effect_claims",
+];
+
+/// The protected table `sql` names, if any. A case-insensitive substring
+/// match over the whole text, literals and quoted identifiers included, so no
+/// spelling SQLite accepts for a table name slips past; a statement merely
+/// mentioning the name is refused too, which costs nothing.
+pub fn names_protected_table(sql: &str) -> Option<&'static str> {
+    let sql = sql.to_ascii_lowercase();
+    PROTECTED_TABLES
+        .iter()
+        .copied()
+        .find(|table| sql.contains(table))
 }
 
 /// A row limit as a SQL `LIMIT` binding. `None` binds `-1`, which SQLite and

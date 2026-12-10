@@ -508,6 +508,11 @@ pub(crate) async fn freeze(
 }
 
 /// What the declared act's card says it does, beside the command.
+///
+/// This sentence uses only the frozen act/declaration and the executor's
+/// display name. That is why materiality can treat it as Printed: the signed
+/// projection already covers every non-label input. Adding live confinement
+/// or floor inputs here requires revisiting that ruling and the projection.
 pub(crate) fn card_consequence(
     act: &FencedCommandAct,
     declared: &DeclaredAct,

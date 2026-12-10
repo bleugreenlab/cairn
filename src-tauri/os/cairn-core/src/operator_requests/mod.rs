@@ -12,6 +12,7 @@ pub mod fenced_command;
 pub mod registry;
 pub(crate) mod republish;
 pub mod secret_slot;
+pub mod security_key;
 #[cfg(test)]
 mod tests;
 pub mod wait;
@@ -20,7 +21,8 @@ use std::sync::Arc;
 
 use cairn_common::authorization::ActBinding;
 use cairn_common::identity::{
-    AppearanceSnapshot, AppearanceTransport, PrincipalRef, VerificationMethod, VerificationStatus,
+    AppearanceSnapshot, AppearanceTransport, PrincipalRef, SignedAct, VerificationMethod,
+    VerificationStatus,
 };
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::*;
@@ -819,7 +821,16 @@ fn meets_policy(
         registry::AcceptancePolicy::LocalUserVerification => {
             let evidence = appearance.evidence();
             let verification = &evidence.verification;
-            if verification.method() != VerificationMethod::DeviceOwnerAuthentication
+            // A key record states the projection it signed. Storage admits
+            // one only beside the ceremony proof that settled it.
+            let key = verification.method() == VerificationMethod::Fido2SecurityKeyUserPresence
+                && verification.signed().is_some_and(|signed| {
+                    matches!(
+                        signed.coverage(),
+                        cairn_common::identity::SignedCoverage::MaterialProjection { .. }
+                    )
+                });
+            if !(verification.method() == VerificationMethod::DeviceOwnerAuthentication || key)
                 || verification.status() != VerificationStatus::Verified
                 || evidence.transport != AppearanceTransport::AuthenticatedDesktop
             {
@@ -1003,8 +1014,38 @@ pub async fn accept(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<AcceptOutcome, String> {
+    if appearance.evidence().verification.method()
+        == VerificationMethod::Fido2SecurityKeyUserPresence
+    {
+        return Err(
+            "A security-key acceptance is settled only through its verified ceremony".into(),
+        );
+    }
+    accept_with(
+        orch,
+        id,
+        revision,
+        facts_version,
+        principal,
+        appearance,
+        None,
+    )
+    .await
+}
+
+/// [`accept`], settled with `key`'s ceremony proof when the appearance was
+/// raised by a verified security-key tap (`security_key`).
+pub(crate) async fn accept_with(
+    orch: &Orchestrator,
+    id: &str,
+    revision: i64,
+    facts_version: i64,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+    key: Option<&store::KeyProofSettlement>,
+) -> Result<AcceptOutcome, String> {
     use cairn_common::requests::materiality::{
-        compare, needs_reask, needs_republish, summary, Class, Current, Shown,
+        compare, needs_reask, summary, Class, Current, Shown,
     };
     let request = require_request(orch, id).await?;
     validate_operator(principal, appearance)?;
@@ -1025,9 +1066,6 @@ pub async fn accept(
     if request.state != RequestState::Open {
         return Err("Only an open operator request can be accepted".into());
     }
-    // A signature covers the digest of what was shown, so a signed act is
-    // never rebound: any difference is asked again.
-    let signs = appearance.evidence().verification.method().signs_act();
     let shown_row = store::get_facts_version(&orch.db.local, &request.id, facts_version)
         .await
         .map_err(|error| error.to_string())?
@@ -1061,6 +1099,12 @@ pub async fn accept(
                 )
             })?;
         let uncovered = uncovered_commits(orch, &request, &now_facts.facts, adapter.as_ref()).await;
+        let current = Current {
+            facts: &now_facts.facts,
+            unavailable: now_facts.unavailable.as_deref(),
+            revision: request.revision,
+            uncovered_commits: &uncovered,
+        };
         let mut changes = compare(
             request.kind,
             &Shown {
@@ -1068,12 +1112,7 @@ pub async fn accept(
                 unavailable: shown_row.unavailable.as_deref(),
                 revision,
             },
-            &Current {
-                facts: &now_facts.facts,
-                unavailable: now_facts.unavailable.as_deref(),
-                revision: request.revision,
-                uncovered_commits: &uncovered,
-            },
+            &current,
         );
         name_requesters(&mut changes, &request);
         if changes.iter().any(|change| change.class == Class::Frozen) {
@@ -1092,29 +1131,10 @@ pub async fn accept(
             let line = summary(&changes);
             return changed(orch, &request, changes, line).await;
         }
-        if needs_reask(&changes) || (signs && !changes.is_empty()) {
-            if !needs_republish(&changes) {
-                // An immaterial difference publishes nothing, so the card
-                // would keep showing the version just refused and every
-                // signed press would answer `changed` again. Publish what
-                // stands now, so the next signature can cover it.
-                let document = serde_json::to_value(&now_facts.facts)
-                    .map_err(|error| refused(orch, &request, error.to_string()))?;
-                store::refresh_facts(
-                    &orch.db.local,
-                    &request.id,
-                    request.revision,
-                    1,
-                    scrub_document(document),
-                    now_facts.unavailable.clone(),
-                    now(),
-                )
-                .await
-                .map_err(|error| refused(orch, &request, error.to_string()))?;
-                delivery::kick();
-            }
-            let line = summary(&changes);
-            return changed(orch, &request, changes, line).await;
+        let resign = signature_reasks(request.kind, appearance, &changes, &current)
+            .map_err(|error| refused(orch, &request, error))?;
+        if needs_reask(&changes) || resign {
+            return reask(orch, &request, &now_facts, changes).await;
         }
         let facts = &now_facts.facts;
         let mut ids = request.member_request_ids.clone();
@@ -1159,7 +1179,13 @@ pub async fn accept(
         check_snapshot(orch, &request, facts, &envelope, adapter.as_ref())
             .await
             .map_err(|error| refused(orch, &request, error))?;
-        match store::accept_request(&orch.db.local, &envelope).await {
+        let stored = match key {
+            None => store::accept_request(&orch.db.local, &envelope).await,
+            Some(settlement) => {
+                store::accept_request_with_key_proof(&orch.db.local, &envelope, settlement).await
+            }
+        };
+        match stored {
             Ok(_) => {
                 delivery::kick();
                 return Ok(AcceptOutcome::Accepted {
@@ -1177,6 +1203,64 @@ pub async fn accept(
         }
     }
     unreachable!("the last attempt answers")
+}
+
+/// Answer `changed` with the facts standing now. An immaterial difference
+/// publishes nothing, so the card would keep showing the version just refused
+/// and every signed press would answer `changed` again: publish what stands
+/// now first, so the next signature can cover it.
+pub(crate) async fn reask(
+    orch: &Orchestrator,
+    request: &OperatorRequest,
+    now_facts: &Recomputed,
+    changes: Vec<materiality::FactChange>,
+) -> Result<AcceptOutcome, String> {
+    if !materiality::needs_republish(&changes) {
+        let document = serde_json::to_value(&now_facts.facts)
+            .map_err(|error| refused(orch, request, error.to_string()))?;
+        store::refresh_facts(
+            &orch.db.local,
+            &request.id,
+            request.revision,
+            1,
+            scrub_document(document),
+            now_facts.unavailable.clone(),
+            now(),
+        )
+        .await
+        .map_err(|error| refused(orch, request, error.to_string()))?;
+        delivery::kick();
+    }
+    let line = materiality::summary(&changes);
+    changed(orch, request, changes, line).await
+}
+
+/// Whether the signature behind `appearance` asks the press again, beyond what
+/// the materiality ruling asks. A method that signs nothing never does. A
+/// signature over a material projection carries only when the current facts
+/// project to the digest it signed, under its version and ceremony. A
+/// signature that records no coverage shows nothing about what it covered, so
+/// any difference at all asks again. Refused when the signature covers a
+/// secret act or a projection version this runner cannot compute.
+pub(crate) fn signature_reasks(
+    kind: RequestKind,
+    appearance: &AppearanceSnapshot,
+    changes: &[materiality::FactChange],
+    current: &materiality::Current<'_>,
+) -> Result<bool, String> {
+    let verification = &appearance.evidence().verification;
+    match verification.signed_act() {
+        SignedAct::Unsigned => Ok(false),
+        SignedAct::Unrecorded => Ok(!changes.is_empty()),
+        SignedAct::Covers(signed) => {
+            let challenge = verification
+                .session()
+                .ok_or("The signed acceptance names no ceremony")?;
+            materiality::projection_carries(signed, kind, current, challenge)
+                .map(|carries| !carries)
+                .map_err(|error| error.to_string())
+        }
+    }
 }
 
 /// What the comparison does not decide: the shape each kind's acceptance must
