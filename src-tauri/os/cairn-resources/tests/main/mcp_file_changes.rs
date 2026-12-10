@@ -699,6 +699,428 @@ async fn a_duplicate_delivery_sealed_inside_the_optimistic_window_replays_non_at
     a_duplicate_delivery_sealed_inside_the_optimistic_window_replays(false).await;
 }
 
+/// A carried id reused for another input is answered with a change report
+/// that applied nothing and that its delivery formats as an error.
+/// `answer` refused its write without applying anything, every failure saying
+/// `why`: "different input" for a row another input recorded, or "cannot
+/// match to this input" for a row that cannot be checked either way.
+fn assert_input_not_verified(answer: &str, why: &str) {
+    assert!(
+        cairn_common::delivery::change_result_text(answer).is_error,
+        "{answer}"
+    );
+    let report = parse_report(answer);
+    assert!(report.get("replayed").is_none(), "{report:?}");
+    assert_eq!(report["applied"], json!([]), "{report:?}");
+    let failures = report["failures"].as_array().unwrap();
+    assert!(!failures.is_empty());
+    assert!(
+        failures.iter().all(|failure| failure["error"]
+            .as_str()
+            .is_some_and(|error| error.contains(why))),
+        "{report:?}"
+    );
+}
+
+fn notes_patch(file: &str, from: &str, to: &str) -> serde_json::Value {
+    json!({
+        "changes": [{
+            "target": format!("file:{file}"),
+            "mode": "patch",
+            "payload": { "old_string": from, "new_string": to }
+        }],
+        "commit_msg": format!("{from} to {to}")
+    })
+}
+
+async fn change_raw_as_tool_use(
+    repo: &ChangeTestRepo,
+    tool_use_id: &str,
+    payload: serde_json::Value,
+) -> String {
+    let mut request = make_request(repo.cwd(), payload);
+    request.run_id = Some("run-change".to_string());
+    request.tool_use_id = Some(tool_use_id.to_string());
+    handle_write(&repo.orch, &request).await
+}
+
+/// A carried id is the caller's assertion. Re-sent with the same input it is
+/// a re-delivery and replays; re-sent with other input it is refused before
+/// anything applies, never answered with the first input's report.
+#[tokio::test]
+async fn a_carried_id_replays_only_its_own_file_input() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    repo.write("notes.txt", "old\n");
+    repo.write("other.txt", "keep\n");
+    let first_input = notes_patch("notes.txt", "old", "new");
+    let first = repo
+        .change_report_as_tool_use("toolu_reused", first_input.clone())
+        .await;
+    assert_successful_change(&first, 1);
+    let sealed_head = repo.branch_head();
+
+    let again = repo
+        .change_report_as_tool_use("toolu_reused", first_input)
+        .await;
+    assert!(again["replayed"].is_string(), "{again:?}");
+    assert_eq!(again["commit"], first["commit"]);
+
+    let other = change_raw_as_tool_use(
+        &repo,
+        "toolu_reused",
+        notes_patch("other.txt", "keep", "changed"),
+    )
+    .await;
+    assert_input_not_verified(&other, "different input");
+    assert_eq!(repo.read("other.txt"), "keep\n");
+    assert_eq!(repo.branch_head(), sealed_head, "nothing was sealed");
+}
+
+/// The optimistic seal's ledger re-check sends a delivery to the locked
+/// attempt when a row appeared while it interpreted. If that row was sealed by
+/// another input under the same carried id, the locked attempt refuses rather
+/// than replaying the other input's report, and its own edit never lands.
+#[tokio::test]
+async fn a_different_input_sealed_inside_the_optimistic_window_is_refused() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    repo.write("notes.txt", "old\n");
+    repo.write("other.txt", "keep\n");
+    let tool_use_id = "toolu_window_other_input";
+    let (reached, resume) =
+        cairn_core::internal::mcp::handlers::write::test_pause::after_replay_lookup(tool_use_id);
+    let orch = repo.orch.clone();
+    let mut request = make_request(repo.cwd(), notes_patch("other.txt", "keep", "changed"));
+    request.run_id = Some("run-change".to_string());
+    request.tool_use_id = Some(tool_use_id.to_string());
+    let second = cairn_common::task::spawn(async move { handle_write(&orch, &request).await });
+    tokio::time::timeout(std::time::Duration::from_secs(60), reached.notified())
+        .await
+        .expect("the second delivery parks after its replay lookup");
+
+    let first = repo
+        .change_report_as_tool_use(tool_use_id, notes_patch("notes.txt", "old", "new"))
+        .await;
+    assert_successful_change(&first, 1);
+    let sealed_head = repo.branch_head();
+    resume.notify_one();
+
+    let second = second.await.unwrap();
+    assert_input_not_verified(&second, "different input");
+    assert_eq!(repo.read("other.txt"), "keep\n");
+    assert_eq!(repo.read("notes.txt"), "new\n");
+    assert_eq!(repo.branch_head(), sealed_head);
+}
+
+/// A resource batch's claim is its first effect. A carried id whose claim
+/// belongs to another input is refused at the claim, so its item never
+/// dispatches.
+#[tokio::test]
+async fn a_carried_id_reused_for_another_resource_input_applies_nothing() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let message = |content: &str| {
+        json!({"changes": [{
+            "target": "cairn://p/chg/messages",
+            "mode": "append",
+            "payload": { "content": content }
+        }]})
+    };
+    let first = repo
+        .change_report_as_tool_use("toolu_resource_reused", message("first input"))
+        .await;
+    assert_successful_change(&first, 1);
+    let again = repo
+        .change_report_as_tool_use("toolu_resource_reused", message("first input"))
+        .await;
+    assert!(again["replayed"].is_string(), "{again:?}");
+    let other =
+        change_raw_as_tool_use(&repo, "toolu_resource_reused", message("second input")).await;
+    assert_input_not_verified(&other, "different input");
+    for (content, expected) in [("first input", 1), ("second input", 0)] {
+        let count = repo
+            .orch
+            .db
+            .local
+            .query_one(
+                "SELECT COUNT(*) FROM messages WHERE channel_type = 'project' AND content = ?1",
+                params![content],
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, expected, "{content}");
+    }
+}
+
+/// A redelivery of a settled resource batch whose ledger row is present but
+/// cannot be read is refused retryably before anything dispatches: a read
+/// error never reads as "never seen" and applies the batch a second time.
+/// Once the row can be read, the same redelivery replays.
+#[tokio::test]
+async fn a_resource_redelivery_whose_ledger_row_cannot_be_read_applies_nothing() {
+    use cairn_core::internal::mcp::handlers::write::replay::fail_ledger_reads;
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let id = "toolu_resource_unreadable";
+    let input = json!({"changes": [{
+        "target": "cairn://p/chg/messages",
+        "mode": "append",
+        "payload": { "content": "posted once" }
+    }]});
+    let effects = || async {
+        repo.orch
+            .db
+            .local
+            .query_one(
+                "SELECT COUNT(*) FROM messages WHERE channel_type = 'project' AND content = 'posted once'",
+                (),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap()
+    };
+    let first = repo.change_report_as_tool_use(id, input.clone()).await;
+    assert_successful_change(&first, 1);
+    assert_eq!(effects().await, 1);
+
+    {
+        let _failing = fail_ledger_reads("run-change", id);
+        let refused = parse_report(&change_raw_as_tool_use(&repo, id, input.clone()).await);
+        assert!(refused.get("replayed").is_none(), "{refused:?}");
+        assert_eq!(refused["applied"], json!([]), "{refused:?}");
+        let error = refused["failures"][0]["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("Not applied: the write-replay ledger could not be read or written"),
+            "{error}"
+        );
+        assert!(
+            error.contains("Nothing was applied by this delivery"),
+            "{error}"
+        );
+        assert_eq!(
+            effects().await,
+            1,
+            "the refused redelivery dispatched nothing"
+        );
+    }
+
+    let replayed = repo.change_report_as_tool_use(id, input).await;
+    assert!(replayed["replayed"].is_string(), "{replayed:?}");
+    assert_eq!(effects().await, 1);
+}
+
+/// A file-only seal records its row only after its commit lands, while a
+/// resource batch claims its row before dispatching. Under one carried id with
+/// different inputs, a resource claim landing in that window means both
+/// deliveries take effect. Each answer must still be its own: the file
+/// delivery reports its commit even though it lost the row, the resource
+/// delivery reports its append, the one row is the resource delivery's, and a
+/// later redelivery of the file input is refused rather than answered with the
+/// resource input's report or told its own earlier commit never happened.
+#[tokio::test]
+async fn a_resource_claim_inside_a_file_seal_window_leaves_each_its_own_answer() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    repo.write("notes.txt", "old\n");
+    let key = "toolu_cross_kind";
+    let file_input = notes_patch("notes.txt", "old", "new");
+    let resource_input = json!({"changes": [{
+        "target": "cairn://p/chg/messages",
+        "mode": "append",
+        "payload": { "content": "cross-kind resource input" }
+    }]});
+
+    let (reached, resume) =
+        cairn_core::internal::mcp::handlers::write::test_pause::after_publication(key);
+    let orch = repo.orch.clone();
+    let mut request = make_request(repo.cwd(), file_input.clone());
+    request.run_id = Some("run-change".to_string());
+    request.tool_use_id = Some(key.to_string());
+    let file = cairn_common::task::spawn(async move { handle_write(&orch, &request).await });
+    tokio::time::timeout(std::time::Duration::from_secs(60), reached.notified())
+        .await
+        .expect("the file delivery parks after its commit, before its row");
+    let committed_head = repo.branch_head();
+    assert_eq!(repo.read("notes.txt"), "new\n", "the commit landed");
+
+    let resource = repo
+        .change_report_as_tool_use(key, resource_input.clone())
+        .await;
+    assert_successful_change(&resource, 1);
+    assert!(resource.get("replayed").is_none(), "{resource:?}");
+
+    resume.notify_one();
+    let file = parse_report(&file.await.unwrap());
+    assert_successful_change(&file, 1);
+    assert!(file.get("replayed").is_none(), "{file:?}");
+    assert_eq!(
+        file["commit"]["sha"].as_str(),
+        Some(committed_head.as_str()),
+        "the file delivery reports its own landed commit: {file:?}"
+    );
+
+    let rows = repo
+        .orch
+        .db
+        .local
+        .query_all(
+            "SELECT report FROM write_replay_ledger WHERE run_id = 'run-change' AND tool_use_id = ?1",
+            params![key],
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "one row for the key: {rows:?}");
+    let row = parse_report(&rows[0]);
+    assert_eq!(
+        row["applied"], resource["applied"],
+        "the row is the resource delivery's"
+    );
+    assert!(row["commit"].is_null(), "{row:?}");
+    assert_eq!(
+        common::scalar_i64_by_id(
+            &repo.orch.db.local,
+            "SELECT COUNT(*) FROM messages WHERE channel_type = 'project' AND channel_id = (SELECT key FROM projects WHERE id = ?1) AND content = 'cross-kind resource input'",
+            &repo.project_id,
+        )
+        .await,
+        1
+    );
+
+    // The row's digest is the resource input's: its redelivery replays, and
+    // the file input's redelivery is refused, applying nothing again.
+    let resource_again = repo.change_report_as_tool_use(key, resource_input).await;
+    assert!(resource_again["replayed"].is_string(), "{resource_again:?}");
+    let file_again = change_raw_as_tool_use(&repo, key, file_input).await;
+    assert_input_not_verified(&file_again, "different input");
+    assert!(
+        file_again.contains("Nothing was applied by this delivery"),
+        "the refusal speaks only for this delivery: {file_again}"
+    );
+    assert_eq!(repo.branch_head(), committed_head, "no second commit");
+    assert_eq!(repo.read("notes.txt"), "new\n");
+}
+
+/// A delivery resolves its identity once, at entry, and keeps it through the
+/// final formatting `dispatch_tool` does after the handler returns. Here the
+/// provider's assistant event appears, naming a different id for this same
+/// input, while the handler is parked at its seal; the report is then too large
+/// for the run's limit, so formatting records and addresses it. It must do so
+/// under the carried id it began with, leaving one ledger row.
+#[tokio::test]
+async fn a_dispatched_write_keeps_its_entry_identity_through_a_cut_report() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    // A live process with a current turn, so a late event is findable.
+    repo.orch.process_state.processes.lock().unwrap().register(
+        "run-change".into(),
+        cairn_core::internal::agent_process::process::RunHandle::test_handle(
+            Some("session-change"),
+            Some("job-change"),
+        ),
+    );
+    repo.orch
+        .process_state
+        .set_current_turn_id("run-change", Some("turn-change"));
+    let changes: Vec<_> = (0..80)
+        .map(|i| {
+            json!({
+                "target": format!("file:cut/{}-{i:03}.txt", "long-name-".repeat(10)),
+                "mode": "create",
+                "payload": { "content": "x\n" }
+            })
+        })
+        .collect();
+    let payload = json!({ "changes": changes, "commit_msg": "many files" });
+    let carried = "toolu_cut_carried";
+    let gate = gate_settled_delivery("run-change", carried);
+    let mut request = make_request(repo.cwd(), payload.clone());
+    request.run_id = Some("run-change".to_string());
+    request.tool_use_id = Some(carried.to_string());
+    cairn_common::protocol::stamp_callback_origin(
+        &mut request.payload,
+        cairn_common::protocol::MODEL_FACING_ORIGIN,
+    );
+    let cursors = std::sync::Mutex::new(HashMap::new());
+    let (delivered, ()) = tokio::join!(
+        cairn_core::internal::dispatch::dispatch_tool(&repo.orch, &request, &cursors),
+        async {
+            gate.entered().await;
+            record_write_call(&repo.orch.db.local, "toolu_cut_late", &payload).await;
+            gate.release();
+        }
+    );
+    let delivered = delivered.into_inner();
+    assert!(
+        delivered.content.contains("continue:"),
+        "the report was cut: {}",
+        delivered.content
+    );
+    let keys = repo
+        .orch
+        .db
+        .local
+        .query_all(
+            "SELECT tool_use_id FROM write_replay_ledger WHERE run_id = 'run-change'",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(keys, vec![carried.to_string()]);
+}
+
+/// A row recorded before input digests were kept cannot be shown to be the
+/// carried id's own input, so the carried path refuses it and applies nothing.
+#[tokio::test]
+async fn a_carried_id_meeting_a_legacy_row_is_refused() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    repo.write("notes.txt", "old\n");
+    let legacy = json!({
+        "applied": [],
+        "commit": {"status": "committed", "sha": "abc123", "pr_number": null, "message": null}
+    });
+    repo.orch
+        .db
+        .local
+        .execute(
+            "INSERT INTO write_replay_ledger(run_id, tool_use_id, report, created_at)
+             VALUES ('run-change', 'toolu_legacy', ?1, 1)",
+            params![legacy.to_string()],
+        )
+        .await
+        .unwrap();
+    let head = repo.branch_head();
+    let answer = change_raw_as_tool_use(
+        &repo,
+        "toolu_legacy",
+        notes_patch("notes.txt", "old", "new"),
+    )
+    .await;
+    // A row from before input digests is neither this input's nor provably
+    // another's, so the refusal must not claim the input differs.
+    assert_input_not_verified(&answer, "cannot match to this input");
+    assert_eq!(repo.read("notes.txt"), "old\n");
+    assert_eq!(repo.branch_head(), head);
+}
+
 fn make_read_request(cwd: &str, path: &str) -> McpCallbackRequest {
     McpCallbackRequest {
         answer_bound_ms: None,

@@ -3668,9 +3668,9 @@ pub mod slot_publication_testing {
                VALUES ('issue-1', 'project', 1, 'Issue', 'active', 1, 1);
              INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
                VALUES ('exec-1', 'recipe-default', 'issue-1', 'project', 'running', 1, 1);
-             INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, branch, base_branch, created_at, updated_at)
-               VALUES ('{FEATURE_JOB}', 'exec-1', 'node', 'issue-1', 'project', 'running', 'feature', NULL, 1, 1),
-                      ('{LATER_JOB}', 'exec-1', 'node', 'issue-1', 'project', 'running', 'later', NULL, 1, 1);
+             INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, branch, base_branch, uri_segment, created_at, updated_at)
+               VALUES ('{FEATURE_JOB}', 'exec-1', 'node', 'issue-1', 'project', 'running', 'feature', NULL, 'feature-node', 1, 1),
+                      ('{LATER_JOB}', 'exec-1', 'node', 'issue-1', 'project', 'running', 'later', NULL, 'later-node', 1, 1);
              INSERT INTO runs (id, issue_id, project_id, job_id, status, created_at, updated_at)
                VALUES ('run-feature', 'issue-1', 'project', '{FEATURE_JOB}', 'live', 1, 1),
                       ('run-later', 'issue-1', 'project', '{LATER_JOB}', 'live', 1, 1);"
@@ -11418,10 +11418,11 @@ fn reacquire_after_superseded(
 /// batch establishing a durable suspension, and a workflow run target binding
 /// its delegated packet (`mcp::handlers::workflows`).
 ///
-/// This is the identity for every MCP-hosted agent, not a fallback. The MCP
-/// `tools/call` transport carries no provider tool-use id, so `cairn-cmd` sends
-/// `tool_use_id: None` for every tool; only the Cairn-native tool loop
-/// (`backends::http_loop`), which dispatches tools itself, populates it.
+/// This is the identity whenever the request carries no provider tool-use id,
+/// not a fallback. The Cairn-native tool loop (`backends::http_loop`) sets its
+/// own id, and the MCP shim carries the provider's from `tools/call` `_meta`
+/// (`claudecode/toolUseId` or Codex's `callId`); a provider that sends neither,
+/// and a `cairn.run` from @cairn/sdk, arrive with none and are correlated here.
 /// Requiring the transport's id is what made the grace contract unreachable in
 /// production: no batch could bind a suspension to a call, every long batch fell
 /// back to awaiting inline, and the cairn-cmd socket then discarded it whole at
@@ -13473,8 +13474,10 @@ pub(crate) fn steer_open_calls(
 
 /// Whether this call is one its turn issued itself, so an escalated message
 /// may answer it early. A call that carries its provider tool use id (the
-/// Cairn-native loop) or arrives from Codex (always a call of its own turn,
-/// nested in that turn's `functions.exec` cell) is known at once; every other
+/// Cairn-native loop's own id, or the one the MCP shim reads from the
+/// provider's `_meta`, which only a model-issued tool call has) or arrives
+/// from Codex (always a call of its own turn, nested in that turn's
+/// `functions.exec` cell) is known at once; every other
 /// call is the turn's own when its transcript records a `run` tool use of this
 /// very batch ([`claim_batch_tool_use_id`], the correlation a park binds its
 /// call by). A `cairn.run` from @cairn/sdk nested in a shell item appears
@@ -13533,12 +13536,11 @@ fn live_backend(orch: &Orchestrator, run_id: &str) -> Option<String> {
 /// Codex MCP call arrives nested inside a `functions.exec` cell. Parking sends
 /// `turn/interrupt`, which ends the cell, and the resume prompt then reaches a
 /// new turn rather than the cell, so a parked result has nowhere to land
-/// (cairn/6145 specimens #586 and #606). A call that carries its own tool use
-/// id is the Cairn-native loop's, which resumes in place.
+/// (cairn/6145 specimens #586 and #606). A carried tool use id says nothing
+/// about this: the MCP shim carries Codex's `callId` too, so only the backend
+/// decides. The Cairn-native loop, which resumes in place, never runs as
+/// Codex.
 async fn cannot_resume_in_place(orch: &Orchestrator, request: &McpCallbackRequest) -> bool {
-    if request.tool_use_id.is_some() {
-        return false;
-    }
     let Some(run_id) = request.run_id.as_deref() else {
         return false;
     };
@@ -17198,6 +17200,7 @@ pub mod host_batch_testing {
 
     use super::types::RunSpec;
     use super::*;
+    use crate::backends::openrouter::OPENROUTER_BACKEND_KEY;
     use crate::db::DbState;
 
     use crate::services::testing::TestServicesBuilder;
@@ -17206,8 +17209,8 @@ pub mod host_batch_testing {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    /// One live run in a turn that can park, and a workspace response `slow`
-    /// declaring 300 s.
+    /// One live run of the Cairn-native loop in a turn that can park, and a
+    /// workspace response `slow` declaring 300 s.
     pub async fn env() -> Orchestrator {
         env_capturing().await.0
     }
@@ -17245,7 +17248,7 @@ pub mod host_batch_testing {
         (orch, emitted)
     }
 
-    /// The live run `run-1` in a turn that can park, seeded into any test
+    /// The live native-loop run `run-1` in a turn that can park, seeded into any test
     /// orchestrator's database (its project `p` and workspace kept if present)
     /// with its process registered, so a host batch for it can suspend.
     pub async fn seed_parkable_run(orch: &Orchestrator) {
@@ -17260,20 +17263,41 @@ pub mod host_batch_testing {
             "INSERT INTO issues (id,project_id,number,title,status,created_at,updated_at) VALUES ('i','p',1,'T','active',1,1)",
             "INSERT INTO executions (id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES ('e','recipe','i','p','running',1,1)",
             "INSERT INTO jobs (id,execution_id,issue_id,project_id,node_name,status,created_at,updated_at,uri_segment) VALUES ('job-1','e','i','p','Builder','running',1,1,'builder')",
-            "INSERT INTO sessions (id,job_id,status,backend_id,created_at,updated_at) VALUES ('session-1','job-1','open','handle-1',1,1)",
+            "INSERT INTO sessions (id,job_id,status,backend_id,backend,created_at,updated_at) VALUES ('session-1','job-1','open','handle-1','openrouter',1,1)",
             "INSERT INTO runs (id,issue_id,project_id,job_id,status,session_id,created_at,updated_at) VALUES ('run-1','i','p','job-1','live','session-1',1,1)",
             "INSERT INTO turns (id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at) VALUES ('pred-turn','session-1','run-1','job-1',1,'running','initial',1,1)",
             "UPDATE jobs SET current_session_id='session-1', current_turn_id='pred-turn' WHERE id='job-1'",
         ] {
             local.execute(sql, ()).await.unwrap();
         }
+        register_live_run(orch, OPENROUTER_BACKEND_KEY);
+    }
+
+    /// Make the fixture's live run a Codex run: every call it makes is nested
+    /// in a `functions.exec` cell, so none can park, whether or not it carries
+    /// Codex's `callId`. Its session row says Codex too, as a live Codex
+    /// run's does.
+    pub async fn carried_by_codex(orch: &Orchestrator) {
+        orch.db
+            .local
+            .execute(
+                "UPDATE sessions SET backend='codex' WHERE id='session-1'",
+                (),
+            )
+            .await
+            .unwrap();
+        register_live_run(orch, "codex");
+    }
+
+    /// Register `run-1`'s live process, in its turn `pred-turn`, as `backend`.
+    fn register_live_run(orch: &Orchestrator, backend: &str) {
         let mut handle = crate::agent_process::process::RunHandle::new(
             Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(None)),
             Some("session-1".to_string()),
             Some("job-1".to_string()),
         );
-        handle.backend = Some("codex".to_string());
+        handle.backend = Some(backend.to_string());
         handle.begin_turn("pred-turn");
         orch.process_state
             .processes
@@ -17288,6 +17312,9 @@ pub mod host_batch_testing {
         (header, spec): (String, RunSpec),
         parkable: bool,
     ) -> (RunBatchSettlement, HostBatch) {
+        if !parkable {
+            carried_by_codex(orch).await;
+        }
         let request = McpCallbackRequest {
             answer_bound_ms: None,
             thread_id: None,
@@ -18683,13 +18710,15 @@ pub(crate) mod host_batch_tests {
     }
     /// cairn/6145 requirement 2: a call with no tool call of its own that a
     /// park could resume in place (the Codex `functions.exec` carrier) never
-    /// parks. Its batch has a durable row from grace, the turn never yields,
-    /// no wait is written, and at its work deadline it detaches.
+    /// parks, though it carries Codex's `callId`. Its batch has a durable row
+    /// from grace, the turn never yields, no wait is written, and at its work
+    /// deadline it detaches.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_codex_nested_call_never_parks_and_detaches() {
         let orch = env().await;
-        let mut request = call_request(declared_payload());
-        request.tool_use_id = None;
+        carried_by_codex(&orch).await;
+        let request = call_request(declared_payload());
+        assert!(request.tool_use_id.is_some(), "the shim carries callId");
         let deadlines = CallDeadlines::new(
             tokio::time::Instant::now(),
             ms(100),
@@ -18729,6 +18758,24 @@ pub(crate) mod host_batch_tests {
         );
         deliver_and_expect_one_notice(&orch, &control.request_id, tx, "tests passed").await;
     }
+    /// Whether a call can park rests on its backend, never on a carried id:
+    /// the native loop's call with its own id resumes in place, and a Codex
+    /// call carrying its `callId` still cannot, read from the live process or,
+    /// once that is gone, from the run's session. Either is its turn's own
+    /// call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_carried_id_leaves_a_native_call_parkable_and_a_codex_call_not() {
+        let orch = env().await;
+        let request = call_request(declared_payload());
+        assert!(request.tool_use_id.is_some());
+        assert!(!cannot_resume_in_place(&orch, &request).await);
+        assert!(known_own_call(&orch, &request));
+        carried_by_codex(&orch).await;
+        assert!(cannot_resume_in_place(&orch, &request).await);
+        assert!(known_own_call(&orch, &request));
+        orch.process_state.processes.lock().unwrap().remove("run-1");
+        assert!(cannot_resume_in_place(&orch, &request).await);
+    }
     /// Sink #857: one turn holds two calls, a Codex nested `run` and a sibling
     /// `waitFor` that outlives its inline budget and parks the turn. The batch
     /// answers after the park and inside its window, so its call is still on
@@ -18738,6 +18785,7 @@ pub(crate) mod host_batch_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_batch_answering_after_a_sibling_parked_its_codex_turn_reaches_the_job() {
         let orch = env().await;
+        carried_by_codex(&orch).await;
         let mut request = call_request(json!({"commands": [{"command": "cargo test"}]}));
         request.tool_use_id = None;
         let deadlines = CallDeadlines::new(
@@ -18807,6 +18855,7 @@ pub(crate) mod host_batch_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_committing_batch_with_a_vacant_home_waits_for_grant() {
         let orch = env().await;
+        carried_by_codex(&orch).await;
         let mut request = call_request(declared_payload());
         request.tool_use_id = None;
         let deadlines = CallDeadlines::new(
@@ -18895,6 +18944,7 @@ pub(crate) mod host_batch_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_codex_nested_call_answered_on_its_socket_sends_no_notice() {
         let orch = env().await;
+        carried_by_codex(&orch).await;
         let mut request = call_request(declared_payload());
         request.tool_use_id = None;
         let deadlines = CallDeadlines::new(
@@ -20187,6 +20237,7 @@ pub(crate) mod host_batch_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_call_that_cannot_park_waits_for_its_batch_while_its_sender_listens() {
         let orch = env().await;
+        carried_by_codex(&orch).await;
         let mut request = call_request(json!({"commands": [{"command": "bun test"}]}));
         request.tool_use_id = None;
         let deadlines = CallDeadlines::new(

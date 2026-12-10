@@ -21,11 +21,11 @@ async fn seed_sibling_jobs(orch: &Orchestrator) {
         .local
         .execute_script(format!(
             "INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status,
-                               branch, base_branch, agent_config_id, created_at, updated_at)
+                               branch, base_branch, agent_config_id, uri_segment, created_at, updated_at)
                VALUES ('{SECOND_JOB}', 'exec-1', 'node-2', 'issue-1', 'project', 'running',
-                       'feature', NULL, 'publisher', 1, 1),
+                       'feature', NULL, 'publisher', 'node-2', 1, 1),
                       ('{THIRD_JOB}', 'exec-1', 'node-3', 'issue-1', 'project', 'running',
-                       'feature', NULL, 'publisher', 1, 1);
+                       'feature', NULL, 'publisher', 'node-3', 1, 1);
              INSERT INTO runs (id, issue_id, project_id, job_id, status, created_at, updated_at)
                VALUES ('run-second', 'issue-1', 'project', '{SECOND_JOB}', 'live', 1, 1),
                       ('run-third', 'issue-1', 'project', '{THIRD_JOB}', 'live', 1, 1);"

@@ -108,12 +108,12 @@ const WAIT_CALL_AMBIGUOUS: &str = "Could not correlate waitFor with its originat
 /// Claim the `run` tool call this wait came from, by finding it in the current
 /// turn's transcript.
 ///
-/// This is the identity, not a fallback. The MCP `tools/call` transport carries
-/// no provider tool-use id, so `cairn-cmd` sends `tool_use_id: None` for every
-/// tool; only the Cairn-native tool loop (`backends::http_loop`), which dispatches
-/// tools itself and therefore knows the id, populates it. For every MCP-hosted
-/// agent this lookup is the sole bridge from a callback back to the provider tool
-/// call whose result the resolved wait must complete. Blocking task/question
+/// This is the identity whenever the request carries no provider tool-use id,
+/// not a fallback. The Cairn-native tool loop (`backends::http_loop`) sets its
+/// own id, and the MCP shim carries the provider's from `tools/call` `_meta`
+/// (`claudecode/toolUseId` or Codex's `callId`); a wait that arrives with
+/// neither is bound through this lookup, the sole bridge from its callback back
+/// to the provider tool call whose result the resolved wait must complete. Blocking task/question
 /// appends correlate the same way.
 ///
 /// The match is semantic: the recorded item's `waitFor` is parsed back into a

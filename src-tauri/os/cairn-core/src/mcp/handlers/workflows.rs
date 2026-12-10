@@ -108,12 +108,12 @@ pub(crate) async fn invoke_workflow(
 /// The provider `run` call this workflow invocation came from, which the
 /// completion resume binds the workflow's synthetic `tool_result` to.
 ///
-/// The MCP `tools/call` transport carries no provider tool-use id, so
-/// `cairn-cmd` sends `tool_use_id: None` for every tool; only the Cairn-native
-/// tool loop (`backends::http_loop`), which dispatches tools itself, populates
-/// it. For every MCP-hosted agent the id therefore has to be correlated from the
-/// current turn's transcript, exactly as a suspending run batch, a `waitFor`,
-/// and a blocking task/question append do.
+/// A carried provider tool-use id is taken as given: the Cairn-native tool loop
+/// (`backends::http_loop`) sets its own, and the MCP shim carries the provider's
+/// from `tools/call` `_meta` (`claudecode/toolUseId` or Codex's `callId`).
+/// Without one the id is correlated from the current turn's transcript, exactly
+/// as a suspending run batch, a `waitFor`, and a blocking task/question append
+/// do.
 ///
 /// `None` is a real answer, not a failure to paper over. Inventing an id is
 /// strictly worse than having none: the resume writes an answer addressed to a

@@ -289,6 +289,66 @@ async fn background_spawn_report_lists_waiting_task_and_redelivery_replays_it() 
     assert_eq!(count(&orch, jobs).await, 1, "a redelivery creates nothing");
 }
 
+/// When the carried id and the transcript disagree, the spawned task is linked
+/// to the call the write's ledger row is keyed by, never to the carried one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawned_task_is_linked_to_the_call_its_write_is_recorded_under() {
+    let (orch, _executor) = parent_fixture("task-parent-identity.db").await;
+    let task = serde_json::json!({
+        "subagentType": "Explore",
+        "description": "map the fleet",
+        "prompt": "Trace how executors are placed.",
+        "runInBackground": true
+    });
+    let mut handle = cairn_core::internal::agent_process::process::RunHandle::test_handle(
+        Some("session-parent"),
+        Some("j-parent"),
+    );
+    handle.begin_turn("T1");
+    orch.process_state
+        .register_process("run-parent".into(), handle)
+        .unwrap();
+    let input = serde_json::json!({
+        "changes": [{
+            "target": "cairn://p/prj/7/1/builder/tasks",
+            "mode": "append",
+            "payload": task
+        }]
+    });
+    let data = serde_json::json!({
+        "toolUses": [{"id": "transcript-call", "name": "write", "input": input}]
+    })
+    .to_string();
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO events (id, run_id, turn_id, event_type, data, timestamp, sequence, created_at)
+             VALUES ('ev-write', 'run-parent', 'T1', 'assistant', ?1, 1, 1, 1)",
+            cairn_db::turso::params![data],
+        )
+        .await
+        .unwrap();
+
+    let report = write_tasks(&orch, "carried-call", task).await;
+
+    assert!(report.get("failures").is_none(), "{report}");
+    let ledger = text(
+        &orch,
+        "SELECT group_concat(tool_use_id) FROM write_replay_ledger WHERE run_id = 'run-parent'",
+    )
+    .await;
+    assert_eq!(ledger.as_deref(), Some("transcript-call"));
+    assert_eq!(
+        text(
+            &orch,
+            "SELECT group_concat(parent_tool_use_id) FROM jobs WHERE parent_job_id = 'j-parent'"
+        )
+        .await,
+        ledger,
+        "one delivery, one identity"
+    );
+}
+
 /// A task append that creates no child is a failure of that append, not
 /// blocking text, and leaves no packet or job behind.
 #[tokio::test]

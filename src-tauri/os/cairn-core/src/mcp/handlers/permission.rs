@@ -6341,6 +6341,9 @@ pub(crate) mod tests {
             ("mcp/handlers/permission.rs", "handle_write", 1),
             // A test fixture; its reply reaches no agent.
             ("mcp/handlers/run/mod.rs", "handle_write", 1),
+            // Failure-injection fixtures inspect structured refusals; no reply
+            // from these calls reaches an agent.
+            ("mcp/handlers/write/replay.rs", "handle_write", 2),
             // The operator's client and the page bridge read the report as
             // data; neither is an agent's tool result.
             ("mcp/handlers/write/client.rs", "handle_write", 1),

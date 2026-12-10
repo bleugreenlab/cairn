@@ -3677,6 +3677,79 @@ mod tests {
         );
     }
 
+    /// Settled and still-pending ledger rows survive the digest column, which
+    /// leaves them NULL rather than inventing a digest for an input it never saw.
+    #[tokio::test]
+    async fn write_replay_input_digest_keeps_existing_rows_without_a_digest() {
+        let temp = tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("replay-digest.turso.db"))
+            .await
+            .unwrap();
+        let name = "write_replay_input_digest";
+        let before: Vec<_> = TURSO_MIGRATIONS
+            .iter()
+            .take_while(|migration| migration.name() != name)
+            .copied()
+            .collect();
+        let migration = *TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == name)
+            .unwrap();
+        MigrationRunner::new(before).run(&db).await.unwrap();
+        db.execute_script(
+            "INSERT INTO runs(id, status, created_at, updated_at) VALUES('r','running',1,1);
+             INSERT INTO write_replay_ledger(run_id, tool_use_id, report, created_at)
+               VALUES('r','settled','{\"applied\":[]}',1),
+                     ('r','pending','__cairn_write_resource_pending__',2);
+             INSERT INTO write_replay_ledger(run_id, tool_use_id, report, created_at,
+                                             owner_token, finalized, claimed_at)
+               VALUES('r','owned','{\"applied\":[]}',3,'owner',0,3);",
+        )
+        .await
+        .unwrap();
+        MigrationRunner::new(vec![migration])
+            .run(&db)
+            .await
+            .unwrap();
+        let rows = db
+            .query_all(
+                "SELECT tool_use_id, report, finalized, owner_token, input_digest
+                 FROM write_replay_ledger ORDER BY created_at",
+                (),
+                |row| {
+                    Ok((
+                        row.text(0)?,
+                        row.text(1)?,
+                        row.i64(2)?,
+                        row.opt_text(3)?,
+                        row.opt_text(4)?,
+                    ))
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("settled".into(), "{\"applied\":[]}".into(), 1, None, None),
+                (
+                    "pending".into(),
+                    "__cairn_write_resource_pending__".into(),
+                    1,
+                    None,
+                    None
+                ),
+                (
+                    "owned".into(),
+                    "{\"applied\":[]}".into(),
+                    0,
+                    Some("owner".into()),
+                    None
+                ),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn queued_answer_authorship_backfills_only_prompt_rows() {
         let temp = tempdir().unwrap();

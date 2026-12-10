@@ -159,6 +159,44 @@ fn report_unreported_items(
     failures.sort_by_key(|failure| failure.index);
 }
 
+/// The report of a delivery refused before anything it could apply ran: every
+/// item fails with `message`.
+fn refused_delivery(changes: &[crate::mcp::types::ChangeItem], message: &str) -> String {
+    let mut failures = Vec::new();
+    report_unreported_items(changes, &[], &mut failures, message);
+    serde_json::to_string(&empty_change_report(
+        Vec::new(),
+        failures,
+        None,
+        false,
+        false,
+    ))
+    .unwrap_or_else(|e| format!("Failed to serialize change report: {e}"))
+}
+
+/// [`refused_delivery`] for a delivery refused before its payload is
+/// normalized: its items come from the raw payload when it parses as a batch,
+/// and otherwise the refusal stands for the batch as a whole.
+fn refused_raw_delivery(payload: &serde_json::Value, message: &str) -> String {
+    let mut payload = payload.clone();
+    cairn_common::change_validation::normalize_change_value(&mut payload);
+    match serde_json::from_value::<ChangePayload>(payload) {
+        Ok(parsed) if !parsed.changes.is_empty() => refused_delivery(&parsed.changes, message),
+        _ => change_report_json(
+            Vec::new(),
+            vec![ChangeFailure {
+                index: 0,
+                target: String::new(),
+                mode: "write".to_string(),
+                kind: "replay".to_string(),
+                error: message.to_string(),
+            }],
+            None,
+            false,
+        ),
+    }
+}
+
 /// The report of a batch refused at item `index` before anything applied: that
 /// item carries `message`, and every other item says it was not applied.
 fn deny_change(changes: &[crate::mcp::types::ChangeItem], index: usize, message: String) -> String {
@@ -373,21 +411,27 @@ fn handle_write_with_expected_hashes<'a>(
     expected_hashes: &'a [types::TargetHash],
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>> {
     Box::pin(async move {
-        // Every write a call names is registered for as long as it is served,
-        // so a Stop or a teardown can ask it to stop at a boundary and wait for
-        // it to get there. The delivery is the one the transport holds when it
-        // scoped one, so a dropped callback and this write agree on whether it
-        // began.
         let delivery = crate::dispatch::current_delivery().unwrap_or_default();
-        let _registration = request
-            .run_id
-            .as_deref()
-            .zip(request.tool_use_id.as_deref())
-            .map(|(run_id, tool_use_id)| {
-                orch.write_stops
-                    .enter(run_id, tool_use_id, delivery.clone())
-            });
-        crate::dispatch::serve_delivery(delivery, serve_write(orch, request, expected_hashes)).await
+        crate::dispatch::serve_delivery(
+            delivery,
+            replay::scope_write(
+                replay::DELIVERY_INPUT.scope(request.payload.clone(), async {
+                    // Resolve before normalization, barrier draining, or planning.
+                    // Keep teardown registration through all post-write settlement.
+                    // An identity that could not be established is refused here,
+                    // before anything with an effect runs.
+                    let call = match replay::invoking_write_call(orch, request).await {
+                        Ok(call) => call,
+                        Err(unavailable) => {
+                            return refused_raw_delivery(&request.payload, &unavailable.message())
+                        }
+                    };
+                    let _registration = call.as_ref().map(|call| call.register_found(orch));
+                    serve_write(orch, request, expected_hashes).await
+                }),
+            ),
+        )
+        .await
     })
 }
 
@@ -596,15 +640,25 @@ async fn recorded_report_address(
     report: &str,
 ) -> Result<String, String> {
     let db = &orch.db.local;
-    if let Some(call) = replay::invoking_write_call(orch, request).await {
-        if replay::recorded_report(db, &call).await.is_none() {
+    // A delivery refused for an unavailable identity applied nothing and has
+    // nothing to record under a call.
+    let call = replay::invoking_write_call(orch, request)
+        .await
+        .map_err(|unavailable| {
+            format!("this write's call could not be identified: {unavailable}")
+        })?;
+    if let Some(call) = call {
+        if let Ok(None) = replay::recorded_report_checked(db, &call).await {
             replay::record_report(db, &call, report).await;
         }
         // The ledger answers only when it holds this whole result: a report
         // the call extended after recording (check summaries, republished
         // commits, adjustments) is recorded whole below instead.
-        let recorded = replay::recorded_write_report(db, call.run_id(), call.tool_use_id())
+        let recorded = replay::replayable_report_checked(db, &call)
             .await
+            .ok()
+            .flatten()
+            .filter(|recorded| !replay::is_pending(recorded))
             .is_some_and(|recorded| recorded == report);
         let sequence = match recorded {
             true => preview::tool_use_event_sequence(db, call.run_id(), call.tool_use_id()).await,
@@ -1108,8 +1162,10 @@ async fn handle_write_under_barrier(
     // moved head — an anchor that no longer matches — instead of the recorded
     // success. Re-read the ledger under the lock; if a record appeared, the
     // locked attempt replays it.
-    let Some(call) = replay::invoking_write_call(orch, request).await else {
-        return report;
+    let call = match replay::invoking_write_call(orch, request).await {
+        Ok(Some(call)) => call,
+        Ok(None) => return report,
+        Err(unavailable) => return refused_raw_delivery(&request.payload, &unavailable.message()),
     };
     let store = crate::mcp::vcs::resolve_store_lock(orch, request).await;
     let guard = crate::mcp::vcs::acquire_store_lock(
@@ -1120,10 +1176,13 @@ async fn handle_write_under_barrier(
         crate::mcp::vcs::STORE_LOCK_TIMEOUT,
     )
     .await;
+    // A ledger that cannot be read sends the write to the locked attempt,
+    // whose own checked read refuses it.
     let replayed = match guard {
-        Ok(_) => replay::recorded_report(&orch.db.local, &call)
-            .await
-            .is_some(),
+        Ok(_) => !matches!(
+            replay::recorded_report_checked(&orch.db.local, &call).await,
+            Ok(None)
+        ),
         // The epoch could not be checked; the locked attempt waits for the
         // lock itself and reports a busy store if it cannot get it either.
         Err(_) => true,
@@ -1386,16 +1445,30 @@ async fn handle_write_attempt(
             // already present. Only a sealed file report supersedes that error;
             // resource-only claims retain their normal structured stall path.
             if !payload.preview.unwrap_or(false) {
-                if let Some(call) = replay::invoking_write_call(orch, request).await {
-                    if let Ok(Some(report)) =
-                        replay::recorded_report_checked(&orch.db.local, &call).await
-                    {
+                let call = match replay::invoking_write_call(orch, request).await {
+                    Ok(call) => call,
+                    Err(unavailable) => {
+                        return refused_delivery(&payload.changes, &unavailable.message())
+                    }
+                };
+                if let Some(call) = call {
+                    let recorded =
+                        match replay::replayable_report_checked(&orch.db.local, &call).await {
+                            Ok(recorded) => recorded,
+                            Err(error) => return refused_delivery(&payload.changes, &error),
+                        };
+                    if let Some(report) = recorded {
                         let parsed = serde_json::from_str::<serde_json::Value>(&report).ok();
                         if parsed
                             .as_ref()
                             .is_some_and(|report| !report["commit"].is_null())
                         {
-                            return replay::answer_file_replay(&orch.db.local, &call).await;
+                            return replay::answer_file_replay(
+                                &orch.db.local,
+                                &call,
+                                &payload.changes,
+                            )
+                            .await;
                         }
                         // A settled store publication supersedes the error the
                         // same way: its effects already landed in the store.
@@ -1845,13 +1918,10 @@ async fn handle_write_attempt(
         // Resolve the provider call before either serialization boundary: file
         // batches use the store lock, and any batch carrying a resource item also
         // claims the replay ledger itself before dispatching any effects.
-        let write_call = replay::invoking_write_call(orch, request).await;
-        // `handle_write` registered a call its delivery named; one found in the
-        // transcript is registered here, under the id it was found as.
-        let _found_registration = write_call
-            .as_ref()
-            .filter(|_| request.tool_use_id.is_none())
-            .map(|call| call.register_found(orch));
+        let write_call = match replay::invoking_write_call(orch, request).await {
+            Ok(call) => call,
+            Err(unavailable) => return refused_delivery(&payload.changes, &unavailable.message()),
+        };
 
         // A generated draft is a new revision of its generation (it clears the
         // revision's verification and the profile shown), so it applies only
@@ -1896,10 +1966,16 @@ async fn handle_write_attempt(
                 match replay::recorded_report_checked(&orch.db.local, call).await {
                     Ok(Some(_)) => {
                         *epoch = ReplayEpoch::Checked;
-                        return replay::answer_file_replay(&orch.db.local, call).await;
+                        return replay::answer_file_replay(&orch.db.local, call, &payload.changes)
+                            .await;
                     }
                     Ok(None) => {}
-                    Err(error) => return preparation_failure(&payload, error),
+                    Err(error) => {
+                        return refused_delivery(
+                            &payload.changes,
+                            &replay::Refusal::LedgerUnavailable(error).message(),
+                        )
+                    }
                 }
             }
         }
@@ -1924,7 +2000,7 @@ async fn handle_write_attempt(
                     "A published write has no replay identity.".to_string(),
                 );
             };
-            return replay::answer_file_replay(&orch.db.local, call).await;
+            return replay::answer_file_replay(&orch.db.local, call, &payload.changes).await;
         }
         let write_store = if has_file_targets {
             crate::mcp::vcs::resolve_store_lock(orch, request).await
@@ -1991,7 +2067,12 @@ async fn handle_write_attempt(
             if let Some(call) = write_call.as_ref() {
                 let recorded = match replay::recorded_report_checked(&orch.db.local, call).await {
                     Ok(recorded) => recorded,
-                    Err(error) => return preparation_failure(&payload, error),
+                    Err(error) => {
+                        return refused_delivery(
+                            &payload.changes,
+                            &replay::Refusal::LedgerUnavailable(error).message(),
+                        )
+                    }
                 };
                 if recorded.is_some() {
                     // The row itself now owns completion. Release the repository-wide
@@ -1999,7 +2080,8 @@ async fn handle_write_attempt(
                     drop(write_store_guard);
                     drop(write_reservation);
                     *epoch = ReplayEpoch::Checked;
-                    return replay::answer_file_replay(&orch.db.local, call).await;
+                    return replay::answer_file_replay(&orch.db.local, call, &payload.changes)
+                        .await;
                 }
             }
         }
@@ -2452,6 +2534,9 @@ async fn handle_write_attempt(
                     ));
                 }
                 replay::ResourceClaim::Replayed(report) => return replay::mark_as_replay(&report),
+                replay::ResourceClaim::Refused(refusal) => {
+                    return refused_delivery(&payload.changes, &refusal.message())
+                }
                 replay::ResourceClaim::Stalled => {
                     return change_report_json(
                     Vec::new(),
@@ -2475,16 +2560,6 @@ async fn handle_write_attempt(
                     None,
                     atomic,
                 );
-                }
-                replay::ResourceClaim::Unguarded => {
-                    if let Some(index) = draft_item {
-                        return deny_change(
-                            &payload.changes,
-                            index,
-                            crate::orchestrator::inference_generate::scope::UNGUARDED_DRAFT
-                                .to_string(),
-                        );
-                    }
                 }
             }
         }
@@ -2946,10 +3021,18 @@ async fn handle_write_attempt(
             let resolution = logical_resolution
                 .as_ref()
                 .expect("file writes require a resolved logical head");
+            // Nothing is sealed yet, and an optimistic batch is all file items,
+            // so refusing on an unreadable ledger leaves nothing applied.
             let replayed = match write_call.as_ref() {
-                Some(call) => replay::recorded_report(&orch.db.local, call)
-                    .await
-                    .is_some(),
+                Some(call) => match replay::recorded_report_checked(&orch.db.local, call).await {
+                    Ok(recorded) => recorded.is_some(),
+                    Err(error) => {
+                        return refused_delivery(
+                            &payload.changes,
+                            &replay::Refusal::LedgerUnavailable(error).message(),
+                        )
+                    }
+                },
                 None => false,
             };
             let head = cairn_vcs::resolve_coordinate(&resolution.repository_path, &resolution.rev)
@@ -3377,9 +3460,11 @@ async fn handle_write_attempt(
                         crate::mcp::handlers::run_context::lookup_run(&orch.db.local, request)
                             .await
                             .ok();
-                    let tool_use_id = request
-                        .tool_use_id
-                        .clone()
+                    // The wave is keyed by the call the ledger is keyed by, so
+                    // the two never name different calls.
+                    let tool_use_id = write_call
+                        .as_ref()
+                        .map(|call| call.tool_use_id().to_string())
                         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                     // This write sealed a source-touching commit → the branch advanced.
                     // Cancel any in-flight when:review suite for this job so the write-cadence
@@ -3437,8 +3522,12 @@ async fn handle_write_attempt(
                 !blocking_indices.is_empty() && crate::dispatch::begin_delivery_effect()
             }) {
                 let mut blocking_request = request.clone();
+                // Questions and child tasks link to the call the ledger is keyed
+                // by, and to no call when this delivery has none.
+                blocking_request.tool_use_id = write_call
+                    .as_ref()
+                    .map(|call| call.tool_use_id().to_string());
                 let checkpoint = if let Some(call) = write_call.as_ref() {
-                    blocking_request.tool_use_id = Some(call.tool_use_id().to_string());
                     let outer = append_check_summary(
                         serde_json::to_string(&report).expect("write report serializes"),
                         &check_summary,

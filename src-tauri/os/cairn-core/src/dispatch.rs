@@ -442,7 +442,14 @@ pub async fn dispatch_tool(
     request: &crate::mcp::types::McpCallbackRequest,
     read_cursors: &std::sync::Mutex<std::collections::HashMap<String, usize>>,
 ) -> ObservedSafe<DispatchOutput> {
-    let output = serve_tool(orch, request, read_cursors).await;
+    // A task-local scope holds its child by value; keep the served call out
+    // of both this poll frame and the scope's frame in unoptimized builds.
+    let future = off_frame(|| serve_tool(orch, request, read_cursors));
+    let output = if crate::mcp::handlers::write::is_change_tool_name(&request.tool) {
+        crate::mcp::handlers::write::replay::scope_delivery(future).await
+    } else {
+        future.await
+    };
     if output.refusal.is_none() || !request.is_model_facing() {
         return output;
     }

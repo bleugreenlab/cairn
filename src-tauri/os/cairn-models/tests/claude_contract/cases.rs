@@ -901,6 +901,15 @@ pub fn mcp_tool_round_trip(env: &ContractEnv) -> CaseResult {
     c.that(call["params"]["name"] == "read", || {
         format!("the CLI called {call}")
     })?;
+    let metadata_id = call["params"]["_meta"]["claudecode/toolUseId"].as_str();
+    c.that(
+        metadata_id.is_some() && metadata_id == id.as_deref(),
+        || {
+            format!(
+                "MCP metadata tool-use id {metadata_id:?} differs from streamed id {id:?}: {call}"
+            )
+        },
+    )?;
     let token = &call["params"]["_meta"]["progressToken"];
     c.that(token.is_string() || token.is_number(), || {
         format!("the CLI sent no progress token: {call}")

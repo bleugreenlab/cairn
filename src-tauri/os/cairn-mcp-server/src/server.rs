@@ -29,6 +29,22 @@ use cairn_common::read::{ReadBatchEnvelope, RunBatchEnvelope};
 use cairn_common::uri_refusal::{refusal_data, refusal_message};
 use cairn_uri::classify_uri;
 
+/// Provider correlation assertion only; never used to select the caller's run.
+///
+/// A blank id is no id: it would key every such call of the run to the same
+/// ledger row, so the second would be refused as a different input. Blank under
+/// one key falls through to the other, as a missing or non-string value does.
+fn provider_tool_use_id(meta: &rmcp::model::RequestMetaObject) -> Option<String> {
+    ["claudecode/toolUseId", "callId"]
+        .into_iter()
+        .find_map(|key| {
+            meta.get(key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+        })
+        .map(str::to_owned)
+}
+
 use crate::heartbeat::{with_heartbeat, HEARTBEAT_INTERVAL};
 use crate::output::{
     assemble_reminders, change_callback_result, read_transport_error_text, redact_command,
@@ -209,7 +225,7 @@ Notes: `atomic` defaults to false: matching items apply, failed items are report
             run_id: self.run_id.as_ref().map(|r| r.to_string()),
             tool: "write".to_string(),
             payload,
-            tool_use_id: None,
+            tool_use_id: provider_tool_use_id(&meta),
             thread_id,
             origin: self.origin(),
         };
@@ -269,7 +285,14 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
         }
         tracing::info!("read called: {} paths", input.paths.len());
 
-        let outcome = self.read_batch(&input, thread_id, standalone_cli).await;
+        let outcome = self
+            .read_batch(
+                &input,
+                thread_id,
+                provider_tool_use_id(&meta),
+                standalone_cli,
+            )
+            .await;
         // Before any fallback that shows the raw text: a read whose answer
         // was lost is an error, never a successful read of the failure text.
         if !outcome.transport_ok {
@@ -309,6 +332,7 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
         &self,
         input: &ReadFileInput,
         thread_id: Option<String>,
+        tool_use_id: Option<String>,
         standalone_cli: bool,
     ) -> CallbackOutcome {
         // Resolve each target client-side (home-URI + base-URI shorthand). Web
@@ -343,7 +367,7 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
             run_id: self.run_id.as_ref().map(|r| r.to_string()),
             tool: "read_batch".to_string(),
             payload,
-            tool_use_id: None,
+            tool_use_id,
             thread_id,
             origin: self.origin(),
         };
@@ -361,7 +385,7 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
         let input = ReadFileInput {
             paths: vec![target.to_string()],
         };
-        let outcome = self.read_batch(&input, None, true).await;
+        let outcome = self.read_batch(&input, None, None, true).await;
         if !outcome.transport_ok {
             return Err(read_transport_error_text(&outcome, self.sink.describe()));
         }
@@ -417,7 +441,7 @@ A sole `{waitFor:...}` item suspends until a duration elapses (`{duration:"3m"}`
             run_id: self.run_id.as_ref().map(|r| r.to_string()),
             tool: "run".to_string(),
             payload,
-            tool_use_id: None,
+            tool_use_id: provider_tool_use_id(&meta),
             thread_id,
             origin: self.origin(),
         };
@@ -719,7 +743,7 @@ impl ServerHandler for CairnMcpServer {
             run_id: server.run_id.as_ref().map(|r| r.to_string()),
             tool: "read_batch".to_string(),
             payload,
-            tool_use_id: None,
+            tool_use_id: provider_tool_use_id(&context.meta),
             thread_id,
             origin: server.origin(),
         };

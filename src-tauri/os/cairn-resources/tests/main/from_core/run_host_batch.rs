@@ -16,6 +16,7 @@ use std::time::Duration;
 #[tokio::test(flavor = "multi_thread")]
 async fn a_committing_batch_waiting_for_its_home_detaches_parked_naming_its_predecessor() {
     let orch = env().await;
+    carried_by_codex(&orch).await;
     let mut request = call_request(declared_payload());
     request.tool_use_id = None;
     let deadlines = CallDeadlines::new(

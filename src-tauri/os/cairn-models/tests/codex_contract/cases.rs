@@ -632,7 +632,7 @@ pub fn error_notification_will_retry(env: &ContractEnv) -> CaseResult {
 
 pub fn mcp_tool_call_items(env: &ContractEnv) -> CaseResult {
     let c = Check("mcp_tool_call_items");
-    let mcp = fixture_mcp();
+    let (mcp, log) = env.logged_fixture("mcp-tool-call-items");
     let client = c.setup(
         env.launch(Some(&mcp), None),
         "starting the app-server with the fixture MCP server",
@@ -684,6 +684,16 @@ pub fn mcp_tool_call_items(env: &ContractEnv) -> CaseResult {
             "never observed an mcpToolCall item/started; the turn carried {kinds:?}; the provider answered {modes:?} offering {offered:?}"
         )));
     }
+    let started = c.some(item("item/started"), "an mcpToolCall item/started")?;
+    let calls = log.named("call");
+    c.that(calls.len() == 1, || {
+        format!("expected one MCP call, got {calls:?}")
+    })?;
+    let metadata_id = calls[0]["params"]["_meta"]["callId"].as_str();
+    let streamed_id = started["id"].as_str();
+    c.that(metadata_id.is_some() && metadata_id == streamed_id, || {
+        format!("MCP metadata callId {metadata_id:?} differs from streamed id {streamed_id:?}: call={} item={started}", calls[0])
+    })?;
     let completed = c.some(item("item/completed"), "an mcpToolCall item/completed")?;
     let (text, is_error, _) = extract_mcp_result(&completed.get("result").cloned());
     c.that(text.contains("pong") && !is_error, || {

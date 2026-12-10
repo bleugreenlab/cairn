@@ -186,6 +186,19 @@ pub(crate) async fn authenticated_agent_for_run(
 }
 
 pub async fn lookup_home_uri_by_run_id(db: &LocalDb, run_id: &str) -> Result<String, String> {
+    resolve_home_uri_by_run_id(db, run_id)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// [`lookup_home_uri_by_run_id`] with its two failures kept apart: the outer
+/// `Err` is a database that could not be read, which may pass; the inner
+/// `Err` is a run that was read and provably has no home (no such run, or a
+/// job no home URI can be built for), which retrying does not change.
+pub(crate) async fn resolve_home_uri_by_run_id(
+    db: &LocalDb,
+    run_id: &str,
+) -> DbResult<Result<String, String>> {
     let run_id = run_id.to_string();
     db.read(|conn| {
         let run_id = run_id.clone();
@@ -198,16 +211,21 @@ pub async fn lookup_home_uri_by_run_id(db: &LocalDb, run_id: &str) -> Result<Str
                 .await?;
 
             let Some(row) = rows.next().await? else {
-                return Err(DbError::Row(format!("No run found with id '{}'", run_id)));
+                return Ok(Err(DbError::Row(format!(
+                    "No run found with id '{}'",
+                    run_id
+                ))
+                .to_string()));
             };
             let job_id = row.text(0)?;
-            crate::jobs::queries::home_uri_for_job_conn(conn, &job_id)
+            Ok(crate::jobs::queries::home_uri_for_job_conn(conn, &job_id)
                 .await?
-                .ok_or_else(|| DbError::Row(format!("Cannot build home URI for run {run_id}")))
+                .ok_or_else(|| {
+                    DbError::Row(format!("Cannot build home URI for run {run_id}")).to_string()
+                }))
         })
     })
     .await
-    .map_err(|e| e.to_string())
 }
 
 pub(crate) async fn lookup_run_by_id(db: &LocalDb, run_id: &str) -> Result<RunContext, String> {

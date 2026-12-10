@@ -396,7 +396,9 @@ pub(super) async fn render_single_event(
 /// The report each `write` call in an assistant event recorded in the write
 /// replay ledger, after the call itself: the whole report even when the result
 /// its client delivered was cut to fit, which is where that result's
-/// `continue:` leads.
+/// `continue:` leads. A report shows only when its row was recorded for this
+/// call's own input; one recorded by a different input under the same id, or
+/// one that cannot be verified, is left out rather than shown under this call.
 async fn append_recorded_write_reports(
     db: &cairn_core::internal::storage::LocalDb,
     run_id: &str,
@@ -421,12 +423,12 @@ async fn append_recorded_write_reports(
             .get("id")
             .or_else(|| tool.get("toolUseId"))
             .and_then(|id| id.as_str());
-        let (true, Some(id)) = (is_write, id) else {
+        let (true, Some(id), Some(input)) = (is_write, id, tool.get("input")) else {
             continue;
         };
         if let Some(report) =
             cairn_core::internal::mcp::handlers::write::replay::recorded_write_report(
-                db, run_id, id,
+                db, run_id, id, input,
             )
             .await
         {
@@ -2615,6 +2617,72 @@ mod tests {
         assert_eq!(db.live_connections(), 0);
 
         assert!(rendered.contains("body"));
+    }
+
+    /// An assistant event renders the recorded report of each of its `write`
+    /// calls only when the ledger row was recorded for that call's own input:
+    /// a row a different (here cross-kind) input recorded under a call's id
+    /// stays out of the transcript instead of showing as that call's result.
+    #[tokio::test]
+    async fn single_event_shows_only_reports_recorded_for_its_own_input() {
+        use cairn_core::internal::mcp::handlers::write::replay::record_write_report_for_test;
+        let db = LocalDb::open_migrated_for_test(
+            tempfile::tempdir().unwrap().keep().join("transcript.db"),
+        )
+        .await
+        .unwrap();
+        db.execute_script(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','default','P','PRJ','/tmp/p',1,1);
+             INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at) VALUES ('i','p',1,'I','active',1,1);
+             INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq) VALUES ('e','recipe','i','p','running',1,1);
+             INSERT INTO jobs(id, execution_id, issue_id, project_id, status, uri_segment, created_at, updated_at) VALUES ('j','e','i','p','running','builder',1,1);
+             INSERT INTO runs(id, job_id, issue_id, status, created_at, updated_at) VALUES ('run-1','j','i','running',1,1);",
+        )
+        .await
+        .unwrap();
+        let file_write = serde_json::json!({
+            "changes": [{ "target": "file:a.txt", "mode": "create", "payload": { "content": "a" } }],
+            "commit_msg": "add a"
+        });
+        let resource_write = serde_json::json!({
+            "changes": [{ "target": "cairn:~/todos", "mode": "append", "payload": { "content": "t" } }]
+        });
+        db.execute(
+            "INSERT INTO events (id, run_id, sequence, timestamp, event_type, data, created_at)
+             VALUES ('event-1', 'run-1', 1, 1, 'assistant', ?1, 1)",
+            (serde_json::json!({ "toolUses": [
+                { "id": "toolu_own", "name": "mcp__cairn__write", "input": file_write.clone() },
+                { "id": "toolu_cross", "name": "write", "input": file_write.clone() }
+            ]})
+            .to_string(),),
+        )
+        .await
+        .unwrap();
+        record_write_report_for_test(&db, "run-1", "toolu_own", &file_write, "OWN-INPUT REPORT")
+            .await;
+        record_write_report_for_test(
+            &db,
+            "run-1",
+            "toolu_cross",
+            &resource_write,
+            "CROSS-KIND REPORT",
+        )
+        .await;
+
+        let rendered = render_single_event(&db, "run-1", 1, Ok(None))
+            .await
+            .unwrap();
+        assert_eq!(db.live_connections(), 0);
+
+        assert!(
+            rendered.contains("**Recorded result (toolu_own):**\nOWN-INPUT REPORT"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("CROSS-KIND REPORT"), "{rendered}");
+        assert!(
+            !rendered.contains("Recorded result (toolu_cross)"),
+            "{rendered}"
+        );
     }
 
     fn digest_ev(seq: i32, turn: &str, kind: &str, data: serde_json::Value) -> EventRow {

@@ -16,6 +16,20 @@ async fn credential_shaped_content_that_is_not_registered_reaches_the_handler() 
     const SECRET: &str = "unrelated-Bn9Fj3Xq7Mc5Ht";
     let _guard = register("crossing-control", SECRET);
     let (_temp, orch, cursors) = fixture().await;
+    // A write resolves its run's job and home before it applies anything, so
+    // this run needs a real one: a job with no branch of its own, whose
+    // commit posture refuses below.
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','default','P','PRJ','/tmp/p',1,1);
+             INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at) VALUES ('i','p',1,'I','active',1,1);
+             INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq) VALUES ('e','recipe','i','p','running',1,1);
+             INSERT INTO jobs(id, execution_id, issue_id, project_id, status, uri_segment, created_at, updated_at) VALUES ('j','e','i','p','running','builder',1,1);
+             UPDATE runs SET job_id = 'j', issue_id = 'i' WHERE id = 'run-1';",
+        )
+        .await
+        .unwrap();
 
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("config.yaml");
@@ -31,8 +45,8 @@ async fn credential_shaped_content_that_is_not_registered_reaches_the_handler() 
         output.content
     );
     // The handler derives the commit message the write omitted, then stops at
-    // its commit-posture check because this fixture's run has no job behind
-    // it. Reaching that check is the point: it runs after the secret gate, so
+    // its commit-posture check because the run's job has no branch of its
+    // own. Reaching that check is the point: it runs after the secret gate, so
     // the gate let the content through. Whether authored content survives the
     // final-response guard unredacted is covered directly by
     // `security::sanitize::tests::exact_mode_leaves_ordinary_content_alone`.
