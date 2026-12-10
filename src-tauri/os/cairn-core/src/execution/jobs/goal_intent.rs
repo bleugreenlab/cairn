@@ -502,7 +502,7 @@ mod tests {
         assert!(!job_goal_state(&orch, "j").unwrap().visible);
 
         let (orch, db) = goal_env("running", "codex").await;
-        db.execute_script(
+        db.execute_batch(
             "PRAGMA foreign_keys = OFF;
              UPDATE jobs SET thread_id='thread-1', uri_segment='thread' WHERE id='j';
              PRAGMA foreign_keys = ON;",

@@ -35,9 +35,11 @@ const LIST_COLUMNS: &str = "id, project_id, number, title, NULL, status, progres
 /// so each is one seek on the `id` key. Read through `json_each`, Turso
 /// reaches `issues` through `idx_issues_project_id` and walks the whole
 /// project, whether the list is an `IN` subquery or the outer side of a join.
+/// `+project_id` keeps the planner off `idx_issues_project_number`, which it
+/// otherwise prefers to the `id` key.
 fn ids_list_sql(n: usize) -> String {
     format!(
-        "SELECT {LIST_COLUMNS} FROM issues WHERE project_id = ? AND id IN ({})",
+        "SELECT {LIST_COLUMNS} FROM issues WHERE +project_id = ? AND id IN ({})",
         cairn_db::sql::placeholders(n)
     )
 }

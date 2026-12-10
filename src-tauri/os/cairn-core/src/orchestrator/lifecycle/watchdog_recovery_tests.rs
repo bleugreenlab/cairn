@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 #[tokio::test(flavor = "multi_thread")]
 async fn post_tool_hang_interrupts_only_the_lease_and_rearms_the_goal() {
     let db = migrated_test_db("post-tool-goal-continuation").await;
-    db.execute_script(
+    db.execute_batch(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
            VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
@@ -211,7 +211,7 @@ async fn post_tool_hang_interrupts_only_the_lease_and_rearms_the_goal() {
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_goal_read_after_acknowledged_interrupt_preserves_the_session() {
     let db = migrated_test_db("post-tool-goal-read-failure").await;
-    db.execute_script(
+    db.execute_batch(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
            VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
@@ -368,7 +368,7 @@ async fn failed_goal_read_after_acknowledged_interrupt_preserves_the_session() {
 
 async fn active_watchdog_fixture(name: &str) -> (Orchestrator, WatchdogIdentity) {
     let db = migrated_test_db(name).await;
-    db.execute_script(
+    db.execute_batch(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
            VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
@@ -552,7 +552,7 @@ async fn undetermined_reservation_is_visible_and_preserves_the_session() {
 #[tokio::test(flavor = "multi_thread")]
 async fn complete_turn_with_open_session_and_blocked_job_reconciles_once() {
     let db = migrated_test_db("terminal-watchdog-ownership").await;
-    db.execute_script(
+    db.execute_batch(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
            VALUES ('job', 'project', 'blocked', 'session', 'turn', 1, 1);
@@ -738,7 +738,7 @@ async fn lease_claimed_after_its_turn_completed_kills_nothing() {
     };
 
     let db = migrated_test_db("watchdog-claim-after-completion").await;
-    db.execute_script(
+    db.execute_batch(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
            VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
@@ -911,7 +911,7 @@ async fn recovery_kill_keeps_the_jobs_background_terminals() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_provider_still_serving_the_turn_is_killed_under_a_settled_cairn_turn() {
     let db = migrated_test_db("watchdog-provider-serves-settled-turn").await;
-    db.execute_script(
+    db.execute_batch(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
            VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
@@ -1093,7 +1093,7 @@ fn register_codex_process_aborting_on_interrupt(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watchdog_kill_whose_abort_lands_first_is_not_mistaken_for_a_completion() {
     let db = migrated_test_db("watchdog-specimen-4634").await;
-    db.execute_script(
+    db.execute_batch(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
            VALUES('project','w','Cairn','cairn','/tmp',1,1);

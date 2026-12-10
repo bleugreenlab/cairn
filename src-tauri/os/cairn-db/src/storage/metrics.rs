@@ -419,9 +419,10 @@ pub async fn metric_by_name_conn(
 }
 
 /// Non-retired definitions of `source` in a project, unavailable owners
-/// included.
+/// included. Turso otherwise prefers the unique `(project_id, name)` index and
+/// reads every metric in the project.
 pub const COUNT_DEFINITIONS: &str = "SELECT COUNT(*) FROM metrics \
-     WHERE project_id = ?1 AND source_kind = ?2 AND status <> 'retired'";
+     INDEXED BY idx_metrics_project_source WHERE project_id = ?1 AND source_kind = ?2 AND status <> 'retired'";
 
 pub async fn count_definitions_conn(
     conn: &TrackedConnection,
@@ -1045,9 +1046,10 @@ pub async fn expire_stale_attempts_conn(conn: &TrackedConnection, now_ms: i64) -
 }
 
 /// Accepted pushes to a project's push metrics, retired ones included, since
-/// `?2` by receipt time.
+/// `?2` by receipt time. Pinned to the source index for the same reason as
+/// [`COUNT_DEFINITIONS`].
 pub const PROJECT_PUSHES_SINCE: &str = "SELECT COUNT(*) FROM metrics m \
-     JOIN metric_readings r ON r.metric_id = m.id \
+     INDEXED BY idx_metrics_project_source JOIN metric_readings r ON r.metric_id = m.id \
      WHERE m.project_id = ?1 AND m.source_kind = 'push' AND r.recorded_at_ms >= ?2 \
      AND r.status = 'ok'";
 pub const METRIC_PUSHES_SINCE: &str = "SELECT COUNT(*) FROM metric_readings \

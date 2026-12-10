@@ -4024,28 +4024,21 @@ mod tests {
         // swallowed the counter's bump, so its row repeated the number before
         // it. The repair keeps the earliest holder and renumbers the rest past
         // their scope's highest number, and the new triggers keep counting.
+        // The engine no longer swallows the bump, so the rows it left are
+        // written with their repeated numbers directly, which leaves the
+        // counters unbumped just as it did.
         db.execute_script(
             "
-            INSERT OR IGNORE INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms)
-              VALUES('r5','j','run','p',5);
-            INSERT OR IGNORE INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms)
-              VALUES('r4','j','run','p',4);
-            INSERT OR IGNORE INTO messages(id, channel_type, sender_name, content, created_at)
-              VALUES('m4','project','a','fourth',4);
+            INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms, number)
+              VALUES('r5','j','run','p',5,2);
+            INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms, number)
+              VALUES('r4','j','run','p',4,2);
+            INSERT INTO messages(id, channel_type, sender_name, content, created_at, number)
+              VALUES('m4','project','a','fourth',4,3);
             ",
         )
         .await
         .unwrap();
-        assert_eq!(
-            query_text(
-                &db,
-                "SELECT group_concat(request_id || ':' || number, ' ') FROM (SELECT * FROM run_batch_requests WHERE job_id = 'j' ORDER BY request_id)"
-            )
-            .await
-            .unwrap(),
-            "r1:1 r2:2 r4:2 r5:2",
-            "the first triggers repeat a number under OR IGNORE"
-        );
         let repair = TURSO_MIGRATIONS
             .iter()
             .filter(|migration| migration.name().ends_with("address_numbers_policy_safe"))

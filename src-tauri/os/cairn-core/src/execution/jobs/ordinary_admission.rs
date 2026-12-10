@@ -3012,7 +3012,11 @@ mod tests {
                 lifecycle_fixture(&format!("ordinary-correction-{case}.db")).await;
             queue_correction(&orch).await;
             if !mutation.is_empty() {
-                orch.db.local.execute_script(mutation).await.unwrap();
+                // "head-moved" and "rebound" point at a turn and a run that do
+                // not exist; the parents are beside the point of the case.
+                let script =
+                    format!("PRAGMA foreign_keys = OFF; {mutation} PRAGMA foreign_keys = ON;");
+                orch.db.local.execute_batch(&script).await.unwrap();
             }
             assert_eq!(ownership_of_t(&orch).await, ownership, "{case}");
             let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));

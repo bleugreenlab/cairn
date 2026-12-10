@@ -718,8 +718,8 @@ async fn a_refused_journal_write_names_the_column_and_the_shape_that_would_work(
     );
     assert!(!unknown.contains("row conversion failed"), "{unknown}");
 
-    // The engine names no column for malformed JSON, so the reply names the
-    // table's JSON columns as the likely cause, not as the fact.
+    // Malformed JSON in `refs` fails the column's own CHECK before anything
+    // parses it, so the reply names the column and the shape that would work.
     let malformed = refusal(
         sql(
             &fixture,
@@ -728,7 +728,7 @@ async fn a_refused_journal_write_names_the_column_and_the_shape_that_would_work(
         .await,
     );
     assert!(
-        malformed.contains("statement 1 failed: `journal` reads `refs` (a JSON array) as JSON, so a value written there is likely not JSON"),
+        malformed.contains("statement 1 failed: the row breaks a rule of its table: `journal.refs` is a JSON array of URIs"),
         "{malformed}"
     );
 

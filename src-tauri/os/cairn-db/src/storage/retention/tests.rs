@@ -644,12 +644,12 @@ async fn arc_versions_beyond_the_newest_five_go_unless_pinned() {
     );
 }
 
-/// The pinned engine checks a self-referencing foreign key by scanning the
-/// table (this is why arc versions are deleted with enforcement off). If an
-/// engine bump makes the check use the index, this fails, and the arc rule can
-/// go back to an ordinary write.
+/// The pinned engine checks a self-referencing foreign key through the child
+/// index rather than by scanning the table, so the arc rule no longer needs to
+/// delete versions with enforcement off and can go back to an ordinary write.
+/// If an engine bump brings the scan back, this fails.
 #[tokio::test]
-async fn the_engine_still_scans_for_self_referencing_children() {
+async fn the_engine_seeks_self_referencing_children() {
     let (_temp, db) = private_db().await;
     let program = db
         .read(|conn| {
@@ -667,10 +667,13 @@ async fn the_engine_still_scans_for_self_referencing_children() {
         .await
         .unwrap();
     assert!(
-        program
+        !program
             .iter()
-            .any(|op| op.starts_with("Rewind") && op.contains("artifacts")),
-        "the self-reference check no longer scans artifacts: {program:#?}"
+            .any(|op| op.starts_with("Rewind") && op.contains("artifacts"))
+            && program
+                .iter()
+                .any(|op| op.contains("idx_artifacts_parent_version")),
+        "the self-reference check scans artifacts again: {program:#?}"
     );
 }
 

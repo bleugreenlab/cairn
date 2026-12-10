@@ -2872,10 +2872,12 @@ pub(crate) fn observation_citation(
 /// Read through `json_each`, Turso walks the project's whole ledger through
 /// `(project_id, number)` instead, which on 221k observations held the runtime
 /// for tens of seconds per call.
+/// `+project_id` keeps the planner off `idx_check_result_observations_number`,
+/// which it otherwise prefers to the `id` key and walks the project's ledger.
 fn observation_citations_sql(n: usize) -> String {
     format!(
         "SELECT id, check_name, commit_sha, number FROM check_result_observations
-          WHERE project_id = ? AND number IS NOT NULL AND id IN ({})",
+          WHERE +project_id = ? AND number IS NOT NULL AND id IN ({})",
         cairn_db::sql::placeholders(n)
     )
 }

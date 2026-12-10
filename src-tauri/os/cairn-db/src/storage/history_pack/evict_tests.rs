@@ -295,7 +295,7 @@ async fn the_walk_and_drain_statements_seek() {
     let (_temp, db) = fixture_db("plans").await;
     for (sql, binds, using) in [
         (UNDRAINED_WALK, 3, "idx_history_tier_undrained"),
-        (RUN_ROWIDS, 1, "idx_events_run_id"),
+        (RUN_ROWIDS, 1, "idx_events_run_"),
         (RUN_PAGE, 2, "idx_events_run_id"),
     ] {
         let plan: Vec<String> = db

@@ -623,10 +623,18 @@ fn is_reachable(program: &[Instr], at: usize) -> bool {
     let after_goto = at > 0 && program[at - 1].opcode == "Goto";
     let addr = program[at].addr;
     !after_goto
-        || program
+        || program.iter().enumerate().any(|(index, instr)| {
+            index != at && instr.p2 == addr && !is_rowid_null_test(program, instr)
+        })
+}
+
+/// An `IsNull` on a register a `RowId` loaded never jumps: a rowid is never
+/// NULL. The engine compiles `max(rowid)` with one ahead of a step back.
+fn is_rowid_null_test(program: &[Instr], instr: &Instr) -> bool {
+    instr.opcode == "IsNull"
+        && program
             .iter()
-            .enumerate()
-            .any(|(index, instr)| index != at && instr.p2 == addr)
+            .any(|load| load.opcode == "RowId" && load.p2 == instr.p1)
 }
 
 /// `trigger` or `fk action`, from the `Halt` that ends a subprogram.

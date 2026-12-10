@@ -5418,6 +5418,38 @@ mod tests {
         );
     }
 
+    /// The engine's own write-write conflict is what `is_retryable` recognises:
+    /// two concurrent transactions update one row, and the statement that loses
+    /// fails with an error the retry loop repeats. The classifier matches the
+    /// engine's error shape, so an engine bump that changes it fails here.
+    #[tokio::test]
+    async fn a_genuine_write_write_conflict_is_retryable() {
+        let db = test_db().await.unwrap();
+        db.execute("INSERT INTO counters(id, value) VALUES ('conflict', 0)", ())
+            .await
+            .unwrap();
+        let first = db.connect().await.unwrap();
+        let second = db.connect().await.unwrap();
+        first.execute("BEGIN CONCURRENT", ()).await.unwrap();
+        second.execute("BEGIN CONCURRENT", ()).await.unwrap();
+        first
+            .execute("UPDATE counters SET value = 1 WHERE id = 'conflict'", ())
+            .await
+            .unwrap();
+        let lost: DbResult<()> = async {
+            second
+                .execute("UPDATE counters SET value = 2 WHERE id = 'conflict'", ())
+                .await?;
+            first.execute("COMMIT", ()).await?;
+            second.execute("COMMIT", ()).await?;
+            Ok(())
+        }
+        .await;
+        let error = lost.expect_err("two concurrent transactions updated one row");
+        assert!(error.is_retryable(), "{error:?}");
+        let _ = second.execute("ROLLBACK", ()).await;
+    }
+
     #[tokio::test]
     async fn long_reader_does_not_block_unrelated_writer() {
         let db = test_db().await.unwrap();

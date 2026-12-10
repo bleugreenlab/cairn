@@ -1264,9 +1264,7 @@ mod continuation_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_native_start_is_claimed_once_in_its_preparing_boot() {
         let db = Arc::new(crate::storage::migrated_test_db("native-actual-start").await);
-        db.execute_script("PRAGMA foreign_keys = OFF;")
-            .await
-            .unwrap();
+        seed_job(&db).await;
         installed(&db, "op-native", "run-native", &native(7)).await;
         installed(&db, "op-restarted", "run-restarted", &native(6)).await;
         installed(
@@ -1373,9 +1371,7 @@ mod continuation_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_actual_start_decides_only_the_unseeded_native_resume() {
         let db = Arc::new(crate::storage::migrated_test_db("native-start-shape").await);
-        db.execute_script("PRAGMA foreign_keys = OFF;")
-            .await
-            .unwrap();
+        seed_job(&db).await;
         installed(&db, "op-native", "run-native", &native(7)).await;
         let fresh = SessionStart::New {
             session_id: "op-native".to_string(),
@@ -1410,9 +1406,7 @@ mod continuation_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_retried_prepared_start_records_its_boundary_and_seed_once() {
         let db = Arc::new(crate::storage::migrated_test_db("prepared-start-once").await);
-        db.execute_script("PRAGMA foreign_keys = OFF;")
-            .await
-            .unwrap();
+        seed_job(&db).await;
         let start = |native: bool| PreparedStart {
             operation_id: "op",
             backend: "claude",
@@ -1460,6 +1454,26 @@ mod continuation_tests {
         assert_eq!(rows("user:seed"), Some(1));
     }
 
+    /// The job, session, run and turn that the fixtures' replacement and event
+    /// rows reference. Every pooled connection enforces foreign keys, so the
+    /// parents must exist; only this batch's own connection skips the project.
+    async fn seed_job(db: &LocalDb) {
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO jobs (id, project_id, status, created_at, updated_at)
+               VALUES ('job', 'project', 'running', 1, 1);
+             INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
+               VALUES ('session', 'job', 'claude', 'open', 1, 1, 1);
+             INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
+               VALUES ('run', 'job', 'session', 'live', 1, 1);
+             INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
+               VALUES ('turn', 'job', 'session', 'run', 1, 'running', 'initial', 1, 1);
+             PRAGMA foreign_keys = ON;",
+        )
+        .await
+        .unwrap();
+    }
+
     async fn installed(db: &LocalDb, id: &str, run: &str, continuation: &ReplacementContinuation) {
         db.execute(
             "INSERT INTO message_replacements (id, job_id, idempotency_key, request_payload,
@@ -1486,9 +1500,7 @@ mod continuation_tests {
         use crate::agent_process::stdin::{MessageContent, MessageImage};
         use crate::backends::claude_held::{launch, HeldLaunch};
         let db = Arc::new(crate::storage::migrated_test_db("held-actual-start").await);
-        db.execute_script("PRAGMA foreign_keys = OFF;")
-            .await
-            .unwrap();
+        seed_job(&db).await;
         installed(
             &db,
             "op-held",

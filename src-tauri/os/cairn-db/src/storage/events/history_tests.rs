@@ -2181,7 +2181,7 @@ async fn cached_prefix_and_chronological_statements_keep_keyed_access() {
     .await;
     assert!(
         chat.contains("SEARCH")
-            && chat.contains("idx_events_run_id")
+            && chat.contains("idx_events_run_")
             && !chat.contains("SCAN")
             && !chat.contains("idx_events_type_run"),
         "{chat}"

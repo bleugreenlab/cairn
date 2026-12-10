@@ -1,5 +1,7 @@
 //! A content-identical later commit can publish first without becoming the physical source.
-use super::adoption_tests::{assert_no_release, batch_item, boot, claim, observe_retry, result};
+use super::adoption_tests::{
+    assert_no_release, batch_item, boot, claim, observe_retry, result, HeldConflict,
+};
 use super::*;
 use crate::storage::{check_lane_adoptions as claims, RowExt};
 use cairn_common::executor_protocol::ExecutorMessage;
@@ -321,17 +323,22 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
     };
     let (_retry_guard, mut retries) =
         observe_retry(format!("remote-check:{REQUEST}:{ATTEMPT}:smoke"));
+    let mut crash_hold = None;
     if crash {
+        crash_hold = Some(HeldConflict::hold(&db, 4).await);
         db.execute_script(
             "CREATE TRIGGER cross_commit_crash BEFORE UPDATE OF state ON check_lane_adoption_waiters
-             WHEN NEW.state='recorded' BEGIN SELECT RAISE(ABORT,'cross-commit crash after observation (Write-write conflict)'); END;"
+             WHEN NEW.state='recorded' BEGIN UPDATE fixture_conflict SET n = n + 1 WHERE id = 4; END;"
         ).await.unwrap();
     }
+    // Held for the rest of the test: B's delivery keeps failing, as it did.
+    let mut _abort_hold = None;
     if abort_consumer {
+        _abort_hold = Some(HeldConflict::hold(&db, 5).await);
         db.execute_script(format!(
             "CREATE TRIGGER cross_commit_abort BEFORE UPDATE OF state ON check_lane_adoption_waiters
              WHEN NEW.state='delivered' AND NEW.consumer_ref='{}' BEGIN
-             SELECT RAISE(ABORT,'cross-commit consumer held before delivery (Write-write conflict)'); END;", handles[1],
+             UPDATE fixture_conflict SET n = n + 1 WHERE id = 5; END;", handles[1],
         ))
         .await
         .unwrap();
@@ -412,12 +419,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
             .await
             .expect("actual waiter write failure must follow the B publication")
             .unwrap();
-        let expected = if crash {
-            "cross-commit crash after observation"
-        } else {
-            "cross-commit consumer held before delivery"
-        };
-        assert!(failure.contains(expected), "{failure}");
+        assert!(failure.contains("Write-write conflict"), "{failure}");
         assert!(!live_b.is_finished());
     }
     if !crash {
@@ -534,6 +536,9 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
     assert!(cadence_delivery.is_ok());
     drop(cadence_delivery);
     assert_no_release(&mut frames);
+    if let Some(hold) = crash_hold.take() {
+        hold.release().await;
+    }
     db.execute("DROP TRIGGER cross_commit_crash", ())
         .await
         .unwrap();

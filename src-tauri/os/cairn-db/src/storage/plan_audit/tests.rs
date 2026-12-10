@@ -444,7 +444,10 @@ async fn a_finding_names_the_index_it_goes_through() {
     let (chat_turns, listing) = index_of(CHAT_TURNS_BEFORE_4664.to_string()).await;
     assert_eq!(
         chat_turns,
-        [("events".to_string(), Some("idx_events_run_id".to_string()))],
+        [(
+            "events".to_string(),
+            Some("idx_events_run_sequence".to_string())
+        )],
         "5876:\n{listing}"
     );
     let (walk, listing) = index_of(

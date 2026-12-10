@@ -201,9 +201,10 @@ pub(crate) async fn owners(db: &LocalDb) -> Result<Vec<(String, ServiceOwner)>, 
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "SELECT DISTINCT s.project_id, t.id, t.name, parent.name FROM thread_services s
+                    "SELECT s.project_id, t.id, t.name, parent.name FROM thread_services s
                      JOIN threads t ON t.id = s.thread_id
-                     LEFT JOIN threads parent ON parent.id = t.parent_thread_id",
+                     LEFT JOIN threads parent ON parent.id = t.parent_thread_id
+                     GROUP BY s.project_id, t.id, t.name, parent.name ORDER BY MIN(s.rowid)",
                     (),
                 )
                 .await?;

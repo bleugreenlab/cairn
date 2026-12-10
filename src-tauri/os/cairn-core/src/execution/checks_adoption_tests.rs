@@ -471,12 +471,13 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
     )
     .await
     .unwrap();
+    let claim_hold = HeldConflict::hold(&orch.db.local, 1).await;
     orch.db
         .local
         .execute_script(
             "CREATE TRIGGER fail_claim_commit BEFORE UPDATE OF state ON check_lane_adoption_waiters
          WHEN NEW.state='recorded' BEGIN
-         SELECT RAISE(ABORT,'fixture crash after observation commit (Write-write conflict)'); END;",
+         UPDATE fixture_conflict SET n = n + 1 WHERE id = 1; END;",
         )
         .await
         .unwrap();
@@ -500,10 +501,7 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
         .await
         .expect("the waiter commit must actually be rejected after observation commit")
         .expect("the retry listener stays installed");
-    assert!(
-        failure.contains("fixture crash after observation commit"),
-        "{failure}"
-    );
+    assert!(failure.contains("Write-write conflict"), "{failure}");
     assert!(
         !first.is_finished(),
         "persistence failures must retain the recorder for retry"
@@ -544,6 +542,7 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
     assert_no_release(&mut frames);
 
     let local = orch.db.local.clone();
+    claim_hold.release().await;
     local
         .execute("DROP TRIGGER fail_claim_commit", ())
         .await
@@ -1786,18 +1785,22 @@ async fn shared_manual_grant(
     // waits out the pool's busy timeout. Neither trigger can fire before the
     // driver below, since nothing records an observation or finalizes the
     // physical claim until then.
+    let mut observation_hold = None;
     if reject_observation {
+        observation_hold = Some(HeldConflict::hold(&local, 2).await);
         local.execute_script(
             "CREATE TRIGGER reject_second_observation BEFORE INSERT ON check_result_observations
              WHEN NEW.check_name='second' BEGIN
-             SELECT RAISE(ABORT,'fixture rejects second observation (Write-write conflict)'); END;"
+             UPDATE fixture_conflict SET n = n + 1 WHERE id = 2; END;"
         ).await.unwrap();
     }
+    let mut finalization_hold = None;
     if reject_finalization {
+        finalization_hold = Some(HeldConflict::hold(&local, 3).await);
         local.execute_script(
             "CREATE TRIGGER reject_physical_finalization BEFORE UPDATE OF state ON check_lane_adoptions
              WHEN NEW.state='recorded' BEGIN
-             SELECT RAISE(ABORT,'fixture rejects physical finalization (Write-write conflict)'); END;"
+             UPDATE fixture_conflict SET n = n + 1 WHERE id = 3; END;"
         ).await.unwrap();
     }
     let restarted_home = home.path().join("restarted-shared");
@@ -1999,10 +2002,7 @@ async fn shared_manual_grant(
             .await
             .expect("the physical finalization UPDATE must actually be rejected")
             .expect("the finalization retry listener remains installed");
-        assert!(
-            failure.contains("fixture rejects physical finalization"),
-            "{failure}"
-        );
+        assert!(failure.contains("Write-write conflict"), "{failure}");
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
                 let consumers = claims::waiters(&local, REQUEST, ATTEMPT).await.unwrap();
@@ -2031,6 +2031,9 @@ async fn shared_manual_grant(
         );
         assert_eq!(probes.load(Ordering::SeqCst), 0);
         assert_no_release(&mut restarted_frames);
+        if let Some(hold) = finalization_hold.take() {
+            hold.release().await;
+        }
         local
             .execute_script("DROP TRIGGER reject_physical_finalization;")
             .await
@@ -2041,10 +2044,7 @@ async fn shared_manual_grant(
             .await
             .expect("the observation insert must actually fail, not merely run slowly")
             .expect("the recording retry probe remains installed");
-        assert!(
-            failure.contains("fixture rejects second observation"),
-            "{failure}"
-        );
+        assert!(failure.contains("Write-write conflict"), "{failure}");
         assert_eq!(
             local
                 .query_opt(
@@ -2070,6 +2070,9 @@ async fn shared_manual_grant(
             pending.state.as_str(),
             "lost" | "cancelled" | "recorded"
         ));
+        if let Some(hold) = observation_hold.take() {
+            hold.release().await;
+        }
         local
             .execute("DROP TRIGGER reject_second_observation", ())
             .await
@@ -2664,6 +2667,37 @@ pub(super) struct RetryListener(String);
 impl Drop for RetryListener {
     fn drop(&mut self) {
         RECORDING_RETRIES.lock().unwrap().remove(&self.0);
+    }
+}
+
+/// Holds one row of `fixture_conflict` in an open transaction, so a trigger
+/// body that writes that row fails the guarded write with the engine's own
+/// write-write conflict, which the recorders retry, until [`Self::release`].
+/// A `RAISE` reports a constraint failure, which they rightly treat as a
+/// refusal.
+pub(super) struct HeldConflict(cairn_db::storage::TrackedConnection);
+
+impl HeldConflict {
+    pub(super) async fn hold(db: &crate::storage::LocalDb, row: i64) -> Self {
+        db.execute_script(format!(
+            "CREATE TABLE IF NOT EXISTS fixture_conflict(id INTEGER PRIMARY KEY, n INTEGER NOT NULL);
+             INSERT OR IGNORE INTO fixture_conflict(id, n) VALUES ({row}, 0);"
+        ))
+        .await
+        .unwrap();
+        let conn = db.connect().await.unwrap();
+        conn.execute("BEGIN CONCURRENT", ()).await.unwrap();
+        conn.execute(
+            format!("UPDATE fixture_conflict SET n = n + 1 WHERE id = {row}").as_str(),
+            (),
+        )
+        .await
+        .unwrap();
+        Self(conn)
+    }
+
+    pub(super) async fn release(self) {
+        self.0.execute("ROLLBACK", ()).await.unwrap();
     }
 }
 

@@ -557,9 +557,10 @@ pub mod statements {
 
     /// An event's run and sequence, by primary key.
     pub const LOCATE_EVENT: &str = "SELECT run_id, sequence FROM events WHERE id = ?1";
-    /// The first sequence of a turn in a run.
+    /// The first sequence of a turn in a run, sought by turn. The `+` keeps the
+    /// planner off the run's indexes, which would walk the whole run.
     pub const TURN_START: &str =
-        "SELECT MIN(sequence) FROM events WHERE turn_id = ?1 AND run_id = ?2";
+        "SELECT MIN(sequence) FROM events WHERE turn_id = ?1 AND +run_id = ?2";
     /// A session's newest event rowid.
     pub const SESSION_MAX_ROWID: &str = "SELECT MAX(rowid) FROM events WHERE session_id = ?1";
     /// Resolve a batch of runs by their mappings, ignoring orphan mappings.

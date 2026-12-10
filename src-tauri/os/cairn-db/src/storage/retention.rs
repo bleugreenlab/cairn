@@ -1038,8 +1038,10 @@ pub(crate) const STREAM_CHUNKS: &str =
     "SELECT rowid FROM message_stream_chunks WHERE stream_id = ?1 LIMIT ?2";
 pub(crate) const CODEMAP_WALK: &str = "SELECT rowid, project_id, computed_at, invalidated_at \
      FROM codemap_cache WHERE rowid > ?1 ORDER BY rowid LIMIT ?2";
-pub(crate) const CODEMAP_NEWEST: &str =
-    "SELECT max(computed_at) FROM codemap_cache WHERE project_id = ?1";
+/// Named, because the planner otherwise takes the primary key's index and
+/// opens every one of the project's rows for `computed_at`.
+pub(crate) const CODEMAP_NEWEST: &str = "SELECT max(computed_at) FROM codemap_cache \
+     INDEXED BY idx_codemap_cache_project_computed_at WHERE project_id = ?1";
 pub(crate) const ARC_CHAINS: &str = "SELECT job_id, max(version) FROM artifacts \
      WHERE output_name = 'arc' AND job_id > ?1 GROUP BY job_id ORDER BY job_id LIMIT ?2";
 pub(crate) const ARC_SUPERSEDED: &str = "SELECT rowid, id, artifact_type, version FROM artifacts \

@@ -600,7 +600,10 @@ async fn eligible(
                 concat!(
                     "SELECT e.id,e.status,CASE WHEN ",
                     cairn_db::gated_unreleased_sql!(),
-                    " THEN 1 ELSE 0 END FROM executions e WHERE e.issue_id=?1 AND ",
+                    // Named: for `ORDER BY e.id` the planner would otherwise
+                    // walk every execution through the primary key's index.
+                    " THEN 1 ELSE 0 END FROM executions e INDEXED BY idx_executions_issue_seq ",
+                    "WHERE e.issue_id=?1 AND ",
                     "(",
                     cairn_db::runnable_execution_status_sql!(),
                     " AND ",

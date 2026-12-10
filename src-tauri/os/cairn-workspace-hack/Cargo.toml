@@ -9,7 +9,7 @@
 #
 # A Cargo.lock or member-manifest change makes this file stale, and the
 # workspace-hack check then fails until it is regenerated.
-# inputs-fingerprint: 7eff1b0198d7c830f30df2fbe2e9864a375d37ebc49f225d65d8955e293be659
+# inputs-fingerprint: b70e3a3df934bed768fe0394dd4de7578ec403731d96f0d420f4c651d3106617
 
 [package]
 name = "cairn-workspace-hack"
@@ -176,7 +176,7 @@ zstd-safe = { version = "=7.2.4", default-features = false, features = ["arrays"
 zstd-sys = { version = "=2.0.16", default-features = false, features = ["experimental", "legacy", "std", "zdict_builder"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-bitflags = { version = "=2.10.0", default-features = false, features = ["serde", "serde_core", "std"] }
+bitflags = { version = "=2.13.2", default-features = false, features = ["serde", "serde_core", "std"] }
 miniz_oxide = { version = "=0.8.9", default-features = true, features = ["simd", "simd-adler32", "with-alloc"] }
 mio = { version = "=1.1.1", default-features = true, features = ["log", "net", "os-ext", "os-poll"] }
 simd-adler32 = { version = "=0.3.8", default-features = true, features = ["const-generics", "std"] }
@@ -216,7 +216,7 @@ security-framework-sys = { version = "=2.15.0", default-features = true, feature
 sha2 = { version = "=0.10.9", default-features = true, features = ["asm", "sha2-asm", "std"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-bitflags = { version = "=2.10.0", default-features = false, features = ["serde", "serde_core"] }
+bitflags = { version = "=2.13.2", default-features = false, features = ["serde", "serde_core"] }
 simd-adler32 = { version = "=0.3.8", default-features = false, features = ["std"] }
 tokio = { version = "=1.49.0", default-features = true, features = ["bytes", "fs", "full", "io-std", "io-util", "libc", "macros", "mio", "net", "parking_lot", "process", "rt", "rt-multi-thread", "signal", "signal-hook-registry", "socket2", "sync", "test-util", "time", "tokio-macros", "windows-sys"] }
 winapi = { version = "=0.3.9", default-features = false, features = ["consoleapi", "fileapi", "handleapi", "impl-debug", "impl-default", "minwinbase", "minwindef", "namedpipeapi", "processenv", "processthreadsapi", "synchapi", "timezoneapi", "winbase", "winerror", "winnt", "winreg", "winsock2", "winuser"] }
@@ -229,7 +229,7 @@ windows_v0_61_3 = { package = "windows", version = "=0.61.3", default-features =
 windows_v0_62_2 = { package = "windows", version = "=0.62.2", default-features = true, features = ["Win32", "Win32_Devices", "Win32_Devices_HumanInterfaceDevice", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage", "Win32_Storage_FileSystem", "Win32_System", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_System_WindowsProgramming", "Win32_UI", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Input_Touch", "Win32_UI_Shell", "Win32_UI_TextServices", "Win32_UI_WindowsAndMessaging", "std"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.build-dependencies]
-bitflags = { version = "=2.10.0", default-features = false, features = ["std"] }
+bitflags = { version = "=2.13.2", default-features = false, features = ["std"] }
 cc = { version = "=1.2.61", default-features = false, features = ["parallel"] }
 clang-sys = { version = "=1.8.1", default-features = false, features = ["clang_10_0", "clang_11_0", "clang_3_5", "clang_3_6", "clang_3_7", "clang_3_8", "clang_3_9", "clang_4_0", "clang_5_0", "clang_6_0", "clang_7_0", "clang_8_0", "clang_9_0", "libloading", "runtime"] }
 either = { version = "=1.16.0", default-features = true, features = ["std", "use_std"] }

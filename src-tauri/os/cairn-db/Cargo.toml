@@ -28,21 +28,22 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "sync", "m
 tantivy = "0.26.1"
 # Embedded Turso — the local DB engine.
 #
-# This is a fork pin on upstream 7b7f1595 (branch cairn/7b7f1595-mvcc-wait-fixes)
+# This is a fork pin on upstream 8f29360f (branch cairn/8f29360f-mvcc-patches)
 # carrying:
 # - root-page indexing for MVCC root bindings so opening a cursor no longer
-#   scans every table and index binding (tursodatabase/turso#12620)
-# - MVCC commit/wait fixes: race-free Completion::set_waker / finish_pending_io,
-#   parking CommitState::WaitForDependencies on a wait completion instead of
-#   busy-spinning, notifying dependents in finish_abandoned_group_waiter, and
-#   dropping sequence_inner_commit before rollback in cleanup_orphaned_seq_inner_tx.
+#   scans every table and index binding (tursodatabase/turso#12620, still open)
+# - MVCC commit/wait fixes: parking CommitState::WaitForDependencies on a wait
+#   completion instead of busy-spinning, notifying dependents in
+#   finish_abandoned_group_waiter, and dropping sequence_inner_commit before
+#   rollback in cleanup_orphaned_seq_inner_tx. (Upstream fixed the
+#   Completion::set_waker lost wakeup itself, so the fork no longer carries it.)
 # See "The Turso pin carries Cairn patches" in docs/database.md.
 #
 # The revision must contain upstream's MVCC checkpoint rollback repair (stage
 # root-map mutations until pager commit, clear pending reads on teardown;
 # CAIRN-3838) and the Rust binding's `Connection::set_query_timeout` and
 # `Connection::interrupt`, which LocalDb's pooled-read bound needs.
-turso = { git = "https://github.com/bleugreen/turso", rev = "ac68bffe1a53750930b057aac0de3a66dc2db447", default-features = false }
+turso = { git = "https://github.com/bleugreen/turso", rev = "1c3ccc2fd9a4ff51f1eb302aea0239f2c4ee8ced", default-features = false }
 # Scratch dirs for `migrated_test_db` and the content store. A NORMAL dep (not
 # dev-only) because the `test-utils`-gated `migrated_test_db` helper is compiled
 # into cross-crate test-utils builds where dev-deps are absent (mirrors cairn-codec).

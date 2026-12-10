@@ -13,13 +13,16 @@
 //!
 //! Mirrors `core/mvcc/persistent_storage/logical_log.rs` at the Turso pin in
 //! `Cargo.toml`. Cairn opens its database with a bare `Builder::new_local`
-//! (no encryption, no `conn_raw_api`), so the log is plain LML2, version 2.
-//! Anything else (version 3, extension frames, encrypted payloads, the
-//! portable-extension op flag) is refused with the offset that showed it,
-//! never skipped: a pin bump that changes the format must fail loudly here.
+//! (no encryption, no `conn_raw_api`, no portable changes), so the log is plain
+//! LML2. The engine stamps a fresh header version 3 and keeps appending to a
+//! version 2 log until its next truncation; without portable changes both carry
+//! the same frames. Anything else (another version, extension frames, encrypted
+//! payloads, the portable-extension op flag) is refused with the offset that
+//! showed it, never skipped: a pin bump that changes the format must fail
+//! loudly here.
 //!
 //! ```text
-//! header (56)  magic "LML2" | version 2 | flags | hdr_len 56 | salt u64 | 36 zero | crc32c
+//! header (56)  magic "LML2" | version 2|3 | flags | hdr_len 56 | salt u64 | 36 zero | crc32c
 //! frame        "MVTX" | payload_size u64 | op_count u32 | commit_ts u64      (24)
 //!              op_count ops                                                   (payload_size)
 //!              crc32c u32 | "MVTE"                                            (8)
@@ -60,6 +63,7 @@ pub const SHAPE_CAP: usize = 10_000;
 
 const LOG_MAGIC: u32 = 0x4C4D_4C32; // "LML2"
 const LOG_VERSION_V2: u8 = 2;
+const LOG_VERSION: u8 = 3;
 const LOG_HDR_SALT_START: usize = 8;
 const LOG_HDR_RESERVED_START: usize = 16;
 const LOG_HDR_CRC_START: usize = 52;
@@ -181,10 +185,9 @@ impl LogHeader {
             return Err(err(format!("magic {magic:#010x}, expected LML2")));
         }
         let version = buf[4];
-        if version != LOG_VERSION_V2 {
+        if version != LOG_VERSION_V2 && version != LOG_VERSION {
             return Err(err(format!(
-                "version {version}; only plain LML2 version 2 is decoded (version 3 carries \
-                 portable extension frames Cairn does not enable)"
+                "version {version}; only LML2 versions 2 and 3 are decoded"
             )));
         }
         let flags = buf[5];
@@ -1480,7 +1483,7 @@ mod tests {
     impl Log {
         fn new(salt: u64) -> Self {
             Self {
-                bytes: log_header(salt, LOG_VERSION_V2),
+                bytes: log_header(salt, LOG_VERSION),
                 crc: crc32c::crc32c(&salt.to_le_bytes()),
                 starts: Vec::new(),
             }
@@ -1628,13 +1631,24 @@ mod tests {
             "{err}"
         );
 
-        let mut v3 = log_header(5, 3);
-        v3.extend(&log.bytes[56..]);
-        let err = LogDecoder::new().feed(&v3, 0).unwrap_err();
+        let mut v4 = log_header(5, 4);
+        v4.extend(&log.bytes[56..]);
+        let err = LogDecoder::new().feed(&v4, 0).unwrap_err();
         assert!(
-            matches!(&err, DecodeError::Header(m) if m.contains("version 3")),
+            matches!(&err, DecodeError::Header(m) if m.contains("version 4")),
             "{err}"
         );
+    }
+
+    // A log the engine opened before its version 3 upgrade keeps its version 2
+    // header until the next truncation, over the same frames.
+    #[test]
+    fn a_version_2_header_decodes_the_same_frames() {
+        let log = Log::new(5).frame(&[upsert(-10, 1, &["a"])]);
+        let mut v2 = log_header(5, LOG_VERSION_V2);
+        v2.extend(&log.bytes[56..]);
+        let (decoder, _) = decode_all(&v2);
+        assert_eq!(decoder.tally().bytes_decoded(), v2.len() as u64);
     }
 
     #[test]
@@ -1774,11 +1788,11 @@ mod tests {
 
     #[test]
     fn a_saved_copy_with_an_unknown_version_is_refused() {
-        let mut copy = log_header(14, 3);
+        let mut copy = log_header(14, 4);
         copy.extend(&Log::new(14).frame(&[upsert(-10, 1, &["a"])]).bytes[56..]);
         let err = LogFollower::decode_copy(&mut copy, 0).err();
         assert!(
-            matches!(&err, Some(DecodeError::Header(m)) if m.contains("version 3")),
+            matches!(&err, Some(DecodeError::Header(m)) if m.contains("version 4")),
             "{err:?}"
         );
     }
