@@ -340,6 +340,35 @@ pub(crate) fn refresh_claude_watchdog_lease(
     }
 }
 
+/// The lease phase after a streamed delta. A delta shows the provider emitting,
+/// so it ends a post-tool continuation: recovery reads `PostToolContinuation`
+/// as "the provider never resumed after a tool result", and a lease that kept
+/// it through the whole response would be recovered down that branch. Under an
+/// outstanding tool (a subagent streaming beneath it) the phase stays
+/// `ToolOutstanding`, which recovery treats like progress, so it costs no
+/// write per subagent message.
+fn claude_lease_phase_after_delta(
+    phase: crate::runs::watchdog_ledger::WatchdogPhase,
+) -> crate::runs::watchdog_ledger::WatchdogPhase {
+    use crate::runs::watchdog_ledger::WatchdogPhase;
+    match phase {
+        WatchdogPhase::PostToolContinuation => WatchdogPhase::ProviderProgress,
+        phase => phase,
+    }
+}
+
+/// The lease phase after a full (non-delta) event's tool bookkeeping.
+fn claude_lease_phase_after_event(
+    tools_pending: bool,
+) -> crate::runs::watchdog_ledger::WatchdogPhase {
+    use crate::runs::watchdog_ledger::WatchdogPhase;
+    if tools_pending {
+        WatchdogPhase::ToolOutstanding
+    } else {
+        WatchdogPhase::PostToolContinuation
+    }
+}
+
 pub fn sanitize_mcp_diagnostic(line: &str) -> String {
     let policy = cairn_common::security::sanitize::RedactionPolicy::default();
     let mut sanitizer = cairn_common::security::sanitize::Sanitizer::structural(&policy);
@@ -1192,7 +1221,9 @@ impl ClaudeRuntime {
         )));
         let durable_watchdog = Arc::new(Mutex::new(None));
         let mut lease_progress = crate::runs::watchdog_ledger::WatchdogProgressWriter::default();
-        // The phase the lease should hold: tool events move it, deltas keep it.
+        // The phase the lease should hold: full events' tool bookkeeping moves
+        // it to a tool phase, and a streamed delta moves a post-tool phase back
+        // to `ProviderProgress` (see `claude_lease_phase_after_delta`).
         let mut lease_phase = crate::runs::watchdog_ledger::WatchdogPhase::ProviderProgress;
         if let Ok(mut watchdog) = progress_watchdog.lock() {
             let current_turn = host.process_state.get_current_turn_id(run_id);
@@ -1419,7 +1450,7 @@ impl ClaudeRuntime {
                             if let (Some(session_id), Some(turn_id)) =
                                 (session_id.as_deref(), current_turn.as_deref())
                             {
-                                if let Err(error) = replace_claude_watchdog_lease(
+                                match replace_claude_watchdog_lease(
                                     run_db.clone(),
                                     &durable_watchdog,
                                     run_id,
@@ -1427,14 +1458,22 @@ impl ClaudeRuntime {
                                     turn_id,
                                     &host.boot_id,
                                 ) {
-                                    log::error!(
+                                    // The new turn's lease is armed in `ProviderProgress`.
+                                    Ok(()) => {
+                                        lease_phase =
+                                            crate::runs::watchdog_ledger::WatchdogPhase::ProviderProgress;
+                                    }
+                                    Err(error) => log::error!(
                                         "Failed to durably replace Claude watchdog for run {run_id}: {error}"
-                                    );
+                                    ),
                                 }
                             }
                         } else if let Some(identity) =
                             durable_watchdog.lock().ok().and_then(|guard| guard.clone())
                         {
+                            if matches!(&event, ClaudeEvent::StreamEvent { .. }) {
+                                lease_phase = claude_lease_phase_after_delta(lease_phase);
+                            }
                             refresh_claude_watchdog_lease(
                                 run_db.clone(),
                                 &mut lease_progress,
@@ -2023,11 +2062,7 @@ impl ClaudeRuntime {
                             }
                         }
                     }
-                    lease_phase = if pending_tool_ids.is_empty() {
-                        crate::runs::watchdog_ledger::WatchdogPhase::PostToolContinuation
-                    } else {
-                        crate::runs::watchdog_ledger::WatchdogPhase::ToolOutstanding
-                    };
+                    lease_phase = claude_lease_phase_after_event(!pending_tool_ids.is_empty());
                     if let Some(identity) =
                         durable_watchdog.lock().ok().and_then(|guard| guard.clone())
                     {
@@ -2437,6 +2472,153 @@ mod tests {
             );
             assert_eq!(state.context_window, Some(1_000_000), "{alias}");
         }
+    }
+}
+
+#[cfg(test)]
+mod lease_phase_tests {
+    //! The reader's lease phase through the progress coalescer, event by event
+    //! as the reader handles them: every event refreshes at the per-event site
+    //! (a delta first moving the phase), and a full event refreshes again after
+    //! its tool bookkeeping.
+    use super::*;
+    use crate::runs::watchdog_ledger::{
+        WatchdogIdentity, WatchdogPhase, WatchdogProgressWriter,
+        WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS,
+    };
+
+    enum Event {
+        Delta,
+        /// A full event that leaves a tool outstanding (a tool call).
+        ToolCall,
+        /// A full event with no tool outstanding (a tool result, a text block).
+        Settled,
+    }
+
+    struct Reader {
+        identity: WatchdogIdentity,
+        writer: WatchdogProgressWriter,
+        phase: WatchdogPhase,
+        stored: WatchdogPhase,
+        writes: usize,
+    }
+
+    impl Reader {
+        fn new() -> Self {
+            Self {
+                identity: WatchdogIdentity {
+                    run_id: "run".into(),
+                    session_id: "session".into(),
+                    provider_turn_id: "turn".into(),
+                    generation: "generation".into(),
+                },
+                writer: WatchdogProgressWriter::default(),
+                phase: WatchdogPhase::ProviderProgress,
+                stored: WatchdogPhase::ProviderProgress,
+                writes: 0,
+            }
+        }
+
+        fn refresh(&mut self, now: i64) {
+            let deadline = now + CLAUDE_TURN_NO_PROGRESS_TIMEOUT.as_secs() as i64;
+            let phase = self.phase;
+            if self
+                .writer
+                .refresh(&self.identity, phase, deadline, now, || Ok::<_, ()>(true))
+                .is_some()
+            {
+                self.stored = phase;
+                self.writes += 1;
+            }
+        }
+
+        fn handle(&mut self, event: Event, now: i64) {
+            if matches!(event, Event::Delta) {
+                self.phase = claude_lease_phase_after_delta(self.phase);
+            }
+            self.refresh(now);
+            if !matches!(event, Event::Delta) {
+                self.phase = claude_lease_phase_after_event(matches!(event, Event::ToolCall));
+                self.refresh(now);
+            }
+        }
+    }
+
+    #[test]
+    fn a_delta_after_a_tool_result_restores_provider_progress() {
+        let mut reader = Reader::new();
+        reader.handle(Event::ToolCall, 0);
+        assert_eq!(reader.stored, WatchdogPhase::ToolOutstanding);
+        reader.handle(Event::Settled, 1);
+        assert_eq!(reader.stored, WatchdogPhase::PostToolContinuation);
+
+        let writes = reader.writes;
+        reader.handle(Event::Delta, 2);
+        assert_eq!(reader.stored, WatchdogPhase::ProviderProgress);
+        assert_eq!(reader.writes, writes + 1);
+
+        // A minute of further deltas writes once per coalescing interval.
+        let writes = reader.writes;
+        for now in 2..62 {
+            for _ in 0..41 {
+                reader.handle(Event::Delta, now);
+            }
+        }
+        assert_eq!(reader.stored, WatchdogPhase::ProviderProgress);
+        assert!(reader.writes - writes <= (60 / WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS) as usize);
+
+        // The next tool event sets the tool phase again, at once.
+        let writes = reader.writes;
+        reader.handle(Event::ToolCall, 62);
+        assert_eq!(reader.stored, WatchdogPhase::ToolOutstanding);
+        assert_eq!(reader.writes, writes + 1);
+    }
+
+    #[test]
+    fn a_subagent_delta_keeps_the_outstanding_tool_phase() {
+        let mut reader = Reader::new();
+        reader.handle(Event::ToolCall, 0);
+        let writes = reader.writes;
+        reader.handle(Event::Delta, 1);
+        assert_eq!(reader.stored, WatchdogPhase::ToolOutstanding);
+        assert_eq!(reader.writes, writes);
+    }
+
+    /// Ten minutes at 41 deltas a second with a tool round every minute: a
+    /// full text-block event, the tool call, four silent seconds of tool, its
+    /// result, then deltas again. Each round changes phase five times (post-
+    /// tool, progress, tool outstanding, post-tool, progress), and each change
+    /// is one write; the rest is one write per coalescing interval.
+    #[test]
+    fn ten_minutes_of_streaming_with_a_tool_round_a_minute_stays_bounded() {
+        let mut reader = Reader::new();
+        let rounds = 10;
+        for now in 0..600 {
+            match now % 60 {
+                51..=54 => {}
+                second => {
+                    for _ in 0..41 {
+                        reader.handle(Event::Delta, now);
+                    }
+                    match second {
+                        49 => reader.handle(Event::Settled, now),
+                        50 => reader.handle(Event::ToolCall, now),
+                        55 => reader.handle(Event::Settled, now),
+                        _ => {}
+                    }
+                }
+            }
+            if (51..=54).contains(&(now % 60)) {
+                assert_eq!(reader.stored, WatchdogPhase::ToolOutstanding);
+            }
+        }
+        assert_eq!(reader.stored, WatchdogPhase::ProviderProgress);
+        let bound = 1 + (600 / WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS) as usize + 5 * rounds;
+        assert!(
+            reader.writes <= bound,
+            "{} writes exceed the bound {bound}",
+            reader.writes
+        );
     }
 }
 
