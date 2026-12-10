@@ -119,12 +119,7 @@ fn platform_scoped_checks_are_not_members_of_an_other_platform_batch() {
         ),
     ]);
     let plans = |platform| {
-        let mut plans = plan_checks(
-            &checks,
-            &inputs(&checks),
-            &[change("src/lib.rs")],
-            Path::new("."),
-        );
+        let mut plans = plan_checks(&checks, &inputs(&checks), &[change("src/lib.rs")], "");
         retain_gating_platform_plans(&mut plans, &checks, platform);
         plans.into_iter().map(|plan| plan.name).collect::<Vec<_>>()
     };
@@ -1809,7 +1804,12 @@ fn manual_rust_tests_plan_on_a_branch_runs_the_related_selection() {
     );
 
     let (_, review_key) = key_review_tree_plans(
-        plan_checks(&checks, &resolved, &one_module, temp.path()),
+        plan_checks(
+            &checks,
+            &resolved,
+            &one_module,
+            &cairn_checkenv::expected_toolchain_identity_in(temp.path()),
+        ),
         &checks,
         &resolved,
         &entries,
@@ -2731,7 +2731,7 @@ fn a_config_error_runs_nothing_and_caches_nothing() {
         &map,
         &inputs(&map),
         &[change("src-tauri/turso_migrations/0001_x.sql")],
-        Path::new("/repo"),
+        "",
     );
     let plan = plans.first().expect("one plan");
     plan.config_error
@@ -3162,7 +3162,7 @@ fn gate_is_empty_for_a_doc_only_change() {
         &repo_checks(),
         &inputs(&repo_checks()),
         &[change("docs/x.md")],
-        Path::new("/repo"),
+        "",
     );
     assert!(plans.is_empty(), "a doc-only commit triggers no checks");
 }
@@ -3268,7 +3268,7 @@ fn a_commit_declares_its_own_checks_and_only_its_own() {
         // recorded against it.
         let changed = vec![change("src/lib.rs")];
         let inputs = inputs(&loaded.contract.checks);
-        let planned = applicable_write_checks(&loaded.contract.checks, &inputs, &changed, &repo);
+        let planned = applicable_write_checks(&loaded.contract.checks, &inputs, &changed, "");
         let planned_names: Vec<&str> = planned.iter().map(|plan| plan.name.as_str()).collect();
         assert_eq!(planned_names, vec![own]);
         assert!(
@@ -3725,7 +3725,7 @@ fn passing_baseline_delta_replans_changed_files_selector_to_new_file_only() {
         &check,
         &inputs_for("frontend", &check),
         &selected,
-        Path::new("/repo"),
+        "",
     )
     .unwrap();
     assert_eq!(
@@ -3766,11 +3766,10 @@ fn cadence_checks() -> HashMap<String, CheckCommand> {
 fn no_branch_wave_runs_a_main_only_check() {
     let checks = cadence_checks();
     let changed = [change("src/App.tsx")];
-    let write: Vec<String> =
-        applicable_write_checks(&checks, &inputs(&checks), &changed, Path::new("/repo"))
-            .into_iter()
-            .map(|plan| plan.name)
-            .collect();
+    let write: Vec<String> = applicable_write_checks(&checks, &inputs(&checks), &changed, "")
+        .into_iter()
+        .map(|plan| plan.name)
+        .collect();
     assert_eq!(write, vec!["w"]);
 }
 
@@ -3780,7 +3779,7 @@ fn turn_end_gate_runs_review_not_write() {
         &cadence_checks(),
         &inputs(&cadence_checks()),
         &[change("src/App.tsx")],
-        Path::new("/repo"),
+        "",
     );
     let names: Vec<&str> = plans.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(
@@ -3797,12 +3796,7 @@ fn turn_end_selection_keeps_advisory_and_gate_review_checks() {
     gate.policy = CheckPolicy::Gate;
     checks.insert("g".to_string(), gate);
 
-    let plans = applicable_turn_end_checks(
-        &checks,
-        &inputs(&checks),
-        &[change("src/App.tsx")],
-        Path::new("/repo"),
-    );
+    let plans = applicable_turn_end_checks(&checks, &inputs(&checks), &[change("src/App.tsx")], "");
     let names: Vec<&str> = plans.iter().map(|plan| plan.name.as_str()).collect();
     assert_eq!(names, vec!["g", "r"]);
 }
@@ -3817,7 +3811,7 @@ fn combined_tree_selection_excludes_default_advisory_review_checks() {
         &checks,
         &inputs(&checks),
         &[change("src/App.tsx")],
-        Path::new("/repo"),
+        "",
     );
     assert!(plans.is_empty());
 }
@@ -3840,7 +3834,7 @@ fn combined_tree_selection_keeps_only_applicable_review_gates() {
         &checks,
         &inputs(&checks),
         &[change("src/App.tsx")],
-        Path::new("/repo"),
+        "",
     );
     let names: Vec<&str> = plans.iter().map(|plan| plan.name.as_str()).collect();
     assert_eq!(names, vec!["applicable"]);

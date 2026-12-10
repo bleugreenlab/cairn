@@ -3900,7 +3900,10 @@ pub(super) async fn run_prospective_tree_checks(
     };
     let snapshot = TreeSnapshot::new(Some(tree_entries), &blobs);
     let inputs = ResolvedInputs::resolve(&checks, &extra_inputs, &snapshot);
-    let mut plans = applicable_combined_tree_gate_checks(&checks, &inputs, changed, planning_root);
+    let expected_toolchain =
+        crate::execution::check_identity::expected_planning_toolchain(&checks, planning_root);
+    let mut plans =
+        applicable_combined_tree_gate_checks(&checks, &inputs, changed, &expected_toolchain);
     retain_gating_platform_plans(
         &mut plans,
         &checks,

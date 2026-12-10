@@ -1767,7 +1767,9 @@ fn applicable_check_names(
     project_root: &Path,
     workspace: bool,
 ) -> HashSet<String> {
-    let mut plans = plan_checks(checks, inputs, changed, project_root);
+    let expected_toolchain =
+        crate::execution::check_identity::expected_planning_toolchain(checks, project_root);
+    let mut plans = plan_checks(checks, inputs, changed, &expected_toolchain);
     if workspace {
         crate::execution::selection::consider_workspace_inputs(&mut plans);
     }

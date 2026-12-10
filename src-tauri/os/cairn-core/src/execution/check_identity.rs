@@ -119,6 +119,21 @@ pub fn expected_verdict_runtime(
     cairn_checkenv::runtime_versions(verdict_runtime_instruments(check), Some(expected_toolchain))
 }
 
+/// The toolchain identity a plan set run in `checkout` expects, for
+/// `selection::plan_checks`. Probed here, by the caller, so the planner
+/// itself stays a pure function; the probe is held per rust-toolchain pin, and
+/// an empty check set probes nothing.
+pub(crate) fn expected_planning_toolchain(
+    checks: &std::collections::HashMap<String, CheckCommand>,
+    checkout: &std::path::Path,
+) -> String {
+    if checks.is_empty() {
+        String::new()
+    } else {
+        cairn_checkenv::expected_toolchain_identity_in(checkout)
+    }
+}
+
 /// A runtime as a reader sees it beside a platform: `rustc 1.97.1 (8bab26f4f
 /// 2026-07-14), bun 1.4.4`. One label wherever a verdict names where it came
 /// from, so a red and the green it is compared with can be read side by side.

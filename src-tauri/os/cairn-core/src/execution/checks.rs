@@ -276,9 +276,11 @@ fn manual_check_plan(
         .get(check_name)
         .ok_or_else(|| format!("configured check {check_name:?} was not found"))?;
     let one = HashMap::from([(check_name.to_string(), check.clone())]);
+    let expected_toolchain =
+        crate::execution::check_identity::expected_planning_toolchain(&one, repo_root);
     let related = related
         .filter(|changed| !changed.is_empty())
-        .and_then(|changed| plan_checks(&one, inputs, changed, repo_root).pop());
+        .and_then(|changed| plan_checks(&one, inputs, changed, &expected_toolchain).pop());
     // A branch change the suite's inputs miss is not this suite's question: its
     // review lane skips it, and a whole-suite run here would verify nothing
     // about the change. Answered with no verdict, never a green (tenet 695).
@@ -290,7 +292,7 @@ fn manual_check_plan(
     });
     let plan = match related {
         Some(plan) => plan,
-        None => resolve_full_tree_plans(plan_checks(&one, inputs, &[], repo_root), &one)
+        None => resolve_full_tree_plans(plan_checks(&one, inputs, &[], &expected_toolchain), &one)
             .pop()
             .ok_or_else(|| format!("configured check {check_name:?} could not be planned"))?,
     };
@@ -2018,9 +2020,12 @@ pub(crate) fn applicable_turn_end_checks(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
     changed: &[GraphFileChange],
-    repo_root: &Path,
+    expected_toolchain: &str,
 ) -> Vec<CheckPlan> {
-    turn_end_plans(plan_checks(checks, inputs, changed, repo_root), checks)
+    turn_end_plans(
+        plan_checks(checks, inputs, changed, expected_toolchain),
+        checks,
+    )
 }
 
 /// The turn-end cadence's share of a full plan set ([`applicable_turn_end_checks`]),
@@ -2072,9 +2077,9 @@ fn applicable_combined_tree_gate_checks(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
     changed: &[GraphFileChange],
-    repo_root: &Path,
+    expected_toolchain: &str,
 ) -> Vec<CheckPlan> {
-    applicable_turn_end_checks(checks, inputs, changed, repo_root)
+    applicable_turn_end_checks(checks, inputs, changed, expected_toolchain)
         .into_iter()
         .filter(|plan| {
             checks
@@ -2088,9 +2093,9 @@ fn applicable_write_checks(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
     changed: &[GraphFileChange],
-    repo_root: &Path,
+    expected_toolchain: &str,
 ) -> Vec<CheckPlan> {
-    plan_checks(checks, inputs, changed, repo_root)
+    plan_checks(checks, inputs, changed, expected_toolchain)
         .into_iter()
         .filter(|plan| plan.applies)
         .filter(|plan| {
@@ -2106,11 +2111,11 @@ fn replan_one_check(
     check: &CheckCommand,
     inputs: &ResolvedInputs,
     changed: &[GraphFileChange],
-    repo_root: &Path,
+    expected_toolchain: &str,
 ) -> Option<CheckPlan> {
     let mut one = HashMap::new();
     one.insert(name.to_string(), check.clone());
-    plan_checks(&one, inputs, changed, repo_root)
+    plan_checks(&one, inputs, changed, expected_toolchain)
         .into_iter()
         .next()
         .filter(|plan| plan.applies)

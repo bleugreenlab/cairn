@@ -2193,8 +2193,16 @@ async fn run_turn_end_checks_inner(
             // and records which checks of every cadence apply: `/checks` reads
             // a lane missing from that record as excluded by its impact, so a
             // write lane the review cadence never runs must still be listed.
-            let mut every =
-                plan_checks(&planning_checks, &inputs, &planning_changed, &planning_repo);
+            let expected_toolchain = crate::execution::check_identity::expected_planning_toolchain(
+                &planning_checks,
+                &planning_repo,
+            );
+            let mut every = plan_checks(
+                &planning_checks,
+                &inputs,
+                &planning_changed,
+                &expected_toolchain,
+            );
             if planning_policy.is_some() {
                 crate::execution::selection::consider_workspace_inputs(&mut every);
             }
@@ -2220,8 +2228,6 @@ async fn run_turn_end_checks_inner(
                     None,
                 ));
             }
-            // The same held probe `plan_checks` just made for these plans.
-            let expected_toolchain = cairn_checkenv::expected_toolchain_identity_in(&planning_repo);
             // 6. The immutable tree identity, and every configured check's input
             // hash at it: the key this wave reuses and records under, and the key
             // the `/checks` projection reads lanes by while the wave runs.
@@ -6266,15 +6272,11 @@ pinBumps:
             &std::collections::HashMap::new(),
             &TreeSnapshot::empty(),
         );
-        let ordinary = crate::execution::checks::applicable_turn_end_checks(
-            &checks,
-            &inputs,
-            changed,
-            Path::new("/repo"),
-        )
-        .into_iter()
-        .map(|plan| plan.name)
-        .collect();
+        let ordinary =
+            crate::execution::checks::applicable_turn_end_checks(&checks, &inputs, changed, "")
+                .into_iter()
+                .map(|plan| plan.name)
+                .collect();
         (
             ordinary,
             pin_bump_lanes_owed(target_config, changed).unwrap(),

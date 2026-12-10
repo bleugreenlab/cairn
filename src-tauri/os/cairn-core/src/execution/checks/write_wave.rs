@@ -379,13 +379,16 @@ pub(super) fn plan_write_wave(
     };
     let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
     let inputs = ResolvedInputs::resolve(&checks, &extra_inputs, &snapshot);
-    // VCS reads use the bare coordinate store; planning needs the checkout,
-    // where rustup sees the same pin the projection and review cadence probe.
+    // VCS reads use the bare coordinate store; the toolchain probe needs the
+    // checkout, where rustup sees the same pin the projection and review
+    // cadence probe.
+    let expected_toolchain =
+        crate::execution::check_identity::expected_planning_toolchain(&checks, &object_repository);
     let plans = if workspace_policy.is_some() {
         // Configuration inputs can change without a matching code delta. Keep
         // the planner's whole-suite fallback and let effective-input reuse
         // decide whether a Workspace lane already has an answer.
-        let mut plans = plan_checks(&checks, &inputs, &changed, &object_repository);
+        let mut plans = plan_checks(&checks, &inputs, &changed, &expected_toolchain);
         crate::execution::selection::consider_workspace_inputs(&mut plans);
         plans
             .into_iter()
@@ -396,7 +399,7 @@ pub(super) fn plan_write_wave(
             })
             .collect()
     } else {
-        applicable_write_checks(&checks, &inputs, &changed, &object_repository)
+        applicable_write_checks(&checks, &inputs, &changed, &expected_toolchain)
     };
     if plans.is_empty() {
         return None;
@@ -492,7 +495,7 @@ pub(super) fn plan_write_wave(
                     check,
                     &inputs,
                     &selected_changed,
-                    &object_repository,
+                    &expected_toolchain,
                 )
                 .unwrap_or(plan)
             } else {
@@ -3001,6 +3004,8 @@ pub(super) fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String>
     };
     let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
     let inputs = ResolvedInputs::resolve(&checks, &extra_inputs, &snapshot);
+    let expected_toolchain =
+        crate::execution::check_identity::expected_planning_toolchain(&checks, &object_repository);
     if workspace_policy.is_some() && !plans.is_empty() {
         crate::execution::inputs::workspace_runner_support(&snapshot)?;
     }
@@ -3085,7 +3090,7 @@ pub(super) fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String>
         // Re-plan against the fixed commit so a `{changedFiles}` selector
         // covers the fixed paths too, then run it once.
         let mut replanned =
-            replan_one_check(&plan.name, check, &inputs, &changed, &object_repository)
+            replan_one_check(&plan.name, check, &inputs, &changed, &expected_toolchain)
                 .unwrap_or_else(|| plan.clone());
         if let Some(policy) = &workspace_policy {
             replanned.workspace_inputs_reusable =
