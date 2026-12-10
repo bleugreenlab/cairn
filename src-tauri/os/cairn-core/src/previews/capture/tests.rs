@@ -447,7 +447,7 @@ async fn a_headless_runner_records_nothing() {
             .unwrap(),
         vec!["cairn_unavailable"],
     );
-    // A branch that never loads a named route cannot create a Cairn waiver.
+    // A branch that never loads a named route is not recorded as a Cairn outage.
     let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
     orch.browser_command_tx = Some(tx);
     let responses = orch.browser_bridge_responses.clone();

@@ -21,7 +21,10 @@ use crate::project_source::{ProjectConfigSource, Revision};
 /// The frontend roots served by a branch preview and fingerprinted for freshness.
 pub const PREVIEW_UI_TREE: &[&str] = &["src", "packages/ui"];
 
-/// Opt-in preview policy. Within this section, missing fields retain the default frontend impact policy.
+/// Opt-in preview relevance policy. Within this section, missing fields retain
+/// the default frontend impact policy. It marks which diffs a preview is
+/// relevant to and holds nothing: no value here can make a preview gate a
+/// merge (`docs/previews.md`).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PreviewSettings {
@@ -29,6 +32,8 @@ pub struct PreviewSettings {
     pub required: PreviewRequiredSettings,
 }
 
+/// `previews.required`: the historical key name for the globs that mark a diff
+/// as one a preview is relevant to. It requires nothing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PreviewRequiredSettings {

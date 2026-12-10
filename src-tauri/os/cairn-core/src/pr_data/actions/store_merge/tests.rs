@@ -1226,7 +1226,7 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
                 shape: PublicationShape::Squash,
             };
             let published =
-                begin_landing_publication(&fx.orch.db.local, &JOURNAL, publication, true, false)
+                begin_landing_publication(&fx.orch.db.local, &JOURNAL, publication, true, None)
                     .await
                     .unwrap();
             assert!(journal_events(&fx).await.contains(":executing"));
@@ -1261,6 +1261,180 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
             drop(published);
             break;
         }
+    }
+}
+
+// ── Previews are evidence, never a landing condition ──────────────────────────────
+
+/// What the branch's preview looks like when it lands.
+#[derive(Debug, Clone, Copy)]
+enum PreviewState {
+    Absent,
+    FailedByTheBranch,
+    Stale,
+}
+
+const PREVIEW_STATES: [PreviewState; 3] = [
+    PreviewState::Absent,
+    PreviewState::FailedByTheBranch,
+    PreviewState::Stale,
+];
+
+/// A project whose committed policy makes its UI previewable, with a child
+/// that edits `src/App.tsx` and whose preview stands as `state`.
+async fn ui_change_with_preview(bin: &str, state: PreviewState) -> MergeFixture {
+    use crate::previews::{capture, store};
+    let fx = setup_clean_merge_seeded(
+        bin,
+        MockGitClient::new(),
+        &[
+            (".cairn/config.yaml", "previews: {}\n"),
+            ("src/App.tsx", "export default 0;\n"),
+        ],
+    )
+    .await;
+    let head = seal_in(
+        &fx,
+        "child",
+        &fx.ctx.source_branch,
+        "src/App.tsx",
+        "export default 1;\n",
+    );
+    let route = store::Route {
+        path: "/p/proj/i/2".into(),
+        label: "issue".into(),
+    };
+    let record =
+        |state: &str, attribution: Option<&str>, ready_at: Option<u64>| store::PreviewRecord {
+            id: "preview".into(),
+            project_id: "proj-1".into(),
+            branch: fx.ctx.source_branch.clone(),
+            issue_id: None,
+            job_id: Some("job-src".into()),
+            commit_id: Some(head.clone()),
+            runner_kind: "shared".into(),
+            runner_commit: None,
+            backend_key: None,
+            state: state.into(),
+            failure_attribution: attribution.map(str::to_string),
+            failure: attribution.map(|_| "vite exited 1".to_string()),
+            routes: vec![route.clone()],
+            vite_port: None,
+            runner_port: None,
+            url: None,
+            seed_built_at: None,
+            started_at: 1,
+            ready_at,
+            stopped_at: None,
+            stop_reason: None,
+            touched_at: 2,
+        };
+    let db = &fx.orch.db.local;
+    match state {
+        PreviewState::Absent => {}
+        PreviewState::FailedByTheBranch => store::save(db, &record("failed", Some("branch"), None))
+            .await
+            .unwrap(),
+        PreviewState::Stale => {
+            store::save(db, &record("ready", None, Some(2)))
+                .await
+                .unwrap();
+            capture::record_pass(
+                db,
+                &capture::CapturePass {
+                    project_id: "proj-1".into(),
+                    branch: fx.ctx.source_branch.clone(),
+                    issue_id: None,
+                    commit_id: Some(head.clone()),
+                    ui_tree_hash: "a UI tree the head no longer has".into(),
+                    images: vec![(route.clone(), "cairn://p/proj/1/images/1".into())],
+                    captured_at: 3,
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+    fx
+}
+
+/// The landing journaled the diff as previewable: the change was one a
+/// preview applies to, and the landing went ahead without one.
+async fn journaled_as_relevant(fx: &MergeFixture) -> bool {
+    fx.orch
+        .db
+        .local
+        .query_opt_i64(
+            "SELECT COUNT(*) FROM merge_attempt_events
+              WHERE state = 'executing' AND json_extract(detail, '$.previewRelevant') = 1",
+            (),
+        )
+        .await
+        .unwrap()
+        == Some(1)
+}
+
+/// A UI change lands on the default branch whatever its preview says.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_ui_change_lands_on_the_default_branch_whatever_its_preview_says() {
+    let Some(bin) = jj_bin() else { return };
+    for state in PREVIEW_STATES {
+        let fx = ui_change_with_preview(&bin, state).await;
+        retarget(&fx, "main").await;
+        let mut ctx = fx.ctx.clone();
+        ctx.target_branch = "main".to_string();
+        ctx.mr.is_local = true;
+        let landed = crate::pr_data::actions::default_landing::land_on_default(
+            &fx.orch,
+            "job-src",
+            &LandingSubject::from(&ctx),
+            "squash",
+            None,
+            &JOURNAL,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{state:?}: {error:?}"));
+        let commit = landed
+            .landed_commit
+            .clone()
+            .expect("the fold names its commit");
+        assert_eq!(
+            crate::jj::text_at_revision(&fx.jj, &fx.store, &commit, "src/App.tsx")
+                .unwrap()
+                .as_deref(),
+            Some("export default 1;\n"),
+            "{state:?}"
+        );
+        assert!(journaled_as_relevant(&fx).await, "{state:?}");
+    }
+}
+
+/// A UI change lands on its integration branch whatever its preview says.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_ui_change_lands_on_its_integration_branch_whatever_its_preview_says() {
+    let Some(bin) = jj_bin() else { return };
+    for state in PREVIEW_STATES {
+        let fx = ui_change_with_preview(&bin, state).await;
+        let mut ctx = fx.ctx.clone();
+        ctx.mr.is_local = true;
+        let db = fx.orch.db.local.clone();
+        let landed = crate::pr_data::actions::child_landing::land_on_integration(
+            &fx.orch, "job-src", &db, &ctx, &JOURNAL,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{state:?}: {error}"));
+        let commit = landed
+            .landed_commit
+            .clone()
+            .expect("the landing names its commit");
+        assert_eq!(
+            crate::jj::bookmark_commit(&fx.jj, &fx.store, fx.int).as_deref(),
+            Some(commit.as_str()),
+            "{state:?}"
+        );
+        assert!(journaled_as_relevant(&fx).await, "{state:?}");
     }
 }
 

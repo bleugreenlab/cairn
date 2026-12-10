@@ -163,12 +163,17 @@ struct PublicationDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     issue_generation: Option<i64>,
     /// Whether the trusted preview policy matched the diff this publication
-    /// lands (`previews::hold::validate`), however the hold was then released:
-    /// evidence, an operator waiver, or a Cairn-unavailable release. The
-    /// adoption denominator reads it; intents journaled before it existed
-    /// omit it, and stay unknown rather than not-required.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    preview_required: Option<bool>,
+    /// lands (`previews::relevance::for_landing`): a fact for the adoption
+    /// metric's denominator, never a condition the landing checked. Intents
+    /// journaled before it existed, or whose diff could not be judged, omit
+    /// it and stay unknown rather than not-relevant. Intents journaled while
+    /// previews held merges spelled it `previewRequired`.
+    #[serde(
+        default,
+        alias = "previewRequired",
+        skip_serializing_if = "Option::is_none"
+    )]
+    preview_relevant: Option<bool>,
     /// An operator request's intent: who landed it, in place of a merge
     /// request. The journal writes it as the last key (`merge::journal_detail`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,7 +222,7 @@ fn intent_detail(publication: &Publication) -> Result<String, String> {
         publication: publication.clone(),
         local: None,
         issue_generation: None,
-        preview_required: None,
+        preview_relevant: None,
         subject: None,
     })
     .map_err(|error| format!("the publication intent is unserializable: {error}"))
@@ -231,15 +236,15 @@ fn parse_intent(detail: &str) -> Option<Publication> {
 
 /// Journal that `publication` is about to be pushed. A publication whose
 /// intent was not journaled must not be pushed: it would be a landing no
-/// recovery could find. `preview_required` is what the landing's preview hold
-/// judged of this exact publication's diff.
+/// recovery could find. `preview_relevant` is whether this exact
+/// publication's diff is previewable, when that could be judged.
 pub(super) async fn journal_publication_intent(
     db: &LocalDb,
     attempt: &MergeAttemptJournal<'_>,
     publication: &Publication,
-    preview_required: bool,
+    preview_relevant: Option<bool>,
 ) -> Result<(), String> {
-    journal_publication_intent_at(db, attempt, publication, false, preview_required).await
+    journal_publication_intent_at(db, attempt, publication, false, preview_relevant).await
 }
 
 async fn journal_publication_intent_at(
@@ -247,7 +252,7 @@ async fn journal_publication_intent_at(
     attempt: &MergeAttemptJournal<'_>,
     publication: &Publication,
     local: bool,
-    preview_required: bool,
+    preview_relevant: Option<bool>,
 ) -> Result<(), String> {
     // An operator request has no merge request, so no issue generation.
     let generation = match attempt.merge_request_id {
@@ -267,7 +272,7 @@ async fn journal_publication_intent_at(
         publication: publication.clone(),
         local: Some(local),
         issue_generation: generation,
-        preview_required: Some(preview_required),
+        preview_relevant,
         subject: None,
     })
     .map_err(|error| error.to_string())?;
@@ -292,10 +297,10 @@ pub(super) async fn begin_landing_publication(
     attempt: &MergeAttemptJournal<'_>,
     publication: Publication,
     local: bool,
-    preview_required: bool,
+    preview_relevant: Option<bool>,
 ) -> Result<super::default_landing::PublishedLanding, String> {
     let driving = super::default_landing::PublicationInFlight::enter(attempt.attempt_id)?;
-    journal_publication_intent_at(db, attempt, &publication, local, preview_required).await?;
+    journal_publication_intent_at(db, attempt, &publication, local, preview_relevant).await?;
     Ok(super::default_landing::PublishedLanding {
         publication,
         attempt_id: attempt.attempt_id.to_string(),
@@ -2001,7 +2006,7 @@ mod tests {
                 source_ref: "refs/heads/feature",
                 policy_json: "{}",
             };
-            journal_publication_intent(&self.db, &attempt, publication, false)
+            journal_publication_intent(&self.db, &attempt, publication, None)
                 .await
                 .unwrap();
         }
@@ -3063,7 +3068,7 @@ mod tests {
             publication: publication(),
             local: None,
             issue_generation: None,
-            preview_required: None,
+            preview_relevant: None,
             subject: None,
         })
         .unwrap();
@@ -3083,18 +3088,19 @@ mod tests {
     /// milliseconds.
     const PREVIEW_ADOPTION_SQL: &str = r#"
 SELECT
-  SUM(CASE WHEN r.preview_required = 1 THEN 1 ELSE 0 END) AS required,
-  SUM(CASE WHEN r.preview_required = 1 AND EXISTS (
+  SUM(CASE WHEN r.preview_relevant = 1 THEN 1 ELSE 0 END) AS relevant,
+  SUM(CASE WHEN r.preview_relevant = 1 AND EXISTS (
         SELECT 1 FROM preview_events p
          WHERE p.project_id = r.project_id AND p.branch = r.source_branch
            AND p.kind = 'opened' AND p.source = 'pr_card' AND p.actor = 'operator'
            AND p.at >= r.opened_at * 1000 AND p.at < r.merged_at * 1000)
       THEN 1 ELSE 0 END) AS opened_before_merge,
-  SUM(CASE WHEN r.preview_required = 0 THEN 1 ELSE 0 END) AS not_required,
-  SUM(CASE WHEN r.preview_required IS NULL THEN 1 ELSE 0 END) AS unknown
+  SUM(CASE WHEN r.preview_relevant = 0 THEN 1 ELSE 0 END) AS not_relevant,
+  SUM(CASE WHEN r.preview_relevant IS NULL THEN 1 ELSE 0 END) AS unknown
 FROM (
   SELECT m.project_id, m.source_branch, m.opened_at, m.merged_at,
-         MAX(json_extract(e.detail, '$.previewRequired')) AS preview_required
+         MAX(COALESCE(json_extract(e.detail, '$.previewRelevant'),
+                      json_extract(e.detail, '$.previewRequired'))) AS preview_relevant
     FROM merge_requests m
     LEFT JOIN merge_attempt_events e
       ON e.merge_request_id = m.id AND e.state = 'executing'
@@ -3104,22 +3110,23 @@ FROM (
    GROUP BY m.id
 ) r;"#;
 
-    /// The denominator is what the hold judged of the landed diff, journaled
-    /// with the publication: a merge needing a preview counts whether or not
-    /// one ever started (a waived or released one never did), one that did
-    /// not is excluded, and a landing journaled before the judgement existed
-    /// (or with no intent at all) stays unknown. Only an operator's card open
-    /// during the pull request's own life is adoption.
+    /// The denominator is the journaled relevance of the landed diff: a
+    /// previewable merge counts whether or not a preview ever started, one
+    /// that was not is excluded, and a landing journaled before the judgement
+    /// existed (or with no intent at all) stays unknown. Intents written
+    /// under the earlier `previewRequired` spelling count the same. Only an
+    /// operator's card open during the pull request's own life is adoption.
     #[tokio::test]
-    async fn preview_adoption_counts_journaled_requirement_not_preview_existence() {
+    async fn preview_adoption_counts_journaled_relevance_not_preview_existence() {
         let fx = fixture("landing-preview-adoption.db").await;
         let (opened_at, merged_at): (i64, i64) = (1_799_990_000, 1_800_000_000);
         let during = opened_at * 1000 + 1;
-        for (name, landing, required) in [
-            ("req", sha('a'), Some(true)),
-            ("waived", sha('w'), Some(true)),
+        for (name, landing, relevant) in [
+            ("rel", sha('a'), Some(true)),
+            ("unopened", sha('w'), Some(true)),
             ("stale", sha('s'), Some(true)),
             ("no", sha('b'), Some(false)),
+            ("held-era", sha('h'), None),
             ("legacy", sha('c'), None),
             ("none", sha('d'), None),
         ] {
@@ -3153,37 +3160,50 @@ FROM (
                 source_after: landing,
                 ..publication()
             };
-            match (name, required) {
-                (_, Some(required)) => {
-                    journal_publication_intent(&fx.db, &attempt, &publication, required)
+            let legacy_detail = match (name, relevant) {
+                (_, Some(_)) => {
+                    journal_publication_intent(&fx.db, &attempt, &publication, relevant)
                         .await
-                        .unwrap()
+                        .unwrap();
+                    None
                 }
-                ("legacy", None) => journal_merge_attempt_event(
+                // Appended as text: a `serde_json::Value` round trip sorts keys,
+                // and the intent must keep `publication` first, as written.
+                ("held-era", None) => {
+                    let detail = intent_detail(&publication).unwrap();
+                    let body = detail.strip_suffix('}').expect("an intent is an object");
+                    Some(format!("{body},\"previewRequired\":true}}"))
+                }
+                ("legacy", None) => Some(intent_detail(&publication).unwrap()),
+                _ => None,
+            };
+            if let Some(detail) = legacy_detail {
+                assert!(detail.starts_with("{\"publication\":"), "{detail}");
+                journal_merge_attempt_event(
                     &fx.db,
                     &attempt,
                     INTENT_SEQUENCE,
                     "executing",
                     &JournalEntry {
-                        detail: Some(intent_detail(&publication).unwrap()),
+                        detail: Some(detail),
                         ..JournalEntry::default()
                     },
                 )
                 .await
-                .unwrap(),
-                _ => {}
+                .unwrap();
             }
         }
-        // `req` and `no` were opened by the operator from the card during
-        // their pull requests; `stale` only by the operator before its pull
-        // request existed (a reused branch name) and by an agent during it;
-        // `waived` never had a preview.
+        // `rel`, `no` and `held-era` were opened by the operator from the card
+        // during their pull requests; `stale` only by the operator before its
+        // pull request existed (a reused branch name) and by an agent during
+        // it; `unopened` never had a preview.
         for (id, branch, actor, at) in [
-            ("o-req", "f-req", "operator", during),
+            ("o-rel", "f-rel", "operator", during),
             ("o-no", "f-no", "operator", during),
+            ("o-held-era", "f-held-era", "operator", during),
             ("o-stale-old", "f-stale", "operator", opened_at * 1000 - 1),
             ("o-stale-agent", "f-stale", "agent", during),
-            ("o-req-after", "f-req", "operator", merged_at * 1000),
+            ("o-rel-after", "f-rel", "operator", merged_at * 1000),
         ] {
             fx.db
                 .execute(
@@ -3195,7 +3215,7 @@ FROM (
                 .unwrap();
         }
         let detail = fx
-            .text("SELECT detail FROM merge_attempt_events WHERE attempt_id = 'attempt-req'")
+            .text("SELECT detail FROM merge_attempt_events WHERE attempt_id = 'attempt-rel'")
             .await
             .unwrap();
         assert!(detail.starts_with("{\"publication\":"), "{detail}");
@@ -3210,8 +3230,8 @@ FROM (
             .unwrap();
         assert_eq!(
             counts,
-            (3, 1, 1, 2),
-            "(required, opened_before_merge, not_required, unknown)"
+            (4, 2, 1, 2),
+            "(relevant, opened_before_merge, not_relevant, unknown)"
         );
     }
 

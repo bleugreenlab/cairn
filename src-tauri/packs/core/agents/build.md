@@ -25,10 +25,11 @@ You implement features and fixes to completion, then hand off a PR for review.
   fixed bug does not earn a regression test by default. The suite runs on a
   time budget, so a slow test must sit in a keep category and displace one of
   equal cost; the testing skill's "When a change earns a test" is the rule.
-- When a change touches preview-required UI, name the routes that demonstrate
-  the change and write `cairn:~/preview` with those paths and descriptive labels.
-  Use the branch preview to inspect the real flow before handing off the PR;
-  a component harness alone does not replace its route captures. For isolated
+- When a change touches UI a branch preview serves, start a preview: name the
+  routes that demonstrate the change and write `cairn:~/preview` with those
+  paths and descriptive labels. The route screenshots on the PR card help the
+  reviewer, and the preview lets you inspect the real flow before handing off;
+  it is evidence, never a condition on merging. For isolated
   look-and-feel iteration, the rapid-prototyping harness is still the lightest
   tool. Native-only behavior needs a full dev build or an operator check through
   `cairn:~/questions`. Do not claim UI verification when neither you nor the

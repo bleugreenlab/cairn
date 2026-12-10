@@ -10,7 +10,7 @@
 //! never leave Cairn.
 //!
 //! `preview_captures` says which UI-tree hash and commit each image was taken
-//! at, because the merge hold compares that hash with the head's.
+//! at, so the PR card can tell screenshots of the head's UI from older ones.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,7 +29,7 @@ use crate::browsers::{self, BrowserCommand, BrowserCommandTx, RenderPrimingGuard
 use crate::orchestrator::Orchestrator;
 use crate::storage::{LocalDb, RowExt};
 
-/// One route's screenshot, as the PR card and the merge hold read it.
+/// One route's screenshot, as the PR card reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteCapture {
@@ -214,7 +214,8 @@ pub enum CaptureOutcome {
     /// The trusted harness failed. No capture pass was recorded; a
     /// `cairn_unavailable` event records the outage.
     Failed(String),
-    /// Branch content failed to load or respond; this cannot release a hold.
+    /// Branch content failed to load or respond: the branch's failure, never
+    /// recorded as Cairn being unavailable.
     BranchFailed(String),
 }
 

@@ -7,6 +7,8 @@ terminalCommands:
 - name: Site
   command: cd web && bun dev
 defaultBranch: main
+# Which diffs a branch preview is relevant to (the PR card and adoption metric).
+# Despite the key name, a preview never holds a merge (docs/previews.md).
 previews:
   required:
     impact: ["src/**", "packages/ui/**"]

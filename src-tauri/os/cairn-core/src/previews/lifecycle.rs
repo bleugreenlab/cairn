@@ -2504,7 +2504,7 @@ async fn install_dependencies(
     .await;
     let _ = std::fs::remove_dir_all(&staged);
     // The manifests and lockfile are branch input even though scripts are
-    // disabled here. Invalid input must not manufacture an infrastructure waiver.
+    // disabled here. Invalid input must not be attributed to Cairn.
     process_result(filled, Attribution::Branch, "preview dependency cache")?;
     let installed = run_batch(
         orch,

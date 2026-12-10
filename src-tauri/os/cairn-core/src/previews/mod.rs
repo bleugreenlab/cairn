@@ -1,10 +1,12 @@
 //! Branch previews: a branch's frontend served live over a sanitized copy of
 //! the operator's data, for an agent or the operator to look at (see
-//! `docs/previews.md`).
+//! `docs/previews.md`). A preview is evidence offered on the PR card; no
+//! state of one ever refuses or delays a merge.
 //!
 //! - [`build`]: where preview runner builds live, seeding, locks and eviction.
 //! - [`lifecycle`]: main's preview service, which starts, follows and stops
 //!   previews, and the hooks that stop them.
+//! - [`relevance`]: whether a diff changes what a preview shows.
 //! - [`runner`]: what a preview runner (`cairn-orch --preview`) is, and what
 //!   it refuses.
 //! - [`seed`]: the sanitized copy of the operator's data a preview runs over.
@@ -14,12 +16,9 @@
 pub mod build;
 pub mod capture;
 pub mod card;
-pub(crate) mod hold;
 pub mod lifecycle;
-pub mod required;
+pub mod relevance;
 pub mod runner;
 pub mod seed;
 pub mod select;
 pub mod store;
-
-pub mod waiver;

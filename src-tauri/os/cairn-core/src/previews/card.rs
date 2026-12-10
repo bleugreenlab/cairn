@@ -1,7 +1,8 @@
 //! The PR card's view of its branch's preview, and opening the preview from
 //! there. The card is the operator's surface (docs/previews.md, "The human
 //! surface"): a status, a Preview button, the named routes and their
-//! screenshots.
+//! screenshots. Everything here is evidence for the reviewer; none of it
+//! bears on whether the pull request can merge.
 
 use std::time::Duration;
 
@@ -28,13 +29,11 @@ pub struct PreviewCard {
     /// The issue the pull request belongs to, for the banner's `#N`.
     pub issue_number: Option<i64>,
     /// Whether the branch changes what a preview shows.
-    pub required: bool,
+    pub relevant: bool,
     /// The branch's preview, live or as it last stood.
     pub preview: Option<PreviewView>,
     /// The routes captured at the most recently captured UI tree.
     pub captures: Vec<RouteCapture>,
-    /// The operator's waiver, only when it applies to the current UI tree.
-    pub waiver: Option<super::waiver::Waiver>,
 }
 
 /// The branch a pull request's owning job previews.
@@ -73,11 +72,11 @@ async fn subject(orch: &Orchestrator, job_id: &str) -> Result<Subject, String> {
 /// The card for the pull request `job_id` owns.
 pub async fn card(orch: &Orchestrator, job_id: &str) -> Result<PreviewCard, String> {
     let subject = subject(orch, job_id).await?;
-    let required = match super::required::for_branch(orch, &subject.project_id, &subject.branch)
+    let relevant = match super::relevance::for_branch(orch, &subject.project_id, &subject.branch)
         .await
     {
-        Ok(required) => required,
-        // Unknown is shown as required: the Preview button stays offered.
+        Ok(relevant) => relevant,
+        // Unknown is shown as relevant: the Preview button stays offered.
         Err(error) => {
             tracing::warn!(%error, branch = %subject.branch, "could not read what the branch changed");
             true
@@ -92,31 +91,12 @@ pub async fn card(orch: &Orchestrator, job_id: &str) -> Result<PreviewCard, Stri
             tracing::warn!(%error, branch = %subject.branch, "could not read preview captures");
             Vec::new()
         });
-    let waiver = match super::waiver::current_tree(orch, &subject.project_id, &subject.branch).await
-    {
-        Ok((_, hash)) => super::waiver::current_tree_waiver(
-            &orch.db.local,
-            &subject.project_id,
-            &subject.branch,
-            &hash,
-        )
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, branch = %subject.branch, "could not read preview waiver");
-            None
-        }),
-        Err(error) => {
-            tracing::warn!(%error, branch = %subject.branch, "could not resolve preview waiver tree");
-            None
-        }
-    };
     Ok(PreviewCard {
         branch: subject.branch,
         issue_number: subject.issue_number,
-        required,
+        relevant,
         preview,
         captures,
-        waiver,
     })
 }
 

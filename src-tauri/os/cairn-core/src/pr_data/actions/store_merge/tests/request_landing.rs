@@ -418,7 +418,7 @@ async fn an_unknown_request_publication_settles_through_the_request_arm() {
     };
     let db = fx.orch.db.local.clone();
     drop(
-        begin_landing_publication(&db, &journal, publication.clone(), true, false)
+        begin_landing_publication(&db, &journal, publication.clone(), true, None)
             .await
             .unwrap(),
     );

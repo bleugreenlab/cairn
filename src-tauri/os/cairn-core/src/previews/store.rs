@@ -213,7 +213,6 @@ pub enum EventKind {
     Stopped,
     FailedBranch,
     CairnUnavailable,
-    Waived,
 }
 
 impl EventKind {
@@ -225,7 +224,6 @@ impl EventKind {
             Self::Stopped => "stopped",
             Self::FailedBranch => "failed_branch",
             Self::CairnUnavailable => "cairn_unavailable",
-            Self::Waived => "waived",
         }
     }
 }

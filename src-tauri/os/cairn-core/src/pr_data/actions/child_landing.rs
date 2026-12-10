@@ -134,7 +134,7 @@ pub(super) async fn land_on_integration(
             })?
         };
 
-        let preview_required = validate(orch, db, &store, merge_context, job_id, &prospect).await?;
+        let preview_relevant = validate(orch, db, &store, merge_context, job_id, &prospect).await?;
 
         let wait = super::merge_metrics::time(super::merge_metrics::Phase::LockWait);
         let guard = orch
@@ -156,7 +156,7 @@ pub(super) async fn land_on_integration(
             &store,
             &prepared,
             &prospect,
-            preview_required,
+            preview_relevant,
             origin_target.as_ref(),
             guard,
             &reservation,
@@ -353,8 +353,8 @@ fn fast_forward_prospect(
 }
 
 /// Judge the landing off the store lock: every changed file parses at the
-/// head, and the combined-tree checks pass on its tree. `Ok` says whether its
-/// preview hold applied, for the publication intent to record.
+/// head, and the combined-tree checks pass on its tree. `Ok` carries whether
+/// the landed diff is previewable, for the publication intent to record.
 async fn validate(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -362,7 +362,7 @@ async fn validate(
     merge_context: &LandingSubject,
     job_id: &str,
     prospect: &ProspectiveMerge,
-) -> Result<bool, String> {
+) -> Result<Option<bool>, String> {
     let _validate = super::merge_metrics::time(super::merge_metrics::Phase::Validate);
     let (head, tip) = (prospect.commit_id.clone(), prospect.target_tip.clone());
     // Off the store lock, so every read is pinned: an unpinned jj read would
@@ -382,16 +382,15 @@ async fn validate(
     .map_err(|error| format!("landing validation did not finish: {error}"))??;
 
     let repo_path = merge_context.repo_path.as_str();
-    let preview_required = crate::previews::hold::validate(
+    let preview_relevant = crate::previews::relevance::for_landing(
         orch,
         &merge_context.project_id,
         Path::new(repo_path),
-        &merge_context.source_branch,
         &merge_context.default_branch,
         &prospect.target_tip,
         &prospect.commit_id,
     )
-    .await?;
+    .await;
     match crate::execution::checks::verify_review_tree(
         orch,
         db.clone(),
@@ -408,7 +407,7 @@ async fn validate(
     )
     .await
     {
-        crate::execution::checks::ReviewTreeGateResult::Green => Ok(preview_required),
+        crate::execution::checks::ReviewTreeGateResult::Green => Ok(preview_relevant),
         crate::execution::checks::ReviewTreeGateResult::CheckFailed { name, detail } => {
             Err(format!("Combined-tree check '{name}' failed: {detail}"))
         }
@@ -435,7 +434,7 @@ async fn land_if_unchanged(
     store: &Store,
     prepared: &PreparedBranch,
     prospect: &ProspectiveMerge,
-    preview_required: bool,
+    preview_relevant: Option<bool>,
     origin_target: Option<&OriginIntegration>,
     guard: JjStoreGuard,
     reservation: &BranchReservation,
@@ -484,7 +483,7 @@ async fn land_if_unchanged(
                 shape: PublicationShape::FastForward,
             },
             true,
-            preview_required,
+            preview_relevant,
         )
         .await?;
         let moves = [(target, base, head)];
@@ -542,7 +541,7 @@ async fn land_if_unchanged(
         reservation,
         journal,
         publication,
-        preview_required,
+        preview_relevant,
         PublishRefs::SourceAndTarget {
             source_origin,
             remote_rewrite,

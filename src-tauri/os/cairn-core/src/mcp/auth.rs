@@ -628,12 +628,6 @@ mod tests {
             // the token in the loopback request header. Its test names the
             // header only to assert it is sent.
             "src-tauri/src/commands/grants.rs",
-            // Preview waivers are main-webview-only native proxies. They forward
-            // only the PR action id through invoke_as_operator; runner_client
-            // retains the credential in the loopback header, and the proxy
-            // returns only the runner payload. The agent process cannot reach
-            // this native site or receive the credential from it.
-            "src-tauri/src/commands/preview_waiver.rs",
             // Request acceptance and decline: main-webview-only native proxies
             // forward decision arguments unchanged through the privileged
             // runner client. The credential stays in the request header, never
