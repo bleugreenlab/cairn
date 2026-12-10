@@ -1241,9 +1241,6 @@ pub async fn write_job_status(
                 params![to.to_string(), now, now, job_id],
             )
             .await?;
-            if *to == JobStatus::Complete {
-                cairn_db::todos::complete_in_progress_todos_conn(conn, job_id, now).await?;
-            }
             if *to == JobStatus::Cancelled && *from != JobStatus::Cancelled {
                 let issue_status = {
                     let mut rows = conn

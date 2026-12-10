@@ -694,7 +694,10 @@ async fn crashed_run_and_fresh_context_reload_preserve_todo_statuses() {
     );
 }
 #[tokio::test]
-async fn terminal_job_completion_completes_only_in_progress_todos() {
+/// A job's Complete is not terminal: a wake reopens it to Running with the
+/// same id and todos. Todo status is authored work state, so neither edge may
+/// rewrite it.
+async fn job_complete_then_reopen_preserves_authored_todo_statuses() {
     let db = test_db().await;
     // Use a reducible execution node: a standalone fixture without an
     // execution cannot derive job completion from its terminal turn.
@@ -723,16 +726,44 @@ async fn terminal_job_completion_completes_only_in_progress_todos() {
             .as_deref(),
         Some("complete")
     );
-    let todos = crate::todos::get_todos_for_job(&orch.db.local, "j-child")
+    let local = &orch.db.local;
+    let statuses = move || async move {
+        crate::todos::get_todos_for_job(local, "j-child")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|todo| (todo.id, todo.status))
+            .collect::<Vec<_>>()
+    };
+    let authored = vec![
+        ("1".to_string(), "in_progress".to_string()),
+        ("2".to_string(), "pending".to_string()),
+    ];
+    assert_eq!(statuses().await, authored);
+
+    // The wake's edge: the same job reopens to Running in place.
+    orch.db
+        .local
+        .write(|conn| {
+            Box::pin(async move {
+                cairn_workflow::advancement::recompute::write_job_status(
+                    conn,
+                    "j-child",
+                    &crate::models::JobStatus::Complete,
+                    &crate::models::JobStatus::Running,
+                )
+                .await
+            })
+        })
         .await
         .unwrap();
     assert_eq!(
-        todos
-            .iter()
-            .map(|todo| (todo.id.as_str(), todo.status.as_str()))
-            .collect::<Vec<_>>(),
-        vec![("1", "completed"), ("2", "pending")]
+        scalar_text(&orch, "SELECT status FROM jobs WHERE id = ?1", "j-child")
+            .await
+            .as_deref(),
+        Some("running")
     );
+    assert_eq!(statuses().await, authored);
 }
 /// A crash that terminalizes an in-flight turn leaves exactly one open
 /// "agent failed" entry, however often finalization runs, and no legacy event.

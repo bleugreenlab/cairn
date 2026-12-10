@@ -663,7 +663,12 @@ fn render_state_card(state: &super::state_card::AgentCardState) -> String {
         AgentPhase::Stopped => "Stopped",
     };
     let mut lines = vec![format!("**{}** · {phase}", state.agent_name)];
-    if let Some(active) = state.active_todo.as_deref() {
+    // An ended job keeps its authored in-progress todo; it is not happening now.
+    let live = matches!(
+        state.phase,
+        AgentPhase::Running | AgentPhase::WaitingForUser
+    );
+    if let (true, Some(active)) = (live, state.active_todo.as_deref()) {
         lines.push(format!("**Now:** {active}"));
     }
     if state.todos.total > 0 {
