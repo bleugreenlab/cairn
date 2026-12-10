@@ -367,19 +367,29 @@ async fn failed_goal_read_after_acknowledged_interrupt_preserves_the_session() {
 }
 
 async fn active_watchdog_fixture(name: &str) -> (Orchestrator, WatchdogIdentity) {
+    watchdog_fixture(name, "codex", WatchdogPhase::ProviderProgress).await
+}
+
+/// A live run on `backend` whose lease, armed in `phase`, is already past its
+/// deadline. The process registered for it holds a Claude control.
+async fn watchdog_fixture(
+    name: &str,
+    backend: &str,
+    phase: WatchdogPhase,
+) -> (Orchestrator, WatchdogIdentity) {
     let db = migrated_test_db(name).await;
-    db.execute_batch(
+    db.execute_batch(&format!(
         "PRAGMA foreign_keys = OFF;
          INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
            VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
          INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
-           VALUES ('session', 'job', 'codex', 'open', 1, 1, 1);
+           VALUES ('session', 'job', '{backend}', 'open', 1, 1, 1);
          INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
            VALUES ('run', 'job', 'session', 'live', 1, 1);
          INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
            VALUES ('turn', 'job', 'session', 'run', 1, 'running', 'initial', 1, 1);
          PRAGMA foreign_keys = ON;",
-    )
+    ))
     .await
     .unwrap();
     let identity = WatchdogIdentity {
@@ -393,7 +403,7 @@ async fn active_watchdog_fixture(name: &str) -> (Orchestrator, WatchdogIdentity)
         NewWatchdogLease {
             identity: identity.clone(),
             runner_boot_id: "boot".into(),
-            phase: WatchdogPhase::ProviderProgress,
+            phase,
             phase_deadline_at: 150,
             now: 100,
         },
@@ -902,6 +912,60 @@ async fn recovery_kill_keeps_the_jobs_background_terminals() {
     // No row for the kept terminal at all, so nothing here can carry the NULL
     // exit reason cairn/6225 tracks.
     assert_eq!(terminal_row(&orch).await, ("running".into(), None));
+}
+
+/// The exact-turn interrupt is a Codex app-server capability. A Claude run
+/// silent after a tool must not be routed to it, where the interrupt cannot be
+/// delivered and the run is preserved with nothing ever ending it; it is
+/// recovered like any other silent provider, by ending its process.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_post_tool_silence_takes_the_generic_recovery() {
+    let (orch, identity) = watchdog_fixture(
+        "watchdog-claude-post-tool",
+        "claude",
+        WatchdogPhase::PostToolContinuation,
+    )
+    .await;
+
+    // The successor's launch is the job's business; the kill precedes it.
+    let recovery = recover_provider_watchdog(&orch, &identity, 300);
+    assert!(
+        !matches!(
+            recovery,
+            Ok(ProviderWatchdogRecovery::PreservedUncertain { .. })
+        ),
+        "{recovery:?}"
+    );
+
+    let lifecycle = list_watchdog_lifecycle(&orch.db.local, &identity)
+        .await
+        .unwrap();
+    assert!(
+        !lifecycle.iter().any(|event| event
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("post_tool_"))),
+        "{lifecycle:?}"
+    );
+    assert!(
+        lifecycle
+            .iter()
+            .any(|event| event.kind == WatchdogLifecycleKind::SuccessorReserved),
+        "{lifecycle:?}"
+    );
+    assert_eq!(orch.process_state.has_process("run"), Some(false));
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt(
+                "SELECT status, exit_reason FROM runs WHERE id = 'run'",
+                (),
+                |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .unwrap(),
+        Some(("crashed".into(), Some("provider_silence_recovery".into())))
+    );
 }
 
 /// The provider's word outranks Cairn's rows. Cairn settled the turn and parked

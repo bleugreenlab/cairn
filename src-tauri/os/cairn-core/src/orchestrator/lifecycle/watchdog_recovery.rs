@@ -58,6 +58,34 @@ fn recovery_phase(db: Arc<LocalDb>, identity: &WatchdogIdentity) -> Result<Watch
     })
 }
 
+/// The `sessions.backend` key of the Codex app-server backend.
+const CODEX_APP_SERVER_BACKEND: &str = "codex";
+
+/// Whether the lease's run is served by the Codex app-server, read from the
+/// session's recorded backend.
+///
+/// Only that backend can interrupt one exact provider turn and re-arm its goal,
+/// so only its post-tool silence takes that branch. Every other backend's
+/// expired lease ends its process through the generic recovery: routing a
+/// Claude run there left it `PreservedUncertain` with nothing ever ending it.
+fn lease_run_is_codex_app_server(
+    db: Arc<LocalDb>,
+    identity: &WatchdogIdentity,
+) -> Result<bool, String> {
+    let identity = identity.clone();
+    run_db_blocking(move || async move {
+        db.query_opt(
+            "SELECT s.backend FROM runs r JOIN sessions s ON s.id = r.session_id
+             WHERE r.id = ?1 AND s.id = ?2",
+            (identity.run_id, identity.session_id),
+            |row| row.text(0),
+        )
+        .await
+        .map(|backend| backend.as_deref() == Some(CODEX_APP_SERVER_BACKEND))
+        .map_err(|error| error.to_string())
+    })
+}
+
 /// Whether this recovery still owns the exact job coordinate it claimed.
 ///
 /// This used to be `require_fresh_successor_session`, which wrote
@@ -439,6 +467,7 @@ pub fn recover_provider_watchdog(
     if outage.is_none()
         && phase == WatchdogPhase::PostToolContinuation
         && !settled_without_successor
+        && lease_run_is_codex_app_server(db.clone(), identity)?
     {
         match crate::backends::stdin::interrupt_exact_codex_turn(
             &orch.process_state,
