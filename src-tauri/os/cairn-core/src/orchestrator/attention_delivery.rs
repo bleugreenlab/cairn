@@ -480,6 +480,56 @@ mod tests {
             );
         }
     }
+    /// Gives `child-job` a branch and records `plan` as its newest wave's plan:
+    /// a checks wake speaks about the head that plan judged.
+    async fn record_wave_plan(db: &LocalDb, plan: &crate::execution::checks_turn_end::WavePlan) {
+        db.execute(
+            "UPDATE jobs SET branch = 'child-branch' WHERE id = 'child-job'",
+            (),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO turn_end_check_attempts
+               (id, job_id, state, reason, created_at, updated_at, sealed_commit, plan_json)
+             VALUES ('attempt-' || ?1, 'child-job', 'completed', NULL, 2, 2, ?1, ?2)",
+            (
+                plan.head.as_str(),
+                serde_json::to_string(plan).unwrap().as_str(),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A plan at `head` on `tree` that selected each `(check, input hash)`.
+    fn planned(
+        head: &str,
+        tree: &str,
+        lanes: &[(&str, &str)],
+    ) -> crate::execution::checks_turn_end::WavePlan {
+        let check: crate::config::project_settings::CheckCommand =
+            serde_yaml::from_str("command: bun run check\nwhen: review\n").unwrap();
+        crate::execution::checks_turn_end::WavePlan {
+            capture: None,
+            governing_revision: None,
+            head: head.to_string(),
+            base: "base".to_string(),
+            tree_hash: tree.to_string(),
+            checks: lanes
+                .iter()
+                .map(|(name, _)| (name.to_string(), check.clone()))
+                .collect(),
+            applicable_names: lanes.iter().map(|(name, _)| name.to_string()).collect(),
+            input_hashes: lanes
+                .iter()
+                .map(|(name, input)| (name.to_string(), input.to_string()))
+                .collect(),
+            expected_toolchain: String::new(),
+            unsupported: Default::default(),
+        }
+    }
+
     /// The delivery seam for CAIRN-3848: a checks wake carries the verdicts, so
     /// the agent it rouses learns which lane went red and what failed in it
     /// rather than being sent to a resource to find out.
@@ -487,6 +537,15 @@ mod tests {
     async fn checks_push_renders_the_verdicts_instead_of_a_pointer() {
         let db = migrated_db().await;
         seed(&db, "active", None, None).await;
+        record_wave_plan(
+            &db,
+            &planned(
+                "head",
+                "tree",
+                &[("rust-tests", "ih-rust"), ("rust-fmt", "ih-fmt")],
+            ),
+        )
+        .await;
         db.execute_script(
             r#"
             INSERT INTO check_result_cache
@@ -549,15 +608,6 @@ mod tests {
         let notice = "needs a newer Cairn, or the key is misspelled: `fromAFutureCairn` is not \
                       a check key this build understands";
         let plan = crate::execution::checks_turn_end::WavePlan {
-            capture: None,
-            governing_revision: None,
-            head: "head-h2".to_string(),
-            base: "base".to_string(),
-            tree_hash: "tree-h2".to_string(),
-            checks: Default::default(),
-            applicable_names: Default::default(),
-            input_hashes: Default::default(),
-            expected_toolchain: String::new(),
             unsupported: [(
                 "migrations".to_string(),
                 crate::config::project_settings::UnsupportedCheck {
@@ -570,18 +620,9 @@ mod tests {
             )]
             .into_iter()
             .collect(),
+            ..planned("head-h2", "tree-h2", &[("rust-fmt", "ih-fmt")])
         };
-        db.execute(
-            "INSERT INTO turn_end_check_attempts
-               (id, job_id, state, reason, created_at, updated_at, sealed_commit, plan_json)
-             VALUES ('attempt-h2', 'child-job', 'completed', NULL, 2, 2, ?1, ?2)",
-            (
-                plan.head.as_str(),
-                serde_json::to_string(&plan).unwrap().as_str(),
-            ),
-        )
-        .await
-        .unwrap();
+        record_wave_plan(&db, &plan).await;
         let orch = test_orchestrator(db);
         let uri = "cairn://p/proj/2/1/builder/checks";
         let push = crate::orchestrator::attention_push::Push {

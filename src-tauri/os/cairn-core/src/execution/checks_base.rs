@@ -68,7 +68,7 @@ use crate::execution::checks_main::{
     ExecutorNames, MainChain, TestOutcome, TestRate, PER_TEST_WHOLE_SUITE,
 };
 use crate::execution::checks_status::{row_existence, LaneExistence};
-use crate::execution::checks_turn_end::{JobCoords, WavePlan};
+use crate::execution::checks_turn_end::JobCoords;
 use crate::orchestrator::Orchestrator;
 use crate::storage::LocalDb;
 use cairn_db::storage::RowExt;
@@ -920,26 +920,6 @@ fn complete_red_failures(
             })
             .collect(),
     )
-}
-
-/// The base the job's last review wave planned against, for a surface that
-/// reads verdicts without resolving the branch.
-pub(crate) async fn recorded_base(db: &LocalDb, job_id: &str) -> Option<String> {
-    let plan = db
-        .query_opt_text(
-            "SELECT plan_json FROM turn_end_check_attempts
-              WHERE job_id = ?1 AND plan_json IS NOT NULL
-              ORDER BY created_at DESC, id DESC LIMIT 1",
-            (job_id.to_string(),),
-        )
-        .await
-        .map_err(|error| log::debug!("node {job_id}: recorded wave plan unreadable: {error}"))
-        .ok()
-        .flatten()?;
-    serde_json::from_str::<WavePlan>(&plan)
-        .ok()
-        .map(|plan| plan.base)
-        .filter(|base| !base.is_empty())
 }
 
 /// How long an attribution is reused. A main row recorded since can change the

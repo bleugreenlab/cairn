@@ -12,9 +12,7 @@ use crate::execution::checks::{
     check_input_hashes, head_verdicts, head_verdicts_conn, load_checks_contract_at_revision,
     ChangeBasis, CheckFailureKind, CommitChecksContract,
 };
-use crate::execution::checks_base::{
-    attribute_lanes, failing_tests, recorded_base, BaseAttribution,
-};
+use crate::execution::checks_base::{attribute_lanes, failing_tests, BaseAttribution};
 use crate::execution::checks_turn_end::{
     read_turn_end_log_tail, resolve_job_coords, JobCoords, WavePlan,
 };
@@ -2984,33 +2982,44 @@ const WAKE_ROLLUP_NAMES: usize = 12;
 
 /// The body a delivered `turn-checks:` attention push carries: the verdicts
 /// themselves, so a woken agent reads WHAT failed instead of a pointer to where
-/// the answer lives. `None` when this job has recorded no verdict at all, which
-/// leaves the caller its reference-only line.
+/// the answer lives. `None` when no wave has recorded a plan for this job, or
+/// its head holds nothing to report, which leaves the caller its
+/// reference-only line.
+///
+/// It speaks about the head the newest recorded wave plan judged, with that
+/// head's verdicts read by [`plan_verdict_rows`], the same read the live and
+/// retired `/checks` projections answer their lanes with. A row any job on the
+/// branch recorded at the head's tree counts (a sub-agent's write-cadence lane,
+/// a check request), and so does the verdict reuse would serve for a check's
+/// input hash; a row this job recorded on another tree never does. A check the
+/// plan selected with no verdict at the head is reported as without one
+/// ([`head_wake_lanes`]). Every `turn-checks:` push is written by a wave after
+/// it recorded its plan, so that plan is the one the push is about.
 ///
 /// Deliberately NOT [`node_check_statuses`]. That resolves the live tree hash,
 /// the base fork point and the whole impact plan (jj, plus `cargo metadata` for
 /// target expansion) — seconds of work on a busy repository, taken while resume
-/// assembly holds the launch lock. A wake speaks about verdicts already recorded,
-/// so it reads exactly those: one indexed query for the rows at each check's
-/// latest inputs, chosen by [`select_lane_row`]. The consequence is that a lane's
-/// last recorded verdict may predate this node's current tree; the URI in the
-/// wake header is the live surface.
-///
-/// The one fact about the head a row cannot carry is that the head declares a
-/// check this build cannot run: such a check never writes a row there, so its
-/// newest row is always an earlier tree's. That set is read from the newest
-/// recorded wave plan ([`latest_planned_unsupported`]), one more indexed query,
-/// and every turn-check push is written by a wave after it recorded its plan.
+/// assembly holds the launch lock. The recorded plan already carries the head,
+/// its tree, every check's input hash and what applies, so the wake pays a few
+/// indexed queries and no VCS work. When the branch has moved since the wave
+/// planned, the wake still speaks about the head that wave judged; the URI in
+/// the wake header is the live surface.
 pub(crate) async fn check_wake_body(orch: &Orchestrator, job_id: &str) -> Option<String> {
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok()?;
-    let unsupported = latest_planned_unsupported(&db, job_id)
+    let plan = latest_recorded_wave_plan(&db, job_id)
         .await
-        .unwrap_or_else(|error| {
-            log::debug!("check wake body for job {job_id}: recorded plan unreadable: {error}");
-            BTreeMap::new()
-        });
+        .map_err(|error| {
+            log::debug!("check wake body for job {job_id}: recorded plan unreadable: {error}")
+        })
+        .ok()
+        .flatten()?;
+    let coords = resolve_job_coords(&db, job_id)
+        .await
+        .map_err(|error| log::debug!("check wake body for job {job_id}: {error}"))
+        .ok()
+        .flatten()?;
     let cancelled = latest_wave_cancellations(&db, job_id)
         .await
         .unwrap_or_else(|error| {
@@ -3020,58 +3029,67 @@ pub(crate) async fn check_wake_body(orch: &Orchestrator, job_id: &str) -> Option
             );
             None
         });
-    match crate::execution::cache::latest_check_results_for_job(&db, job_id).await {
-        Ok(lanes) => {
-            let attributions = wake_attributions(orch, &db, job_id, &lanes).await;
-            format_check_wake_body(&lanes, &unsupported, &attributions, cancelled.as_ref())
-        }
-        Err(error) => {
-            log::debug!("check wake body for job {job_id}: {error}");
-            None
-        }
-    }
+    let rows = plan_verdict_rows(&db, &coords.project_id, job_id, &plan).await;
+    let (lanes, unanswered) = head_wake_lanes(&plan, rows);
+    let attributions = wake_attributions(orch, &db, &coords, job_id, &plan.base, &lanes).await;
+    format_check_wake_body(
+        &lanes,
+        &unanswered,
+        &plan.unsupported,
+        &attributions,
+        cancelled.as_ref(),
+    )
+}
+
+/// The lanes a wake reports for `plan`'s head, decided as the live projection
+/// ([`assemble_statuses`]) decides them from the same rows: every check the
+/// plan declares that holds a row at the head, whether or not the change
+/// selected it (a recorded verdict outranks the impact gate, [`LaneEvidence`]),
+/// and, by name, every review or write check the plan selected that holds
+/// none. A selected check with no row has no verdict at this head, whatever
+/// another tree recorded for it.
+fn head_wake_lanes(plan: &WavePlan, rows: Vec<LaneRow>) -> (Vec<LaneRow>, Vec<String>) {
+    let lanes: Vec<LaneRow> = rows
+        .into_iter()
+        .filter(|lane| plan.checks.contains_key(&lane.row.check_name))
+        .collect();
+    let mut unanswered: Vec<String> = plan
+        .checks
+        .iter()
+        .filter(|(name, check)| {
+            matches!(check.when, CheckWhen::Review | CheckWhen::Write)
+                && plan.applicable_names.contains(*name)
+                && !lanes.iter().any(|lane| &lane.row.check_name == *name)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    unanswered.sort();
+    (lanes, unanswered)
 }
 
 /// The base attribution of every failing test lane a wake reports, against
-/// the base the job's last review wave planned on: the wake resolves no branch
-/// of its own. Empty when no lane is a test runner's red, which costs one pass
-/// over the rows already read.
+/// the base its wave planned on. Empty when no lane is a test runner's red,
+/// which costs one pass over the rows already read.
 async fn wake_attributions(
     orch: &Orchestrator,
     db: &LocalDb,
+    coords: &JobCoords,
     job_id: &str,
+    base: &str,
     lanes: &[LaneRow],
 ) -> HashMap<String, BaseAttribution> {
-    if !lanes.iter().any(|lane| failing_tests(&lane.row).is_some()) {
+    if base.is_empty() || !lanes.iter().any(|lane| failing_tests(&lane.row).is_some()) {
         return HashMap::new();
     }
-    let Some(base) = recorded_base(db, job_id).await else {
-        return HashMap::new();
-    };
-    let Ok(Some(coords)) = resolve_job_coords(db, job_id).await else {
-        return HashMap::new();
-    };
     attribute_lanes(
         orch,
         db,
-        &coords,
+        coords,
         job_id,
-        &base,
+        base,
         lanes.iter().map(|lane| &lane.row),
     )
     .await
-}
-
-/// The checks the newest recorded wave plan for `job_id` declared that this
-/// build cannot run. Empty when no wave has recorded a plan.
-async fn latest_planned_unsupported(
-    db: &LocalDb,
-    job_id: &str,
-) -> Result<BTreeMap<String, UnsupportedCheck>, String> {
-    Ok(latest_recorded_wave_plan(db, job_id)
-        .await?
-        .map(|plan| plan.unsupported.clone())
-        .unwrap_or_default())
 }
 
 /// The lanes the newest settled wave for a job planned and Cairn cancelled
@@ -3160,6 +3178,10 @@ async fn latest_recorded_wave_plan(
 /// and counted in neither. The headline's failing count is therefore only ever
 /// reds about the change, and the passing list only ever greens that judged it.
 ///
+/// `unanswered` names the selected lanes with no row at the head. Each is
+/// listed as having no verdict recorded there and counted without a verdict,
+/// so "all N passing" means every lane the head owes holds a passing verdict.
+///
 /// A red test lane in `attributions` whose every failure the exact base
 /// accounts for (red there too, or intermittent on main) is red, and listed,
 /// but not counted as failing. One with any failure that passed at base, that
@@ -3176,6 +3198,7 @@ async fn latest_recorded_wave_plan(
 /// counted without a verdict, and its earlier row is set aside.
 pub(crate) fn format_check_wake_body(
     lanes: &[LaneRow],
+    unanswered: &[String],
     unsupported: &BTreeMap<String, UnsupportedCheck>,
     attributions: &HashMap<String, BaseAttribution>,
     cancellations: Option<&WaveCancellations>,
@@ -3206,7 +3229,12 @@ pub(crate) fn format_check_wake_body(
                 .any(|cancelled| cancelled.name == lane.row.check_name)
         })
         .collect();
-    if lanes.is_empty() && unsupported.is_empty() && cancelled.is_empty() {
+    let unanswered: Vec<&String> = unanswered
+        .iter()
+        .filter(|name| !unsupported.contains_key(*name))
+        .filter(|name| !cancelled.iter().any(|cancelled| &cancelled.name == *name))
+        .collect();
+    if lanes.is_empty() && unanswered.is_empty() && unsupported.is_empty() && cancelled.is_empty() {
         return None;
     }
     lanes.sort_by(|left, right| left.row.check_name.cmp(&right.row.check_name));
@@ -3239,7 +3267,23 @@ pub(crate) fn format_check_wake_body(
             existence => no_verdict.push((row, existence)),
         }
     }
-    let silent = no_verdict.len() + cancelled.len();
+    let mut without_verdict: Vec<(String, String)> = no_verdict
+        .iter()
+        .map(|(row, existence)| {
+            (
+                row.check_name.clone(),
+                wake_no_verdict_detail(row, existence),
+            )
+        })
+        .chain(unanswered.iter().map(|name| {
+            (
+                (*name).clone(),
+                "no verdict recorded at this head".to_string(),
+            )
+        }))
+        .collect();
+    without_verdict.sort_by(|left, right| left.0.cmp(&right.0));
+    let silent = without_verdict.len() + cancelled.len();
     let judged = passing.len() + failing.len() + uncharged.len() + silent;
     let clean = failing.is_empty() && uncharged.is_empty() && silent == 0;
     let mut out = match (failing.len(), silent) {
@@ -3295,18 +3339,14 @@ pub(crate) fn format_check_wake_body(
             join_capped(&rest, WAKE_ROLLUP_NAMES)
         ));
     }
-    for (row, existence) in no_verdict.iter().take(WAKE_DETAILED_FAILURES) {
-        out.push_str(&format!(
-            "\n- \u{2298} {} \u{2014} {}",
-            row.check_name,
-            wake_no_verdict_detail(row, existence)
-        ));
+    for (name, detail) in without_verdict.iter().take(WAKE_DETAILED_FAILURES) {
+        out.push_str(&format!("\n- \u{2298} {name} \u{2014} {detail}"));
     }
-    if no_verdict.len() > WAKE_DETAILED_FAILURES {
-        let rest: Vec<String> = no_verdict
+    if without_verdict.len() > WAKE_DETAILED_FAILURES {
+        let rest: Vec<String> = without_verdict
             .iter()
             .skip(WAKE_DETAILED_FAILURES)
-            .map(|(row, _)| row.check_name.clone())
+            .map(|(name, _)| name.clone())
             .collect();
         out.push_str(&format!(
             "\n- \u{2298} also without a verdict: {}",
@@ -4161,7 +4201,7 @@ mod tests {
     /// A wake body over rows that each answer their own lane.
     fn wake(rows: impl IntoIterator<Item = CheckResultCacheEntry>) -> Option<String> {
         let lanes: Vec<LaneRow> = rows.into_iter().map(LaneRow::from).collect();
-        format_check_wake_body(&lanes, &BTreeMap::new(), &HashMap::new(), None)
+        format_check_wake_body(&lanes, &[], &BTreeMap::new(), &HashMap::new(), None)
     }
 
     /// A row that ended without a verdict, recorded `ran_at` after the epoch.
@@ -5469,19 +5509,18 @@ pub(crate) mod complete_input_projection_tests {
                 snapshot.statuses[0].output_tail.as_deref(),
                 (!passed).then_some("original evidence on original")
             );
-            let original_rows =
-                crate::execution::cache::latest_check_results_for_job(&f.db, "job-a")
-                    .await
-                    .unwrap();
-            assert_eq!(
-                original_rows[0].row.output_tail,
-                "original evidence on original"
-            );
-            assert_eq!(original_rows[0].row.tree_hash, original.tree_hash);
-            assert_eq!(
-                original_rows[0].row.defined_by_commit_sha.as_deref(),
-                Some("original")
-            );
+            let (output_tail, tree_hash, defined_by) =
+                f.db.query_one(
+                    "SELECT output_tail, tree_hash, defined_by_commit_sha
+                       FROM check_result_cache WHERE job_id = 'job-a'",
+                    (),
+                    |row| Ok((row.text(0)?, row.text(1)?, row.opt_text(2)?)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(output_tail, "original evidence on original");
+            assert_eq!(tree_hash, original.tree_hash);
+            assert_eq!(defined_by.as_deref(), Some("original"));
         }
     }
 
@@ -5514,14 +5553,32 @@ pub(crate) mod complete_input_projection_tests {
             .await
             .unwrap();
             f.assert_absent(&current);
-            let history = crate::execution::cache::latest_check_results_for_job(&f.db, "job-a")
+            let history =
+                f.db.query_all(
+                    "SELECT passed, tree_hash, defined_by_commit_sha, output_tail
+                       FROM check_result_cache WHERE job_id = 'job-a'",
+                    (),
+                    |row| {
+                        Ok((
+                            row.i64(0)? == 1,
+                            row.text(1)?,
+                            row.opt_text(2)?,
+                            row.text(3)?,
+                        ))
+                    },
+                )
                 .await
                 .unwrap();
-            assert_eq!(history.len(), 1);
-            assert_eq!(history[0].row.passed, passed);
-            assert_eq!(history[0].row.tree_hash, "tree-original");
-            assert_eq!(history[0].row.defined_by_commit_sha, None);
-            assert_eq!(history[0].row.output_tail, "legacy historical result");
+            assert_eq!(
+                history,
+                [(
+                    passed,
+                    "tree-original".to_string(),
+                    None,
+                    "legacy historical result".to_string()
+                )],
+                "the legacy row is kept as history"
+            );
         }
     }
 
@@ -5569,6 +5626,170 @@ pub(crate) mod complete_input_projection_tests {
             );
             f.assert_absent(&current);
         }
+    }
+
+    /// A node whose newest review wave planned head `commit-b` (tree
+    /// `tree-b`) for three selected lanes, with `typecheck` and `lint` passing
+    /// there from this job, and the keys of an earlier head on `tree-a`.
+    ///
+    /// The issue has resolved, so `/checks` answers from the recorded plan
+    /// without a checkout; the live projection answers a planned head through
+    /// the same verdict read.
+    async fn wake_head_fixture() -> (Fixture, OwnedHeadVerdictKeys, OwnedHeadVerdictKeys) {
+        let config = "checks:\n\
+            \x20 rust-fmt:\n    command: bun run fmt:check\n    when: write\n    policy: advisory\n\
+            \x20 typecheck:\n    command: bunx tsc --noEmit\n    when: review\n    policy: advisory\n\
+            \x20 lint:\n    command: bun run check:lint\n    when: review\n    policy: advisory\n";
+        let mut f = Fixture::new("rust-fmt").await;
+        f.checks = crate::config::project_settings::parse_project_settings(config)
+            .unwrap()
+            .0
+            .checks
+            .unwrap();
+        let keys = |tree: &str, commit: &str| OwnedHeadVerdictKeys {
+            tree_hash: tree.into(),
+            input_hashes: f
+                .checks
+                .keys()
+                .map(|name| (name.clone(), format!("{name}@{tree}")))
+                .collect(),
+            job_id: "job-a".into(),
+            commit_sha: commit.into(),
+            governing_revision: ConfigRevision::InTreeCommit(commit.into()),
+            expected_toolchain: f.tools.clone(),
+        };
+        let older = keys("tree-a", "commit-a");
+        let head = keys("tree-b", "commit-b");
+        f.db.execute_script(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('issue-a','project-a',1,'I','merged',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,snapshot,started_at,seq)
+               VALUES('exec-a','r','issue-a','project-a','completed','{}',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,execution_id,recipe_node_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
+               VALUES('job-a','project-a','issue-a','exec-a','builder','complete','builder','builder','review-branch','main',1,1);",
+        )
+        .await
+        .unwrap();
+        let plan = WavePlan {
+            capture: None,
+            governing_revision: None,
+            head: head.commit_sha.clone(),
+            base: "commit-base".into(),
+            tree_hash: head.tree_hash.clone(),
+            checks: f.checks.clone(),
+            applicable_names: f.checks.keys().cloned().collect(),
+            input_hashes: head.input_hashes.clone(),
+            expected_toolchain: head.expected_toolchain.clone(),
+            unsupported: BTreeMap::new(),
+        };
+        f.db.execute(
+            "INSERT INTO turn_end_check_attempts(id,job_id,state,sealed_commit,plan_json,created_at,updated_at)
+               VALUES('wave-1','job-a','completed',?1,?2,1,1)",
+            (head.commit_sha.clone(), serde_json::to_string(&plan).unwrap()),
+        )
+        .await
+        .unwrap();
+        for name in ["typecheck", "lint"] {
+            f.name = name.into();
+            f.observe(&head, true, &format!("{name}-head"));
+        }
+        (f, older, head)
+    }
+
+    /// Records `name`'s verdict at `keys`, then files the row under `job_id`
+    /// at `ran_at`.
+    async fn record_as(
+        f: &mut Fixture,
+        name: &str,
+        keys: &OwnedHeadVerdictKeys,
+        passed: bool,
+        job_id: &str,
+        ran_at: i64,
+    ) {
+        f.name = name.into();
+        f.observe(keys, passed, &format!("{name}-{}", keys.tree_hash));
+        f.db.execute(
+            "UPDATE check_result_cache SET job_id = ?1, ran_at = ?2
+              WHERE check_name = ?3 AND tree_hash = ?4",
+            (
+                job_id.to_string(),
+                ran_at,
+                name.to_string(),
+                keys.tree_hash.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The wake body, after asserting that its headline counts what `/checks`
+    /// shows for the same node: passing lanes, failing lanes, and every other
+    /// lane as without a verdict.
+    async fn wake_agreeing_with_checks(f: &Fixture) -> String {
+        let wake = check_wake_body(&f.orch, "job-a")
+            .await
+            .expect("a planned head has lanes to report");
+        let statuses = node_check_statuses(&f.orch, "job-a")
+            .await
+            .expect("a node with a recorded plan has lanes");
+        let count = |state| statuses.iter().filter(|s| s.state == state).count();
+        let (passed, failed) = (count(NodeCheckState::Passed), count(NodeCheckState::Failed));
+        let silent = statuses.len() - passed - failed;
+        let total = statuses.len();
+        let headline = match (failed, silent) {
+            (0, 0) => format!("all {passed} passing"),
+            (0, silent) => format!("none failing; {silent} of {total} without a verdict"),
+            (failed, 0) => format!("{failed} of {total} failing"),
+            (failed, silent) => {
+                format!("{failed} of {total} failing, {silent} without a verdict")
+            }
+        };
+        assert!(
+            wake.starts_with(&format!("Project checks on this node: {headline}")),
+            "the wake must say what /checks shows ({headline}):\n{wake}"
+        );
+        wake
+    }
+
+    /// Sink #923. This job's newest `rust-fmt` row is a pass on an earlier
+    /// tree; at the head, only a sibling job on the branch (a sub-agent's
+    /// write cadence) ran it, and it failed. The wake reports the head's red,
+    /// as `/checks` does, not the job's stale green.
+    #[tokio::test]
+    async fn a_wake_reports_a_sibling_jobs_red_at_the_head_over_this_jobs_newer_green_elsewhere() {
+        let (mut f, older, head) = wake_head_fixture().await;
+        record_as(&mut f, "rust-fmt", &head, false, "job-sibling", 50).await;
+        record_as(&mut f, "rust-fmt", &older, true, "job-a", 300).await;
+
+        let wake = wake_agreeing_with_checks(&f).await;
+
+        assert!(
+            wake.starts_with("Project checks on this node: 1 of 3 failing."),
+            "{wake}"
+        );
+        assert!(wake.contains("\u{2717} rust-fmt"), "{wake}");
+    }
+
+    /// A selected lane whose only row is on another tree has no verdict at
+    /// the head. The wake says so rather than borrowing that tree's green.
+    #[tokio::test]
+    async fn a_lane_with_no_row_at_the_head_is_without_a_verdict_not_its_other_trees_green() {
+        let (mut f, older, _head) = wake_head_fixture().await;
+        record_as(&mut f, "rust-fmt", &older, true, "job-a", 300).await;
+
+        let wake = wake_agreeing_with_checks(&f).await;
+
+        assert!(
+            wake.starts_with(
+                "Project checks on this node: none failing; 1 of 3 without a verdict."
+            ),
+            "{wake}"
+        );
+        assert!(
+            wake.contains("\u{2298} rust-fmt \u{2014} no verdict recorded at this head"),
+            "{wake}"
+        );
+        assert!(wake.contains("\u{2713} passing: lint, typecheck"), "{wake}");
     }
 }
 

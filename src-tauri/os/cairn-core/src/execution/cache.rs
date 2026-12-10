@@ -1848,77 +1848,6 @@ pub(crate) fn list_latest_passing_check_results_for_job(
     })
 }
 
-/// The most recent cached result per check name for one job — one indexed query,
-/// no worktree and no VCS. Cheap enough to render inside resume assembly, which
-/// is why the attention wake body reads verdicts through here rather than through
-/// the full `/checks` status projection.
-pub(crate) async fn latest_check_results_for_job(
-    db: &LocalDb,
-    job_id: &str,
-) -> Result<Vec<crate::execution::checks_status::LaneRow>, String> {
-    let job_id = job_id.to_string();
-    let rows = db
-        .read(|conn| {
-            let job_id = job_id.clone();
-            Box::pin(async move {
-                // `l` is each check's newest row; every row of this job at
-                // that row's inputs is a candidate for the lane, so a newer
-                // attempt that produced no verdict cannot hide the verdict
-                // recorded for the same inputs.
-                let mut rows = conn
-                    .query(
-                        "
-                    SELECT c.project_id, c.tree_hash, c.input_hash, c.check_name, c.exit_code,
-                           c.passed, c.output_tail, c.duration_ms, c.ran_at,
-                           c.target_results_json, c.job_id, c.cached, c.failure_kind, c.executor_id,
-                           c.executor_device_id, c.executor_connection_generation,
-                           c.executor_slot_id, c.executor_lease_epoch,
-                           c.executor_started_at_unix_ms, c.executor_finished_at_unix_ms,
-                           c.toolchain_fingerprint, c.infra_failure_streak,
-                           json_object('source',c.config_source,'commit',c.defined_by_commit_sha,'project',c.config_project_id,'store',c.config_store_sha), c.source_observation_id, c.source_observation_evicted
-                    FROM check_result_cache l
-                    JOIN check_result_cache c
-                      ON c.job_id = l.job_id
-                     AND c.check_name = l.check_name
-                     AND c.input_hash = l.input_hash
-                    WHERE l.job_id = ?1
-                      AND NOT EXISTS (
-                          SELECT 1 FROM check_result_cache newer
-                          WHERE newer.job_id = l.job_id
-                            AND newer.check_name = l.check_name
-                            AND (newer.ran_at > l.ran_at
-                                 OR (newer.ran_at = l.ran_at
-                                     AND newer.tree_hash > l.tree_hash)
-                                 OR (newer.ran_at = l.ran_at
-                                     AND newer.tree_hash = l.tree_hash
-                                     AND newer.input_hash > l.input_hash))
-                      )
-                    ORDER BY c.check_name ASC, c.ran_at DESC, c.tree_hash DESC, c.rowid DESC
-                    ",
-                        params![job_id.as_str()],
-                    )
-                    .await?;
-                let mut out = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    out.push(row_to_check_result(&row)?);
-                }
-                Ok::<_, crate::storage::DbError>(out)
-            })
-        })
-        .await
-        .map_err(|e| format!("Failed to list job check result cache rows: {e}"))?;
-    let mut lanes = Vec::new();
-    let mut rows = rows.into_iter().peekable();
-    while let Some(first) = rows.next() {
-        let mut lane = vec![first];
-        while let Some(next) = rows.next_if(|next| next.check_name == lane[0].check_name) {
-            lane.push(next);
-        }
-        lanes.extend(crate::execution::checks_status::select_lane_row(lane));
-    }
-    Ok(lanes)
-}
-
 /// Return rows attributable to one executor connection generation. This is the
 /// bulk invalidation and inspection seam; cache identity itself remains independent
 /// of executor provenance.
@@ -8566,9 +8495,17 @@ pub(crate) mod tests {
         assert_eq!(observation_count, 2, "both immutable observations remain");
         assert_eq!(alias_source, "obs-2");
         assert_eq!(hot_source, "obs-2");
-        let refreshed = latest_check_results_for_job(&db, "job-1").await.unwrap();
-        assert!(!refreshed[0].row.source_observation_evicted);
-        assert!(!refreshed[0].row.passed);
+        let (evicted, passed) = db
+            .query_one(
+                "SELECT source_observation_evicted, passed FROM check_result_cache
+                  WHERE project_id='project-a' AND check_name='rust' AND input_hash='input-rust'",
+                (),
+                |row| Ok((row.i64(0)?, row.i64(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(evicted, 0, "the retry's observation is live");
+        assert_eq!(passed, 0);
     }
     #[tokio::test]
     async fn a_red_evaluations_result_stays_readable_after_a_later_green_on_its_key() {
@@ -9172,40 +9109,41 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(observed, vec![("frontend", "tree-2"), ("rust", "tree-3")]);
     }
-    // The wake body intentionally reads last-recorded history, not current
-    // lanes. Current-input admission is tested in checks_status instead.
-    #[tokio::test]
-    async fn historical_job_listing_picks_latest_per_check_and_isolates_jobs() {
-        let db = cache_db().await;
-        db.execute_script(
-            "
-            INSERT INTO check_result_cache
-               (project_id, tree_hash, input_hash, check_name, exit_code, passed,
-                output_tail, duration_ms, ran_at, job_id, cached)
-             VALUES
-               ('project-a', 'tree-old', 'input-old', 'rust', 0, 1, 'old', 10, 100, 'job-1', 0),
-               ('project-a', 'tree-new', 'input-new', 'rust', 0, 1, 'new', 10, 200, 'job-1', 1),
-               ('project-a', 'tree-new', 'frontend-input', 'frontend', 0, 1, 'fe', 10, 150, 'job-1', 0),
-               ('project-a', 'tree-other', 'other-input', 'rust', 0, 1, 'other', 10, 999, 'job-2', 0);
-            ",
-        )
-        .await
-        .unwrap();
-
-        let rows = latest_check_results_for_job(&db, "job-1").await.unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].row.check_name, "frontend");
-        assert_eq!(rows[1].row.check_name, "rust");
-        assert_eq!(rows[1].row.tree_hash, "tree-new");
-        assert_eq!(rows[1].row.cached, Some(true));
-    }
     /// cairn://posts/453: a pass recorded on one machine, then a re-run on
     /// another that could not even fetch the commit. Both rows survive (their
     /// environments differ), and the newer one ended without a verdict, so the
     /// lane still reads as the pass, with the failed attempt noted beside it.
     /// The order they were recorded in does not change the answer.
     #[tokio::test]
-    async fn historical_job_listing_keeps_the_verdict_over_a_newer_attempt_that_produced_none() {
+    async fn a_lane_keeps_the_verdict_over_a_newer_attempt_that_produced_none() {
+        // The head's lanes for `frontend` at `input` on `tree`, as `/checks`
+        // and the checks wake read them.
+        async fn frontend_lanes(db: &LocalDb) -> Vec<crate::execution::checks_status::LaneRow> {
+            db.read(|conn| {
+                Box::pin(async move {
+                    let input_hashes = std::collections::HashMap::from([(
+                        "frontend".to_string(),
+                        "input".to_string(),
+                    )]);
+                    let governing = ConfigRevision::InTreeCommit("commit".into());
+                    list_check_results_for_inputs_conn(
+                        conn,
+                        "project-a",
+                        HeadVerdictKeys {
+                            tree_hash: "tree",
+                            input_hashes: &input_hashes,
+                            job_id: "job-1",
+                            commit_sha: "commit",
+                            governing_revision: &governing,
+                            expected_toolchain: "",
+                        },
+                    )
+                    .await
+                })
+            })
+            .await
+            .unwrap()
+        }
         use cairn_db::storage::retention::{run_rules, Eviction, EvictorBudget, EvictorState};
         for (pass_at, infra_at) in [(100, 200), (200, 100)] {
             let db = cache_db().await;
@@ -9238,7 +9176,7 @@ pub(crate) mod tests {
             )
             .await;
             assert!(report.rules[0].error.is_none(), "{report}");
-            let lanes = latest_check_results_for_job(&db, "job-1").await.unwrap();
+            let lanes = frontend_lanes(&db).await;
             assert_eq!(lanes.len(), 1);
             assert!(lanes[0].row.passed, "the pass answers the lane");
             assert_eq!(lanes[0].row.failure_kind, None);
@@ -9262,10 +9200,7 @@ pub(crate) mod tests {
             )
             .await;
             assert!(report.rules[0].error.is_none(), "{report}");
-            assert!(latest_check_results_for_job(&db, "job-1")
-                .await
-                .unwrap()
-                .is_empty());
+            assert!(frontend_lanes(&db).await.is_empty());
         }
     }
     #[tokio::test]
