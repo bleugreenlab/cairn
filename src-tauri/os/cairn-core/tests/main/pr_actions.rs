@@ -616,8 +616,15 @@ async fn reconcile_after_merge_for_action_run_owner_stores_files_under_parent_jo
         .respond_to("/check-runs", check_runs_response())
         .respond_to("/pulls/5", pr_response("closed", true));
     let mut git = MockGitClient::new();
-    git.expect_current_branch()
-        .returning(|_| Ok("feature".to_string()));
+    git.expect_run()
+        .withf(|_, args| *args == ["symbolic-ref", "--quiet", "HEAD"])
+        .returning(|_, _| {
+            Ok(cairn_core::internal::services::GitOutput {
+                success: true,
+                stdout: "refs/heads/feature".to_string(),
+                stderr: String::new(),
+            })
+        });
     git.expect_branch_exists()
         .withf(|_, branch| branch == "feature")
         .returning(|_, _| Ok(true));
