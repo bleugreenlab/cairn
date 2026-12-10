@@ -37,14 +37,18 @@ fn plist_carries_program_arguments_env_and_logs() {
     assert_eq!(out.matches("<integer>8192</integer>").count(), 2);
 }
 
-/// An always-on daemon is restarted whatever its exit status, and inherits
-/// launchd's own throttle default rather than naming one.
+/// An always-on daemon is restarted whatever its exit status, on both
+/// managers, and inherits launchd's own throttle default rather than naming
+/// one.
 #[test]
 fn always_on_supervision_keeps_alive_unconditionally() {
     let out = plist_contents(&spec());
     assert!(out.contains("<key>KeepAlive</key>\n\t<true/>"));
     assert!(!out.contains("ThrottleInterval"));
-    assert!(systemd_unit_contents(&spec()).contains("RestartSec=5"));
+    let unit = systemd_unit_contents(&spec());
+    assert!(unit.contains("\nRestart=always\n"));
+    assert!(!unit.contains("Restart=on-failure"));
+    assert!(unit.contains("RestartSec=5"));
 }
 
 /// Both service managers express one cadence from one number. This is the guard
