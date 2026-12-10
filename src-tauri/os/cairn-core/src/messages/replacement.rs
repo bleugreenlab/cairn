@@ -1420,8 +1420,8 @@ mod boundary_tests {
     }
 
     fn selections(evidence: &BoundaryEvidence) -> [RewindSelection; 2] {
-        let claude_pin = ProviderPin::new("2.1.340", 1);
-        let codex_pin = ProviderPin::new("0.174.0", 1);
+        let claude_pin = ProviderPin::built(RewindProvider::Claude).expect("Claude has a pin");
+        let codex_pin = ProviderPin::built(RewindProvider::Codex).expect("Codex has a pin");
         let select = |checkpoint: ProviderCheckpoint, provider, pin| {
             select_rewind(
                 Some(&BoundCheckpoint {

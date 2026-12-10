@@ -460,7 +460,7 @@ mod tests {
 
     fn replacement_rewind(thread: &str) -> NativeRewind {
         use crate::interface::rewind::*;
-        let pin = ProviderPin::new("0.174.0", 1);
+        let pin = ProviderPin::built(RewindProvider::Codex).expect("Codex has a pin");
         let checkpoint = BoundCheckpoint {
             delivery_id: "delivery".into(),
             checkpoint: ProviderCheckpoint::Codex {
