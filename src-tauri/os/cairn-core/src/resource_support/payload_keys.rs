@@ -451,7 +451,9 @@ fn normalize_into(
     if item.mode == ChangeMode::Append
         && matches!(
             kind,
-            ResourceKind::NodeQuestions | ResourceKind::TaskQuestions
+            ResourceKind::NodeQuestions
+                | ResourceKind::ThreadQuestions
+                | ResourceKind::TaskQuestions
         )
     {
         normalize_question_shape(payload, &location, adjustments)?;

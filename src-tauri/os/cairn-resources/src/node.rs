@@ -2037,7 +2037,7 @@ pub(crate) async fn question_view(
                 question.project,
                 question.number,
                 question.exec_seq,
-                question.node_id,
+                &question.node_id,
                 question.task_name,
             )
             .await?

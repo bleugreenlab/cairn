@@ -276,19 +276,15 @@ pub(crate) const NODE_CALLS_CONTRACT: ResourceContract = ResourceContract {
     }],
 };
 
-pub(crate) const NODE_QUESTIONS_CONTRACT: ResourceContract =
-    ResourceContract {
-        kind: ResourceKind::NodeQuestions,
-        uri_template: "cairn://p/{project}/{number}/{exec}/{node}/questions",
-        name: "Node questions",
-        description: "Questions asked by a node or thread, newest first, with state (open, lapsed, answered, handled, moot, withdrawn), age, and the condition that closes each (read; ask via change append)",
-        read_projections: &[ProjectionSpec {
-            key: "state",
-            values: "open | lapsed | answered | handled | moot | withdrawn: only questions in that state",
-        }],
-        related: NO_RELATED,
-        cross_actions: NO_CROSS_ACTIONS,
-        mutations: &[MutationSpec {
+/// A questions collection's read keys, the same at a node and a thread.
+const QUESTIONS_PROJECTIONS: &[ProjectionSpec] = &[ProjectionSpec {
+    key: "state",
+    values: "open | lapsed | answered | handled | moot | withdrawn: only questions in that state",
+}];
+
+/// Asking: one act, whose example is home-relative, so a node's and a
+/// thread's questions collections offer it identically.
+const ASK_QUESTION: MutationSpec = MutationSpec {
             mode: ChangeMode::Append,
             required: &[QUESTIONS],
             optional: &[
@@ -325,7 +321,33 @@ pub(crate) const NODE_QUESTIONS_CONTRACT: ResourceContract =
             ],
             label: "ask question",
             example: "write({changes:[{target:\"cairn:~/questions\",mode:\"append\",payload:{questions:[{question:\"...\",options:[{label:\"...\",description:\"...\"}],multiSelect:false}]}}]})",
-        }],
+        };
+
+/// What answering one question accepts, at a node and a thread alike; only
+/// the example's address differs.
+const ANSWER_QUESTION_KEYS: &[KeySpec] = &[
+    ANSWER,
+    ANSWERS,
+    QUESTION_HANDLED,
+    QUESTION_MOOT,
+    QUESTION_NOTE,
+    QUESTION_WITHDRAW,
+];
+const ANSWER_QUESTION_COMPAT_KEYS: &[KeySpec] = &[ANSWER, ANSWERS, QUESTION_NOTE];
+const ANSWER_QUESTION_LABEL: &str = "answer question";
+const ANSWER_QUESTION_COMPAT_LABEL: &str = "answer question (compat)";
+const QUESTION_DESCRIPTION: &str = "A single question: its state, context, moot_when, and how it was resolved. The asker may withdraw its own; anyone answering may give an answer, handled:true or moot:true";
+
+pub(crate) const NODE_QUESTIONS_CONTRACT: ResourceContract =
+    ResourceContract {
+        kind: ResourceKind::NodeQuestions,
+        uri_template: "cairn://p/{project}/{number}/{exec}/{node}/questions",
+        name: "Node questions",
+        description: "Questions asked by a node, newest first, with state (open, lapsed, answered, handled, moot, withdrawn), age, and the condition that closes each (read; ask via change append)",
+        read_projections: QUESTIONS_PROJECTIONS,
+        related: NO_RELATED,
+        cross_actions: NO_CROSS_ACTIONS,
+        mutations: &[ASK_QUESTION],
     };
 
 pub(crate) const NODE_QUESTION_CONTRACT: ResourceContract =
@@ -333,7 +355,7 @@ pub(crate) const NODE_QUESTION_CONTRACT: ResourceContract =
         kind: ResourceKind::NodeQuestion,
         uri_template: "cairn://p/{project}/{number}/{exec}/{node}/questions/{segment}",
         name: "Node question",
-        description: "A single question: its state, context, moot_when, and how it was resolved. The asker may withdraw its own; anyone answering may give an answer, handled:true or moot:true",
+        description: QUESTION_DESCRIPTION,
         read_projections: NO_PROJECTIONS,
         related: NO_RELATED,
         cross_actions: NO_CROSS_ACTIONS,
@@ -341,23 +363,57 @@ pub(crate) const NODE_QUESTION_CONTRACT: ResourceContract =
             MutationSpec {
                 mode: ChangeMode::Patch,
                 required: &[],
-                optional: &[
-                    ANSWER,
-                    ANSWERS,
-                    QUESTION_HANDLED,
-                    QUESTION_MOOT,
-                    QUESTION_NOTE,
-                    QUESTION_WITHDRAW,
-                ],
-                label: "answer question",
+                optional: ANSWER_QUESTION_KEYS,
+                label: ANSWER_QUESTION_LABEL,
                 example: "write({changes:[{target:\"cairn://p/PROJ/1/1/planner/questions/q-1\",mode:\"patch\",payload:{answers:[{index:0,selection:\"Option A\"},{index:1,text:\"free-form answer\"}]}}]})", // single-question shorthand: payload:{answer:\"Option 1\"}
             },
             MutationSpec {
                 mode: ChangeMode::Append,
                 required: &[],
-                optional: &[ANSWER, ANSWERS, QUESTION_NOTE],
-                label: "answer question (compat)",
+                optional: ANSWER_QUESTION_COMPAT_KEYS,
+                label: ANSWER_QUESTION_COMPAT_LABEL,
                 example: "write({changes:[{target:\"cairn://p/PROJ/1/1/planner/questions/q-1\",mode:\"append\",payload:{answer:\"Option 1\"}}]})",
+            },
+        ],
+    };
+
+/// A thread session's questions. `{name}` is the thread's path: `topic`, or
+/// `parent/child` for a child thread.
+pub(crate) const THREAD_QUESTIONS_CONTRACT: ResourceContract =
+    ResourceContract {
+        kind: ResourceKind::ThreadQuestions,
+        uri_template: "cairn://p/{project}/{name}/questions",
+        name: "Thread questions",
+        description: "Questions asked by this thread's session, newest first, with state (open, lapsed, answered, handled, moot, withdrawn), age, and the condition that closes each (read; ask via change append). {name} is the thread's path: a child thread's is parent/child. A top-level thread's questions are asked of the operator; a child thread's are asked of its parent thread (tenet 1510), which answers them or forwards one to the operator with `source`",
+        read_projections: QUESTIONS_PROJECTIONS,
+        related: NO_RELATED,
+        cross_actions: NO_CROSS_ACTIONS,
+        mutations: &[ASK_QUESTION],
+    };
+
+pub(crate) const THREAD_QUESTION_CONTRACT: ResourceContract =
+    ResourceContract {
+        kind: ResourceKind::ThreadQuestion,
+        uri_template: "cairn://p/{project}/{name}/questions/{segment}",
+        name: "Thread question",
+        description: QUESTION_DESCRIPTION,
+        read_projections: NO_PROJECTIONS,
+        related: NO_RELATED,
+        cross_actions: NO_CROSS_ACTIONS,
+        mutations: &[
+            MutationSpec {
+                mode: ChangeMode::Patch,
+                required: &[],
+                optional: ANSWER_QUESTION_KEYS,
+                label: ANSWER_QUESTION_LABEL,
+                example: "write({changes:[{target:\"cairn://p/PROJ/topic/latency/questions/q-1\",mode:\"patch\",payload:{answers:[{index:0,selection:\"Option A\"},{index:1,text:\"free-form answer\"}]}}]})", // single-question shorthand: payload:{answer:\"Option 1\"}
+            },
+            MutationSpec {
+                mode: ChangeMode::Append,
+                required: &[],
+                optional: ANSWER_QUESTION_COMPAT_KEYS,
+                label: ANSWER_QUESTION_COMPAT_LABEL,
+                example: "write({changes:[{target:\"cairn://p/PROJ/topic/latency/questions/q-1\",mode:\"append\",payload:{answer:\"Option 1\"}}]})",
             },
         ],
     };

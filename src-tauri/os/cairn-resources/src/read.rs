@@ -1521,7 +1521,7 @@ pub async fn produce_cairn_resource(
                 question.project,
                 question.number,
                 question.exec_seq,
-                question.node_id,
+                &question.node_id,
                 question.task_name,
                 question.segment,
                 request.run_id.as_deref(),
@@ -3783,6 +3783,17 @@ async fn render_resource_body(
             exec_seq,
             node_id,
         } => off_frame(|| async move {read_questions(db, &project, number, exec_seq, &node_id, None, &params).await}).await?,
+        // Stored as the thread session job's, at its reserved coordinate.
+        CairnResource::ThreadQuestions { project, home } => off_frame(|| async move {
+            read_questions(db, &project, 0, 0, &home.session_coordinate(), None, &params).await
+        }).await?,
+        CairnResource::ThreadQuestion { project, home, segment } => off_frame(|| async move {
+            if let Some(error) = reject_query_params("thread question", &params) {
+                Err(error)
+            } else {
+                read_question(db, &project, 0, 0, &home.session_coordinate(), None, &segment).await
+            }
+        }).await?,
         CairnResource::TaskQuestions {
             project,
             number,

@@ -267,19 +267,38 @@ pub fn action_summary_from_spec(spec: &ActionSpec) -> String {
 pub fn bind_uri_template(current: &CairnResource, target_template: &str) -> Option<String> {
     let current_contract = contract_for(current.kind())?;
     let current_uri = current.to_uri();
-    let template_segments = current_contract
+    let template_segments: Vec<&str> = current_contract
         .uri_template
         .strip_prefix("cairn://")?
-        .split('/');
-    let concrete_segments = current_uri.strip_prefix("cairn://")?.split('/');
+        .split('/')
+        .collect();
+    let concrete_segments: Vec<&str> = current_uri.strip_prefix("cairn://")?.split('/').collect();
+    // A thread's `{name}` is its path, one segment for a top-level thread and
+    // two (`parent/child`) for a child; every segment after it binds from its
+    // own position counted past the span.
+    let name_at = template_segments
+        .iter()
+        .position(|segment| *segment == "{name}");
+    let span = concrete_segments
+        .len()
+        .checked_sub(template_segments.len())
+        .filter(|_| name_at.is_some())
+        .unwrap_or(0)
+        + 1;
     let mut bindings = std::collections::HashMap::new();
-    for (template, concrete) in template_segments.zip(concrete_segments) {
-        if let Some(name) = template
+    for (index, template) in template_segments.iter().enumerate() {
+        let Some(name) = template
             .strip_prefix('{')
             .and_then(|part| part.strip_suffix('}'))
-        {
-            bindings.insert(name, concrete);
-        }
+        else {
+            continue;
+        };
+        let value = match name_at {
+            Some(at) if index == at => concrete_segments.get(at..at + span)?.join("/"),
+            Some(at) if index > at => (*concrete_segments.get(index + span - 1)?).to_string(),
+            _ => (*concrete_segments.get(index)?).to_string(),
+        };
+        bindings.insert(name, value);
     }
     let mut bound = target_template.to_string();
     let mut rest = target_template;
@@ -287,7 +306,7 @@ pub fn bind_uri_template(current: &CairnResource, target_template: &str) -> Opti
         let after_open = &rest[open + 1..];
         let close = after_open.find('}')?;
         let name = &after_open[..close];
-        bound = bound.replace(&format!("{{{name}}}"), bindings.get(name)?);
+        bound = bound.replace(&format!("{{{name}}}"), bindings.get(name)?.as_str());
         rest = &after_open[close + 1..];
     }
     Some(bound)
@@ -332,3 +351,6 @@ pub fn pointer_affordance_block(block: &str) -> Option<String> {
     }
     Some(format!("\u{2014} ref: cairn://help?kind={}", kind.slug()))
 }
+
+#[cfg(test)]
+mod tests;

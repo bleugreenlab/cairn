@@ -94,7 +94,7 @@ async fn forward_source_prompt(orch: &Orchestrator, uri: &str) -> Result<String,
         question.project,
         question.number,
         question.exec_seq,
-        question.node_id,
+        &question.node_id,
         question.task_name,
         question.segment,
     )

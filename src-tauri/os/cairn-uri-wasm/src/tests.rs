@@ -133,6 +133,11 @@ const CHILD_GRAMMAR_CHANGED: &[&str] = &[
     "cairn://p/cairn/design-review/child-x",
     "cairn://p/cairn/design-review/child-x/chat",
     "cairn://p/cairn/design-review/child-x/task/probe",
+    // A session's questions became the thread's own kind, so they parse as
+    // `thread-questions`/`thread-question`; label, surface and canonical
+    // form are unchanged.
+    "cairn://p/cairn/design-review/questions",
+    "cairn://p/cairn/design-review/questions/q-1",
     "cairn://p/cairn/design-review/unknown/deeper/path",
     "cairn://p/cairn/design-review/plan/extra",
 ];
@@ -234,6 +239,8 @@ fn homes_in(resource: &CairnResource) -> Vec<cairn_uri::ThreadHome> {
         | CairnResource::ThreadService { home, .. }
         | CairnResource::ThreadServiceStatus { home, .. }
         | CairnResource::ThreadServiceLog { home, .. }
+        | CairnResource::ThreadQuestions { home, .. }
+        | CairnResource::ThreadQuestion { home, .. }
         | CairnResource::ProjectAttachments {
             scope: AttachmentScopeRef::Thread(home),
             ..

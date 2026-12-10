@@ -217,7 +217,9 @@ pub(super) async fn dispatch(
             }
         }
         (
-            CairnResource::NodeQuestion { .. } | CairnResource::TaskQuestion { .. },
+            CairnResource::NodeQuestion { .. }
+            | CairnResource::ThreadQuestion { .. }
+            | CairnResource::TaskQuestion { .. },
             ChangeMode::Patch | ChangeMode::Append,
         ) => {
             let Some(cairn_uri::QuestionAddress {
@@ -231,6 +233,7 @@ pub(super) async fn dispatch(
             else {
                 return Ok(None);
             };
+            let node_id = node_id.as_ref();
             let payload = item
                 .payload
                 .as_ref()
@@ -440,7 +443,9 @@ pub(super) async fn dispatch(
             }
         }
         (
-            CairnResource::NodeQuestions { .. } | CairnResource::TaskQuestions { .. },
+            CairnResource::NodeQuestions { .. }
+            | CairnResource::ThreadQuestions { .. }
+            | CairnResource::TaskQuestions { .. },
             ChangeMode::Append,
         ) => {
             let payload = item

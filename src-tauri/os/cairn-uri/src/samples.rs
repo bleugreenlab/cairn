@@ -222,6 +222,8 @@ resource_samples! {
     ThreadService { project: project(), home: thread(), service: "tutor".to_string() } => ThreadResolver,
     ThreadServiceStatus { project: project(), home: thread(), service: "tutor".to_string() } => ThreadResolver,
     ThreadServiceLog { project: project(), home: thread(), service: "tutor".to_string() } => ThreadResolver,
+    ThreadQuestions { project: project(), home: thread() } => ThreadResolver,
+    ThreadQuestion { project: project(), home: thread(), segment: "q-1".to_string() } => ThreadResolver,
 
     // ---- Node jobs ----
     Node { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,

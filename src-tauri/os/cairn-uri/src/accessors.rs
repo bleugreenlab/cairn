@@ -194,6 +194,8 @@ impl CairnResource {
             | Self::ThreadService { project, .. }
             | Self::ThreadServiceStatus { project, .. }
             | Self::ThreadServiceLog { project, .. }
+            | Self::ThreadQuestions { project, .. }
+            | Self::ThreadQuestion { project, .. }
             | Self::Node { project, .. }
             | Self::NodeChat { project, .. }
             | Self::NodeChatRaw { project, .. }
@@ -474,6 +476,8 @@ impl CairnResource {
             | Self::ThreadService { .. }
             | Self::ThreadServiceStatus { .. }
             | Self::ThreadServiceLog { .. }
+            | Self::ThreadQuestions { .. }
+            | Self::ThreadQuestion { .. }
             | Self::Project { .. }
             | Self::ProjectIssues { .. }
             | Self::Posts
@@ -708,7 +712,21 @@ impl CairnResource {
                 project,
                 number: *number,
                 exec_seq: *exec_seq,
-                node_id,
+                node_id: node_id.as_str().into(),
+                task_name: None,
+                segment,
+            }),
+            // A thread's session is stored at the reserved coordinate
+            // `crate::NodeAddress` reads back as the thread.
+            Self::ThreadQuestion {
+                project,
+                home,
+                segment,
+            } => Some(QuestionAddress {
+                project,
+                number: 0,
+                exec_seq: 0,
+                node_id: home.session_coordinate().into(),
                 task_name: None,
                 segment,
             }),
@@ -723,7 +741,7 @@ impl CairnResource {
                 project,
                 number: *number,
                 exec_seq: *exec_seq,
-                node_id,
+                node_id: node_id.as_str().into(),
                 task_name: Some(task_name),
                 segment,
             }),

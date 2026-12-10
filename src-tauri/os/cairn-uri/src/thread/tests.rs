@@ -251,9 +251,12 @@ fn a_thread_addresses_every_resource_a_node_does() {
             }
             // A thread owns metrics and an issue node does not, so the same
             // segment names the thread's own collection, not the node's
-            // explanation of its absence.
-            let expected = match segment {
-                "metrics" => crate::ResourceKind::ThreadMetrics,
+            // explanation of its absence. A session's questions are the
+            // thread's own kind, so they advertise the thread's address
+            // (`a_threads_questions_are_the_threads_own_kind`).
+            let expected = match (segment, level) {
+                ("metrics", _) => crate::ResourceKind::ThreadMetrics,
+                ("questions", "node") => crate::ResourceKind::ThreadQuestions,
                 _ => node.kind(),
             };
             assert_eq!(
@@ -281,7 +284,6 @@ fn multi_segment_thread_paths_address_what_a_node_does() {
         ("chat/2/7", "chat/2/7"),
         ("symbols/build_widget", "symbols/build_widget"),
         ("eras/7", "eras/7"),
-        ("questions/q-1", "questions/q-1"),
         ("permissions/perm-1", "permissions/perm-1"),
         ("batches/req-1", "batches/req-1"),
         ("checks/requests", "checks/requests"),
@@ -335,7 +337,7 @@ fn the_one_normalizer_answers_what_each_side_used_to_know_alone() {
         // Write knew these; read read them as artifact names.
         ("tasks", ResourceKind::NodeTasks),
         ("todos", ResourceKind::JobTodos),
-        ("questions", ResourceKind::NodeQuestions),
+        ("questions", ResourceKind::ThreadQuestions),
         ("task/probe", ResourceKind::Task),
         ("task/probe/return", ResourceKind::TaskArtifact),
         // Read knew these; write had no arm at all.
@@ -362,6 +364,56 @@ fn the_one_normalizer_answers_what_each_side_used_to_know_alone() {
             "{path}"
         );
     }
+}
+
+/// A thread session's questions are the thread's own kind at both levels, so
+/// their contract advertises the thread's address; they still project to the
+/// session coordinate every question store and answer path reads.
+#[test]
+fn a_threads_questions_are_the_threads_own_kind() {
+    for (home, coordinate) in [
+        ("design-review", "design-review"),
+        ("design-review/latency", "design-review:latency"),
+    ] {
+        let collection_uri = format!("cairn://p/cairn/{home}/questions");
+        let collection = delegate_thread_descendant(parse_uri(&collection_uri).unwrap()).unwrap();
+        assert_eq!(
+            collection.kind(),
+            ResourceKind::ThreadQuestions,
+            "{collection_uri}"
+        );
+        assert_eq!(collection.to_uri(), collection_uri);
+        assert_eq!(collection.as_question(), None);
+
+        let question_uri = format!("{collection_uri}/q-1");
+        let question = delegate_thread_descendant(parse_uri(&question_uri).unwrap()).unwrap();
+        assert_eq!(
+            question.kind(),
+            ResourceKind::ThreadQuestion,
+            "{question_uri}"
+        );
+        assert_eq!(question.to_uri(), question_uri);
+        let address = question
+            .as_question()
+            .expect("a thread question is a question");
+        assert_eq!(
+            (address.number, address.exec_seq, address.node_id.as_ref()),
+            (0, 0, coordinate)
+        );
+        assert_eq!(address.segment, "q-1");
+        assert_eq!(address.task_name, None);
+        // Minted where the question is stored, it reads back as the same
+        // thread address.
+        assert_eq!(
+            crate::build_node_question_uri("cairn", 0, 0, coordinate, "q-1"),
+            question_uri
+        );
+    }
+    // A thread task's questions stay the task's.
+    assert_eq!(
+        delegate("task/probe/questions").unwrap().kind(),
+        ResourceKind::TaskQuestions
+    );
 }
 
 /// A second, unreserved segment under a thread is a child thread (tenet

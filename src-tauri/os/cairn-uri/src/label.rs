@@ -733,6 +733,14 @@ impl CairnResource {
                 node_id,
                 ..
             } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "question"),
+            // A thread's questions label as its session's, which is how they
+            // read when the node family answered for them.
+            Self::ThreadQuestions { project, home } => {
+                self.node_leaf(ctx, project, 0, 0, &home.session_coordinate(), "questions")
+            }
+            Self::ThreadQuestion { project, home, .. } => {
+                self.node_leaf(ctx, project, 0, 0, &home.session_coordinate(), "question")
+            }
             Self::NodePermissions {
                 project,
                 number,

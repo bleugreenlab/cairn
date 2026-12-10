@@ -44,9 +44,9 @@ pub fn blocking_append_kind(item: &ChangeItem) -> Option<BlockingKind> {
         CairnResource::NodeCalls { .. } => Some(BlockingKind::Calls),
         // A sub-agent task's `cairn:~/questions` resolves beneath its parent
         // node; the ask itself is raised as the calling run either way.
-        CairnResource::NodeQuestions { .. } | CairnResource::TaskQuestions { .. } => {
-            Some(BlockingKind::Questions)
-        }
+        CairnResource::NodeQuestions { .. }
+        | CairnResource::ThreadQuestions { .. }
+        | CairnResource::TaskQuestions { .. } => Some(BlockingKind::Questions),
         _ => None,
     }
 }

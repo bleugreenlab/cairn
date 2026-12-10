@@ -873,7 +873,7 @@ fn a_task_question_nests_under_its_parent_node() {
             project: "cairn",
             number: 42,
             exec_seq: 2,
-            node_id: "builder",
+            node_id: "builder".into(),
             task_name: Some("probe"),
             segment: "q-1",
         })

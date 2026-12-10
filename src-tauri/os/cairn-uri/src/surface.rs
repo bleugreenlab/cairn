@@ -420,7 +420,11 @@ impl CairnResource {
             | Self::ThreadMetrics { .. }
             | Self::ThreadService { .. }
             | Self::ThreadServiceStatus { .. }
-            | Self::ThreadServiceLog { .. } => self.read(),
+            | Self::ThreadServiceLog { .. }
+            // As a node's: rendered inside the chat that raised them, with no
+            // view of their own.
+            | Self::ThreadQuestions { .. }
+            | Self::ThreadQuestion { .. } => self.read(),
 
             // ---- Node and task jobs ----
             // A job's chat, at any depth, opens the chat.

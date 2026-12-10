@@ -1251,6 +1251,10 @@ pub fn build_thread_metrics_uri(project: &str, home: &ThreadHome) -> String {
     format!("{}/metrics", build_thread_uri(project, home))
 }
 
+fn build_thread_questions_uri(project: &str, home: &ThreadHome) -> String {
+    format!("{}/questions", build_thread_uri(project, home))
+}
+
 /// One thread-owned service, and the home its runs act under.
 pub fn build_thread_service_uri(project: &str, home: &ThreadHome, service: &str) -> String {
     format!("{}/{service}", build_thread_services_uri(project, home))
@@ -1492,6 +1496,12 @@ impl CairnResource {
             ),
             Self::ThreadServices { project, home } => build_thread_services_uri(project, home),
             Self::ThreadMetrics { project, home } => build_thread_metrics_uri(project, home),
+            Self::ThreadQuestions { project, home } => build_thread_questions_uri(project, home),
+            Self::ThreadQuestion {
+                project,
+                home,
+                segment,
+            } => format!("{}/{segment}", build_thread_questions_uri(project, home)),
             Self::ThreadService {
                 project,
                 home,

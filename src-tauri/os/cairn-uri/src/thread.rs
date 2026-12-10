@@ -390,8 +390,17 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         ["batches"] => at_thread!(NodeBatches),
         ["batches", request_id] => at_thread!(NodeBatch, request_id: (*request_id).to_string()),
         ["wakes"] => at_thread!(NodeWakes),
-        ["questions"] => at_thread!(NodeQuestions),
-        ["questions", segment] => at_thread!(NodeQuestion, segment: (*segment).to_string()),
+        // A session's questions are stored as the session job's, but they are
+        // the thread's to advertise: their own kind, so the affordance names
+        // the thread's address and not an issue node's.
+        ["questions"] => return Ok(CairnResource::ThreadQuestions { project, home }),
+        ["questions", segment] => {
+            return Ok(CairnResource::ThreadQuestion {
+                project,
+                home,
+                segment: (*segment).to_string(),
+            })
+        }
         ["permissions"] => at_thread!(NodePermissions),
         ["permissions", segment] => at_thread!(NodePermission, segment: (*segment).to_string()),
         ["messages"] => at_thread!(NodeMessages),

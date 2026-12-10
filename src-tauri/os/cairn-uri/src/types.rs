@@ -105,15 +105,17 @@ pub(crate) fn fold_task_path(segments: &[&str], first: usize) -> Option<(String,
     (last > first).then(|| (segments[first..=last].join("/"), last + 1))
 }
 
-/// One question's coordinates, borrowed from a `NodeQuestion` or a
-/// `TaskQuestion` (see [`CairnResource::as_question`]). `task_name` is `Some`
-/// when a sub-agent task beneath `node_id` asked it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One question's coordinates, from a `NodeQuestion`, a `TaskQuestion` or a
+/// `ThreadQuestion` (see [`CairnResource::as_question`]). `task_name` is `Some`
+/// when a sub-agent task beneath `node_id` asked it. A thread's question has
+/// no stored node id to borrow: its `node_id` is the session coordinate,
+/// computed from the thread's home.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestionAddress<'a> {
     pub project: &'a str,
     pub number: i32,
     pub exec_seq: i32,
-    pub node_id: &'a str,
+    pub node_id: std::borrow::Cow<'a, str>,
     pub task_name: Option<&'a str>,
     pub segment: &'a str,
 }
@@ -556,6 +558,20 @@ pub enum CairnResource {
         project: String,
         home: ThreadHome,
         service: String,
+    },
+    /// The questions a thread's session asked. Stored and answered as the
+    /// session job's, at the reserved `(0, 0, session-coordinate)` node
+    /// coordinate (see [`CairnResource::as_question`]); addressed, and
+    /// advertised, at the thread's own address.
+    ThreadQuestions {
+        project: String,
+        home: ThreadHome,
+    },
+    /// One question a thread's session asked.
+    ThreadQuestion {
+        project: String,
+        home: ThreadHome,
+        segment: String,
     },
     Node {
         project: String,
@@ -1656,6 +1672,8 @@ impl CairnResource {
             Self::ThreadService { .. } => ResourceKind::ThreadService,
             Self::ThreadServiceStatus { .. } => ResourceKind::ThreadServiceStatus,
             Self::ThreadServiceLog { .. } => ResourceKind::ThreadServiceLog,
+            Self::ThreadQuestions { .. } => ResourceKind::ThreadQuestions,
+            Self::ThreadQuestion { .. } => ResourceKind::ThreadQuestion,
             Self::Changed { .. } => ResourceKind::Changed,
             Self::IssueExecutions { .. } => ResourceKind::IssueExecutions,
             Self::IssueExecution { .. } => ResourceKind::IssueExecution,
