@@ -553,10 +553,69 @@ fn shell_env(
 
 #[cfg(not(windows))]
 fn resolve_user_shell_path() -> Option<String> {
+    let shell = default_shell();
+    #[cfg(any(test, feature = "test-utils"))]
+    {
+        // nextest processes share a run's temp directory, but not OnceLock.
+        let cache = std::env::temp_dir().join(test_shell_path_cache_key(&shell, &user_home()));
+        cached_test_shell_path(&cache, || probe_user_shell_path(&shell))
+    }
+    #[cfg(not(any(test, feature = "test-utils")))]
+    probe_user_shell_path(&shell)
+}
+
+#[cfg(all(not(windows), any(test, feature = "test-utils")))]
+fn test_shell_path_cache_key(shell: &str, home: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    // Length-prefix each input so field boundaries cannot alias.
+    for input in [shell, home] {
+        hash.update((input.len() as u64).to_le_bytes());
+        hash.update(input.as_bytes());
+    }
+    format!("cairn-test-shell-path-{}", hex::encode(hash.finalize()))
+}
+
+#[cfg(all(not(windows), any(test, feature = "test-utils")))]
+fn cached_test_shell_path(cache: &Path, probe: impl FnOnce() -> Option<String>) -> Option<String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Ok(encoded) = std::fs::read_to_string(cache) {
+        if encoded == "0\n" {
+            return None;
+        }
+        if let Some(path) = encoded.strip_prefix("1\n") {
+            return Some(path.to_string());
+        }
+    }
+    let resolved = probe();
+    let encoded = match &resolved {
+        Some(path) => format!("1\n{path}"),
+        None => "0\n".to_string(),
+    };
+    let temporary = cache.with_extension(uuid::Uuid::new_v4().to_string());
+    // Publish only complete files; simultaneous misses may probe independently.
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+    {
+        if file.write_all(encoded.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&temporary, cache);
+        }
+        let _ = std::fs::remove_file(&temporary);
+    }
+    resolved
+}
+
+#[cfg(not(windows))]
+fn probe_user_shell_path(shell: &str) -> Option<String> {
     let path = |env: std::collections::BTreeMap<String, String>| {
         env.get("PATH").filter(|path| !path.is_empty()).cloned()
     };
-    resolve_user_shell_env(&default_shell(), Duration::from_secs(3))
+    resolve_user_shell_env(shell, Duration::from_secs(3))
         .ok()
         .and_then(path)
         .or_else(|| {
@@ -577,6 +636,7 @@ fn command_output_with_timeout(
         .stdout(Stdio::piped())
         .spawn()?;
     let deadline = Instant::now() + timeout;
+    let mut poll = Duration::from_millis(1);
 
     loop {
         if child.try_wait()?.is_some() {
@@ -586,13 +646,43 @@ fn command_output_with_timeout(
             let _ = child.kill();
             return child.wait_with_output();
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
+        poll = (poll * 2).min(Duration::from_millis(25));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_shell_path_cache_keys_include_shell_and_home() {
+        let key = test_shell_path_cache_key("/bin/bash", "/home/one");
+        assert_eq!(key, test_shell_path_cache_key("/bin/bash", "/home/one"));
+        assert_ne!(key, test_shell_path_cache_key("/bin/zsh", "/home/one"));
+        assert_ne!(key, test_shell_path_cache_key("/bin/bash", "/home/two"));
+        assert_ne!(
+            test_shell_path_cache_key("ab", "c"),
+            test_shell_path_cache_key("a", "bc")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_shell_path_cache_preserves_optional_values_and_skips_the_probe() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("path");
+        for value in [None, Some(String::new()), Some("/shell/bin:\n/bin".into())] {
+            std::fs::write(&cache, "invalid").unwrap();
+            assert_eq!(cached_test_shell_path(&cache, || value.clone()), value);
+            assert_eq!(
+                cached_test_shell_path(&cache, || panic!("cached value must avoid probing")),
+                value
+            );
+        }
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
 
     /// The bgsrv-ub shape: a resident executor whose home is `~/.cairn-exec`
     /// on a machine where `~/.cairn/bin/cairn` is somebody's old CLI. The

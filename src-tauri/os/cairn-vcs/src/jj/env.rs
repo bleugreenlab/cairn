@@ -1,5 +1,6 @@
 //! jj subprocess driver (`JjEnv`), repo/file probes, per-project store
 //! store initialization and bounded command execution.
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -487,12 +488,36 @@ impl JjEnv {
             return "jj".to_string();
         }
 
+        type BinaryKey = (String, u64, std::time::SystemTime);
+        static VERIFIED_BINARIES: OnceLock<Mutex<HashMap<BinaryKey, String>>> = OnceLock::new();
+        let verified = VERIFIED_BINARIES.get_or_init(Default::default);
+        // Only a successful metadata probe can identify a reusable verification.
+        // Missing paths and failed executions must remain eligible for retry.
+        let key = std::fs::metadata(bundled_bin).ok().and_then(|metadata| {
+            metadata
+                .modified()
+                .ok()
+                .map(|mtime| (bundled_bin.to_string(), metadata.len(), mtime))
+        });
+        if let Some(bin) = key
+            .as_ref()
+            .and_then(|key| verified.lock().unwrap().get(key).cloned())
+        {
+            return bin;
+        }
+
         match bounded_command_output(
             cairn_platform::env::command(bundled_bin).arg("--version"),
             JJ_DEFAULT_TIMEOUT,
             "bundled jj --version",
         ) {
-            Ok(output) if output.status.success() => bundled_bin.to_string(),
+            Ok(output) if output.status.success() => {
+                let bin = bundled_bin.to_string();
+                if let Some(key) = key {
+                    verified.lock().unwrap().insert(key, bin.clone());
+                }
+                bin
+            }
             Ok(output) => {
                 log::warn!(
                     "Bundled jj at `{bundled_bin}` failed --version with status {}; falling back to PATH jj",
@@ -744,13 +769,13 @@ pub fn ensure_project_store(
     store_dir: &Path,
     project_repo: &Path,
 ) -> Result<(), String> {
+    let existed = is_jj_dir(store_dir);
     ensure_store_initialized(jj, store_dir, project_repo)?;
-    // Always sync the backing git repo into the store. `jj git init` imports on
-    // creation, but an already-existing store is otherwise frozen at the refs it
-    // last saw: a base ref that advanced since then would not resolve when adding
-    // a new workspace (`Revision <sha> doesn't exist`), so every later job on a
-    // jj-managed project would fail to provision once the project git moved.
-    import_git(jj, store_dir)?;
+    // `jj git init` already imports on creation. Existing stores must sync again
+    // so a base ref advanced in the backing Git repo resolves for the next job.
+    if existed {
+        import_git(jj, store_dir)?;
+    }
     Ok(())
 }
 
@@ -1515,6 +1540,38 @@ mod tests {
         }
 
         assert_eq!(jj.bin, "jj");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let script = home.path().join("bundled-jj");
+            let calls = home.path().join("version-calls");
+            let write_script = |status: u8| {
+                std::fs::write(
+                    &script,
+                    format!(
+                        "#!/bin/sh\nprintf x >> '{}'\nexit {status}\n",
+                        calls.display()
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            let bin = script.to_str().unwrap();
+            assert_eq!(JjEnv::resolve_bundled_or_path(bin), "jj");
+            write_script(0);
+            assert_eq!(JjEnv::resolve_bundled_or_path(bin), bin);
+            assert_eq!(JjEnv::resolve_bundled_or_path(bin), bin);
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), "x");
+
+            // A different length invalidates the positive entry without relying
+            // on filesystem timestamp resolution.
+            write_script(12);
+            assert_eq!(JjEnv::resolve_bundled_or_path(bin), "jj");
+            assert_eq!(JjEnv::resolve_bundled_or_path(bin), "jj");
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), "xxx");
+        }
     }
 
     #[test]

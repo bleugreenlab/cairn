@@ -50,16 +50,27 @@ impl LocalDb {
     ///
     /// Either way the handle carries a [`FileContentStore`] at `<path>.archive`,
     /// as every production private database does, so archival under test takes
-    /// the one offloaded path. A test that needs a storeless handle opens with
-    /// `LocalDb::open` and runs the chain itself.
+    /// the one offloaded path. Tests that install their own archive use
+    /// [`Self::open_migrated_without_archive_for_test`] instead.
     pub async fn open_migrated_for_test(path: impl AsRef<Path>) -> DbResult<Self> {
+        let path = path.as_ref();
+        let db = Self::open_migrated_without_archive_for_test(path).await?;
+        install_test_archive(&db, path);
+        Ok(db)
+    }
+
+    /// Open a migrated, unsynced test database without installing a content store.
+    ///
+    /// Absent databases copy the same template as [`Self::open_migrated_for_test`].
+    /// Existing databases are migrated in place, preserving their data, including
+    /// persisted archive-use state, for tests that install their own archive.
+    pub async fn open_migrated_without_archive_for_test(path: impl AsRef<Path>) -> DbResult<Self> {
         let path = path.as_ref();
         if db_set_paths(path).iter().any(|member| member.exists()) {
             let db = Self::open_unsynced_for_test(path).await?;
             MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
                 .run(&db)
                 .await?;
-            install_test_archive(&db, path);
             return Ok(db);
         }
         let template = TEMPLATE.get_or_try_init(published_template).await?;
@@ -74,9 +85,7 @@ impl LocalDb {
                 })?;
             }
         }
-        let db = Self::open_unsynced_for_test(path).await?;
-        install_test_archive(&db, path);
-        Ok(db)
+        Self::open_unsynced_for_test(path).await
     }
 }
 

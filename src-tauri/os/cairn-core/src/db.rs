@@ -339,7 +339,7 @@ pub struct StartupRecovery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{MigrationRunner, SearchIndex};
+    use crate::storage::SearchIndex;
 
     async fn db_state(name: &str) -> DbState {
         let local = Arc::new(crate::storage::migrated_test_db(name).await);
@@ -349,12 +349,9 @@ mod tests {
     }
 
     async fn storeless_private_db(dir: &std::path::Path) -> LocalDb {
-        let db = LocalDb::open(dir.join("cairn.db")).await.unwrap();
-        MigrationRunner::new(crate::storage::TURSO_MIGRATIONS.to_vec())
-            .run(&db)
+        LocalDb::open_migrated_without_archive_for_test(dir.join("cairn.db"))
             .await
-            .unwrap();
-        db
+            .unwrap()
     }
 
     #[tokio::test]

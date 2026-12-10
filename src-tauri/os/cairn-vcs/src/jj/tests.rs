@@ -482,6 +482,11 @@ fn add_workspace_after_project_git_advances() {
     let store = home.path().join("jj-stores").join("proj");
 
     ensure_project_store(&jj, &store, proj.path()).unwrap();
+    assert_eq!(
+        bookmark_commit(&jj, &store, "main").unwrap(),
+        git_stdout(proj.path(), &["rev-parse", "main"]),
+        "initialization imports the backing Git bookmark without a second import"
+    );
     add_workspace(
         &jj,
         &store,
