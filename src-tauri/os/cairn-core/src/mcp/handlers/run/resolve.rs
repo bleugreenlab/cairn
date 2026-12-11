@@ -17,6 +17,21 @@ pub(super) async fn resolve_run_item(
     run_context: Option<&RunContext>,
     item: &RunItem,
 ) -> (String, Result<RunSpec, String>) {
+    let (header, mut spec) = resolve_run_item_spec(orch, request, run_context, item).await;
+    // The grammar left an admission only on an item that runs as a process,
+    // so it lands on exactly the specs a machine runs.
+    if let Ok(RunSpec::Shell { admission, .. } | RunSpec::Script { admission, .. }) = &mut spec {
+        *admission = item.admission.map(super::types::RunItemAdmission::stated);
+    }
+    (header, spec)
+}
+
+async fn resolve_run_item_spec(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    run_context: Option<&RunContext>,
+    item: &RunItem,
+) -> (String, Result<RunSpec, String>) {
     // A `repl` key routes inline code into a live REPL session by slug — a
     // distinct spec from a fresh-process code item. Classify it first so the
     // exactly-one-of command/target/code check below doesn't misread it.
@@ -60,7 +75,7 @@ pub(super) async fn resolve_run_item(
             let command = item.command.as_deref().unwrap_or_default();
             (
                 item_header(item, command),
-                Ok(RunSpec::Shell {
+                Ok(RunSpec::Shell { admission: None,
                     command: command.to_string(),
                     timeout: item.timeout,
                     args: Vec::new(),
@@ -341,6 +356,7 @@ fn resolve_code_spec(item: &RunItem) -> (String, Result<RunSpec, String>) {
     (
         header,
         Ok(RunSpec::Script {
+            admission: None,
             program,
             args,
             timeout: item.timeout,
@@ -614,6 +630,7 @@ fn stage_skill_script(
     args.extend(interpreter_args);
     args.extend(user_args.iter().cloned());
     Ok(RunSpec::Script {
+        admission: None,
         program: "sh".to_string(),
         args,
         timeout,
@@ -789,6 +806,7 @@ mod tests {
 
     fn code_item(code: &str, interpreter: Option<&str>) -> RunItem {
         RunItem {
+            admission: None,
             command: None,
             description: None,
             timeout: None,

@@ -491,6 +491,25 @@ impl ResolvedResourceProfile {
     /// narrow class's, or the heavy class's for a Rust compile nothing proves
     /// narrow), or nothing at all.
     pub(super) fn memory_basis(&self) -> String {
+        let basis = self.resolved_memory_basis();
+        let Some(stated) = &self.rationale.stated_admission else {
+            return basis;
+        };
+        let resolved = if self.reservation.source == ResourceReservationSource::Learned
+            || self.reservation.measured_peak_bytes.is_some()
+        {
+            "learned"
+        } else {
+            "resolved"
+        };
+        match stated.describe_memory(resolved) {
+            Some(figure) => format!("priced on {figure}; {basis}"),
+            None => basis,
+        }
+    }
+
+    /// [`Self::memory_basis`] before any caller's statement.
+    fn resolved_memory_basis(&self) -> String {
         if let Some(charge) = &self.rationale.class_prior {
             let suite = charge.suite.as_deref().unwrap_or("its class");
             let prior = if is_narrow_suite(suite) {
@@ -930,6 +949,48 @@ pub(super) fn ad_hoc_identity(
         version: cairn_common::executor_protocol::COMMAND_RESOURCE_IDENTITY_VERSION,
         // The prefix is what retention ages these out by: unlike a configured
         // check's, their number follows whatever agents type.
+        key: format!(
+            "{}{:x}",
+            cairn_db::storage::retention::AD_HOC_COMMAND_KEY_PREFIX,
+            hasher.finalize()
+        ),
+        suite: None,
+    })
+}
+
+/// The identity of an item whose caller stated its class (cairn/8888): its
+/// command, a digest of its stdin (inline python's body arrives there), and
+/// the stated class, so identical code stating the same class is learned as
+/// one command and a different body or class is another. Its suite is its
+/// stated class's, which learns only the largest single process a run
+/// measured.
+pub(super) fn stated_identity(
+    project_id: &str,
+    command: &str,
+    stdin: Option<&str>,
+    class: CellCommandClass,
+) -> Option<CommandResourceIdentity> {
+    use sha2::{Digest, Sha256};
+    if class == CellCommandClass::Other {
+        return None;
+    }
+    let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stdin_digest = stdin
+        .map(|stdin| format!("{:x}", Sha256::digest(stdin.as_bytes())))
+        .unwrap_or_default();
+    let mut hasher = Sha256::new();
+    for field in [
+        "stated-command-v1",
+        project_id,
+        normalized.as_str(),
+        stdin_digest.as_str(),
+        class.as_str(),
+    ] {
+        hasher.update(field.len().to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    Some(CommandResourceIdentity {
+        version: cairn_common::executor_protocol::COMMAND_RESOURCE_IDENTITY_VERSION,
         key: format!(
             "{}{:x}",
             cairn_db::storage::retention::AD_HOC_COMMAND_KEY_PREFIX,
@@ -1729,7 +1790,9 @@ pub(super) struct SlotSample {
 
 pub(super) fn slot_sample(metadata: &CellExecutionMeta) -> Option<SlotSample> {
     let build_jobs = metadata.allocation.as_ref()?.build_jobs?;
-    if build_jobs.command_sets_jobs.is_some() {
+    // A command that set its own jobs, or whose caller stated its admission
+    // for nested work, did not provably run at `jobs`.
+    if build_jobs.command_sets_jobs.is_some() || build_jobs.caller_stated.is_some() {
         return None;
     }
     Some(SlotSample {
@@ -2579,6 +2642,7 @@ pub(super) fn cold_start_prior(
         .disk_budget_bytes
         .map_or(disk, |budget| disk.min(budget));
     ResourceReservation {
+        stated: None,
         memory_bytes: memory,
         disk_growth_bytes: disk,
         // One unit is the cold-start prior for every class. Deriving more from a
@@ -2651,6 +2715,7 @@ fn fleet_prior(
         with_headroom(upper_median(&evidence.disks)).max(class_prior.disk_growth_bytes)
     };
     Some(ResourceReservation {
+        stated: None,
         memory_bytes,
         disk_growth_bytes,
         concurrency_units: class_prior.concurrency_units,
@@ -2840,6 +2905,7 @@ pub(super) fn declared_rationale(
     prior: ResourceReservation,
 ) -> ReservationRationale {
     ReservationRationale {
+        stated_admission: None,
         declared_concurrency_units: Some(prior.concurrency_units),
         profile_key: None,
         profile_context: context.describe(),
@@ -2897,6 +2963,7 @@ fn profile_rationale(
     fallback: Option<ReservationFallback>,
 ) -> ReservationRationale {
     ReservationRationale {
+        stated_admission: None,
         // A learned profile speaks for memory, disk, and duration only. Any
         // declared concurrency is re-applied over this by the caller, which
         // is also what records it here.
@@ -3485,6 +3552,7 @@ fn reservation_for_profile(
     // A measurement taken on this machine is charged whole (cairn/8084); the
     // prior it may fall back to already sits under the single-request share.
     ResourceReservation {
+        stated: None,
         memory_bytes,
         disk_growth_bytes,
         concurrency_units: prior.concurrency_units,
@@ -4257,6 +4325,32 @@ mod process_peak_tests {
     /// A run whose command pinned its own build jobs (one, under a 20-job
     /// grant) ran at a width nothing can prove, so it teaches its suite no
     /// slot figure.
+    /// A completion whose caller stated its admission ran nested work at a
+    /// width nothing priced, so its tree teaches no slot either (cairn/8888).
+    #[test]
+    fn a_run_whose_caller_stated_its_admission_teaches_no_slot() {
+        use cairn_common::executor_protocol::{
+            BuildJobs, ExecutionAllocation, NoCapReason, StatedAdmission,
+        };
+        let stated = CellExecutionMeta {
+            peak_rss_bytes: Some(15 * GIB),
+            warmth: Some(ExecutionWarmth::Cold),
+            allocation: Some(
+                ExecutionAllocation::uncapped(20, NoCapReason::CapNotImplemented, None, 1)
+                    .with_build_jobs(BuildJobs {
+                        caller_stated: Some(StatedAdmission {
+                            class: Some(CellCommandClass::ReleaseBuild),
+                            memory_bytes: Some(18 * GIB),
+                            exclusive: true,
+                        }),
+                        ..BuildJobs::new(20)
+                    }),
+            ),
+            ..completed(15 * GIB, 1)
+        };
+        assert_eq!(slot_sample(&stated), None);
+    }
+
     #[tokio::test]
     async fn a_run_that_set_its_own_jobs_teaches_no_slot() {
         use cairn_common::executor_protocol::{
@@ -6518,6 +6612,7 @@ mod tests {
     fn no_amount_of_evidence_can_make_concurrency_a_learned_number() {
         for concurrency_units in [1, 16] {
             let prior = ResourceReservation {
+                stated: None,
                 memory_bytes: 100,
                 disk_growth_bytes: 200,
                 concurrency_units,
@@ -6552,6 +6647,7 @@ mod tests {
     #[test]
     fn a_thin_profile_uses_raw_high_water_without_headroom() {
         let prior = ResourceReservation {
+            stated: None,
             memory_bytes: 100,
             disk_growth_bytes: 200,
             concurrency_units: 1,
@@ -6613,6 +6709,7 @@ mod tests {
 
     fn class_prior() -> ResourceReservation {
         ResourceReservation {
+            stated: None,
             memory_bytes: 2 * GIB,
             disk_growth_bytes: 4 * GIB,
             concurrency_units: 1,
@@ -6757,6 +6854,7 @@ mod tests {
     #[test]
     fn a_prior_that_holds_the_number_is_not_reported_as_measured() {
         let prior = ResourceReservation {
+            stated: None,
             memory_bytes: 1_000,
             disk_growth_bytes: 200,
             concurrency_units: 1,
@@ -6967,6 +7065,7 @@ mod tests {
             Some(&identity),
             &context,
             ResourceReservation {
+                stated: None,
                 memory_bytes: 1_000,
                 disk_growth_bytes: 2_000,
                 concurrency_units: 1,
@@ -7018,6 +7117,7 @@ mod tests {
             .unwrap();
         }
         let prior = ResourceReservation {
+            stated: None,
             memory_bytes: 2 * GIB,
             disk_growth_bytes: 4 * GIB,
             concurrency_units: 1,

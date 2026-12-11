@@ -1840,6 +1840,7 @@ fn resident_failure_attribution(result: &ResidencyResult, owner: Attribution) ->
 /// zero for this process kind alone); its memory is.
 fn vite_reservation() -> ResourceReservation {
     ResourceReservation {
+        stated: None,
         memory_bytes: VITE_MEMORY_BYTES,
         disk_growth_bytes: 0,
         concurrency_units: 0,
@@ -1851,6 +1852,7 @@ fn vite_reservation() -> ResourceReservation {
 
 fn runner_reservation() -> ResourceReservation {
     ResourceReservation {
+        stated: None,
         memory_bytes: RUNNER_MEMORY_BYTES,
         disk_growth_bytes: 0,
         concurrency_units: 1,
@@ -2698,6 +2700,7 @@ async fn run_batch(orch: &Orchestrator, spec: BatchSpec<'_>) -> BatchOutcome {
         containment: None,
         timeout_bases: Vec::new(),
         items: vec![ProcessBatchItem {
+            stated_admission: None,
             header: spec.header.to_string(),
             stream_id: format!("{request_id}:item-0"),
             execution: ProcessBatchExecution::Direct,

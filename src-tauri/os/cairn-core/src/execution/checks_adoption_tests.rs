@@ -1384,6 +1384,7 @@ pub(super) fn batch_item(
     crate::fleet::PureVerdictBatchItem {
         result_identity: crate::execution::cache::CheckResultIdentity::new("p", name, input),
         process: ProcessBatchItem {
+            stated_admission: None,
             header: name.into(),
             stream_id: stream.into(),
             execution: ProcessBatchExecution::NativeShell,

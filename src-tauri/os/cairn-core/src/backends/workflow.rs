@@ -382,6 +382,7 @@ pub(crate) async fn spawn_workflow_process(
                 // The runtime is the thing that works, so it is the thing that
                 // is charged.
                 reservation: Some(ResourceReservation {
+                    stated: None,
                     memory_bytes: 0,
                     disk_growth_bytes: 0,
                     concurrency_units: 1,

@@ -99,6 +99,7 @@ fn operator_act_batch(act: &OperatorAct, runner_context_id: String) -> ProcessBa
             .then(credential_floor_envelope),
         timeout_bases: Vec::new(),
         items: vec![ProcessBatchItem {
+            stated_admission: None,
             header: "fenced_command".into(),
             stream_id: format!("{}:item-0", act.cell_request_id()),
             execution: ProcessBatchExecution::Direct,

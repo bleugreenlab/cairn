@@ -1489,6 +1489,7 @@ impl Fleet {
                 });
             if let Some(reason) = hard_process_refusal(machine, resolved.as_ref())
                 .or_else(|| executor_bound_rejection(machine, reservation))
+                .or_else(|| super::selection::stated_floor_rejection(machine, reservation))
                 .or_else(|| {
                     peer_protocol_rejection(
                         machine,
@@ -1749,18 +1750,32 @@ impl Fleet {
         }
         if !figured.excluded.is_empty() {
             let rejected = figured.excluded.clone();
-            let diagnostic = format!(
-                "no attached machine can hold one process of this work: {}",
-                rejected
-                    .iter()
-                    .map(|rejection| format!(
+            let machines = rejected
+                .iter()
+                .map(|rejection| {
+                    format!(
                         "{}: {}",
                         rejection.executor_name,
                         rejection.reason.describe()
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            );
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            // A caller's stated floor is what it can change, so a refusal
+            // every machine made on that floor says so, and how.
+            let floor_only = rejected.iter().all(|rejection| {
+                matches!(
+                    rejection.reason,
+                    cairn_common::executor_protocol::PlacementRejectionReason::StatedFloorExceedsBudget { .. }
+                )
+            });
+            let diagnostic = if floor_only {
+                format!(
+                    "no attached machine admits this work's stated memory floor, so nothing ran: {machines}. Lower `admission.memory` to what the work needs, or name a machine that admits it with `executor`."
+                )
+            } else {
+                format!("no attached machine can hold one process of this work: {machines}")
+            };
             let refused = refused_placement(
                 request,
                 now,
@@ -3335,6 +3350,8 @@ mod room_short_tests {
 
     fn compile() -> Need {
         Need {
+            exclusive: false,
+            stated: false,
             memory_bytes: 4 * GIB,
             budget_memory_bytes: 4 * GIB,
             cores: 8,

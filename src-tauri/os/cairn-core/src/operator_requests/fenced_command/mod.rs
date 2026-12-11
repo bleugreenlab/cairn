@@ -1224,12 +1224,10 @@ mod tests {
     #[test]
     fn an_executor_older_than_the_login_shell_cannot_take_the_act() {
         let gate = PeerFeature::OperatorUnsandboxed;
-        assert!(gate.since() > PeerFeature::OperatorLoginShell.since());
         let mut remote = crate::resource_support::executors::testing::inspection("studio", false);
         for version in [
             None,
-            Some(PeerFeature::OperatorLoginShell.since() - 1),
-            Some(PeerFeature::OperatorLoginShell.since()),
+            Some(cairn_common::executor_protocol::MIN_SUPPORTED_EXECUTOR_PROTOCOL),
             Some(gate.since() - 1),
         ] {
             remote.protocol_version = version;

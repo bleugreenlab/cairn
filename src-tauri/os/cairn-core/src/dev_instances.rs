@@ -1324,6 +1324,7 @@ async fn run_launch_session_from(
                 // that is charged. Its memory and disk are the residency's
                 // footprint, declared at acquire.
                 reservation: Some(ResourceReservation {
+                    stated: None,
                     memory_bytes: 0,
                     disk_growth_bytes: 0,
                     concurrency_units: 1,

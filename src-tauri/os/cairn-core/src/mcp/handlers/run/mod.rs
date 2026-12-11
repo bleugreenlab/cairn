@@ -4449,7 +4449,7 @@ pub mod slot_publication_testing {
                 placed: PlacedBatch::Cell(
                     Box::new(executed.outcome),
                     BatchResidence::Home,
-                    PlacementNotes::default(),
+                    Box::default(),
                 ),
                 grant_without_result: executed.grant_without_result,
             }),
@@ -7151,6 +7151,7 @@ mod page_call_tests {
 
     fn script(program: &str, args: &[&str], stdin: Option<&str>) -> RunSpec {
         RunSpec::Script {
+            admission: None,
             program: program.into(),
             args: args.iter().map(|arg| arg.to_string()).collect(),
             timeout: Some(20_000),
@@ -7171,6 +7172,7 @@ mod page_call_tests {
         ] {
             match page_call_spec(input).unwrap() {
                 RunSpec::Script {
+                    admission: _,
                     program,
                     args,
                     stdin,
@@ -7201,6 +7203,7 @@ mod page_call_tests {
             (
                 "b".to_string(),
                 Ok(RunSpec::Shell {
+                    admission: None,
                     command: "echo hi".into(),
                     timeout: None,
                     args: Vec::new(),
@@ -7341,16 +7344,15 @@ pub(crate) fn build_slot_command_parts(
         .map(|(header, _)| header.as_str())
         .collect::<Vec<_>>()
         .join(" && ");
+    use cairn_common::executor_protocol::{direct_command_text, CellCommandClass};
+    // Inline code is classified by its program alone: its body is code, not
+    // a command line, so text inside it never names a class. A caller whose
+    // code compiles says so with `admission.class`, which only raises.
     let executable_command = resolved
         .iter()
         .filter_map(|(_, spec)| match spec {
             Ok(RunSpec::Shell { command, .. }) => Some(command.clone()),
-            Ok(RunSpec::Script { program, args, .. }) => Some(
-                std::iter::once(program.as_str())
-                    .chain(args.iter().map(String::as_str))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ),
+            Ok(RunSpec::Script { program, args, .. }) => Some(direct_command_text(program, args)),
             Ok(
                 RunSpec::McpCall(_)
                 | RunSpec::ResponseCall { .. }
@@ -7361,13 +7363,20 @@ pub(crate) fn build_slot_command_parts(
         })
         .collect::<Vec<_>>()
         .join(" && ");
-    let command_class = cairn_common::executor_protocol::CellCommandClass::classify(
-        if executable_command.is_empty() {
-            &display_command
-        } else {
-            &executable_command
-        },
-    );
+    let classified = CellCommandClass::classify(if executable_command.is_empty() {
+        &display_command
+    } else {
+        &executable_command
+    });
+    let command_class = resolved
+        .iter()
+        .filter_map(|(_, spec)| match spec {
+            Ok(RunSpec::Shell { admission, .. } | RunSpec::Script { admission, .. }) => {
+                admission.and_then(|stated| stated.class)
+            }
+            _ => None,
+        })
+        .fold(classified, CellCommandClass::heavier);
     (display_command, command_class)
 }
 
@@ -7664,15 +7673,77 @@ async fn refuse_retired_surface_targets(
 /// Handle run tool call - an ordered batch of synchronous shell commands and
 /// skill-script invocations. Parallel by default; `sequential` runs in order.
 pub async fn handle_run(orch: &Orchestrator, request: &McpCallbackRequest) -> String {
-    let (payload, adjustments) =
+    let (mut payload, mut adjustments) =
         match cairn_common::run_grammar::normalize_run_input(&request.payload) {
             Ok(normalized) => normalized,
             Err(error) => return run_input_refusal(error),
         };
+    drop_classes_that_do_not_raise(&mut payload, &mut adjustments);
     let mut normalized = request.clone();
     normalized.payload = payload;
     let reply = handle_normalized_run(orch, &normalized, adjustments.clone()).await;
     run_reply_with_adjustments(reply, &adjustments)
+}
+
+/// A stated `admission.class` only ever raises what an item's command
+/// classifies as (cairn/8888), so one at or below it states nothing: it is
+/// taken off the item, with the admission when nothing else is stated, and
+/// named in an `Adjusted:` line. Judged here rather than in the shared run
+/// grammar because classifying a command is the executor wire's behaviour,
+/// which that grammar does not name.
+fn drop_classes_that_do_not_raise(
+    payload: &mut serde_json::Value,
+    adjustments: &mut Vec<cairn_common::adjustment::Adjustment>,
+) {
+    use cairn_common::executor_protocol::CellCommandClass;
+    let Some(items) = payload
+        .get_mut("commands")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for (index, item) in items.iter_mut().enumerate() {
+        let Some(item) = item.as_object_mut() else {
+            continue;
+        };
+        let Some(command) = item
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let Some(admission) = item
+            .get_mut("admission")
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        let Some(stated) = admission
+            .get("class")
+            .and_then(serde_json::Value::as_str)
+            .and_then(CellCommandClass::from_wire_name)
+        else {
+            continue;
+        };
+        let classified = CellCommandClass::classify(&command);
+        if stated.rank() > classified.rank() {
+            continue;
+        }
+        admission.remove("class");
+        adjustments.push(cairn_common::adjustment::Adjustment::new(
+            format!("commands[{index}].admission.class"),
+            format!("`{}`", stated.as_str()),
+            format!(
+                "no class (the command classifies as {})",
+                classified.as_str()
+            ),
+            "a stated class only raises what the command classifies as",
+        ));
+        if admission.is_empty() {
+            item.remove("admission");
+        }
+    }
 }
 
 /// Decorate only the actual reply, after every early and routed return. Notes
@@ -7927,6 +7998,7 @@ fn page_call_spec(spec: RunSpec) -> Result<RunSpec, String> {
             args,
             timeout,
             stdin,
+            admission,
         } => {
             // Python reaches a page as `python3 -` reading the program on
             // stdin, never `python3 -c <program>` and never `uv`. Stdin keeps
@@ -7949,6 +8021,7 @@ fn page_call_spec(spec: RunSpec) -> Result<RunSpec, String> {
                     args: vec!["-".to_string()],
                     timeout,
                     stdin: Some(code),
+                    admission,
                 })
             } else if program == "bun" {
                 Ok(RunSpec::Script {
@@ -7956,6 +8029,7 @@ fn page_call_spec(spec: RunSpec) -> Result<RunSpec, String> {
                     args,
                     timeout,
                     stdin,
+                    admission,
                 })
             } else {
                 Err(REFUSAL.to_string())
@@ -10635,7 +10709,7 @@ enum PlacedBatch {
     /// actually ran in, with any note about where placement put it. Boxed
     /// because a completed outcome carries the whole batch result and dwarfs
     /// the refusals beside it.
-    Cell(Box<CellOutcome>, BatchResidence, PlacementNotes),
+    Cell(Box<CellOutcome>, BatchResidence, Box<PlacementNotes>),
     /// A contradictory request or exhausted grant bind prevented dispatch.
     Refused(String),
     /// The job's execution home could not be acquired, for a reason no amount of
@@ -10682,6 +10756,10 @@ struct PlacementNotes {
     /// The batch ran on a cell of its own because another batch occupied its
     /// job's home. True of the placement, so it rides on every outcome.
     hermetic: Option<String>,
+    /// What the batch's measured run says about the admission it ran under:
+    /// how long it waited to run alone, and a statement to make or correct
+    /// next time (cairn/8888). Only a completed batch carries it.
+    admission: Option<String>,
 }
 
 impl PlacementNotes {
@@ -10693,6 +10771,7 @@ impl PlacementNotes {
             self.drained_home.clone(),
             self.ran_elsewhere.clone(),
             self.above_ceiling.clone(),
+            self.admission.clone(),
             self.scratch.clone(),
         ]
         .into_iter()
@@ -11023,7 +11102,7 @@ async fn place_and_run_attempts(
                 attempt_id: String::new(),
             }),
             residence,
-            PlacementNotes::default(),
+            Box::default(),
         )
     };
     if cancelled.is_stopped() {
@@ -11311,6 +11390,7 @@ async fn place_and_run_attempts(
         }
         let above_ceiling = executed.above_ceiling;
         let pace = executed.pace;
+        let admission_note = executed.admission_note;
         let claimed = executed.account.placement;
         if claimed.is_some() {
             control.note_claimed();
@@ -11363,8 +11443,9 @@ async fn place_and_run_attempts(
                 scratch_affinity: None,
                 pace,
                 hermetic: hermetic.clone(),
+                admission: admission_note,
             };
-            return PlacedBatch::Cell(Box::new(outcome), residence, notes);
+            return PlacedBatch::Cell(Box::new(outcome), residence, Box::new(notes));
         }
         let diagnostic = match &outcome {
             CellOutcome::Unavailable { diagnostic, .. } => diagnostic.clone(),
@@ -14656,7 +14737,7 @@ async fn settle_joined_batch(
         PlacedBatch::Cell(outcome, residence, notes) => {
             let notes = PlacementNotes {
                 scratch_affinity: settlement.scratch_affinity.clone(),
-                ..notes
+                ..*notes
             };
             off_frame(|| {
                 settle_routed_run_batch(
@@ -15871,6 +15952,7 @@ pub mod testing {
         (
             "shell".into(),
             Ok(RunSpec::Shell {
+                admission: None,
                 command: "true".into(),
                 args: Vec::new(),
                 timeout,
@@ -16465,6 +16547,7 @@ mod tests {
         (
             "script".into(),
             Ok(RunSpec::Script {
+                admission: None,
                 program: "true".into(),
                 args: Vec::new(),
                 timeout,
@@ -16935,6 +17018,7 @@ mod tests {
         let resolved = vec![(
             "Run Rust suite".to_string(),
             Ok(RunSpec::Shell {
+                admission: None,
                 command: "cargo test --workspace".to_string(),
                 args: Vec::new(),
                 timeout: None,
@@ -16945,6 +17029,132 @@ mod tests {
 
         assert_eq!(command, "Run Rust suite");
         assert_eq!(command_class, CellCommandClass::CargoTest);
+    }
+
+    /// cairn/8888: a stated class at or below the command's own states
+    /// nothing, and is taken off with an `Adjusted:` line; one above it stays.
+    #[test]
+    fn a_stated_class_that_does_not_raise_is_taken_off_and_named() {
+        let mut payload = serde_json::json!({"commands": [
+            {"command": "cargo test -p x", "admission": {"class": "cargoCheck"}},
+            {"command": "cargo test -p x", "admission": {"class": "cargoTest", "exclusive": true}},
+            {"command": "cargo check", "admission": {"class": "cargoTest"}},
+            {"code": "x", "interpreter": "python", "admission": {"class": "vitest"}}
+        ]});
+        let mut adjustments = Vec::new();
+        drop_classes_that_do_not_raise(&mut payload, &mut adjustments);
+        let items = payload["commands"].as_array().unwrap();
+        assert!(items[0].get("admission").is_none(), "{payload}");
+        assert_eq!(
+            items[1]["admission"],
+            serde_json::json!({"exclusive": true})
+        );
+        assert_eq!(
+            items[2]["admission"],
+            serde_json::json!({"class": "cargoTest"})
+        );
+        assert_eq!(
+            items[3]["admission"],
+            serde_json::json!({"class": "vitest"})
+        );
+        let lines: Vec<String> = adjustments.iter().map(ToString::to_string).collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains("commands[0].admission.class")
+                && lines[0].contains("the command classifies as cargoTest"),
+            "{lines:?}"
+        );
+    }
+
+    /// cairn/8888: inline code is classified by its program, never by its
+    /// body, and a stated class raises the batch's class and never lowers it.
+    #[test]
+    fn a_batch_class_is_raised_by_a_stated_class_and_never_read_from_code() {
+        use cairn_common::executor_protocol::StatedAdmission;
+        let script =
+            |program: &str, args: &[&str], stdin: Option<&str>, class: Option<CellCommandClass>| {
+                Ok(RunSpec::Script {
+                    program: program.into(),
+                    args: args.iter().map(|arg| arg.to_string()).collect(),
+                    timeout: None,
+                    stdin: stdin.map(str::to_string),
+                    admission: class.map(|class| StatedAdmission {
+                        class: Some(class),
+                        ..StatedAdmission::default()
+                    }),
+                })
+            };
+        let shell = |command: &str, class: Option<CellCommandClass>| {
+            Ok(RunSpec::Shell {
+                command: command.into(),
+                timeout: None,
+                args: Vec::new(),
+                admission: class.map(|class| StatedAdmission {
+                    class: Some(class),
+                    ..StatedAdmission::default()
+                }),
+            })
+        };
+        let class = |items: Vec<Result<RunSpec, String>>| {
+            let resolved: Vec<_> = items
+                .into_iter()
+                .map(|spec| ("item".to_string(), spec))
+                .collect();
+            build_slot_command_parts(&resolved).1
+        };
+        let body = "subprocess.run(['cargo', 'build', '--release', '-j4'])";
+        assert_eq!(
+            class(vec![script("uv", &["run", "-"], Some(body), None)]),
+            CellCommandClass::Other
+        );
+        assert_eq!(
+            class(vec![script(
+                "uv",
+                &["run", "-"],
+                Some(body),
+                Some(CellCommandClass::ReleaseBuild)
+            )]),
+            CellCommandClass::ReleaseBuild
+        );
+        for (program, flag) in [("python3", "-c"), ("bun", "-e")] {
+            assert_eq!(
+                class(vec![script(program, &[flag, "# cargo test"], None, None)]),
+                CellCommandClass::Other,
+                "{program}"
+            );
+        }
+        // Raise-only, and a mixed batch resolves by rank.
+        assert_eq!(
+            class(vec![shell(
+                "cargo test",
+                Some(CellCommandClass::CargoCheck)
+            )]),
+            CellCommandClass::CargoTest
+        );
+        assert_eq!(
+            class(vec![
+                shell("cargo check", None),
+                script(
+                    "uv",
+                    &["run", "-"],
+                    Some(body),
+                    Some(CellCommandClass::Vitest)
+                ),
+            ]),
+            CellCommandClass::CargoCheck
+        );
+        assert_eq!(
+            class(vec![
+                shell("bunx vitest", None),
+                script(
+                    "uv",
+                    &["run", "-"],
+                    Some(body),
+                    Some(CellCommandClass::CargoClippy)
+                ),
+            ]),
+            CellCommandClass::CargoClippy
+        );
     }
 }
 

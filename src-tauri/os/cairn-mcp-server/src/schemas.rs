@@ -446,11 +446,44 @@ pub struct RunItemInput {
     /// `{waitFor:{kind:"checks",ref:"cairn://p/CAIRN/123/1/builder/checks",on:"settled"}}`.
     #[serde(default, rename = "waitFor", skip_serializing_if = "Option::is_none")]
     pub wait_for: Option<WaitForInput>,
+    /// `admission` states what Cairn cannot see inside inline code or a
+    /// script, and takes effect only on `command`, inline `code` and
+    /// skill-script items. Every key is optional and the effect covers the
+    /// whole batch: `class` declares hidden work (only ever raising what the
+    /// command classifies as), `memory` is a floor over learned evidence.
+    /// `exclusive` holds the machine alone for the batch, delaying it and
+    /// other agents' compile and unclassified work, so don't use it for work
+    /// Cairn already sees, such as a visible `cargo` command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<RunItemAdmissionInput>,
     /// Keys an item does not define, captured to be refused by name (see
     /// [`RunInput::unknown`]).
     #[serde(flatten)]
     #[schemars(skip)]
     pub(crate) unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What a run item's caller states about work Cairn cannot see inside it.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunItemAdmissionInput {
+    /// The class of the hidden work: `releaseBuild`, `cargoClippy`,
+    /// `cargoTest`, `cargoCheck`, `build`, `typecheck` or `vitest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    /// A memory floor: integer bytes or a size such as `"18GiB"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<RunAdmissionMemoryInput>,
+    /// Hold the machine alone from admission until the batch's processes end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum RunAdmissionMemoryInput {
+    Bytes(u64),
+    Size(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

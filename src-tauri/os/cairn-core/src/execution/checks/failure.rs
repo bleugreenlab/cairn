@@ -528,6 +528,7 @@ pub(super) fn transient_placement_refusal(
         | Reason::RepositoryNotTransferable { .. }
         | Reason::ExceedsMemoryCeiling { .. }
         | Reason::ExceedsExecutorMemoryBound { .. }
+        | Reason::StatedFloorExceedsBudget { .. }
         | Reason::MemoryKillExcluded { .. }
         | Reason::ProcessTooLarge(_)
         | Reason::UntrustedVerdictPlatform { .. }

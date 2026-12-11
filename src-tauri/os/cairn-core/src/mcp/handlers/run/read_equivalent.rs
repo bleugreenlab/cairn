@@ -1636,6 +1636,7 @@ mod tests {
         (
             command.to_string(),
             Ok(RunSpec::Shell {
+                admission: None,
                 command: command.to_string(),
                 timeout: Some(30_000),
                 args: Vec::new(),

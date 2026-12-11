@@ -275,6 +275,7 @@ pub(crate) async fn run_one(
         Option<String>,
     ) = match spec {
         RunSpec::Shell {
+            admission: _,
             command,
             timeout,
             args,
@@ -430,6 +431,7 @@ pub(crate) async fn run_one(
             };
         }
         RunSpec::Script {
+            admission: _,
             program,
             args,
             timeout,

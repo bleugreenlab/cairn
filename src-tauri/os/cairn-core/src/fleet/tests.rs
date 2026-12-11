@@ -1999,7 +1999,7 @@ async fn a_result_read_off_the_replaced_link_settles_the_rebound_claim() {
 #[tokio::test]
 async fn a_result_records_the_protocol_its_work_was_placed_at_across_a_redial() {
     use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
-    let older = PeerProtocol::accept(PeerFeature::OperatorLoginShell.since() - 1).unwrap();
+    let older = PeerProtocol::accept(PeerFeature::StatedAdmission.since() - 1).unwrap();
     let pool = Fleet::default();
     let (_, connection) = fleet_entry("fedora", "linux", 0, &[]);
     let first = pool
@@ -2276,6 +2276,7 @@ pub(super) async fn test_orchestrator(config_dir: &Path) -> Orchestrator {
 
 fn cache_batch_item(env: Vec<(String, String)>) -> ProcessBatchItem {
     ProcessBatchItem {
+        stated_admission: None,
         header: "item".into(),
         stream_id: "stream:0".into(),
         execution: ProcessBatchExecution::NativeShell,
@@ -2330,6 +2331,7 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
         (
             command.to_string(),
             Ok(RunSpec::Shell {
+                admission: None,
                 command: command.to_string(),
                 timeout: None,
                 args,
@@ -2340,6 +2342,7 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
         (
             program.to_string(),
             Ok(RunSpec::Script {
+                admission: None,
                 program: program.to_string(),
                 args: args.iter().map(|arg| arg.to_string()).collect(),
                 timeout: None,
@@ -2469,6 +2472,7 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
                 resolved: vec![(
                     "check".to_string(),
                     Ok(RunSpec::Shell {
+                        admission: None,
                         command: "bun run test:rust a.rs".to_string(),
                         timeout: None,
                         args: Vec::new(),
@@ -2503,7 +2507,7 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
     assert!(fenced.required_peer_features.is_empty());
     assert!(place(&connections, &fenced).unwrap().selected.is_some());
 
-    let gate = PeerFeature::OperatorLoginShell;
+    let gate = PeerFeature::StatedAdmission;
     let mut agent = targeted_request("linux");
     agent.required_peer_features = vec![gate];
     connections.get_mut(&id).unwrap().peer_protocol =
@@ -2534,12 +2538,11 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
     assert!(place(&connections, &agent).unwrap().selected.is_some());
 }
 
-/// An operator act's request requires what its batch carries, so placement
-/// refuses an executor too old to run it in the login-shell environment
-/// rather than letting that machine drop the field and run it otherwise.
+/// An operator act's request requires no peer feature for its login-shell
+/// environment: the minimum supported executor protocol (v190) carries it, so
+/// every attached executor runs the act as the operator approved it.
 #[test]
-fn an_operator_act_waits_rather_than_run_on_an_executor_without_the_login_shell() {
-    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+fn an_operator_act_needs_no_gate_for_the_login_shell() {
     let act = crate::operator_requests::fenced_command::OperatorAct::for_test(
         cairn_common::requests::FencedCommandAct {
             executor_id: "exec-1".into(),
@@ -2557,30 +2560,16 @@ fn an_operator_act_waits_rather_than_run_on_an_executor_without_the_login_shell(
     );
     let (act_request, batch) =
         super::operator_act::operator_act_submission(&act, "runner-context".into());
-    let gate = PeerFeature::OperatorLoginShell;
-    assert_eq!(act_request.required_peer_features, [gate]);
+    assert!(batch
+        .items
+        .iter()
+        .all(|item| !item.environment.is_executor()));
     assert_eq!(
         act_request.required_peer_features,
         batch.required_peer_features()
     );
-
-    let (id, mut entry) = fleet_entry("mitch-mbp", "macos", 0, &[]);
-    entry.peer_protocol = PeerProtocol::accept(gate.since() - 1).unwrap();
-    let mut connections = HashMap::from([(id.clone(), entry)]);
-    let mut request = targeted_request("macos");
-    request.required_peer_features = act_request.required_peer_features.clone();
-    let draft = place(&connections, &request).expect("the act waits rather than being refused");
-    assert!(draft.selected.is_none(), "placed on an executor at v189");
-    assert_eq!(
-        draft.rejected[0].reason,
-        PlacementRejectionReason::PeerProtocol {
-            speaks: gate.since() - 1,
-            needs: gate.since(),
-            feature: gate.describe().to_string(),
-        }
-    );
-    connections.get_mut(&id).unwrap().peer_protocol = PeerProtocol::CURRENT;
-    assert!(place(&connections, &request).unwrap().selected.is_some());
+    // v190 brought the login-shell environment.
+    const { assert!(cairn_common::executor_protocol::MIN_SUPPORTED_EXECUTOR_PROTOCOL >= 190) };
 }
 
 /// The SDK travels with a batch that can run JavaScript and with no other,
@@ -2595,6 +2584,7 @@ fn a_placed_shell_batch_preserves_procedure_arguments() {
             resolved: vec![(
                 "procedure".to_string(),
                 Ok(RunSpec::Shell {
+                    admission: None,
                     command: "printf '%s' \"$@\"".to_string(),
                     timeout: None,
                     args: vec!["first".to_string(), "two words".to_string()],
@@ -2623,6 +2613,7 @@ fn a_placed_shell_batch_preserves_procedure_arguments() {
 #[test]
 fn the_sdk_travels_with_javascript_batches_by_either_route() {
     let item = |execution, program: &str, args: Vec<&str>| ProcessBatchItem {
+        stated_admission: None,
         header: "item".into(),
         stream_id: "item".into(),
         execution,
@@ -3435,6 +3426,327 @@ fn an_executor_without_containment_reporting_is_refused_in_its_own_terms() {
         .expect("an unreporting executor cannot satisfy an envelope");
 }
 
+/// cairn/8888: a caller's statement is applied over the fully resolved
+/// reservation and never in place of it. A floor raises a prior and leaves a
+/// larger learned figure alone, combines as the items run, and never becomes
+/// a measurement; a stated class gives the item an identity of its own,
+/// stable for identical code and distinct per body and class; and a floor no
+/// machine admits is a hard rejection of that machine.
+#[tokio::test]
+async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measurement() {
+    use cairn_common::executor_protocol::{StatedAdmission, StatedMemorySetBy};
+    let db = Arc::new(crate::storage::migrated_test_db("stated-admission.db").await);
+    let mut request = provenance_request();
+    request.command_class = CellCommandClass::Other;
+    let inline = |body: &str, stated: Option<StatedAdmission>| ProcessBatchItem {
+        execution: ProcessBatchExecution::Direct,
+        program: "uv".into(),
+        args: vec!["run".into(), "-".into()],
+        stdin: Some(body.into()),
+        stated_admission: stated,
+        ..cache_batch_item(Vec::new())
+    };
+    let batch = |sequential: bool, items: Vec<ProcessBatchItem>| ProcessBatch {
+        preview: None,
+        files: Vec::new(),
+        runtime_packages: Vec::new(),
+        sequential,
+        stop_on_error: false,
+        sandbox_mode: ProcessSandboxMode::Unconfined,
+        timeout_bases: Vec::new(),
+        items,
+        runner_context_id: None,
+        execution_residency: None,
+        containment: None,
+        node_scratch: None,
+    };
+    let floor = |gib: u64| StatedAdmission {
+        memory_bytes: Some(gib * GIB),
+        ..StatedAdmission::default()
+    };
+    let capabilities = ExecutorCapabilities {
+        memory_budget_bytes: Some(96 * GIB),
+        ..capabilities_with_cores(16)
+    };
+    let resolve = |batch: ProcessBatch| {
+        let (db, request, capabilities) = (db.clone(), request.clone(), capabilities.clone());
+        async move {
+            let plan = ReservationPlan::new(db, &request, Some(&batch));
+            let resolved = plan
+                .resolve_for(
+                    &request,
+                    "device",
+                    "executor",
+                    &capabilities,
+                    0,
+                    resource_profiles::DurationContext {
+                        class: request.command_class,
+                        warmth: ExecutionWarmth::Cold,
+                        now_unix_ms: NOW,
+                    },
+                )
+                .await;
+            (plan, resolved)
+        }
+    };
+
+    // A 2 GiB prior is floored to 18 GiB, and the floor is no measurement.
+    let (_, floored) = resolve(batch(true, vec![inline("build()", Some(floor(18)))])).await;
+    assert_eq!(floored.reservation.memory_bytes, 18 * GIB);
+    assert_eq!(floored.reservation.measured_peak_bytes, None);
+    assert_ne!(
+        floored.reservation.source,
+        ResourceReservationSource::Learned
+    );
+    let stated = floored
+        .reservation
+        .stated
+        .expect("the statement rides along");
+    assert_eq!(stated.floor_bytes, Some(18 * GIB));
+    assert!(!stated.exclusive);
+    let rationale = floored
+        .rationale
+        .stated_admission
+        .clone()
+        .expect("runner-stamped provenance");
+    assert_eq!(rationale.memory_set_by, StatedMemorySetBy::Floor);
+    assert_eq!(rationale.items, [0]);
+    assert_eq!(rationale.classified, CellCommandClass::Other);
+    assert!(
+        floored
+            .memory_basis()
+            .starts_with("priced on 18.0 GiB stated floor ("),
+        "{}",
+        floored.memory_basis()
+    );
+
+    // A larger figure resolution found is left alone, and says so.
+    let mut learned = floored.clone();
+    learned.reservation.memory_bytes = 24 * GIB;
+    learned.reservation.stated = None;
+    learned.rationale.stated_admission = None;
+    ReservationPlan::new(
+        db.clone(),
+        &request,
+        Some(&batch(true, vec![inline("build()", Some(floor(18)))])),
+    )
+    .admission
+    .expect("stated")
+    .apply(&mut learned);
+    assert_eq!(learned.reservation.memory_bytes, 24 * GIB);
+    let rationale = learned.rationale.stated_admission.clone().unwrap();
+    assert_eq!(rationale.memory_set_by, StatedMemorySetBy::Resolved);
+    assert!(
+        learned
+            .memory_basis()
+            .contains("24.0 GiB resolved (stated floor 18.0 GiB)"),
+        "{}",
+        learned.memory_basis()
+    );
+
+    // Floors take the largest in turn and the sum at once.
+    let two = |sequential| {
+        batch(
+            sequential,
+            vec![inline("a", Some(floor(10))), inline("b", Some(floor(8)))],
+        )
+    };
+    assert_eq!(
+        resolve(two(true)).await.1.reservation.memory_bytes,
+        10 * GIB
+    );
+    assert_eq!(
+        resolve(two(false)).await.1.reservation.memory_bytes,
+        18 * GIB
+    );
+
+    // A stated class is learned as itself: stable for identical code,
+    // distinct per body and per class.
+    let classed = |body: &str, class: CellCommandClass| {
+        inline(
+            body,
+            Some(StatedAdmission {
+                class: Some(class),
+                ..floor(18)
+            }),
+        )
+    };
+    let identity = |item: ProcessBatchItem| {
+        ReservationPlan::new(db.clone(), &request, Some(&batch(true, vec![item]))).batch_identities
+            [0]
+        .clone()
+    };
+    let release = identity(classed("build()", CellCommandClass::ReleaseBuild))
+        .expect("a stated class earns an identity");
+    assert_eq!(
+        identity(classed("build()", CellCommandClass::ReleaseBuild)),
+        Some(release.clone())
+    );
+    assert_ne!(
+        identity(classed("other()", CellCommandClass::ReleaseBuild)),
+        Some(release.clone())
+    );
+    assert_ne!(
+        identity(classed("build()", CellCommandClass::CargoCheck)),
+        Some(release)
+    );
+    assert_eq!(identity(inline("build()", Some(floor(18)))), None);
+    assert_eq!(identity(inline("build()", None)), None);
+    // A body carried in argv (bun, the python3 fallback) is cut from the
+    // classified text, but two bodies are still two commands.
+    let argv_body = |program: &str, flag: &str, body: &str| ProcessBatchItem {
+        execution: ProcessBatchExecution::Direct,
+        program: program.into(),
+        args: vec![flag.into(), body.into()],
+        stdin: None,
+        stated_admission: Some(StatedAdmission {
+            class: Some(CellCommandClass::ReleaseBuild),
+            ..floor(18)
+        }),
+        ..cache_batch_item(Vec::new())
+    };
+    for (program, flag) in [("bun", "-e"), ("python3", "-c")] {
+        let first = identity(argv_body(program, flag, "build('a')"));
+        assert!(first.is_some(), "{program}");
+        assert_eq!(identity(argv_body(program, flag, "build('a')")), first);
+        assert_ne!(
+            identity(argv_body(program, flag, "build('b')")),
+            first,
+            "{program}"
+        );
+    }
+
+    // A floor no machine admits refuses the machine outright.
+    let (_, mut small) = fleet_entry("bginf-sp1", "linux", 0, &[]);
+    Arc::make_mut(&mut small.advertisement)
+        .capabilities
+        .memory_budget_bytes = Some(32 * GIB);
+    let mut demand = floored.reservation.clone();
+    demand.stated = Some(cairn_common::executor_protocol::StatedReservation {
+        floor_bytes: Some(64 * GIB),
+        exclusive: false,
+    });
+    let reason =
+        super::selection::stated_floor_rejection(&small, &demand).expect("refused outright");
+    assert!(!super::selection::waits_on_machine(&reason));
+    assert_eq!(
+        reason.describe(),
+        "its caller stated a 64.0 GiB memory floor, and this machine admits at most 32.0 GiB"
+    );
+    assert_eq!(
+        super::selection::stated_floor_rejection(&small, &floored.reservation),
+        None
+    );
+}
+
+/// cairn/8888: a result names an unstated opaque batch's measured peak and
+/// the admission to state next time, at its threshold and not below it, and
+/// a stated floor far above what was measured, and how long the batch waited
+/// to run alone.
+#[test]
+fn a_result_names_the_admission_to_state_or_correct() {
+    use cairn_common::executor_protocol::{
+        BuildJobs, CellExecutionMeta, ExecutionAllocation, NoCapReason, PeakProcess,
+    };
+    let reservation = ResourceReservation {
+        memory_bytes: 2 * GIB,
+        ..ResourceReservation::default()
+    };
+    let base: CellExecutionMeta = serde_json::from_value(serde_json::json!({
+        "slotId": "slot", "cellEpoch": 1, "startedAtUnixMs": 1, "finishedAtUnixMs": 2
+    }))
+    .unwrap();
+    let meta = |peak: u64, rustc: bool, waited_ms: Option<u64>| CellExecutionMeta {
+        peak_rss_bytes: Some(peak),
+        peak_process: rustc.then(|| PeakProcess {
+            bytes: peak / 2,
+            name: Some("rustc".into()),
+        }),
+        allocation: Some(
+            ExecutionAllocation::uncapped(8, NoCapReason::CapNotImplemented, None, 1)
+                .with_build_jobs(BuildJobs {
+                    alone_waited_ms: waited_ms,
+                    ..BuildJobs::new(8)
+                }),
+        ),
+        ..base.clone()
+    };
+    let note = |admission: Option<&super::selection::StatedBatchAdmission>,
+                class: CellCommandClass,
+                peak: u64,
+                rustc: bool,
+                waited: Option<u64>| {
+        super::selection::admission_feedback(
+            admission,
+            class,
+            &reservation,
+            &meta(peak, rustc, waited),
+            "bbs",
+            0,
+        )
+    };
+    let under = note(
+        None,
+        CellCommandClass::Other,
+        15 * GIB + GIB / 2,
+        true,
+        None,
+    )
+    .expect("named");
+    assert!(
+        under.contains("15.5 GiB peak but ran under a 2.0 GiB reservation")
+            && under.contains("admission: {class: \"releaseBuild\", memory: \"18GiB\"}"),
+        "{under}"
+    );
+    let plain = note(None, CellCommandClass::Other, 9 * GIB, false, None).expect("named");
+    assert!(plain.contains("admission: {memory: \"11GiB\"}"), "{plain}");
+    // Below either line, and for classified work, nothing is said.
+    assert_eq!(
+        note(None, CellCommandClass::Other, 7 * GIB, false, None),
+        None
+    );
+    assert_eq!(
+        note(None, CellCommandClass::Other, 3 * GIB, false, None),
+        None
+    );
+    assert_eq!(
+        note(None, CellCommandClass::CargoTest, 15 * GIB, true, None),
+        None
+    );
+
+    let stated = super::selection::StatedBatchAdmission {
+        floor_bytes: Some(64 * GIB),
+        exclusive: true,
+        stated_class: None,
+        classified: CellCommandClass::Other,
+        items: vec![0],
+    };
+    let over = note(
+        Some(&stated),
+        CellCommandClass::Other,
+        4 * GIB,
+        false,
+        Some(192_000),
+    )
+    .expect("named");
+    assert!(
+        over.contains("Waited 3 m 12 s for bbs to be alone")
+            && over.contains("stated memory floor of 64.0 GiB is more than four times the 4.0 GiB"),
+        "{over}"
+    );
+    assert_eq!(
+        note(
+            Some(&stated),
+            CellCommandClass::Other,
+            17 * GIB,
+            false,
+            None
+        ),
+        None,
+        "within four times"
+    );
+}
+
 /// A parallel batch runs as many items at once as it was charged for, so it
 /// is charged for every item it runs together. Charging only its heaviest
 /// item, as a sequential batch rightly is, ran an agent's parallel items one
@@ -4089,6 +4401,7 @@ async fn a_declared_concurrency_and_a_learned_lookup_are_both_on_the_record() {
     // declares: this is about whose number the declared half is.
     request.command_class = CellCommandClass::Other;
     request.resource_reservation = ResourceReservation {
+        stated: None,
         memory_bytes: 0,
         disk_growth_bytes: 0,
         concurrency_units: 1,
@@ -5321,6 +5634,7 @@ fn resolved_process_batch(
                 (
                     format!("command-{index}"),
                     Ok(RunSpec::Shell {
+                        admission: None,
                         command: "true".into(),
                         timeout,
                         args: Vec::new(),
@@ -6206,6 +6520,7 @@ fn a_run_batch_hands_the_catalog_its_cargo_item_and_keeps_its_label_for_display(
         (
             "Warm up".to_string(),
             Ok(RunSpec::Shell {
+                admission: None,
                 command: "echo warm".into(),
                 timeout: None,
                 args: Vec::new(),
@@ -6214,6 +6529,7 @@ fn a_run_batch_hands_the_catalog_its_cargo_item_and_keeps_its_label_for_display(
         (
             "Run exec tests".to_string(),
             Ok(RunSpec::Shell {
+                admission: None,
                 command: "cargo test -p cairn-exec".into(),
                 timeout: None,
                 args: Vec::new(),
@@ -6918,6 +7234,7 @@ fn batch_confinement_follows_the_fence_dial_on_every_repository_shape() {
 #[test]
 fn check_batches_materialize_content_environment() {
     let item = ProcessBatchItem {
+        stated_admission: None,
         header: "protocol".into(),
         stream_id: "protocol".into(),
         execution: ProcessBatchExecution::Direct,
@@ -6961,6 +7278,7 @@ fn check_batches_materialize_content_environment() {
 
 fn env_only_check_item(env: Vec<(String, String)>) -> ProcessBatchItem {
     ProcessBatchItem {
+        stated_admission: None,
         header: "compile".into(),
         stream_id: "compile".into(),
         execution: ProcessBatchExecution::Direct,
@@ -7014,6 +7332,7 @@ fn check_process_batch_preserves_an_explicit_cargo_incremental() {
 #[test]
 fn check_batches_discard_declared_duration_kill_budgets() {
     let item = |header: &str, timeout_ms| ProcessBatchItem {
+        stated_admission: None,
         header: header.into(),
         stream_id: header.into(),
         execution: ProcessBatchExecution::Direct,
@@ -8606,6 +8925,75 @@ async fn a_process_larger_than_a_machine_is_placed_elsewhere_or_refused() {
     };
     assert!(
         diagnostic.contains("no attached machine can hold one process of this work"),
+        "{diagnostic}"
+    );
+}
+
+/// cairn/8888 (harness, cairn://p/cairn/messages/316880): a batch whose stated
+/// memory floor no attached machine admits is refused at once, not left to
+/// wait out its ceiling, and the whole refusal names every machine with the
+/// most it admits.
+#[tokio::test]
+async fn a_stated_floor_no_machine_admits_is_refused_at_once_naming_each_machine() {
+    use cairn_common::executor_protocol::StatedAdmission;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let (pool, db, request) = process_fit_fleet("stated-floor-nowhere.db", 32 * GIB, false).await;
+    announce_posted_rooms(&pool);
+    let batch = ProcessBatch {
+        preview: None,
+        files: Vec::new(),
+        runtime_packages: Vec::new(),
+        sequential: true,
+        stop_on_error: false,
+        sandbox_mode: ProcessSandboxMode::Unconfined,
+        timeout_bases: Vec::new(),
+        items: vec![ProcessBatchItem {
+            execution: ProcessBatchExecution::Direct,
+            program: "uv".into(),
+            args: vec!["run".into(), "-".into()],
+            stdin: Some("build()".into()),
+            stated_admission: Some(StatedAdmission {
+                class: None,
+                memory_bytes: Some(64 * GIB),
+                exclusive: false,
+            }),
+            ..cache_batch_item(Vec::new())
+        }],
+        runner_context_id: None,
+        execution_residency: None,
+        containment: None,
+        node_scratch: None,
+    };
+    let mut request = request;
+    request.command_resource_identity = None;
+    request.command_class = CellCommandClass::Other;
+    let plan = Arc::new(ReservationPlan::new(db, &request, Some(&batch)));
+    let refusal = tokio::time::timeout(
+        Duration::from_secs(2),
+        place_through_dispatcher(&pool, &request, Some(plan)),
+    )
+    .await
+    .expect("refused at once, never left to wait")
+    .expect_err("no machine admits a 64 GiB floor");
+    let CellOutcome::Unavailable { diagnostic, .. } = refusal else {
+        panic!("a refusal, got {refusal:?}");
+    };
+    assert!(
+        diagnostic.starts_with(
+            "no attached machine admits this work's stated memory floor, so nothing ran: "
+        ) && diagnostic.ends_with(
+            "Lower `admission.memory` to what the work needs, or name a machine that admits it with `executor`."
+        ),
+        "{diagnostic}"
+    );
+    for machine in ["bgsrv-ub", "other"] {
+        assert!(diagnostic.contains(machine), "{machine}: {diagnostic}");
+    }
+    assert_eq!(
+        diagnostic
+            .matches("its caller stated a 64.0 GiB memory floor, and this machine admits at most")
+            .count(),
+        2,
         "{diagnostic}"
     );
 }
@@ -11295,6 +11683,7 @@ fn snapshot_aggregates_lifetime_count_and_reservations_across_executors() {
     Arc::make_mut(&mut first.snapshot).resident_occupancy = Some(ResidentOccupancyEvidence {
         process_count: 2,
         reservation: ResourceReservation {
+            stated: None,
             memory_bytes: 1_000,
             disk_growth_bytes: 2_000,
             concurrency_units: 3,
@@ -11307,6 +11696,7 @@ fn snapshot_aggregates_lifetime_count_and_reservations_across_executors() {
     Arc::make_mut(&mut second.snapshot).resident_occupancy = Some(ResidentOccupancyEvidence {
         process_count: 1,
         reservation: ResourceReservation {
+            stated: None,
             memory_bytes: 4_000,
             disk_growth_bytes: 8_000,
             concurrency_units: 5,
@@ -21553,7 +21943,7 @@ fn a_batch_does_not_bind_a_drained_home_or_restore_its_released_route() {
 /// A peer feature a batch can require of its executor, which these tests hold
 /// a job's home to.
 const BATCH_GATE: cairn_common::executor_protocol::PeerFeature =
-    cairn_common::executor_protocol::PeerFeature::OperatorLoginShell;
+    cairn_common::executor_protocol::PeerFeature::StatedAdmission;
 
 /// cairn/5423's specimen with fedora attached and undrained, but speaking the
 /// protocol just below what the batch relies on ([`BATCH_GATE`]).

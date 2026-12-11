@@ -2470,6 +2470,7 @@ pub(super) fn placement_rejection_signature(reason: &PlacementRejectionReason) -
         PlacementRejectionReason::InsufficientVolume { .. } => "insufficientVolume",
         PlacementRejectionReason::ExceedsMemoryCeiling { .. } => "exceedsMemoryCeiling",
         PlacementRejectionReason::ExceedsExecutorMemoryBound { .. } => "exceedsExecutorMemoryBound",
+        PlacementRejectionReason::StatedFloorExceedsBudget { .. } => "statedFloorExceedsBudget",
         PlacementRejectionReason::MemoryKillExcluded { .. } => "memoryKillExcluded",
         PlacementRejectionReason::ProcessTooLarge(_) => "processTooLarge",
         PlacementRejectionReason::ProcessDeferred(_) => "processDeferred",
@@ -2827,6 +2828,7 @@ pub(super) fn repository_locator_name(repository: &RepositoryLocator) -> &'stati
 /// stated one and nothing overruled it.
 pub(super) fn unresolved_rationale(stated: &ResourceReservation) -> ReservationRationale {
     ReservationRationale {
+        stated_admission: None,
         declared_concurrency_units: Some(stated.concurrency_units),
         profile_key: None,
         profile_context: String::new(),
@@ -2917,6 +2919,9 @@ pub(super) fn clamp_declared_concurrency(
 /// here touches admission state; reserving capacity remains the executor's.
 pub(super) struct ReservationPlan {
     pub(super) db: Arc<cairn_db::storage::LocalDb>,
+    /// What the batch's items stated about their admission (cairn/8888),
+    /// applied over the fully resolved reservation and never in place of it.
+    pub(super) admission: Option<StatedBatchAdmission>,
     pub(super) command_class: cairn_common::executor_protocol::CellCommandClass,
     /// Each batch item's identity, index-aligned with the items (`None` for
     /// an item that has none), empty for a single-command request. Learning
@@ -2951,6 +2956,212 @@ pub(super) struct ReservationPlan {
     needs: std::sync::Mutex<HashMap<String, WorkedOutNeeds>>,
     /// Needs worked out since the last [`Self::take_needs_worked_out`].
     needs_worked_out: std::sync::atomic::AtomicU64,
+}
+
+/// What a batch's items stated about their admission, over the whole batch:
+/// one request is one admission, so the floor and the hold cover every item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StatedBatchAdmission {
+    /// The items' floors: the largest of a sequential batch's, whose items
+    /// run one at a time, and the sum of a parallel batch's.
+    pub(super) floor_bytes: Option<u64>,
+    pub(super) exclusive: bool,
+    /// The heaviest class an item stated.
+    pub(super) stated_class: Option<cairn_common::executor_protocol::CellCommandClass>,
+    /// The heaviest class an item's command classifies as on its own.
+    pub(super) classified: cairn_common::executor_protocol::CellCommandClass,
+    /// The items that stated something, by index.
+    pub(super) items: Vec<usize>,
+}
+
+impl StatedBatchAdmission {
+    /// The batch's statement, or `None` when no item stated anything.
+    pub(super) fn of(batch: &ProcessBatch) -> Option<Self> {
+        use cairn_common::executor_protocol::CellCommandClass;
+        let stated: Vec<(usize, cairn_common::executor_protocol::StatedAdmission)> = batch
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                item.stated_admission
+                    .filter(|stated| !stated.is_empty())
+                    .map(|stated| (index, stated))
+            })
+            .collect();
+        if stated.is_empty() {
+            return None;
+        }
+        let floors = stated.iter().filter_map(|(_, stated)| stated.memory_bytes);
+        let floor_bytes = if batch.sequential {
+            floors.max()
+        } else {
+            floors.reduce(u64::saturating_add)
+        };
+        Some(Self {
+            floor_bytes,
+            exclusive: stated.iter().any(|(_, stated)| stated.exclusive),
+            stated_class: stated
+                .iter()
+                .filter_map(|(_, stated)| stated.class)
+                .reduce(CellCommandClass::heavier),
+            classified: batch
+                .items
+                .iter()
+                .map(|item| CellCommandClass::classify(&item.classified_command()))
+                .fold(CellCommandClass::Other, CellCommandClass::heavier),
+            items: stated.iter().map(|(index, _)| *index).collect(),
+        })
+    }
+
+    /// Apply the statement over a fully resolved figure: the floor raises its
+    /// memory and is recorded beside it, and nothing it states becomes a
+    /// measurement (tenet 946).
+    pub(super) fn apply(&self, resolved: &mut resource_profiles::ResolvedResourceProfile) {
+        use cairn_common::executor_protocol::{
+            StatedAdmissionRationale, StatedMemorySetBy, StatedReservation,
+        };
+        let resolved_bytes = resolved.reservation.memory_charge_bytes();
+        let memory_set_by = match self.floor_bytes {
+            Some(floor) if floor > resolved_bytes => {
+                resolved.reservation.memory_bytes = resolved.reservation.memory_bytes.max(floor);
+                StatedMemorySetBy::Floor
+            }
+            _ => StatedMemorySetBy::Resolved,
+        };
+        resolved.reservation.stated = Some(StatedReservation {
+            floor_bytes: self.floor_bytes,
+            exclusive: self.exclusive,
+        });
+        resolved.rationale.stated_admission = Some(StatedAdmissionRationale {
+            classified: self.classified,
+            stated_class: self.stated_class,
+            floor_bytes: self.floor_bytes,
+            resolved_bytes,
+            memory_set_by,
+            exclusive: self.exclusive,
+            items: self.items.clone(),
+        });
+    }
+}
+
+/// What a run's result says about the admission it ran under (cairn/8888),
+/// read from the completion's measured peak against the reservation the
+/// machine admitted it at, or `None` when there is nothing to say:
+///
+/// - how long it waited for `machine` to be alone, when it did;
+/// - for work nothing stated and nothing classified, whose measured peak was
+///   at least four times its reservation and at least 4 GiB, the exact
+///   `admission` to state next time;
+/// - for a stated floor more than four times the measured peak, the measured
+///   figure, so the statement is corrected rather than copied forward.
+pub(crate) fn admission_feedback(
+    admission: Option<&StatedBatchAdmission>,
+    class: cairn_common::executor_protocol::CellCommandClass,
+    reservation: &ResourceReservation,
+    metadata: &cairn_common::executor_protocol::CellExecutionMeta,
+    machine: &str,
+    placement_waited_ms: u64,
+) -> Option<String> {
+    const GIB: u64 = 1 << 30;
+    const LINE_FACTOR: u64 = 4;
+    let mut lines = Vec::new();
+    if let Some(floor) = admission.and_then(|admission| admission.floor_bytes) {
+        if placement_waited_ms >= 1_000 {
+            lines.push(format!(
+                "Waited {} for a machine with room for its {} stated memory floor.",
+                spoken_duration(placement_waited_ms),
+                cairn_common::executor_protocol::describe_gib(floor)
+            ));
+        }
+    }
+    let waited_ms = metadata
+        .allocation
+        .as_ref()
+        .and_then(|allocation| allocation.build_jobs)
+        .and_then(|jobs| jobs.alone_waited_ms)
+        .unwrap_or(0);
+    if waited_ms >= 1_000 {
+        lines.push(format!(
+            "Waited {} for {machine} to be alone before starting: its caller stated exclusive admission, and work admitted before it had to end first. The wait was not charged to any item's timeout.",
+            spoken_duration(waited_ms)
+        ));
+    }
+    let peak = metadata.peak_rss_bytes.unwrap_or(0);
+    let charged = reservation.memory_charge_bytes();
+    let gib = |bytes: u64| cairn_common::executor_protocol::describe_gib(bytes);
+    // The floor to state: the peak with about 15% margin, a whole GiB.
+    let suggest = |bytes: u64| (bytes.saturating_mul(115) / 100).div_ceil(GIB).max(1);
+    match admission {
+        None if class == cairn_common::executor_protocol::CellCommandClass::Other
+            && peak >= 4 * GIB
+            && peak >= charged.saturating_mul(LINE_FACTOR) =>
+        {
+            let rustc = metadata
+                .peak_process
+                .as_ref()
+                .and_then(|process| process.name.as_deref())
+                == Some("rustc");
+            let statement = if rustc {
+                format!(
+                    "admission: {{class: \"releaseBuild\", memory: \"{}GiB\"}}",
+                    suggest(peak)
+                )
+            } else {
+                format!("admission: {{memory: \"{}GiB\"}}", suggest(peak))
+            };
+            let class_note = if rustc {
+                " Its largest process was rustc, so name the cargo class it runs (releaseBuild for a release build)."
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "This batch measured a {} peak but ran under a {} reservation: its command classifies as `other`, so Cairn could not see what it runs. State `{statement}` next time.{class_note}",
+                gib(peak),
+                gib(charged)
+            ));
+        }
+        Some(admission) => {
+            if let Some(floor) = admission
+                .floor_bytes
+                .filter(|floor| peak > 0 && *floor > peak.saturating_mul(LINE_FACTOR))
+            {
+                lines.push(format!(
+                    "Its stated memory floor of {} is more than four times the {} it measured; state about `memory: \"{}GiB\"` next time rather than copying this one forward.",
+                    gib(floor),
+                    gib(peak),
+                    suggest(peak)
+                ));
+            }
+        }
+        None => {}
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// `3 m 12 s`, `40 s`.
+fn spoken_duration(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    match (seconds / 3_600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, s) => format!("{s} s"),
+        (0, m, s) => format!("{m} m {s} s"),
+        (h, m, _) => format!("{h} h {m} m"),
+    }
+}
+
+/// A machine whose admission budget is below a caller's stated memory floor
+/// can never take the work, however idle it is: a hard rejection, so a batch
+/// no eligible machine can hold is refused at once rather than left to wait
+/// out its ceiling.
+pub(super) fn stated_floor_rejection(
+    entry: &ExecutorConnectionState,
+    demand: &ResourceReservation,
+) -> Option<PlacementRejectionReason> {
+    let floor_bytes = demand.stated.and_then(|stated| stated.floor_bytes)?;
+    let budget_bytes = entry.advertisement.capabilities.memory_budget_bytes?;
+    (floor_bytes > budget_bytes).then_some(PlacementRejectionReason::StatedFloorExceedsBudget {
+        floor_bytes,
+        budget_bytes,
+    })
 }
 
 /// One machine context's needs for a request, and what they were derived from.
@@ -3005,16 +3216,35 @@ impl ReservationPlan {
                     .iter()
                     .enumerate()
                     .map(|(index, item)| {
-                        let command = super::narrow_compile::item_command(item);
-                        let class =
-                            cairn_common::executor_protocol::CellCommandClass::classify(&command);
+                        let command = item.classified_command();
+                        // Raised to what its caller stated; inline code is
+                        // classified by its program alone.
+                        let class = item.command_class();
+                        let stated_class = item.stated_admission.and_then(|stated| stated.class);
                         let narrow = item.command_resource_identity.is_none()
+                            && stated_class.is_none()
                             && class.compiles_rust()
                             && memory_classes.get(index)
                                 == Some(&crate::execution::selection::MemoryClass::Narrow);
-                        let identity = item.command_resource_identity.clone().or_else(|| {
-                            resource_profiles::ad_hoc_identity(&request.project_id, &command, class)
-                        });
+                        let identity =
+                            item.command_resource_identity
+                                .clone()
+                                .or_else(|| match stated_class {
+                                    Some(stated) => resource_profiles::stated_identity(
+                                        &request.project_id,
+                                        // The whole workload, not the classified text: an
+                                        // inline body in argv is cut from that, and two
+                                        // bodies are two commands.
+                                        &super::narrow_compile::item_command(item),
+                                        item.stdin.as_deref(),
+                                        stated,
+                                    ),
+                                    None => resource_profiles::ad_hoc_identity(
+                                        &request.project_id,
+                                        &command,
+                                        class,
+                                    ),
+                                });
                         let suite = match narrow {
                             true => Some(resource_profiles::narrow_class_suite_key(
                                 &request.project_id,
@@ -3055,8 +3285,10 @@ impl ReservationPlan {
         }
         needs_scopes.sort();
         needs_scopes.dedup();
+        let admission = batch.and_then(StatedBatchAdmission::of);
         Self {
             db,
+            admission,
             command_class: request.command_class,
             batch_identities: batch_suites
                 .iter()
@@ -3296,6 +3528,9 @@ impl ReservationPlan {
                 process_evidence,
             };
             resolved.stamp_measured_peak(capabilities.memory_budget_bytes, slot_width);
+            if let Some(admission) = &self.admission {
+                admission.apply(&mut resolved);
+            }
             return resolved;
         }
         // Whether the caller declared concurrency is decided here, before the
@@ -3362,6 +3597,12 @@ impl ReservationPlan {
             resolved.process_evidence = self.process_evidence(&context).await;
             resolved.charge_measured_peak(capabilities.memory_budget_bytes, slot_width);
             resolved.charge_class_prior(prior_share_ceiling(capabilities));
+        }
+        // Last, over everything resolution found: learned, fleet, prior, kill
+        // floor and measured peak. Never as a `Declared` reservation, which
+        // would skip that evidence.
+        if let Some(admission) = &self.admission {
+            admission.apply(&mut resolved);
         }
         resolved
     }

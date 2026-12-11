@@ -5536,6 +5536,7 @@ mod rationale_tests {
 
     fn rationale(sample_count: u64, declared: Option<u32>) -> ReservationRationale {
         ReservationRationale {
+            stated_admission: None,
             declared_concurrency_units: declared,
             profile_key: Some("check:rust".into()),
             profile_context: "device:executor on macos/aarch64 with toolchains [rust]".into(),
@@ -13083,6 +13084,7 @@ pub(crate) mod tests {
                     ),
                 },
                 reservation: ResourceReservation {
+                    stated: None,
                     memory_bytes: 2 * 1024 * 1024 * 1024,
                     disk_growth_bytes: 4 * 1024 * 1024 * 1024,
                     concurrency_units: 1,
@@ -13091,6 +13093,7 @@ pub(crate) mod tests {
                     test_phase: None,
                 },
                 reservation_rationale: ReservationRationale {
+                    stated_admission: None,
                     declared_concurrency_units: Some(1),
                     profile_key: Some("check:rust".into()),
                     profile_context: "device:executor on linux/x86_64 with toolchains [rust]"

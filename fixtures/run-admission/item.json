@@ -1,0 +1,9 @@
+{
+  "description": "A run item stating admission for nested work Cairn cannot see (cairn/8888), as every SDK sends it, and the canonical statement the run grammar (cairn_common::run_admission) reads it into. The Rust, TypeScript and Python SDK tests each read this file, so the three wire shapes cannot drift apart.",
+  "item": {
+    "code": "import subprocess\nsubprocess.run(['cargo', 'build', '--release', '-j4'], check=True)\n",
+    "interpreter": "python",
+    "admission": { "class": "releaseBuild", "memory": "18GiB", "exclusive": true }
+  },
+  "canonical": { "class": "releaseBuild", "memory": 19327352832, "exclusive": true }
+}

@@ -95,6 +95,36 @@ pub struct RunItem {
     /// the sole item in its batch and cannot carry batch execution options.
     #[serde(default, rename = "waitFor")]
     pub(crate) wait_for: Option<WaitFor>,
+    /// What the caller stated about the admission of work this item runs out
+    /// of Cairn's sight, already read into its canonical shape by
+    /// `cairn_common::run_admission` (cairn/8888). Present only on a process
+    /// item that states something.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) admission: Option<RunItemAdmission>,
+}
+
+/// A run item's `admission` in canonical form: a class by wire name, a floor
+/// in bytes, and `exclusive` only when true.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RunItemAdmission {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) class: Option<cairn_common::executor_protocol::CellCommandClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) memory: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) exclusive: bool,
+}
+
+impl RunItemAdmission {
+    /// The statement as it travels on its process item.
+    pub(crate) fn stated(self) -> cairn_common::executor_protocol::StatedAdmission {
+        cairn_common::executor_protocol::StatedAdmission {
+            class: self.class,
+            memory_bytes: self.memory,
+            exclusive: self.exclusive,
+        }
+    }
 }
 
 /// Ad-hoc, one-shot wait condition owned by the originating `run` tool call.
@@ -188,6 +218,8 @@ pub enum RunSpec {
         command: String,
         timeout: Option<u32>,
         args: Vec<String>,
+        /// What the item's caller stated about its admission (cairn/8888).
+        admission: Option<cairn_common::executor_protocol::StatedAdmission>,
     },
     /// A resolved skill script: interpreter program + full argv (script path
     /// included), executed directly (not through a shell).
@@ -201,6 +233,8 @@ pub enum RunSpec {
         /// for every other Script (skill scripts, `bun -e`, the `python3 -c`
         /// fallback), which leave stdin inherited.
         stdin: Option<String>,
+        /// What the item's caller stated about its admission (cairn/8888).
+        admission: Option<cairn_common::executor_protocol::StatedAdmission>,
     },
     /// A proxied MCP `tools/call` (`cairn://mcp/<server>/<tool>`). Not a
     /// process exec — dispatched through the host `McpGateway`, to a configured

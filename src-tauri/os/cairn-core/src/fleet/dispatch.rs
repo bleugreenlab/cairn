@@ -3725,6 +3725,7 @@ impl Fleet {
             .into();
         }
         let batch_profile_identities = plan.batch_identities.clone();
+        let stated_admission = plan.admission.clone();
         let request_suite = plan.suite.clone();
         let batch_suites: Vec<Option<String>> = plan
             .batch_suites
@@ -4446,6 +4447,7 @@ impl Fleet {
                     placement: Some(placement),
                 },
                 pace: None,
+                admission_note: None,
             };
         }
         let mut pace = None;
@@ -4663,6 +4665,17 @@ impl Fleet {
                 }
             }
         }
+        let admission_note = match &outcome {
+            CellOutcome::Completed { metadata, .. } => super::selection::admission_feedback(
+                stated_admission.as_ref(),
+                admission_request.command_class,
+                &admission_request.resource_reservation,
+                metadata,
+                &self.executor_name_for_text(&selected.executor_id),
+                granted_at_unix_ms.saturating_sub(admission_request.waiting_since_unix_ms),
+            ),
+            _ => None,
+        };
         guard.disarm();
         ExecutedRequest {
             outcome,
@@ -4676,6 +4689,7 @@ impl Fleet {
                 placement: Some(placement),
             },
             pace,
+            admission_note,
         }
     }
 
@@ -5491,24 +5505,34 @@ pub(super) fn serialize_process_batch(
         if item_sandbox_mode.is_some() {
             log::info!("check-command exemption: running declared check {header:?} unfenced");
         }
-        let (execution, program, args, stdin, timeout) = match spec {
+        let (execution, program, args, stdin, timeout, stated_admission) = match spec {
             RunSpec::Shell {
                 command,
                 timeout,
                 args: shell_args,
+                admission,
             } => (
                 ProcessBatchExecution::NativeShell,
                 String::new(),
                 std::iter::once(command).chain(shell_args).collect(),
                 None,
                 timeout,
+                admission,
             ),
             RunSpec::Script {
                 program,
                 args,
                 timeout,
                 stdin,
-            } => (ProcessBatchExecution::Direct, program, args, stdin, timeout),
+                admission,
+            } => (
+                ProcessBatchExecution::Direct,
+                program,
+                args,
+                stdin,
+                timeout,
+                admission,
+            ),
             RunSpec::McpCall(_)
             | RunSpec::ResponseCall { .. }
             | RunSpec::ModelDoor { .. }
@@ -5519,6 +5543,7 @@ pub(super) fn serialize_process_batch(
             }
         };
         items.push(ProcessBatchItem {
+            stated_admission,
             header,
             stream_id: format!("{}:{index}", batch.tool_use_id),
             execution,
@@ -5848,6 +5873,9 @@ pub(crate) struct ExecutedRequest {
     /// For a completed batch, how its items stood against what their machine
     /// had learned to expect of them.
     pub(crate) pace: Option<BatchPace>,
+    /// For a completed batch, what its result says about the admission it
+    /// ran under ([`super::selection::admission_feedback`]).
+    pub(crate) admission_note: Option<String>,
 }
 
 /// What a machine had learned to expect of a completed batch's items, read
@@ -5877,6 +5905,7 @@ impl From<CellOutcome> for ExecutedRequest {
             above_ceiling: None,
             account: CellAccount::default(),
             pace: None,
+            admission_note: None,
         }
     }
 }

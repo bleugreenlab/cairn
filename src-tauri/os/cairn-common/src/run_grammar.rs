@@ -32,6 +32,7 @@ pub const RUN_ITEM_KEYS: &[&str] = &[
     "repl",
     "background",
     "waitFor",
+    crate::run_admission::ADMISSION_KEY,
 ];
 
 /// Keys an item's `payload` accepts.
@@ -52,6 +53,7 @@ pub fn normalize_run_input(raw: &Value) -> Result<(Value, Vec<Adjustment>), Stri
     let mut adjustments = Vec::new();
     let mut findings = Vec::new();
     let all_keys: Vec<&str> = RUN_CALL_KEYS.iter().chain(RUN_ITEM_KEYS).copied().collect();
+    crate::run_admission::gather_admission(call, "", &mut adjustments, &mut findings);
     normalize_keys(call, &all_keys, "", &mut adjustments, &mut findings);
 
     let had_commands = call.get("commands").is_some_and(Value::is_array);
@@ -92,7 +94,14 @@ pub fn normalize_run_input(raw: &Value) -> Result<(Value, Vec<Adjustment>), Stri
             .chain(RUN_ITEM_PAYLOAD_KEYS)
             .copied()
             .collect();
+        crate::run_admission::gather_admission(item, &prefix, &mut adjustments, &mut findings);
         normalize_keys(item, &item_keys, &prefix, &mut adjustments, &mut findings);
+        crate::run_admission::normalize_item_admission(
+            item,
+            index,
+            &mut adjustments,
+            &mut findings,
+        );
         if item.contains_key("commands") {
             findings.push(format!("`commands[{index}].commands` cannot name a nested batch; split it into a separate run call"));
         }

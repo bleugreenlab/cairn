@@ -264,6 +264,7 @@ pub(crate) fn build_check_batch_wire(
                 &item.input_hash,
             ),
             process: ProcessBatchItem {
+                stated_admission: None,
                 header: item.name.clone(),
                 stream_id: item.stream_id.clone(),
                 execution: ProcessBatchExecution::Direct,
@@ -373,6 +374,7 @@ pub(crate) fn declared_check_reservation(
     _resource_class: CheckResourceClass,
 ) -> ResourceReservation {
     ResourceReservation {
+        stated: None,
         memory_bytes: 0,
         disk_growth_bytes: 0,
         concurrency_units: 0,

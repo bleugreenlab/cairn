@@ -324,6 +324,7 @@ mod tests {
 
     fn item(command: &str) -> ProcessBatchItem {
         ProcessBatchItem {
+            stated_admission: None,
             header: "item".into(),
             stream_id: "s:0".into(),
             execution: ProcessBatchExecution::NativeShell,

@@ -5923,6 +5923,55 @@ impl CellCommandClass {
         )
     }
 
+    /// The classes a caller may state for work it runs out of Cairn's sight
+    /// ([`StatedAdmission::class`]): every class but `Other`, which states
+    /// nothing.
+    pub const STATABLE: [Self; 7] = [
+        Self::ReleaseBuild,
+        Self::CargoClippy,
+        Self::CargoTest,
+        Self::CargoCheck,
+        Self::Build,
+        Self::Typecheck,
+        Self::Vitest,
+    ];
+
+    /// What a class asks of a machine's admission, heaviest highest:
+    /// ReleaseBuild > CargoClippy > CargoTest > CargoCheck > Build >
+    /// Typecheck > Vitest > Other. It orders classes for one purpose, the
+    /// raise-only resolution of a classified class against a stated one
+    /// ([`Self::heavier`]); it is not the order [`Self::classify`] tests
+    /// command text in, which is a detection order.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::ReleaseBuild => 7,
+            Self::CargoClippy => 6,
+            Self::CargoTest => 5,
+            Self::CargoCheck => 4,
+            Self::Build => 3,
+            Self::Typecheck => 2,
+            Self::Vitest => 1,
+            Self::Other => 0,
+        }
+    }
+
+    /// The heavier of two classes by [`Self::rank`]; `self` on a tie.
+    pub fn heavier(self, other: Self) -> Self {
+        if other.rank() > self.rank() {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// The class whose wire name ([`Self::as_str`]) is `name`.
+    pub fn from_wire_name(name: &str) -> Option<Self> {
+        Self::STATABLE
+            .into_iter()
+            .chain([Self::Other])
+            .find(|class| class.as_str() == name)
+    }
+
     pub fn classify(command: &str) -> Self {
         let command = command.to_ascii_lowercase();
         if command.contains("publish-leg.ts build") || command.contains("publish:leg build") {
@@ -10917,7 +10966,10 @@ pub struct LearnedResourceEstimate {
 /// moves. An older runner never sets the field, and a newer executor runs every
 /// item as before. The run request's filing shape (`FencedCommandTarget`)
 /// changes too, but it is runner-local and never crosses to an executor.
-/// Older executors: gated by [`PeerFeature::OperatorLoginShell`].
+/// Older executors: raises the minimum to this version, because version 198
+/// (cairn/8888) would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`], and every attached executor has
+/// carried the operator environment since this version published.
 ///
 /// cairn/8272 does not move the number. Resident policies now carry only
 /// session/explicit writable extras, never runner-account defaults. Executors
@@ -11273,7 +11325,26 @@ pub struct LearnedResourceEstimate {
 /// placement input that is never serialized into a frame, and the kinds a
 /// publisher was enrolled for live in the runner's fleet settings, so no
 /// executor sees either; an older executor gets nothing wrong.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 197;
+///
+/// Version 198 (cairn/8888) lets a `run` item state the admission of work
+/// the executor cannot see inside it. [`ProcessBatchItem`] gains a defaulted
+/// `statedAdmission` ([`StatedAdmission`]), [`ResourceReservation`] a
+/// defaulted `stated` ([`StatedReservation`]: the floor the runner folded
+/// into `memoryBytes`, and whether the work holds the machine alone),
+/// [`AloneReason`] the variant `callerStated`, [`BuildJobs`] a defaulted
+/// `callerStated` echo, and [`ReservationRationale`] a runner-stamped
+/// `statedAdmission`. [`Need::of`] reads the reservation's statement on both
+/// sides: stated work keeps no interactive memory exemption, and an exclusive
+/// request is not admitted beside a lane running alone. The executor holds a
+/// stated-exclusive request's machine alone from its claim until its command
+/// is released after its tree is gone. What a runner gets wrong talking to an
+/// older executor: that executor drops the statement, so it admits compile
+/// and unclassified work beside a request whose caller stated that it runs
+/// alone, admits interactive work under its stated floor, and cannot decode a
+/// hold of the new reason in its own room. A batch stating a floor or
+/// exclusive admission is therefore placed only on a peer at this version.
+/// Older executors: gated by [`PeerFeature::StatedAdmission`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 198;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -11379,10 +11450,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// A [`ProcessBatchItem`] may run in the operator's login-shell
-    /// environment. An older peer drops the field and runs an operator act
-    /// without it, so such a batch is not placed there.
-    OperatorLoginShell,
     /// Peer weight transfer: the executor reports its weight holdings, serves
     /// granted blobs, and fetches from peer sources. An older peer is never
     /// chosen as a holder and is never given peer sources.
@@ -11411,11 +11478,15 @@ pub enum PeerFeature {
     /// [`ResidentProcessKind::BranchPreview`]. An older peer cannot decode
     /// them, so no branch preview is held or spawned there.
     BranchPreviewResidency,
+    /// A batch whose caller stated a memory floor or exclusive admission
+    /// ([`StatedAdmission`]). An older peer drops the statement: it admits
+    /// interactive work under the floor and compile work beside the hold, so
+    /// such a batch is not placed there.
+    StatedAdmission,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::OperatorLoginShell,
         Self::BlobPeerTransfer,
         Self::OperatorUnsandboxed,
         Self::PreviewSandbox,
@@ -11423,6 +11494,7 @@ impl PeerFeature {
         Self::LocalWeightReuse,
         Self::ResidencyBesideAlone,
         Self::BranchPreviewResidency,
+        Self::StatedAdmission,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -11433,7 +11505,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::OperatorLoginShell => "OperatorLoginShell",
             Self::BlobPeerTransfer => "BlobPeerTransfer",
             Self::OperatorUnsandboxed => "OperatorUnsandboxed",
             Self::PreviewSandbox => "PreviewSandbox",
@@ -11441,13 +11512,13 @@ impl PeerFeature {
             Self::LocalWeightReuse => "LocalWeightReuse",
             Self::ResidencyBesideAlone => "ResidencyBesideAlone",
             Self::BranchPreviewResidency => "BranchPreviewResidency",
+            Self::StatedAdmission => "StatedAdmission",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::OperatorLoginShell => "an operator act in the operator's login-shell environment",
             Self::BlobPeerTransfer => "weight files pulled from a LAN peer",
             Self::OperatorUnsandboxed => "an accepted operator act run with no sandbox",
             Self::PreviewSandbox => "a branch preview's confinement",
@@ -11457,6 +11528,9 @@ impl PeerFeature {
             Self::LocalWeightReuse => "weight files reused from elsewhere on the machine",
             Self::ResidencyBesideAlone => "a residency acquired beside a lane running alone",
             Self::BranchPreviewResidency => "a branch preview's residency and processes",
+            Self::StatedAdmission => {
+                "a batch whose caller stated a memory floor or exclusive admission"
+            }
         }
     }
 }
@@ -11568,8 +11642,8 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v189 executor sends, as v189's serializer writes
-    /// them (its wire shape is v184's recording with v189's number), read by
+    /// The frames a deployed v190 executor sends, as v190's serializer writes
+    /// them (its wire shape is v184's recording with v190's number), read by
     /// today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
@@ -11580,32 +11654,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v189/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v190/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v189/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v190/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v189/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v190/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v189 Hello decodes as a Hello");
+            panic!("a v190 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v189"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v190"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v189 batch Result decodes as a completed outcome");
+            panic!("a v190 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -13956,6 +14030,62 @@ pub struct ResourceReservation {
     /// demand fails closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_phase: Option<TestPhaseEvidence>,
+    /// What the work's caller stated about its admission, as the runner
+    /// applied it (cairn/8888): a memory floor already folded into
+    /// `memory_bytes`, and whether the work holds its machine alone. Read by
+    /// [`Need::of`] on both sides, so placement and the executor's ledger
+    /// judge stated work by one rule (tenet 834). `None` for work whose caller
+    /// stated nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stated: Option<StatedReservation>,
+}
+
+/// What a caller's statement about its work ([`StatedAdmission`]) asks of a
+/// reservation, once the runner has applied it. The floor is never a
+/// measurement (tenet 946): it raises `memory_bytes` and is recorded here and
+/// in [`ReservationRationale::stated_admission`], never in
+/// `measured_peak_bytes` or a learned profile.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StatedReservation {
+    /// The stated memory floor, summed over a parallel batch's items and the
+    /// largest of a sequential batch's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_bytes: Option<u64>,
+    /// The work holds its machine alone ([`AloneReason::CallerStated`]) from
+    /// admission until its process tree is gone.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exclusive: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// What a caller stated about the admission of one `run` item whose real
+/// workload Cairn cannot see: inline code, or a script that compiles
+/// (cairn/8888). Every key raises, none lowers: `class` only ever raises the
+/// class the item's command classifies as ([`CellCommandClass::heavier`]),
+/// `memory_bytes` is a floor over the fully resolved reservation, and
+/// `exclusive` holds the machine alone for the whole batch. The runner
+/// validates it before placement and carries it on the item; the executor
+/// echoes it on the command's record ([`BuildJobs::caller_stated`]).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StatedAdmission {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<CellCommandClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exclusive: bool,
+}
+
+impl StatedAdmission {
+    /// Whether it states nothing at all.
+    pub fn is_empty(&self) -> bool {
+        self.class.is_none() && self.memory_bytes.is_none() && !self.exclusive
+    }
 }
 
 /// A suite's test phase as measured on one machine: rise-only high-water
@@ -14003,6 +14133,7 @@ impl Default for ResourceReservation {
             source: ResourceReservationSource::Unmeasured,
             measured_peak_bytes: None,
             test_phase: None,
+            stated: None,
         }
     }
 }
@@ -14041,6 +14172,11 @@ impl ResourceReservation {
         self.memory_bytes.max(self.measured_peak_bytes.unwrap_or(0))
     }
 
+    /// Whether the work's caller stated that it holds its machine alone.
+    pub fn stated_exclusive(&self) -> bool {
+        self.stated.is_some_and(|stated| stated.exclusive)
+    }
+
     /// What a lane of this work is charged once its test phase has been
     /// observed, running `concurrent_tests` tests at once: the larger of the
     /// measured test-phase peak and the measured per-test figure at this
@@ -14052,9 +14188,16 @@ impl ResourceReservation {
     /// their peaks, never averaged.
     pub fn test_phase_charge_bytes(&self, concurrent_tests: u32) -> Option<u64> {
         let evidence = self.test_phase?;
+        // A caller's stated floor covers the whole work, its test phase
+        // included, so the step-down never goes below it.
+        let floor = self
+            .stated
+            .and_then(|stated| stated.floor_bytes)
+            .unwrap_or(0);
         Some(
             evidence
                 .bytes_at(concurrent_tests)
+                .max(floor)
                 .min(self.memory_charge_bytes()),
         )
     }
@@ -15022,6 +15165,14 @@ pub struct Need {
     /// it compiles it is never held by capacity. An interactive compile needs
     /// the room any compile does ([`fits`]).
     pub interactive: bool,
+    /// Its caller stated a memory floor or exclusive admission for it
+    /// ([`ResourceReservation::stated`]). Stated work is fitted on memory
+    /// even when interactive: the statement exists because the work holds
+    /// more than its command shows.
+    pub stated: bool,
+    /// Its caller stated that it holds the machine alone: it is not admitted
+    /// beside another lane that runs alone ([`fits`]).
+    pub exclusive: bool,
     /// What the work asks of the fresh-pipe floor.
     pub work: crate::pipe_health::PipeFloorWork,
     /// Whether the work needs a cell on the machine's build volume.
@@ -15074,6 +15225,8 @@ impl Need {
             compile,
             unclassified: class == CellCommandClass::Other && kind == CellAdmissionKind::Command,
             interactive,
+            stated: reservation.stated.is_some(),
+            exclusive: reservation.stated_exclusive(),
             work,
             needs_build_volume,
             provisions: provisions.map(str::to_string),
@@ -15407,8 +15560,12 @@ pub fn fits(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
     // on memory and by an alone hold, never by capacity: admitted on a
     // 512 MiB guess beside a starting workspace lane, a script that compiled
     // 17 GiB took the lane down with it (cairn/8490).
+    //
+    // Work whose caller stated a floor or exclusive admission keeps no
+    // exemption: the statement says it holds what its command does not show
+    // (cairn/8888).
     let compile_company = room.compiling > 0 || room.alone.is_some();
-    let memory_exempt = need.interactive && !need.compile;
+    let memory_exempt = need.interactive && !need.compile && !need.stated;
     if memory_exempt && !(need.unclassified && compile_company) {
         return Ok(());
     }
@@ -15422,7 +15579,7 @@ pub fn fits(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
             alone_beside,
         })
     };
-    if need.compile || need.unclassified {
+    if need.compile || need.unclassified || need.exclusive {
         if let Some(alone) = &room.alone {
             return Err(memory_short(
                 need.memory_bytes.saturating_add(alone.charge_bytes),
@@ -16240,6 +16397,127 @@ mod room_tests {
         };
         room.closures.push(volume.clone());
         assert_eq!(fits(&room, &interactive), Err(RoomShort::Closed(volume)));
+    }
+
+    /// cairn/8888 review: a lane's step-down to its learned test phase never
+    /// gives back a caller's stated floor, in the charge or the budget it
+    /// holds, and without a floor the step-down is as it was.
+    #[test]
+    fn a_stated_floor_holds_through_the_test_phase() {
+        let lane = |stated: Option<StatedReservation>| ResourceReservation {
+            test_phase: Some(TestPhaseEvidence {
+                peak_bytes: 4 * GIB,
+                bytes_per_concurrent_test: GIB / 2,
+            }),
+            stated,
+            ..reservation(20 * GIB)
+        };
+        let unstated = lane(None);
+        let stepped = unstated.test_phase_charge_bytes(4).unwrap();
+        assert!(stepped < 20 * GIB / 2, "{stepped}");
+        let floored = lane(Some(StatedReservation {
+            floor_bytes: Some(18 * GIB),
+            exclusive: false,
+        }));
+        assert_eq!(floored.test_phase_charge_bytes(4), Some(18 * GIB));
+        let (charged, _) = lane_memory_charge(
+            &floored,
+            Some(LanePhase::Test {
+                since_unix_ms: 1,
+                tests: 4,
+            }),
+            Some(BuildJobs::new(4).with_test_threads(&floored)),
+        );
+        assert!(charged >= 18 * GIB, "{charged}");
+    }
+
+    /// cairn/8888: interactive work whose caller stated a floor or exclusive
+    /// admission keeps no memory exemption, an exclusive request is not
+    /// admitted beside a lane running alone, and plain interactive work keeps
+    /// what it had.
+    #[test]
+    fn stated_interactive_work_is_fitted_on_memory_and_exclusive_work_waits_for_alone() {
+        let stated = |memory_bytes: u64, floor: Option<u64>, exclusive: bool| {
+            Need::of(
+                &ResourceReservation {
+                    stated: Some(StatedReservation {
+                        floor_bytes: floor,
+                        exclusive,
+                    }),
+                    ..reservation(memory_bytes)
+                },
+                CellCommandClass::Other,
+                crate::wire_vocabulary::CellAdmissionKind::Command,
+                true,
+                PipeFloorWork::Process,
+                true,
+                None,
+                CompileSlots::of(32),
+            )
+        };
+        let with_available = |available: u64| {
+            let mut room = idle();
+            room.memory = Some(MemoryRoom {
+                available_bytes: available,
+                owed_bytes: 0,
+                total_bytes: available,
+            });
+            room
+        };
+        // A 16 GiB floor, no class: refused on an idle 8 GiB room, admitted
+        // on a 32 GiB one.
+        let floored = stated(16 * GIB, Some(16 * GIB), false);
+        assert!(floored.stated && floored.interactive && !floored.compile);
+        assert!(matches!(
+            fits(&with_available(8 * GIB), &floored),
+            Err(RoomShort::Memory(_))
+        ));
+        assert_eq!(fits(&with_available(32 * GIB), &floored), Ok(()));
+        // Exclusive alone loses the exemption too.
+        let exclusive = stated(16 * GIB, None, true);
+        assert!(exclusive.stated && exclusive.exclusive);
+        assert!(fits(&with_available(8 * GIB), &exclusive).is_err());
+        // Plain interactive work keeps it.
+        let plain = need(16 * GIB, CellCommandClass::Other, true);
+        assert!(!plain.stated && !plain.exclusive);
+        assert_eq!(fits(&with_available(8 * GIB), &plain), Ok(()));
+        // An exclusive `vitest` is neither compile nor unclassified, and still
+        // waits for a lane that runs alone.
+        let mut alone = with_available(120 * GIB);
+        alone.alone = Some(AloneRoom {
+            hold: AloneHold {
+                request_id: "r1".into(),
+                reason: AloneReason::CallerStated,
+            },
+            charge_bytes: 20 * GIB,
+        });
+        let vitest = Need::of(
+            &ResourceReservation {
+                stated: Some(StatedReservation {
+                    floor_bytes: None,
+                    exclusive: true,
+                }),
+                ..reservation(GIB)
+            },
+            CellCommandClass::Vitest,
+            crate::wire_vocabulary::CellAdmissionKind::Command,
+            false,
+            PipeFloorWork::Process,
+            true,
+            None,
+            CompileSlots::of(32),
+        );
+        assert!(matches!(
+            fits(&alone, &vitest),
+            Err(RoomShort::Memory(HostPressureCondition::MemoryAvailable {
+                alone_beside: Some(_),
+                ..
+            }))
+        ));
+        // Compile and unclassified arrivals are held by a caller-stated hold
+        // as by any other.
+        assert!(fits(&alone, &need(GIB, CellCommandClass::CargoCheck, false)).is_err());
+        assert!(fits(&alone, &need(GIB, CellCommandClass::Other, true)).is_err());
     }
 
     /// cairn/8171: an interactive compile needs the room any compile needs.
@@ -17179,6 +17457,17 @@ pub struct BuildJobs {
     /// ([`AloneReason::CommandSetsJobs`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_sets_jobs: Option<JobsSetBy>,
+    /// What the command's caller stated about its admission, echoed by the
+    /// executor that ran it (cairn/8888). Like a command that set its own
+    /// jobs, a stated command's nested width is not provably `jobs`, so its
+    /// tree teaches nothing about the slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_stated: Option<StatedAdmission>,
+    /// How long the command waited, after its cell was ready, for the work
+    /// beside it to end so it could run alone, when it did. Never charged to
+    /// its items' timeouts for a caller-stated hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alone_waited_ms: Option<u64>,
     /// Whether other compile-class work was admitted or running as the
     /// command spawned. Executor-local: it decides whether a build flag the
     /// executor cannot hold may launch ([`JobsSetBy::Flag`]), and never
@@ -17221,6 +17510,10 @@ pub enum AloneReason {
     /// Running with a `-j`/`--jobs` flag of its own, which sets its fan-out
     /// past anything the ledger priced ([`BuildJobs::command_sets_jobs`]).
     CommandSetsJobs,
+    /// Its caller stated exclusive admission ([`StatedAdmission::exclusive`])
+    /// for work the executor cannot see. Held from the moment the request is
+    /// admitted until its process tree is gone, whatever its class.
+    CallerStated,
 }
 
 impl AloneHold {
@@ -17229,6 +17522,10 @@ impl AloneHold {
         match self.reason {
             AloneReason::CommandSetsJobs => format!(
                 "request {} runs alone: it sets its own build jobs, which nothing priced; compile-class work waits until it ends",
+                self.request_id
+            ),
+            AloneReason::CallerStated => format!(
+                "request {} runs alone: its caller stated exclusive admission for work the executor cannot see; compile-class and unclassified work wait until it ends",
                 self.request_id
             ),
         }
@@ -17245,6 +17542,8 @@ impl BuildJobs {
             js_test_workers: Some(cpu_width),
             test_threads: None,
             command_sets_jobs: None,
+            caller_stated: None,
+            alone_waited_ms: None,
             beside_company: false,
         }
     }
@@ -17302,6 +17601,8 @@ impl BuildJobs {
             .js_test_workers
             .map(|workers| (workers / items).clamp(1, shared.cpu_width));
         shared.command_sets_jobs = self.command_sets_jobs;
+        shared.caller_stated = self.caller_stated;
+        shared.alone_waited_ms = self.alone_waited_ms;
         shared.beside_company = self.beside_company;
         shared
     }
@@ -18676,6 +18977,7 @@ impl ResidencyFootprint {
     /// construction.
     pub fn reservation(&self) -> ResourceReservation {
         ResourceReservation {
+            stated: None,
             memory_bytes: self.memory_bytes,
             disk_growth_bytes: self.disk_growth_bytes,
             concurrency_units: 0,
@@ -19215,6 +19517,7 @@ impl CellOccupancy {
         memory_of: impl Fn(&str, &ResidentProcess) -> u64,
     ) -> ResourceReservation {
         let mut total = ResourceReservation {
+            stated: None,
             memory_bytes: 0,
             disk_growth_bytes: 0,
             concurrency_units: 0,
@@ -26483,6 +26786,64 @@ pub struct ReservationRationale {
     /// was measured anywhere ([`ClassPriorCharge`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_prior: Option<ClassPriorCharge>,
+    /// What the work's caller stated about its admission and what it
+    /// changed (cairn/8888). Runner-stamped provenance: the stated floor is
+    /// recorded here and nowhere a measurement lives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stated_admission: Option<StatedAdmissionRationale>,
+}
+
+/// How a caller's statement ([`StatedAdmission`]) entered a reservation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatedAdmissionRationale {
+    /// The class the batch's commands classify as on their own.
+    pub classified: CellCommandClass,
+    /// The heaviest class an item stated, when one stated a class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stated_class: Option<CellCommandClass>,
+    /// The stated memory floor over the batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_bytes: Option<u64>,
+    /// What resolution charged before the floor: learned, fleet, prior, kill
+    /// floor and measured peak.
+    pub resolved_bytes: u64,
+    /// Which figure set the memory charge.
+    pub memory_set_by: StatedMemorySetBy,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exclusive: bool,
+    /// The batch items that stated something, by index.
+    pub items: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StatedMemorySetBy {
+    /// The stated floor was above everything resolution found.
+    Floor,
+    /// Resolution found at least the floor, so the floor changed nothing.
+    Resolved,
+}
+
+impl StatedAdmissionRationale {
+    /// `18.0 GiB stated floor (learned 15.4 GiB)`, or `24.1 GiB learned
+    /// (stated floor 18.0 GiB)`, naming the figure that won; `resolved` names
+    /// how the resolved figure came to be.
+    pub fn describe_memory(&self, resolved: &str) -> Option<String> {
+        let floor = self.floor_bytes?;
+        Some(match self.memory_set_by {
+            StatedMemorySetBy::Floor => format!(
+                "{} stated floor ({resolved} {})",
+                describe_gib(floor),
+                describe_gib(self.resolved_bytes)
+            ),
+            StatedMemorySetBy::Resolved => format!(
+                "{} {resolved} (stated floor {})",
+                describe_gib(self.resolved_bytes),
+                describe_gib(floor)
+            ),
+        })
+    }
 }
 
 /// Work nothing has measured, charged the single process its class prior
@@ -28484,6 +28845,11 @@ pub enum PlacementRejectionReason {
     /// width, cannot fit the executor unit's physical bound. Runner-only
     /// placement evidence, never sent to an executor.
     ExceedsExecutorMemoryBound { charge_bytes: u64, bound_bytes: u64 },
+    /// The work's caller stated a memory floor above the most this machine
+    /// admits ([`StatedReservation::floor_bytes`]), so it never fits here
+    /// however idle the machine is. Runner-only placement evidence, never
+    /// sent to an executor.
+    StatedFloorExceedsBudget { floor_bytes: u64, budget_bytes: u64 },
     /// The kernel killed this command for memory on this machine while nothing
     /// else of Cairn's ran there: the machine's own answer that it cannot run
     /// the command. Unlike [`Self::ExceedsMemoryCeiling`] this is never placed
@@ -28817,6 +29183,14 @@ impl PlacementRejectionReason {
                 let bound = *bound_bytes as f64 / (1u64 << 30) as f64;
                 format!("charged {charge:.2} GiB, its learned memory at this machine's compile slot width, above executor cgroup memory.max {bound:.2} GiB")
             }
+            Self::StatedFloorExceedsBudget {
+                floor_bytes,
+                budget_bytes,
+            } => format!(
+                "its caller stated a {} memory floor, and this machine admits at most {}",
+                describe_gib(*floor_bytes),
+                describe_gib(*budget_bytes)
+            ),
             Self::ExceedsMemoryCeiling {
                 estimate_bytes,
                 ceiling_bytes,
@@ -29792,12 +30166,14 @@ impl ProcessBatch {
     /// serializer that set it cannot drift.
     pub fn required_peer_features(&self) -> Vec<PeerFeature> {
         let mut features = Vec::new();
-        if self
-            .items
-            .iter()
-            .any(|item| !item.environment.is_executor())
-        {
-            features.push(PeerFeature::OperatorLoginShell);
+        // A floor or a hold is the executor's to enforce at its own claim, so
+        // either needs an executor that reads the statement. A class alone
+        // travels in the request's existing class and needs none.
+        if self.items.iter().any(|item| {
+            item.stated_admission
+                .is_some_and(|stated| stated.exclusive || stated.memory_bytes.is_some())
+        }) {
+            features.push(PeerFeature::StatedAdmission);
         }
         if self.sandbox_mode == ProcessSandboxMode::OperatorUnsandboxed
             || self
@@ -29818,6 +30194,35 @@ impl ProcessBatch {
             features.push(PeerFeature::BranchPreviewResidency);
         }
         features
+    }
+
+    /// What the batch's items stated about their admission, as one
+    /// statement: the heaviest stated class, the floors summed over a
+    /// parallel batch and the largest of a sequential one's, and exclusive
+    /// when any item is. `None` when no item stated anything.
+    pub fn stated_admission(&self) -> Option<StatedAdmission> {
+        let stated: Vec<StatedAdmission> = self
+            .items
+            .iter()
+            .filter_map(|item| item.stated_admission)
+            .filter(|stated| !stated.is_empty())
+            .collect();
+        if stated.is_empty() {
+            return None;
+        }
+        let floors = stated.iter().filter_map(|stated| stated.memory_bytes);
+        Some(StatedAdmission {
+            class: stated
+                .iter()
+                .filter_map(|stated| stated.class)
+                .reduce(CellCommandClass::heavier),
+            memory_bytes: if self.sequential {
+                floors.max()
+            } else {
+                floors.reduce(u64::saturating_add)
+            },
+            exclusive: stated.iter().any(|stated| stated.exclusive),
+        })
     }
 
     /// Whether any item of this batch spawns under a fence profile, read from
@@ -30314,9 +30719,59 @@ pub struct ProcessBatchItem {
     /// Whose environment this item runs in. Absent means the executor's.
     #[serde(default, skip_serializing_if = "ProcessEnvironment::is_executor")]
     pub environment: ProcessEnvironment,
+    /// What the item's caller stated about its admission (cairn/8888): the
+    /// runner has already folded it into the request's class and
+    /// reservation; the executor echoes it ([`BuildJobs::caller_stated`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stated_admission: Option<StatedAdmission>,
+}
+
+/// The text a directly executed command is classified from: its program and
+/// arguments, less the code body of an inline interpreter (`bun -e <code>`,
+/// `python3 -c <code>`, `matlab -batch <code>`). A body is code, not a command
+/// line, so a word inside it (`# cargo test`) names no class (cairn/8888); a
+/// caller whose code compiles states that with [`StatedAdmission::class`].
+pub fn direct_command_text(program: &str, args: &[String]) -> String {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let body_flag = match name {
+        "bun" | "node" => Some("-e"),
+        "python" | "python3" => Some("-c"),
+        "matlab" => Some("-batch"),
+        _ => None,
+    };
+    let shown = match (body_flag, args.first()) {
+        (Some(flag), Some(first)) if first == flag => &args[..1],
+        _ => args,
+    };
+    std::iter::once(program)
+        .chain(shown.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl ProcessBatchItem {
+    /// The text this item's class is judged from: a shell item's command
+    /// line, or a direct item's [`direct_command_text`].
+    pub fn classified_command(&self) -> String {
+        match self.execution {
+            ProcessBatchExecution::Direct => direct_command_text(&self.program, &self.args),
+            _ => std::iter::once(self.program.as_str())
+                .chain(self.args.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+
+    /// This item's class: what its command classifies as, raised to what its
+    /// caller stated ([`CellCommandClass::heavier`]).
+    pub fn command_class(&self) -> CellCommandClass {
+        let classified = CellCommandClass::classify(&self.classified_command());
+        match self.stated_admission.and_then(|stated| stated.class) {
+            Some(stated) => classified.heavier(stated),
+            None => classified,
+        }
+    }
+
     /// The mode this item spawns under: its own when it names one, the batch's
     /// otherwise.
     ///
@@ -33837,6 +34292,7 @@ mod tests {
     #[test]
     fn only_live_resident_processes_are_charged() {
         let charged = ResourceReservation {
+            stated: None,
             memory_bytes: 2_048,
             disk_growth_bytes: 4_096,
             concurrency_units: 1,
@@ -33911,6 +34367,7 @@ mod tests {
     #[test]
     fn only_a_preview_vite_is_charged_the_zero_units_it_declares() {
         let zero = ResourceReservation {
+            stated: None,
             memory_bytes: 2_048,
             disk_growth_bytes: 0,
             concurrency_units: 0,
@@ -34250,7 +34707,7 @@ mod tests {
                     ),
                     volume: Measurement::unavailable(12, MeasurementGap::SamplingFailed),
                 },
-                reservation: ResourceReservation {
+                reservation: ResourceReservation { stated: None,
                     memory_bytes: 2_048,
                     disk_growth_bytes: 4_096,
                     concurrency_units: 1,
@@ -34258,7 +34715,7 @@ mod tests {
                     measured_peak_bytes: None,
                     test_phase: None,
                 },
-                reservation_rationale: ReservationRationale {
+                reservation_rationale: ReservationRationale { stated_admission: None,
                     declared_concurrency_units: Some(1),
                     profile_key: Some("check:rust".into()),
                     profile_context: "device:executor on linux/x86_64".into(),
@@ -34358,6 +34815,7 @@ mod tests {
                 suite: None,
             }),
             resource_reservation: ResourceReservation {
+                stated: None,
                 memory_bytes: 10,
                 disk_growth_bytes: 20,
                 concurrency_units: 1,
@@ -34967,6 +35425,7 @@ mod tests {
                 ownership: None,
             },
             reservation: Some(ResourceReservation {
+                stated: None,
                 memory_bytes: 1024,
                 disk_growth_bytes: 2048,
                 concurrency_units: 0,
@@ -35179,6 +35638,7 @@ mod tests {
 
     fn fully_populated_health_snapshot() -> SubstrateHealthSnapshot {
         let reservation = ResourceReservation {
+            stated: None,
             memory_bytes: 32,
             disk_growth_bytes: 64,
             concurrency_units: 1,
@@ -39919,4 +40379,165 @@ pub struct SharedMemorySettlementAck {
     pub boot_id: String,
     pub journal_id: String,
     pub through_sequence: u64,
+}
+
+/// The wire half of a `run` item's stated admission (cairn/8888): the
+/// classes it names, how they rank, how inline code is classified, which
+/// batches need the gate, and what the hold says.
+#[cfg(test)]
+mod stated_admission_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The run grammar reads classes by name; its list is this enum's.
+    #[test]
+    fn the_grammar_names_exactly_the_statable_classes() {
+        assert_eq!(
+            crate::run_admission::STATABLE_CLASS_NAMES.to_vec(),
+            CellCommandClass::STATABLE
+                .iter()
+                .map(|class| class.as_str())
+                .collect::<Vec<_>>()
+        );
+        for name in crate::run_admission::STATABLE_CLASS_NAMES {
+            assert!(CellCommandClass::from_wire_name(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn rank_orders_by_admission_weight_and_raises_only() {
+        use CellCommandClass::*;
+        let order = [
+            ReleaseBuild,
+            CargoClippy,
+            CargoTest,
+            CargoCheck,
+            Build,
+            Typecheck,
+            Vitest,
+            Other,
+        ];
+        for pair in order.windows(2) {
+            assert!(pair[0].rank() > pair[1].rank(), "{pair:?}");
+        }
+        assert_eq!(CargoTest.heavier(CargoCheck), CargoTest);
+        assert_eq!(Other.heavier(ReleaseBuild), ReleaseBuild);
+        // A stated class keeps its meaning: vitest gains no compile slot,
+        // and build exactly what a classified build has.
+        assert!(!Vitest.is_compile_class() && !Typecheck.is_compile_class());
+        assert!(Build.is_compile_class() && !Build.compiles_rust());
+        // `classify` is unchanged: its order is a detection order.
+        assert_eq!(
+            CellCommandClass::classify("cargo test && cargo clippy"),
+            CargoClippy
+        );
+    }
+
+    /// Inline code is classified by its program: a body that mentions cargo
+    /// names no class, and only a statement raises it.
+    #[test]
+    fn an_inline_body_names_no_class() {
+        use crate::executor_protocol::{direct_command_text, ProcessBatch, ProcessBatchItem};
+        let text = |program: &str, args: &[&str]| {
+            direct_command_text(
+                program,
+                &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        for (program, args) in [
+            ("python3", vec!["-c", "import os; os.system('cargo test')"]),
+            ("bun", vec!["-e", "await $`cargo test`"]),
+            ("uv", vec!["run", "-"]),
+        ] {
+            assert_eq!(
+                CellCommandClass::classify(&text(program, &args)),
+                CellCommandClass::Other,
+                "{program}"
+            );
+        }
+        // A visible command is still read as written.
+        assert_eq!(
+            CellCommandClass::classify(&text("cargo", &["test"])),
+            CellCommandClass::CargoTest
+        );
+        let item = |stated: Option<crate::executor_protocol::StatedAdmission>| {
+            let mut item: ProcessBatchItem = serde_json::from_value(json!({
+                "header": "h", "streamId": "s", "program": "uv", "args": ["run", "-"],
+                "stdin": "subprocess.run(['cargo','build','--release','-j4'])",
+                "timeoutMs": 0, "execution": "direct"
+            }))
+            .unwrap();
+            item.stated_admission = stated;
+            item
+        };
+        assert_eq!(item(None).command_class(), CellCommandClass::Other);
+        let release = crate::executor_protocol::StatedAdmission {
+            class: Some(CellCommandClass::ReleaseBuild),
+            memory_bytes: Some(18 << 30),
+            exclusive: true,
+        };
+        assert_eq!(
+            item(Some(release)).command_class(),
+            CellCommandClass::ReleaseBuild
+        );
+        // The peer gate is required exactly when an item states a floor or exclusive.
+        let batch = |items: Vec<ProcessBatchItem>| ProcessBatch {
+            preview: None,
+            files: Vec::new(),
+            runtime_packages: Vec::new(),
+            sequential: true,
+            stop_on_error: false,
+            sandbox_mode: crate::executor_protocol::ProcessSandboxMode::Unconfined,
+            timeout_bases: Vec::new(),
+            items,
+            runner_context_id: None,
+            execution_residency: None,
+            containment: None,
+            node_scratch: None,
+        };
+        let gate = crate::executor_protocol::PeerFeature::StatedAdmission;
+        assert!(batch(vec![item(Some(release))])
+            .required_peer_features()
+            .contains(&gate));
+        let floor_only = crate::executor_protocol::StatedAdmission {
+            exclusive: false,
+            ..release
+        };
+        assert!(batch(vec![item(Some(floor_only))])
+            .required_peer_features()
+            .contains(&gate));
+        let class_only = crate::executor_protocol::StatedAdmission {
+            class: Some(CellCommandClass::ReleaseBuild),
+            memory_bytes: None,
+            exclusive: false,
+        };
+        assert!(!batch(vec![item(Some(class_only))])
+            .required_peer_features()
+            .contains(&gate));
+        assert!(!batch(vec![item(None)])
+            .required_peer_features()
+            .contains(&gate));
+        // Floors combine as the items run: the largest in turn, summed at once.
+        let two = batch(vec![item(Some(floor_only)), item(Some(floor_only))]);
+        assert_eq!(two.stated_admission().unwrap().memory_bytes, Some(18 << 30));
+        let mut parallel = two.clone();
+        parallel.sequential = false;
+        assert_eq!(
+            parallel.stated_admission().unwrap().memory_bytes,
+            Some(36 << 30)
+        );
+    }
+
+    #[test]
+    fn a_caller_stated_hold_says_what_it_holds() {
+        use crate::executor_protocol::{AloneHold, AloneReason};
+        assert_eq!(
+            AloneHold {
+                request_id: "r1".into(),
+                reason: AloneReason::CallerStated
+            }
+            .describe(),
+            "request r1 runs alone: its caller stated exclusive admission for work the executor cannot see; compile-class and unclassified work wait until it ends"
+        );
+    }
 }

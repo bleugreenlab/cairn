@@ -949,6 +949,7 @@ checks:
     - fixtures/approvals/**
     - fixtures/executor-protocol-ledger-cases.json
     - fixtures/executor-protocol-peers/**
+    - fixtures/run-admission/**
     - fixtures/pq/**
     - packages/ui/src/actions/definitions.ts
     - packages/ui/src/actions/types.ts
@@ -1292,6 +1293,7 @@ checks:
     - fixtures/pq/**
     - fixtures/executor-protocol-ledger-cases.json
     - fixtures/executor-protocol-peers/**
+    - fixtures/run-admission/**
     - fixtures/executor-wire-vocabulary-frames.json
     - fixtures/pq/**
     - fixtures/substrate-health-snapshot.json
@@ -1621,6 +1623,9 @@ extraInputs:
   - src-tauri/os/cairn-core/src/pages/page_imports.js
   - src/lib/pages/bridge.ts
   - src/lib/pages/protocol.ts
+  ts:@cairn/sdk:
+  # client.test.ts holds RunItem to the run-admission item every SDK sends.
+  - fixtures/run-admission/item.json
   ts:@cairn/ui:
   - fixtures/substrate-health-snapshot.json
   # models.test.ts imports the golden file cairn-core's catalog test writes.
@@ -1685,6 +1690,8 @@ extraInputs:
   - fixtures/approvals/runner-routes-v1.json
   - fixtures/executor-protocol-ledger-cases.json
   - fixtures/executor-protocol-peers/**
+  # The run grammar reads the run-admission item every SDK sends.
+  - fixtures/run-admission/**
   - fixtures/executor-wire-vocabulary-frames.json
   - fixtures/substrate-health-snapshot.json
   # pq::sig's FIPS 204 known-answer tests.
