@@ -730,13 +730,17 @@ checks:
     - tsconfig*.json
     - package.json
     - bun.lock
+    # check-lint.ts and its import closure, held whole by input-reads.test.ts.
     - scripts/check-lint.ts
     - scripts/lib/adapters/eslint.ts
+    - scripts/lib/check-base.ts
     - scripts/lib/eslint-lint-result.ts
     - scripts/lib/findings.ts
     - scripts/lib/lint-baseline.ts
     - scripts/lib/lint-report.ts
+    - scripts/lib/rust-process-outcome.ts
     - scripts/lib/structured-test-result.ts
+    - scripts/lib/vitest-failures.ts
     mainCadence:
       platforms:
       - linux
@@ -804,7 +808,8 @@ checks:
     - scripts/check-runner-isolation.sh
     - scripts/setup-self-hosted-runner-*
     - scripts/lib/*.sudoers-command
-    # check-rust.ts and its import closure: the scripts that decide the verdict.
+    # check-rust.ts and its import closure: the scripts that decide the verdict,
+    # held whole by input-reads.test.ts.
     - scripts/check-rust.ts
     - scripts/rust-cache-env.ts
     - scripts/lib/adapters/clippy.ts
