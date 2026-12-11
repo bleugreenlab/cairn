@@ -1349,7 +1349,10 @@ impl ClaudeRuntime {
                             "Failed to persist Claude watchdog expiry for turn {turn_id}: {error}"
                         ),
                     }
-                    break;
+                    // Keep watching: a recovery that interrupts the turn keeps
+                    // this process for a successor turn, which needs a watchdog
+                    // as well. This turn does not fire again, and a recovery
+                    // that ends the process ends the reader, and this loop.
                 }
             });
         }

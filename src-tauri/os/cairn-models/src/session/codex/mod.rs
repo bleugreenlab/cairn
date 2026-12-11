@@ -9,5 +9,5 @@ pub mod retention;
 mod server;
 pub mod thread;
 
-pub use control::{CodexControl, ExactTurnInterrupt};
+pub use control::CodexControl;
 pub use server::CodexAppServer;

@@ -7,7 +7,10 @@
 use crate::agent_process::process::{
     AgentProcessState, GoalPauseClaim, PauseIntent, SessionControl,
 };
-use cairn_models::interface::session::{InputAuthor, InterruptCause, SessionInput};
+use cairn_models::interface::session::{
+    ExactTurn, ExactTurnInterrupt, ExactTurnInterruptError, InputAuthor, InterruptCause,
+    SessionInput,
+};
 
 /// Lock a run's control and goal claim, then call `f` with them.
 fn with_session_control<T, F>(
@@ -114,15 +117,54 @@ pub fn set_goal_objective(
     })
 }
 
-pub(crate) fn interrupt_exact_codex_turn(
+/// Interrupt exactly the provider turn `provider_turn_id` of `run_id`, because
+/// of `cause`, and wait (bounded) until the provider reports that turn ended,
+/// leaving the process up. This is the one exact-turn interrupt: Codex sends
+/// its app-server `turn/interrupt`; Claude sends the CLI's interrupt control
+/// request (the one an operator Stop sends) and waits for the turn's `result`;
+/// a session that cannot confirm the end of one named turn answers
+/// [`ExactTurnInterruptError::Unsupported`], and the caller takes another way.
+/// A run with no live control is a [`ExactTurnInterruptError::Delivery`] error.
+pub(crate) fn interrupt_exact_turn(
     process_state: &AgentProcessState,
     run_id: &str,
     provider_turn_id: &str,
     cause: InterruptCause,
-) -> Result<cairn_models::session::codex::ExactTurnInterrupt, String> {
-    with_session_control(process_state, run_id, |stdin, _claim| {
-        super::codex::interrupt_exact_app_server_turn(stdin, provider_turn_id, cause)
+) -> Result<ExactTurnInterrupt, ExactTurnInterruptError> {
+    let host_turn_id = process_state.get_current_turn_id(run_id);
+    with_session_control(process_state, run_id, |control, _claim| {
+        Ok(control.interrupt_exact_turn(
+            ExactTurn {
+                provider_turn_id,
+                host_turn_id: host_turn_id.as_deref(),
+            },
+            cause,
+        ))
     })
+    .unwrap_or_else(|error| Err(ExactTurnInterruptError::Delivery(error)))
+}
+
+/// The cause of the interrupt the run's latest provider turn end answered,
+/// taken once. `None` with no live control, or when no interrupt Cairn sent
+/// was answered by that turn end.
+pub(crate) fn take_answered_interrupt_cause(
+    process_state: &AgentProcessState,
+    run_id: &str,
+) -> Option<InterruptCause> {
+    with_session_control(process_state, run_id, |control, _claim| {
+        Ok(control.take_answered_interrupt_cause())
+    })
+    .ok()
+    .flatten()
+}
+
+/// Whether the run's provider continues its job by itself once a turn ends
+/// (a Codex native goal). `false` with no live control.
+pub(crate) fn provider_continues_goal(process_state: &AgentProcessState, run_id: &str) -> bool {
+    with_session_control(process_state, run_id, |control, _claim| {
+        Ok(super::codex::app_server_continues_goal(control))
+    })
+    .unwrap_or(false)
 }
 
 /// Whether the run's provider is still serving `provider_turn_id`: `Some(false)`

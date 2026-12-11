@@ -1,11 +1,12 @@
 //! Claude Result policy after the reader has persisted the provider event.
 
 use crate::agent_process::completion::ClaudeTurnOutcome;
-use crate::models::{RunStatus, TurnEndReason};
+use crate::models::{RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::lifecycle::{finalize_run, transition_to_warm_state};
 use crate::orchestrator::session::insert_error_event;
 use crate::orchestrator::Orchestrator;
 use crate::services::EventEmitter;
+use cairn_models::interface::session::InterruptCause;
 use std::sync::Arc;
 
 pub use cairn_session::agent_process::completion::ClaudeTurnContext;
@@ -30,6 +31,17 @@ pub fn apply_claude_turn_completion(
                     // A successor (for example a follow-up) may already be
                     // running on this process. The acknowledgement owns no turn.
                     log::info!("Swallowed terminal-tool interrupt ack for run {} (work turn already warmed)", &run_id[..run_id.len().min(8)]);
+                    return;
+                }
+                // The watchdog interrupted this turn after its tool results
+                // and continues the job on this process: the abort cuts the
+                // turn off, it is not a failure of the turn or the provider.
+                if crate::backends::stdin::take_answered_interrupt_cause(
+                    &orch.process_state,
+                    run_id,
+                ) == Some(InterruptCause::WatchdogPostTool)
+                {
+                    settle_watchdog_interrupt(orch, emitter, run_id);
                     return;
                 }
                 // A provider depletion never reaches here: the reader hands it
@@ -65,6 +77,31 @@ pub fn apply_claude_artifact_handoff(
         return;
     }
     warm_and_emit(orch, emitter, run_id, Some(TurnEndReason::ArtifactHandoff));
+}
+
+/// Settle the turn an acknowledged watchdog interrupt ended as cut off by the
+/// watchdog, and park the process warm for the recovery's successor turn.
+fn settle_watchdog_interrupt(orch: &Orchestrator, emitter: &Arc<dyn EventEmitter>, run_id: &str) {
+    let Some(identity) = orch.process_state.capture_process_identity(run_id) else {
+        return;
+    };
+    let owner = orch
+        .process_state
+        .capture_turn_owner_for_identity(&identity);
+    if super::super::finalize::transition_owned_completion_to_warm(
+        orch,
+        &identity,
+        owner.as_ref(),
+        Some((
+            TurnState::Interrupted,
+            Some(TurnEndReason::WatchdogRecovery),
+        )),
+    ) {
+        let _ = emitter.emit(
+            "run-turn-completed",
+            serde_json::json!({"run_id":run_id,"is_warm":true}),
+        );
+    }
 }
 
 fn warm_and_emit(

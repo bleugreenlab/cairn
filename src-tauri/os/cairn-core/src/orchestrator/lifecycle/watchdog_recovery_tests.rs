@@ -1033,18 +1033,346 @@ async fn recovery_kill_keeps_the_jobs_background_terminals() {
     assert_eq!(terminal_row(&orch).await, ("running".into(), None));
 }
 
-/// The exact-turn interrupt is a Codex app-server capability. A Claude run
-/// silent after a tool must not be routed to it, where the interrupt cannot be
-/// delivered and the run is preserved with nothing ever ending it; it is
-/// recovered like any other silent provider, by ending its process.
+/// A session control with no exact-turn interrupt.
+struct NoExactInterrupt;
+
+impl crate::agent_process::process::SessionControl for NoExactInterrupt {
+    fn open_turn(
+        &mut self,
+        _content: &cairn_models::wire::MessageContent,
+        _author: cairn_models::interface::session::InputAuthor,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn send(
+        &mut self,
+        _input: &cairn_models::interface::session::SessionInput<'_>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn interrupt(
+        &mut self,
+        _cause: cairn_models::interface::session::InterruptCause,
+    ) -> Result<cairn_models::interface::session::InterruptDisposition, String> {
+        Ok(cairn_models::interface::session::InterruptDisposition::SessionStays)
+    }
+    fn set_model(&mut self, _model: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_permission_mode(&mut self, _mode: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// A live Claude run whose lease expired in `PostToolContinuation`, served
+/// by `control`. A Claude lease names its turn by Cairn's turn id.
+async fn claude_post_tool_fixture(
+    name: &str,
+    control: Box<dyn crate::agent_process::process::SessionControl>,
+) -> (Orchestrator, WatchdogIdentity) {
+    let db = migrated_test_db(name).await;
+    db.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+           VALUES('project','w','Cairn','cairn','/tmp',1,1);
+         INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
+           VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
+         INSERT INTO sessions (id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
+           VALUES ('session', 'job', 'claude', 'claude-session', 'open', 1, 1, 1);
+         INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
+           VALUES ('run', 'job', 'session', 'live', 1, 1);
+         INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
+           VALUES ('turn', 'job', 'session', 'run', 1, 'running', 'initial', 1, 1);
+         PRAGMA foreign_keys = ON;",
+    )
+    .await
+    .unwrap();
+    let identity = WatchdogIdentity {
+        run_id: "run".into(),
+        session_id: "session".into(),
+        provider_turn_id: "turn".into(),
+        generation: "generation".into(),
+    };
+    arm_watchdog(
+        &db,
+        NewWatchdogLease {
+            identity: identity.clone(),
+            runner_boot_id: "boot".into(),
+            phase: WatchdogPhase::PostToolContinuation,
+            phase_deadline_at: 150,
+            now: 100,
+        },
+        "armed".into(),
+    )
+    .await
+    .unwrap();
+    let orch = test_orchestrator(db);
+    let mut handle = RunHandle::new(
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Some(control))),
+        Some("session".into()),
+        Some("job".into()),
+    );
+    handle.backend = Some("claude".into());
+    orch.process_state
+        .processes
+        .lock()
+        .unwrap()
+        .register("run".into(), handle);
+    orch.process_state.set_current_turn_id("run", Some("turn"));
+    (orch, identity)
+}
+
+/// A Claude CLI's stdin. It records each stream-json line written to it, and
+/// answers the interrupt control request (`on_interrupt`) or refuses every
+/// write (`broken`).
+#[derive(Clone, Default)]
+struct ClaudeStdin {
+    lines: Arc<Mutex<Vec<serde_json::Value>>>,
+    partial: Arc<Mutex<Vec<u8>>>,
+    on_interrupt: Option<Arc<dyn Fn() + Send + Sync>>,
+    broken: bool,
+}
+
+impl std::io::Write for ClaudeStdin {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.broken {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        let mut partial = self.partial.lock().unwrap();
+        partial.extend_from_slice(buf);
+        while let Some(end) = partial.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = partial.drain(..=end).collect();
+            let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            let interrupt = value["request"]["subtype"] == "interrupt";
+            self.lines.lock().unwrap().push(value);
+            if let (true, Some(answer)) = (interrupt, self.on_interrupt.as_ref()) {
+                answer();
+            }
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn provider_limit_holds(orch: &Orchestrator) -> Option<i64> {
+    orch.db
+        .local
+        .query_opt(
+            "SELECT COUNT(*) FROM provider_limit_holds WHERE job_id = 'job'",
+            (),
+            |row| Ok(row.get::<i64>(0)?),
+        )
+        .await
+        .unwrap()
+}
+
+/// Claude silent after a tool is interrupted exactly and kept warm. The CLI
+/// ends an interrupted turn with an error `result` and stays up (pinned by
+/// the claude-contract case `interrupt_is_acknowledged_and_session_survives`),
+/// which this fixture plays through the real completion path. The turn reads
+/// as the watchdog's, the process is not killed, the job continues in a
+/// successor turn on the same run, and the provider is charged nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn claude_post_tool_silence_takes_the_generic_recovery() {
-    let (orch, identity) = watchdog_fixture(
-        "watchdog-claude-post-tool",
-        "claude",
-        WatchdogPhase::PostToolContinuation,
+async fn claude_post_tool_silence_is_interrupted_and_continued_on_the_warm_process() {
+    use crate::agent_process::completion::ClaudeTurnOutcome;
+    use crate::orchestrator::lifecycle::{apply_claude_turn_completion, ClaudeTurnContext};
+
+    let turn_ends = cairn_models::session::claude::ClaudeTurnEnds::default();
+    let orch_slot: Arc<std::sync::OnceLock<Orchestrator>> = Arc::default();
+    let stdin = ClaudeStdin {
+        on_interrupt: Some(Arc::new({
+            let turn_ends = turn_ends.clone();
+            let orch_slot = orch_slot.clone();
+            move || {
+                let turn_ends = turn_ends.clone();
+                let orch = orch_slot.get().unwrap().clone();
+                // The session's reader: the CLI's `result` comes off stdout,
+                // then the host's completion policy acts on it.
+                std::thread::spawn(move || {
+                    turn_ends.observe(
+                        br#"{"type":"result","subtype":"error_during_execution","session_id":"claude-session","is_error":true,"terminal_reason":"aborted_streaming"}"#,
+                    );
+                    apply_claude_turn_completion(
+                        &orch,
+                        &orch.services.emitter,
+                        "run",
+                        Some("session"),
+                        ClaudeTurnOutcome::Failed {
+                            message: "aborted_streaming".into(),
+                        },
+                        ClaudeTurnContext {
+                            terminal_tool_completed: false,
+                            terminal_interrupt_ack_pending: false,
+                        },
+                    );
+                });
+            }
+        })),
+        ..ClaudeStdin::default()
+    };
+    let lines = stdin.lines.clone();
+    let (orch, identity) = claude_post_tool_fixture(
+        "watchdog-claude-post-tool-warm",
+        Box::new(cairn_models::session::claude::ClaudeControl::observed(
+            Box::new(stdin),
+            turn_ends,
+        )),
     )
     .await;
+    orch_slot.set(orch.clone()).ok().unwrap();
+
+    let recovery = recover_provider_watchdog(&orch, &identity, 300);
+    let lifecycle = list_watchdog_lifecycle(&orch.db.local, &identity)
+        .await
+        .unwrap();
+
+    assert!(
+        lifecycle.iter().any(|event| {
+            event.kind == WatchdogLifecycleKind::TerminalizationSucceeded
+                && event.reason.as_deref() == Some("post_tool_interrupt_acknowledged")
+                && event
+                    .details_json
+                    .as_deref()
+                    .is_some_and(|details| details.contains("successor_turn"))
+        }),
+        "{recovery:?}; {lifecycle:?}"
+    );
+    assert_eq!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line["request"]["subtype"] == "interrupt")
+            .count(),
+        1,
+        "one interrupt control request"
+    );
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt(
+                "SELECT state, end_reason FROM turns WHERE id = 'turn'",
+                (),
+                |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .unwrap(),
+        Some(("interrupted".into(), Some("watchdog_recovery".into())))
+    );
+    // Warm: the process and its run survive, and the successor is this run's.
+    assert_eq!(orch.process_state.has_process("run"), Some(true));
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt("SELECT status FROM runs WHERE id = 'run'", (), |row| row
+                .text(0))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("live")
+    );
+    assert_eq!(session_status(&orch).await, "open");
+    match &recovery {
+        Ok(
+            ProviderWatchdogRecovery::Recovered {
+                reason,
+                successor: Some((run, _)),
+            }
+            | ProviderWatchdogRecovery::Queued {
+                reason,
+                successor: (run, _),
+            },
+        ) => {
+            assert_eq!(reason, "post_tool_interrupt_successor");
+            assert_eq!(run, "run", "the successor turn runs on the warm process");
+        }
+        other => panic!("recovery must continue the job in a successor: {other:?}"),
+    }
+    assert_eq!(
+        lifecycle
+            .iter()
+            .filter(|event| event.kind == WatchdogLifecycleKind::SuccessorReserved)
+            .count(),
+        1,
+        "a warm successor spends the job's recovery budget like any other"
+    );
+    assert_eq!(provider_limit_holds(&orch).await, Some(0));
+}
+
+/// A Claude interrupt that cannot be delivered is not preserved as
+/// uncertain, where nothing would ever end the silent process: recovery falls
+/// back to ending it, and the successor resumes the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_post_tool_interrupt_that_fails_falls_back_to_the_generic_recovery() {
+    let (orch, identity) = claude_post_tool_fixture(
+        "watchdog-claude-post-tool-fallback",
+        Box::new(cairn_models::session::claude::ClaudeControl::new(Box::new(
+            ClaudeStdin {
+                broken: true,
+                ..ClaudeStdin::default()
+            },
+        ))),
+    )
+    .await;
+
+    // The successor's launch is the job's business; the kill precedes it.
+    let recovery = recover_provider_watchdog(&orch, &identity, 300);
+    assert!(
+        !matches!(
+            recovery,
+            Ok(ProviderWatchdogRecovery::PreservedUncertain { .. })
+        ),
+        "{recovery:?}"
+    );
+    let lifecycle = list_watchdog_lifecycle(&orch.db.local, &identity)
+        .await
+        .unwrap();
+    assert!(
+        lifecycle.iter().any(|event| {
+            event.kind == WatchdogLifecycleKind::TerminalizationFailed
+                && event.reason.as_deref() == Some("post_tool_interrupt_delivery_failed")
+                && event
+                    .details_json
+                    .as_deref()
+                    .is_some_and(|details| details.contains("end_process"))
+        }),
+        "{lifecycle:?}"
+    );
+    assert!(
+        lifecycle
+            .iter()
+            .any(|event| event.kind == WatchdogLifecycleKind::SuccessorReserved),
+        "{lifecycle:?}"
+    );
+    assert_eq!(orch.process_state.has_process("run"), Some(false));
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt(
+                "SELECT status, exit_reason FROM runs WHERE id = 'run'",
+                (),
+                |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .unwrap(),
+        Some(("crashed".into(), Some("provider_silence_recovery".into())))
+    );
+    assert_eq!(provider_limit_holds(&orch).await, Some(0));
+}
+
+/// A session whose control cannot interrupt one exact turn is recovered like
+/// any silent provider, by ending its process, with no interrupt attempted.
+#[tokio::test(flavor = "multi_thread")]
+async fn post_tool_silence_without_an_exact_interrupt_takes_the_generic_recovery() {
+    let (orch, identity) =
+        claude_post_tool_fixture("watchdog-post-tool-unsupported", Box::new(NoExactInterrupt))
+            .await;
 
     // The successor's launch is the job's business; the kill precedes it.
     let recovery = recover_provider_watchdog(&orch, &identity, 300);

@@ -785,6 +785,59 @@ pub enum InterruptDisposition {
     ProcessExits,
 }
 
+/// How long an exact-turn interrupt waits for the provider to report that the
+/// turn it named ended.
+pub const EXACT_INTERRUPT_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The turn an exact-turn interrupt names.
+#[derive(Debug, Clone, Copy)]
+pub struct ExactTurn<'a> {
+    /// The turn as the provider's watchdog lease names it.
+    pub provider_turn_id: &'a str,
+    /// The turn the host is serving on this session now, if any. A provider
+    /// whose stream carries no turn identity (Claude) names its turns by the
+    /// host's, so it checks the lease against this.
+    pub host_turn_id: Option<&'a str>,
+}
+
+/// What an exact-turn interrupt found: the turn it named had already ended, or
+/// it was interrupted and the provider reported its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExactTurnInterrupt {
+    AlreadyTerminal {
+        terminal_observed_at_ms: i64,
+    },
+    Acknowledged {
+        interrupt_response_at_ms: i64,
+        terminal_observed_at_ms: i64,
+    },
+}
+
+/// Why an exact-turn interrupt did not end the turn it named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExactTurnInterruptError {
+    /// This session cannot interrupt one named turn and confirm that it ended.
+    Unsupported,
+    /// The session is serving a different turn; nothing was interrupted.
+    TargetAdvanced(String),
+    /// The interrupt was not delivered, or the provider refused it.
+    Delivery(String),
+    /// The interrupt was delivered, but the turn's end was not observed within
+    /// [`EXACT_INTERRUPT_ACK_TIMEOUT`]. The provider may still be in the turn.
+    Unacknowledged(String),
+}
+
+impl fmt::Display for ExactTurnInterruptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported => f.write_str("this session cannot interrupt an exact turn"),
+            Self::TargetAdvanced(detail)
+            | Self::Delivery(detail)
+            | Self::Unacknowledged(detail) => f.write_str(detail),
+        }
+    }
+}
+
 /// The only writer to a live session.
 pub trait SessionControl: Send + Any {
     /// The provider sends its streamed tool-use ID on Cairn MCP callbacks.
@@ -802,6 +855,23 @@ pub trait SessionControl: Send + Any {
     /// Stop the current turn, because of `cause`, and say what that leaves
     /// of the process.
     fn interrupt(&mut self, cause: InterruptCause) -> Result<InterruptDisposition, String>;
+    /// Interrupt exactly `turn`, because of `cause`, and wait (bounded by
+    /// [`EXACT_INTERRUPT_ACK_TIMEOUT`]) until the provider reports that turn
+    /// ended. The process stays. A control that cannot confirm the end of one
+    /// named turn says so, and its caller takes another way.
+    fn interrupt_exact_turn(
+        &mut self,
+        _turn: ExactTurn<'_>,
+        _cause: InterruptCause,
+    ) -> Result<ExactTurnInterrupt, ExactTurnInterruptError> {
+        Err(ExactTurnInterruptError::Unsupported)
+    }
+    /// The cause of the interrupt that the session's latest turn end answered,
+    /// taken once. `None` when no interrupt Cairn sent was answered by it, and
+    /// from a provider whose own reader attributes its aborts (Codex).
+    fn take_answered_interrupt_cause(&mut self) -> Option<InterruptCause> {
+        None
+    }
     fn set_model(&mut self, model: &str) -> Result<(), String>;
     fn set_permission_mode(&mut self, mode: &str) -> Result<(), String>;
     /// Hand the live process a renewed credential (`generation` of it), so it

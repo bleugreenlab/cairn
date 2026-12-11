@@ -4,6 +4,9 @@
 //! on a [`SessionHost`]; [`ClaudeControl`] is the one writer to its stdin.
 
 pub mod args;
+mod turn_ends;
+
+pub use turn_ends::{ClaudeTurnEnds, ObservedStdout};
 
 use std::io::Write;
 
@@ -16,9 +19,10 @@ use serde_json::json;
 pub use crate::claude::api_key::API_KEY_ENV;
 use crate::claude::tokens::OAUTH_TOKEN_ENV;
 use crate::interface::session::{
-    ApprovalMode, ClaudeMode, Cli, InputAuthor, LaunchedSession, ProviderSpec, SecretEnv,
+    ApprovalMode, ClaudeMode, Cli, ExactTurn, ExactTurnInterrupt, ExactTurnInterruptError,
+    InputAuthor, InterruptCause, InterruptDisposition, LaunchedSession, ProviderSpec, SecretEnv,
     SessionControl, SessionError, SessionEvents, SessionFacts, SessionHost, SessionInput,
-    SessionProvider, SessionSpec, SessionStart,
+    SessionProvider, SessionSpec, SessionStart, EXACT_INTERRUPT_ACK_TIMEOUT,
 };
 use crate::wire::claude_stream;
 use crate::wire::MessageContent;
@@ -341,8 +345,12 @@ impl SessionProvider for ClaudeCli {
         let stdin = child
             .take_stdin()
             .ok_or_else(|| SessionError::Protocol("Failed to capture stdin".to_string()))?;
-        let control = match &claude.mode {
-            ClaudeMode::Interactive => ClaudeControl::boxed(stdin),
+        let turn_ends = ClaudeTurnEnds::default();
+        let stdout: Box<dyn std::io::BufRead + Send> = Box::new(std::io::BufReader::new(
+            ObservedStdout::new(stdout, turn_ends.clone()),
+        ));
+        let control: Box<dyn SessionControl> = match &claude.mode {
+            ClaudeMode::Interactive => Box::new(ClaudeControl::observed(stdin, turn_ends)),
             ClaudeMode::OneShot { prompt } => {
                 feed_prompt(stdin, prompt.clone());
                 ClaudeControl::boxed(Box::new(OneShotInput))
@@ -404,11 +412,22 @@ impl Write for OneShotInput {
 /// Writes stream-json to a Claude process's stdin.
 pub struct ClaudeControl {
     stdin: Box<dyn Write + Send>,
+    /// The interrupts this control sent, and the turn ends the process's
+    /// stdout reports for them.
+    turn_ends: ClaudeTurnEnds,
 }
 
 impl ClaudeControl {
+    /// A control whose process's stdout nothing observes: it can interrupt,
+    /// but never confirm that an interrupted turn ended.
     pub fn new(stdin: Box<dyn Write + Send>) -> Self {
-        Self { stdin }
+        Self::observed(stdin, ClaudeTurnEnds::default())
+    }
+
+    /// A control told of its process's turn ends through `turn_ends`, which
+    /// an [`ObservedStdout`] around that process's stdout feeds.
+    pub fn observed(stdin: Box<dyn Write + Send>, turn_ends: ClaudeTurnEnds) -> Self {
+        Self { stdin, turn_ends }
     }
 
     pub fn boxed(stdin: Box<dyn Write + Send>) -> Box<dyn SessionControl> {
@@ -450,15 +469,73 @@ impl SessionControl for ClaudeControl {
         )
     }
 
-    /// Claude's stream carries no turn identity to attribute an abort to, so
-    /// the cause stays with the caller.
-    fn interrupt(
-        &mut self,
-        _cause: crate::interface::session::InterruptCause,
-    ) -> Result<crate::interface::session::InterruptDisposition, String> {
+    /// Claude's stream carries no turn identity, so the cause is recorded for
+    /// the next turn end the CLI reports (see [`ClaudeTurnEnds`]).
+    fn interrupt(&mut self, cause: InterruptCause) -> Result<InterruptDisposition, String> {
         let request_id = uuid::Uuid::new_v4().to_string();
+        self.turn_ends.expect(&request_id, cause);
         claude_stream::send_interrupt_request(&mut self.stdin, &request_id)
-            .map(|()| crate::interface::session::InterruptDisposition::SessionStays)
+            .inspect_err(|_| self.turn_ends.withdraw(&request_id))
+            .map(|()| InterruptDisposition::SessionStays)
+    }
+
+    /// The CLI's own interrupt control request, the one an operator Stop
+    /// sends, then a wait for the `result` that ends the interrupted turn:
+    /// the CLI ends it cleanly and stays up (the claude-contract case
+    /// `interrupt_is_acknowledged_and_session_survives`). Stream-json names no
+    /// turn, so the turn is the host's, and a lease naming any other is stale.
+    fn interrupt_exact_turn(
+        &mut self,
+        turn: ExactTurn<'_>,
+        cause: InterruptCause,
+    ) -> Result<ExactTurnInterrupt, ExactTurnInterruptError> {
+        let now_ms = || chrono::Utc::now().timestamp_millis();
+        match turn.host_turn_id {
+            None => {
+                return Ok(ExactTurnInterrupt::AlreadyTerminal {
+                    terminal_observed_at_ms: now_ms(),
+                })
+            }
+            Some(current) if current != turn.provider_turn_id => {
+                return Err(ExactTurnInterruptError::TargetAdvanced(format!(
+                    "active Claude turn mismatch: expected {}, found {current}",
+                    turn.provider_turn_id
+                )))
+            }
+            Some(_) => {}
+        }
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let after = self.turn_ends.expect(&request_id, cause);
+        let sent_at_ms = now_ms();
+        if let Err(error) = claude_stream::send_interrupt_request(&mut self.stdin, &request_id) {
+            self.turn_ends.withdraw(&request_id);
+            return Err(ExactTurnInterruptError::Delivery(format!(
+                "interrupt delivery failed at {sent_at_ms}ms: {error}"
+            )));
+        }
+        let deadline = std::time::Instant::now() + EXACT_INTERRUPT_ACK_TIMEOUT;
+        match self.turn_ends.await_end(&request_id, after, deadline) {
+            turn_ends::AwaitedEnd::Ended { accepted_at_ms } => {
+                Ok(ExactTurnInterrupt::Acknowledged {
+                    interrupt_response_at_ms: accepted_at_ms.unwrap_or(sent_at_ms),
+                    terminal_observed_at_ms: now_ms(),
+                })
+            }
+            turn_ends::AwaitedEnd::Refused(refusal) => Err(ExactTurnInterruptError::Delivery(
+                format!("the Claude CLI refused the interrupt: {refusal}"),
+            )),
+            turn_ends::AwaitedEnd::TimedOut => Err(ExactTurnInterruptError::Unacknowledged(
+                format!(
+                    "interrupt acknowledgement timed out after {}ms; interrupt_sent_at_ms={sent_at_ms}; timeout_observed_at_ms={}",
+                    EXACT_INTERRUPT_ACK_TIMEOUT.as_millis(),
+                    now_ms()
+                ),
+            )),
+        }
+    }
+
+    fn take_answered_interrupt_cause(&mut self) -> Option<InterruptCause> {
+        self.turn_ends.take_answered()
     }
 
     fn set_model(&mut self, model: &str) -> Result<(), String> {

@@ -2,7 +2,10 @@
 
 use crate::codex::app_server::AppServerClient;
 use crate::interface::rewind::{CodexHistoryMode, DeliveryReceipt, NativeRewind, ProviderPin};
-use crate::interface::session::{InterruptCause, ServerReply, SessionControl, SessionInput};
+use crate::interface::session::{
+    ExactTurn, ExactTurnInterrupt, ExactTurnInterruptError, InterruptCause, ServerReply,
+    SessionControl, SessionInput, EXACT_INTERRUPT_ACK_TIMEOUT,
+};
 use crate::wire::codex_app_server::errors::{
     active_turn_id_from_mismatch, is_no_active_turn_error,
 };
@@ -13,19 +16,6 @@ use crate::wire::MessageContent;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-const WATCHDOG_INTERRUPT_ACK_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExactTurnInterrupt {
-    AlreadyTerminal {
-        terminal_observed_at_ms: i64,
-    },
-    Acknowledged {
-        interrupt_response_at_ms: i64,
-        terminal_observed_at_ms: i64,
-    },
-}
 
 fn unix_time_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -139,17 +129,21 @@ impl CodexControl {
         &self,
         expected_turn_id: &str,
         cause: InterruptCause,
-    ) -> Result<ExactTurnInterrupt, String> {
-        match self.cached_turn_id()? {
+    ) -> Result<ExactTurnInterrupt, ExactTurnInterruptError> {
+        let cached_turn_id = || {
+            self.cached_turn_id()
+                .map_err(ExactTurnInterruptError::Delivery)
+        };
+        match cached_turn_id()? {
             None => {
                 return Ok(ExactTurnInterrupt::AlreadyTerminal {
                     terminal_observed_at_ms: unix_time_ms(),
                 })
             }
             Some(turn_id) if turn_id != expected_turn_id => {
-                return Err(format!(
+                return Err(ExactTurnInterruptError::TargetAdvanced(format!(
                     "active Codex turn mismatch: expected {expected_turn_id}, found {turn_id}"
-                ));
+                )));
             }
             Some(_) => {}
         }
@@ -161,16 +155,16 @@ impl CodexControl {
                 });
             }
             Err(error) => {
-                return Err(format!(
+                return Err(ExactTurnInterruptError::Delivery(format!(
                     "interrupt delivery failed at {}ms: {error}",
                     unix_time_ms()
-                ))
+                )))
             }
         }
         let interrupt_response_at_ms = unix_time_ms();
-        let deadline = Instant::now() + WATCHDOG_INTERRUPT_ACK_TIMEOUT;
+        let deadline = Instant::now() + EXACT_INTERRUPT_ACK_TIMEOUT;
         loop {
-            match self.cached_turn_id()? {
+            match cached_turn_id()? {
                 None => {
                     return Ok(ExactTurnInterrupt::Acknowledged {
                         interrupt_response_at_ms,
@@ -178,19 +172,19 @@ impl CodexControl {
                     })
                 }
                 Some(turn_id) if turn_id != expected_turn_id => {
-                    return Err(format!(
+                    return Err(ExactTurnInterruptError::TargetAdvanced(format!(
                         "active Codex turn mismatch after interrupt: expected {expected_turn_id}, found {turn_id}"
-                    ));
+                    )));
                 }
                 Some(_) => {}
             }
             if Instant::now() >= deadline {
-                return Err(format!(
+                return Err(ExactTurnInterruptError::Unacknowledged(format!(
                     "interrupt acknowledgement timed out after {}ms; interrupt_response_at_ms={}; timeout_observed_at_ms={}",
-                    WATCHDOG_INTERRUPT_ACK_TIMEOUT.as_millis(),
+                    EXACT_INTERRUPT_ACK_TIMEOUT.as_millis(),
                     interrupt_response_at_ms,
                     unix_time_ms()
-                ));
+                )));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -373,6 +367,14 @@ impl SessionControl for CodexControl {
             .map(|()| crate::interface::session::InterruptDisposition::SessionStays)
     }
 
+    fn interrupt_exact_turn(
+        &mut self,
+        turn: ExactTurn<'_>,
+        cause: InterruptCause,
+    ) -> Result<ExactTurnInterrupt, ExactTurnInterruptError> {
+        self.interrupt_exact_and_wait(turn.provider_turn_id, cause)
+    }
+
     fn set_model(&mut self, _model: &str) -> Result<(), String> {
         Err("Changing Codex model mid-turn not yet supported".to_string())
     }
@@ -395,7 +397,8 @@ impl SessionControl for CodexControl {
             return Err("Codex rewind does not match this paginated conversation".into());
         }
         if let Some(turn_id) = self.cached_turn_id()? {
-            self.interrupt_exact_and_wait(&turn_id, InterruptCause::OperatorStop)?;
+            self.interrupt_exact_and_wait(&turn_id, InterruptCause::OperatorStop)
+                .map_err(|error| error.to_string())?;
         }
         super::thread::apply_thread_revert(&self.client, &self.thread_id, before_turn)?;
         *self
@@ -619,7 +622,10 @@ mod tests {
         let error = stdin
             .interrupt_exact_and_wait("turn-leased", InterruptCause::WatchdogPostTool)
             .unwrap_err();
-        assert!(error.contains("expected turn-leased, found turn-other"));
+        assert!(matches!(error, ExactTurnInterruptError::TargetAdvanced(_)));
+        assert!(error
+            .to_string()
+            .contains("expected turn-leased, found turn-other"));
         assert!(requests.lock().unwrap().is_empty());
     }
 
@@ -655,7 +661,7 @@ mod tests {
             .interrupt_exact_and_wait("turn-leased", InterruptCause::WatchdogPostTool)
             .unwrap_err();
         replacer.join().unwrap();
-        assert!(error.contains("mismatch after interrupt"));
+        assert!(error.to_string().contains("mismatch after interrupt"));
     }
 
     #[test]

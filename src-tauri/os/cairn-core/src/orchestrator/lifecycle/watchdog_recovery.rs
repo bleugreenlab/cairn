@@ -58,32 +58,37 @@ fn recovery_phase(db: Arc<LocalDb>, identity: &WatchdogIdentity) -> Result<Watch
     })
 }
 
-/// The `sessions.backend` key of the Codex app-server backend.
-const CODEX_APP_SERVER_BACKEND: &str = "codex";
+/// How long a successor waits for the session's reader to settle the turn an
+/// acknowledged interrupt ended.
+const INTERRUPTED_TURN_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Whether the lease's run is served by the Codex app-server, read from the
-/// session's recorded backend.
-///
-/// Only that backend can interrupt one exact provider turn and re-arm its goal,
-/// so only its post-tool silence takes that branch. Every other backend's
-/// expired lease ends its process through the generic recovery: routing a
-/// Claude run there left it `PreservedUncertain` with nothing ever ending it.
-fn lease_run_is_codex_app_server(
+/// Whether the reader has settled `turn_id`, waiting up to `timeout` for it.
+fn await_turn_settled(
     db: Arc<LocalDb>,
-    identity: &WatchdogIdentity,
+    turn_id: &str,
+    timeout: std::time::Duration,
 ) -> Result<bool, String> {
-    let identity = identity.clone();
-    run_db_blocking(move || async move {
-        db.query_opt(
-            "SELECT s.backend FROM runs r JOIN sessions s ON s.id = r.session_id
-             WHERE r.id = ?1 AND s.id = ?2",
-            (identity.run_id, identity.session_id),
-            |row| row.text(0),
-        )
-        .await
-        .map(|backend| backend.as_deref() == Some(CODEX_APP_SERVER_BACKEND))
-        .map_err(|error| error.to_string())
-    })
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let state = run_db_blocking({
+            let db = db.clone();
+            let turn_id = turn_id.to_string();
+            move || async move {
+                db.query_opt("SELECT state FROM turns WHERE id = ?1", (turn_id,), |row| {
+                    row.text(0)
+                })
+                .await
+                .map_err(|error| error.to_string())
+            }
+        })?;
+        if state.as_deref() != Some("running") {
+            return Ok(true);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// Whether this recovery still owns the exact job coordinate it claimed.
@@ -467,22 +472,28 @@ pub fn recover_provider_watchdog(
     if outage.is_none()
         && phase == WatchdogPhase::PostToolContinuation
         && !settled_without_successor
-        && lease_run_is_codex_app_server(db.clone(), identity)?
     {
-        match crate::backends::stdin::interrupt_exact_codex_turn(
+        use cairn_models::interface::session::{ExactTurnInterrupt, ExactTurnInterruptError};
+        // Read before the interrupt. A provider that continues its own goal is
+        // re-armed after it and preserved when it is uncertain; a session
+        // without one is continued by a successor turn, and nothing but this
+        // recovery would ever end it if it were preserved.
+        let provider_continues =
+            crate::backends::stdin::provider_continues_goal(&orch.process_state, &identity.run_id);
+        match crate::backends::stdin::interrupt_exact_turn(
             &orch.process_state,
             &identity.run_id,
             &identity.provider_turn_id,
             cairn_models::interface::session::InterruptCause::WatchdogPostTool,
         ) {
+            // This session cannot end one exact turn: end its process below.
+            Err(ExactTurnInterruptError::Unsupported) => {}
             Ok(outcome) => {
                 let reason = match outcome {
-                    cairn_models::session::codex::ExactTurnInterrupt::AlreadyTerminal {
-                        ..
-                    } => "post_tool_interrupt_already_terminal",
-                    cairn_models::session::codex::ExactTurnInterrupt::Acknowledged { .. } => {
-                        "post_tool_interrupt_acknowledged"
+                    ExactTurnInterrupt::AlreadyTerminal { .. } => {
+                        "post_tool_interrupt_already_terminal"
                     }
+                    ExactTurnInterrupt::Acknowledged { .. } => "post_tool_interrupt_acknowledged",
                 };
                 record_lifecycle(
                     db.clone(),
@@ -491,13 +502,18 @@ pub fn recover_provider_watchdog(
                     Some(reason),
                     Some(serde_json::json!({
                         "provider_turn_id": identity.provider_turn_id,
-                        "continuation": "provider_goal",
+                        "continuation": if provider_continues { "provider_goal" } else { "successor_turn" },
                         "observation": format!("{outcome:?}")
                     })),
                     now,
                 );
                 if !recovery_claim_is_owned(db.clone(), identity, claimed_at)? {
                     return Ok(ProviderWatchdogRecovery::LostClaim);
+                }
+                if !provider_continues {
+                    return continue_after_exact_interrupt(
+                        orch, db, identity, claimed_at, &target, outcome, now,
+                    );
                 }
                 match crate::execution::jobs::goal_intent_for_run(orch, &identity.run_id).and_then(
                     |intent| {
@@ -544,7 +560,7 @@ pub fn recover_provider_watchdog(
                     }
                 }
             }
-            Err(error) if error.contains("active Codex turn mismatch") => {
+            Err(ExactTurnInterruptError::TargetAdvanced(error)) => {
                 let reason = "post_tool_interrupt_target_advanced";
                 record_lifecycle(
                     db.clone(),
@@ -563,8 +579,11 @@ pub fn recover_provider_watchdog(
                     successor: None,
                 });
             }
-            Err(error) => {
-                let reason = if error.contains("acknowledgement timed out") {
+            Err(
+                error @ (ExactTurnInterruptError::Delivery(_)
+                | ExactTurnInterruptError::Unacknowledged(_)),
+            ) => {
+                let reason = if matches!(error, ExactTurnInterruptError::Unacknowledged(_)) {
                     "post_tool_interrupt_ack_timeout"
                 } else {
                     "post_tool_interrupt_delivery_failed"
@@ -574,17 +593,28 @@ pub fn recover_provider_watchdog(
                     identity,
                     WatchdogLifecycleKind::TerminalizationFailed,
                     Some(reason),
-                    Some(serde_json::json!({ "error": error })),
+                    Some(serde_json::json!({
+                        "error": error.to_string(),
+                        "fallback": if provider_continues { "preserve" } else { "end_process" }
+                    })),
                     now,
                 );
-                // A missing interrupt acknowledgement is uncertainty, not proof
-                // that the provider thread is dead. Preserve the live process,
-                // session, and native thread so an operator continuation can
-                // retry it without forfeiting native context.
-                finish_recovery(db, identity, claimed_at, false, reason, None, now)?;
-                return Ok(ProviderWatchdogRecovery::PreservedUncertain {
-                    reason: reason.to_string(),
-                });
+                if provider_continues {
+                    // A missing interrupt acknowledgement is uncertainty, not
+                    // proof that the provider thread is dead. Preserve the live
+                    // process, session, and native thread so an operator
+                    // continuation can retry it without forfeiting native
+                    // context.
+                    finish_recovery(db, identity, claimed_at, false, reason, None, now)?;
+                    return Ok(ProviderWatchdogRecovery::PreservedUncertain {
+                        reason: reason.to_string(),
+                    });
+                }
+                // Nothing continues a session without its own goal, so it is
+                // ended below like any silent provider. The control took the
+                // interrupt's cause back, so a late abort from the old process
+                // is not read as this recovery's, and the kill fences its
+                // reader before the successor starts.
             }
         }
     }
@@ -854,6 +884,154 @@ pub fn recover_provider_watchdog(
         now,
     );
 
+    launch_recovery_successor(
+        orch,
+        db,
+        identity,
+        claimed_at,
+        &target,
+        recovery_reason,
+        if outage.is_some() {
+            recovery_reason
+        } else {
+            "provider_silence_successor_failed"
+        },
+        launch_guard,
+        now,
+    )
+}
+
+/// Continue a job whose provider does not continue its own goal after an
+/// exact interrupt ended the watched turn: a successor turn on the same
+/// session, which the run's warm process serves.
+fn continue_after_exact_interrupt(
+    orch: &Orchestrator,
+    db: Arc<LocalDb>,
+    identity: &WatchdogIdentity,
+    claimed_at: i64,
+    target: &CurrentRecoveryTarget,
+    outcome: cairn_models::interface::session::ExactTurnInterrupt,
+    now: i64,
+) -> Result<ProviderWatchdogRecovery, String> {
+    if matches!(
+        outcome,
+        cairn_models::interface::session::ExactTurnInterrupt::AlreadyTerminal { .. }
+    ) {
+        // The turn ended by itself; its own completion decided what follows.
+        let reason = "post_tool_interrupt_already_terminal";
+        finish_recovery(db, identity, claimed_at, true, reason, None, now)?;
+        return Ok(ProviderWatchdogRecovery::Recovered {
+            reason: reason.to_string(),
+            successor: None,
+        });
+    }
+    // The provider ended the turn and its reader settles it. A successor may
+    // start on the process only after that, or the abort the reader has yet to
+    // act on would be taken for the successor's turn.
+    if !await_turn_settled(
+        db.clone(),
+        &target.cairn_turn_id,
+        INTERRUPTED_TURN_SETTLE_TIMEOUT,
+    )? {
+        let reason = "post_tool_interrupt_settlement_pending";
+        record_lifecycle(
+            db.clone(),
+            identity,
+            WatchdogLifecycleKind::TerminalizationFailed,
+            Some(reason),
+            Some(serde_json::json!({ "turn_id": target.cairn_turn_id })),
+            now,
+        );
+        finish_recovery(db, identity, claimed_at, false, reason, None, now)?;
+        return Ok(ProviderWatchdogRecovery::PreservedUncertain {
+            reason: reason.to_string(),
+        });
+    }
+    // Settlement parks the process warm under this same lock, so holding it
+    // here means the successor finds the warm process.
+    let launch_lock = orch.job_launch_lock(&target.job_id);
+    let launch_guard = launch_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !still_owns_recovery_target(db.clone(), identity, target, claimed_at)?
+        || !job_is_still_live(db.clone(), &target.job_id)?
+    {
+        drop(launch_guard);
+        if !recovery_claim_is_owned(db.clone(), identity, claimed_at)? {
+            return Ok(ProviderWatchdogRecovery::LostClaim);
+        }
+        let reason = "watchdog_target_advanced_during_recovery";
+        finish_recovery(db, identity, claimed_at, true, reason, None, now)?;
+        return Ok(ProviderWatchdogRecovery::Recovered {
+            reason: reason.to_string(),
+            successor: None,
+        });
+    }
+    match reserve_recovery_successor(db.clone(), identity, &target.job_id, now) {
+        SuccessorReservation::Reserved => {}
+        SuccessorReservation::BudgetExhausted => {
+            drop(launch_guard);
+            finish_recovery(
+                db,
+                identity,
+                claimed_at,
+                false,
+                "provider_silence_recovery_budget_exhausted",
+                None,
+                now,
+            )?;
+            return Err(format!(
+                "watchdog recovery budget exhausted for job {}",
+                target.job_id
+            ));
+        }
+        SuccessorReservation::Undetermined(error) => {
+            drop(launch_guard);
+            let reason = "provider_silence_recovery_reservation_failed";
+            record_lifecycle(
+                db.clone(),
+                identity,
+                WatchdogLifecycleKind::SuccessorFailed,
+                Some(reason),
+                Some(serde_json::json!({ "error": error })),
+                now,
+            );
+            finish_recovery(db, identity, claimed_at, false, reason, None, now)?;
+            return Err(format!(
+                "failed to reserve watchdog successor for job {}: {error}",
+                target.job_id
+            ));
+        }
+    }
+    launch_recovery_successor(
+        orch,
+        db,
+        identity,
+        claimed_at,
+        target,
+        "post_tool_interrupt_successor",
+        "post_tool_interrupt_successor_failed",
+        launch_guard,
+        now,
+    )
+}
+
+/// Launch the successor turn that continues a recovered job, under the launch
+/// lock its caller holds, and record it on the lease. `reason` names the
+/// recovery; `failure_reason` is recorded if the launch fails.
+#[allow(clippy::too_many_arguments)]
+fn launch_recovery_successor(
+    orch: &Orchestrator,
+    db: Arc<LocalDb>,
+    identity: &WatchdogIdentity,
+    claimed_at: i64,
+    target: &CurrentRecoveryTarget,
+    reason: &str,
+    failure_reason: &str,
+    launch_guard: std::sync::MutexGuard<'_, ()>,
+    now: i64,
+) -> Result<ProviderWatchdogRecovery, String> {
+    let recovery_reason = reason;
     if !recovery_claim_is_owned(db.clone(), identity, claimed_at)? {
         return Ok(ProviderWatchdogRecovery::LostClaim);
     }
@@ -874,29 +1052,13 @@ pub fn recover_provider_watchdog(
                 db.clone(),
                 identity,
                 WatchdogLifecycleKind::SuccessorFailed,
-                Some(if outage.is_some() {
-                    recovery_reason
-                } else {
-                    "provider_silence_successor_failed"
-                }),
+                Some(failure_reason),
                 Some(serde_json::json!({ "error": error })),
                 now,
             );
-            finish_recovery(
-                db,
-                identity,
-                claimed_at,
-                false,
-                if outage.is_some() {
-                    recovery_reason
-                } else {
-                    "provider_silence_successor_failed"
-                },
-                None,
-                now,
-            )?;
+            finish_recovery(db, identity, claimed_at, false, failure_reason, None, now)?;
             return Err(format!(
-                "watchdog terminalized run {} but failed to launch its successor: {error}",
+                "watchdog recovery of run {} failed to launch its successor: {error}",
                 identity.run_id
             ));
         }

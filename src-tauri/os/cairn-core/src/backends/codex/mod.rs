@@ -658,18 +658,15 @@ for await (const line of createInterface({{ input: process.stdin, crlfDelay: Inf
     (Box::new(stdin), current_turn_id, fixture)
 }
 
-pub(crate) fn interrupt_exact_app_server_turn(
+/// Whether this control is a Codex app-server thread's, whose native goal
+/// starts the job's next turn by itself once a turn ends.
+pub(crate) fn app_server_continues_goal(
     stdin: &mut dyn crate::agent_process::process::SessionControl,
-    provider_turn_id: &str,
-    cause: cairn_models::interface::session::InterruptCause,
-) -> Result<cairn_models::session::codex::ExactTurnInterrupt, String> {
-    let Some(app_stdin) = stdin
+) -> bool {
+    stdin
         .as_any_mut()
         .downcast_mut::<cairn_models::session::codex::CodexControl>()
-    else {
-        return Err("Codex app-server stdin unavailable".to_string());
-    };
-    app_stdin.interrupt_exact_and_wait(provider_turn_id, cause)
+        .is_some()
 }
 
 /// Whether a Codex app-server thread is still serving `provider_turn_id`;
