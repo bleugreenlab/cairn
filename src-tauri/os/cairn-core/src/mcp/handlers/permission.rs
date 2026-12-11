@@ -619,7 +619,8 @@ pub(crate) async fn await_permission_decision(
         }
     };
     tokio::pin!(answer);
-    let budget = tokio::time::sleep(handoff.budget());
+    // Parks before the host could answer the call at its own deadline.
+    let budget = tokio::time::sleep(crate::dispatch::inline_wait_budget(handoff.budget()));
     tokio::pin!(budget);
     enum Woke {
         Answer(Result<String, &'static str>),

@@ -527,6 +527,11 @@ pub async fn spawn_task_packets_within(
     // goes on to wait for it; a refused one is not marked.
     let landed: Vec<usize> = spawned.iter().map(|task| task.index).collect();
     crate::dispatch::note_effect_landed(Some(&landed), None);
+    for task in &spawned {
+        if let Some(uri) = task.task_uri.as_deref() {
+            crate::dispatch::note_effect_detail(task.index, &format!("created {uri}"));
+        }
+    }
 
     let response = if input.background {
         background_task_response(orch, &parent_ctx, &materialized).await

@@ -1,7 +1,17 @@
 //! Read-only facts used to suggest, never authorize, repository configuration.
+//!
+//! One module answers what a repository is, for a selected folder and for a
+//! typed repository URL alike: whether it is a GitHub fork, of what, and
+//! whether the operator can push to it. Every unknown answer stays unknown,
+//! and unknown always behaves as "not a fork".
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
+
+use tokio::time::Instant;
+
+use super::subprocess::{self, GhError};
+use crate::models::ProjectUpstream;
 
 #[derive(Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -11,41 +21,38 @@ pub struct RepoInspection {
     pub has_tracked_cairn_dir: bool,
     pub is_fork: Option<bool>,
     pub has_write_permission: Option<bool>,
+    /// `owner/repo` of the checkout's GitHub origin.
+    pub github_repository: Option<String>,
+    pub default_branch: Option<String>,
+    /// `owner/repo` the origin was forked from, whenever it is a known fork.
+    pub fork_parent: Option<String>,
+    /// The repository the origin was forked from, set only when it is a fork
+    /// whose parent and parent default branch are both known.
+    pub upstream: Option<ProjectUpstream>,
+    /// How the checkout's own `upstream` remote relates to the fork's parent.
+    pub upstream_remote: Option<UpstreamRemote>,
 }
 
+/// The state of a checkout's `upstream` remote against a fork's parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpstreamRemote {
+    Absent,
+    Matches,
+    Conflicts,
+}
+
+/// The bound on every local Git call, and on the whole of a folder's GitHub
+/// lookup: adding a folder waits on it, so it is one deadline, not one per call.
 const DEADLINE: Duration = Duration::from_secs(3);
+/// Allowance for a production lookup to kill and reap its own child at the
+/// deadline before the outer guard drops it.
+const GRACE: Duration = Duration::from_millis(250);
+/// The bound on a typed URL's lookups, which run while the form is filled in.
+const URL_DEADLINE: Duration = Duration::from_secs(8);
 
 async fn output(command: Command) -> Option<Vec<u8>> {
-    output_within(command, DEADLINE).await
-}
-
-/// Stdout of a successful run, or `None`. A child still running at the deadline
-/// is killed and reaped here rather than left to Tokio's background reaper.
-async fn output_within(command: Command, deadline: Duration) -> Option<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-    let mut command = tokio::process::Command::from(command);
-    command
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = command.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let finished = tokio::time::timeout(deadline, async {
-        let mut bytes = Vec::new();
-        let (read, status) = tokio::join!(stdout.read_to_end(&mut bytes), child.wait());
-        read.ok()?;
-        status.ok()?.success().then_some(bytes)
-    })
-    .await;
-    match finished {
-        Ok(result) => result,
-        Err(_) => {
-            // `kill` sends SIGKILL (TerminateProcess on Windows) and then waits.
-            let _ = child.kill().await;
-            None
-        }
-    }
+    subprocess::output_within(command, DEADLINE).await
 }
 
 async fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
@@ -167,6 +174,7 @@ fn github_identity(origin: &str) -> Option<String> {
     let path = path.strip_suffix(".git").unwrap_or(&path);
     let (owner, repo) = path.split_once('/')?;
     if owner.is_empty()
+        || owner.starts_with('-')
         || repo.is_empty()
         || matches!(repo, "." | "..")
         || !owner
@@ -181,52 +189,288 @@ fn github_identity(origin: &str) -> Option<String> {
     Some(format!("github.com/{owner}/{repo}"))
 }
 
+/// `owner/repo` of a validated `github.com/owner/repo` identity.
+fn full_name(identity: &str) -> Option<String> {
+    identity.strip_prefix("github.com/").map(str::to_owned)
+}
+
+/// `owner/repo` from a name GitHub returned, under the same grammar as an origin.
+fn valid_full_name(owner: &str, repo: &str) -> Option<String> {
+    github_identity(&format!("https://github.com/{owner}/{repo}"))
+        .and_then(|identity| full_name(&identity))
+        .filter(|name| name == &format!("{owner}/{repo}"))
+}
+
+/// `owner/repo` for a repository the operator typed: a bare `owner/repo`, or
+/// any origin form [`github_identity`] accepts, with one trailing slash.
+pub fn repository_full_name(input: &str) -> Option<String> {
+    let input = input.trim();
+    let input = input.strip_suffix('/').unwrap_or(input);
+    let identity = if !input.contains(':') && input.matches('/').count() == 1 {
+        github_identity(&format!("https://github.com/{input}"))
+    } else {
+        github_identity(input)
+    }?;
+    full_name(&identity)
+}
+
+/// A branch name GitHub reported, accepted only if Git could name it.
+pub(crate) fn valid_branch(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with(['-', '/', '.'])
+        && !name.ends_with(['/', '.'])
+        && !name.ends_with(".lock")
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.contains("@{")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c))
+}
+
+/// One read-only question asked of the host `gh` under the operator's login.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GhRequest {
+    /// `gh repo view github.com/<owner/repo> --json owner,isFork,parent,viewerPermission,defaultBranchRef`
+    Repository(String),
+    /// `gh api --hostname github.com user --jq .login`
+    ViewerLogin,
+    /// `gh api --hostname github.com repos/<owner/repo>/contents/.cairn`
+    CairnContents(String),
+}
+
+impl GhRequest {
+    pub(crate) fn args(&self) -> Vec<String> {
+        match self {
+            GhRequest::Repository(name) => vec![
+                "repo".into(),
+                "view".into(),
+                format!("github.com/{name}"),
+                "--json".into(),
+                "owner,isFork,parent,viewerPermission,defaultBranchRef".into(),
+            ],
+            // `gh api` targets its configured default host unless told otherwise.
+            GhRequest::ViewerLogin => vec![
+                "api".into(),
+                "--hostname".into(),
+                "github.com".into(),
+                "user".into(),
+                "--jq".into(),
+                ".login".into(),
+            ],
+            GhRequest::CairnContents(name) => vec![
+                "api".into(),
+                "--hostname".into(),
+                "github.com".into(),
+                format!("repos/{name}/contents/.cairn"),
+            ],
+        }
+    }
+}
+
+/// Answer `request` with the host `gh`, killed and reaped at `deadline`.
+pub async fn gh_lookup(request: GhRequest, deadline: Instant) -> Result<Vec<u8>, GhError> {
+    #[cfg(any(test, feature = "test-utils"))]
+    if let Some(stubbed) = github_stub::answer(&request) {
+        return match stubbed {
+            Some(answer) => answer,
+            None => std::future::pending().await,
+        };
+    }
+    let budget = deadline.saturating_duration_since(Instant::now());
+    if budget.is_zero() {
+        return Err(GhError::TimedOut);
+    }
+    subprocess::classify_gh(subprocess::run_within(subprocess::gh(request.args()), budget).await)
+}
+
+/// Canned `gh` answers for tests in other crates, which create projects
+/// through the production path and must never reach live GitHub. Requests are
+/// keyed by repository, so tests that use distinct fixture owners never see
+/// each other's answers.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod github_stub {
+    use super::{GhError, GhRequest};
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    type Answer = Option<Result<Vec<u8>, GhError>>;
+    static STUBS: LazyLock<Mutex<HashMap<GhRequest, (Answer, usize)>>> =
+        LazyLock::new(Default::default);
+
+    /// Answer `request` with `answer` from now on; `None` never answers.
+    pub fn stub(request: GhRequest, answer: Answer) {
+        STUBS.lock().unwrap().insert(request, (answer, 0));
+    }
+
+    /// How many times a stubbed `request` has been asked.
+    pub fn calls(request: &GhRequest) -> usize {
+        STUBS
+            .lock()
+            .unwrap()
+            .get(request)
+            .map_or(0, |(_, calls)| *calls)
+    }
+
+    pub(super) fn answer(request: &GhRequest) -> Option<Answer> {
+        let mut stubs = STUBS.lock().unwrap();
+        let (answer, calls) = stubs.get_mut(request)?;
+        *calls += 1;
+        Some(answer.clone())
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Login {
+    login: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ParentRef {
+    name: String,
+    owner: Login,
+}
+
+#[derive(serde::Deserialize)]
+struct BranchRef {
+    name: String,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GithubMetadata {
     is_fork: bool,
     viewer_permission: String,
+    #[serde(default)]
+    parent: Option<ParentRef>,
+    #[serde(default)]
+    default_branch_ref: Option<BranchRef>,
 }
 
-fn apply_metadata(facts: &mut RepoInspection, bytes: Option<Vec<u8>>) {
-    let Some(metadata) =
-        bytes.and_then(|bytes| serde_json::from_slice::<GithubMetadata>(&bytes).ok())
-    else {
-        return;
-    };
-    facts.is_fork = Some(metadata.is_fork);
-    facts.has_write_permission = match metadata.viewer_permission.as_str() {
-        "ADMIN" | "WRITE" => Some(true),
-        "READ" | "TRIAGE" | "MAINTAIN" => Some(false),
-        _ => None,
-    };
+/// What one repository view established, every identity validated.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct RepositoryFacts {
+    pub(crate) is_fork: Option<bool>,
+    pub(crate) has_write_permission: Option<bool>,
+    pub(crate) default_branch: Option<String>,
+    /// `owner/repo` of the parent, set exactly when `is_fork` is `Some(true)`.
+    pub(crate) parent: Option<String>,
 }
 
-async fn github_metadata(identity: String) -> Option<Vec<u8>> {
-    let mut command = cairn_platform::env::gh();
-    command
-        .args([
-            "repo",
-            "view",
-            &identity,
-            "--json",
-            "isFork,viewerPermission",
-        ])
-        // Never let gh infer context or discover extensions in the selected checkout.
-        .current_dir(std::env::temp_dir())
-        .env("GH_PROMPT_DISABLED", "1");
-    output(command).await
+pub(crate) fn repository_facts(bytes: &[u8]) -> RepositoryFacts {
+    let Ok(metadata) = serde_json::from_slice::<GithubMetadata>(bytes) else {
+        return RepositoryFacts::default();
+    };
+    let parent = metadata
+        .parent
+        .and_then(|parent| valid_full_name(&parent.owner.login, &parent.name));
+    RepositoryFacts {
+        // A fork whose parent cannot be named is unknown, never a fork.
+        is_fork: match (metadata.is_fork, &parent) {
+            (false, _) => Some(false),
+            (true, Some(_)) => Some(true),
+            (true, None) => None,
+        },
+        has_write_permission: match metadata.viewer_permission.as_str() {
+            // GitHub's Maintain role can push; Triage and Read cannot.
+            "ADMIN" | "MAINTAIN" | "WRITE" => Some(true),
+            "READ" | "TRIAGE" => Some(false),
+            _ => None,
+        },
+        default_branch: metadata
+            .default_branch_ref
+            .map(|branch| branch.name)
+            .filter(|name| valid_branch(name)),
+        parent: parent.filter(|_| metadata.is_fork),
+    }
+}
+
+fn apply_metadata(facts: &mut RepoInspection, bytes: Option<Vec<u8>>) -> Option<String> {
+    let repository = repository_facts(&bytes?);
+    facts.is_fork = repository.is_fork;
+    facts.has_write_permission = repository.has_write_permission;
+    facts.default_branch = repository.default_branch;
+    repository.parent
+}
+
+/// How the checkout's `upstream` remote relates to `parent` (`owner/repo`).
+async fn upstream_remote(root: &Path, parent: &str) -> UpstreamRemote {
+    match git(root, &["config", "--get", "remote.upstream.url"]).await {
+        None => UpstreamRemote::Absent,
+        Some(url) if remote_names(&url, parent) => UpstreamRemote::Matches,
+        Some(_) => UpstreamRemote::Conflicts,
+    }
+}
+
+/// Whether a remote URL names `full_name` on GitHub (names are case-insensitive).
+pub(crate) fn remote_names(url: &[u8], full_name: &str) -> bool {
+    std::str::from_utf8(url)
+        .ok()
+        .and_then(github_identity)
+        .and_then(|identity| self::full_name(&identity))
+        .is_some_and(|name| name.eq_ignore_ascii_case(full_name))
 }
 
 pub async fn inspect(path: PathBuf) -> RepoInspection {
-    inspect_with_lookup(path, github_metadata).await
+    let deadline = Instant::now() + DEADLINE;
+    inspect_with_lookup(path, move |request| gh_lookup(request, deadline)).await
 }
 
-async fn inspect_with_lookup<F, Fut>(path: PathBuf, lookup: F) -> RepoInspection
+/// The upstream a project created from `path` records: the parent of a fork
+/// whose ownership, origin, parent and parent default branch are all proven,
+/// and whose own `upstream` remote does not name something else. Every
+/// unknown, failed or late answer is `None`, exactly as for a non-fork.
+pub async fn resolve_upstream(path: PathBuf) -> Option<ProjectUpstream> {
+    upstream_of(inspect(path).await)
+}
+
+/// [`resolve_upstream`] with an injected lookup, for tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn resolve_upstream_with<L, Fut>(path: PathBuf, lookup: L) -> Option<ProjectUpstream>
 where
-    F: FnOnce(String) -> Fut,
-    Fut: std::future::Future<Output = Option<Vec<u8>>>,
+    L: Fn(GhRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, GhError>>,
 {
+    upstream_of(inspect_with_lookup(path, lookup).await)
+}
+
+fn upstream_of(facts: RepoInspection) -> Option<ProjectUpstream> {
+    if facts.is_fork != Some(true) || facts.upstream_remote == Some(UpstreamRemote::Conflicts) {
+        return None;
+    }
+    facts.upstream
+}
+
+/// The GitHub half of a folder's inspection; runs under one overall deadline.
+async fn github_facts<L, Fut>(facts: &mut RepoInspection, root: &Path, name: &str, lookup: &L)
+where
+    L: Fn(GhRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, GhError>>,
+{
+    let viewed = lookup(GhRequest::Repository(name.to_owned())).await.ok();
+    let Some(parent) = apply_metadata(facts, viewed) else {
+        return;
+    };
+    facts.fork_parent = Some(parent.clone());
+    facts.upstream_remote = Some(upstream_remote(root, &parent).await);
+    let Ok(bytes) = lookup(GhRequest::Repository(parent.clone())).await else {
+        return;
+    };
+    if let Some(default_branch) = repository_facts(&bytes).default_branch {
+        facts.upstream = Some(ProjectUpstream {
+            full_name: parent,
+            default_branch,
+        });
+    }
+}
+
+async fn inspect_with_lookup<L, Fut>(path: PathBuf, lookup: L) -> RepoInspection
+where
+    L: Fn(GhRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, GhError>>,
+{
+    let started = Instant::now();
     let fs_path = path.clone();
     let (root, has_git, has_cairn) = tokio::task::spawn_blocking(move || {
         (
@@ -260,8 +504,127 @@ where
     let Some(origin) = git(&root, &["config", "--get", "remote.origin.url"]).await else {
         return facts;
     };
-    if let Some(identity) = std::str::from_utf8(&origin).ok().and_then(github_identity) {
-        apply_metadata(&mut facts, lookup(identity).await);
+    let Some(name) = std::str::from_utf8(&origin)
+        .ok()
+        .and_then(github_identity)
+        .and_then(|identity| full_name(&identity))
+    else {
+        return facts;
+    };
+    facts.github_repository = Some(name.clone());
+    // A late answer is dropped; whatever was established before it stands.
+    let _ = tokio::time::timeout_at(
+        started + DEADLINE + GRACE,
+        github_facts(&mut facts, &root, &name, &lookup),
+    )
+    .await;
+    facts
+}
+
+/// Why a typed repository could not be inspected.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "detail")]
+pub enum UrlProblem {
+    /// Not a GitHub repository URL or `owner/repo`.
+    InvalidUrl,
+    Unavailable,
+    SignedOut,
+    TimedOut,
+    NotFound,
+    Failed(String),
+}
+
+impl From<GhError> for UrlProblem {
+    fn from(error: GhError) -> Self {
+        match error {
+            GhError::Unavailable => UrlProblem::Unavailable,
+            GhError::SignedOut => UrlProblem::SignedOut,
+            GhError::TimedOut => UrlProblem::TimedOut,
+            GhError::NotFound => UrlProblem::NotFound,
+            GhError::Failed(detail) => UrlProblem::Failed(detail),
+        }
+    }
+}
+
+/// What adding a project from a typed repository URL would do, read-only.
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UrlInspection {
+    /// `owner/repo`, once the input parses.
+    pub full_name: Option<String>,
+    pub is_fork: Option<bool>,
+    /// `owner/repo` of the parent when `is_fork` is true.
+    pub parent: Option<String>,
+    pub default_branch: Option<String>,
+    pub has_write_permission: Option<bool>,
+    /// Whether the default branch tracks a `.cairn/` directory.
+    pub has_tracked_cairn_dir: Option<bool>,
+    /// The account a fork would be created under, looked up only when the
+    /// operator cannot push.
+    pub viewer_login: Option<String>,
+    /// Why the facts above are missing, when the repository view failed.
+    pub problem: Option<UrlProblem>,
+}
+
+pub async fn inspect_url(input: &str) -> UrlInspection {
+    let deadline = Instant::now() + URL_DEADLINE;
+    inspect_url_with_lookup(input, move |request| gh_lookup(request, deadline)).await
+}
+
+async fn inspect_url_with_lookup<L, Fut>(input: &str, lookup: L) -> UrlInspection
+where
+    L: Fn(GhRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, GhError>>,
+{
+    let started = Instant::now();
+    let Some(name) = repository_full_name(input) else {
+        return UrlInspection {
+            problem: Some(UrlProblem::InvalidUrl),
+            ..Default::default()
+        };
+    };
+    let mut facts = UrlInspection {
+        full_name: Some(name.clone()),
+        ..Default::default()
+    };
+    let answered = tokio::time::timeout_at(started + URL_DEADLINE + GRACE, async {
+        let repository = match lookup(GhRequest::Repository(name.clone())).await {
+            Ok(bytes) => repository_facts(&bytes),
+            Err(error) => {
+                facts.problem = Some(error.into());
+                return;
+            }
+        };
+        facts.is_fork = repository.is_fork;
+        facts.parent = repository.parent;
+        facts.default_branch = repository.default_branch;
+        facts.has_write_permission = repository.has_write_permission;
+        let needs_login = repository.has_write_permission != Some(true);
+        let (contents, login) =
+            tokio::join!(lookup(GhRequest::CairnContents(name.clone())), async {
+                if needs_login {
+                    Some(lookup(GhRequest::ViewerLogin).await)
+                } else {
+                    None
+                }
+            });
+        facts.has_tracked_cairn_dir = match contents {
+            // The contents API lists a directory as an array, a file as an object.
+            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .map(|value| value.is_array()),
+            Err(GhError::NotFound) => Some(false),
+            Err(_) => None,
+        };
+        facts.viewer_login = login
+            .and_then(Result::ok)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(|login| login.trim().to_owned())
+            .filter(|login| valid_full_name(login, "repo").is_some());
+    })
+    .await;
+    if answered.is_err() && facts.is_fork.is_none() && facts.problem.is_none() {
+        facts.problem = Some(UrlProblem::TimedOut);
     }
     facts
 }
@@ -399,8 +762,23 @@ mod tests {
                     Some(true),
                 ),
                 (
-                    Some(r#"{"isFork":true,"viewerPermission":"WRITE"}"#),
+                    Some(
+                        r#"{"isFork":true,"viewerPermission":"WRITE","parent":{"name":"repo","owner":{"login":"up"}}}"#,
+                    ),
                     Some(true),
+                    Some(true),
+                ),
+                // A fork whose parent cannot be named is unknown, never a fork.
+                (
+                    Some(r#"{"isFork":true,"viewerPermission":"WRITE"}"#),
+                    None,
+                    Some(true),
+                ),
+                (
+                    Some(
+                        r#"{"isFork":true,"viewerPermission":"WRITE","parent":{"name":"--exec=x","owner":{"login":"up"}}}"#,
+                    ),
+                    None,
                     Some(true),
                 ),
                 (
@@ -410,6 +788,11 @@ mod tests {
                 ),
                 (
                     Some(r#"{"isFork":false,"viewerPermission":"MAINTAIN"}"#),
+                    Some(false),
+                    Some(true),
+                ),
+                (
+                    Some(r#"{"isFork":false,"viewerPermission":"TRIAGE"}"#),
                     Some(false),
                     Some(false),
                 ),
@@ -484,15 +867,16 @@ mod tests {
             let before_index = std::fs::read(root.join(".git/index")).ok();
             let before_file = std::fs::read(root.join(".cairn/config.yaml")).unwrap();
             let before_status = git_fixture(&root, &["status", "--porcelain=v1", "--ignored"]);
-            let facts = inspect_with_lookup(root.clone(), |identity| async move {
-                assert_eq!(identity, "github.com/owner/repo");
-                Some(br#"{"isFork":false,"viewerPermission":"WRITE"}"#.to_vec())
+            let facts = inspect_with_lookup(root.clone(), |request| async move {
+                assert_eq!(request, GhRequest::Repository("owner/repo".into()));
+                Ok(br#"{"isFork":false,"viewerPermission":"WRITE"}"#.to_vec())
             })
             .await;
             assert!(facts.is_git_repo && facts.has_cairn_dir);
             assert_eq!(facts.has_tracked_cairn_dir, state == "tracked", "{state}");
             assert_eq!(eligible(&facts), state == "tracked");
-            let unavailable = inspect_with_lookup(root.clone(), |_| async { None }).await;
+            let unavailable =
+                inspect_with_lookup(root.clone(), |_| async { Err(GhError::TimedOut) }).await;
             assert_eq!(unavailable.has_tracked_cairn_dir, state == "tracked");
             assert!(unavailable.has_cairn_dir && !eligible(&unavailable));
             assert_eq!(git_fixture(&root, &["rev-parse", "HEAD"]), before_head);
@@ -518,7 +902,7 @@ mod tests {
             &["worktree", "add", "-b", "other", worktree.to_str().unwrap()],
         );
         assert!(worktree.join(".git").is_file());
-        let facts = inspect_with_lookup(worktree, |_| async { None }).await;
+        let facts = inspect_with_lookup(worktree, |_| async { Err(GhError::TimedOut) }).await;
         assert!(facts.is_git_repo && facts.has_tracked_cairn_dir);
         git_fixture(&root, &["config", "--unset", "remote.origin.url"]);
         let facts = inspect_with_lookup(root, |_| async { panic!("no origin") }).await;
@@ -640,12 +1024,12 @@ mod tests {
 
         // The genuine relationships still inspect as independent roots.
         let facts = inspect_with_lookup(linked, |_| async {
-            Some(br#"{"isFork":false,"viewerPermission":"WRITE"}"#.to_vec())
+            Ok(br#"{"isFork":false,"viewerPermission":"WRITE"}"#.to_vec())
         })
         .await;
         assert!(eligible(&facts));
         let facts = inspect_with_lookup(parent, |_| async {
-            Some(br#"{"isFork":false,"viewerPermission":"WRITE"}"#.to_vec())
+            Ok(br#"{"isFork":false,"viewerPermission":"WRITE"}"#.to_vec())
         })
         .await;
         assert!(eligible(&facts));
@@ -672,9 +1056,9 @@ mod tests {
         );
         let submodule = superproject.join("sub");
         assert!(submodule.join(".git").is_file());
-        let facts = inspect_with_lookup(submodule, |identity| async move {
+        let facts = inspect_with_lookup(submodule, |request| async move {
             // The clone's origin is the local upstream path, not a GitHub identity.
-            panic!("unexpected lookup {identity}")
+            panic!("unexpected lookup {request:?}")
         })
         .await;
         assert!(facts.is_git_repo && facts.has_tracked_cairn_dir);
@@ -712,28 +1096,324 @@ mod tests {
         assert!(!facts.is_git_repo && !facts.has_tracked_cairn_dir && !eligible(&facts));
     }
 
-    #[cfg(unix)]
+    /// A `gh repo view` answer.
+    fn view(fork: bool, permission: &str, parent: Option<&str>, branch: &str) -> Vec<u8> {
+        let parent = parent.map_or("null".to_owned(), |parent| {
+            let (owner, name) = parent.split_once('/').unwrap();
+            format!(r#"{{"name":"{name}","owner":{{"login":"{owner}"}}}}"#)
+        });
+        format!(
+            r#"{{"owner":{{"login":"x"}},"isFork":{fork},"viewerPermission":"{permission}","parent":{parent},"defaultBranchRef":{{"name":"{branch}"}}}}"#
+        )
+        .into_bytes()
+    }
+
+    /// An owned checkout with one commit and a GitHub origin.
+    fn checkout(root: &Path, origin: &str) {
+        std::fs::create_dir_all(root).unwrap();
+        git_fixture(root, &["init", "-b", "main"]);
+        git_fixture(root, &["config", "remote.origin.url", origin]);
+        git_fixture(root, &["commit", "--allow-empty", "-m", "initial"]);
+    }
+
+    /// A lookup answering from `answers`, counting the calls it receives.
+    fn answering(
+        answers: Vec<(GhRequest, Result<Vec<u8>, GhError>)>,
+        calls: &std::sync::atomic::AtomicUsize,
+    ) -> impl Fn(GhRequest) -> std::future::Ready<Result<Vec<u8>, GhError>> + '_ {
+        move |request| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answer = answers
+                .iter()
+                .find(|(asked, _)| asked == &request)
+                .map(|(_, answer)| answer.clone())
+                .unwrap_or_else(|| panic!("unexpected lookup {request:?}"));
+            std::future::ready(answer)
+        }
+    }
+
+    fn repository(name: &str) -> GhRequest {
+        GhRequest::Repository(name.into())
+    }
+
     #[tokio::test]
-    async fn deadline_kills_and_reaps_a_hanging_child() {
+    async fn fork_facts_resolve_the_parent_as_upstream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let temp = tempfile::tempdir().unwrap();
-        let pid_file = temp.path().join("pid");
-        let mut command = Command::new("sh");
-        // `exec` keeps the direct child's pid as the one recorded.
-        command.args([
-            "-c",
-            &format!("echo $$ > '{}'; exec sleep 60", pid_file.display()),
-        ]);
+        let root = std::fs::canonicalize(temp.path()).unwrap().join("fork");
+        checkout(&root, "git@github.com:me/repo.git");
+        let parent_view = (
+            repository("up/repo"),
+            Ok(view(false, "READ", None, "trunk")),
+        );
+        let expected = Some(ProjectUpstream {
+            full_name: "up/repo".into(),
+            default_branch: "trunk".into(),
+        });
+        let calls = AtomicUsize::new(0);
+
+        // Owned fork, no upstream remote yet.
+        let fork = (
+            repository("me/repo"),
+            Ok(view(true, "ADMIN", Some("up/repo"), "main")),
+        );
+        let lookup = answering(vec![fork.clone(), parent_view.clone()], &calls);
+        let facts = inspect_with_lookup(root.clone(), &lookup).await;
+        assert_eq!(facts.github_repository.as_deref(), Some("me/repo"));
+        assert_eq!(facts.default_branch.as_deref(), Some("main"));
+        assert_eq!(facts.upstream_remote, Some(UpstreamRemote::Absent));
+        assert_eq!(upstream_of(facts), expected);
+
+        // A foreign fork is still a fork of its parent.
+        let foreign = (
+            repository("me/repo"),
+            Ok(view(true, "READ", Some("up/repo"), "main")),
+        );
+        let lookup = answering(vec![foreign, parent_view.clone()], &calls);
+        assert_eq!(resolve_upstream_with(root.clone(), &lookup).await, expected);
+
+        // An upstream remote naming the parent (any case, either protocol) matches.
+        git_fixture(
+            &root,
+            &[
+                "remote",
+                "add",
+                "upstream",
+                "https://github.com/UP/repo.git",
+            ],
+        );
+        let lookup = answering(vec![fork.clone(), parent_view.clone()], &calls);
+        let facts = inspect_with_lookup(root.clone(), &lookup).await;
+        assert_eq!(facts.upstream_remote, Some(UpstreamRemote::Matches));
+        assert_eq!(upstream_of(facts), expected);
+
+        // One naming anything else is the operator's, and nothing is resolved.
+        git_fixture(
+            &root,
+            &[
+                "remote",
+                "set-url",
+                "upstream",
+                "git@github.com:other/repo.git",
+            ],
+        );
+        let facts = inspect_with_lookup(root.clone(), &lookup).await;
+        assert_eq!(facts.upstream_remote, Some(UpstreamRemote::Conflicts));
+        assert_eq!(upstream_of(facts), None);
+        git_fixture(&root, &["remote", "remove", "upstream"]);
+
+        // Non-forks, owned or not, resolve nothing and never view a parent.
+        for permission in ["WRITE", "READ"] {
+            calls.store(0, Ordering::SeqCst);
+            let plain = (
+                repository("me/repo"),
+                Ok(view(false, permission, None, "main")),
+            );
+            let lookup = answering(vec![plain], &calls);
+            assert_eq!(resolve_upstream_with(root.clone(), &lookup).await, None);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+
+        // An invalid parent identity is unknown, never a fork.
+        calls.store(0, Ordering::SeqCst);
+        let forged = (
+            repository("me/repo"),
+            Ok(view(true, "ADMIN", Some("-up/repo"), "main")),
+        );
+        let lookup = answering(vec![forged], &calls);
+        let facts = inspect_with_lookup(root.clone(), &lookup).await;
+        assert_eq!(facts.is_fork, None);
+        assert_eq!(upstream_of(facts), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A parent that cannot be viewed leaves the fork without an upstream.
+        for failure in [GhError::TimedOut, GhError::SignedOut, GhError::NotFound] {
+            let lookup = answering(
+                vec![fork.clone(), (repository("up/repo"), Err(failure))],
+                &calls,
+            );
+            let facts = inspect_with_lookup(root.clone(), &lookup).await;
+            assert_eq!(facts.is_fork, Some(true));
+            assert_eq!(upstream_of(facts), None);
+        }
+        // So does a repository view that fails outright.
+        let lookup = answering(
+            vec![(repository("me/repo"), Err(GhError::Unavailable))],
+            &calls,
+        );
+        assert_eq!(resolve_upstream_with(root, &lookup).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_hanging_lookup_delays_resolution_by_at_most_the_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("fork");
+        checkout(&root, "https://github.com/me/repo");
         let started = std::time::Instant::now();
-        assert_eq!(output_within(command, Duration::from_secs(2)).await, None);
-        assert!(started.elapsed() < Duration::from_secs(10));
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
-        // `kill -0` still succeeds on a zombie, so failure here proves the reap.
-        let alive = Command::new("kill")
-            .args(["-0", pid.trim()])
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success();
-        assert!(!alive, "child {} survived or was left unreaped", pid.trim());
+        let resolved =
+            resolve_upstream_with(root, |_| std::future::pending::<Result<Vec<u8>, GhError>>())
+                .await;
+        assert_eq!(resolved, None);
+        assert!(started.elapsed() < DEADLINE + Duration::from_secs(1));
+    }
+
+    /// The UI reads these names (`RepoPathInspection`, `UrlInspection`, `UrlProblem`).
+    #[test]
+    fn inspections_cross_the_wire_as_the_ui_names_them() {
+        use serde_json::json;
+        let folder = RepoInspection {
+            is_git_repo: true,
+            is_fork: Some(true),
+            github_repository: Some("me/r".into()),
+            fork_parent: Some("up/r".into()),
+            upstream: Some(ProjectUpstream {
+                full_name: "up/r".into(),
+                default_branch: "main".into(),
+            }),
+            upstream_remote: Some(UpstreamRemote::Conflicts),
+            ..Default::default()
+        };
+        let folder = serde_json::to_value(folder).unwrap();
+        assert_eq!(folder["githubRepository"], "me/r");
+        assert_eq!(folder["forkParent"], "up/r");
+        assert_eq!(
+            folder["upstream"],
+            json!({"fullName": "up/r", "defaultBranch": "main"})
+        );
+        assert_eq!(folder["upstreamRemote"], "conflicts");
+        for (problem, expected) in [
+            (UrlProblem::SignedOut, json!({"kind": "signedOut"})),
+            (UrlProblem::InvalidUrl, json!({"kind": "invalidUrl"})),
+            (
+                UrlProblem::Failed("x".into()),
+                json!({"kind": "failed", "detail": "x"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(problem).unwrap(), expected);
+        }
+        let url = serde_json::to_value(UrlInspection {
+            full_name: Some("me/r".into()),
+            has_tracked_cairn_dir: Some(false),
+            viewer_login: Some("me".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(url["fullName"], "me/r");
+        assert_eq!(url["hasTrackedCairnDir"], false);
+        assert_eq!(url["viewerLogin"], "me");
+    }
+
+    #[test]
+    fn typed_repositories_parse_to_one_full_name() {
+        for input in [
+            "owner/repo",
+            " owner/repo ",
+            "https://github.com/owner/repo",
+            "https://github.com/owner/repo/",
+            "https://github.com/owner/repo.git",
+            "git@github.com:owner/repo.git",
+            "ssh://git@github.com/owner/repo",
+        ] {
+            assert_eq!(
+                repository_full_name(input).as_deref(),
+                Some("owner/repo"),
+                "{input}"
+            );
+        }
+        for input in [
+            "",
+            "owner",
+            "owner/repo/extra",
+            "-owner/repo",
+            "owner/--upload-pack=x",
+            "https://gitlab.com/owner/repo",
+            "https://github.com/owner/repo?tab=1",
+            "https://github.com/owner/repo//",
+            "../owner/repo",
+        ] {
+            assert_eq!(repository_full_name(input), None, "{input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn url_inspection_reports_what_adding_would_do() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let contents = |name: &str| GhRequest::CairnContents(name.into());
+
+        // Owned, with tracked configuration: no login is needed.
+        let lookup = answering(
+            vec![
+                (
+                    repository("me/repo"),
+                    Ok(view(false, "WRITE", None, "main")),
+                ),
+                (
+                    contents("me/repo"),
+                    Ok(br#"[{"name":"config.yaml"}]"#.to_vec()),
+                ),
+            ],
+            &calls,
+        );
+        let facts = inspect_url_with_lookup("https://github.com/me/repo", &lookup).await;
+        assert_eq!(facts.full_name.as_deref(), Some("me/repo"));
+        assert_eq!(facts.is_fork, Some(false));
+        assert_eq!(facts.has_write_permission, Some(true));
+        assert_eq!(facts.has_tracked_cairn_dir, Some(true));
+        assert_eq!(facts.default_branch.as_deref(), Some("main"));
+        assert_eq!((facts.viewer_login, facts.problem), (None, None));
+
+        // A foreign fork: forking it is the outcome, so the login is looked up.
+        let lookup = answering(
+            vec![
+                (
+                    repository("them/repo"),
+                    Ok(view(true, "READ", Some("up/repo"), "dev")),
+                ),
+                (contents("them/repo"), Err(GhError::NotFound)),
+                (GhRequest::ViewerLogin, Ok(b"me\n".to_vec())),
+            ],
+            &calls,
+        );
+        let facts = inspect_url_with_lookup("them/repo", &lookup).await;
+        assert_eq!(facts.is_fork, Some(true));
+        assert_eq!(facts.parent.as_deref(), Some("up/repo"));
+        assert_eq!(facts.has_write_permission, Some(false));
+        assert_eq!(facts.has_tracked_cairn_dir, Some(false));
+        assert_eq!(facts.viewer_login.as_deref(), Some("me"));
+
+        // A contents probe that fails some other way is unknown.
+        let lookup = answering(
+            vec![
+                (
+                    repository("them/repo"),
+                    Ok(view(false, "READ", None, "main")),
+                ),
+                (contents("them/repo"), Err(GhError::TimedOut)),
+                (GhRequest::ViewerLogin, Err(GhError::TimedOut)),
+            ],
+            &calls,
+        );
+        let facts = inspect_url_with_lookup("them/repo", &lookup).await;
+        assert_eq!(
+            (facts.has_tracked_cairn_dir, facts.viewer_login),
+            (None, None)
+        );
+
+        // gh's own failure is reported as such, with nothing else claimed.
+        for (failure, problem) in [
+            (GhError::SignedOut, UrlProblem::SignedOut),
+            (GhError::Unavailable, UrlProblem::Unavailable),
+            (GhError::NotFound, UrlProblem::NotFound),
+        ] {
+            let lookup = answering(vec![(repository("me/repo"), Err(failure))], &calls);
+            let facts = inspect_url_with_lookup("me/repo", &lookup).await;
+            assert_eq!(facts.problem, Some(problem));
+            assert_eq!((facts.is_fork, facts.has_write_permission), (None, None));
+        }
+
+        let facts =
+            inspect_url_with_lookup("not a url", |_| async { panic!("invalid input looked up") })
+                .await;
+        assert_eq!(facts.problem, Some(UrlProblem::InvalidUrl));
     }
 }

@@ -313,7 +313,11 @@ pub(super) async fn apply_projects_create(
     } else {
         None
     };
+    // Resolved after the dry-run return, so a dry run never touches the network.
+    let upstream =
+        cairn_core::projects::inspection::resolve_upstream(PathBuf::from(&repo_path)).await;
     let input = CreateProject {
+        upstream,
         id: None,
         name,
         key: key.clone(),
@@ -1428,6 +1432,88 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(repo.join(".cairn/config.yaml")).unwrap(),
             planted
+        );
+    }
+
+    /// Creating through the resource from a fork folder records its upstream;
+    /// a dry run of the same create asks GitHub nothing.
+    #[tokio::test]
+    async fn resource_creation_detects_a_fork_and_a_dry_run_looks_nothing_up() {
+        use cairn_core::projects::default_branch::testing::git;
+        use cairn_core::projects::inspection::{github_stub, GhRequest};
+        let fork = GhRequest::Repository("s6-resource-me/repo".into());
+        github_stub::stub(
+            fork.clone(),
+            Some(Ok(br#"{"isFork":true,"viewerPermission":"WRITE","parent":{"name":"repo","owner":{"login":"s6-resource-up"}},"defaultBranchRef":{"name":"main"}}"#.to_vec())),
+        );
+        github_stub::stub(
+            GhRequest::Repository("s6-resource-up/repo".into()),
+            Some(Ok(br#"{"isFork":false,"viewerPermission":"READ","parent":null,"defaultBranchRef":{"name":"trunk"}}"#.to_vec())),
+        );
+        let fixture = cairn_core::projects::default_branch::testing::unversioned_fixture().await;
+        let orch = &fixture.orch;
+        let repo = fixture._root.path().join("fork-checkout");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&["init", "-q", "-b", "main"], &repo);
+        let offline = format!("url.{}/offline/.insteadOf", repo.display());
+        git(&["config", &offline, "git@github.com:"], &repo);
+        git(
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:s6-resource-me/repo.git",
+            ],
+            &repo,
+        );
+        git(
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "x",
+            ],
+            &repo,
+        );
+        let payload = json!({
+            "key": "forked", "name": "Forked", "repoPath": repo, "configSource": "in_tree"
+        });
+
+        apply_projects_create(orch, &payload, true, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            github_stub::calls(&fork),
+            0,
+            "a dry run must not look anything up"
+        );
+
+        apply_projects_create(orch, &payload, false, None)
+            .await
+            .unwrap();
+        assert_eq!(github_stub::calls(&fork), 1);
+        let recorded = orch
+            .db
+            .local
+            .query_opt_text(
+                "SELECT upstream_full_name || ' ' || upstream_default_branch FROM projects WHERE key = 'forked'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recorded.as_deref(), Some("s6-resource-up/repo trunk"));
+        let remote = std::process::Command::new("git")
+            .args(["config", "--get", "remote.upstream.url"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&remote.stdout).trim(),
+            "git@github.com:s6-resource-up/repo.git"
         );
     }
 

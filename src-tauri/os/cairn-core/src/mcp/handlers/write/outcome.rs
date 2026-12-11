@@ -16,7 +16,7 @@
 //! however often it is drained or the host restarts. The settled report row
 //! is never rewritten to record delivery.
 
-use crate::dispatch::{Delivery, ItemState, WriteSnapshot};
+use crate::dispatch::{Delivery, ItemState, ReplyOwner, WriteSnapshot};
 use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 
@@ -64,6 +64,7 @@ pub(crate) async fn finish_late(
         .map(|(_, uri)| uri.clone())
         .unwrap_or_else(|| call_key.clone());
     let text = notice_text(
+        delivery.reply_owner(),
         &snapshot,
         address.as_ref().map(|(_, uri)| uri.as_str()),
         content,
@@ -114,22 +115,41 @@ fn outcome_address(
     snapshot: &WriteSnapshot,
     home: Option<&str>,
 ) -> Option<(String, String)> {
-    let key = snapshot.recorded_key.as_deref()?;
     let home = home?;
-    let id = request
+    let id = confirmed_write_id(request, snapshot)?;
+    let uri = format!("{}/writes/{id}", home.trim_end_matches('/'));
+    Some((id, uri))
+}
+
+/// The id of the call's confirmed outcome record, `writes/<id>`: only once a
+/// ledger row is known durable, and only an id that names that row (its
+/// callback alias, or the key itself). The one rule both the deadline answer
+/// and the late notice name a record by.
+pub(crate) fn confirmed_write_id(
+    request: &McpCallbackRequest,
+    snapshot: &WriteSnapshot,
+) -> Option<String> {
+    let key = snapshot.recorded_key.as_deref()?;
+    request
         .callback_id
         .as_deref()
         .filter(|id| cairn_uri::is_valid_write_id(id))
-        .or_else(|| Some(key).filter(|key| cairn_uri::is_valid_write_id(key)))?;
-    Some((
-        id.to_string(),
-        format!("{}/writes/{id}", home.trim_end_matches('/')),
-    ))
+        .or_else(|| Some(key).filter(|key| cairn_uri::is_valid_write_id(key)))
+        .map(str::to_string)
 }
 
-fn notice_text(snapshot: &WriteSnapshot, address: Option<&str>, content: &str) -> String {
+fn notice_text(
+    owner: ReplyOwner,
+    snapshot: &WriteSnapshot,
+    address: Option<&str>,
+    content: &str,
+) -> String {
+    let why = match owner {
+        ReplyOwner::TimedOut => "Cairn answered the call when its answer bound passed, while the write was still running,",
+        _ => "the call's connection closed before Cairn could reply,",
+    };
     let mut text = format!(
-        "A `write` this job made outlived its answer: the call's connection closed before Cairn could reply, so Cairn let the write finish rather than cut it off mid-effect. It has now finished{}.",
+        "A `write` this job made outlived its answer: {why} so Cairn let the write finish rather than cut it off mid-effect. It has now finished{}.",
         progress_phrase(snapshot)
     );
     match address {
@@ -239,10 +259,9 @@ mod tests {
                 ItemState::NotStarted,
             ],
             commit: Some("0123456789abcdef".into()),
-            recorded_key: None,
-            in_flight: Vec::new(),
+            ..Default::default()
         };
-        let text = notice_text(&snapshot, None, "");
+        let text = notice_text(ReplyOwner::Disconnected, &snapshot, None, "");
         assert!(
             text.contains("1 applied, 1 unconfirmed, 1 not started (commit 0123456789ab)"),
             "{text}"

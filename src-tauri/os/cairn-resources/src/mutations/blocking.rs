@@ -1823,6 +1823,297 @@ mod non_blocking_question_tests {
         }
     }
 
+    /// Serve `request` as `delivery` the way the transport's core task does:
+    /// the handler, then the handoff that claims the answer inline or reports
+    /// it late.
+    fn serve_like_transport(
+        orch: &Orchestrator,
+        request: &McpCallbackRequest,
+        delivery: &Arc<cairn_core::internal::dispatch::Delivery>,
+    ) -> tokio::task::JoinHandle<String> {
+        use cairn_core::internal::dispatch::{finish_delivery, serve_delivery, DispatchOutput};
+        use cairn_core::internal::security::{Crossing, ObservedSafe};
+        let (orch, request, served) = (orch.clone(), request.clone(), delivery.clone());
+        cairn_common::task::spawn(serve_delivery(delivery.clone(), async move {
+            let content =
+                cairn_core::internal::mcp::handlers::write::handle_write(&orch, &request).await;
+            let output = ObservedSafe::observe(
+                DispatchOutput {
+                    content: content.clone(),
+                    ..Default::default()
+                },
+                Crossing::FinalResponse,
+            );
+            finish_delivery(&orch, &request, &served, &output).await;
+            content
+        }))
+    }
+
+    fn deadline_answer<T>(
+        raced: cairn_core::internal::dispatch::Raced<T>,
+    ) -> cairn_core::internal::dispatch::DeadlineAnswer {
+        match raced {
+            cairn_core::internal::dispatch::Raced::AtDeadline(answer) => answer,
+            cairn_core::internal::dispatch::Raced::Finished(_) => {
+                panic!("expected the host to answer at the deadline")
+            }
+        }
+    }
+
+    /// A blocking question carrying a finite bound is held to it: parked on
+    /// its answer past the bound, the call is answered at the bound, applied
+    /// with its confirmed record. Released, it settles the record and the
+    /// work reports it in exactly one notice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parked_question_with_a_finite_bound_is_answered_at_it_then_noticed_once() {
+        use cairn_core::internal::dispatch::{race_answer, Delivery, DropAction};
+        let (orch, db) = orch_with_db().await;
+        seed(&db).await;
+        seed_thread(&db).await;
+        db.execute(
+            "UPDATE jobs SET current_turn_id = 'th-turn' WHERE id = 'j-th'",
+            (),
+        )
+        .await
+        .unwrap();
+        let mut request = thread_write(
+            Some("toolu-deadline"),
+            "cb-deadline",
+            THREAD_QUESTIONS,
+            blocking_thread_question(),
+        );
+        request.answer_bound_ms = Some(3_000);
+        let delivery = Delivery::new();
+        let mut work = serve_like_transport(&orch, &request, &delivery);
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            race_answer(&request, &delivery, &mut work),
+        )
+        .await
+        .expect("the host answers at the bound");
+        let answer = deadline_answer(answer);
+        assert_eq!(answer.action, DropAction::Finish);
+        assert_eq!(answer.handle.as_deref(), Some("cairn:~/writes/cb-deadline"));
+        let shown = cairn_common::delivery::change_result_text(&answer.output.content);
+        let first = shown.text.lines().next().unwrap();
+        assert!(first.contains("`cairn:~/writes/cb-deadline`"), "{first}");
+        assert!(first.ends_with("So far: 1 applied."), "{first}");
+        assert!(
+            !work.is_finished(),
+            "the question still waits for its answer"
+        );
+
+        db.execute(
+            "UPDATE prompts SET turn_id = 'th-turn' WHERE job_id = 'j-th'",
+            (),
+        )
+        .await
+        .unwrap();
+        db.execute("UPDATE issues SET status = 'merged' WHERE id = 'i10'", ())
+            .await
+            .unwrap();
+        cairn_core::internal::execution::gates::sweep::sweep_at(
+            &orch,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), work)
+            .await
+            .expect("the released write finishes")
+            .unwrap();
+
+        let notices = write_outcome_notices(&db).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        let (address, text) = &notices[0];
+        assert!(address.ends_with("/writes/cb-deadline"), "{address}");
+        assert!(text.contains("when its answer bound passed"), "{text}");
+        let reader = McpCallbackRequest {
+            tool: "read".to_string(),
+            ..request.clone()
+        };
+        let record =
+            crate::read::produce_cairn_resource(&orch, &reader, "cairn:~/writes/cb-deadline").await;
+        assert!(!record.failed, "{}", record.content);
+        assert!(
+            record.content.contains("\n\nsettled\n"),
+            "{}",
+            record.content
+        );
+    }
+
+    /// A three-item write parked inside its second item past the bound
+    /// answers applied / running / will not run; released, it finishes the
+    /// second item and never runs the third, and its record and its one
+    /// notice say so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_multi_item_write_at_its_deadline_runs_no_later_item() {
+        use cairn_core::internal::dispatch::{race_answer, Delivery, DropAction};
+        use cairn_core::internal::mcp::handlers::write::replay::{gate_resource_item, ItemPhase};
+        let (orch, db) = orch_with_db().await;
+        seed(&db).await;
+        seed_thread(&db).await;
+        let todo = |content: &str| {
+            serde_json::json!({"target": "cairn:~/todos", "mode": "append",
+                               "payload": {"todos": [{"content": content, "status": "pending"}]}})
+        };
+        let mut request = thread_write(
+            Some("toolu-multi"),
+            "cb-multi",
+            "cairn:~/todos",
+            serde_json::json!({}),
+        );
+        request.payload =
+            serde_json::json!({"changes": [todo("first"), todo("second"), todo("third")]});
+        request.answer_bound_ms = Some(1_500);
+        let gate = gate_resource_item("th-run", "toolu-multi", 1, ItemPhase::AfterDispatch);
+        let delivery = Delivery::new();
+        let mut work = serve_like_transport(&orch, &request, &delivery);
+        let answer = deadline_answer(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                race_answer(&request, &delivery, &mut work),
+            )
+            .await
+            .expect("the host answers at the bound"),
+        );
+        assert_eq!(answer.action, DropAction::Finish);
+        assert_eq!(answer.handle.as_deref(), Some("cairn:~/writes/cb-multi"));
+        let report: serde_json::Value = serde_json::from_str(&answer.output.content).unwrap();
+        assert_eq!(
+            report["applied"].as_array().map(Vec::len),
+            Some(1),
+            "{report}"
+        );
+        assert_eq!(report["unsettled"][0]["index"], 1, "{report}");
+        assert_eq!(report["unsettled"][0]["state"], "running", "{report}");
+        assert_eq!(report["unsettled"][1]["index"], 2, "{report}");
+        assert_eq!(report["unsettled"][1]["state"], "not_started", "{report}");
+
+        gate.release();
+        let content = tokio::time::timeout(std::time::Duration::from_secs(10), work)
+            .await
+            .expect("the write finishes its current item")
+            .unwrap();
+        assert_eq!(todo_count(&db).await, "2", "{content}");
+        let notices = write_outcome_notices(&db).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].1.contains("2 applied, 1 not started"),
+            "{}",
+            notices[0].1
+        );
+    }
+
+    /// The deadline fires while the database writer is held and the write is
+    /// still claiming: the answer arrives from memory on time, nothing of the
+    /// write ever runs, and a claim that completes once the writer frees
+    /// cannot restart it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deadline_while_the_writer_is_held_answers_from_memory_and_runs_nothing() {
+        use cairn_core::internal::dispatch::{race_answer, Delivery};
+        let (orch, db) = orch_with_db().await;
+        seed(&db).await;
+        seed_thread(&db).await;
+        let mut request = thread_write(
+            Some("toolu-held"),
+            "cb-held",
+            "cairn:~/todos",
+            serde_json::json!({"todos": [{"content": "held", "status": "pending"}]}),
+        );
+        request.answer_bound_ms = Some(500);
+        let (held, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let holder = {
+            let (db, held, release) = (db.clone(), held.clone(), release.clone());
+            cairn_common::task::spawn(async move {
+                db.exclusive(|_| {
+                    let (held, release) = (held.clone(), release.clone());
+                    Box::pin(async move {
+                        held.notify_one();
+                        release.notified().await;
+                        Ok(())
+                    })
+                })
+                .await
+                .unwrap();
+            })
+        };
+        held.notified().await;
+        let delivery = Delivery::new();
+        let mut work = serve_like_transport(&orch, &request, &delivery);
+        let started = std::time::Instant::now();
+        let answer = deadline_answer(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                race_answer(&request, &delivery, &mut work),
+            )
+            .await
+            .expect("the memory answer does not wait for the writer"),
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        let report: serde_json::Value = serde_json::from_str(&answer.output.content).unwrap();
+        assert_eq!(report["applied"], serde_json::json!([]), "{report}");
+        assert_eq!(report["unsettled"][0]["state"], "not_started", "{report}");
+
+        release.notify_one();
+        holder.await.unwrap();
+        // Whether the work was cancelled (still preparing) or stopped at its
+        // first item (its claim had begun), it ends without an effect.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), work).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(todo_count(&db).await, "0");
+    }
+
+    /// A correlated retransmission colliding with a row its first delivery
+    /// still holds waits no longer than what is left of its own bound, names
+    /// the record, and applies nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_correlated_retransmission_is_answered_inside_its_bound_and_applies_nothing() {
+        let (orch, db) = orch_with_db().await;
+        seed(&db).await;
+        seed_thread(&db).await;
+        let mut request = thread_write(
+            Some("toolu-stuck"),
+            "cb-stuck-c",
+            "cairn:~/todos",
+            serde_json::json!({"todos": [{"content": "stuck", "status": "pending"}]}),
+        );
+        // The same input digest, under the correlated key.
+        let mut fallback_shaped = request.clone();
+        fallback_shaped.tool_use_id = None;
+        let (_, digest) = fallback_key(&orch, &fallback_shaped).await;
+        seed_fallback_row(
+            &db,
+            ("toolu-stuck".to_string(), digest),
+            &request,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await;
+        request.answer_bound_ms = Some(400);
+
+        let started = std::time::Instant::now();
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            cairn_core::internal::mcp::handlers::write::handle_write(&orch, &request),
+        )
+        .await
+        .expect("the retransmission answers inside its bound, not after 30 s");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(answer.contains("did not settle within"), "{answer}");
+        assert_eq!(todo_count(&db).await, "0", "{answer}");
+    }
+
     /// A run-owned resource write with only a callback id, whose fallback
     /// claim cannot be written within what is left of its answer bound, is
     /// not gated by it: it applies, and its delivery confirms no record.

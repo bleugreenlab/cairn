@@ -23,6 +23,9 @@ pub struct DbProject {
     /// The stored `projects.config_source` text, decoded by the core source
     /// context, which refuses a value it does not know.
     pub config_source: String,
+    /// `owner/repo` the checkout was forked from, when it is a tracked fork.
+    pub upstream_full_name: Option<String>,
+    pub upstream_default_branch: Option<String>,
 }
 
 #[derive(Debug)]

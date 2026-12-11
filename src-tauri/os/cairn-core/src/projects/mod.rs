@@ -1,3 +1,4 @@
+pub mod acquire;
 pub mod codemap;
 pub mod crud;
 pub mod default_branch;
@@ -7,6 +8,7 @@ pub mod inspection;
 pub mod library_trust;
 pub mod migrate;
 pub mod remote;
+pub mod subprocess;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;

@@ -60,17 +60,7 @@ pub(crate) fn request_changed(request_id: &str) {
 /// `fenced_command` (whose agent wants the command's result) and not for the
 /// kinds whose outcome is a wake, not an answer.
 pub(crate) fn wait_requested(payload: &Value) -> Result<bool, String> {
-    match payload.get("wait") {
-        None => Ok(matches!(
-            payload.get("kind").and_then(Value::as_str),
-            Some(kind) if kind == RequestKind::FencedCommand.as_str()
-                || kind == RequestKind::SecretSlot.as_str()
-        )),
-        Some(Value::Bool(wait)) => Ok(*wait),
-        Some(other) => Err(format!(
-            "Invalid request filing: `wait` must be true or false (whether this call holds for the request's outcome), not {other}"
-        )),
-    }
+    cairn_common::blocking_append::request_filing_waits(payload)
 }
 
 /// One filing as its append payload asked for it.

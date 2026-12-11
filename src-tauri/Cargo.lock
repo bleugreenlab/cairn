@@ -1215,6 +1215,7 @@ dependencies = [
  "num-rational",
  "p256",
  "portable-pty",
+ "process-wrap",
  "pulldown-cmark",
  "rand 0.8.5",
  "regex",

@@ -63,6 +63,9 @@ pub struct Delivery {
     stop: std::sync::atomic::AtomicBool,
     reply: std::sync::atomic::AtomicU8,
     started: std::sync::OnceLock<std::time::Instant>,
+    /// When the host answers this delivery at its own deadline, once the
+    /// transport has raced it ([`answer_deadline`]).
+    deadline: std::sync::OnceLock<std::time::Instant>,
     /// Copied under the lock and never held across an await, a database
     /// call or formatting.
     snapshot: std::sync::Mutex<WriteSnapshot>,
@@ -75,6 +78,7 @@ const DELIVERY_ABANDONED: u8 = 2;
 const REPLY_PENDING: u8 = 0;
 const REPLY_INLINE: u8 = 1;
 const REPLY_DISCONNECTED: u8 = 2;
+const REPLY_TIMED_OUT: u8 = 3;
 
 /// Who answers a delivery's caller. Exactly one transition leaves `Pending`,
 /// so a result is either handed to the waiting transport or reported late,
@@ -88,6 +92,10 @@ pub enum ReplyOwner {
     /// The transport gave up first (its connection closed, the sender's own
     /// timeout fired): the work owns its late outcome and its one notice.
     Disconnected,
+    /// The host's own answer bound passed first: the transport answered from
+    /// the snapshot ([`answer_deadline`]), and the work owns its late outcome
+    /// and its one notice, exactly as when disconnected.
+    TimedOut,
 }
 
 /// What one item of a write has done, as the snapshot knows it. Waiting for
@@ -133,6 +141,9 @@ pub enum ItemState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WriteSnapshot {
     pub items: Vec<ItemState>,
+    /// Beside each item, one short line saying what its effect was (a
+    /// resource item's summary, a created task's address), once known.
+    pub details: Vec<Option<String>>,
     /// The commit its file items were accepted in, once accepted.
     pub commit: Option<String>,
     /// The ledger key whose row is known durable, once its insert returned.
@@ -142,6 +153,11 @@ pub struct WriteSnapshot {
     /// item, or a blocking group's appends. A handler beneath them names its
     /// effect by position here ([`note_effect_landed`]), never by index.
     pub in_flight: Vec<usize>,
+    /// This delivery is a retransmission: it found the row an earlier
+    /// delivery of the same call holds (`recorded_key`) and waits on that
+    /// delivery instead of applying anything itself. Its own item states say
+    /// nothing about the call's effect.
+    pub retransmission: bool,
 }
 
 /// What a transport does with a delivery it dropped before the answer.
@@ -169,9 +185,32 @@ impl Delivery {
         std::sync::Arc::new(delivery)
     }
 
+    /// A delivery its transport started `ago`, so a test can reach a long
+    /// answer bound without waiting it out.
+    #[cfg(test)]
+    pub(crate) fn started_ago(ago: std::time::Duration) -> std::sync::Arc<Self> {
+        let delivery = Self::default();
+        let started = std::time::Instant::now()
+            .checked_sub(ago)
+            .expect("the monotonic clock reaches that far back");
+        let _ = delivery.started.set(started);
+        std::sync::Arc::new(delivery)
+    }
+
     /// How long this delivery has been served, if its transport started it.
     pub(crate) fn elapsed(&self) -> Option<std::time::Duration> {
         self.started.get().map(std::time::Instant::elapsed)
+    }
+
+    /// When its transport started this delivery: the instant its answer
+    /// bound counts from.
+    pub(crate) fn started_at(&self) -> Option<std::time::Instant> {
+        self.started.get().copied()
+    }
+
+    /// The transport will answer this delivery itself at `at`.
+    pub(crate) fn note_deadline(&self, at: std::time::Instant) {
+        let _ = self.deadline.set(at);
     }
 
     /// Who owns the answer now.
@@ -179,6 +218,7 @@ impl Delivery {
         match self.reply.load(std::sync::atomic::Ordering::Acquire) {
             REPLY_INLINE => ReplyOwner::InlineClaimed,
             REPLY_DISCONNECTED => ReplyOwner::Disconnected,
+            REPLY_TIMED_OUT => ReplyOwner::TimedOut,
             _ => ReplyOwner::Pending,
         }
     }
@@ -216,7 +256,41 @@ impl Delivery {
         let mut snapshot = self.snapshot_lock();
         if snapshot.items.len() != count {
             snapshot.items = vec![ItemState::NotStarted; count];
+            snapshot.details = vec![None; count];
         }
+    }
+
+    /// What item `index`'s effect was, in one short line. The first line
+    /// noted is kept.
+    pub(crate) fn note_detail(&self, index: usize, detail: &str) {
+        if let Some(slot) = self.snapshot_lock().details.get_mut(index) {
+            if slot.is_none() {
+                *slot = Some(short_detail(detail));
+            }
+        }
+    }
+
+    /// Admit `indices` as the write's next effect. Under the snapshot's lock
+    /// it refuses when a stop was raised or the delivery was abandoned, and
+    /// otherwise marks the delivery effectful and the items `Running`.
+    ///
+    /// The deadline raises its stop and copies the snapshot under the same
+    /// lock ([`Self::on_deadline`]), so an item a deadline answer called not
+    /// started can never be admitted after it: checking the stop and marking
+    /// the item are one step, not two with a gap between.
+    pub(crate) fn admit(&self, indices: &[usize]) -> bool {
+        let mut snapshot = self.snapshot_lock();
+        if self.stop_requested() || !self.begin_effect() {
+            return false;
+        }
+        for &index in indices {
+            if let Some(item) = snapshot.items.get_mut(index) {
+                if matches!(item, ItemState::NotStarted | ItemState::NotApplied) {
+                    *item = ItemState::Running;
+                }
+            }
+        }
+        true
     }
 
     /// Item `index` is now in `state`. An `Applied` item stays applied: a
@@ -306,6 +380,14 @@ impl Delivery {
         self.snapshot_lock().recorded_key = Some(key.to_string());
     }
 
+    /// This delivery collided with the durable row an earlier delivery of
+    /// the same call holds under `key`.
+    pub(crate) fn note_retransmission(&self, key: &str) {
+        let mut snapshot = self.snapshot_lock();
+        snapshot.recorded_key = Some(key.to_string());
+        snapshot.retransmission = true;
+    }
+
     /// The transport dropped this delivery unanswered. A delivery still
     /// preparing becomes abandoned, so it can never begin an effect; one that
     /// already began is asked to stop at its next boundary. Either way the
@@ -318,6 +400,38 @@ impl Delivery {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
+        self.release_work()
+    }
+
+    /// The host's answer bound passed with the answer still pending. Under
+    /// the snapshot's lock it takes the answer (`TimedOut`), revokes a
+    /// preparing delivery's admission or asks an effectful one to stop before
+    /// its next item, and copies the snapshot the answer is composed from.
+    /// `None` when the work already claimed the answer at handoff: its result
+    /// is on its way and the transport should wait for it.
+    ///
+    /// It awaits nothing and touches no database: the deadline answer must
+    /// arrive even while a store or database lock is held.
+    pub fn on_deadline(&self) -> Option<(DropAction, WriteSnapshot)> {
+        use std::sync::atomic::Ordering;
+        let snapshot = self.snapshot_lock();
+        self.reply
+            .compare_exchange(
+                REPLY_PENDING,
+                REPLY_TIMED_OUT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok()?;
+        let action = self.release_work();
+        Some((action, snapshot.clone()))
+    }
+
+    /// The answer is no longer the transport's: a delivery still preparing
+    /// becomes abandoned, so it can never begin an effect, and one already
+    /// effectful is asked to stop at its next boundary.
+    fn release_work(&self) -> DropAction {
+        use std::sync::atomic::Ordering;
         match self.phase.compare_exchange(
             DELIVERY_PREPARING,
             DELIVERY_ABANDONED,
@@ -360,6 +474,22 @@ impl Delivery {
 tokio::task_local! {
     static DELIVERY: std::sync::Arc<Delivery>;
 }
+
+/// The most of one item's detail line a snapshot keeps.
+const DETAIL_CHARS: usize = 160;
+
+fn short_detail(detail: &str) -> String {
+    let line = detail.lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= DETAIL_CHARS {
+        return line.to_string();
+    }
+    let mut cut: String = line.chars().take(DETAIL_CHARS).collect();
+    cut.push('…');
+    cut
+}
+
+mod answer_deadline;
+pub use answer_deadline::{answer_deadline, race_answer, DeadlineAnswer, Raced};
 
 /// Serve `future` as `delivery`, so the handler beneath it marks its effects
 /// on the delivery its transport holds.
@@ -407,6 +537,17 @@ pub(crate) fn note_effect_unconfirmed() {
     }
 }
 
+/// What the dispatched item at `position` created (a child task's address),
+/// beside [`note_effect_landed`]. A no-op outside a write delivery.
+pub(crate) fn note_effect_detail(position: usize, detail: &str) {
+    if let Some(delivery) = current_delivery() {
+        let index = delivery.snapshot_lock().in_flight.get(position).copied();
+        if let Some(index) = index {
+            delivery.note_detail(index, detail);
+        }
+    }
+}
+
 /// The least of a write's report kept beside its reminders: its failure line,
 /// the head of the report, and the `continue:` to the rest.
 const WRITE_STRUCTURE_BYTES: usize = 2048;
@@ -450,6 +591,15 @@ impl FinalDelivery {
     ) -> usize {
         use std::sync::atomic::Ordering;
         let mut slot = self.reminders.lock().await;
+        // A call whose transport already answered without it (its deadline
+        // passed, its connection closed) has no result left to carry
+        // reminders: claiming them now would mark them delivered and lose
+        // them. They wait for the next boundary instead.
+        let answered_elsewhere = current_delivery()
+            .is_some_and(|delivery| delivery.reply_owner() != ReplyOwner::Pending);
+        if slot.is_none() && answered_elsewhere {
+            *slot = Some(Vec::new());
+        }
         if slot.is_none() {
             let mut budget = ReminderBudget {
                 available: self.limit.saturating_sub(structure_bytes),
@@ -643,11 +793,40 @@ pub(crate) fn begin_delivery_effect() -> bool {
     current_delivery().is_none_or(|delivery| delivery.begin_effect())
 }
 
-/// At a boundary of a handler that holds no other stop record: whether it may
-/// take its next effect. `false` when the current delivery was asked to stop
-/// or was abandoned; otherwise the delivery is marked effectful.
-pub(crate) fn delivery_may_take_effect() -> bool {
-    current_delivery().is_none_or(|delivery| !delivery.stop_requested() && delivery.begin_effect())
+/// How long an inline wait on the operator (a permission or fence prompt) may
+/// hold before it parks durably: `budget`, but never so long that the host's
+/// own deadline for the current delivery could answer first. The wait keeps
+/// `ANSWER_RESERVE` before that deadline to park and reply, so a prompt is
+/// never left open behind a deadline answer that called the write unapplied.
+/// With no raced delivery, `budget` unchanged.
+pub(crate) fn inline_wait_budget(budget: std::time::Duration) -> std::time::Duration {
+    let Some(deadline) = current_delivery().and_then(|delivery| delivery.deadline.get().copied())
+    else {
+        return budget;
+    };
+    let room = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .saturating_sub(cairn_common::callback_contract::ANSWER_RESERVE);
+    budget.min(room)
+}
+
+/// Whether the current call was already answered without this task (its
+/// deadline passed, its connection closed): a read should then record
+/// nothing as seen, since nobody will see it.
+pub fn answered_elsewhere() -> bool {
+    current_delivery().is_some_and(|delivery| {
+        !matches!(
+            delivery.reply_owner(),
+            ReplyOwner::Pending | ReplyOwner::InlineClaimed
+        )
+    })
+}
+
+/// At an item boundary: [`Delivery::admit`] `indices` on the current
+/// delivery. `false` when it was asked to stop or was abandoned; with none
+/// scoped the effect may proceed.
+pub(crate) fn admit_effect(indices: &[usize]) -> bool {
+    current_delivery().is_none_or(|delivery| delivery.admit(indices))
 }
 
 impl Sanitize for DispatchOutput {

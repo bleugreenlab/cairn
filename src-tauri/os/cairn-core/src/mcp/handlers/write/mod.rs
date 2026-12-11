@@ -2574,7 +2574,7 @@ async fn handle_write_attempt(
             let claim = if call.is_fallback() {
                 replay::write_outcome_fallback_claim(&orch.db.local, call, remaining).await
             } else {
-                replay::claim_resource_call(&orch.db.local, call).await
+                replay::claim_resource_call(&orch.db.local, call, remaining).await
             };
             match claim {
                 replay::ResourceClaim::Claimed => {
@@ -2622,13 +2622,9 @@ async fn handle_write_attempt(
                                 .unwrap_or("append")
                                 .to_string(),
                             kind: "replay".to_string(),
-                            // A fallback retransmission waited only what was left
-                            // of its own answer bound.
-                            error: call.stalled_error(if call.is_fallback() {
-                                replay::fallback_collision_wait(remaining)
-                            } else {
-                                replay::RESOURCE_CLAIM_WAIT
-                            }),
+                            // A retransmission waited only what was left of its
+                            // own answer bound.
+                            error: call.stalled_error(replay::collision_wait(remaining)),
                         }],
                         None,
                         atomic,
@@ -2857,10 +2853,23 @@ async fn handle_write_attempt(
                     )
                     .await;
                 }
+                // A batch with file targets holds its store guard through here; a
+                // resource item on that store runs under it. A Workspace library
+                // item is never dispatched: the first one publishes the batch's
+                // whole store plan and reports every Workspace item's outcome.
+                let store_item = store_plan
+                    .as_ref()
+                    .filter(|plan| plan.mutations.contains_key(&index));
+                let admitted: Vec<usize> = match store_item {
+                    Some(plan) => plan.mutations.keys().copied().collect(),
+                    None => vec![index],
+                };
                 // A stopped write stops here, between items: an item already
-                // dispatching runs to completion.
+                // dispatching runs to completion. Admission checks the stop and
+                // marks the items running in one step, so an item a deadline
+                // answer called not started never runs after it.
                 if let Some(progress) = resource_progress.as_mut() {
-                    if progress.stop_requested() {
+                    if !progress.begin(index, &admitted, &applied, &failures) {
                         return seal_stopped_before_commit(
                             progress,
                             &deferred_pr_syncs,
@@ -2869,8 +2878,7 @@ async fn handle_write_attempt(
                         )
                         .await;
                     }
-                    progress.begin(index, &applied, &failures);
-                } else if !crate::dispatch::delivery_may_take_effect() {
+                } else if !crate::dispatch::admit_effect(&admitted) {
                     // No ledger claim (the call could not be named), but the item is
                     // still an effect: its delivery's stop and abandonment hold here
                     // exactly as a claimed write's do.
@@ -2883,13 +2891,6 @@ async fn handle_write_attempt(
                     )
                     .await;
                 }
-                // A batch with file targets holds its store guard through here; a
-                // resource item on that store runs under it. A Workspace library
-                // item is never dispatched: the first one publishes the batch's
-                // whole store plan and reports every Workspace item's outcome.
-                let store_item = store_plan
-                    .as_ref()
-                    .filter(|plan| plan.mutations.contains_key(&index));
                 let outcomes = match store_item {
                     Some(plan) => {
                         store_publication
@@ -2960,6 +2961,8 @@ async fn handle_write_attempt(
                 }
                 if let Some(progress) = resource_progress.as_mut() {
                     progress.settled(&applied, &failures).await;
+                } else {
+                    note_unclaimed_settled(&admitted, &applied, &failures);
                 }
                 index += 1;
                 continue;
@@ -3175,7 +3178,7 @@ async fn handle_write_attempt(
             // commit is this write's effect, and a dropped callback lets it finish
             // and record its row rather than cutting it off between the two.
             if let Some(progress) = resource_progress.as_mut() {
-                if progress.stop_requested() || !crate::dispatch::begin_delivery_effect() {
+                if !progress.committing(&applied, &failures) {
                     return seal_stopped_before_commit(
                         progress,
                         &deferred_pr_syncs,
@@ -3184,8 +3187,10 @@ async fn handle_write_attempt(
                     )
                     .await;
                 }
-                progress.committing(&applied, &failures);
-            } else if !crate::dispatch::delivery_may_take_effect() {
+            } else if !crate::dispatch::admit_effect(&file_commit_indices(
+                &payload.changes,
+                &failures,
+            )) {
                 // Unclaimed: no row is recorded, so a file-only write stays freely
                 // retryable, exactly as one that published nothing always was.
                 return stop_unclaimed(
@@ -3606,12 +3611,26 @@ async fn handle_write_attempt(
                 progress.disarm();
             }
             let mut blocking_checkpointed = false;
-            // The group is an effect too, and may be this delivery's first. An
-            // abandoned delivery skips it: its task is being aborted, and no one
-            // waits for this report.
-            if let Some(kind) = blocking_kind.filter(|_| {
-                !blocking_indices.is_empty() && crate::dispatch::begin_delivery_effect()
-            }) {
+            // The group is an effect too, and may be this delivery's first: it is
+            // admitted like any item. A stopped write (a deadline, an operator
+            // Stop, a dropped transport) or an abandoned one starts none of it,
+            // and its report says so.
+            let blocking_group = blocking_kind.filter(|_| !blocking_indices.is_empty());
+            let blocking_admitted =
+                blocking_group.is_some() && crate::dispatch::admit_effect(&blocking_indices);
+            if blocking_group.is_some() && !blocking_admitted {
+                for &index in &blocking_indices {
+                    let item = &payload.changes[index];
+                    report.unsettled.push(types::UnsettledChange {
+                        index,
+                        target: item.target.clone(),
+                        mode: types::mode_name(item.mode).to_string(),
+                        state: crate::dispatch::ItemState::NotStarted,
+                        note: replay::NOT_REACHED.to_string(),
+                    });
+                }
+            }
+            if let Some(kind) = blocking_group.filter(|_| blocking_admitted) {
                 let mut blocking_request = request.clone();
                 // Questions and child tasks link to the call the ledger is keyed
                 // by, and to no call when this delivery has none.
@@ -3765,10 +3784,6 @@ async fn handle_write_attempt(
     }
 }
 
-/// Settle the replay row this delivery claimed, if it holds one, with the
-/// report it is about to return. Every return past the claim comes through
-/// here: a claimed row left to the carrier's drop would be sealed as if the
-/// write had been stopped.
 /// What is left of the call's answer bound: the most a best-effort step on
 /// the write's own path may spend. `None` for an unbounded call.
 fn remaining_answer_time(request: &McpCallbackRequest) -> Option<std::time::Duration> {
@@ -3784,6 +3799,54 @@ fn remaining_answer_time(request: &McpCallbackRequest) -> Option<std::time::Dura
     }
 }
 
+/// An item dispatched by a write holding no ledger claim has returned: copy
+/// what it did into the delivery's snapshot, as a claimed write's progress
+/// does, so an answer composed from the snapshot never calls it not started.
+fn note_unclaimed_settled(
+    dispatched: &[usize],
+    applied: &[AppliedChange],
+    failures: &[ChangeFailure],
+) {
+    use crate::dispatch::ItemState;
+    let Some(delivery) = crate::dispatch::current_delivery() else {
+        return;
+    };
+    for change in applied
+        .iter()
+        .filter(|change| dispatched.contains(&change.index))
+    {
+        delivery.note_item(change.index, ItemState::Applied);
+        delivery.note_detail(change.index, &change.summary);
+    }
+    for failure in failures
+        .iter()
+        .filter(|failure| dispatched.contains(&failure.index))
+    {
+        delivery.note_item(failure.index, ItemState::Failed);
+    }
+}
+
+/// The items a write's commit takes effect for: its file items that did not
+/// already fail.
+fn file_commit_indices(
+    changes: &[crate::mcp::types::ChangeItem],
+    failures: &[ChangeFailure],
+) -> Vec<usize> {
+    changes
+        .iter()
+        .enumerate()
+        .filter(|(index, item)| {
+            matches!(target_family(&item.target), Ok(TargetFamily::File))
+                && !failures.iter().any(|failure| failure.index == *index)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Settle the replay row this delivery claimed, if it holds one, with the
+/// report it is about to return. Every return past the claim comes through
+/// here: a claimed row left to the carrier's drop would be sealed as if the
+/// write had been stopped.
 async fn settle_claim(
     progress: &mut Option<replay::ResourceWriteProgress>,
     report: String,

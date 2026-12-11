@@ -148,6 +148,9 @@ sha2 = { version = "0.10", features = ["asm"] }
 keyring = { version = "3", features = ["apple-native"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# A clone owns its whole process tree through a lifetime job object, so a
+# timeout ends git's transport and credential helpers too.
+process-wrap = { version = "10.0.1", default-features = false, features = ["job-object", "kill-on-drop", "process-group", "process-session", "tokio1"] }
 keyring = { version = "3", features = ["windows-native"] }
 windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_SystemInformation"] }
 

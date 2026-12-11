@@ -1943,19 +1943,29 @@ pub(super) async fn read_project_settings(
     let lookup = cairn_uri::canonical_project(project_key);
     let requested_key = project_key.to_owned();
     let row_key = lookup.clone();
-    let (project_id, repo_path, default_branch): (String, String, Option<String>) =
+    type SettingsRow = (String, String, Option<String>, Option<(String, String)>);
+    let (project_id, repo_path, default_branch, upstream): SettingsRow =
         match read_resource(&routed_db, move |conn| {
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT id, repo_path, default_branch FROM projects WHERE key = ?1 LIMIT 1",
+                        "SELECT id, repo_path, default_branch, upstream_full_name, upstream_default_branch
+                         FROM projects WHERE key = ?1 LIMIT 1",
                         (row_key.as_str(),),
                     )
                     .await
                     .map_err(|error| storage_error("Failed to load project", error.into()))?;
                 match rows.next().await {
-                    Ok(Some(row)) => match (row.text(0), row.text(1), row.opt_text(2)) {
-                        (Ok(id), Ok(repo), Ok(branch)) => Ok((id, repo, branch)),
+                    Ok(Some(row)) => match (
+                        row.text(0),
+                        row.text(1),
+                        row.opt_text(2),
+                        row.opt_text(3),
+                        row.opt_text(4),
+                    ) {
+                        (Ok(id), Ok(repo), Ok(branch), Ok(name), Ok(upstream_branch)) => {
+                            Ok((id, repo, branch, name.zip(upstream_branch)))
+                        }
                         _ => Err("Failed to decode project".to_string()),
                     },
                     _ => Err(format!("Project '{}' not found", requested_key)),
@@ -1993,7 +2003,13 @@ pub(super) async fn read_project_settings(
             out.push_str("\n```\n\n");
         }
     }
-    out.push_str(&format!("- defaultBranch: `{}`\n\n", resolved_branch));
+    out.push_str(&format!("- defaultBranch: `{}`\n", resolved_branch));
+    if let Some((name, branch)) = &upstream {
+        out.push_str(&format!(
+            "- upstream: `{name}` (default branch `{branch}`)\n"
+        ));
+    }
+    out.push('\n');
 
     out.push_str("## Setup commands\n\n");
     match &config.setup_commands {

@@ -4,51 +4,20 @@ use crate::mcp::handlers::planning::QuestionsOutcome;
 use crate::mcp::types::{ChangeItem, ChangeMode};
 use crate::models::question::QuestionAnswer;
 use cairn_common::protocol::CallbackResponse;
-use cairn_uri::{parse_uri, CairnResource};
 use serde::{Deserialize, Serialize};
 
-/// A blocking append routed to a node's tasks/questions collection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockingKind {
-    Tasks,
-    Calls,
-    Questions,
-    /// A `cairn://requests` filing whose call waits for its outcome.
-    Requests,
-}
+pub use cairn_common::blocking_append::BlockingKind;
 
-/// Classify a change item as a blocking append, if it is one. Only `mode=append`
-/// on a node tasks/calls/questions collection qualifies.
-///
-/// A thread session addresses those collections beneath its own name, and the
-/// resolver is what turns `<thread>/tasks` into `NodeTasks` — the same call read
-/// and write dispatch make. Restating a subset of that mapping here is how a
-/// thread's `calls` append came to miss this classification entirely while
-/// `tasks` and `questions` were recognized.
+/// Classify a change item as a blocking append, if it is one: the one
+/// classifier senders and the answer bound use too
+/// ([`cairn_common::blocking_append`]), so which appends block has a single
+/// answer.
 pub fn blocking_append_kind(item: &ChangeItem) -> Option<BlockingKind> {
-    if item.mode != ChangeMode::Append {
-        return None;
-    }
-    let resource = parse_uri(&item.target)?;
-    if matches!(resource, CairnResource::Requests) {
-        // A malformed `wait` is not blocking, so the ordinary filing path
-        // refuses it by name.
-        let waits = item.payload.as_ref().is_some_and(|payload| {
-            crate::operator_requests::wait::wait_requested(payload) == Ok(true)
-        });
-        return waits.then_some(BlockingKind::Requests);
-    }
-    let resource = cairn_uri::delegate_thread_descendant(resource).ok()?;
-    match resource {
-        CairnResource::NodeTasks { .. } => Some(BlockingKind::Tasks),
-        CairnResource::NodeCalls { .. } => Some(BlockingKind::Calls),
-        // A sub-agent task's `cairn:~/questions` resolves beneath its parent
-        // node; the ask itself is raised as the calling run either way.
-        CairnResource::NodeQuestions { .. }
-        | CairnResource::ThreadQuestions { .. }
-        | CairnResource::TaskQuestions { .. } => Some(BlockingKind::Questions),
-        _ => None,
-    }
+    cairn_common::blocking_append::blocking_append_kind(
+        &item.target,
+        item.mode == ChangeMode::Append,
+        item.payload.as_ref(),
+    )
 }
 
 /// Validate the blocking-append group within a single change call.

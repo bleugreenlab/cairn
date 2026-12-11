@@ -492,6 +492,7 @@ pub(super) async fn answer_file_replay(
     match ledger_row(db, call).await {
         Err(error) => return refuse(Refusal::LedgerUnavailable(error)),
         Ok(Some(row)) if is_pending(&row.report) => {
+            note_retransmission(call);
             let deadline = tokio::time::Instant::now() + RESOURCE_CLAIM_WAIT;
             return match await_settled_report(db, call, deadline).await {
                 Some(ResourceClaim::Replayed(report)) => mark_as_replay(&report),
@@ -1008,24 +1009,37 @@ pub(super) enum ResourceClaim {
     },
 }
 
-/// How long a redelivery waits for a claimed row to settle.
+/// The longest a redelivery waits for a claimed row to settle.
 pub(super) const RESOURCE_CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// How long a retransmission colliding with its own fallback row waits for the
-/// first delivery to settle it: as long as a correlated redelivery waits, so
-/// the retry can replay the real report, but never past what is left of its
-/// own answer bound.
-pub(super) fn fallback_collision_wait(
-    remaining: Option<std::time::Duration>,
-) -> std::time::Duration {
+/// How long a retransmission colliding with the row of an earlier delivery
+/// of its call (correlated or fallback-keyed alike) waits for that delivery to
+/// settle it: long enough that the retry can usually replay the real report,
+/// but never past what is left of its own answer bound (`remaining`; `None`
+/// for an unbounded call).
+pub(super) fn collision_wait(remaining: Option<std::time::Duration>) -> std::time::Duration {
     remaining.map_or(RESOURCE_CLAIM_WAIT, |left| left.min(RESOURCE_CLAIM_WAIT))
 }
 
 /// Claim a call carrying a resource item before any resource dispatcher can
 /// observe it. The unique ledger key is the serialization point shared by
-/// concurrent deliveries; only the inserter may apply effects.
-pub(super) async fn claim_resource_call(db: &LocalDb, call: &WriteCall) -> ResourceClaim {
-    claim_resource_call_with_timeout(db, call, RESOURCE_CLAIM_WAIT).await
+/// concurrent deliveries; only the inserter may apply effects. A collision
+/// waits [`collision_wait`] of `remaining`.
+pub(super) async fn claim_resource_call(
+    db: &LocalDb,
+    call: &WriteCall,
+    remaining: Option<std::time::Duration>,
+) -> ResourceClaim {
+    claim_resource_call_with_timeout(db, call, collision_wait(remaining)).await
+}
+
+/// This delivery collided with the row an earlier delivery of the same call
+/// holds: mark its delivery, so an answer composed at its deadline names that
+/// row rather than calling the call unapplied.
+fn note_retransmission(call: &WriteCall) {
+    if let Some(delivery) = crate::dispatch::current_delivery() {
+        delivery.note_retransmission(&call.id);
+    }
 }
 
 /// A ledger that cannot be written or read is a refusal, never a pass: an
@@ -1039,7 +1053,7 @@ async fn claim_resource_call_with_timeout(
     loop {
         match try_record_report(db, call, RESOURCE_PENDING).await {
             Ok(LedgerClaim::Claimed) => return ResourceClaim::Claimed,
-            Ok(LedgerClaim::NotClaimed) => {}
+            Ok(LedgerClaim::NotClaimed) => note_retransmission(call),
             Err(error) => return ResourceClaim::Refused(Refusal::LedgerUnavailable(error)),
         }
         if let Some(claim) = await_settled_report(db, call, deadline).await {
@@ -1072,7 +1086,7 @@ const FALLBACK_CLAIM_BOUND: std::time::Duration = std::time::Duration::from_secs
 /// A row that already exists is a retransmission of this call (same callback
 /// id): it is answered as a correlated claim's collision is, except that the
 /// wait for the first delivery to settle is clamped to this delivery's own
-/// remaining answer time ([`fallback_collision_wait`]).
+/// remaining answer time ([`collision_wait`]).
 ///
 /// A row the dropped insert leaves behind is settled by the carrier that
 /// proceeded unrecorded, once it finishes ([`seal_unrecorded_row`]), so it
@@ -1094,8 +1108,9 @@ pub(super) async fn write_outcome_fallback_claim(
     match tokio::time::timeout(bound, try_record_report(db, call, RESOURCE_PENDING)).await {
         Ok(Ok(LedgerClaim::Claimed)) => ResourceClaim::Claimed,
         Ok(Ok(LedgerClaim::NotClaimed)) => {
+            note_retransmission(call);
             let left = remaining.map(|left| left.saturating_sub(started.elapsed()));
-            let deadline = tokio::time::Instant::now() + fallback_collision_wait(left);
+            let deadline = tokio::time::Instant::now() + collision_wait(left);
             await_settled_report(db, call, deadline)
                 .await
                 .unwrap_or_else(|| unrecorded("its row vanished".to_string()))
@@ -1528,7 +1543,7 @@ pub(super) fn mark_as_replay(report: &str) -> String {
 // A stopped write lists the items it did not settle under the report's
 // `unsettled`, never under `failures`: none of them failed. Each carries its
 // effect state and one of these notes.
-const NOT_REACHED: &str = "not applied: the write was stopped before this item";
+pub(super) const NOT_REACHED: &str = "not applied: the write was stopped before this item";
 const NOT_CONFIRMED: &str =
     "not confirmed: the write was stopped while this item ran; read its target before retrying";
 const NOT_COMMITTED: &str =
@@ -1816,8 +1831,12 @@ impl ResourceWriteProgress {
         delivery.note_items(self.items.len());
         let committed = self.phase == CommitPhase::Resolved;
         for change in &self.applied {
-            if !self.file_items.contains(&change.index) || committed {
+            let file = self.file_items.contains(&change.index);
+            if !file || committed {
                 delivery.note_item(change.index, ItemState::Applied);
+            }
+            if !file {
+                delivery.note_detail(change.index, &change.summary);
             }
         }
         for failure in &self.failures {
@@ -1843,23 +1862,26 @@ impl ResourceWriteProgress {
         }
     }
 
-    /// Whether a Stop, a teardown, or its dropped transport has asked this
-    /// write to stop.
-    pub(super) fn stop_requested(&self) -> bool {
-        self.delivery.stop_requested()
-    }
-
-    /// Item `index` is about to dispatch.
+    /// Item `index` is about to dispatch, together with `admitted` (it, and
+    /// any Workspace items one store publication reports with it). `false`
+    /// when the write was stopped or abandoned first: nothing is dispatched,
+    /// and the caller seals the write as stopped.
+    #[must_use]
     pub(super) fn begin(
         &mut self,
         index: usize,
+        admitted: &[usize],
         applied: &[super::types::AppliedChange],
         failures: &[super::types::ChangeFailure],
-    ) {
+    ) -> bool {
+        if !self.delivery.admit(admitted) {
+            return false;
+        }
         self.applied = applied.to_vec();
         self.failures = failures.to_vec();
         self.in_flight = Some(index);
         self.feed();
+        true
     }
 
     /// The item in flight has settled into `applied` or `failures`: record
@@ -1887,17 +1909,29 @@ impl ResourceWriteProgress {
 
     /// The file items are about to be committed: whatever happens to this
     /// carrier from here, whether they landed is unknown until
-    /// [`Self::resolved`].
+    /// [`Self::resolved`]. `false` when the write was stopped or abandoned
+    /// first: nothing is committed, and the caller seals the write as stopped.
+    #[must_use]
     pub(super) fn committing(
         &mut self,
         applied: &[super::types::AppliedChange],
         failures: &[super::types::ChangeFailure],
-    ) {
+    ) -> bool {
+        let committed: Vec<usize> = self
+            .file_items
+            .iter()
+            .copied()
+            .filter(|index| !failures.iter().any(|failure| failure.index == *index))
+            .collect();
+        if !self.delivery.admit(&committed) {
+            return false;
+        }
         self.applied = applied.to_vec();
         self.failures = failures.to_vec();
         self.in_flight = None;
         self.phase = CommitPhase::Committing;
         self.feed();
+        true
     }
 
     /// The commit attempt returned, still inside the store-lock epoch that
@@ -2959,7 +2993,7 @@ mod tests {
             ..delivered(IdentitySource::Carried, Some("digest-1"))
         };
         assert!(matches!(
-            claim_resource_call(&db, &call).await,
+            claim_resource_call(&db, &call, None).await,
             ResourceClaim::Claimed
         ));
         finalize_report(&db, &call, &report("settled")).await;
@@ -2975,7 +3009,7 @@ mod tests {
         }
         // The row was never touched, and replays once it can be read.
         assert!(matches!(
-            claim_resource_call(&db, &call).await,
+            claim_resource_call(&db, &call, None).await,
             ResourceClaim::Replayed(stored) if stored == report("settled")
         ));
     }
@@ -3195,12 +3229,12 @@ mod tests {
                 alias: CallAlias::default(),
             };
             assert!(matches!(
-                claim_resource_call(&db, &call).await,
+                claim_resource_call(&db, &call, None).await,
                 ResourceClaim::Claimed
             ));
             let own_report = report(status);
             finalize_report(&db, &call, &own_report).await;
-            match claim_resource_call(&db, &call).await {
+            match claim_resource_call(&db, &call, None).await {
                 ResourceClaim::Replayed(stored) => assert_eq!(stored, own_report),
                 _ => panic!("each authenticated run must replay only its own report"),
             }
@@ -3370,7 +3404,7 @@ mod tests {
     async fn blocking_checkpoint_preserves_metadata_without_settling_a_resource_claim() {
         let (db, call) = ledger_db("blocking-checkpoint.db").await;
         assert!(matches!(
-            claim_resource_call(&db, &call).await,
+            claim_resource_call(&db, &call, None).await,
             ResourceClaim::Claimed
         ));
         let original = json!({
@@ -3405,7 +3439,7 @@ mod tests {
         assert_eq!(decoded, original);
         finalize_report(&db, &call, &result).await;
         assert!(
-            matches!(claim_resource_call(&db, &call).await, ResourceClaim::Replayed(report) if report == result)
+            matches!(claim_resource_call(&db, &call, None).await, ResourceClaim::Replayed(report) if report == result)
         );
     }
 
@@ -3654,9 +3688,9 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        assert_eq!(fallback_collision_wait(None), RESOURCE_CLAIM_WAIT);
+        assert_eq!(collision_wait(None), RESOURCE_CLAIM_WAIT);
         assert_eq!(
-            fallback_collision_wait(Some(Duration::from_secs(90))),
+            collision_wait(Some(Duration::from_secs(90))),
             RESOURCE_CLAIM_WAIT
         );
         let error = call.stalled_error(Duration::from_millis(300));

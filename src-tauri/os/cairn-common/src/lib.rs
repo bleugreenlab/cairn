@@ -4,6 +4,7 @@ pub mod approvals;
 pub mod archive;
 pub mod auth;
 pub mod authorization;
+pub mod blocking_append;
 pub mod build_identity;
 pub mod cache_distance;
 pub mod callback_contract;

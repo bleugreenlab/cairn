@@ -262,6 +262,7 @@ mod tests {
             db,
             &FixedClock,
             &CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some(id.to_string()),
                 name: id.to_string(),

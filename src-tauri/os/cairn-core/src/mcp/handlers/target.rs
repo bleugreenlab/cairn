@@ -1,5 +1,5 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TargetFamily {
+pub(crate) enum TargetFamily {
     Resource,
     File,
 }
@@ -10,7 +10,7 @@ pub(super) fn invalid_target_error(target: &str) -> String {
     )
 }
 
-pub(super) fn target_family(target: &str) -> Result<TargetFamily, String> {
+pub(crate) fn target_family(target: &str) -> Result<TargetFamily, String> {
     // One classification rule, shared with the validator in cairn-common.
     use cairn_common::change_validation::{classify_target, TargetKind};
     match classify_target(target) {

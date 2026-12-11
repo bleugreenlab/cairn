@@ -213,6 +213,19 @@ async fn create_with_source(
             return Err(error);
         }
 
+        if let Some(upstream) = &input.upstream {
+            if let Err(error) = ensure_upstream_remote(repo_path, upstream) {
+                if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
+                    return Err(CairnError::Internal(format!(
+                        "{error}; additionally failed to roll back project row: {rollback_error}"
+                    )));
+                }
+                return Err(CairnError::Internal(format!(
+                    "{error}. The project row was rolled back"
+                )));
+            }
+        }
+
         if let Some(store_init) = store_init {
             let jj_binary_path = store_init.jj_binary_path.to_string();
             let config_dir = store_init.config_dir.to_path_buf();
@@ -520,6 +533,42 @@ fn ensure_project_repository(repo_path: &Path, source: ConfigSourceKind) -> Resu
     ensure_initial_commit(repo_path)
 }
 
+/// Give a forked checkout the `upstream` remote its recorded upstream names,
+/// in the protocol its origin uses. An `upstream` that already names the
+/// repository is left as it is; one naming anything else is the operator's
+/// own and is refused, never rewritten, which also closes the window between
+/// inspection and creation. `git remote add` (never `set-url`) is the only write.
+fn ensure_upstream_remote(
+    repo_path: &Path,
+    upstream: &crate::models::ProjectUpstream,
+) -> Result<(), CairnError> {
+    let full_name = &upstream.full_name;
+    if super::inspection::repository_full_name(full_name).as_deref() != Some(full_name.as_str()) {
+        return Err(CairnError::Internal(format!(
+            "refusing to add an upstream remote for invalid repository `{full_name}`"
+        )));
+    }
+    let configured = |key: &str| {
+        git_output(repo_path, &["config", "--get", key]).map(|value| value.trim().to_owned())
+    };
+    if let Some(existing) = configured("remote.upstream.url") {
+        if super::inspection::remote_names(existing.as_bytes(), full_name) {
+            return Ok(());
+        }
+        return Err(CairnError::Internal(format!(
+            "this checkout's `upstream` remote points to `{existing}`, not `{full_name}`; Cairn left it unchanged"
+        )));
+    }
+    let ssh = configured("remote.origin.url")
+        .is_some_and(|origin| origin.starts_with("git@") || origin.starts_with("ssh://"));
+    let url = if ssh {
+        format!("git@github.com:{full_name}.git")
+    } else {
+        format!("https://github.com/{full_name}.git")
+    };
+    run_git(&["remote", "add", "upstream", &url], repo_path)
+}
+
 /// Ensure a local project repository has at least one commit so git worktrees can branch from it.
 fn ensure_initial_commit(repo_path: &Path) -> Result<(), CairnError> {
     let has_head = std::process::Command::new("git")
@@ -700,6 +749,13 @@ async fn create_db_with_default_branch(
     // one-repository-per-project creation flow initially assigns the project UUID.
     let repository_id = id.clone();
     let default_branch = default_branch.to_string();
+    let (upstream_full_name, upstream_default_branch) = match &input.upstream {
+        Some(upstream) => (
+            Some(upstream.full_name.clone()),
+            Some(upstream.default_branch.clone()),
+        ),
+        None => (None, None),
+    };
 
     db.write(|conn| {
         let id = id.clone();
@@ -708,15 +764,17 @@ async fn create_db_with_default_branch(
         let repo_path = repo_path.clone();
         let repository_id = repository_id.clone();
         let default_branch = default_branch.clone();
+        let upstream_full_name = upstream_full_name.clone();
+        let upstream_default_branch = upstream_default_branch.clone();
         Box::pin(async move {
             conn.execute(
                 "INSERT INTO projects(
                     id, workspace_id, name, key, repo_path, repository_id, context, docs_enabled,
                     default_branch, next_issue_number, created_at, updated_at,
-                    is_workspace, config_source
+                    is_workspace, config_source, upstream_full_name, upstream_default_branch
                  )
-                 VALUES (?1, 'default', ?2, ?3, ?4, ?5, '', 1, ?6, 1, ?7, ?8, 0, ?9)",
-                (
+                 VALUES (?1, 'default', ?2, ?3, ?4, ?5, '', 1, ?6, 1, ?7, ?8, 0, ?9, ?10, ?11)",
+                cairn_db::turso::params![
                     id.as_str(),
                     name.as_str(),
                     key.as_str(),
@@ -726,7 +784,9 @@ async fn create_db_with_default_branch(
                     now,
                     now,
                     config_source.as_str(),
-                ),
+                    upstream_full_name,
+                    upstream_default_branch,
+                ],
             )
             .await?;
             Ok(())
@@ -793,7 +853,8 @@ fn projects_select(_db: &LocalDb, tail: &str) -> String {
         "SELECT id, workspace_id, name, key, repo_path, context, docs_enabled,
                 default_branch, next_issue_number, created_at, updated_at,
                 ci_commands, setup_commands, terminal_commands, config,
-                hidden, is_workspace, human_base_merge_policy, config_source
+                hidden, is_workspace, human_base_merge_policy, config_source,
+                upstream_full_name, upstream_default_branch
          FROM projects {tail}"
     )
 }
@@ -1157,6 +1218,8 @@ fn db_project_from_row(row: &cairn_db::turso::Row) -> Result<DbProject, DbError>
         is_workspace: row.i64(16)? as i32,
         human_base_merge_policy: row.text(17)?,
         config_source: row.text(18)?,
+        upstream_full_name: row.opt_text(19)?,
+        upstream_default_branch: row.opt_text(20)?,
     })
 }
 
@@ -1198,8 +1261,213 @@ mod tests {
         .build()
     }
 
+    /// A committed checkout whose origin is `origin` on GitHub. Network
+    /// operations on any `github.com` URL are rewritten to a missing local
+    /// path, so default-branch detection never leaves the machine.
+    fn github_checkout(root: &Path, origin: &str) {
+        std::fs::create_dir_all(root).unwrap();
+        run_git(&["init", "-q", "-b", "main"], root).unwrap();
+        let offline = root.join("offline").display().to_string();
+        for prefix in ["git@github.com:", "https://github.com/"] {
+            run_git(
+                &[
+                    "config",
+                    "--add",
+                    &format!("url.{offline}/.insteadOf"),
+                    prefix,
+                ],
+                root,
+            )
+            .unwrap();
+        }
+        run_git(&["config", "remote.origin.url", origin], root).unwrap();
+        ensure_initial_commit(root).unwrap();
+    }
+
+    fn in_tree_input(
+        key: &str,
+        path: &Path,
+        upstream: Option<ProjectUpstreamFixture>,
+    ) -> CreateProject {
+        CreateProject {
+            upstream: upstream.map(
+                |(full_name, default_branch)| crate::models::ProjectUpstream {
+                    full_name: full_name.into(),
+                    default_branch: default_branch.into(),
+                },
+            ),
+            id: None,
+            name: key.into(),
+            key: key.into(),
+            repo_path: path.to_string_lossy().into_owned(),
+            config_source: crate::models::CreateProjectConfigSource::InTree,
+        }
+    }
+
+    type ProjectUpstreamFixture = (&'static str, &'static str);
+
+    /// A lookup that answers `me/repo` as a fork of `up/repo` (default `trunk`).
+    fn fork_lookup(
+        request: super::super::inspection::GhRequest,
+    ) -> std::future::Ready<Result<Vec<u8>, super::super::subprocess::GhError>> {
+        use super::super::inspection::GhRequest;
+        let body = match request {
+            GhRequest::Repository(name) if name == "me/repo" => {
+                r#"{"isFork":true,"viewerPermission":"ADMIN","parent":{"name":"repo","owner":{"login":"up"}},"defaultBranchRef":{"name":"main"}}"#
+            }
+            GhRequest::Repository(name) if name == "up/repo" => {
+                r#"{"isFork":false,"viewerPermission":"READ","parent":null,"defaultBranchRef":{"name":"trunk"}}"#
+            }
+            other => panic!("unexpected lookup {other:?}"),
+        };
+        std::future::ready(Ok(body.as_bytes().to_vec()))
+    }
+
+    async fn project_key_exists(db: &LocalDb, key: &str) -> bool {
+        db.query_opt_text("SELECT id FROM projects WHERE key = ?1", (key.to_owned(),))
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn an_owned_fork_records_its_upstream_and_gains_the_remote() {
+        let db = migrated_db().await;
+        for (key, origin, expected_remote) in [
+            (
+                "sshfork",
+                "git@github.com:me/repo.git",
+                "git@github.com:up/repo.git",
+            ),
+            (
+                "webfork",
+                "https://github.com/me/repo",
+                "https://github.com/up/repo.git",
+            ),
+        ] {
+            let temp = tempdir().unwrap();
+            let repo = temp.path().join(key);
+            github_checkout(&repo, origin);
+            let mut input = in_tree_input(key, &repo, None);
+            input.upstream =
+                super::super::inspection::resolve_upstream_with(repo.clone(), fork_lookup).await;
+            let project = create(&db, &FixedClock, input, None, None, "test-device")
+                .await
+                .unwrap();
+            assert_eq!(project.upstream_full_name.as_deref(), Some("up/repo"));
+            assert_eq!(project.upstream_default_branch.as_deref(), Some("trunk"));
+            assert_eq!(
+                git_stdout(&repo, &["config", "--get", "remote.upstream.url"]),
+                expected_remote
+            );
+            // The read path decodes what the INSERT wrote.
+            let reread = get_db(&db, &project.id).await.unwrap().unwrap();
+            assert_eq!(reread.upstream_full_name.as_deref(), Some("up/repo"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_non_fork_or_unknown_lookup_leaves_the_checkout_unchanged() {
+        use super::super::inspection::{resolve_upstream_with, GhRequest};
+        use super::super::subprocess::GhError;
+        let db = migrated_db().await;
+        let plain = |_: GhRequest| {
+            std::future::ready(Ok::<_, GhError>(
+                br#"{"isFork":false,"viewerPermission":"ADMIN","parent":null,"defaultBranchRef":{"name":"main"}}"#.to_vec(),
+            ))
+        };
+        let timed_out = |_: GhRequest| std::future::ready(Err::<Vec<u8>, _>(GhError::TimedOut));
+        for (key, nonfork) in [("nonfork", true), ("unknown", false)] {
+            let temp = tempdir().unwrap();
+            let repo = temp.path().join(key);
+            github_checkout(&repo, "git@github.com:me/repo.git");
+            let before = std::fs::read(repo.join(".git/config")).unwrap();
+            let upstream = if nonfork {
+                resolve_upstream_with(repo.clone(), plain).await
+            } else {
+                resolve_upstream_with(repo.clone(), timed_out).await
+            };
+            assert_eq!(upstream, None);
+            let mut input = in_tree_input(key, &repo, None);
+            input.upstream = upstream;
+            let project = create(&db, &FixedClock, input, None, None, "test-device")
+                .await
+                .unwrap();
+            assert_eq!(
+                (project.upstream_full_name, project.upstream_default_branch),
+                (None, None)
+            );
+            assert_eq!(std::fs::read(repo.join(".git/config")).unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_upstream_remote_is_never_rewritten() {
+        let db = migrated_db().await;
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("conflict");
+        github_checkout(&repo, "git@github.com:me/repo.git");
+        run_git(
+            &[
+                "remote",
+                "add",
+                "upstream",
+                "git@github.com:mine/elsewhere.git",
+            ],
+            &repo,
+        )
+        .unwrap();
+        let before = std::fs::read(repo.join(".git/config")).unwrap();
+
+        // Seen at inspection: nothing is resolved, so nothing is recorded.
+        let upstream =
+            super::super::inspection::resolve_upstream_with(repo.clone(), fork_lookup).await;
+        assert_eq!(upstream, None);
+
+        // Appearing after inspection: creation refuses and rolls the row back.
+        let input = in_tree_input("conflict", &repo, Some(("up/repo", "trunk")));
+        let error = create(&db, &FixedClock, input, None, None, "test-device")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("mine/elsewhere"), "{error}");
+        assert!(error.contains("rolled back"), "{error}");
+        assert!(!project_key_exists(&db, "conflict").await);
+        assert_eq!(std::fs::read(repo.join(".git/config")).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_failed_remote_add_rolls_the_project_back() {
+        let db = migrated_db().await;
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("locked");
+        github_checkout(&repo, "https://github.com/me/repo");
+        // Git cannot take the config lock, so `git remote add` fails.
+        std::fs::write(repo.join(".git/config.lock"), "").unwrap();
+        let input = in_tree_input("locked", &repo, Some(("up/repo", "trunk")));
+        let error = create(&db, &FixedClock, input, None, None, "test-device")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("remote add upstream"), "{error}");
+        assert!(!project_key_exists(&db, "locked").await);
+    }
+
+    #[test]
+    fn a_client_cannot_supply_an_upstream() {
+        let input: CreateProject = serde_json::from_value(serde_json::json!({
+            "name": "n",
+            "key": "k",
+            "repoPath": "/tmp/x",
+            "upstream": {"fullName": "evil/repo", "defaultBranch": "main"},
+        }))
+        .unwrap();
+        assert_eq!(input.upstream, None);
+    }
+
     fn workspace_input(id: &str, path: &Path) -> CreateProject {
         CreateProject {
+            upstream: None,
             id: Some(id.into()),
             name: id.into(),
             key: id.into(),
@@ -1455,6 +1723,7 @@ mod tests {
     async fn delete_releases_the_project_key_for_reuse() {
         let db = migrated_db().await;
         let input = |id: &str| CreateProject {
+            upstream: None,
             config_source: crate::models::CreateProjectConfigSource::InTree,
             id: Some(id.to_string()),
             name: id.to_string(),
@@ -1489,6 +1758,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("store-ready".to_string()),
                 name: "Store Ready".to_string(),
@@ -1515,6 +1785,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("mixed-case".to_string()),
                 name: "Mixed Case".to_string(),
@@ -1551,6 +1822,7 @@ mod tests {
                 &db,
                 &FixedClock,
                 CreateProject {
+                    upstream: None,
                     config_source: crate::models::CreateProjectConfigSource::InTree,
                     id: Some(id.to_string()),
                     name: id.to_string(),
@@ -1583,6 +1855,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("empty-repo".to_string()),
                 name: "Empty Repo".to_string(),
@@ -1636,6 +1909,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("plain-folder".to_string()),
                 name: "Plain Folder".to_string(),
@@ -1697,6 +1971,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("healthy".to_string()),
                 name: "Healthy".to_string(),
@@ -1747,6 +2022,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("declared".to_string()),
                 name: "Declared".to_string(),
@@ -1785,6 +2061,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("nested".to_string()),
                 name: "Nested".to_string(),
@@ -1817,6 +2094,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("missing-repo".to_string()),
                 name: "Missing Repo".to_string(),
@@ -1845,6 +2123,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("broken".to_string()),
                 name: "Broken".to_string(),
@@ -1866,6 +2145,7 @@ mod tests {
             db,
             &FixedClock,
             &CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some(id.to_string()),
                 name: "Existing".to_string(),
@@ -1888,6 +2168,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("duplicate-plain".to_string()),
                 name: "Duplicate".to_string(),
@@ -1918,6 +2199,7 @@ mod tests {
             &db,
             &FixedClock,
             &CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("legacy".to_string()),
                 name: "Legacy".to_string(),
@@ -2097,6 +2379,7 @@ mod tests {
             &db,
             &FixedClock,
             &CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("p".to_string()),
                 name: "p".to_string(),
@@ -2136,6 +2419,7 @@ mod tests {
             &db,
             &FixedClock,
             &CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("p3".to_string()),
                 name: "p3".to_string(),
@@ -2183,6 +2467,7 @@ mod tests {
             &db,
             &FixedClock,
             &CreateProject {
+                upstream: None,
                 config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("p2".to_string()),
                 name: "P2".to_string(),

@@ -223,6 +223,16 @@ struct ChangeReportSummary {
     commit: Option<ChangeCommitSummary>,
     #[serde(default)]
     truncated: Option<ChangeTruncation>,
+    #[serde(default)]
+    deadline: Option<ChangeDeadline>,
+}
+
+/// A write the host answered when its answer bound passed, before it
+/// finished: its summary says so and where its outcome will be, ahead of
+/// everything else.
+#[derive(serde::Deserialize)]
+struct ChangeDeadline {
+    summary: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -243,9 +253,11 @@ struct ChangeUnsettledSummary {
 }
 
 /// How the leading line names an unsettled item's state, in the words the
-/// late-outcome notice uses for the same states.
-fn unsettled_state_label(state: &str) -> &str {
+/// late-outcome notice uses for the same states. In a deadline answer an item
+/// not started never will be: the write was stopped before it.
+fn unsettled_state_label(state: &str, at_deadline: bool) -> &str {
     match state {
+        "not_started" if at_deadline => "will not run",
         "not_started" => "not started",
         "not_applied" => "prepared but not applied",
         "running" => "still running",
@@ -288,6 +300,10 @@ fn change_report_failure_line(raw: &str) -> Option<String> {
     };
     let total = applied + failed + unsettled;
     let lines: Vec<String> = [
+        report
+            .deadline
+            .as_ref()
+            .map(|deadline| deadline.summary.clone()),
         failure_line(&report, failed, total),
         unsettled_line(&report, unsettled, total),
     ]
@@ -337,7 +353,12 @@ fn unsettled_line(report: &ChangeReportSummary, unsettled: usize, total: usize) 
     if unsettled == 0 {
         return None;
     }
-    let lead = format!("{unsettled} of {total} changes were stopped before they settled");
+    let at_deadline = report.deadline.is_some();
+    let lead = if at_deadline {
+        format!("{unsettled} of {total} changes had not settled when Cairn answered")
+    } else {
+        format!("{unsettled} of {total} changes were stopped before they settled")
+    };
     if report.unsettled.is_empty() {
         return Some(format!(
             "{lead}; these are not failures (listed in the full report)"
@@ -345,7 +366,7 @@ fn unsettled_line(report: &ChangeReportSummary, unsettled: usize, total: usize) 
     }
     let mut counts: Vec<(&str, usize)> = Vec::new();
     for item in &report.unsettled {
-        let label = unsettled_state_label(&item.state);
+        let label = unsettled_state_label(&item.state, at_deadline);
         match counts.iter_mut().find(|(seen, _)| *seen == label) {
             Some((_, count)) => *count += 1,
             None => counts.push((label, 1)),
@@ -365,7 +386,7 @@ fn unsettled_line(report: &ChangeReportSummary, unsettled: usize, total: usize) 
                 item.index,
                 item.target,
                 item.mode,
-                unsettled_state_label(&item.state),
+                unsettled_state_label(&item.state, at_deadline),
                 item.note
             )
         })
@@ -484,6 +505,38 @@ mod tests {
         assert!(change_result_text(&cut).text.starts_with(
             "2 of 6 changes were stopped before they settled; these are not failures (listed in the full report)"
         ));
+    }
+
+    /// A deadline answer leads with its own summary, which names where the
+    /// outcome will be; its unsettled items are worded as not yet settled
+    /// (still running, will not run), never as stopped or failed.
+    #[test]
+    fn a_deadline_answer_leads_with_its_summary_and_says_what_will_not_run() {
+        let report = serde_json::json!({
+            "applied": [{"index": 0, "target": "cairn:~/todos", "mode": "append", "summary": "applied"}],
+            "unsettled": [
+                {"index": 1, "target": "cairn:~/plan", "mode": "patch",
+                 "state": "running", "note": "still running"},
+                {"index": 2, "target": "file:a.txt", "mode": "create",
+                 "state": "not_started", "note": "will not run"},
+            ],
+            "deadline": {"bound_ms": 75000, "outcome": "cairn:~/writes/cb-1", "notice": true,
+                         "summary": "This write had not finished when its 75 seconds answer bound passed. Its outcome will be recorded at `cairn:~/writes/cb-1`."},
+        })
+        .to_string();
+        let shown = change_result_text(&report);
+        assert!(shown.is_error, "the write did not finish");
+        let mut lines = shown.text.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "This write had not finished when its 75 seconds answer bound passed. Its outcome will be recorded at `cairn:~/writes/cb-1`."
+        );
+        let second = lines.next().unwrap();
+        assert!(
+            second.starts_with("2 of 3 changes had not settled when Cairn answered (1 still running, 1 will not run); these are not failures:"),
+            "{second}"
+        );
+        assert!(!shown.text.contains("stopped before they settled"));
     }
 
     #[test]

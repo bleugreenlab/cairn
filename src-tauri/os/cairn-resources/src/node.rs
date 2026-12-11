@@ -4386,7 +4386,10 @@ pub(super) async fn read_node_artifact(
             None => refusal,
         });
     }
-    if let (Some(run_id), Some(shown)) = (reader, artifact.as_ref()) {
+    // A read already answered without this text (its deadline passed, its
+    // connection closed) is seen by nobody, so it vouches for no version.
+    let seen = !cairn_core::internal::dispatch::answered_elsewhere();
+    if let (Some(run_id), Some(shown), true) = (reader, artifact.as_ref(), seen) {
         if let Err(error) = cairn_core::internal::execution::artifact_reads::record_read(
             orch,
             run_id,

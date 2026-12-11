@@ -47,6 +47,7 @@ async fn a_project_is_born_with_a_general_thread_and_base_camp() {
         &db,
         &FixedClock,
         CreateProject {
+            upstream: None,
             config_source: crate::models::CreateProjectConfigSource::InTree,
             id: Some("p-new".to_string()),
             name: "new".to_string(),

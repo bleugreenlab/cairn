@@ -43,6 +43,7 @@ async fn test_config_orchestrator() -> TestOrchestrator {
         &local,
         &RealClock,
         &CreateProject {
+            upstream: None,
             config_source: cairn_core::models::CreateProjectConfigSource::InTree,
             id: Some(project_id.clone()),
             name: "Test".to_string(),

@@ -65,7 +65,6 @@ use crate::run_contract::{
     declared_need_of_payload, is_control_flow_batch, RUN_BATCH_CEILING_MS, RUN_GRACE_WINDOW_MS,
 };
 use crate::write_contract::{WRITE_CHECK_INLINE_WAIT_MS, WRITE_STORE_LOCK_WAIT_MS};
-use cairn_uri::{parse_uri, CairnResource};
 
 /// How long the host waits inline for a permission answer, a question answer,
 /// or a spawned task before durably suspending the run (no auto-deny): long
@@ -221,6 +220,15 @@ const _: () = {
     ));
     // The host's inline waits fit inside the shortest request it can arrive on.
     assert!(above(RUN_GRACE, INLINE_DURABLE_WAIT_BUDGET));
+    // A write waiting inline on the operator (a permission or fence prompt)
+    // parks durably, with room to park and reply, well before the host answers
+    // the write at its own deadline. A shorter bound a sender states is met at
+    // run time instead: the wait is clamped to the delivery's own deadline
+    // (`dispatch::inline_wait_budget` in cairn-core).
+    assert!(above(
+        DEFAULT_HOST_BOUND,
+        add(INLINE_DURABLE_WAIT_BUDGET, ANSWER_RESERVE)
+    ));
 };
 
 /// How long the host may take to answer a request before it must have replied.
@@ -232,30 +240,7 @@ pub enum HostAnswerBound {
     Unbounded,
 }
 
-/// True if a `write` payload contains a blocking append to a node's
-/// tasks/questions collection, an await with no host-side timeout below it
-/// (the host blocks until the sub-agent task completes or the user answers).
-pub fn change_has_blocking_append(payload: &serde_json::Value) -> bool {
-    let Some(changes) = payload.get("changes").and_then(|c| c.as_array()) else {
-        return false;
-    };
-    changes.iter().any(|item| {
-        let is_append = item.get("mode").and_then(|m| m.as_str()) == Some("append");
-        is_append
-            && item
-                .get("target")
-                .and_then(|t| t.as_str())
-                .and_then(parse_uri)
-                .is_some_and(|r| {
-                    matches!(
-                        r,
-                        CairnResource::NodeTasks { .. }
-                            | CairnResource::NodeQuestions { .. }
-                            | CairnResource::TaskQuestions { .. }
-                    )
-                })
-    })
-}
+pub use crate::blocking_append::change_has_blocking_append;
 
 /// How long the host may spend on a `run` call's work before it must park it:
 /// the grace window, or the batch's declared need when every item declared a

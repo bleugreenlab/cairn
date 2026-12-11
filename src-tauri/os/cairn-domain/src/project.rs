@@ -237,6 +237,20 @@ pub struct CreateProject {
     pub repo_path: String,
     #[serde(default)]
     pub config_source: CreateProjectConfigSource,
+    /// The repository this project's checkout was forked from. Never read
+    /// from a client: only server-side creators set it, after inspecting the
+    /// checkout themselves, so a request cannot claim an upstream.
+    #[serde(skip_deserializing, default)]
+    pub upstream: Option<ProjectUpstream>,
+}
+
+/// The GitHub repository a forked checkout tracks as `upstream`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectUpstream {
+    /// `owner/repo`.
+    pub full_name: String,
+    pub default_branch: String,
 }
 
 #[derive(Debug, Deserialize)]
