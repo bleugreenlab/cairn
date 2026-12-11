@@ -1279,6 +1279,9 @@ checks:
     # A branch can ask: `bun run test:rust --profile source-scans --no-fail-fast`.
     impact:
     - src-tauri/**
+    # Already under src-tauri/** for globset; named so the input-reads audit's
+    # path.matchesGlob, which skips dot-directories, sees the runner's read.
+    - src-tauri/.config/nextest.toml
     - bench/execution-placement/preregistration.json
     - rust-toolchain*
     - .cairn/config.yaml
