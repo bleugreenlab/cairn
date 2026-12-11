@@ -35,6 +35,21 @@ macro_rules! resolved_issue_statuses_sql {
     };
 }
 
+/// True when job `j` is a sub-agent task: a job whose node a delegation
+/// materialized (`delegated_packets.materialized_node_ids`) or whose result a
+/// packet awaits. A task's outcome is delivered to its parent as the task's
+/// result, and the parent answers it, so a task's failure is never by itself
+/// its execution's or its issue's failure: the parent's own outcome decides
+/// those. The execution status projection and the issue failure briefing both
+/// read this, so the failure they report is the same job. Expects a `jobs` row
+/// aliased `j`.
+#[macro_export]
+macro_rules! delegated_task_job_sql {
+    () => {
+        "EXISTS (SELECT 1 FROM delegated_packets dp WHERE dp.execution_id = j.execution_id AND (dp.result_artifact_job_id = j.id OR (j.recipe_node_id IS NOT NULL AND instr(dp.materialized_node_ids, '\"' || j.recipe_node_id || '\"') > 0)))"
+    };
+}
+
 /// True when execution `e` can still act: neither superseded nor withdrawn,
 /// and its issue (if any) not resolved ([`resolved_issue_sql!`]). Expects an
 /// `executions` row aliased `e`.

@@ -222,9 +222,15 @@ pub async fn recompute_execution_status_conn(
         return Ok(());
     }
 
+    // A failed sub-agent task was answered by its parent, which received the
+    // failure as the task's result; the parent's own outcome is the one that
+    // counts here.
     let failed_jobs = count(
         conn,
-        "SELECT COUNT(*) FROM jobs WHERE execution_id = ?1 AND status = 'failed'",
+        concat!(
+            "SELECT COUNT(*) FROM jobs j WHERE j.execution_id = ?1 AND j.status = 'failed' AND NOT ",
+            cairn_db::delegated_task_job_sql!()
+        ),
         execution_id,
     )
     .await?;
@@ -1267,6 +1273,64 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// cairn/8939: a reporter's sub-agent task failed at launch, the reporter
+    /// received that failure as the task's result, re-ran the task, and
+    /// published. The failed task is not the execution's failure, so the issue
+    /// reads what its published work product gives it and never crosses into a
+    /// terminal `failed` (the edge the filer's failure wake rides). The packet
+    /// for the failed task names its job only through the node it materialized,
+    /// as a launch that failed before the result was bound does; the re-run's
+    /// packet names its job as the awaited result.
+    #[tokio::test]
+    async fn a_task_failure_its_parent_answered_does_not_fail_the_issue() {
+        let db = migrated_db().await;
+        seed_gated_execution(&db, &[], false).await;
+        db.execute_script(
+            r#"
+            INSERT INTO jobs(id, execution_id, issue_id, project_id, status, recipe_node_id, uri_segment, node_name, created_at, updated_at)
+              VALUES('reporter', 'e', 'i', 'p', 'complete', 'reporter-node', 'reporter', 'Reporter', 1, 1);
+            INSERT INTO runs(id, job_id, issue_id, project_id, status, created_at, updated_at)
+              VALUES('r', 'reporter', 'i', 'p', 'exited', 1, 1);
+            INSERT INTO jobs(id, execution_id, issue_id, project_id, parent_job_id, status, recipe_node_id, uri_segment, node_name, created_at, updated_at)
+              VALUES('task', 'e', 'i', 'p', 'reporter', 'failed', 'delegated-k1-agent', 'classify', 'classify', 2, 2),
+                    ('task-rerun', 'e', 'i', 'p', 'reporter', 'complete', 'delegated-k2-agent', 'classify-a', 'classify-a', 3, 3);
+            INSERT INTO delegated_packets(execution_id, id, seq, parent_job_id, result_artifact_job_id, status, materialized_node_ids, spec, created_at)
+              VALUES('e', 'k1', 1, 'reporter', NULL, 'failed', '["delegated-k1-trigger","delegated-k1-context","delegated-k1-agent"]', '{}', 2),
+                    ('e', 'k2', 2, 'reporter', 'task-rerun', 'completed', '["delegated-k2-trigger","delegated-k2-context","delegated-k2-agent"]', '{}', 3);
+            "#,
+        )
+        .await
+        .unwrap();
+
+        let write = db
+            .write(|conn| {
+                Box::pin(async move {
+                    recompute_execution_status_conn(conn, "e").await?;
+                    recompute_issue_status_conn(conn, "i").await
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(derived_execution_status(&db).await, "complete");
+        assert_eq!(issue_status_attention(&db).await.0, "complete");
+        assert!(
+            !write.became_terminal,
+            "no terminal edge, so no failure wake"
+        );
+
+        // The parent's own outcome decides: had the reporter failed, the issue
+        // fails.
+        db.execute(
+            "UPDATE jobs SET status = 'failed' WHERE id = 'reporter'",
+            (),
+        )
+        .await
+        .unwrap();
+        recompute_execution_and_issue(&db).await;
+        assert_eq!(derived_execution_status(&db).await, "failed");
+        assert_eq!(issue_status_attention(&db).await.0, "failed");
     }
 
     #[tokio::test]

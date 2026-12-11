@@ -1502,20 +1502,24 @@ pub async fn issue_failure_conn(
 ) -> crate::storage::DbResult<Option<FailureEvidence>> {
     let mut rows = conn
         .query(
-            "SELECT j.id, p.key, i.number, e.seq, COALESCE(j.uri_segment,j.node_name),
+            concat!(
+                "SELECT j.id, p.key, i.number, e.seq, COALESCE(j.uri_segment,j.node_name),
                 j.recipe_node_id, e.snapshot, j.parent_job_id
          FROM issues i JOIN projects p ON p.id=i.project_id
          JOIN executions e ON e.id=(
              SELECT id FROM executions WHERE issue_id=i.id AND lifecycle='canonical'
              ORDER BY seq DESC, started_at DESC LIMIT 1)
          JOIN jobs j ON j.execution_id=e.id
-         WHERE i.id=?1 AND j.status='failed'
+         WHERE i.id=?1 AND j.status='failed' AND NOT ",
+                cairn_db::delegated_task_job_sql!(),
+                "
            AND j.id=(SELECT latest.id FROM jobs latest
                WHERE latest.execution_id=j.execution_id
                  AND COALESCE(latest.recipe_node_id,latest.uri_segment,latest.node_name,latest.id)
                      =COALESCE(j.recipe_node_id,j.uri_segment,j.node_name,j.id)
                ORDER BY latest.created_at DESC, latest.rowid DESC LIMIT 1)
-         ORDER BY j.updated_at DESC, j.id",
+         ORDER BY j.updated_at DESC, j.id"
+            ),
             (issue_id,),
         )
         .await?;

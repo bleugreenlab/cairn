@@ -32,8 +32,14 @@ pub struct LiveJob {
     /// What the work is, in the reader's vocabulary: the node's name, else the
     /// agent it runs, else a generic label.
     pub name: String,
-    /// Stored job status: `running`, `idle`, `pending`, or `blocked`.
+    /// Stored job status: `running`, `idle`, `pending`, or `blocked` for an
+    /// unfinished job; `complete`, `failed`, or `cancelled` for a finished one
+    /// whose process is still held (`holds_process`).
     pub status: String,
+    /// The job has a run starting or live, or a process the orchestrator still
+    /// holds. A finished task's session is kept warm between turns, so this is
+    /// true of finished work too; the stop must still close it.
+    pub holds_process: bool,
     /// True when the job belongs to another issue but branches off this one — a
     /// reviewer or follow-up started from this issue's branch.
     pub from_dependent_issue: bool,
@@ -43,7 +49,7 @@ impl LiveJob {
     /// Whether the job has actually started. A started job holds a session that
     /// must be stopped; an unstarted one is a DAG entry that is simply cancelled.
     pub fn is_started(&self) -> bool {
-        matches!(self.status.as_str(), "running" | "idle")
+        self.holds_process || matches!(self.status.as_str(), "running" | "idle")
     }
 
     /// One plain-language line naming the work and the state it was in, for the
@@ -51,8 +57,10 @@ impl LiveJob {
     /// beyond what the reader can act on.
     pub fn summary(&self) -> String {
         let state = match self.status.as_str() {
-            "running" => "running now",
+            "complete" | "failed" | "cancelled" => "finished, its session still open",
             "idle" => "open between turns",
+            "running" => "running now",
+            _ if self.holds_process => "running now",
             "blocked" => "waiting for an approval",
             "pending" => "queued, never started",
             other => other,
@@ -1477,7 +1485,8 @@ pub async fn live_work_for_issue(
                          )
                          SELECT j.id,
                                 COALESCE(NULLIF(j.node_name, ''), NULLIF(j.agent_config_id, ''), 'agent work'),
-                                CASE WHEN has_process_work THEN 'running' ELSE j.status END,
+                                j.status,
+                                has_process_work,
                                 CASE WHEN j.issue_id = ?1 THEN 0 ELSE 1 END AS from_dependent
                          FROM census j
                          WHERE j.status NOT IN ('complete', 'failed', 'cancelled') OR has_process_work
@@ -1491,7 +1500,8 @@ pub async fn live_work_for_issue(
                         id: row.text(0)?,
                         name: row.text(1)?,
                         status: row.text(2)?,
-                        from_dependent_issue: row.i64(3)? == 1,
+                        holds_process: row.i64(3)? != 0,
+                        from_dependent_issue: row.i64(4)? == 1,
                     });
                 }
                 Ok(live_work)
@@ -1884,6 +1894,34 @@ mod tests {
         );
     }
 
+    /// A finished task whose session is kept warm is stopped by a resolution,
+    /// but the reply must not call it running.
+    #[test]
+    fn a_finished_job_holding_its_session_is_stopped_but_not_called_running() {
+        let job = |status: &str, holds_process: bool| LiveJob {
+            id: "j".into(),
+            name: "classify-batch-1".into(),
+            status: status.into(),
+            holds_process,
+            from_dependent_issue: false,
+        };
+        let finished = job("complete", true);
+        assert!(finished.is_started());
+        assert_eq!(
+            finished.summary(),
+            "classify-batch-1 (finished, its session still open)"
+        );
+        assert_eq!(
+            job("running", true).summary(),
+            "classify-batch-1 (running now)"
+        );
+        assert_eq!(
+            job("pending", false).summary(),
+            "classify-batch-1 (queued, never started)"
+        );
+        assert!(!job("pending", false).is_started());
+    }
+
     #[tokio::test]
     async fn a_started_job_is_not_archived_when_its_stop_fails() {
         let orch = orch_with_queued_job().await;
@@ -1900,6 +1938,7 @@ mod tests {
             id: "job-running".into(),
             name: "builder".into(),
             status: "running".into(),
+            holds_process: true,
             from_dependent_issue: false,
         };
 
