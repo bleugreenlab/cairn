@@ -531,6 +531,11 @@ pub(crate) fn lane_existence(
     status: &NodeCheckStatus,
     cadence: WaveCadence,
 ) -> Option<LaneExistence> {
+    if status.is_compile_held() {
+        return Some(LaneExistence::Unverified(UnverifiedReason::Declared(
+            "held by a main compile break".to_string(),
+        )));
+    }
     match status.state {
         NodeCheckState::NotApplicable | NodeCheckState::Unsupported => None,
         NodeCheckState::Running => Some(LaneExistence::Pending { running: true }),
@@ -1252,6 +1257,12 @@ pub enum NodeCheckState {
     Unsupported,
 }
 
+impl NodeCheckStatus {
+    pub(crate) fn is_compile_held(&self) -> bool {
+        self.failure_kind.as_deref() == Some(CheckFailureKind::BaseCompileHeld.as_str())
+    }
+}
+
 impl NodeCheckState {
     /// The final account of a lane, shared by retired pages and settled waits.
     pub(crate) fn settled_label(self) -> &'static str {
@@ -1605,7 +1616,7 @@ async fn live_statuses(
         let handoff =
             crate::execution::checks::handoff::handoff_lanes(db, coords, job_id, &logical_head)
                 .await;
-        let statuses = assemble_statuses(
+        let mut statuses = assemble_statuses(
             orch,
             job_id,
             &contract.contract.checks,
@@ -1618,6 +1629,7 @@ async fn live_statuses(
             cadence,
             None,
         );
+        project_compile_holds(db, job_id, &logical_head, &mut statuses).await;
         return Some(with_unsupported_lanes(
             statuses,
             job_id,
@@ -1674,6 +1686,8 @@ async fn live_statuses(
         cadence,
         status.board.as_ref(),
     );
+    let mut statuses = statuses;
+    project_compile_holds(db, job_id, &plan.head, &mut statuses).await;
     Some(with_unsupported_lanes(statuses, job_id, &plan.unsupported))
 }
 
@@ -2328,6 +2342,7 @@ async fn statuses_at_range(
         cadence,
         wave.and_then(|wave| wave.board.as_ref()),
     );
+    project_compile_holds(db, job_id, &handoff_head, &mut statuses).await;
     if let Some(refusal) = &runner_refusal {
         for status in &mut statuses {
             append_notice(status, refusal);
@@ -2591,6 +2606,71 @@ struct LaneVerdicts {
 /// when that could not be decided), the fabric request each lane was
 /// submitted as, and the running review wave's board, once it has published
 /// one.
+#[allow(clippy::too_many_arguments)]
+async fn project_compile_holds(
+    db: &LocalDb,
+    job: &str,
+    head: &str,
+    statuses: &mut [NodeCheckStatus],
+) {
+    use crate::execution::checks_base_compile::{hold_line, store};
+    let Ok(held) = store::held_for_head(db, job, head).await else {
+        return;
+    };
+    for record in held {
+        let Some(status) = statuses
+            .iter_mut()
+            .find(|status| status.when == "review" && status.name == record.key.check_name)
+        else {
+            continue;
+        };
+        // A hold replaces the inherited cache answer, not work actually
+        // running or a newer independent verdict on this tree.
+        if status.state == NodeCheckState::Running
+            || (matches!(
+                status.state,
+                NodeCheckState::Passed | NodeCheckState::Failed
+            ) && status.cached != Some(true)
+                && status
+                    .ran_at
+                    .zip(record.held_at_ms)
+                    .is_some_and(|(ran, held)| ran >= held))
+        {
+            continue;
+        }
+        let Some(line) = hold_line(&record) else {
+            continue;
+        };
+        status.state = NodeCheckState::Unverified;
+        status.failure_kind = Some(CheckFailureKind::BaseCompileHeld.as_str().into());
+        status.notice = Some(line);
+        status.observation_id = None;
+        status.citation = None;
+        status.cached = None;
+        status.verified_on = None;
+        status.request_id = None;
+        status.progress = None;
+        status.duration_ms = None;
+        status.ran_at = None;
+        status.passed = None;
+        status.failed = None;
+        status.skipped = None;
+        status.deferred = None;
+        status.parser = None;
+        status.complete = None;
+        status.selection = None;
+        status.suite_failures = None;
+        status.failure_names.clear();
+        status.plan_audit_note = None;
+        status.output_tail = None;
+        status.suppressed_after = None;
+        status.executor = None;
+        status.declared_unverified = None;
+        status.base_attribution = None;
+        status.evidence = None;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble_statuses(
     orch: &Orchestrator,
@@ -2971,6 +3051,9 @@ fn annotation_with_notice(mut annotation: String, status: &NodeCheckStatus) -> S
 }
 
 pub(crate) fn format_status_annotation(status: &NodeCheckStatus) -> Option<String> {
+    if status.is_compile_held() {
+        return status.notice.clone();
+    }
     // Checked ahead of suppression: a head row that was bounded earlier and is
     // now not attempted at all says the newer, more useful thing.
     if status.failure_kind.as_deref() == Some(CheckFailureKind::NotPlaceable.as_str()) {
@@ -3301,15 +3384,63 @@ pub(crate) async fn check_wake_body(orch: &Orchestrator, job_id: &str) -> Option
             None
         });
     let rows = plan_verdict_rows(&db, &coords.project_id, job_id, &plan).await;
-    let (lanes, unanswered) = head_wake_lanes(&plan, rows);
+    let (mut lanes, mut unanswered) = head_wake_lanes(&plan, rows);
+    let held = wake_compile_holds(&db, job_id, &plan, &mut lanes, &mut unanswered).await;
     let attributions = wake_attributions(orch, &db, &coords, job_id, &plan.base, &lanes).await;
     format_check_wake_body(
         &lanes,
         &unanswered,
+        &held,
         &plan.unsupported,
         &attributions,
         cancelled.as_ref(),
     )
+}
+
+/// The review lanes of `plan`'s head that main's compile break holds, each
+/// with its hold line, taken out of `lanes` and `unanswered` so a wake names
+/// the hold instead of an inherited row or a bare missing verdict. A row
+/// recorded at or after the hold answers its lane, as on `/checks`
+/// ([`project_compile_holds`]).
+async fn wake_compile_holds(
+    db: &LocalDb,
+    job_id: &str,
+    plan: &WavePlan,
+    lanes: &mut Vec<LaneRow>,
+    unanswered: &mut Vec<String>,
+) -> Vec<(String, String)> {
+    use crate::execution::checks_base_compile::{hold_line, store};
+    let records = match store::held_for_head(db, job_id, &plan.head).await {
+        Ok(records) => records,
+        Err(error) => {
+            log::debug!("check wake body for job {job_id}: compile holds unreadable: {error}");
+            return Vec::new();
+        }
+    };
+    let mut held: Vec<(String, String)> = Vec::new();
+    for record in records {
+        let name = &record.key.check_name;
+        let review = plan
+            .checks
+            .get(name)
+            .is_some_and(|check| check.when == CheckWhen::Review);
+        let answered = lanes.iter().any(|lane| {
+            &lane.row.check_name == name
+                && record
+                    .held_at_ms
+                    .is_some_and(|held_at| lane.row.ran_at >= held_at)
+        });
+        if !review || answered || held.iter().any(|(lane, _)| lane == name) {
+            continue;
+        }
+        let Some(line) = hold_line(&record) else {
+            continue;
+        };
+        lanes.retain(|lane| &lane.row.check_name != name);
+        unanswered.retain(|lane| lane != name);
+        held.push((name.clone(), line));
+    }
+    held
 }
 
 /// The lanes a wake reports for `plan`'s head, decided as the live projection
@@ -3475,6 +3606,7 @@ async fn latest_recorded_wave_plan(
 pub(crate) fn format_check_wake_body(
     lanes: &[LaneRow],
     unanswered: &[String],
+    held: &[(String, String)],
     unsupported: &BTreeMap<String, UnsupportedCheck>,
     attributions: &HashMap<String, BaseAttribution>,
     cancellations: Option<&WaveCancellations>,
@@ -3510,7 +3642,12 @@ pub(crate) fn format_check_wake_body(
         .filter(|name| !unsupported.contains_key(*name))
         .filter(|name| !cancelled.iter().any(|cancelled| &cancelled.name == *name))
         .collect();
-    if lanes.is_empty() && unanswered.is_empty() && unsupported.is_empty() && cancelled.is_empty() {
+    if lanes.is_empty()
+        && unanswered.is_empty()
+        && held.is_empty()
+        && unsupported.is_empty()
+        && cancelled.is_empty()
+    {
         return None;
     }
     lanes.sort_by(|left, right| left.row.check_name.cmp(&right.row.check_name));
@@ -3557,6 +3694,7 @@ pub(crate) fn format_check_wake_body(
                 "no verdict recorded at this head".to_string(),
             )
         }))
+        .chain(held.iter().cloned())
         .collect();
     without_verdict.sort_by(|left, right| left.0.cmp(&right.0));
     let silent = without_verdict.len() + cancelled.len();
@@ -4477,7 +4615,7 @@ mod tests {
     /// A wake body over rows that each answer their own lane.
     fn wake(rows: impl IntoIterator<Item = CheckResultCacheEntry>) -> Option<String> {
         let lanes: Vec<LaneRow> = rows.into_iter().map(LaneRow::from).collect();
-        format_check_wake_body(&lanes, &[], &BTreeMap::new(), &HashMap::new(), None)
+        format_check_wake_body(&lanes, &[], &[], &BTreeMap::new(), &HashMap::new(), None)
     }
 
     /// A row that ended without a verdict, recorded `ran_at` after the epoch.
@@ -5317,6 +5455,16 @@ pub(crate) mod complete_input_projection_tests {
         }
 
         pub(crate) fn observe(&self, head: &OwnedHeadVerdictKeys, passed: bool, id: &str) {
+            self.observe_at_cadence(head, passed, id, "review");
+        }
+
+        fn observe_at_cadence(
+            &self,
+            head: &OwnedHeadVerdictKeys,
+            passed: bool,
+            id: &str,
+            cadence: &str,
+        ) {
             let input = &head.input_hashes[&self.name];
             record_fresh_check_observation(self.db.clone(), FreshCheckObservationWrite {
                 executor_protocol_version: None,
@@ -5353,7 +5501,7 @@ pub(crate) mod complete_input_projection_tests {
                 duration_ms: 10,
                 job_id: Some("job-a".into()),
                 run_id: None,
-                cadence: "review".into(),
+                cadence: cadence.into(),
                 executor_id: None,
                 executor_device_id: None,
                 executor_connection_generation: None,
@@ -5376,6 +5524,7 @@ pub(crate) mod complete_input_projection_tests {
                 build_jobs: None,
                 tests: vec![],
                 infra_reset_scopes: vec![],
+                compile_diagnostic_json: None,
                 failure_signature: None,
                 placement_facts: None,
                 substrate_shape: None,
@@ -5456,6 +5605,73 @@ pub(crate) mod complete_input_projection_tests {
                 "the waiter must still demand current evidence"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_result_retires_the_hold_without_hiding_running_work() {
+        use crate::execution::checks_base_compile::store::{
+            self, HoldEvidence, HoldKey, HoldOrigin,
+        };
+
+        let f = Fixture::new("rust-tests").await;
+        f.db.execute_script(
+            "INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
+               VALUES('i','project-a',1,'I','active','active','none',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('e','r','i','project-a','running',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,created_at,updated_at)
+               VALUES('job-a','project-a','i','e','running','builder','builder',1,1);
+             INSERT INTO turn_end_check_attempts(id,job_id,state,created_at,updated_at)
+               VALUES('a','job-a','running',1,1);",
+        )
+        .await
+        .unwrap();
+        let tree = TreeFixture::new().file(ADDED, "fixture");
+        let head = f.keys(&tree, "head", against(&[changed(ADDED)]));
+        let hold = HoldKey {
+            job_id: "job-a".into(),
+            sealed_commit: head.commit_sha.clone(),
+            attempt_id: "a".into(),
+            check_name: f.name.clone(),
+        };
+        let evidence = HoldEvidence {
+            project_id: "project-a".into(),
+            input_hash: head.input_hashes[&f.name].clone(),
+            merge_base: "base".into(),
+            observed_commit: "base".into(),
+            observation_id: "observation".into(),
+            observation_uri: "cairn://p/P/check-observations/1".into(),
+            incident_uri: Some("cairn://p/P/2".into()),
+            fingerprint_json: r#"{"crates":["cairn-core"],"diagnostics":[]}"#.into(),
+            origin: HoldOrigin::Admission,
+        };
+        assert!(store::settle(&f.db, hold, evidence, 50).await.unwrap());
+
+        let mut statuses = [
+            test_status("rust-tests", "gate", "review", NodeCheckState::Pending),
+            test_status("frontend-tests", "gate", "review", NodeCheckState::Running),
+        ];
+        project_compile_holds(&f.db, "job-a", "head", &mut statuses).await;
+        assert!(statuses[0].is_compile_held());
+        assert_eq!(statuses[1].state, NodeCheckState::Running);
+        let mut running = [test_status(
+            "rust-tests",
+            "gate",
+            "review",
+            NodeCheckState::Running,
+        )];
+        project_compile_holds(&f.db, "job-a", "head", &mut running).await;
+        assert_eq!(running[0].state, NodeCheckState::Running);
+
+        f.observe_at_cadence(&head, false, "manual-red", "manual");
+        assert!(store::held_for_head(&f.db, "job-a", "head")
+            .await
+            .unwrap()
+            .is_empty());
+        let mut snapshot = f.snapshot(Some(&head), false);
+        project_compile_holds(&f.db, "job-a", "head", &mut snapshot.statuses).await;
+        assert_eq!(snapshot.statuses[0].state, NodeCheckState::Failed);
+        assert!(!snapshot.statuses[0].is_compile_held());
     }
 
     /// A handoff suite with no verdict at the head says when it runs before
@@ -6025,6 +6241,62 @@ pub(crate) mod complete_input_projection_tests {
             "the wake must say what /checks shows ({headline}):\n{wake}"
         );
         wake
+    }
+
+    /// A review lane main's compile break holds at the head is listed with its
+    /// hold line, the line `/checks` shows, and counted without a verdict as
+    /// `/checks` counts it, never as passing or as a bare missing verdict.
+    #[tokio::test]
+    async fn a_wake_names_a_held_lane_by_its_hold_line() {
+        use crate::execution::checks_base_compile::store::{
+            self, HoldEvidence, HoldKey, HoldOrigin,
+        };
+        let (f, _older, head) = wake_head_fixture().await;
+        f.db.execute(
+            "DELETE FROM check_result_cache WHERE check_name = 'lint'",
+            (),
+        )
+        .await
+        .unwrap();
+        let key = HoldKey {
+            job_id: "job-a".into(),
+            sealed_commit: head.commit_sha.clone(),
+            attempt_id: "wave-1".into(),
+            check_name: "lint".into(),
+        };
+        let evidence = HoldEvidence {
+            project_id: "project-a".into(),
+            input_hash: head.input_hashes["lint"].clone(),
+            origin: HoldOrigin::Admission,
+            merge_base: "commit-base".into(),
+            observed_commit: "commit-base".into(),
+            fingerprint_json: r#"{"crates":["cairn-core"],"diagnostics":[]}"#.into(),
+            observation_id: "observation".into(),
+            observation_uri: "cairn://p/P/check-observations/1".into(),
+            incident_uri: None,
+        };
+        assert!(store::settle(&f.db, key, evidence, 10).await.unwrap());
+        let line = store::held_for_head(&f.db, "job-a", &head.commit_sha)
+            .await
+            .unwrap()
+            .first()
+            .and_then(crate::execution::checks_base_compile::hold_line)
+            .expect("the hold renders a line");
+
+        let wake = wake_agreeing_with_checks(&f).await;
+
+        assert!(
+            wake.starts_with("Project checks on this node: none failing; 2 of 3 without a verdict"),
+            "{wake}"
+        );
+        assert!(
+            wake.contains(&format!("\u{2298} lint \u{2014} {line}")),
+            "{wake}"
+        );
+        assert!(
+            !wake.contains("lint \u{2014} no verdict recorded"),
+            "{wake}"
+        );
     }
 
     /// Sink #923. This job's newest `rust-fmt` row is a pass on an earlier

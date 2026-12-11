@@ -2594,6 +2594,7 @@ fn reusable_smoke_observation(input_hash: &str, environment: String) -> FreshChe
         public_handle: "handle-smoke-review-lane".into(),
         infra_reset_scopes: Vec::new(),
         nested_sandbox_lane: None,
+        compile_diagnostic_json: None,
         failure_signature: None,
         placement_facts: None,
         substrate_shape: None,

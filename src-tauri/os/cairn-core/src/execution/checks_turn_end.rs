@@ -108,10 +108,9 @@ use sha2::{Digest, Sha256};
 
 use crate::execution::checks::{
     check_input_hashes, execute_check_contract, load_checks_contract_at_commit_detailed,
-    resolve_check_contract_at_commit, resolve_check_timeout_ms, submit_planned_check,
-    turn_end_plans, CheckConsumer, CheckExecMode, CheckFailureKind, CheckOutcome, CheckProducer,
-    CheckRunProducer, CheckRunTarget, CheckStatusBoard, PlannedCheckBatchItem, PlannedCheckRequest,
-    DEFAULT_REVIEW_CHECK_TIMEOUT_MS,
+    resolve_check_contract_at_commit, resolve_check_timeout_ms, turn_end_plans, CheckConsumer,
+    CheckExecMode, CheckFailureKind, CheckOutcome, CheckProducer, CheckRunProducer, CheckRunTarget,
+    CheckStatusBoard, PlannedCheckBatchItem, PlannedCheckRequest, DEFAULT_REVIEW_CHECK_TIMEOUT_MS,
 };
 use crate::execution::inputs::{
     any_check_declares_inputs, ResolvedInputs, TreeBlobs, TreeSnapshot,
@@ -371,6 +370,16 @@ fn request_turn_end_attempt_inner(
                     ).await?;
                     if rows.next().await?.is_some() {
                         return Ok(None);
+                    }
+                    let mut pending = conn.query(
+                        "SELECT successor_attempt_id FROM check_compile_holds
+                         WHERE job_id=?1 AND state='rearm_pending' LIMIT 1", (job.as_str(),)
+                    ).await?;
+                    if let Some(row) = pending.next().await? {
+                        use crate::storage::RowExt;
+                        // Announce the reserved ID without consuming demand.
+                        // Only the winner of the in-memory slot may claim it.
+                        return Ok(Some(row.text(0)?));
                     }
                 }
                 insert_turn_end_request(conn, &job, &id).await?;
@@ -711,8 +720,50 @@ pub fn transition_turn_end_attempt(
             .await
             .map_err(|e| e.to_string())?;
         db.write(move |conn| { let job=job.clone(); let id=id.clone(); let state=state.clone(); let reason=reason.clone(); Box::pin(async move {
-            let changed=conn.execute("UPDATE turn_end_check_attempts SET state=?1,reason=NULLIF(COALESCE(?2,'') || branch_advance_reason,''),updated_at=unixepoch()*1000 WHERE id=?3 AND job_id=?4",(state.as_str(),reason.as_deref(),id.as_str(),job.as_str())).await?;
+            // A competing request can share the recovery reservation, but only
+            // the slot winner may settle its attempt.
+            if matches!(state.as_str(), "claimed" | "superseded") {
+                let mut claimed = conn.query(
+                    "SELECT 1 FROM check_compile_holds
+                     WHERE job_id=?1 AND successor_attempt_id=?2 AND state='rearmed' LIMIT 1",
+                    (job.as_str(), id.as_str()),
+                ).await?;
+                if claimed.next().await?.is_some() {
+                    return if state == "claimed" {
+                        Err(crate::storage::DbError::Row(format!(
+                            "compile recovery attempt {id} for job {job} was already claimed"
+                        )))
+                    } else {
+                        Ok(())
+                    };
+                }
+            }
+            let mut changed=conn.execute("UPDATE turn_end_check_attempts SET state=?1,reason=NULLIF(COALESCE(?2,'') || branch_advance_reason,''),updated_at=unixepoch()*1000 WHERE id=?3 AND job_id=?4",(state.as_str(),reason.as_deref(),id.as_str(),job.as_str())).await?;
+            if changed == 0 {
+                use crate::execution::checks_base_compile::store;
+                if state == "claimed" {
+                    if matches!(store::claim_rearm_conn(conn, &job, &id, chrono::Utc::now().timestamp_millis()).await?, store::ClaimOutcome::Claimed(_)) {
+                        changed = conn.execute(
+                            "INSERT INTO turn_end_check_attempts(id,job_id,state,reason,created_at,updated_at)
+                             VALUES (?1,?2,'claimed',?3,unixepoch()*1000,unixepoch()*1000)",
+                            (id.as_str(), job.as_str(), reason.as_deref()),
+                        ).await?;
+                    }
+                } else if matches!(state.as_str(), "superseded" | "withdrawn" | "skipped") {
+                    let mut pending = conn.query(
+                        "SELECT 1 FROM check_compile_holds
+                         WHERE job_id=?1 AND successor_attempt_id=?2 AND state='rearm_pending' LIMIT 1",
+                        (job.as_str(), id.as_str()),
+                    ).await?;
+                    if pending.next().await?.is_some() {
+                        return Ok(());
+                    }
+                }
+            }
             if changed != 1 { return Err(crate::storage::DbError::Row(format!("turn-end attempt {id} for job {job} was not found"))); }
+            if matches!(state.as_str(), "completed" | "cache_covered") {
+                crate::execution::checks_base_compile::store::retire_superseded_conn(conn, &job, &id).await?;
+            }
             // The in-memory single-flight winner is not necessarily the first
             // requester. Transfer the durable pointer in the same transaction
             // that records its claim so every observer sees the actual owner.
@@ -891,6 +942,7 @@ fn cancelled_lanes(
         .zip(outcomes)
         .filter_map(|((_, input_hash), outcome)| {
             let cause = match outcome.failure_kind {
+                Some(CheckFailureKind::BaseCompileHeld) => return None,
                 Some(CheckFailureKind::Cancelled) => outcome
                     .not_recorded
                     .as_deref()
@@ -1361,6 +1413,7 @@ pub(crate) async fn settle_released_turn_end_slot(
     successor: TurnEndSuccessor,
 ) {
     crate::orchestrator::lifecycle::arm_turn_end_successor(orch, job_id, successor).await;
+    crate::execution::checks_base_compile::recheck_compile_holds(orch, None, Some(job_id)).await;
     if let Some(issue_id) = issue_id_for_job(&orch.db.local, job_id).await {
         crate::orchestrator::lifecycle::evaluate_review_readiness(orch, &issue_id).await;
     }
@@ -1452,6 +1505,7 @@ async fn deliver_turn_check_outcomes(
     recipient: &str,
     checks_uri: &str,
     tree_hash: &str,
+    sealed_commit: &str,
     outcomes: &[CheckOutcome],
 ) -> Result<TurnCheckOutcomeDelivery, String> {
     // The wake decision keys on GENUINE failures only. An infrastructure failure
@@ -1460,6 +1514,29 @@ async fn deliver_turn_check_outcomes(
     // and because it re-executes on every evaluation, it asks repeatedly. That is
     // the loop this cadence kept generating (CAIRN-3245).
     let notice = TurnCheckNotice::of(tree_hash, outcomes);
+    if !notice.red
+        && outcomes
+            .iter()
+            .any(|outcome| outcome.failure_kind == Some(CheckFailureKind::BaseCompileHeld))
+    {
+        // A hold neither answers a previous branch red nor replaces a wake
+        // owed for one, so it never touches `turn-checks:<uri>`. The builder
+        // is still told, once and passively, under a key of its own: silence
+        // at turn end reads as "still running" or as green.
+        let held = held_notice(db, recipient, sealed_commit, outcomes).await;
+        let key = format!("turn-checks-held:{checks_uri}");
+        let (delivery, wake) =
+            persist_check_delivery_under(db, recipient, checks_uri, &key, &held, true).await?;
+        return Ok(TurnCheckOutcomeDelivery {
+            fingerprint: notice.state,
+            any_genuine_failed: false,
+            delivery: match delivery {
+                TurnCheckDelivery::Deliver(_) => TurnCheckDelivery::Deliver("held"),
+                suppressed => suppressed,
+            },
+            wake,
+        });
+    }
     let (delivery, wake) = persist_turn_check_delivery(db, recipient, checks_uri, &notice).await?;
     Ok(TurnCheckOutcomeDelivery {
         any_genuine_failed: notice.red,
@@ -1483,8 +1560,62 @@ pub(crate) async fn deliver_handoff_outcome(
 ) -> Result<Option<attention_push::Wake>, String> {
     let notice = TurnCheckNotice::of(tree_hash, std::slice::from_ref(&outcome));
     let key = format!("handoff-checks:{checks_uri}#{suite}");
-    let (_, wake) = persist_check_delivery_under(db, recipient, checks_uri, &key, &notice).await?;
+    let (_, wake) =
+        persist_check_delivery_under(db, recipient, checks_uri, &key, &notice, false).await?;
     Ok(wake)
+}
+
+/// The identity of a held wave's notice: each held lane with the main
+/// observations its durable holds on `sealed_commit` cite. A wave that holds
+/// the same lanes on the same evidence is not news, whatever tree it sealed or
+/// whatever its green lanes said. A lane whose hold record cannot be read is
+/// identified by its hold line instead, which cites the same observation.
+async fn held_notice(
+    db: &LocalDb,
+    recipient: &str,
+    sealed_commit: &str,
+    outcomes: &[CheckOutcome],
+) -> TurnCheckNotice {
+    let records =
+        crate::execution::checks_base_compile::store::held_for_head(db, recipient, sealed_commit)
+            .await
+            .unwrap_or_else(|error| {
+                log::warn!(
+            "turn-end checks for job {}: hold records unreadable, identifying held lanes by \
+             their lines: {error}",
+            short_id(recipient)
+        );
+                Vec::new()
+            });
+    let mut lanes: Vec<(&str, Vec<String>)> = outcomes
+        .iter()
+        .filter(|outcome| outcome.failure_kind == Some(CheckFailureKind::BaseCompileHeld))
+        .map(|outcome| {
+            let mut cited: Vec<String> = records
+                .iter()
+                .filter(|record| record.key.check_name == outcome.name)
+                .map(|record| record.evidence.observation_id.clone())
+                .collect();
+            if cited.is_empty() {
+                cited.push(format!(
+                    "line:{:x}",
+                    Sha256::digest(outcome.output_tail.as_bytes())
+                ));
+            }
+            cited.sort();
+            cited.dedup();
+            (outcome.name.as_str(), cited)
+        })
+        .collect();
+    lanes.sort();
+    let identity = serde_json::to_vec(&("held-v1", &lanes))
+        .ok()
+        .map(|payload| format!("sha256:{:x}", Sha256::digest(payload)));
+    TurnCheckNotice {
+        state: identity.clone(),
+        news: identity,
+        red: false,
+    }
 }
 
 async fn persist_turn_check_delivery(
@@ -1494,15 +1625,19 @@ async fn persist_turn_check_delivery(
     notice: &TurnCheckNotice,
 ) -> Result<(TurnCheckDelivery, Option<attention_push::Wake>), String> {
     let key = format!("turn-checks:{checks_uri}");
-    persist_check_delivery_under(db, recipient, checks_uri, &key, notice).await
+    persist_check_delivery_under(db, recipient, checks_uri, &key, notice, false).await
 }
 
+/// Records `notice` under `key` unless it equals the last one there. A
+/// `passive_only` notice is never pushed above `Passive`: it carries nothing
+/// that should cost the node a turn.
 async fn persist_check_delivery_under(
     db: &LocalDb,
     recipient: &str,
     checks_uri: &str,
     key: &str,
     notice: &TurnCheckNotice,
+    passive_only: bool,
 ) -> Result<(TurnCheckDelivery, Option<attention_push::Wake>), String> {
     let key = key.to_string();
     let latest = attention_push::latest_push_fingerprint(db, recipient, &key)
@@ -1517,11 +1652,15 @@ async fn persist_check_delivery_under(
     if delivery == TurnCheckDelivery::Suppress {
         return Ok((delivery, None));
     }
-    let mut wake = notice_wake(latest.as_ref(), notice);
+    let mut wake = if passive_only {
+        attention_push::Wake::Passive
+    } else {
+        notice_wake(latest.as_ref(), notice)
+    };
     // The push supersedes an undelivered same-key row in place, wake level
     // included. An unchanged notice must not demote a wake the node has not
     // read yet: it is the same news, still owed.
-    if wake == attention_push::Wake::Passive {
+    if wake == attention_push::Wake::Passive && !passive_only {
         let canonical_key = cairn_uri::canonicalize_uri_identity(&key);
         let pending_wake = attention_push::list_pending(db, recipient)
             .await
@@ -1652,6 +1791,15 @@ pub(crate) async fn cancel_turn_end_checks_for_issue(
             short_id(issue_id),
             e
         ),
+    }
+    if let Err(error) = crate::execution::checks_base_compile::store::retire_issue(
+        db,
+        issue_id,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    {
+        log::warn!("could not retire compile holds for issue {issue_id}: {error}");
     }
 }
 
@@ -2416,135 +2564,153 @@ async fn run_turn_end_checks_inner(
     let planning_db = orch.db.local.clone();
     let planning_project = coords.project_id.clone();
     let planning_base_label = prepared.base_branch.clone();
-    let (plans, applicable_names, input_hashes, tree_hash, expected_toolchain, base_findings) =
-        tokio::task::spawn_blocking(move || {
-            // The entry listing feeds both the derived closures and the per-check
-            // cache key below, so it is read once here.
-            let entries = if planning_policy.is_some()
-                || any_check_declares_inputs(planning_checks.values())
-            {
-                tree_entries(&planning_jj, &planning_repository, &planning_commit).ok()
-            } else {
-                None
-            };
-            let blobs = TreeBlobs {
-                jj: &planning_jj,
-                repository: &planning_repository,
-            };
-            let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
-            if planning_policy.is_some() {
-                if let Some(name) = planning_checks.keys().next() {
-                    crate::execution::inputs::workspace_runner_support(&snapshot)
-                        .map_err(|error| format!("Workspace review check {name:?}: {error}"))?;
-                }
+    let (
+        plans,
+        applicable_names,
+        input_hashes,
+        tree_hash,
+        expected_toolchain,
+        base_findings,
+        compile_proofs,
+    ) = tokio::task::spawn_blocking(move || {
+        // The entry listing feeds both the derived closures and the per-check
+        // cache key below, so it is read once here.
+        let entries = if planning_policy.is_some()
+            || any_check_declares_inputs(planning_checks.values())
+            || planning_checks
+                .values()
+                .any(|check| crate::execution::selection::can_prove_rust_compile(&check.command))
+        {
+            tree_entries(&planning_jj, &planning_repository, &planning_commit).ok()
+        } else {
+            None
+        };
+        let blobs = TreeBlobs {
+            jj: &planning_jj,
+            repository: &planning_repository,
+        };
+        let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
+        if planning_policy.is_some() {
+            if let Some(name) = planning_checks.keys().next() {
+                crate::execution::inputs::workspace_runner_support(&snapshot)
+                    .map_err(|error| format!("Workspace review check {name:?}: {error}"))?;
             }
-            let inputs =
-                ResolvedInputs::resolve(&planning_checks, &planning_extra_inputs, &snapshot);
-            // Every check is planned once. The wave runs the turn-end share,
-            // and records which checks of every cadence apply: `/checks` reads
-            // a lane missing from that record as excluded by its impact, so a
-            // write lane the review cadence never runs must still be listed.
-            let expected_toolchain = crate::execution::check_identity::expected_planning_toolchain(
-                &planning_checks,
-                &planning_repo,
-            );
-            let mut every = plan_checks(
-                &planning_checks,
-                &inputs,
-                &planning_changed,
-                &expected_toolchain,
-            );
-            if planning_policy.is_some() {
-                crate::execution::selection::consider_workspace_inputs(&mut every);
+        }
+        let inputs = ResolvedInputs::resolve(&planning_checks, &planning_extra_inputs, &snapshot);
+        // Every check is planned once. The wave runs the turn-end share,
+        // and records which checks of every cadence apply: `/checks` reads
+        // a lane missing from that record as excluded by its impact, so a
+        // write lane the review cadence never runs must still be listed.
+        let expected_toolchain = crate::execution::check_identity::expected_planning_toolchain(
+            &planning_checks,
+            &planning_repo,
+        );
+        let mut every = plan_checks(
+            &planning_checks,
+            &inputs,
+            &planning_changed,
+            &expected_toolchain,
+        );
+        if planning_policy.is_some() {
+            crate::execution::selection::consider_workspace_inputs(&mut every);
+        }
+        let applicable_names = every
+            .iter()
+            .filter(|plan| plan.applies)
+            .map(|plan| plan.name.clone())
+            .collect::<std::collections::HashSet<_>>();
+        let mut plans = turn_end_plans(every, &planning_checks);
+        if let Some(policy) = planning_policy.as_ref() {
+            for plan in &mut plans {
+                plan.workspace_inputs_reusable =
+                    crate::execution::check_identity::workspace_inputs_reusable(policy);
             }
-            let applicable_names = every
-                .iter()
-                .filter(|plan| plan.applies)
-                .map(|plan| plan.name.clone())
-                .collect::<std::collections::HashSet<_>>();
-            let mut plans = turn_end_plans(every, &planning_checks);
-            if let Some(policy) = planning_policy.as_ref() {
-                for plan in &mut plans {
-                    plan.workspace_inputs_reusable =
-                        crate::execution::check_identity::workspace_inputs_reusable(policy);
-                }
-            }
-            if plans.is_empty() {
-                return Ok((
-                    plans,
-                    applicable_names,
-                    std::collections::HashMap::new(),
-                    String::new(),
-                    String::new(),
-                    None,
-                ));
-            }
-            // 6. The immutable tree identity, and every configured check's input
-            // hash at it: the key this wave reuses and records under, and the key
-            // the `/checks` projection reads lanes by while the wave runs.
-            let tree_hash = logical_tree_hash(&planning_jj, &planning_repository, &planning_commit)
-                .map_err(|error| error.to_string())?;
-            let base_entries = crate::execution::checks::key_base_entries(
-                &planning_checks,
-                &planning_jj,
-                &planning_repository,
-                &key_base,
-                &planning_commit,
-                &planning_changed,
-            );
-            // The base finding set the lint lane ships (step 11), read once
-            // here because its key names it.
-            let base_findings = crate::execution::lint_baseline::lint_baseline_for(
-                &crate::execution::lint_baseline::LintBaselineSource {
-                    governing: &crate::execution::lint_baseline::BaselineGoverning::sealed(
-                        &planning_revision,
-                        &planning_checks,
-                        &planning_extra_inputs,
-                        planning_policy.as_ref(),
-                    ),
-                    jj: &planning_jj,
-                    object_repository: &planning_repo,
-                    repository: &planning_repository,
-                    base: &key_base,
-                    head: &planning_commit,
-                    base_label: Some(&planning_base_label),
-                },
-                planning_db,
-                &planning_project,
-                planning_checks.keys().map(String::as_str),
-            );
-            let mut input_hashes = check_input_hashes(
-                &planning_checks,
-                &inputs,
-                entries.as_deref(),
-                &tree_hash,
-                crate::execution::checks::ChangeBasis::Against {
-                    changed: &planning_changed,
-                    base_entries: base_entries.as_deref(),
-                    base_findings: base_findings.as_ref(),
-                },
-            );
-            if let Some(policy) = planning_policy.as_ref() {
-                for (name, hash) in &mut input_hashes {
-                    *hash = crate::execution::check_identity::workspace_input_hash(
-                        hash,
-                        &planning_checks[name],
-                        policy,
-                        &planning_extra_inputs,
-                    );
-                }
-            }
-            Ok::<_, String>((
+        }
+        let compile_proofs = crate::execution::checks_base_compile::review_compile_proofs(
+            &plans,
+            &planning_checks,
+            &inputs,
+            &planning_changed,
+            &snapshot,
+        );
+        if plans.is_empty() {
+            return Ok((
                 plans,
                 applicable_names,
-                input_hashes,
-                tree_hash,
-                expected_toolchain,
-                base_findings,
-            ))
-        })
-        .await
-        .map_err(|error| format!("turn-end check planning task failed: {error}"))??;
+                std::collections::HashMap::new(),
+                String::new(),
+                String::new(),
+                None,
+                compile_proofs,
+            ));
+        }
+        // 6. The immutable tree identity, and every configured check's input
+        // hash at it: the key this wave reuses and records under, and the key
+        // the `/checks` projection reads lanes by while the wave runs.
+        let tree_hash = logical_tree_hash(&planning_jj, &planning_repository, &planning_commit)
+            .map_err(|error| error.to_string())?;
+        let base_entries = crate::execution::checks::key_base_entries(
+            &planning_checks,
+            &planning_jj,
+            &planning_repository,
+            &key_base,
+            &planning_commit,
+            &planning_changed,
+        );
+        // The base finding set the lint lane ships (step 11), read once
+        // here because its key names it.
+        let base_findings = crate::execution::lint_baseline::lint_baseline_for(
+            &crate::execution::lint_baseline::LintBaselineSource {
+                governing: &crate::execution::lint_baseline::BaselineGoverning::sealed(
+                    &planning_revision,
+                    &planning_checks,
+                    &planning_extra_inputs,
+                    planning_policy.as_ref(),
+                ),
+                jj: &planning_jj,
+                object_repository: &planning_repo,
+                repository: &planning_repository,
+                base: &key_base,
+                head: &planning_commit,
+                base_label: Some(&planning_base_label),
+            },
+            planning_db,
+            &planning_project,
+            planning_checks.keys().map(String::as_str),
+        );
+        let mut input_hashes = check_input_hashes(
+            &planning_checks,
+            &inputs,
+            entries.as_deref(),
+            &tree_hash,
+            crate::execution::checks::ChangeBasis::Against {
+                changed: &planning_changed,
+                base_entries: base_entries.as_deref(),
+                base_findings: base_findings.as_ref(),
+            },
+        );
+        if let Some(policy) = planning_policy.as_ref() {
+            for (name, hash) in &mut input_hashes {
+                *hash = crate::execution::check_identity::workspace_input_hash(
+                    hash,
+                    &planning_checks[name],
+                    policy,
+                    &planning_extra_inputs,
+                );
+            }
+        }
+        Ok::<_, String>((
+            plans,
+            applicable_names,
+            input_hashes,
+            tree_hash,
+            expected_toolchain,
+            base_findings,
+            compile_proofs,
+        ))
+    })
+    .await
+    .map_err(|error| format!("turn-end check planning task failed: {error}"))??;
     if plans.is_empty() {
         log::debug!(
             "turn-end checks for job {}: no applicable review check; nothing to run",
@@ -2632,6 +2798,19 @@ async fn run_turn_end_checks_inner(
         )
         .collect();
     // Asked of the fleet out here for the same reason the scopes are.
+    let compile_gate = crate::execution::checks_base_compile::ReviewCompileGate {
+        db: owning_db.clone(),
+        project: coords.project_id.clone(),
+        project_key: coords.project_key.clone(),
+        jj: jj.clone(),
+        repository: logical_repository.clone(),
+        head: sealed_commit.clone(),
+        proofs: compile_proofs,
+    };
+    let early_holds = compile_gate.refresh().await;
+    let (held_plans, plans): (Vec<_>, Vec<_>) = plans
+        .into_iter()
+        .partition(|plan| early_holds.contains_key(&plan.name));
     let cache_unplaceable: std::collections::HashSet<String> = plans
         .iter()
         .filter(|plan| {
@@ -2648,7 +2827,7 @@ async fn run_turn_end_checks_inner(
         .map(|plan| plan.name.clone())
         .collect();
     let cache_filtered = tokio::task::spawn_blocking(move || {
-        hold_back_suppressed(
+        let (mut runnable, suppressed) = hold_back_suppressed(
             &cache_db,
             &cache_project_id,
             &cache_tree_hash,
@@ -2658,7 +2837,12 @@ async fn run_turn_end_checks_inner(
             &cache_input_hashes,
             &cache_infra_scopes,
             &cache_unplaceable,
-        )
+        );
+        runnable.extend(held_plans.into_iter().map(|plan| {
+            let input_hash = cache_input_hashes[&plan.name].clone();
+            (plan, input_hash)
+        }));
+        (runnable, suppressed)
     })
     .await
     .map_err(|error| format!("turn-end cache planning task failed: {error}"))?;
@@ -2674,7 +2858,7 @@ async fn run_turn_end_checks_inner(
     }
     let to_run = match turn_end_launch(
         cache_filtered,
-        tree_matches_base,
+        tree_matches_base && early_holds.is_empty(),
         workspace_policy.is_some(),
     ) {
         TurnEndLaunch::Launch(plans) => plans,
@@ -2740,17 +2924,19 @@ async fn run_turn_end_checks_inner(
     let covered_project = coords.project_id.clone();
     let covered_lanes = to_run.clone();
     let covered_revision = governing_revision.clone();
+    let refreshed_holds = compile_gate.refresh().await;
     let submit = tokio::task::spawn_blocking(move || {
         lanes_to_submit(&covered_lanes, |plan, input_hash| {
-            crate::execution::checks::reusable_verdict_for_plan(
-                covered_db.clone(),
-                &covered_project,
-                &covered_revision,
-                plan,
-                input_hash,
-                TURN_END_EFFECTIVE_ENV,
-            )
-            .is_some()
+            !refreshed_holds.contains_key(&plan.name)
+                && crate::execution::checks::reusable_verdict_for_plan(
+                    covered_db.clone(),
+                    &covered_project,
+                    &covered_revision,
+                    plan,
+                    input_hash,
+                    TURN_END_EFFECTIVE_ENV,
+                )
+                .is_some()
         })
     })
     .await
@@ -3008,7 +3194,20 @@ async fn run_turn_end_checks_inner(
             submitted = futures_util::future::join_all(
                 requests
                     .into_iter()
-                    .map(|request| Box::pin(submit_planned_check(orch, request))),
+                    .map(|request| {
+                        let index = request.item.index;
+                        let gate = &compile_gate;
+                        let recorder = &recorder;
+                        async move {
+                            if let Some(held) = crate::execution::checks::submit_turn_end_check_with_compile_gate(
+                                orch, request, gate,
+                            ).await? {
+                                recorder.board.transition(index, "unverified", Some(held.output_tail.clone()));
+                                recorder.outcomes.lock().unwrap().insert(index, held);
+                            }
+                            Ok::<(), String>(())
+                        }
+                    }),
             ) => {
                 let refused: Vec<String> =
                     submitted.into_iter().filter_map(Result::err).collect();
@@ -3117,7 +3316,15 @@ async fn run_turn_end_checks_inner(
         any_genuine_failed,
         delivery,
         wake: effective_wake,
-    } = deliver_turn_check_outcomes(&owning, job_id, &checks_uri, &tree_hash, &outcomes).await?;
+    } = deliver_turn_check_outcomes(
+        &owning,
+        job_id,
+        &checks_uri,
+        &tree_hash,
+        &sealed_commit,
+        &outcomes,
+    )
+    .await?;
 
     log::info!(
         "turn-end checks for job {}: completed{} \u{2014} [{}] \u{2192} {}",
@@ -5426,6 +5633,83 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn compile_hold_settlement_reservation_survives_a_busy_review_slot() {
+        use crate::execution::checks_base_compile::store;
+        let orch = launchability_orchestrator("active", "complete").await;
+        let db = &orch.db.local;
+        let job = "j-1";
+        let prior = request_turn_end_attempt(&orch, job).unwrap();
+        let busy = orch.try_begin_turn_end_checks(job, &prior).ok().unwrap();
+        transition_turn_end_attempt(&orch, job, &prior, "claimed", None).unwrap();
+
+        let hold = store::HoldKey {
+            job_id: job.into(),
+            sealed_commit: "old-head".into(),
+            attempt_id: prior.clone(),
+            check_name: "rust-tests".into(),
+        };
+        let evidence = store::HoldEvidence {
+            project_id: "p".into(),
+            input_hash: "input".into(),
+            origin: store::HoldOrigin::Admission,
+            merge_base: "old-base".into(),
+            observed_commit: "old-base".into(),
+            fingerprint_json: "{}".into(),
+            observation_id: "observation".into(),
+            observation_uri: "cairn://p/proj/check-observations/335020".into(),
+            incident_uri: None,
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        assert!(store::settle(db, hold.clone(), evidence.clone(), now)
+            .await
+            .unwrap());
+        let keys = [hold.clone()];
+        store::request_rearm(db, &keys, "new-head", "new-base", "base repaired", now)
+            .await
+            .unwrap();
+        let successor = request_recovery_attempt(&orch, job).unwrap().unwrap();
+        assert!(orch.try_begin_turn_end_checks(job, &successor).is_err());
+        transition_turn_end_attempt(&orch, job, &successor, "superseded", None).unwrap();
+        assert_eq!(
+            request_recovery_attempt(&orch, job).unwrap().as_deref(),
+            Some(successor.as_str())
+        );
+
+        assert!(db
+            .query_opt_text(
+                "SELECT state FROM turn_end_check_attempts WHERE id=?1",
+                (successor,),
+            )
+            .await
+            .unwrap()
+            .is_none());
+        // The already-running ordinary wave reaches the reserved head and
+        // holds one lane again. Settling it replaces the older obligation
+        // without erasing the hold on the tree it actually evaluated.
+        db.execute(
+            "UPDATE turn_end_check_attempts SET sealed_commit='new-head' WHERE id=?1",
+            (prior.as_str(),),
+        )
+        .await
+        .unwrap();
+        let current = store::HoldKey {
+            sealed_commit: "new-head".into(),
+            check_name: "rust-lint".into(),
+            ..hold
+        };
+        assert!(store::settle(db, current.clone(), evidence, now)
+            .await
+            .unwrap());
+        transition_turn_end_attempt(&orch, job, &prior, "completed", None).unwrap();
+        assert!(store::pending_rearms(db, None).await.unwrap().is_empty());
+        assert_eq!(
+            store::held_for_head(db, job, "new-head").await.unwrap()[0].key,
+            current
+        );
+        drop(busy);
+    }
+
     async fn launchability_orchestrator(issue_status: &str, job_status: &str) -> Orchestrator {
         let db = crate::storage::migrated_test_db("turn-end-launchability.db").await;
         db.execute_script(format!(
@@ -6111,7 +6395,7 @@ mod tests {
         let mut decisions = Vec::new();
         let mut consumed_wakes = Vec::new();
         for (label, outcomes) in &steps {
-            let delivered = deliver_turn_check_outcomes(&db, "job", uri, tree, outcomes)
+            let delivered = deliver_turn_check_outcomes(&db, "job", uri, tree, "head", outcomes)
                 .await
                 .unwrap();
             decisions.push(format!(
@@ -7475,7 +7759,7 @@ pinBumps:
         let mut trace = Vec::new();
         for (index, (label, outcomes, expected)) in steps.iter().enumerate() {
             let tree = format!("tree-{index}");
-            let delivered = deliver_turn_check_outcomes(&db, "job", uri, &tree, outcomes)
+            let delivered = deliver_turn_check_outcomes(&db, "job", uri, &tree, "head", outcomes)
                 .await
                 .unwrap();
             trace.push(format!(
@@ -7524,17 +7808,156 @@ pinBumps:
         .unwrap();
         let uri = "cairn://p/proj/6874/1/builder/checks";
         let red = || vec![red_tests(7, &[("a", "left: 1")])];
-        let first = deliver_turn_check_outcomes(&db, "job", uri, "tree-1", &red())
+        let first = deliver_turn_check_outcomes(&db, "job", uri, "tree-1", "head", &red())
             .await
             .unwrap();
         assert_eq!(first.wake, Some(attention_push::Wake::Wake));
-        let second = deliver_turn_check_outcomes(&db, "job", uri, "tree-2", &red())
+        let second = deliver_turn_check_outcomes(&db, "job", uri, "tree-2", "head", &red())
             .await
             .unwrap();
         assert_eq!(second.wake, Some(attention_push::Wake::Wake));
         let pending = attention_push::list_pending(&db, "job").await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].wake, attention_push::Wake::Wake);
+    }
+
+    /// A wave that holds a lane on main's compile break and has no red is
+    /// told to its node once, passively, under `turn-checks-held:`. The red
+    /// notice's key, its fingerprint and its unread wake are untouched, an
+    /// unchanged hold on a new tree is not told again, and a hold citing new
+    /// evidence is.
+    #[tokio::test]
+    async fn a_held_wave_is_told_once_passively_without_touching_the_red_notice() {
+        use crate::execution::checks_base_compile::store::{
+            self, HoldEvidence, HoldKey, HoldOrigin,
+        };
+        let db = crate::storage::migrated_test_db("turn-check-held.db").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','w','P','proj','/tmp/repo',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
+               VALUES('i','p',8940,'I','active','active','none',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,status,node_name,created_at,updated_at)
+               VALUES('job','p','i','running','builder',1,1);
+             INSERT INTO turn_end_check_attempts(id,job_id,state,created_at,updated_at)
+               VALUES('a1','job','completed',1,1),('a2','job','completed',1,1);",
+        )
+        .await
+        .unwrap();
+        let uri = "cairn://p/proj/8940/1/builder/checks";
+        let red_key = format!("turn-checks:{uri}");
+        let held_key = format!("turn-checks-held:{uri}");
+        async fn hold(db: &LocalDb, commit: &str, attempt: &str, observation: &str) {
+            let key = HoldKey {
+                job_id: "job".into(),
+                sealed_commit: commit.into(),
+                attempt_id: attempt.into(),
+                check_name: "rust-tests".into(),
+            };
+            let evidence = HoldEvidence {
+                project_id: "p".into(),
+                input_hash: "input-rust-tests".into(),
+                origin: HoldOrigin::Admission,
+                merge_base: "base".into(),
+                observed_commit: "base".into(),
+                fingerprint_json: r#"{"crates":["cairn-core"],"diagnostics":[]}"#.into(),
+                observation_id: observation.into(),
+                observation_uri: format!("cairn://p/proj/check-observations/{observation}"),
+                incident_uri: None,
+            };
+            assert!(store::settle(db, key, evidence, 10).await.unwrap());
+        }
+        let held_wave = || {
+            vec![
+                outcome(
+                    "rust-tests",
+                    false,
+                    Some(CheckFailureKind::BaseCompileHeld),
+                    "Held by main: cairn-core",
+                ),
+                outcome("lint", true, None, ""),
+            ]
+        };
+
+        let red = deliver_turn_check_outcomes(
+            &db,
+            "job",
+            uri,
+            "tree-red",
+            "commit-red",
+            &[red_tests(7, &[("a", "left: 1")])],
+        )
+        .await
+        .unwrap();
+        assert_eq!(red.wake, Some(attention_push::Wake::Wake));
+        let red_fingerprint = attention_push::latest_push_fingerprint(&db, "job", &red_key)
+            .await
+            .unwrap();
+
+        hold(&db, "commit-1", "a1", "obs-1").await;
+        let first =
+            deliver_turn_check_outcomes(&db, "job", uri, "tree-1", "commit-1", &held_wave())
+                .await
+                .unwrap();
+        assert_eq!(first.delivery, TurnCheckDelivery::Deliver("held"));
+        assert_eq!(first.wake, Some(attention_push::Wake::Passive));
+        assert!(!first.any_genuine_failed);
+        assert_eq!(
+            attention_push::latest_push_fingerprint(&db, "job", &red_key)
+                .await
+                .unwrap(),
+            red_fingerprint,
+            "a hold never rewrites the red notice's identity"
+        );
+        let mut pending: Vec<_> = attention_push::list_pending(&db, "job")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|push| (push.key, push.wake))
+            .collect();
+        pending.sort();
+        assert_eq!(
+            pending,
+            vec![
+                (held_key.clone(), attention_push::Wake::Passive),
+                (red_key.clone(), attention_push::Wake::Wake),
+            ],
+            "the unread red keeps its wake beside the passive hold"
+        );
+
+        // The same hold, sealed on a new tree after the node read it.
+        for push in attention_push::list_pending(&db, "job").await.unwrap() {
+            attention_push::stamp_delivered(&db, std::slice::from_ref(&push.id), "turn-1")
+                .await
+                .unwrap();
+        }
+        let again =
+            deliver_turn_check_outcomes(&db, "job", uri, "tree-2", "commit-1", &held_wave())
+                .await
+                .unwrap();
+        assert_eq!(
+            (again.delivery, again.wake),
+            (TurnCheckDelivery::Suppress, None)
+        );
+        assert!(attention_push::list_pending(&db, "job")
+            .await
+            .unwrap()
+            .is_empty());
+
+        // A hold citing another observation of main is news, still passive.
+        hold(&db, "commit-2", "a2", "obs-2").await;
+        let moved =
+            deliver_turn_check_outcomes(&db, "job", uri, "tree-3", "commit-2", &held_wave())
+                .await
+                .unwrap();
+        assert_eq!(
+            (moved.delivery, moved.wake),
+            (
+                TurnCheckDelivery::Deliver("held"),
+                Some(attention_push::Wake::Passive)
+            )
+        );
     }
 
     /// The wake predicate. Only a red the agent's own change owns counts; an
@@ -7685,7 +8108,15 @@ pinBumps:
     /// waiting on its own cause (never placed, held by the breaker) is not.
     #[test]
     fn a_waves_cancelled_lanes_are_named_and_a_runner_stop_claims_its_rowless_no_verdicts() {
-        let names = ["passed", "red", "cancelled", "lost", "unplaceable", "held"];
+        let names = [
+            "passed",
+            "red",
+            "cancelled",
+            "lost",
+            "unplaceable",
+            "held",
+            "base-held",
+        ];
         let plans: Vec<_> = names.iter().map(|name| uncached_plan(name)).collect();
         let mut cancelled = outcome("cancelled", false, Some(CheckFailureKind::Cancelled), "");
         cancelled.not_recorded = Some("cancelled: Cairn's runner is stopping".into());
@@ -7705,6 +8136,7 @@ pinBumps:
                 "",
             ),
             held,
+            CheckOutcome::base_compile_held("base-held".into(), "Held by main".into()),
         ];
 
         let running = cancelled_lanes(&plans, &outcomes, false);

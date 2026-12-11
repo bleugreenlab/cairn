@@ -349,6 +349,35 @@ pub(super) async fn open_identity_issue_uri(
     .await
 }
 
+/// Link evidence to its open repair, if filing has caught up. An observation
+/// is evidence without an issue, and closing the issue does not erase it.
+pub(super) async fn open_repair_for_observation(
+    db: &LocalDb,
+    project: &str,
+    observation_id: &str,
+    observation_uri: &str,
+) -> DbResult<Option<String>> {
+    db.query_opt_text(
+        concat!(
+            "SELECT e.issue_uri FROM main_incident_evidence e
+             JOIN issues i ON i.id=e.issue_id AND i.project_id=e.project_id
+             WHERE e.project_id=?1 AND e.observation_id IN (?2,?3)
+               AND e.issue_uri IS NOT NULL
+               AND i.status NOT IN (",
+            cairn_db::resolved_issue_statuses_sql!(),
+            ")
+               AND i.closed_at IS NULL AND i.merged_at IS NULL AND i.done_at IS NULL
+             ORDER BY e.filed_at DESC LIMIT 1"
+        ),
+        (
+            project.to_string(),
+            observation_id.to_string(),
+            observation_uri.to_string(),
+        ),
+    )
+    .await
+}
+
 fn signature_change_note(prior: &OpenIdentityIncident, draft: &IncidentDraft) -> String {
     fn excerpt(signature: &str) -> String {
         const LIMIT: usize = 2000;

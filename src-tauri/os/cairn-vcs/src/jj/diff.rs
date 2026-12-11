@@ -21,6 +21,52 @@ pub struct GraphFileChange {
     pub deletions: i32,
 }
 
+/// Names changed between two immutable commits, without following renames.
+/// A rename is reported as a deletion and addition so either side can
+/// invalidate a proof. Invalid UTF-8 is an error, not a lossy path substitution.
+pub fn immutable_changed_paths(
+    jj: &JjEnv,
+    repository: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Vec<String>, String> {
+    let full_id =
+        |id: &str| matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !full_id(from) || !full_id(to) {
+        return Err("changed-path comparison requires two immutable commit IDs".into());
+    }
+    let git_dir = git_backend_root(jj, repository)?;
+    let output = jj.command_output(
+        cairn_platform::env::git().args([
+            "--no-replace-objects",
+            "--git-dir",
+            git_dir.as_str(),
+            "diff-tree",
+            "-r",
+            "--no-commit-id",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            from,
+            to,
+            "--",
+        ]),
+        JJ_DEFAULT_TIMEOUT,
+        "git diff-tree (immutable changed paths)",
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "git diff-tree failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    if !output.stdout.is_empty() && output.stdout.last() != Some(&0) {
+        return Err("git diff-tree returned a partial path record".into());
+    }
+    let paths = std::str::from_utf8(&output.stdout).map_err(|e| e.to_string())?;
+    Ok(paths.split_terminator('\0').map(str::to_string).collect())
+}
+
 /// The files `head` changed since it last shared history with `base`, between
 /// two immutable logical coordinates, without consulting the workspace `@`
 /// commit.

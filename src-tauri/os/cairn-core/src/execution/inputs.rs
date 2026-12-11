@@ -374,6 +374,17 @@ pub(crate) struct ResolvedInputs {
 static EVERYTHING: OnceLock<InputSelector> = OnceLock::new();
 
 impl ResolvedInputs {
+    pub(super) fn rust_for_tree(tree: &TreeSnapshot<'_>) -> Self {
+        Self {
+            selectors: HashMap::new(),
+            extra_inputs: HashMap::new(),
+            rust_graph: project_graph(tree)
+                .as_ref()
+                .and_then(|graph| graph.domain(Domain::Rust))
+                .cloned(),
+        }
+    }
+
     /// Resolve every check's selector against `tree`. The project graph is
     /// derived at most once for the whole pass, and only when some check needs it.
     pub(crate) fn resolve(
@@ -383,6 +394,7 @@ impl ResolvedInputs {
     ) -> Self {
         let graph = if checks.values().any(|check| {
             check.scope.is_some()
+                || crate::execution::selection::can_prove_rust_compile(&check.command)
                 || check.narrow_memory_class.is_some()
                 || check
                     .command
@@ -482,6 +494,124 @@ impl ResolvedInputs {
     /// runs the whole suite.
     pub(crate) fn affected_rust_members(&self, changed: &[String]) -> Option<Vec<String>> {
         self.rust_graph.as_ref()?.affected_members(changed)
+    }
+
+    pub(super) fn rust_members(&self) -> Option<BTreeSet<String>> {
+        let graph = self.rust_graph.as_ref()?;
+        graph
+            .unmodeled
+            .is_none()
+            .then(|| graph.nodes.keys().cloned().collect())
+    }
+
+    pub(super) fn known_related_rust_runner(&self, tree: &TreeSnapshot<'_>) -> bool {
+        self.rust_graph
+            .as_ref()
+            .is_some_and(|graph| graph.related_rust_runner)
+            && tree.entries.is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|(path, _)| path == "scripts/test-rust-nextest.ts")
+            })
+    }
+
+    pub(super) fn direct_rust_source_owners(
+        &self,
+        paths: &[String],
+        tree: &TreeSnapshot<'_>,
+    ) -> Option<BTreeSet<String>> {
+        let graph = self.rust_graph.as_ref()?;
+        let entries = tree.entries?;
+        paths
+            .iter()
+            .map(|path| {
+                let name = graph.owner(path)?;
+                let root = graph.nodes.get(name)?.roots.first()?;
+                let rel = path.strip_prefix(root.as_str())?;
+                (root != "src-tauri/"
+                    && rel.starts_with("src/")
+                    && rel.ends_with(".rs")
+                    && entries.iter().any(|(entry, _)| entry == path))
+                .then(|| name.to_string())
+            })
+            .collect()
+    }
+
+    /// A lower bound on crates compiled by an invocation that is already
+    /// proven to build the given roots' libraries. Reverse edges never enter
+    /// this proof. Dev edges apply only to roots whose tests are built.
+    pub(crate) fn guaranteed_rust_compile(
+        &self,
+        roots: &BTreeSet<String>,
+        test_roots: bool,
+        tree: &TreeSnapshot<'_>,
+    ) -> Option<BTreeSet<String>> {
+        let graph = self.rust_graph.as_ref()?;
+        if graph.unmodeled.is_some() || roots.is_empty() {
+            return None;
+        }
+        let entries = tree.entries?;
+        let exists = |path: &str| entries.iter().any(|(entry, _)| entry == path);
+        let mut stack = roots.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut compiled = BTreeSet::new();
+        while let Some(name) = stack.pop() {
+            let edges = &graph.nodes.get(name)?.rust_compile;
+            if (test_roots && roots.contains(name) && !edges.library_test)
+                || !edges.library.as_deref().is_some_and(exists)
+            {
+                if roots.contains(name) {
+                    return None;
+                }
+                continue;
+            }
+            if !compiled.insert(name.to_string()) {
+                continue;
+            }
+            stack.extend(edges.normal.iter().map(String::as_str));
+            if test_roots && roots.contains(name) {
+                stack.extend(edges.dev.iter().map(String::as_str));
+            }
+            if edges.build_script.as_deref().is_some_and(exists) {
+                stack.extend(edges.build.iter().map(String::as_str));
+            }
+        }
+        Some(compiled)
+    }
+
+    pub(super) fn rust_crate_root(&self, name: &str) -> Option<&str> {
+        let graph = self.rust_graph.as_ref()?;
+        if graph.unmodeled.is_some() {
+            return None;
+        }
+        graph.nodes.get(name)?.roots.first().map(String::as_str)
+    }
+
+    /// Resolve the trees the diagnostic names and the ones its source spans
+    /// implicate. A note can implicate a second crate without naming it in
+    /// Cargo's failure footer.
+    pub(super) fn diagnostic_crate_roots<'a>(
+        &self,
+        named: impl IntoIterator<Item = &'a str>,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Option<BTreeSet<String>> {
+        let graph = self.rust_graph.as_ref()?;
+        if graph.unmodeled.is_some() {
+            return None;
+        }
+        let roots = |krate: &str| {
+            graph
+                .nodes
+                .get(krate)
+                .map(|node| node.roots.iter().cloned())
+        };
+        let mut implicated = BTreeSet::new();
+        for name in named {
+            implicated.extend(roots(name)?);
+        }
+        for path in paths {
+            implicated.extend(roots(graph.owner(path)?)?);
+        }
+        (!implicated.is_empty()).then_some(implicated)
     }
 
     pub(crate) fn for_check(&self, name: &str) -> &InputSelector {
@@ -790,11 +920,25 @@ struct DomainNode {
     /// The subset of `deps` a dependent's build compiles too: a Rust node's
     /// normal and build dependencies, without the ones only its own tests use.
     built_deps: BTreeSet<String>,
+    rust_compile: RustCompileEdges,
+}
+
+/// Unlike the impact graph, these edges prove which local package Cargo
+/// actually resolves. Optional and target-conditional edges are not included.
+#[derive(Debug, Default)]
+struct RustCompileEdges {
+    normal: BTreeSet<String>,
+    dev: BTreeSet<String>,
+    build: BTreeSet<String>,
+    build_script: Option<String>,
+    library: Option<String>,
+    library_test: bool,
 }
 
 #[derive(Debug, Default)]
 struct DomainGraph {
     nodes: BTreeMap<String, DomainNode>,
+    related_rust_runner: bool,
     /// Exact paths whose change invalidates every node in the domain.
     globals: BTreeSet<String>,
     /// Rust only. Directories (each ending in `/`) of crates the workspace
@@ -1123,6 +1267,13 @@ const RUST_WORKSPACE_ROOT: &str = "src-tauri";
 fn derive_rust_graph(sources: &BTreeMap<&str, &str>) -> Option<DomainGraph> {
     let mut graph = DomainGraph {
         globals: RUST_GLOBALS.iter().map(|path| path.to_string()).collect(),
+        related_rust_runner: sources
+            .get("package.json")
+            .and_then(|source| serde_json::from_str::<serde_json::Value>(source).ok())
+            .is_some_and(|package| {
+                package["scripts"]["test:rust"].as_str()
+                    == Some("bun run scripts/test-rust-nextest.ts related")
+            }),
         ..Default::default()
     };
     let workspace_text = sources.get(RUST_WORKSPACE_MANIFEST)?;
@@ -1195,6 +1346,10 @@ fn derive_rust_graph(sources: &BTreeMap<&str, &str>) -> Option<DomainGraph> {
         .collect();
     graph.unmodeled = locality.unmodeled;
 
+    let member_by_dir = parsed
+        .iter()
+        .map(|(name, dir, _)| (dir.as_str(), name.as_str()))
+        .collect();
     // Pass two: internal edges, now that every member name is known.
     for (name, dir, doc) in &parsed {
         let internal = |tables: &[&str]| -> BTreeSet<String> {
@@ -1212,10 +1367,84 @@ fn derive_rust_graph(sources: &BTreeMap<&str, &str>) -> Option<DomainGraph> {
                 roots_unknown: false,
                 deps: internal(CARGO_DEPENDENCY_TABLES),
                 built_deps: internal(CARGO_BUILT_DEPENDENCY_TABLES),
+                rust_compile: rust_compile_edges(doc, dir, inherited, &member_by_dir),
             },
         );
     }
     Some(graph)
+}
+
+fn rust_compile_edges(
+    doc: &toml::Value,
+    dir: &str,
+    inherited: Option<&toml::Table>,
+    member_by_dir: &BTreeMap<&str, &str>,
+) -> RustCompileEdges {
+    let dependencies = |table: &str| -> BTreeSet<String> {
+        doc.get(table)
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| {
+                let local = value.as_table()?;
+                let (detail, parent) =
+                    if local.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                        (inherited?.get(key)?.as_table()?, RUST_WORKSPACE_ROOT)
+                    } else {
+                        (local, dir)
+                    };
+                if [local, detail].iter().any(|table| {
+                    table
+                        .get("optional")
+                        .is_some_and(|v| v.as_bool() != Some(false))
+                        || table.contains_key("artifact")
+                }) {
+                    return None;
+                }
+                let resolved = join_manifest_path(parent, detail.get("path")?.as_str()?)?;
+                let package = detail
+                    .get("package")
+                    .map_or(Some(key.as_str()), toml::Value::as_str)?;
+                (member_by_dir.get(resolved.as_str()).copied() == Some(package))
+                    .then(|| package.to_string())
+            })
+            .collect()
+    };
+
+    let build_script = match doc.get("package").and_then(|p| p.get("build")) {
+        None | Some(toml::Value::Boolean(true)) => join_manifest_path(dir, "build.rs"),
+        Some(toml::Value::String(path)) => join_manifest_path(dir, path),
+        _ => None,
+    };
+    let library = match doc.get("lib") {
+        Some(lib) if lib.get("required-features").is_some() => None,
+        Some(lib) => match lib.get("path") {
+            Some(toml::Value::String(path)) => join_manifest_path(dir, path),
+            None => join_manifest_path(dir, "src/lib.rs"),
+            _ => None,
+        },
+        None if doc
+            .get("package")
+            .and_then(|p| p.get("autolib"))
+            .and_then(toml::Value::as_bool)
+            == Some(false) =>
+        {
+            None
+        }
+        None => join_manifest_path(dir, "src/lib.rs"),
+    };
+    RustCompileEdges {
+        normal: dependencies("dependencies"),
+        dev: dependencies("dev-dependencies"),
+        build: dependencies("build-dependencies"),
+        build_script,
+        library,
+        library_test: doc
+            .get("lib")
+            .and_then(|lib| lib.get("test"))
+            .and_then(toml::Value::as_bool)
+            != Some(false),
+    }
 }
 
 /// Every workspace-internal edge in a Cargo manifest is a name in a dependency

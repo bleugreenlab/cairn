@@ -482,6 +482,130 @@ fn plan_one(
     }
 }
 
+const RELATED_RUST_COMMAND: &str = "bun run test:rust {changedFiles}";
+
+pub(crate) fn can_prove_rust_compile(command: &str) -> bool {
+    command == RELATED_RUST_COMMAND
+        || command.starts_with("cargo ")
+        || command.starts_with("cd src-tauri && cargo ")
+}
+
+pub(crate) fn guaranteed_rust_compile(
+    plan: &CheckPlan,
+    check: &CheckCommand,
+    inputs: &ResolvedInputs,
+    changed: &[GraphFileChange],
+    tree: &crate::execution::inputs::TreeSnapshot<'_>,
+) -> Option<BTreeSet<String>> {
+    if !plan.applies || plan.config_error.is_some() {
+        return None;
+    }
+    let paths = matched_change_paths(inputs.for_check(&plan.name), changed);
+    if check.command == RELATED_RUST_COMMAND {
+        if !inputs.known_related_rust_runner(tree) {
+            return None;
+        }
+        let expected = substitute(
+            RELATED_RUST_COMMAND,
+            CHANGED_FILES_PLACEHOLDER,
+            &join_args_encoded(paths.iter().map(String::as_str), encode_path_token),
+        );
+        if plan.scope != CheckScope::Partial || plan.command != expected {
+            return None;
+        }
+        let roots = inputs.direct_rust_source_owners(&paths, tree)?;
+        return inputs.guaranteed_rust_compile(&roots, true, tree);
+    }
+    let (mut roots, tests) = declarative_cargo_roots(&plan.command, &inputs.rust_members()?)?;
+    if contains_selector_placeholder(&check.command) {
+        if plan.scope != CheckScope::Partial || !check.command.contains(TARGETS_PLACEHOLDER) {
+            return None;
+        }
+        let direct = inputs.direct_rust_source_owners(&paths, tree)?;
+        roots.retain(|root| direct.contains(root));
+    }
+    inputs.guaranteed_rust_compile(&roots, tests, tree)
+}
+
+pub(super) fn declarative_cargo_roots(
+    command: &str,
+    members: &BTreeSet<String>,
+) -> Option<(BTreeSet<String>, bool)> {
+    let from_workspace = command.starts_with("cd src-tauri && ");
+    let mut args = command
+        .strip_prefix("cd src-tauri && ")
+        .unwrap_or(command)
+        .split_ascii_whitespace();
+    if args.next()? != "cargo" {
+        return None;
+    }
+    let mut tests = match args.next()? {
+        "check" | "build" | "clippy" => false,
+        "test" => true,
+        _ => return None,
+    };
+    let mut manifest = false;
+    let mut workspace = false;
+    let mut selected = BTreeSet::new();
+    let mut excluded = BTreeSet::new();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--manifest-path" if !manifest => {
+                if args.next()?
+                    != if from_workspace {
+                        "Cargo.toml"
+                    } else {
+                        "src-tauri/Cargo.toml"
+                    }
+                {
+                    return None;
+                }
+                manifest = true;
+            }
+            "--workspace" => workspace = true,
+            "-p" | "--package" | "--exclude" => {
+                let name = args.next()?;
+                if !members.contains(name) {
+                    return None;
+                }
+                if arg == "--exclude" {
+                    excluded.insert(name.to_string());
+                } else {
+                    selected.insert(name.to_string());
+                }
+            }
+            "--all-targets" | "--tests" => tests = true,
+            "--lib"
+            | "--locked"
+            | "--offline"
+            | "--frozen"
+            | "--release"
+            | "--all-features"
+            | "--no-default-features" => {}
+            "--features" | "--target" => {
+                let value = args.next()?;
+                if value.starts_with('-')
+                    || !value.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b',' | b'/')
+                    })
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if !(from_workspace || manifest) {
+        return None;
+    }
+    if workspace && selected.is_empty() {
+        selected = members.difference(&excluded).cloned().collect();
+    } else if workspace || !excluded.is_empty() {
+        return None;
+    }
+    (!selected.is_empty()).then_some((selected, tests))
+}
+
 /// The changed paths a check's selection is planned from: every candidate path
 /// its inputs match, or every one for a check whose inputs do not narrow.
 pub(crate) fn matched_change_paths(
@@ -1209,6 +1333,42 @@ mod tests {
     }
 
     const LISTED_MEMBERS: &str = r#"[".", "os/common", "os/core", "os/cmd"]"#;
+
+    #[test]
+    fn related_compile_proof_uses_only_direct_owners_and_certain_forward_edges() {
+        let tree = tree_workspace(LISTED_MEMBERS)
+            .file(
+                "package.json",
+                r#"{"scripts":{"test:rust":"bun run scripts/test-rust-nextest.ts related"}}"#,
+            )
+            .source("scripts/test-rust-nextest.ts", "runner")
+            .source("src-tauri/os/common/src/lib.rs", "common")
+            .source("src-tauri/os/core/src/lib.rs", "core")
+            .source("src-tauri/os/cmd/src/lib.rs", "cmd");
+        let checks = HashMap::from([(
+            "rust-tests".to_string(),
+            check("bun run test:rust {changedFiles}", Some(&["src-tauri/**"])),
+        )]);
+        let entries = tree.entries();
+        let snapshot = crate::execution::inputs::TreeSnapshot::new(Some(&entries), &tree);
+        let inputs = ResolvedInputs::resolve(&checks, &HashMap::new(), &snapshot);
+        let proof = |path| {
+            let changed = [change(path, "modified")];
+            let plan = plan_checks(&checks, &inputs, &changed, "").pop().unwrap();
+            guaranteed_rust_compile(&plan, &checks["rust-tests"], &inputs, &changed, &snapshot)
+                .unwrap()
+        };
+        let common = "src-tauri/os/common/src/lib.rs";
+        assert_eq!(proof(common), BTreeSet::from(["cairn-common".to_string()]));
+        assert_eq!(
+            proof("src-tauri/os/core/src/lib.rs"),
+            BTreeSet::from(["cairn-common".to_string(), "cairn-core".to_string()])
+        );
+        assert_eq!(
+            proof("src-tauri/os/cmd/src/lib.rs"),
+            BTreeSet::from(["cairn-cmd".to_string(), "cairn-common".to_string()])
+        );
+    }
 
     #[test]
     fn targets_select_the_reverse_closure_of_the_tree_graph() {

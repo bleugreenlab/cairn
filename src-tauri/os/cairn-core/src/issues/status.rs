@@ -791,6 +791,23 @@ pub(crate) fn resolve_terminal_locked<'a>(
             crate::execution::checks::handoff::cancel_for_issue(orch, owning_db, issue_id)
         })
         .await;
+        if let Ok(Some(project)) = owning_db
+            .query_opt_text(
+                "SELECT project_id FROM main_incidents WHERE issue_id=?1 LIMIT 1",
+                (issue_id.to_string(),),
+            )
+            .await
+        {
+            let orch = orch.clone();
+            cairn_common::task::spawn(async move {
+                crate::execution::checks_base_compile::recheck_compile_holds(
+                    &orch,
+                    Some(&project),
+                    None,
+                )
+                .await;
+            });
+        }
         // Retirement settles every node's lanes for good. A node whose wave
         // was just cancelled announces it when that wave releases; the rest
         // have no wave to announce anything, so the edge is routed for them.

@@ -1126,6 +1126,20 @@ pub(crate) async fn prepare_branch(
         let carried_owner = prepared
             .relationship()
             .map(|relationship| relationship.owner_job_id.clone());
+        if prepared.advanced {
+            if let Some(owner) = carried_owner.clone() {
+                let project = prepared.project_id.clone();
+                let orch = orch.clone();
+                cairn_common::task::spawn(async move {
+                    crate::execution::checks_base_compile::recheck_compile_holds(
+                        &orch,
+                        Some(&project),
+                        Some(&owner),
+                    )
+                    .await;
+                });
+            }
+        }
         if let (true, false, Some(owner)) = (prepared.advanced, caller_reserved, carried_owner) {
             if let Err(error) = super::publish_carried_branch(
                 orch,

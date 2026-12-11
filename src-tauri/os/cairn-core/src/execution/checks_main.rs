@@ -3223,6 +3223,20 @@ async fn try_report_lane(
             "main incident source capture failed: {error}; outcome: {verdict:?}"
         ));
     }
+    if verdict.row().is_some()
+        && crate::execution::checks::MAIN_COMPILE_LANES.contains(&lane.check.as_str())
+    {
+        let orch = orch.clone();
+        let project = project_id.to_string();
+        cairn_common::task::spawn(async move {
+            crate::execution::checks_base_compile::recheck_compile_holds(
+                &orch,
+                Some(&project),
+                None,
+            )
+            .await;
+        });
+    }
     let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
     // Without the chain (a pass that failed before resolving the tip, or an
     // unreadable log), only the cadence's own rows can be placed on main.
@@ -5208,7 +5222,7 @@ impl MainChain {
     }
 
     /// Every commit on the chain, in no particular order.
-    fn commits(&self) -> impl Iterator<Item = &str> {
+    pub(super) fn commits(&self) -> impl Iterator<Item = &str> {
         self.depth.keys().map(String::as_str)
     }
 }

@@ -323,6 +323,8 @@ impl ChecksSnapshot {
         let any = |state: NodeCheckState| self.statuses.iter().any(|s| s.state == state);
         if any(NodeCheckState::Failed) {
             "failed"
+        } else if self.all_review_lanes_compile_held() {
+            "held"
         } else if verdictless {
             "incomplete"
         } else if any(NodeCheckState::Unverified) {
@@ -336,6 +338,18 @@ impl ChecksSnapshot {
         } else {
             "passed"
         }
+    }
+
+    pub(crate) fn all_review_lanes_compile_held(&self) -> bool {
+        let mut lanes = self.statuses.iter().filter(|status| {
+            status.when == "review"
+                && !matches!(
+                    status.state,
+                    NodeCheckState::NotApplicable | NodeCheckState::Unsupported
+                )
+        });
+        lanes.next().is_some_and(NodeCheckStatus::is_compile_held)
+            && lanes.all(NodeCheckStatus::is_compile_held)
     }
 
     /// A one-line tally of the watched lanes, for the resume's headline. A node
@@ -354,11 +368,20 @@ impl ChecksSnapshot {
                 .filter(|status| status.state == state)
                 .count()
         };
+        let held = self
+            .statuses
+            .iter()
+            .filter(|status| status.is_compile_held())
+            .count();
         let mut parts = Vec::new();
         for (count, label) in [
             (count(NodeCheckState::Passed), "passed"),
             (count(NodeCheckState::Failed), "failed"),
-            (count(NodeCheckState::Unverified), "unverified"),
+            (
+                count(NodeCheckState::Unverified).saturating_sub(held),
+                "unverified",
+            ),
+            (held, "held"),
             (count(NodeCheckState::NotApplicable), "not applicable"),
             (count(NodeCheckState::Unsupported), "need a newer Cairn"),
             (count(NodeCheckState::Running), "running"),
@@ -438,7 +461,9 @@ impl ChecksSnapshot {
     /// One lane on its own line: name, state, annotation, and the citation of
     /// the observation its verdict came from.
     fn lane_line(&self, status: &NodeCheckStatus, annotation: Option<String>) -> String {
-        let state = if self.settlement.is_settled() {
+        let state = if status.is_compile_held() {
+            "held"
+        } else if self.settlement.is_settled() {
             status.state.settled_label()
         } else {
             match status.state {

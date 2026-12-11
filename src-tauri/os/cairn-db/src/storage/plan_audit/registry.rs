@@ -295,6 +295,11 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
         IMMUTABLE,
     ),
     trigger(
+        "check_compile_holds_evidence_immutable",
+        "check_compile_holds",
+        IMMUTABLE,
+    ),
+    trigger(
         "check_result_commit_aliases_immutable",
         "check_result_commit_aliases",
         IMMUTABLE,

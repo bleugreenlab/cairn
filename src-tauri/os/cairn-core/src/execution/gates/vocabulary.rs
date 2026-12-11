@@ -2055,6 +2055,7 @@ pub(crate) mod test_support {
             public_handle: format!("{id:0<24}"),
             infra_reset_scopes: Vec::new(),
             nested_sandbox_lane: None,
+            compile_diagnostic_json: None,
             failure_signature: None,
             placement_facts: None,
             substrate_shape: None,

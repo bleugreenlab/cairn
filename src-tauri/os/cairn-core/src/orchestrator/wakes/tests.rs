@@ -1431,6 +1431,56 @@ fn checks_settled_message_carries_verdict_tally_lanes_and_gaps() {
     assert!(message.contains(uri));
 }
 
+#[test]
+fn compile_hold_settlement_reports_no_review_yet_only_for_an_all_held_wave() {
+    use crate::execution::checks::CheckFailureKind;
+    use crate::execution::checks_settlement::{classify, ChecksSnapshot};
+    use crate::execution::checks_status::{test_status, NodeCheckState, WaveCadence};
+    use crate::execution::checks_turn_end::format_checks_section;
+    use crate::messages::delivery::HeadTurn;
+
+    let mut held = test_status(
+        "rust-tests",
+        "advisory",
+        "review",
+        NodeCheckState::Unverified,
+    );
+    let citation = "[observation](cairn://p/cairn/check-observations/335020)";
+    let line = format!("Held by main: cairn-core at 1ee53567 ({citation}).");
+    held.failure_kind = Some(CheckFailureKind::BaseCompileHeld.as_str().into());
+    held.notice = Some(line.clone());
+    let mut statuses = vec![held];
+    for mixed in [false, true] {
+        if mixed {
+            statuses.push(test_status(
+                "frontend-tests",
+                "advisory",
+                "review",
+                NodeCheckState::Passed,
+            ));
+        }
+        let snapshot = ChecksSnapshot {
+            settlement: classify(&statuses, HeadTurn::Idle, false),
+            statuses: statuses.clone(),
+            terminal_reason: None,
+            wave_state: None,
+            retired: None,
+        };
+        let wake = format_checks_settled_message(
+            "builder",
+            "cairn://p/cairn/1/1/builder/checks",
+            &snapshot,
+        );
+        let block = format_checks_section(&statuses, WaveCadence::default()).unwrap();
+        assert!(wake.contains(&line) && block.contains(&line));
+        assert_eq!(wake.contains("nothing to review yet"), !mixed);
+        assert_ne!(snapshot.verdict(), "passed");
+        if mixed {
+            assert!(wake.contains("frontend-tests [passed]"));
+        }
+    }
+}
+
 /// A lane's verdict is cited by the observation it came from, on every surface
 /// that prints the lane: the `/checks` page and PR artifact block, and the
 /// settled wake. A lane with no observation prints none.

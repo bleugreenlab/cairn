@@ -6871,6 +6871,7 @@ fn reusable_observation_for(
         public_handle: format!("handle-{check_name}"),
         infra_reset_scopes: Vec::new(),
         nested_sandbox_lane: None,
+        compile_diagnostic_json: None,
         failure_signature: None,
         placement_facts: None,
         substrate_shape: None,

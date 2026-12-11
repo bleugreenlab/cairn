@@ -1789,10 +1789,12 @@ pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push
     // A `turn-checks:` push exists to say that a check went red, and a verdict is
     // short. Waking an agent only to send it somewhere else to find out why costs
     // a whole turn to learn one sentence, so the verdicts are rendered here from
-    // the job's own recorded rows (CAIRN-3848). Deliberately scoped to the
-    // `turn-checks:` prefix: the sibling `turn-checks-infrastructure:` push goes
-    // to the PARENT, whose own rows are not the ones it reports on.
-    if push.key.starts_with("turn-checks:") {
+    // the job's own recorded rows (CAIRN-3848). A `turn-checks-held:` push is
+    // the same node's wave with lanes held by main's compile break, and the
+    // body is what names each hold. Deliberately not the sibling
+    // `turn-checks-infrastructure:` push: that goes to the PARENT, whose own
+    // rows are not the ones it reports on.
+    if push.key.starts_with("turn-checks:") || push.key.starts_with("turn-checks-held:") {
         if let Some(body) = runtime
             .host
             .render_content(ContentRequest::Checks(&push.recipient))

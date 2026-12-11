@@ -239,6 +239,14 @@ pub(crate) fn spawn_review_wave_unless_in_flight(orch: &Orchestrator, job_id: &s
     true
 }
 
+/// Dispatch this reservation only. A delayed duplicate must not become a
+/// generic recovery request after another caller consumes the reservation.
+pub(crate) fn arm_reserved_compile_recovery(orch: &Orchestrator, job_id: &str, attempt_id: &str) {
+    if !orch.turn_end_checks_in_flight(job_id) {
+        arm_review_wave(orch, job_id, WaveTrigger::CompileRecovery(attempt_id));
+    }
+}
+
 /// Which edge asked for a wave, which decides what a refused claim means.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum WaveTrigger<'a> {
@@ -247,6 +255,8 @@ pub(super) enum WaveTrigger<'a> {
     TurnEnd(Option<&'a str>),
     /// Any other edge. Refused by single-flight, it owes nothing.
     Recovery,
+    /// A persisted compile hold owes this exact successor, not a new attempt.
+    CompileRecovery(&'a str),
 }
 
 /// Arm a released wave's successor immediately. The ordinary gates still apply.
@@ -339,6 +349,7 @@ pub(super) fn claim_review_wave(
             }
         }
         WaveTrigger::TurnEnd(None) => request_turn_end_attempt(orch, job_id),
+        WaveTrigger::CompileRecovery(id) => Ok(id.to_owned()),
         WaveTrigger::Recovery => match request_recovery_attempt(orch, job_id) {
             Ok(Some(id)) => Ok(id),
             Ok(None) => return None,
@@ -353,6 +364,11 @@ pub(super) fn claim_review_wave(
         }
     };
     let terminal = |state: &str, reason: &str| {
+        if matches!(trigger, WaveTrigger::CompileRecovery(_)) {
+            // No attempt exists until the reserved claim succeeds. A concurrent
+            // winner may already own that ID, so never settle it here.
+            return;
+        }
         if let Err(error) = crate::execution::checks_turn_end::transition_turn_end_attempt(
             orch,
             job_id,
@@ -422,7 +438,7 @@ pub(super) fn claim_review_wave(
             WaveTrigger::TurnEnd(_) => {
                 claim = orch.try_begin_turn_end_checks(job_id, &attempt_id);
             }
-            WaveTrigger::Recovery => break,
+            WaveTrigger::Recovery | WaveTrigger::CompileRecovery(_) => break,
         }
     }
     let slot = match claim {
@@ -740,6 +756,7 @@ const STARTUP_REARM_PARALLELISM: usize = 4;
 /// [`reconcile_turn_end_attempts_on_startup`]: crate::execution::checks_turn_end::reconcile_turn_end_attempts_on_startup
 /// [`RESTART_INTERRUPTED_REASON`]: crate::execution::checks_turn_end::RESTART_INTERRUPTED_REASON
 pub async fn rearm_review_checks_on_startup(orch: &Orchestrator) -> usize {
+    crate::execution::checks_base_compile::recheck_compile_holds(orch, None, None).await;
     let candidates = match rearm_candidate_jobs(&orch.db.local).await {
         Ok(jobs) => jobs,
         Err(e) => {

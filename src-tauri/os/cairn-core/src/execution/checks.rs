@@ -127,11 +127,13 @@ use failure::{
     append_tracked_modification_evidence, check_result_from_delivery, classified_output_excerpt,
     classify_check_failure, failure_cause_and_evidence, infra_repair_domain,
     infrastructure_failure_log_line, stopped_command_failure, substrate_failure_kind, tail_lines,
-    with_build_service_advisory, FailureClassification, OUTPUT_TAIL_CHARS,
+    with_build_service_advisory, FailureClassification,
 };
 pub(crate) use failure::{
-    check_result_from_cell_outcome, host_ended_compile, CheckExecutionFailure, HostEnding,
-    SubstrateFailure, SubstrateFailureShape,
+    check_result_from_cell_outcome, compile_fingerprint, host_ended_compile,
+    reported_cargo_packages, CheckExecutionFailure, CompileFingerprint, HostEnding,
+    StoredCompileEvidence, SubstrateFailure, SubstrateFailureShape, MAIN_COMPILE_LANES,
+    OUTPUT_TAIL_CHARS,
 };
 #[cfg(test)]
 use failure::{
@@ -173,8 +175,8 @@ pub(crate) use planning::{
     execute_job_verdict, head_infra_scopes, jobs_sharing_branch, plan_infra_scopes,
     record_suppressed_check, review_placement_occupancy, run_planned_checks_selected,
     run_planned_checks_with_board, submit_planned_check, submit_planned_fix,
-    submit_regeneration_lease, verify_review_tree, BranchAdvance, CheckPlacementQuestion,
-    CheckRunCommit, InfraScopeInputs, ReviewTreeGateResult,
+    submit_regeneration_lease, submit_turn_end_check_with_compile_gate, verify_review_tree,
+    BranchAdvance, CheckPlacementQuestion, CheckRunCommit, InfraScopeInputs, ReviewTreeGateResult,
 };
 #[cfg(test)]
 pub(crate) use planning::{
@@ -2361,6 +2363,24 @@ pub struct CheckOutcome {
 }
 
 impl CheckOutcome {
+    pub(crate) fn base_compile_held(name: String, line: String) -> Self {
+        Self {
+            consumer_guard: None,
+            left_running: None,
+            name,
+            passed: false,
+            exit_code: None,
+            failure_kind: Some(CheckFailureKind::BaseCompileHeld),
+            parsed: None,
+            output_tail: line,
+            cached: false,
+            duration_ms: 0,
+            suppressed_after: None,
+            recorded: None,
+            not_recorded: None,
+        }
+    }
+
     /// Whether this outcome is a verdict about the agent's own change. An
     /// infrastructure failure is a fact about Cairn; a suppression is the absence
     /// of a run. Neither is the agent's business, and this is the predicate that
@@ -2763,6 +2783,7 @@ fn fresh_observation_write(
         tests,
         infra_reset_scopes,
         // Set by the runner, which holds the classification and the scopes.
+        compile_diagnostic_json: None,
         failure_signature: None,
         placement_facts: None,
         substrate_shape: None,

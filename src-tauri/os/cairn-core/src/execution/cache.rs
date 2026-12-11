@@ -2211,6 +2211,8 @@ pub struct FreshCheckObservationWrite {
     /// ([`crate::execution::lane_breaker::failure_signature`]). `None` for a
     /// verdict.
     pub failure_signature: Option<String>,
+    /// Structured compiler evidence extracted before the display excerpt is cut.
+    pub compile_diagnostic_json: Option<String>,
     /// Where a run that ended with a failure kind could have been placed
     /// ([`InfraScopes::placement_facts`]). `None` for a verdict.
     pub placement_facts: Option<String>,
@@ -2971,6 +2973,7 @@ async fn write_fresh_check_observation(
                     "buildJobsJson": observation.build_jobs
                         .and_then(|jobs| serde_json::to_string(&jobs).ok()),
                     "failureSignature": observation.failure_signature,
+                    "compileDiagnosticJson": observation.compile_diagnostic_json,
                     "placementFacts": observation.placement_facts,
                     "substrateShape": observation.substrate_shape,
                     "planAuditState": observation.plan_audit_state,
@@ -3022,6 +3025,7 @@ async fn write_fresh_check_observation(
                            AND build_jobs IS json_extract(?31,'$.buildJobs')
                            AND build_jobs_json IS json_extract(?31,'$.buildJobsJson')
                            AND failure_signature IS json_extract(?31,'$.failureSignature')
+                           AND compile_diagnostic_json IS json_extract(?31,'$.compileDiagnosticJson')
                            AND placement_facts IS json_extract(?31,'$.placementFacts')
                            AND substrate_shape IS json_extract(?31,'$.substrateShape')
                            AND plan_audit_state IS json_extract(?31,'$.planAuditState')
@@ -3092,7 +3096,7 @@ async fn write_fresh_check_observation(
                         phase_publish_ms, phase_origin, compiled_units, phase_passes_json,
                         execution_warmth, cell_origin_kind, cell_origin_distance_files,
                         cell_origin_distance_crates, build_jobs, build_jobs_json,
-                        failure_signature, placement_facts, substrate_shape, verdict_result_json, publication_id,
+                        failure_signature, compile_diagnostic_json, placement_facts, substrate_shape, verdict_result_json, publication_id,
                         plan_audit_state, plan_audit_note, nested_sandbox_lane, number,
                         cell_class_age_ms, executor_protocol_version, config_source, config_project_id, config_store_sha
                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,
@@ -3119,6 +3123,7 @@ async fn write_fresh_check_observation(
                               json_extract(?31,'$.buildJobs'),
                               json_extract(?31,'$.buildJobsJson'),
                               json_extract(?31,'$.failureSignature'),
+                              json_extract(?31,'$.compileDiagnosticJson'),
                               json_extract(?31,'$.placementFacts'),
                               json_extract(?31,'$.substrateShape'),
                               json_extract(?31,'$.verdictResultJson'),
@@ -3301,6 +3306,14 @@ async fn write_fresh_check_observation(
                             observation.environment_fingerprint.as_str(), observation.result_schema_version,
                             observation.id.as_str()],
                     ).await?;
+                }
+                if answers && observation.cadence != "main" {
+                    if let Some(job) = observation.job_id.as_deref() {
+                        crate::execution::checks_base_compile::store::retire_answered_conn(
+                            conn, job, &observation.commit_sha, &observation.check_name,
+                            observation.ran_at, observation.publication_id.as_deref(),
+                        ).await?;
+                    }
                 }
                 let infrastructure = observation
                     .failure_kind
@@ -4367,6 +4380,7 @@ pub mod testing {
             public_handle: format!("{id:0<24}"),
             infra_reset_scopes: Vec::new(),
             nested_sandbox_lane: None,
+            compile_diagnostic_json: None,
             failure_signature: None,
             placement_facts: None,
             substrate_shape: None,

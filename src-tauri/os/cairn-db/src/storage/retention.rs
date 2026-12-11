@@ -560,6 +560,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("run_batch_adopted_outcomes", "jobs"),
     owned("todos", "jobs"),
     owned("turn_end_check_attempts", "jobs"),
+    owned("check_compile_holds", "jobs"),
     owned("wake_subscriptions", "jobs"),
     owned("thread_compaction_entries", "jobs"),
     owned("thread_compaction_marks", "jobs"),
@@ -1662,7 +1663,7 @@ impl Default for CheckRetentionWalk {
     }
 }
 
-fn observation_window_days(cadence: &str) -> i64 {
+pub fn observation_window_days(cadence: &str) -> i64 {
     match cadence {
         "main" => 365,
         "review" | "manual" => 90,

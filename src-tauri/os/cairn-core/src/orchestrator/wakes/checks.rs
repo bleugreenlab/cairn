@@ -24,6 +24,14 @@ pub(crate) fn format_checks_settled_message(
     uri: &str,
     snapshot: &ChecksSnapshot,
 ) -> String {
+    if snapshot.verdict() == "held" {
+        let mut out = format!(
+            "[Checks held] `{label}` has nothing to review yet ({}). Read {uri} for details.",
+            snapshot.tally()
+        );
+        push_settlement_body(&mut out, snapshot);
+        return out;
+    }
     let headline = match snapshot.outcome().as_str() {
         "settled" => "Checks settled".to_string(),
         outcome => format!("Checks {}", outcome.replace('_', " ")),

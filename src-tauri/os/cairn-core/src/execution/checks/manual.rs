@@ -1345,6 +1345,13 @@ pub(super) fn manual_configured_check_result(
 /// [`row_existence`]: crate::execution::checks_status::row_existence
 pub(super) fn manual_check_no_verdict(outcome: &CheckOutcome) -> Option<ManualCheckNoVerdict> {
     use crate::execution::checks_status::{row_existence, LaneExistence};
+    if outcome.failure_kind == Some(CheckFailureKind::BaseCompileHeld) {
+        return Some(ManualCheckNoVerdict {
+            kind: CheckFailureKind::BaseCompileHeld.as_str().into(),
+            after_failures: None,
+            cause: outcome.output_tail.clone(),
+        });
+    }
     if outcome.left_running.is_some() {
         return Some(ManualCheckNoVerdict {
             kind: NO_VERDICT_LEFT_RUNNING.to_string(),
@@ -1933,7 +1940,17 @@ pub(crate) async fn execute_adopted_check_item(
         .into_iter()
         .next()
         .ok_or("the adopted item produced no outcome")?;
-    if outcome.left_running.is_none() {
+    if outcome.failure_kind == Some(CheckFailureKind::BaseCompileHeld) {
+        orch.fleet
+            .withdraw_check_consumer(
+                &identity,
+                &recording.plan.name,
+                recording.producer.consumer.as_str(),
+                &recording.producer.consumer_ref,
+                &outcome.output_tail,
+            )
+            .await?;
+    } else if outcome.left_running.is_none() {
         let observation = outcome.recorded.as_ref().ok_or_else(|| {
             outcome
                 .not_recorded

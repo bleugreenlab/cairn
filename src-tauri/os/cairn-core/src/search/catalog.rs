@@ -201,6 +201,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
         Reason::Bookkeeping,
         &[
             "check_audit_findings",
+            "check_compile_holds",
             "check_deferred_tests",
             "check_lane_adoption_waiters",
             "check_lane_adoptions",

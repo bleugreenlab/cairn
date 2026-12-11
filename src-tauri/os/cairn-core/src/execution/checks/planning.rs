@@ -1130,6 +1130,52 @@ pub(crate) async fn submit_planned_check(
     submit_admitted_check_batch(orch, request.into_batch(MutationPolicy::PureVerdict)).await
 }
 
+/// Last review-only gate before the request reaches fleet reservation. A
+/// confirmed omission never registers a consumer or asks the lane breaker.
+pub(crate) async fn submit_turn_end_check_with_compile_gate(
+    orch: &Orchestrator,
+    request: PlannedCheckRequest,
+    gate: &crate::execution::checks_base_compile::ReviewCompileGate,
+) -> Result<Option<CheckOutcome>, String> {
+    debug_assert_eq!(request.producer.consumer, CheckConsumer::TurnEnd);
+    let name = &request.item.name;
+    let mut gate = gate.clone();
+    if let Some(proof) = gate.proofs.get_mut(name) {
+        proof.platforms = request
+            .item
+            .verdict_platforms
+            .iter()
+            .filter(|platform| {
+                orch.fleet
+                    .unplaceable_reason(
+                        request.item.executor.as_ref(),
+                        std::slice::from_ref(*platform),
+                    )
+                    .is_none()
+            })
+            .map(|os| os.to_ascii_lowercase())
+            .collect();
+    }
+    if let Some(reason) = gate.for_lane(name).await {
+        let line = reason.line();
+        if gate
+            .settle(
+                &request.requesting_job_id,
+                &request.producer.consumer_ref,
+                name,
+                &request.item.input_hash,
+                reason,
+                crate::execution::checks_base_compile::store::HoldOrigin::Admission,
+            )
+            .await?
+        {
+            return Ok(Some(CheckOutcome::base_compile_held(name.clone(), line)));
+        }
+    }
+    submit_planned_check(orch, request).await?;
+    Ok(None)
+}
+
 /// Run one declared fixer suite (`fixes: true`) in a cell whose changes come
 /// back with its result, for the caller to fold into the branch. Like a
 /// verdict it carries exactly one suite: fixers that must see each other's
@@ -2271,8 +2317,26 @@ where
     // (concurrent `Isolated` mode) and still reassemble into plan order.
     let mut outcomes: Vec<Option<CheckOutcome>> = (0..plans.len()).map(|_| None).collect();
     let mut misses: Vec<usize> = Vec::new();
+    let confirmed_holds = if producer.consumer == CheckConsumer::TurnEnd {
+        crate::execution::checks_base_compile::store::held_for_head(&db, job_id, commit.evaluated)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     for (index, (plan, input_hash)) in plans.iter().enumerate() {
         if selected_indices.is_some_and(|selected| !selected.contains(&index)) {
+            continue;
+        }
+        if let Some(line) = confirmed_holds
+            .iter()
+            .find(|record| {
+                record.key.attempt_id == producer.consumer_ref && record.key.check_name == plan.name
+            })
+            .and_then(crate::execution::checks_base_compile::hold_line)
+        {
+            board.transition(index, "unverified", Some(line.clone()));
+            outcomes[index] = Some(CheckOutcome::base_compile_held(plan.name.clone(), line));
             continue;
         }
         if retry {
@@ -2575,6 +2639,42 @@ where
                     .as_ref()
                     .is_some_and(|classification| classification.cache_corruption);
                 let failure_kind = classification.as_ref().map(|c| c.kind);
+                if producer.consumer == CheckConsumer::TurnEnd
+                    && failure_kind.is_none()
+                    && exit_code.is_some_and(|code| code != 0)
+                    && parsed.as_ref().is_none_or(|result| result.failed == 0)
+                    && output.contains("error")
+                {
+                    if let (Some(orch), Some(platform)) = (
+                        diagnostic_orch,
+                        provenance
+                            .as_ref()
+                            .and_then(|meta| meta.verdict_platform.as_deref()),
+                    ) {
+                        if let Some(held) = Box::pin(
+                            crate::execution::checks_base_compile::attribute_review_compile(
+                                orch,
+                                db.clone(),
+                                job_id,
+                                project_id,
+                                commit.evaluated,
+                                &producer.consumer_ref,
+                                &plan.name,
+                                input_hash,
+                                platform,
+                                &output,
+                                publication
+                                    .as_ref()
+                                    .map(crate::fleet::PublicationCoordination::id),
+                            ),
+                        )
+                        .await
+                        {
+                            board.transition(index, "unverified", Some(held.output_tail.clone()));
+                            return (index, held);
+                        }
+                    }
+                }
                 // Which counter an infrastructure failure here is charged to,
                 // and which row it writes. Classified from the failure itself
                 // rather than from the stored kind, which cannot tell a
@@ -2866,6 +2966,7 @@ where
                             ),
                         );
                         observation.publication_id = publication_id;
+                        let mut compile_command = plan.command.clone();
                         if let Some((request, attempt)) = &request_identity {
                             observation.id =
                                 format!("remote-check:{request}:{attempt}:{}", plan.name);
@@ -2913,10 +3014,20 @@ where
                                 observation.run_id = physical.producer.request_id.clone();
                                 observation.cadence =
                                     physical.producer.consumer.cadence().to_string();
+                                compile_command = physical.plan.command;
                                 if physical.plan.scope == CheckScope::Partial {
                                     observation.selection = Some("partial".to_string());
                                 }
                             }
+                        }
+                        if failure_kind.is_none() {
+                            observation.compile_diagnostic_json = failure::main_compile_evidence(
+                                &plan.name,
+                                &compile_command,
+                                exit_code,
+                                parsed.as_ref(),
+                                &output,
+                            );
                         }
                         if let Some(kind) = failure_kind {
                             let (cause, evidence) = failure_cause_and_evidence(
