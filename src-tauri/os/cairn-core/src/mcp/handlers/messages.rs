@@ -29,16 +29,44 @@ async fn find_thread_recipient_job(
     project_key: &str,
     thread_name: &str,
     task_name: Option<&str>,
-) -> Result<Option<(String, String)>, String> {
-    let job_id = crate::resource_support::node_owner::resolve_node_or_task_job_id(
-        db,
-        project_key,
-        0,
-        0,
-        thread_name,
-        task_name,
-    )
-    .await?;
+) -> Result<Option<(String, Option<String>)>, String> {
+    let job_id = if task_name.is_none() {
+        let cairn_uri::NodeAddress::Thread { home } =
+            cairn_uri::NodeAddress::new(0, 0, thread_name)
+        else {
+            return Err("Expected a thread address".into());
+        };
+        db.write(|conn| {
+            let home = home.clone();
+            let project_key = project_key.to_owned();
+            Box::pin(async move {
+                let id = crate::threads::thread_id_for_coordinate_conn(conn, &project_key, &home)
+                    .await?;
+                if !crate::threads::thread_status_conn(conn, &id)
+                    .await?
+                    .is_some_and(|status| status.is_active())
+                {
+                    return Err(crate::storage::DbError::Internal(
+                        crate::threads::closed_thread_refusal(&id),
+                    ));
+                }
+                crate::threads::ensure_thread_session_conn(conn, &id, None).await
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    } else {
+        crate::resource_support::node_owner::resolve_node_or_task_job_id(
+            db,
+            project_key,
+            0,
+            0,
+            thread_name,
+            task_name,
+        )
+        .await?
+    };
+    let is_thread_root = task_name.is_none();
     db.read(move |conn| {
         let job_id = job_id.clone();
         Box::pin(async move {
@@ -48,10 +76,9 @@ async fn find_thread_recipient_job(
                     params![job_id.as_str()],
                 )
                 .await?;
-            rows.next()
-                .await?
-                .map(|row| row.text(0).map(|run_id| (job_id, run_id)))
-                .transpose()
+            let run_id = rows.next().await?.map(|row| row.text(0)).transpose()?;
+            // A thread's session can receive a direct before its first turn.
+            Ok((is_thread_root || run_id.is_some()).then_some((job_id, run_id)))
         })
     })
     .await
@@ -443,16 +470,24 @@ pub async fn append_thread_message(
     thread_id: &str,
     content: &str,
 ) -> Result<String, String> {
-    append_thread_message_with_source(orch, request, project_key, thread_id, content, None).await
+    append_thread_message_at_urgency(
+        orch,
+        request,
+        project_key,
+        thread_id,
+        content,
+        crate::messages::queued::DeliveryUrgency::Steer,
+    )
+    .await
 }
 
-pub async fn append_thread_message_with_source(
+async fn append_thread_message_at_urgency(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     project_key: &str,
     thread_id: &str,
     content: &str,
-    source: Option<&cairn_db::operator_deliveries::OperatorSource>,
+    urgency: crate::messages::queued::DeliveryUrgency,
 ) -> Result<String, String> {
     let owning_db = orch.db.for_project(project_key).await;
     let content =
@@ -467,7 +502,7 @@ pub async fn append_thread_message_with_source(
             crate::messages::delivery::ThreadSender::AuthenticatedOperator {
                 name: &sender_name,
                 principal: &desktop_principal,
-                source,
+                source: None,
             }
         }
         Some(stamp) => crate::messages::delivery::ThreadSender::Client {
@@ -480,12 +515,7 @@ pub async fn append_thread_message_with_source(
         ),
     };
     crate::messages::delivery::append_thread_message(
-        orch,
-        &owning_db,
-        thread_id,
-        sender,
-        &content,
-        crate::messages::queued::DeliveryUrgency::Steer,
+        orch, &owning_db, thread_id, sender, &content, urgency,
     )
     .await
 }
@@ -807,7 +837,7 @@ struct ResolvedRecipient {
     address: DirectAddress,
     addressed_uri: String,
     job_id: String,
-    run_id: String,
+    run_id: Option<String>,
     db: std::sync::Arc<LocalDb>,
 }
 
@@ -899,7 +929,7 @@ async fn resolve_recipient(
         .await?
         .ok_or_else(|| format!("{addressed_uri} not found ({scope_hint})."))?
         {
-            RecipientJob::Started { job_id, run_id } => (job_id, run_id),
+            RecipientJob::Started { job_id, run_id } => (job_id, Some(run_id)),
             RecipientJob::Pending {
                 job_id,
                 claimed,
@@ -1222,14 +1252,55 @@ pub async fn send_direct_message(
     request: &McpCallbackRequest,
     send: DirectSend<'_>,
 ) -> Result<String, String> {
-    let recipients = resolve_recipients(
-        orch,
-        request,
-        Some(&send.target),
-        &send.target.uri(),
-        send.cc,
-    )
-    .await?;
+    let target_uri = send.target.uri();
+    let mut recipients =
+        resolve_recipients(orch, request, Some(&send.target), &target_uri, send.cc).await?;
+    // Operator input to a thread belongs to its conversation, not the
+    // peer inbox. Check every address before writing the prompt or its CC
+    // copies. Outside clients and unverified callers keep direct delivery.
+    if request.run_id.is_none()
+        && !request.speaks_for_no_run()
+        && send.mutation_key.is_none()
+        && send.target.is_thread()
+        && send.target.task.is_none()
+    {
+        let primary = recipients
+            .live
+            .iter()
+            .position(|recipient| recipient.addressed_uri == target_uri)
+            .ok_or_else(|| format!("{target_uri} did not resolve to a live thread session"))?;
+        let target = recipients.live.remove(primary);
+        let thread_id = target
+            .db
+            .query_opt_text("SELECT thread_id FROM jobs WHERE id = ?1", (target.job_id,))
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("{} has no thread session", target.addressed_uri))?;
+        append_thread_message_at_urgency(
+            orch,
+            request,
+            &send.target.project,
+            &thread_id,
+            send.content,
+            send.urgency,
+        )
+        .await?;
+        let copies = deliver_resolved_message(
+            orch,
+            request,
+            send.content,
+            send.urgency,
+            DirectIdentity::Fresh,
+            recipients,
+        )
+        .await?;
+        let mut reply = format!("Appended message to {}", target.addressed_uri);
+        if !copies.is_empty() {
+            reply.push('\n');
+            reply.push_str(&copies);
+        }
+        return Ok(reply);
+    }
     let identity = match send.mutation_key {
         Some(key) => DirectIdentity::RemoteIntent(key),
         None => DirectIdentity::Fresh,
@@ -1735,7 +1806,7 @@ async fn deliver_to_live(
             .iter()
             .map(|plan| cairn_attention::direct::NewRecipient {
                 job_id: plan.recipient.job_id.clone(),
-                run_id_at_send: Some(plan.recipient.run_id.clone()),
+                run_id_at_send: plan.recipient.run_id.clone(),
                 wake: Some(plan.wake),
             })
             .collect(),

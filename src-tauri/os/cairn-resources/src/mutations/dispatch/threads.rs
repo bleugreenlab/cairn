@@ -1316,7 +1316,7 @@ pub(super) async fn dispatch(
         }
         // The thread itself, top-level or a child. Dispatch delegated the
         // address first, so a child arrives as its own home.
-        (_, mode) => {
+        (_, mode @ (ChangeMode::Patch | ChangeMode::Delete)) => {
             let Some((project, home)) = cairn_uri::thread_root(resource) else {
                 return Ok(None);
             };
@@ -1354,34 +1354,6 @@ pub(super) async fn dispatch(
                             cairn_core::internal::notify::thread_db_change(&thread, "delete"),
                         );
                         format!("Deleted thread {project}/{name}")
-                    }
-                }
-                ChangeMode::Append => {
-                    let payload = append_payload(index, item)?;
-                    let content = payload_non_empty_str(payload, "content", &[])
-                        .ok_or_else(|| build_failure(index, item, "payload.content is required"))?;
-                    if dry_run {
-                        format!(
-                            "Would append {} chars to thread {project}/{name}",
-                            content.len()
-                        )
-                    } else {
-                        let source = payload
-                            .get("source")
-                            .cloned()
-                            .map(
-                                serde_json::from_value::<
-                                    cairn_db::operator_deliveries::OperatorSource,
-                                >,
-                            )
-                            .transpose()
-                            .map_err(|e| build_failure(index, item, e.to_string()))?;
-                        cairn_core::internal::mcp::handlers::messages::append_thread_message_with_source(
-                            orch, request, project, &thread.id, content, source.as_ref(),
-                        )
-                        .await
-                        .map_err(|e| build_failure(index, item, e))?;
-                        format!("Appended message to thread {project}/{name}")
                     }
                 }
                 ChangeMode::Patch => {
@@ -1619,9 +1591,10 @@ pub(super) async fn dispatch(
                         None => patched,
                     }
                 }
-                _ => return Ok(None),
+                _ => unreachable!(),
             }
         }
+        _ => return Ok(None),
     };
     Ok(Some(summary))
 }

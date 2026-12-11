@@ -43,106 +43,16 @@ pub(super) async fn dispatch(
             .map_err(|error| build_failure(index, item, error))?
         }
         (
-            CairnResource::Node {
-                project,
-                number,
-                exec_seq,
-                node_id,
-            },
+            CairnResource::Thread { .. }
+            | CairnResource::Node { .. }
+            | CairnResource::NodeMessages { .. }
+            | CairnResource::Task { .. }
+            | CairnResource::TaskMessages { .. },
             ChangeMode::Append,
         ) => {
-            append_node_or_task_message(
-                orch,
-                request,
-                index,
-                item,
-                DirectMessageTarget {
-                    project,
-                    number: *number,
-                    exec_seq: *exec_seq,
-                    node_id,
-                    task_name: None,
-                },
-                dry_run,
-            )
-            .await?
-        }
-        (
-            CairnResource::NodeMessages {
-                project,
-                number,
-                exec_seq,
-                node_id,
-            },
-            ChangeMode::Append,
-        ) => {
-            append_node_or_task_message(
-                orch,
-                request,
-                index,
-                item,
-                DirectMessageTarget {
-                    project,
-                    number: *number,
-                    exec_seq: *exec_seq,
-                    node_id,
-                    task_name: None,
-                },
-                dry_run,
-            )
-            .await?
-        }
-        (
-            CairnResource::Task {
-                project,
-                number,
-                exec_seq,
-                node_id,
-                task_name,
-            },
-            ChangeMode::Append,
-        ) => {
-            append_node_or_task_message(
-                orch,
-                request,
-                index,
-                item,
-                DirectMessageTarget {
-                    project,
-                    number: *number,
-                    exec_seq: *exec_seq,
-                    node_id,
-                    task_name: Some(task_name),
-                },
-                dry_run,
-            )
-            .await?
-        }
-        (
-            CairnResource::TaskMessages {
-                project,
-                number,
-                exec_seq,
-                node_id,
-                task_name,
-            },
-            ChangeMode::Append,
-        ) => {
-            append_node_or_task_message(
-                orch,
-                request,
-                index,
-                item,
-                DirectMessageTarget {
-                    project,
-                    number: *number,
-                    exec_seq: *exec_seq,
-                    node_id,
-                    task_name: Some(task_name),
-                },
-                dry_run,
-            )
-            .await?
+            let address = messages::DirectAddress::from_resource(resource)
+                .ok_or_else(|| build_failure(index, item, "Expected a direct message address"))?;
+            append_direct_message(orch, request, index, item, address, dry_run).await?
         }
         (CairnResource::ModelsClientMessages { id }, ChangeMode::Append) => {
             let payload = append_payload(index, item)?;
@@ -161,17 +71,6 @@ pub(super) async fn dispatch(
         _ => return Ok(None),
     };
     Ok(Some(summary))
-}
-
-/// The recipient of a direct message. A node or task is addressed by its bare
-/// URI or its `/messages`; both are documented forms of one send, so both
-/// arrive here and deliver identically.
-struct DirectMessageTarget<'a> {
-    project: &'a str,
-    number: i32,
-    exec_seq: i32,
-    node_id: &'a str,
-    task_name: Option<&'a str>,
 }
 
 /// The optional keys of a direct-message append, parsed and checked.
@@ -234,12 +133,12 @@ fn direct_options(
     Ok(DirectOptions { cc, urgency })
 }
 
-async fn append_node_or_task_message(
+async fn append_direct_message(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     index: usize,
     item: &ChangeItem,
-    target: DirectMessageTarget<'_>,
+    address: messages::DirectAddress,
     dry_run: bool,
 ) -> ResourceMutationResult<String> {
     let payload = append_payload(index, item)?;
@@ -247,13 +146,6 @@ async fn append_node_or_task_message(
         .ok_or_else(|| build_failure(index, item, "payload.content is required"))?;
     let options =
         direct_options(request, payload).map_err(|error| build_failure(index, item, error))?;
-    let address = messages::DirectAddress::new(
-        target.project,
-        target.number,
-        target.exec_seq,
-        target.node_id,
-        target.task_name,
-    );
     if dry_run {
         let target_uri = address.uri();
         let recipients = std::iter::once(target_uri.as_str())

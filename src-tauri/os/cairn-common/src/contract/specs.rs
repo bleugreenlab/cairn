@@ -1301,4 +1301,10 @@ pub(crate) const FEED_ACK: KeySpec = KeySpec::new(
     "the acknowledgement token this home's last feed read returned; a position cannot be named",
 );
 
-pub(crate) const DIRECT_MESSAGE_OPTIONS: &[KeySpec] = &[MESSAGE_URGENCY, ESCALATE, MESSAGE_CC];
+pub(crate) const MESSAGE_APPEND: MutationSpec = MutationSpec {
+    mode: ChangeMode::Append,
+    required: &[CONTENT],
+    optional: &[MESSAGE_URGENCY, ESCALATE, MESSAGE_CC],
+    label: "send direct message",
+    example: "",
+};

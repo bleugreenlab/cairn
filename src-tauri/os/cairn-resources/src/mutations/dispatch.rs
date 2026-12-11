@@ -363,7 +363,32 @@ pub(super) fn gate_resource_change(
     if missing.len() == spec.required.len() && !missing.is_empty() {
         error.push_str(&render_other_modes(kind, item.mode));
     }
-    Err(build_failure(index, item, error))
+    Err(build_failure(
+        index,
+        item,
+        with_issue_message_hint(kind, item, error),
+    ))
+}
+
+fn with_issue_message_hint(kind: ResourceKind, item: &ChangeItem, mut error: String) -> String {
+    if kind == ResourceKind::Issue
+        && item.mode == ChangeMode::Append
+        && contract_for(ResourceKind::IssueMessages)
+            .into_iter()
+            .flat_map(|contract| contract.mutations)
+            .flat_map(|spec| spec.optional)
+            .any(|key| {
+                item.payload
+                    .as_ref()
+                    .and_then(|payload| payload.get(key.key))
+                    .is_some()
+            })
+    {
+        error.push_str(
+            " Appending to the issue posts a comment. To send a message, append to the issue's /messages address instead.",
+        );
+    }
+    error
 }
 
 /// The resource's mutations under every other mode. Named after a refusal whose
@@ -418,7 +443,11 @@ pub(crate) async fn normalize_resource_payloads(
                 *item = normalized;
                 adjustments.extend(changes.into_iter().map(|a| (index, a)));
             }
-            Err(error) => failures.push(build_failure(index, item, error)),
+            Err(error) => failures.push(build_failure(
+                index,
+                item,
+                with_issue_message_hint(resource.kind(), item, error),
+            )),
         }
     }
     (adjustments, failures)

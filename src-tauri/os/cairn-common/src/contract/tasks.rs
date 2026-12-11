@@ -110,11 +110,9 @@ pub(crate) const TASK_CONTRACT: ResourceContract = ResourceContract {
     cross_actions: NO_CROSS_ACTIONS,
     mutations: &[
         MutationSpec {
-            mode: ChangeMode::Append,
-            required: &[CONTENT],
-            optional: DIRECT_MESSAGE_OPTIONS,
             label: "send direct message",
             example: "write({changes:[{target:\"cairn:~/task/NAME\",mode:\"append\",payload:{content:\"...\"}}]})",
+            ..MESSAGE_APPEND
         },
         MutationSpec {
             mode: ChangeMode::Patch,
@@ -160,11 +158,9 @@ pub(crate) const TASK_MESSAGES_CONTRACT: ResourceContract =
         related: TASK_MESSAGES_RELATED,
         cross_actions: NO_CROSS_ACTIONS,
         mutations: &[MutationSpec {
-            mode: ChangeMode::Append,
-            required: &[CONTENT],
-            optional: DIRECT_MESSAGE_OPTIONS,
             label: "send direct message",
             example: "write({changes:[{target:\"cairn://p/PROJECT/NUMBER/EXEC/NODE/task/NAME/messages\",mode:\"append\",payload:{content:\"...\",cc:[\"cairn://p/PROJECT/NUMBER/EXEC/NODE\"]}}]})",
+            ..MESSAGE_APPEND
         }],
     };
 

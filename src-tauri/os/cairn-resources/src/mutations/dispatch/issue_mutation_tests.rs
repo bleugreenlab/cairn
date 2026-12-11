@@ -4696,6 +4696,171 @@ async fn a_content_append_to_a_node_or_task_address_sends_the_message() {
     );
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn desktop_thread_append_records_the_prompt_and_cc_copy_separately() {
+    use cairn_common::identity::PrincipalRef;
+    use cairn_common::protocol::DispatchOrigin;
+
+    let orch = seeded_orch().await;
+    seed_issue(&orch).await;
+    let project_id = project_id_for_key(&orch, "cairn").await;
+    let thread_id = add_thread(&orch, &project_id, "dispatch-attribution", None).await;
+    let cc_thread = add_thread(&orch, &project_id, "dispatch-copy", None).await;
+    let req = McpCallbackRequest {
+        origin: Some(DispatchOrigin::DesktopOperator),
+        ..request()
+    };
+    let item = change_item(
+        "cairn://p/cairn/dispatch-attribution",
+        ChangeMode::Append,
+        Some(serde_json::json!({
+            "content": "desktop prompt",
+            "cc": ["cairn://p/cairn/dispatch-copy"],
+        })),
+    );
+    dispatch_resource_change(&orch, &req, 0, &item, false)
+        .await
+        .unwrap();
+
+    let provenance = orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT operator_author_provenance FROM messages
+             WHERE channel_type = 'thread' AND channel_id = ?1
+               AND sender_run_id IS NULL AND content = 'desktop prompt'",
+            (thread_id,),
+        )
+        .await
+        .unwrap()
+        .expect("desktop append should record operator input in the thread");
+    assert_eq!(
+        cairn_db::operator_deliveries::author_principal(&provenance),
+        Some(PrincipalRef::Machine {
+            device_id: orch.anon_device_manager.device_id()
+        })
+    );
+    let cc_job = cairn_core::threads::ensure_thread_session(&orch.db.local, &cc_thread)
+        .await
+        .unwrap();
+    assert_eq!(recipients_of(&orch, "desktop prompt").await, vec![cc_job]);
+}
+
+#[tokio::test]
+async fn thread_message_addresses_store_the_same_urgency_and_recipients() {
+    let orch = seeded_orch().await;
+    let (number, cc_job, sender_run) = seed_running_node(&orch).await;
+    let project_id = project_id_for_key(&orch, "cairn").await;
+    let parent_id = add_thread(&orch, &project_id, "dispatch-parent", None).await;
+    let child_id = add_thread(&orch, &project_id, "dispatch-child", None).await;
+    orch.db
+        .local
+        .execute(
+            "UPDATE threads SET parent_thread_id = ?1 WHERE id = ?2",
+            (parent_id.as_str(), child_id.as_str()),
+        )
+        .await
+        .unwrap();
+
+    let parent = "cairn://p/cairn/dispatch-parent";
+    let child = "cairn://p/cairn/dispatch-parent/dispatch-child";
+    // Use a separate node for cc so it isn't dropped as the sender.
+    let (_, _, thread_sender) =
+        seed_thread_session_run(&orch, &project_id, "dispatch-sender").await;
+    for (home, thread_id) in [(parent, parent_id), (child, child_id)] {
+        for target in [home.to_owned(), format!("{home}/messages")] {
+            let content = format!("message to {target}");
+            let mut item = change_item(
+                &target,
+                ChangeMode::Append,
+                Some(serde_json::json!({
+                    "content": content,
+                    "urgency": "queue",
+                    "cc": [format!("cairn://p/cairn/{number}/1/builder")],
+                })),
+            );
+            let (_, failures) =
+                normalize_resource_payloads(&orch, &request(), std::slice::from_mut(&mut item))
+                    .await;
+            assert!(
+                failures.is_empty(),
+                "{}",
+                failures.first().map(|f| f.error.as_str()).unwrap_or("")
+            );
+            apply_as_run(&orch, &item, &thread_sender).await.unwrap();
+
+            let urgency = orch
+                .db
+                .local
+                .query_opt_text(
+                    "SELECT urgency FROM messages WHERE content = ?1 AND sender_run_id = ?2",
+                    (content.clone(), thread_sender.clone()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(urgency.as_deref(), Some("queue"), "{target}");
+            let job = cairn_core::threads::ensure_thread_session(&orch.db.local, &thread_id)
+                .await
+                .unwrap();
+            assert_eq!(
+                recipients_of(&orch, &content).await,
+                vec![job, cc_job.clone()],
+                "{target}"
+            );
+        }
+        let read = read_as(&orch, Some(&sender_run), home).await;
+        let action = read
+            .lines()
+            .find(|line| line.contains("append thread message"))
+            .unwrap_or_else(|| panic!("missing append affordance: {read}"));
+        for key in ["content", "urgency", "escalate", "cc"] {
+            assert!(action.contains(&format!("`{key}(")), "{action}");
+        }
+    }
+
+    let mut unknown = change_item(
+        parent,
+        ChangeMode::Append,
+        Some(serde_json::json!({"content":"refused", "banana":true})),
+    );
+    let (_, failures) =
+        normalize_resource_payloads(&orch, &request(), std::slice::from_mut(&mut unknown)).await;
+    let error = &failures[0].error;
+    assert!(
+        error.contains("Accepted keys:") && error.contains("banana"),
+        "{error}"
+    );
+    for key in ["content", "urgency", "escalate", "cc"] {
+        assert!(
+            error
+                .split("Accepted keys:")
+                .nth(1)
+                .unwrap()
+                .split('.')
+                .next()
+                .unwrap()
+                .contains(key),
+            "{error}"
+        );
+    }
+
+    let mut comment = change_item(
+        &format!("cairn://p/cairn/{number}"),
+        ChangeMode::Append,
+        Some(serde_json::json!({"content":"not a comment", "urgency":"queue"})),
+    );
+    let (_, failures) =
+        normalize_resource_payloads(&orch, &request(), std::slice::from_mut(&mut comment)).await;
+    assert!(
+        failures[0].error.contains("/messages"),
+        "{}",
+        failures[0].error
+    );
+    let error = apply(&orch, &comment).await.unwrap_err().error;
+    assert!(error.contains("/messages"), "{error}");
+}
+
 /// `escalate` and `cc` mean on a bare node what they mean on its `/messages`.
 #[tokio::test]
 async fn a_node_message_append_takes_escalate_and_cc() {

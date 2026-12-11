@@ -484,11 +484,9 @@ pub(crate) const PROJECT_MESSAGES_CONTRACT: ResourceContract =
         related: PROJECT_CHILD_RELATED,
         cross_actions: NO_CROSS_ACTIONS,
         mutations: &[MutationSpec {
-            mode: ChangeMode::Append,
-            required: &[CONTENT],
-            optional: DIRECT_MESSAGE_OPTIONS,
             label: "append message",
             example: "write({changes:[{target:\"cairn://p/PROJECT/messages\",mode:\"append\",payload:{content:\"...\"}}]})",
+            ..MESSAGE_APPEND
         }],
     };
 

@@ -353,11 +353,9 @@ pub(crate) const THREAD_CONTRACT: ResourceContract = ResourceContract {
             example: "write({changes:[{target:\"cairn://p/PROJECT/NAME\",mode:\"patch\",payload:{action:\"stop\"}}]}) | set the placement default: write({changes:[{target:\"cairn:~\",mode:\"patch\",payload:{executor:{name:\"bbs\"}}}]})",
         },
         MutationSpec {
-            mode: ChangeMode::Append,
-            required: &[CONTENT],
-            optional: &[],
             label: "append thread message",
             example: "write({changes:[{target:\"cairn://p/PROJECT/NAME\",mode:\"append\",payload:{content:\"...\"}}]})",
+            ..MESSAGE_APPEND
         },
         MutationSpec {
             mode: ChangeMode::Delete,
@@ -538,11 +536,9 @@ pub(crate) const ISSUE_MESSAGES_CONTRACT: ResourceContract =
         related: ISSUE_MESSAGES_RELATED,
         cross_actions: NO_CROSS_ACTIONS,
         mutations: &[MutationSpec {
-            mode: ChangeMode::Append,
-            required: &[CONTENT],
-            optional: DIRECT_MESSAGE_OPTIONS,
             label: "append message",
             example: "write({changes:[{target:\"cairn://p/PROJECT/NUMBER/messages\",mode:\"append\",payload:{content:\"...\"}}]})",
+            ..MESSAGE_APPEND
         }],
     };
 

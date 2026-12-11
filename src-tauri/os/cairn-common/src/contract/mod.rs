@@ -392,6 +392,7 @@ mod tests {
             ResourceKind::TaskMessages,
             ResourceKind::Node,
             ResourceKind::Task,
+            ResourceKind::Thread,
         ] {
             assert_eq!(append_keys(kind), node, "{kind:?}");
         }

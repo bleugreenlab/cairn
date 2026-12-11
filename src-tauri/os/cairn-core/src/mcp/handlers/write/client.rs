@@ -249,6 +249,11 @@ mod tests {
             serde_json::json!({"title": "x"}),
         );
         outside("cairn://p/cairn/8011", ChangeMode::Append, content.clone());
+        outside(
+            "cairn://p/cairn/general",
+            ChangeMode::Append,
+            content.clone(),
+        );
         outside("file:README.md", ChangeMode::Create, content.clone());
         outside(
             "cairn://models/clients/cli_00aa/messages",
