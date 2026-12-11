@@ -1672,96 +1672,190 @@ struct PeerAgent {
     uri: String,
 }
 
+/// Log target for a part of the messaging section that could not be gathered.
+pub(crate) const MESSAGING_CONTEXT_LOG_TARGET: &str = "cairn::messaging_context";
+
+/// The parts of a run's messaging section. Each is gathered on its own, so a
+/// part that fails, by an error or a panic, costs only itself.
+#[derive(Default)]
+struct MessagingParts {
+    /// `None` when the peers could not be read.
+    peers: Option<Vec<PeerAgent>>,
+    /// `None` when the channel messages could not be read.
+    recent: Option<Vec<PromptMessage>>,
+    references: Option<String>,
+}
+
+/// One part of the messaging section, or `None` when gathering it failed. The
+/// failure is logged once, naming the run and the part. A panic is caught here
+/// rather than by the database bridge, which would otherwise take every other
+/// part down with it.
+async fn messaging_part<T>(
+    run_id: &str,
+    part: &str,
+    gather: impl std::future::Future<Output = Result<T, String>>,
+) -> Option<T> {
+    use futures_util::FutureExt;
+    let error = match std::panic::AssertUnwindSafe(gather).catch_unwind().await {
+        Ok(Ok(value)) => return Some(value),
+        Ok(Err(error)) => error,
+        Err(payload) => format!("panicked: {}", crate::storage::panic_message(&*payload)),
+    };
+    log::warn!(
+        target: MESSAGING_CONTEXT_LOG_TARGET,
+        "Messaging context for run {run_id}: {part} left out: {error}"
+    );
+    None
+}
+
+async fn gather_messaging_parts(
+    orch: &Orchestrator,
+    project_key: &str,
+    issue_id: Option<&str>,
+    run_id: &str,
+) -> MessagingParts {
+    let Some(db) = messaging_part(run_id, "owning database", async {
+        crate::execution::routing::owning_db_for_run(&orch.db, run_id)
+            .await
+            .map_err(|e| e.to_string())
+    })
+    .await
+    else {
+        return MessagingParts::default();
+    };
+
+    let peers = match issue_id {
+        Some(issue_id) => {
+            let (project_key, issue_id, current_run_id) = (
+                project_key.to_string(),
+                issue_id.to_string(),
+                run_id.to_string(),
+            );
+            messaging_part(run_id, "active peers", async {
+                db.read(|conn| {
+                    Box::pin(async move {
+                        find_peer_agents(conn, &project_key, &issue_id, &current_run_id).await
+                    })
+                })
+                .await
+                .map_err(|e| e.to_string())
+            })
+            .await
+        }
+        None => Some(Vec::new()),
+    };
+
+    // Channel messages newer than this session's injection cursor.
+    let current_run_id = run_id.to_string();
+    let catch_up = messaging_part(run_id, "recent messages", async {
+        db.read(|conn| {
+            Box::pin(async move {
+                let (session_id, job_id) =
+                    session_and_job_id_for_run(conn, &current_run_id).await?;
+                let channels = match job_id.as_deref() {
+                    Some(job_id) => injected_channels_for_job(conn, job_id).await?,
+                    None => InjectedChannels::None,
+                };
+                let cursor = match session_id.as_deref() {
+                    Some(sid) => read_channel_cursor(conn, sid).await?,
+                    None => None,
+                };
+                let recent =
+                    recent_messages_for_run(conn, &channels, job_id.as_deref(), cursor, 20, true)
+                        .await?;
+                Ok((session_id, recent))
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())
+    })
+    .await;
+    let Some((session_id, recent)) = catch_up else {
+        return MessagingParts {
+            peers,
+            recent: None,
+            references: None,
+        };
+    };
+
+    // Record the newest injected message so the next cold resume of this
+    // session does not re-inject it. Runs without a session (legacy) carry no
+    // cursor and fall back to the recent-history view. A cursor that fails to
+    // move costs a repeat next time, not the messages read now.
+    if let (Some(session_id), Some(max_rowid)) = (session_id, recent.iter().map(|m| m.rowid).max())
+    {
+        messaging_part(run_id, "channel cursor advance", async {
+            db.write(|conn| {
+                let session_id = session_id.clone();
+                Box::pin(async move { advance_channel_cursor(conn, &session_id, max_rowid).await })
+            })
+            .await
+            .map_err(|e| e.to_string())
+        })
+        .await;
+    }
+
+    // What the injected messages cite, resolved once for all of them. It
+    // rides this per-run section, so the block lands in the user message and
+    // never in the cached system prompt. Text that names no address has
+    // nothing to resolve, so the resource surface is not consulted.
+    let cited = recent
+        .iter()
+        .map(|msg| cairn_common::references::without_references_block(&msg.content))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let references = if cairn_common::references::reference_uris(&cited).is_empty() {
+        None
+    } else {
+        messaging_part(run_id, "references", async {
+            Ok(orch.resources().references_block(orch, &cited).await)
+        })
+        .await
+        .flatten()
+    };
+
+    MessagingParts {
+        peers,
+        recent: Some(recent),
+        references,
+    }
+}
+
 fn build_messaging_context(
     orch: &Orchestrator,
     project_key: &str,
     issue_id: Option<&str>,
     current_run_id: &str,
 ) -> String {
-    let dbs = orch.db.clone();
+    let orch = orch.clone();
     let project_key = project_key.to_string();
     let issue_id = issue_id.map(str::to_string);
-    let current_run_id = current_run_id.to_string();
-    let resolver = orch.clone();
-    let data = run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_run(&dbs, &current_run_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        // Read phase: peers + channel messages newer than this session's
-        // injection cursor.
-        let (peers, recent, session_id) = db
-            .read(|conn| {
-                Box::pin(async move {
-                    let peers = match issue_id.as_deref() {
-                        Some(issue_id) => {
-                            find_peer_agents(conn, &project_key, issue_id, &current_run_id).await?
-                        }
-                        None => Vec::new(),
-                    };
-                    let (session_id, job_id) =
-                        session_and_job_id_for_run(conn, &current_run_id).await?;
-                    let channels = match job_id.as_deref() {
-                        Some(job_id) => injected_channels_for_job(conn, job_id).await?,
-                        None => InjectedChannels::None,
-                    };
-                    let cursor = match session_id.as_deref() {
-                        Some(sid) => read_channel_cursor(conn, sid).await?,
-                        None => None,
-                    };
-                    let recent = recent_messages_for_run(
-                        conn,
-                        &channels,
-                        job_id.as_deref(),
-                        cursor,
-                        20,
-                        true,
-                    )
-                    .await?;
-                    Ok((peers, recent, session_id))
-                })
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-
-        // Advance phase: record the newest injected message so the next cold
-        // resume of this session does not re-inject it. Runs without a session
-        // (legacy) carry no cursor and fall back to the recent-history view.
-        if let Some(session_id) = session_id {
-            if let Some(max_rowid) = recent.iter().map(|m| m.rowid).max() {
-                db.write(|conn| {
-                    let session_id = session_id.clone();
-                    Box::pin(
-                        async move { advance_channel_cursor(conn, &session_id, max_rowid).await },
-                    )
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-            }
-        }
-
-        // What the injected messages cite, resolved once for all of them. It
-        // rides this per-run section, so the block lands in the user message and
-        // never in the cached system prompt. Text that names no address has
-        // nothing to resolve, so the resource surface is not consulted.
-        let cited = recent
-            .iter()
-            .map(|msg| cairn_common::references::without_references_block(&msg.content))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let references = if cairn_common::references::reference_uris(&cited).is_empty() {
-            None
-        } else {
-            resolver
-                .resources()
-                .references_block(&resolver, &cited)
-                .await
-        };
-        Ok::<_, String>((peers, recent, references))
+    let run_id = current_run_id.to_string();
+    let parts = run_db_blocking(move || async move {
+        Ok(gather_messaging_parts(&orch, &project_key, issue_id.as_deref(), &run_id).await)
     })
-    .unwrap_or_default();
+    .unwrap_or_else(|error| {
+        log::warn!(
+            target: MESSAGING_CONTEXT_LOG_TARGET,
+            "Messaging context for run {current_run_id}: every part left out: {error}"
+        );
+        MessagingParts::default()
+    });
+    render_messaging_section(parts)
+}
 
-    let (peers, recent, references) = data;
-    if peers.is_empty() && recent.is_empty() {
+fn render_messaging_section(parts: MessagingParts) -> String {
+    let MessagingParts {
+        peers,
+        recent,
+        references,
+    } = parts;
+    // A part that could not be read may have held something, so the section
+    // still renders to say so; a part read as empty has nothing to say.
+    fn nothing_to_say<T>(part: &Option<Vec<T>>) -> bool {
+        part.as_ref().is_some_and(Vec::is_empty)
+    }
+    if nothing_to_say(&peers) && nothing_to_say(&recent) {
         return String::new();
     }
 
@@ -1777,17 +1871,30 @@ fn build_messaging_context(
          else got it, and a reply reaches only the address it names.\n\n",
     );
 
-    if !peers.is_empty() {
-        out.push_str("### Active Peers\n\n");
-        for peer in &peers {
-            out.push_str(&format!(
-                "- **{}** ({}) - `{}`\n",
-                peer.node_name, peer.status, peer.uri
-            ));
+    match &peers {
+        None => out.push_str(
+            "_Active peers could not be read this turn; the issue lists its agents._\n\n",
+        ),
+        Some(peers) if peers.is_empty() => {}
+        Some(peers) => {
+            out.push_str("### Active Peers\n\n");
+            for peer in peers {
+                out.push_str(&format!(
+                    "- **{}** ({}) - `{}`\n",
+                    peer.node_name, peer.status, peer.uri
+                ));
+            }
+            out.push('\n');
         }
-        out.push('\n');
     }
 
+    let Some(recent) = recent else {
+        out.push_str(
+            "_Recent messages could not be read this turn, so any sent to you are missing \
+             here; read the issue's `/messages` to catch up._\n",
+        );
+        return out;
+    };
     if !recent.is_empty() {
         let clock = crate::clock::host();
         out.push_str(&format!(
@@ -6077,6 +6184,129 @@ mod tests {
                 issue_key: "thread-project/7".to_string(),
             }
         );
+    }
+
+    /// The issue agent `j` on run `run_id` (session `sess`), one peer agent
+    /// (Reviewer) on the same issue, and one issue-channel message `message`
+    /// waiting for `j`.
+    async fn seed_messaging(db: &LocalDb, run_id: &str, message: &str) {
+        seed_session(db).await;
+        db.execute_script(format!(
+            "INSERT INTO runs(id, project_id, job_id, issue_id, session_id, status, created_at, updated_at)
+               VALUES('{run_id}', 'p', 'j', 'i', 'sess', 'running', 1, 1);
+             INSERT INTO jobs(id, project_id, issue_id, status, node_name, uri_segment, created_at, updated_at)
+               VALUES('peer', 'p', 'i', 'running', 'Reviewer', 'reviewer', 1, 1);"
+        ))
+        .await
+        .unwrap();
+        insert_msg(db, "m1", "issue", "proj/1", None, "operator", message, 1000).await;
+    }
+
+    /// The messaging section `run_id` gets, and the lines it logged about the
+    /// parts it could not gather.
+    fn messaging_for(orch: &Orchestrator, run_id: &str) -> (String, Vec<String>) {
+        crate::test_support::capture_log(MESSAGING_CONTEXT_LOG_TARGET);
+        let section = build_messaging_context(orch, "proj", Some("i"), run_id);
+        let logged = crate::test_support::captured_log(MESSAGING_CONTEXT_LOG_TARGET)
+            .into_iter()
+            .filter(|line| line.contains(run_id))
+            .collect();
+        (section, logged)
+    }
+
+    const PEER_LINE: &str = "- **Reviewer** (running) - `cairn://p/proj/1/1/reviewer`";
+
+    /// The reported case. A cairn-core test binary's resource port panics on
+    /// any call, so here it stands in for a resolver that panics on what the
+    /// message cites (a database-engine assertion in production): the panic
+    /// costs the references block and nothing else.
+    #[tokio::test]
+    async fn a_cited_resource_that_fails_to_resolve_leaves_the_peers_and_the_message() {
+        let db = Arc::new(migrated_db().await);
+        seed_messaging(&db, "run-cites", "review cairn://p/proj/1 before merging").await;
+        let orch = test_orchestrator(db.clone());
+
+        let (section, logged) = messaging_for(&orch, "run-cites");
+
+        assert!(section.contains(PEER_LINE), "{section}");
+        assert!(
+            section.contains("operator: review cairn://p/proj/1 before merging"),
+            "{section}"
+        );
+        assert!(!section.contains("could not be read"), "{section}");
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("references"), "{logged:?}");
+        assert!(
+            read_cursor(&db, "sess").await.is_some(),
+            "the messages shown are still marked injected"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_channel_cursor_that_fails_to_advance_keeps_the_peers_and_the_messages() {
+        let db = Arc::new(migrated_db().await);
+        seed_messaging(&db, "run-cursor", "rebase onto main").await;
+        db.execute_batch(
+            "CREATE TRIGGER reject_cursor BEFORE UPDATE ON sessions
+             BEGIN SELECT RAISE(ABORT, 'cursor write failure'); END;",
+        )
+        .await
+        .unwrap();
+        let orch = test_orchestrator(db.clone());
+
+        let (section, logged) = messaging_for(&orch, "run-cursor");
+
+        assert!(section.contains(PEER_LINE), "{section}");
+        assert!(section.contains("operator: rebase onto main"), "{section}");
+        assert!(!section.contains("could not be read"), "{section}");
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("channel cursor"), "{logged:?}");
+        assert!(logged[0].contains("cursor write failure"), "{logged:?}");
+    }
+
+    /// Only the peer listing reads `executions`, so dropping it fails that
+    /// part alone.
+    #[tokio::test]
+    async fn a_peers_read_failure_keeps_the_messages_and_says_so() {
+        let db = Arc::new(migrated_db().await);
+        seed_messaging(&db, "run-peers", "rebase onto main").await;
+        db.execute_batch("DROP TABLE executions;").await.unwrap();
+        let orch = test_orchestrator(db.clone());
+
+        let (section, logged) = messaging_for(&orch, "run-peers");
+
+        assert!(!section.contains("### Active Peers"), "{section}");
+        assert!(
+            section.contains("Active peers could not be read"),
+            "{section}"
+        );
+        assert!(section.contains("operator: rebase onto main"), "{section}");
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("active peers"), "{logged:?}");
+    }
+
+    /// Only the channel read probes `message_recipients`, so dropping it fails
+    /// that part alone. Nothing was read, so the cursor stays put.
+    #[tokio::test]
+    async fn a_messages_read_failure_keeps_the_peers_and_says_so() {
+        let db = Arc::new(migrated_db().await);
+        seed_messaging(&db, "run-recent", "rebase onto main").await;
+        db.execute_batch("DROP TABLE message_recipients;")
+            .await
+            .unwrap();
+        let orch = test_orchestrator(db.clone());
+
+        let (section, logged) = messaging_for(&orch, "run-recent");
+
+        assert!(section.contains(PEER_LINE), "{section}");
+        assert!(!section.contains("### Recent Messages"), "{section}");
+        assert!(
+            section.contains("Recent messages could not be read"),
+            "{section}"
+        );
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("recent messages"), "{logged:?}");
+        assert!(read_cursor(&db, "sess").await.is_none());
     }
 
     fn contents_of(messages: &[PromptMessage]) -> Vec<&str> {
