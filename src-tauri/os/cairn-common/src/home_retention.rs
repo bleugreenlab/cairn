@@ -56,6 +56,7 @@ pub const FORMER_BUILD_ROOT_ENTRIES: &[&str] = &[
     crate::runtime::BUILD_SLOTS_DIR,
     crate::executor_paths::MANAGED_OBJECTS_DIR,
     crate::executor_paths::PACK_SCRATCH_DIR,
+    crate::executor_paths::OBJECT_MIRROR_DIR,
     crate::executor_paths::DEPENDENCY_CATALOG_DIR,
     crate::executor_paths::TOOL_CACHE_DIR,
     WARM_CACHES_DIR,
@@ -64,6 +65,10 @@ pub const FORMER_BUILD_ROOT_ENTRIES: &[&str] = &[
 /// A cache directory an older executor wrote under its build root. Nothing
 /// writes it now; a former root's copy is retired with the rest.
 pub const WARM_CACHES_DIR: &str = "warm-caches";
+
+/// The S3 storage backend's local read cache: disposable, refetched from the
+/// bucket, and never the archive.
+pub const BLOB_CACHE_DIR: &str = "blob-cache";
 
 /// What bounds an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +306,22 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         },
     ),
     dir(
+        crate::executor_paths::OBJECT_MIRROR_DIR,
+        "cairn-exec object_mirror: an assigned mirror's replica store and pack cache",
+        "execution",
+        Budget {
+            enforcer: "ObjectMirror trims the store to its assigned cap (at most a tenth of the \
+                       build volume); under pressure try_reclaim drops the idle pack cache, then \
+                       replica packs; revocation and discard_inactive remove the whole tree",
+        },
+    ),
+    dir(
+        crate::executor_paths::OBJECT_PLANE_DIR,
+        "cairn-exec object_proof::load_or_create",
+        "execution",
+        Singleton("the executor's object-plane proof key, written once when absent"),
+    ),
+    dir(
         crate::executor_paths::DEPENDENCY_CATALOG_DIR,
         "cairn-exec dependency catalog",
         "execution",
@@ -399,7 +420,17 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "cairn-db archival packs",
         "performance",
         Tiered {
-            enforcer: "the archive pack catalog",
+            enforcer: "the archive pack catalog; with storage.backend s3, drained to the remote \
+                       by archival::remote_migration",
+        },
+    ),
+    dir(
+        BLOB_CACHE_DIR,
+        "cairn-storage TieredContentStore: the S3 backend's local read cache",
+        "storage",
+        Budget {
+            enforcer: "TieredContentStore's LRU under storage.backend.localCacheMaxBytes \
+                       (default 1 GiB, at most 1 TiB); disposable, refetched from the remote",
         },
     ),
     dir(
@@ -418,11 +449,11 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
     ),
     dir(
         "object-fetch-scratch",
-        "cairn-core runner object fetch spool (open_runner_fetch)",
+        "cairn-core runner object fetches: spools/ for each build's listing and candidate packs, packs/ for the fetch coalescer's completed builds (cairn-object-serve)",
         "execution",
         Window {
             max_age_secs: DAY_SECS,
-            enforcer: "each fetch removes its spool; reclaim_stale_fetch_scratch at the next fetch",
+            enforcer: "spools/: each build removes its spool and reclaim_stale_fetch_scratch sweeps spools/ at the next build; packs/: the coalescer evicts past its 2 GiB cap and 15-minute idle TTL and wipes packs/ at startup",
         },
     ),
     dir(

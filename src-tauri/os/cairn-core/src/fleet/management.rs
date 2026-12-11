@@ -2119,6 +2119,43 @@ pub fn set_machine_role(
     })
 }
 
+/// Opt a remotely enrolled executor into the object plane or revoke its
+/// assignment. Returns the sentence a patch answers with.
+pub fn set_object_mirror(
+    orch: &Orchestrator,
+    reference: &str,
+    settings: Option<cairn_config::fleet::ObjectMirrorSettings>,
+) -> Result<String, String> {
+    let executor_id = resolve_executor_reference(orch, reference)?;
+    mutate_fleet(orch, |config| {
+        if let Some(settings) = settings {
+            config.object_mirrors.insert(executor_id.clone(), settings);
+        } else {
+            config.object_mirrors.remove(&executor_id);
+        }
+        config.validate()
+    })?;
+    orch.refresh_object_mirror_assignments(None);
+    let name = public_name(orch, &executor_id);
+    Ok(match settings {
+        Some(settings) => format!(
+            "objectMirror: {name} serves the runner's Git objects to other executors \
+             (store cap {} bytes, pack cache cap {} bytes)",
+            settings.store_cap_bytes, settings.pack_cache_cap_bytes
+        ),
+        None => format!("objectMirror: {name} is no longer a mirror; its store is deleted"),
+    })
+}
+
+/// Rotate the active key, retaining the previous verifier during its grace period.
+pub fn rotate_object_grant_key(orch: &Orchestrator) -> Result<(), String> {
+    orch.object_plane
+        .grant_signer
+        .rotate(&orch.object_grant_issuer())?;
+    orch.refresh_object_mirror_assignments(None);
+    Ok(())
+}
+
 /// Give a machine extra read-only weight roots, replacing its earlier ones
 /// (an empty list removes them). The machine is told at once when attached,
 /// and at every attach after. Returns the sentence a patch answers with.
@@ -2175,6 +2212,7 @@ pub struct OverlapAuthorized {
 /// debts behind them, would wait for a snapshot that can never come.
 pub fn enrollment_revoked(orch: &Orchestrator, executor_id: &str, device_id: &str) {
     if let Some(generation) = orch.fleet.managed_generation(executor_id, device_id) {
+        orch.fleet.revoke_object_link(executor_id, generation);
         orch.object_plane.note_executor_refusal(
             executor_id,
             generation,
@@ -2379,6 +2417,7 @@ pub fn mutate_fleet<T>(
         orch.fleet
             .hydrate_weight_roots(config.weight_root_executor_ids());
         orch.fleet.hydrate_publisher_hosts(config.publisher_hosts());
+        orch.fleet.hydrate_object_mirrors(config);
         orch.fleet.publish_drain_projection(config);
     })
 }

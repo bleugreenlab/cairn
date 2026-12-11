@@ -88,7 +88,7 @@ pub fn start(emitter: Arc<dyn EventEmitter>) -> Arc<dyn HoldSource> {
 /// key, for tests that drive the broker through the process-wide store. The
 /// first caller opens it and every later one shares it, so such tests keep
 /// their slots apart by name.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub fn open_for_test() {
     STORE.get_or_init(|| {
         let home = tempfile::tempdir().expect("a temporary home").keep();

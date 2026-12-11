@@ -845,6 +845,12 @@ pub(crate) const EXECUTOR_BUILD_ROOT: KeySpec = KeySpec::new(
     KeyType::Str,
     "local only: an existing directory on another volume where the runner's own executor keeps its cells, managed objects, dependency catalog and build caches; null restores the home. Written while the volume is mounted (it gets a marker), and takes effect at the next runner start. While the volume is unplugged the machine stays attached and declines work that needs a cell, and it adopts its cells again when the volume returns",
 );
+pub(crate) const EXECUTOR_OBJECT_MIRROR: KeySpec = KeySpec::with_aliases(
+    "objectMirror",
+    &["object_mirror"],
+    KeyType::Object,
+    "remotely enrolled machines only: {storeCapBytes, packCacheCapBytes} makes this machine an object-plane mirror that serves the runner's Git objects to other executors on its peer listener ({} takes 32 GiB and 8 GiB; the store is held to at most a tenth of its build volume); null withdraws it and its mirror store is deleted",
+);
 pub(crate) const EXECUTOR_WEIGHT_ROOTS: KeySpec = KeySpec::new(
     "weightRoots",
     KeyType::Array(&KeyType::Str),

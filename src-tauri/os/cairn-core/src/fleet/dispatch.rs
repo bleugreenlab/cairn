@@ -4006,11 +4006,12 @@ impl Fleet {
             platform: Some(ExecutorPlatform::advertised(&selected.capabilities)),
         };
         let admission_request = request.clone();
-        let message = ExecutorMessage::Granted {
+        let mut message = ExecutorMessage::Granted {
             entry_id: entry_id.clone(),
             config: executor_config,
             request,
             batch,
+            object_routes: Vec::new(),
         };
         if let Err(diagnostic) = drain_projection::validate_launch_frame(&message) {
             withdraw_claim(&selected, &entry_id);
@@ -4223,6 +4224,8 @@ impl Fleet {
             }
             _ => None,
         };
+        let object_route =
+            self.attach_object_route(orch, &admission_request, &selected, &mut message);
         let admission = self.send_new_admission(
             &selected,
             &admission_request,
@@ -4230,6 +4233,9 @@ impl Fleet {
             message,
         );
         let sent = admission.is_ok();
+        if let (true, Some(route)) = (sent, object_route) {
+            route.delivered(&object_plane);
+        }
         if sent {
             if let Some(control) = binding.as_ref() {
                 control.accept_grant();

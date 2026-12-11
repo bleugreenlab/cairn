@@ -41,8 +41,7 @@ use cairn_core::internal::mcp::handlers::run::handle_run;
 use cairn_core::internal::mcp::handlers::write::handle_write;
 use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::object_plane::{
-    content_sha256, object_fetch_refusal, open_runner_fetch, validate_pack_bytes,
-    RunnerFetchRequest,
+    content_sha256, log_runner_fetch_outcome, validate_pack_bytes,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::services::testing::TestServicesBuilder;
@@ -54,6 +53,7 @@ use cairn_core::models::{
 };
 use cairn_db::storage::RowExt;
 use cairn_db::turso::params;
+use cairn_object_serve::{object_fetch_refusal, AuthorizedFetch, GitDirPackSource, PackRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -269,15 +269,30 @@ pub(crate) async fn fetch(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match open_runner_fetch(RunnerFetchRequest {
-        repository: server.repository.clone(),
-        scratch: server.repository.with_extension("fetch-scratch"),
-        coordinate: request.coordinate,
-        want_commit: request.want_commit,
-        have_commits: request.have_commits,
-        limits: Default::default(),
-    })
-    .await
+    let fetch = AuthorizedFetch::new(
+        request.coordinate.repository.repository_id.clone(),
+        request.want_commit.clone(),
+        request.coordinate.clone(),
+        None,
+    );
+    let coalescer = server
+        .orch
+        .object_plane
+        .fetch_coalescer(&server.repository.with_extension("fetch-scratch"));
+    match coalescer
+        .open(
+            PackRequest {
+                source: Arc::new(GitDirPackSource::new(&server.repository)),
+                spool: server.repository.with_extension("fetch-spools"),
+                repository: request.coordinate.repository,
+                want_commit: request.want_commit,
+                have_commits: request.have_commits,
+                limits: Default::default(),
+            },
+            fetch,
+            log_runner_fetch_outcome,
+        )
+        .await
     {
         Ok(stream) => stream.into_response(),
         Err(failure) => object_fetch_refusal(&failure),

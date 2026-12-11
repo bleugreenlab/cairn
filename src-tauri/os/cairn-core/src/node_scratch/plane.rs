@@ -192,7 +192,7 @@ impl ScratchPlaneState {
             .values()
             .map(|upload| upload.staging.clone())
             .collect();
-        crate::orchestrator::object_plane::reclaim_stale_entries(
+        cairn_object_serve::reclaim_stale_entries(
             &uploads_root(config_dir),
             std::time::Duration::from_millis(UPLOAD_TTL_MS as u64),
             "node scratch upload staging",

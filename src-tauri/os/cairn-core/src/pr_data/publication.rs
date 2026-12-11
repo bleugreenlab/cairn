@@ -102,9 +102,8 @@ pub(crate) fn discover_pull_request_for_head(
     repo_path: &Path,
     branch: &str,
 ) -> Result<Option<DiscoveredPr>, String> {
-    let output = crate::env::gh()
-        .args(gh_pr_list_args(branch))
-        .current_dir(repo_path)
+    let output = crate::github::cli::OriginRepo::of_checkout(repo_path)?
+        .pr_list_for_head(repo_path, branch)
         .output()
         .map_err(|error| format!("failed to run gh pr list: {error}"))?;
     if !output.status.success() {
@@ -114,26 +113,6 @@ pub(crate) fn discover_pull_request_for_head(
         ));
     }
     select_discovered_pr(&String::from_utf8_lossy(&output.stdout))
-}
-
-/// The query that finds a pull request from its head branch alone.
-///
-/// `--state all` on purpose: a merged or closed pull request is still the right
-/// answer for "what happened to this change", and binding it is what lets the
-/// issue's resolution follow reality instead of a stranded row.
-fn gh_pr_list_args(branch: &str) -> [&str; 10] {
-    [
-        "pr",
-        "list",
-        "--head",
-        branch,
-        "--state",
-        "all",
-        "--json",
-        "number,url,state",
-        "--limit",
-        "10",
-    ]
 }
 
 /// Pick the pull request to bind from a `gh pr list --json number,url,state`

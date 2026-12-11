@@ -546,6 +546,29 @@ fn credential_stores_are_reached_only_through_the_broker() {
     );
 }
 
+/// `gh` without a repository picks one itself, and in a fork's checkout that
+/// is the `upstream` remote (its rank, or a `gh-resolved = base` marker), so a
+/// pull request would open on the repository the fork was made from. Every
+/// `gh` Cairn runs for a project is therefore built by `OriginRepo` in
+/// `github/cli.rs`, which carries origin's repository as `GH_REPO`.
+///
+/// The one other constructor, `projects/subprocess.rs`, serves the add-project
+/// flow before a project exists: it runs in the temporary directory, never a
+/// checkout, and every request names its repository in its arguments.
+#[test]
+fn project_gh_calls_are_built_only_pinned_to_origin() {
+    assert_only_in(
+        &["env::gh()", "command(\"gh\")", "Command::new(\"gh\")"],
+        &[
+            "cairn-core/src/github/cli.rs",
+            "cairn-core/src/projects/subprocess.rs",
+            "cairn-platform/src/env.rs",
+        ],
+        "a project's `gh` must be built by `github::cli::OriginRepo`, which pins origin's \
+         repository; unpinned, gh resolves a fork's checkout to its upstream",
+    );
+}
+
 /// A child thread parses as `CairnResource::Thread { home: parent, path:
 /// [child, ..] }`, so a raw pattern on the variant reads the parent's home as
 /// the thread and the child's name as a sub-path: the child is refused or
@@ -1157,6 +1180,15 @@ fn brokered_plaintext_is_unwrapped_only_where_it_is_injected() {
             // A peer weight grant's bearer: hashed by the holder's blob server
             // to check the requests that present it.
             "cairn-exec/src/blob_server.rs",
+            // The object-grant signing seed and its rotation record, read from
+            // the sealed store only to build the signer that never lends them.
+            "orchestrator/object_plane/grant_signer.rs",
+            // A mirror object grant's bearer: sent in the `Authorization`
+            // header of the requester's pinned-TLS fetch, beside the
+            // proof-of-possession header that binds it to the requester's key.
+            "cairn-exec/src/object_proof.rs",
+            // The mirror boundary test's requester presenting a grant.
+            "cairn-orch/tests/object_mirror.rs",
             "backends/inference/adapter.rs",
             "orchestrator/inference_keys.rs",
         ],

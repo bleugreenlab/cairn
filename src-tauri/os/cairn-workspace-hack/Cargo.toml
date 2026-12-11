@@ -9,7 +9,7 @@
 #
 # A Cargo.lock or member-manifest change makes this file stale, and the
 # workspace-hack check then fails until it is regenerated.
-# inputs-fingerprint: 132d7458e0ad3e3306432f46ef4e46e70b060929de495e9124ced622c5ec2fb3
+# inputs-fingerprint: 6561c165dbae6e7a4761c67d50b0d8e8a10f8bcc0da9e615f5da25601405f352
 
 [package]
 name = "cairn-workspace-hack"
@@ -70,6 +70,7 @@ cairn-workflow = { path = "../cairn-workflow", optional = true, default-features
 aho-corasick = { version = "=1.1.4", default-features = true, features = ["perf-literal", "std"] }
 arrayvec = { version = "=0.7.7", default-features = true, features = ["serde", "std"] }
 axum = { version = "=0.8.8", default-features = true, features = ["form", "http1", "json", "matched-path", "original-uri", "query", "tokio", "tower-log", "tracing", "ws"] }
+axum-core = { version = "=0.5.6", default-features = false, features = ["tracing"] }
 base64 = { version = "=0.23.0", default-features = true, features = ["alloc", "simd-unsafe", "std"] }
 bstr = { version = "=1.12.1", default-features = true, features = ["alloc", "serde", "std", "unicode"] }
 bumpalo = { version = "=3.19.1", default-features = true, features = ["collections"] }
@@ -149,6 +150,7 @@ slab = { version = "=0.4.11", default-features = true, features = ["std"] }
 smallvec = { version = "=1.15.1", default-features = false, features = ["const_generics", "const_new", "serde", "union", "write"] }
 stable_deref_trait = { version = "=1.2.1", default-features = true, features = ["alloc", "std"] }
 subtle = { version = "=2.6.1", default-features = false, features = ["const-generics", "i128"] }
+sync_wrapper = { version = "=1.0.2", default-features = false, features = ["futures", "futures-core"] }
 time = { version = "=0.3.47", default-features = true, features = ["alloc", "formatting", "macros", "parsing", "serde", "serde-well-known", "std"] }
 tinystr = { version = "=0.8.3", default-features = false, features = ["alloc", "zerovec"] }
 tokio-rustls = { version = "=0.26.4", default-features = false, features = ["aws-lc-rs", "aws_lc_rs", "logging", "ring", "tls12"] }

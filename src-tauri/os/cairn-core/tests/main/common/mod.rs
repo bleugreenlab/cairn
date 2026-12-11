@@ -1406,6 +1406,7 @@ fn attach_executor(
                     config,
                     request,
                     mut batch,
+                    object_routes: _,
                 } => {
                     let pool = executor_pool.clone();
                     let reservation = request.resource_reservation.clone();
@@ -1482,6 +1483,7 @@ fn attach_executor(
                     config,
                     operation,
                     granted_entry_id,
+                    object_routes: _,
                 } => {
                     if let ResidencyRuntimeConfig::Install(config) = config {
                         let pool = executor_pool.clone();

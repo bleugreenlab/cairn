@@ -686,6 +686,7 @@ mod tests {
             "src-tauri/cairn-transport/src/routes/dev_instances.rs",
             // Test fixtures, which mint their own throwaway credentials.
             "src-tauri/cairn-orch/tests/transport.rs",
+            "src-tauri/cairn-orch/tests/object_mirror.rs",
             "src-tauri/cairn-transport/src/routes/invoke/tests.rs",
         ];
 

@@ -6992,6 +6992,7 @@ async fn a_request_waits_out_an_attaching_supervisor_within_its_horizon() {
             config,
             request,
             batch: None,
+            object_routes: Vec::new(),
         })
         .unwrap();
     assert!(matches!(
@@ -8245,6 +8246,7 @@ pub(super) fn fleet_entry_at(
                 repositories: vec![test_warm_roots("repo", warm)],
             })),
             warm_roots_resync_requested: false,
+            object_link: Arc::default(),
             generation: 1,
             sender,
             snapshot: Arc::default(),
@@ -13784,6 +13786,7 @@ async fn executor_restart_reconfigures_a_reacquired_live_residency() {
                     config: ResidencyRuntimeConfig::Install(config),
                     operation: ResidencyOperation::Acquire { .. },
                     granted_entry_id: None,
+                    object_routes: _,
                 }) => break (correlation_id, config),
                 other => panic!(
                     "a restarted executor must receive config atomically with re-acquire, got {other:?}"
@@ -18068,6 +18071,7 @@ async fn residency_queue_grant(
             granted_entry_id,
             config: ResidencyRuntimeConfig::Install(_),
             operation: ResidencyOperation::Acquire { request },
+            object_routes: _,
         } => {
             assert_eq!(granted_entry_id.as_deref(), entry);
             (correlation_id, *request)

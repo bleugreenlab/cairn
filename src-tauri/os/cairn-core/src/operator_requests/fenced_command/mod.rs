@@ -1218,9 +1218,8 @@ mod tests {
     /// runner's build and is never refused for its version.
     ///
     /// Every act may run with no sandbox (filed so, or rerun after a refusal),
-    /// so the gate is the unsandboxed mode's: a remote executor at the
-    /// login-shell version alone is refused too, named with the version it
-    /// needs.
+    /// so the gate is the unsandboxed mode's, whose version is past every
+    /// login-shell executor's.
     #[test]
     fn an_executor_older_than_the_login_shell_cannot_take_the_act() {
         let gate = PeerFeature::OperatorUnsandboxed;

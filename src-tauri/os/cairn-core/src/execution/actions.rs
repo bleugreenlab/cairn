@@ -9,6 +9,7 @@
 //! of `AppHandle`.
 
 use crate::action_runs::queries::action_run_from_row;
+use crate::github::cli::OriginRepo;
 use crate::models::{
     interpolate_template, ActionConfig, ActionNodeConfig, ActionRun, Artifact, ExecutionSnapshot,
     RecipeEdge, RecipeNode,
@@ -541,9 +542,9 @@ async fn resolve_action_inputs(
 // Built-in action handlers
 // ============================================================================
 
-/// Where PR-creation `gh` commands run. GitHub resolves the remote from the
-/// user's project checkout, while branch publication and head resolution operate
-/// only on the runner-owned shared store.
+/// Where PR-creation `gh` commands run: the user's project checkout, with the
+/// repository pinned to origin's ([`OriginRepo`]), while branch publication and
+/// head resolution operate only on the runner-owned shared store.
 #[derive(Clone)]
 struct PrVcs {
     /// cwd for `gh`: the project checkout supplies remote configuration only.
@@ -985,19 +986,17 @@ async fn open_or_update_github_pr(
     let body = body.map(ToString::to_string);
     tokio::task::spawn_blocking(move || {
         let body_str = body.as_deref().unwrap_or("");
-        let mut args = vec!["pr", "create", "--title", &title, "--body", body_str];
-        if let Some(base) = base_branch.as_deref() {
-            args.push("--base");
-            args.push(base);
-        }
+        let origin = OriginRepo::of_checkout(&vcs.gh_cwd)?;
         // The PR is opened from the project checkout, which sits on the user's
-        // branch rather than the agent branch, so name the head branch explicitly.
-        args.push("--head");
-        args.push(&branch_name);
-
-        let output = crate::env::gh()
-            .args(&args)
-            .current_dir(&vcs.gh_cwd)
+        // branch rather than the agent branch, so the head is named explicitly.
+        let output = origin
+            .pr_create(
+                &vcs.gh_cwd,
+                &title,
+                body_str,
+                base_branch.as_deref(),
+                &branch_name,
+            )
             .output()
             .map_err(|e| format!("Failed to run gh: {}", e))?;
 
@@ -1018,11 +1017,8 @@ async fn open_or_update_github_pr(
         );
         // From the project checkout the current branch is not the agent branch, so
         // identify the existing PR by its head branch explicitly.
-        let mut view_args: Vec<&str> = vec!["pr", "view", &branch_name];
-        view_args.extend(["--json", "number,url"]);
-        let view_output = crate::env::gh()
-            .args(&view_args)
-            .current_dir(&vcs.gh_cwd)
+        let view_output = origin
+            .pr_view_for_head(&vcs.gh_cwd, &branch_name)
             .output()
             .map_err(|e| format!("Failed to run gh pr view: {}", e))?;
         if !view_output.status.success() {
@@ -1037,18 +1033,14 @@ async fn open_or_update_github_pr(
         let pr_number = view_json
             .get("number")
             .and_then(|n| n.as_i64())
-            .ok_or("Missing PR number in response")?
-            .to_string();
+            .ok_or("Missing PR number in response")?;
         let pr_url = view_json
             .get("url")
             .and_then(|u| u.as_str())
             .ok_or("Missing PR URL in response")?
             .to_string();
-        let edit_output = crate::env::gh()
-            .args([
-                "pr", "edit", &pr_number, "--title", &title, "--body", body_str,
-            ])
-            .current_dir(&vcs.gh_cwd)
+        let edit_output = origin
+            .pr_edit_prose(&vcs.gh_cwd, pr_number, &title, body_str)
             .output()
             .map_err(|e| format!("Failed to run gh pr edit: {}", e))?;
         if !edit_output.status.success() {
@@ -1127,10 +1119,8 @@ async fn edit_github_pr_base(
 ) -> Result<(), String> {
     ensure_base_branch_on_origin(orch, &vcs, &base).await?;
     tokio::task::spawn_blocking(move || {
-        let number = pr_number.to_string();
-        let output = crate::env::gh()
-            .args(["pr", "edit", number.as_str(), "--base", base.as_str()])
-            .current_dir(&vcs.gh_cwd)
+        let output = OriginRepo::of_checkout(&vcs.gh_cwd)?
+            .pr_edit_base(&vcs.gh_cwd, i64::from(pr_number), &base)
             .output()
             .map_err(|e| format!("Failed to run gh pr edit: {e}"))?;
         if output.status.success() {

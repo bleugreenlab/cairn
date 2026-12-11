@@ -3,12 +3,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
 use cairn_common::executor_protocol::{
-    object_fetch_stream, CellRequest, DeltaUploadReceipt, ObjectFetchFailure,
-    ObjectFetchFailureClass, ObjectFetchFailureCode, ObjectTransferCoordinate,
+    CellRequest, DeltaUploadReceipt, ObjectTransferCoordinate, RepositoryIdentity,
 };
+use cairn_object_serve::{BuildKind, Coalescer, StreamOutcome, StreamResult};
 use sha2::{Digest, Sha256};
+
+pub mod grant_events;
+pub(crate) mod grant_signer;
+
+pub(crate) const REPLICATION_TTL: Duration = Duration::from_secs(10 * 60);
+const REPLICATION_REQUEST_PREFIX: &str = "mirror-replicate:";
+const REPLICATION_ATTEMPT: &str = "replication";
 
 const CREDENTIAL_TTL_MS: u64 = 15 * 60 * 1000;
 const STAGED_UPLOAD_TTL_MS: u64 = 60 * 60 * 1000;
@@ -49,338 +55,50 @@ pub fn validate_pack_bytes(pack: Vec<u8>) -> Result<ValidatedObjectPack, String>
     })
 }
 
-/// What an executor's object fetch asks this runner for.
-pub struct RunnerFetchRequest {
-    /// The project's store repository, read without the project-store lock.
-    pub repository: PathBuf,
-    /// Where the reachable listing and the pack being sent are spooled. Only
-    /// one pack is ever there at once.
-    pub scratch: PathBuf,
-    pub coordinate: ObjectTransferCoordinate,
-    pub want_commit: String,
-    pub have_commits: Vec<String>,
-    pub limits: cairn_codec::transfer::PackLimits,
+/// Beneath the runner's home: `spools/`, where each fetch's build spools its
+/// listing and candidate packs, and `packs/`, the fetch coalescer's cache of
+/// completed builds. Only `spools/` is swept by age; the coalescer owns
+/// `packs/` and wipes it when it starts.
+pub const FETCH_SCRATCH_DIR: &str = "object-fetch-scratch";
+/// What the runner's fetch pack cache may hold.
+const FETCH_PACK_CACHE_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+pub fn fetch_spool_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(FETCH_SCRATCH_DIR).join("spools")
 }
 
-/// How many chunks of pack data wait between the builder and the network.
-/// The builder blocks once they are full, so a slow executor slows the build
-/// rather than filling memory.
-const FETCH_STREAM_CHANNEL_CHUNKS: usize = 4;
-const FETCH_STREAM_CHUNK_BYTES: usize = 1024 * 1024;
-
-/// A runner object fetch that has begun: the closure, as a fetch stream
-/// (see [`cairn_common::executor_protocol::object_fetch_stream`]) produced on
-/// a blocking thread one pack at a time. Dropping it (the executor went away)
-/// stops the producer at its next chunk and removes its scratch.
-pub struct RunnerFetchStream {
-    chunks: tokio::sync::mpsc::Receiver<Bytes>,
+pub fn fetch_pack_cache_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(FETCH_SCRATCH_DIR).join("packs")
 }
 
-impl RunnerFetchStream {
-    pub fn into_response(self) -> axum::response::Response {
-        let body = futures_util::stream::unfold(self.chunks, |mut chunks| async move {
-            chunks
-                .recv()
-                .await
-                .map(|chunk| (Ok::<_, std::io::Error>(chunk), chunks))
-        });
-        let mut response = axum::response::Response::new(axum::body::Body::from_stream(body));
-        response.headers_mut().insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static(object_fetch_stream::CONTENT_TYPE),
-        );
-        response
-    }
-}
-
-/// The HTTP answer to a refused object request: the status its class names,
-/// with the typed failure as the body, which is what the executor reads.
-pub fn object_fetch_refusal(failure: &ObjectFetchFailure) -> axum::response::Response {
-    use axum::http::StatusCode;
-    use axum::response::IntoResponse;
-    let status = match failure.class {
-        ObjectFetchFailureClass::Deterministic | ObjectFetchFailureClass::Integrity => {
-            StatusCode::UNPROCESSABLE_ENTITY
-        }
-        ObjectFetchFailureClass::NotApplicable => StatusCode::CONFLICT,
-        ObjectFetchFailureClass::Unavailable => StatusCode::NOT_FOUND,
-        ObjectFetchFailureClass::Transient => StatusCode::SERVICE_UNAVAILABLE,
-        ObjectFetchFailureClass::StaleAuthorization => StatusCode::FORBIDDEN,
-    };
-    (status, axum::Json(failure.clone())).into_response()
-}
-
-/// Begin answering an object fetch.
-///
-/// Resolves once the first pack is validated (or the closure is known to
-/// need none), so a refusal decided before any byte is sent (an unknown
-/// commit, an object no pack can hold among the first) is an ordinary typed
-/// error response. A failure after that ends the stream with its Error
-/// record. Call without the project-store lock.
-///
-/// A have this store does not hold narrows nothing and is dropped, rather
-/// than failing the fetch: an executor offers its checkouts' heads, and one
-/// may stand on a commit it sealed that has not reached this runner.
-pub async fn open_runner_fetch(
-    request: RunnerFetchRequest,
-) -> Result<RunnerFetchStream, ObjectFetchFailure> {
-    let (started, answer) = tokio::sync::oneshot::channel();
-    let (sender, chunks) = tokio::sync::mpsc::channel(FETCH_STREAM_CHANNEL_CHUNKS);
-    tokio::task::spawn_blocking(move || produce_runner_fetch(request, started, sender));
-    match answer.await {
-        Ok(Ok(())) => Ok(RunnerFetchStream { chunks }),
-        Ok(Err(failure)) => Err(failure),
-        Err(_) => Err(ObjectFetchFailure::new(
-            ObjectFetchFailureCode::PackConstruction,
-            "the runner's object fetch producer stopped without answering",
-        )),
-    }
-}
-
-type FetchStarted = tokio::sync::oneshot::Sender<Result<(), ObjectFetchFailure>>;
-
-fn produce_runner_fetch(
-    request: RunnerFetchRequest,
-    started: FetchStarted,
-    sender: tokio::sync::mpsc::Sender<Bytes>,
-) {
-    use cairn_codec::transfer::{build_bounded_packs, known_commits, shallow_boundary};
-    let repository = &request.repository;
-    let want = &request.want_commit;
-    let prepared = (|| {
-        let unresolvable = || {
-            ObjectFetchFailure::new(
-                ObjectFetchFailureCode::CommitUnresolvable,
-                format!("the runner cannot resolve commit {want}"),
-            )
-        };
-        if known_commits(repository, std::slice::from_ref(want))
-            .map_err(|_| unresolvable())?
-            .is_empty()
-        {
-            return Err(unresolvable());
-        }
-        let shallow = shallow_boundary(repository, want).map_err(|error| {
-            ObjectFetchFailure::new(ObjectFetchFailureCode::PackConstruction, error)
-        })?;
-        if shallow.len() > object_fetch_stream::MAX_SHALLOW_COMMITS {
-            return Err(ObjectFetchFailure::new(
-                ObjectFetchFailureCode::ShallowBoundaryTooWide,
-                format!(
-                    "the source's shallow boundary for {want} is {} commits, over the transfer limit of {}",
-                    shallow.len(),
-                    object_fetch_stream::MAX_SHALLOW_COMMITS
-                ),
-            ));
-        }
-        let haves = known_commits(repository, &request.have_commits).map_err(|error| {
-            ObjectFetchFailure::new(ObjectFetchFailureCode::PackConstruction, error)
-        })?;
-        std::fs::create_dir_all(&request.scratch).map_err(|error| {
-            ObjectFetchFailure::new(
-                ObjectFetchFailureCode::PackConstruction,
-                format!("creating object fetch scratch: {error}"),
-            )
-        })?;
-        reclaim_stale_fetch_scratch(&request.scratch);
-        Ok((shallow, haves))
-    })();
-    let (shallow, haves) = match prepared {
-        Ok(prepared) => prepared,
-        Err(failure) => {
-            let _ = started.send(Err(failure));
-            return;
-        }
-    };
-
-    let mut encoder = object_fetch_stream::StreamEncoder::new();
-    let opening = encoder
-        .open(&request.coordinate, want, &shallow)
-        .expect("the boundary was bounded above");
-    let mut pending_start = Some((started, opening));
-    let send = |bytes: Vec<u8>| {
-        sender
-            .blocking_send(Bytes::from(bytes))
-            .map_err(|_| "the executor stopped reading the object fetch".to_string())
-    };
-    // Nothing is sent until there is something to send, so a refusal
-    // decided before the first pack is an ordinary error response.
-    let begin = |pending: &mut Option<(FetchStarted, Vec<u8>)>| -> Result<(), String> {
-        if let Some((started, opening)) = pending.take() {
-            let _ = started.send(Ok(()));
-            send(opening)?;
-        }
-        Ok(())
-    };
-    let built = build_bounded_packs(
-        repository,
-        std::slice::from_ref(want),
-        &haves,
-        request.limits,
-        &request.scratch,
-        &mut |pack| {
-            begin(&mut pending_start)?;
-            let sha256 = sha256_file(&pack.pack_path)?;
-            send(encoder.pack(object_fetch_stream::PackDescriptor {
-                byte_count: pack.manifest.pack_bytes,
-                sha256,
-                pack_checksum: pack.manifest.pack_checksum.clone(),
-                object_count: pack.manifest.object_count,
-            }))?;
-            let mut file = std::fs::File::open(&pack.pack_path)
-                .map_err(|error| format!("reading built pack: {error}"))?;
-            let mut sent = 0u64;
-            loop {
-                let mut chunk = vec![0u8; FETCH_STREAM_CHUNK_BYTES];
-                let read = std::io::Read::read(&mut file, &mut chunk)
-                    .map_err(|error| format!("reading built pack: {error}"))?;
-                if read == 0 {
-                    break;
-                }
-                chunk.truncate(read);
-                sent += read as u64;
-                send(chunk)?;
-            }
-            if sent != pack.manifest.pack_bytes {
-                return Err(format!(
-                    "built pack changed while it was sent: {sent} of {} bytes",
-                    pack.manifest.pack_bytes
-                ));
-            }
-            Ok(())
-        },
-    );
-    let failure = match built {
-        Ok(summary) => {
-            if begin(&mut pending_start)
-                .and_then(|()| send(encoder.end()))
-                .is_ok()
-            {
-                log::info!(
-                    "served object fetch for {want} to executor {} request {}: {} packs, {} objects, {} bytes",
-                    request.coordinate.executor_id,
-                    request.coordinate.request_id,
-                    summary.packs,
-                    summary.objects,
-                    summary.pack_bytes,
-                );
-            }
-            return;
-        }
-        Err(cairn_codec::transfer::BoundedPackError::Stopped(reason)) => {
-            log::info!(
-                "object fetch for {want} to executor {} request {} stopped: {reason}",
-                request.coordinate.executor_id,
-                request.coordinate.request_id,
-            );
-            return;
-        }
-        Err(error) => bounded_pack_failure(error),
-    };
-    log::warn!(
-        "managed object fetch for {want} to executor {} request {} attempt {} refused: {failure}",
-        request.coordinate.executor_id,
-        request.coordinate.request_id,
-        request.coordinate.attempt_id,
-    );
-    match pending_start.take() {
-        Some((started, _)) => {
-            let _ = started.send(Err(failure));
-        }
-        None => {
-            let _ = send(object_fetch_stream::StreamEncoder::error(&failure));
-        }
-    }
-}
-
-/// How old an entry in the fetch scratch must be before a later fetch
-/// removes it. Every fetch removes its own spool on every return, so an older
-/// one was left by a runner that died mid-fetch; a live fetch is never this
-/// old, because the executor's whole-request deadline is ten minutes.
-const STALE_FETCH_SCRATCH: Duration = Duration::from_secs(24 * 60 * 60);
-
-fn reclaim_stale_fetch_scratch(scratch: &Path) {
-    reclaim_stale_entries(scratch, STALE_FETCH_SCRATCH, "object fetch scratch", |_| {
-        false
-    });
-}
-
-/// Remove every entry of `dir` last modified more than `max_age` ago, other
-/// than those `keep` claims. What a process tracks only in memory is orphaned
-/// on disk when the process dies; an age past the tracking's own expiry is
-/// what proves an entry orphaned, so this is safe beside live work.
-pub(crate) fn reclaim_stale_entries(
-    dir: &Path,
-    max_age: Duration,
-    what: &str,
-    keep: impl Fn(&Path) -> bool,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let stale = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age > max_age);
-        if !stale || keep(&path) {
-            continue;
-        }
-        let removed = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
-        if let Err(error) = removed {
-            log::warn!("could not remove stale {what} {}: {error}", path.display());
-        }
-    }
-}
-
-/// The typed failure a bounded pack build ended in.
-fn bounded_pack_failure(error: cairn_codec::transfer::BoundedPackError) -> ObjectFetchFailure {
-    use cairn_codec::transfer::{BoundedPackError, LimitDimension};
-    use cairn_common::executor_protocol::{
-        OversizedObject, PackLimitDimension, PackLimitViolation,
-    };
-    match error {
-        BoundedPackError::Oversized { object, violation } => ObjectFetchFailure::oversized_object(
-            OversizedObject {
-                oid: object.oid,
-                kind: object.kind,
-                path: object.path,
-                canonical_bytes: object.canonical_bytes,
-                packed_bytes: object.packed_bytes,
-            },
-            PackLimitViolation {
-                dimension: match violation.dimension {
-                    LimitDimension::PackBytes => PackLimitDimension::PackBytes,
-                    LimitDimension::ObjectCount => PackLimitDimension::ObjectCount,
-                    LimitDimension::InflatedBytes => PackLimitDimension::InflatedBytes,
-                },
-                actual: violation.actual,
-                limit: violation.limit,
-            },
+/// The runner's line for one served (or refused) executor object fetch.
+pub fn log_runner_fetch_outcome(outcome: StreamOutcome) {
+    let coordinate = &outcome.coordinate;
+    let want = &outcome.want_commit;
+    let kind = outcome.kind.map_or("refused", BuildKind::as_str);
+    match &outcome.result {
+        StreamResult::Served => log::info!(
+            "served object fetch for {want} to executor {} request {}: {} packs, {} objects, {} bytes ({kind}, build {} ms)",
+            coordinate.executor_id,
+            coordinate.request_id,
+            outcome.packs,
+            outcome.objects,
+            outcome.bytes,
+            outcome.build_ms.unwrap_or_default(),
         ),
-        BoundedPackError::SourceMissing(message) => {
-            ObjectFetchFailure::new(ObjectFetchFailureCode::SourceObjectsMissing, message)
-        }
-        BoundedPackError::Failed(message) | BoundedPackError::Stopped(message) => {
-            ObjectFetchFailure::new(ObjectFetchFailureCode::PackConstruction, message)
-        }
+        StreamResult::Refused(failure) => log::warn!(
+            "managed object fetch for {want} to executor {} request {} attempt {} refused: {failure}",
+            coordinate.executor_id,
+            coordinate.request_id,
+            coordinate.attempt_id,
+        ),
+        StreamResult::Disconnected | StreamResult::Aborted => log::info!(
+            "object fetch for {want} to executor {} request {} stopped after {} packs: the executor stopped reading",
+            coordinate.executor_id,
+            coordinate.request_id,
+            outcome.packs,
+        ),
     }
-}
-
-fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file =
-        std::fs::File::open(path).map_err(|error| format!("reading built pack: {error}"))?;
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher)
-        .map_err(|error| format!("hashing built pack: {error}"))?;
-    Ok(hex_hash(hasher.finalize().into()))
 }
 
 #[derive(Clone, Debug)]
@@ -617,15 +335,39 @@ pub struct ObjectPlaneState {
     /// The node scratch routes' grants and in-flight write-backs, revoked with
     /// the connection that holds them.
     pub scratch: crate::node_scratch::plane::ScratchPlaneState,
+
+    /// Every executor fetch is served through this one coalescer, made at the
+    /// first fetch over [`fetch_pack_cache_dir`].
+    fetch_coalescer: Arc<std::sync::OnceLock<Coalescer>>,
+
+    /// The `object_grant_events` journal and the `cairn.object_mirror`
+    /// counters, written by one writer that
+    /// [`super::Orchestrator::start_background_workers`] starts.
+    pub grant_events: grant_events::GrantEventJournal,
+    pub(crate) grant_signer: Arc<grant_signer::GrantSigner>,
 }
 
 #[derive(Clone, Debug)]
 struct AuthorizedTransfer {
     coordinate: ObjectTransferCoordinate,
     base_commit: String,
+    replication_expires: Option<Instant>,
 }
 
 impl ObjectPlaneState {
+    /// The runner's fetch coalescer, over `config_dir`'s pack cache.
+    pub fn fetch_coalescer(&self, config_dir: &Path) -> Coalescer {
+        self.fetch_coalescer
+            .get_or_init(|| {
+                Coalescer::new(
+                    fetch_pack_cache_dir(config_dir),
+                    FETCH_PACK_CACHE_CAP_BYTES,
+                    cairn_object_serve::DEFAULT_IDLE_TTL,
+                )
+            })
+            .clone()
+    }
+
     /// Issue (or rotate) `generation`'s object-channel credential. `None` when
     /// a newer generation of this executor has already been issued: the caller
     /// is a superseded connection and must not touch the live session.
@@ -799,8 +541,65 @@ impl ObjectPlaneState {
             AuthorizedTransfer {
                 coordinate,
                 base_commit: request.base_commit.clone(),
+                replication_expires: None,
             },
         );
+    }
+
+    pub(crate) fn authorize_replication(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        repository: RepositoryIdentity,
+        commit: &str,
+    ) -> Option<ObjectTransferCoordinate> {
+        let book = self.credentials.lock().unwrap();
+        let session = book.sessions.get(executor_id)?;
+        if session.generation != generation || session.expires_at_unix_ms <= unix_time_ms() {
+            return None;
+        }
+        // ReplicateCommits only carries the repository and commits. Both ends
+        // derive the same UUID from the authenticated link and those fields.
+        // The UUID correlates a pull; the live bearer and exact scope authorize it.
+        let encoded = serde_json::to_vec(&(executor_id, generation, &repository, commit)).ok()?;
+        let hash = hash_bytes(&encoded);
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&hash[..16]);
+        let id = uuid::Builder::from_custom_bytes(bytes).into_uuid();
+        let coordinate = ObjectTransferCoordinate {
+            repository,
+            request_id: format!("{REPLICATION_REQUEST_PREFIX}{id}"),
+            attempt_id: REPLICATION_ATTEMPT.into(),
+            executor_id: executor_id.into(),
+            connection_generation: generation,
+        };
+        let mut authorized = self.authorized.lock().unwrap();
+        authorized.insert(
+            (coordinate.request_id.clone(), coordinate.attempt_id.clone()),
+            AuthorizedTransfer {
+                coordinate: coordinate.clone(),
+                base_commit: commit.into(),
+                replication_expires: Some(Instant::now() + REPLICATION_TTL),
+            },
+        );
+        Some(coordinate)
+    }
+
+    pub(crate) fn clear_replication(&self, executor_id: &str, generation: u64) {
+        self.authorized.lock().unwrap().retain(|_, transfer| {
+            transfer.replication_expires.is_none()
+                || transfer.coordinate.executor_id != executor_id
+                || transfer.coordinate.connection_generation != generation
+        });
+    }
+
+    pub(crate) fn prune_replication(&self) {
+        let now = Instant::now();
+        self.authorized.lock().unwrap().retain(|_, transfer| {
+            transfer
+                .replication_expires
+                .is_none_or(|expires| expires > now)
+        });
     }
 
     pub fn note_request_refusal_for_request(&self, request_id: &str, reason: &str) {
@@ -962,7 +761,8 @@ impl ObjectPlaneState {
         else {
             return false;
         };
-        if transfer.coordinate.executor_id != coordinate.executor_id
+        if transfer.replication_expires.is_some()
+            || transfer.coordinate.executor_id != coordinate.executor_id
             || transfer.coordinate.connection_generation >= coordinate.connection_generation
         {
             return false;
@@ -1003,7 +803,11 @@ impl ObjectPlaneState {
             .unwrap()
             .get(&(coordinate.request_id.clone(), coordinate.attempt_id.clone()))
             .is_some_and(|transfer| {
-                transfer.coordinate == *coordinate && transfer.base_commit == base_commit
+                transfer.coordinate == *coordinate
+                    && transfer.base_commit == base_commit
+                    && transfer
+                        .replication_expires
+                        .is_none_or(|expires| Instant::now() < expires)
             })
     }
 
@@ -1163,7 +967,7 @@ impl ObjectPlaneState {
             .values()
             .map(|upload| upload.path.clone())
             .collect();
-        reclaim_stale_entries(
+        cairn_object_serve::reclaim_stale_entries(
             staging_dir,
             Duration::from_millis(STAGED_UPLOAD_TTL_MS),
             "object upload staging",
@@ -1238,7 +1042,99 @@ impl ObjectPlaneState {
     }
 }
 
+/// A minted route owns its journal reservation until the send succeeds.
+pub(crate) struct PendingObjectRoute {
+    slot: grant_events::IssuedSlot,
+    claims: cairn_common::object_grant::UnsignedObjectGrant,
+}
+
+impl PendingObjectRoute {
+    pub(crate) fn delivered(self, plane: &ObjectPlaneState) {
+        self.slot.commit(&self.claims);
+        plane.grant_events.note_routed(&self.claims.audience);
+    }
+}
+
 impl super::Orchestrator {
+    pub(crate) fn mint_object_routes(
+        &self,
+        request: &CellRequest,
+        executor_id: &str,
+        generation: u64,
+        routes: &mut Vec<cairn_common::executor_protocol::ObjectMirrorRoute>,
+    ) -> Option<PendingObjectRoute> {
+        use cairn_common::executor_protocol::{ObjectMirrorRoute, RepositoryLocator};
+        use cairn_common::object_grant::{ObjectGrantScope, UnsignedObjectGrant, GRANT_TTL_SECS};
+
+        if !matches!(request.repository, RepositoryLocator::ManagedObjects { .. }) {
+            return None;
+        }
+        let repository = request.repository.identity();
+        let Some(target) =
+            self.fleet
+                .route_for(&repository, &request.base_commit, executor_id, generation)
+        else {
+            self.replicate_object_commit(&repository, &request.base_commit);
+            return None;
+        };
+        let slot = self.object_plane.grant_events.reserve_issued()?;
+        let issued_at = grant_signer::now();
+        let claims = UnsignedObjectGrant {
+            grant_id: uuid::Uuid::new_v4().to_string(),
+            issuer: self.object_grant_issuer(),
+            audience: target.audience.clone(),
+            principal: target.principal,
+            jkt: target.jkt,
+            scope: ObjectGrantScope::FetchCommit {
+                repository,
+                want_commit: request.base_commit.clone(),
+            },
+            request_id: request.request_id.clone(),
+            attempt_id: request.attempt_id.clone(),
+            issued_at,
+            expires_at: issued_at + GRANT_TTL_SECS,
+        };
+        let grant = self
+            .object_plane
+            .grant_signer
+            .mint(&target.kid, claims.clone())?;
+        routes.push(ObjectMirrorRoute {
+            mirror: target.audience,
+            endpoints: target.serving.endpoints,
+            spki_sha256: target.serving.spki_sha256,
+            grant,
+        });
+        Some(PendingObjectRoute { slot, claims })
+    }
+
+    /// The mirror route dispatch would attach to `request`'s frame for
+    /// `executor_id`'s `generation`, committed as delivered. `None`, having
+    /// queued the commit's replication, when no live mirror holds it.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn mint_delivered_object_route(
+        &self,
+        request: &CellRequest,
+        executor_id: &str,
+        generation: u64,
+    ) -> Option<cairn_common::executor_protocol::ObjectMirrorRoute> {
+        let mut routes = Vec::new();
+        self.mint_object_routes(request, executor_id, generation, &mut routes)?
+            .delivered(&self.object_plane);
+        routes.pop()
+    }
+
+    /// Replication grants fetch authority, not authority to stage a delta.
+    pub fn authorizes_object_delta_upload(
+        &self,
+        coordinate: &ObjectTransferCoordinate,
+        base_commit: &str,
+    ) -> bool {
+        !coordinate
+            .request_id
+            .starts_with(REPLICATION_REQUEST_PREFIX)
+            && self.authorizes_object_transfer(coordinate, base_commit)
+    }
+
     /// Whether `coordinate` may transfer objects for `base_commit`: the one
     /// authority check every object route makes.
     ///
@@ -1316,173 +1212,6 @@ fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
 mod tests {
     use super::*;
     use cairn_common::executor_protocol::{GitObjectFormat, RepositoryIdentity};
-
-    /// An executor's checkout can stand on a commit it sealed that has not
-    /// reached the runner yet. Offered as a have, that commit used to fail the
-    /// whole fetch with a 422; it now narrows nothing, and a have the runner
-    /// does hold still narrows the pack to what the executor lacks.
-    /// What a fetch served: the packs' object counts, in order.
-    async fn served(
-        repository: &Path,
-        tip: &str,
-        haves: &[String],
-        limits: cairn_codec::transfer::PackLimits,
-    ) -> Result<Vec<u64>, ObjectFetchFailure> {
-        let scratch = tempfile::tempdir().unwrap();
-        let stream = open_runner_fetch(RunnerFetchRequest {
-            repository: repository.to_path_buf(),
-            scratch: scratch.path().join("fetch"),
-            coordinate: coordinate(1),
-            want_commit: tip.to_owned(),
-            have_commits: haves.to_vec(),
-            limits,
-        })
-        .await?;
-        let body = axum::body::to_bytes(stream.into_response().into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let mut decoder = object_fetch_stream::StreamDecoder::new(u64::MAX);
-        let mut packs = Vec::new();
-        let mut ended = false;
-        let mut failed = None;
-        decoder
-            .push(&body, &mut |event| {
-                match event {
-                    object_fetch_stream::StreamEvent::PackStart(pack) => {
-                        packs.push(pack.object_count)
-                    }
-                    object_fetch_stream::StreamEvent::End(_) => ended = true,
-                    object_fetch_stream::StreamEvent::Error(failure) => failed = Some(failure),
-                    _ => {}
-                }
-                Ok::<(), ()>(())
-            })
-            .unwrap();
-        decoder.finish().unwrap();
-        assert_eq!(
-            std::fs::read_dir(scratch.path().join("fetch"))
-                .unwrap()
-                .count(),
-            0,
-            "a served fetch leaves no scratch behind"
-        );
-        // A refusal after the first pack arrives as the stream's Error record,
-        // which the executor takes as the fetch's failure.
-        if let Some(failure) = failed {
-            return Err(failure);
-        }
-        assert!(ended, "the stream ended with neither End nor Error");
-        assert_eq!(
-            std::fs::read_dir(scratch.path().join("fetch"))
-                .unwrap()
-                .count(),
-            0,
-            "a served fetch leaves no scratch behind"
-        );
-        Ok(packs)
-    }
-
-    fn git_in(repository: &Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
-            .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
-            .args(args)
-            .current_dir(repository)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap().trim().to_string()
-    }
-
-    #[tokio::test]
-    async fn a_closure_past_one_pack_is_served_as_several_and_an_unpackable_object_is_named() {
-        let temp = tempfile::tempdir().unwrap();
-        let repository = temp.path();
-        git_in(repository, &["init", "-b", "main", "-q"]);
-        for index in 0..6u8 {
-            // Incompressible enough that six of them cannot share 8 KiB.
-            let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ u64::from(index + 1);
-            let bytes: Vec<u8> = (0..4096)
-                .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    state as u8
-                })
-                .collect();
-            std::fs::write(repository.join(format!("blob-{index}")), bytes).unwrap();
-            git_in(repository, &["add", "."]);
-            git_in(repository, &["commit", "-qm", &format!("blob {index}")]);
-        }
-        let tip = git_in(repository, &["rev-parse", "HEAD"]);
-        let small = cairn_codec::transfer::PackLimits::new(8 * 1024, 1_000_000, u64::MAX);
-        let packs = served(repository, &tip, &[], small).await.unwrap();
-        assert!(packs.len() > 1, "{packs:?}");
-
-        let tiny = cairn_codec::transfer::PackLimits::new(1024, 1_000_000, u64::MAX);
-        let refused = served(repository, &tip, &[], tiny).await.unwrap_err();
-        assert_eq!(refused.code, ObjectFetchFailureCode::ObjectExceedsPackLimit);
-        assert_eq!(refused.class, ObjectFetchFailureClass::Deterministic);
-        let object = refused.object.as_ref().unwrap();
-        assert!(object.path.as_deref().unwrap().starts_with("blob-"));
-        assert!(refused.detail.contains(&object.oid), "{}", refused.detail);
-
-        let unknown = served(repository, &"2".repeat(40), &[], small)
-            .await
-            .unwrap_err();
-        assert_eq!(unknown.code, ObjectFetchFailureCode::CommitUnresolvable);
-    }
-
-    #[tokio::test]
-    async fn an_unknown_have_does_not_fail_the_fetch_and_a_known_one_narrows_it() {
-        const UNKNOWN: &str = "1111111111111111111111111111111111111111";
-        let temp = tempfile::tempdir().unwrap();
-        let repository = temp.path();
-        let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
-                .args(args)
-                .current_dir(repository)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8(output.stdout).unwrap().trim().to_string()
-        };
-        git(&["init", "-b", "main", "-q"]);
-        std::fs::write(repository.join("base"), "base\n").unwrap();
-        git(&["add", "base"]);
-        git(&["commit", "-qm", "base"]);
-        let parent = git(&["rev-parse", "HEAD"]);
-        std::fs::write(repository.join("next"), "next\n").unwrap();
-        git(&["add", "next"]);
-        git(&["commit", "-qm", "next"]);
-        let tip = git(&["rev-parse", "HEAD"]);
-
-        let count = |haves: Vec<String>| {
-            let tip = tip.clone();
-            async move {
-                served(repository, &tip, &haves, Default::default())
-                    .await
-                    .unwrap()
-                    .iter()
-                    .sum::<u64>()
-            }
-        };
-        let full = count(vec![]).await;
-        assert_eq!(count(vec![UNKNOWN.to_string()]).await, full);
-        let narrowed = count(vec![UNKNOWN.to_string(), parent]).await;
-        assert!(
-            narrowed < full,
-            "{narrowed} objects is not fewer than {full}"
-        );
-    }
 
     #[test]
     fn canonical_validator_rejects_corrupt_pack_bytes() {

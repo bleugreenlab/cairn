@@ -207,9 +207,28 @@ pub struct HostMemoryGroup {
     pub this_runner_is_admission_authority: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct ObjectMirrorSettings {
+    pub store_cap_bytes: u64,
+    pub pack_cache_cap_bytes: u64,
+}
+
+impl Default for ObjectMirrorSettings {
+    fn default() -> Self {
+        Self {
+            store_cap_bytes: 32 << 30,
+            pack_cache_cap_bytes: 8 << 30,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetConfig {
+    /// Enrolled executors opted in to serve repository objects.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub object_mirrors: BTreeMap<String, ObjectMirrorSettings>,
     /// Explicit shared-host membership; disconnects never shrink this set.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub host_memory_groups: BTreeMap<String, HostMemoryGroup>,
@@ -1046,6 +1065,7 @@ impl FleetConfig {
         self.machine_roles.remove(Self::drain_key(&executor_id));
         self.publish_kinds.remove(Self::drain_key(&executor_id));
         self.weight_roots.remove(Self::drain_key(&executor_id));
+        self.object_mirrors.remove(Self::drain_key(&executor_id));
         self.machine_services.forget_machine(&display_name);
         Ok(receipt)
     }
@@ -1060,6 +1080,7 @@ impl FleetConfig {
         self.machine_roles.remove(Self::drain_key(executor_id));
         self.publish_kinds.remove(Self::drain_key(executor_id));
         self.weight_roots.remove(Self::drain_key(executor_id));
+        self.object_mirrors.remove(Self::drain_key(executor_id));
         Ok(())
     }
 
@@ -1509,6 +1530,18 @@ impl FleetConfig {
             validate_custom_profile_name(name)?;
             profile.validate(&known)?;
         }
+        for (key, caps) in &self.object_mirrors {
+            if !self.remote_executors.contains_key(key) {
+                return Err(format!(
+                    "objectMirrors names a machine that is not remotely enrolled: {key}"
+                ));
+            }
+            if caps.store_cap_bytes == 0 || caps.pack_cache_cap_bytes == 0 {
+                return Err(format!(
+                    "objectMirrors storage caps for {key} must be positive"
+                ));
+            }
+        }
         for (key, role) in &self.machine_roles {
             if !known.contains(key.as_str()) {
                 return Err(format!(
@@ -1551,6 +1584,7 @@ impl Default for FleetConfig {
             legacy_desktop_automation: None,
             executor_listener: None,
             drains: DrainState::default(),
+            object_mirrors: BTreeMap::new(),
             machine_roles: BTreeMap::new(),
             publish_kinds: BTreeMap::new(),
             weight_roots: BTreeMap::new(),

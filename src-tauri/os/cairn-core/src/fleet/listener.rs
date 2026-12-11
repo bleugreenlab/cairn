@@ -439,6 +439,7 @@ impl Fleet {
             advertisement: Arc::new(advertisement),
             warm_roots: Arc::new(warm_roots::WarmRootSet::from_inventory(warm_roots)),
             warm_roots_resync_requested: false,
+            object_link: Arc::default(),
             generation,
             sender,
             snapshot: Arc::default(),

@@ -81,6 +81,16 @@
 //!                              end and reports it under `skill_prompts`: used
 //!                              pages before and after, pages, rows rewritten,
 //!                              the longest write and the folds
+//!   backlog <db> <seconds>     apply pending migrations and fold their log,
+//!                              then drain the pre-7717 plain-pass rows of
+//!                              `check_test_results` exactly as the startup task
+//!                              does (`check_passes::drain_backlog`, production
+//!                              pacing) until the walk completes or `seconds`
+//!                              pass. Samples this process's resident size and
+//!                              physical footprint at each phase and every 1,000
+//!                              pages, and reports drain-phase growth alone, the
+//!                              rows folded, the control's state and used bytes
+//!                              (cairn/8866)
 //!   qosprobe                   the QoS class a plain `std::thread` gets when a
 //!                              user-initiated thread spawns it, which is how a
 //!                              production runtime worker spawns the checkpoint
@@ -137,6 +147,7 @@ async fn main() {
             archive(clone, archive_root, now, seconds, report).await
         }
         ["qosprobe"] => Ok(qos_probe()),
+        ["backlog", db, seconds] => backlog(db, seconds).await,
         ["passes", db, now, n] => passes(db, now, n, None).await,
         ["passes", db, now, n, folds] => passes(db, now, n, Some(folds)).await,
         ["foldfit", db, now, rules, windows, reps, max_seconds] => {
@@ -583,6 +594,147 @@ async fn archive(
     std::fs::write(out, serde_json::to_string_pretty(&doc).unwrap())
         .map_err(|e| format!("write {}: {e}", out.display()))?;
     Ok(doc)
+}
+
+/// This process's resident size (`ps`) and physical footprint (`vmmap
+/// --summary`, now and peak), in MB where they parse, at one point of a run.
+fn memory_sample(phase: &str, extra: Json) -> Json {
+    let pid = std::process::id().to_string();
+    let rss_mb = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+        .ok()
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+        .map(|kb| kb / 1024.0);
+    let footprint: Vec<String> = std::process::Command::new("vmmap")
+        .args(["--summary", &pid])
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|line| line.starts_with("Physical footprint"))
+                .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect()
+        })
+        .unwrap_or_default();
+    eprintln!("memory {phase}: rss {rss_mb:?} MB, {footprint:?}");
+    json!({"phase": phase, "rss_mb": rss_mb, "footprint": footprint, "at": extra})
+}
+
+/// The startup drain as it ships, for `limit`, sampling memory every `every`
+/// pages under `phase`.
+async fn drain_sampled(
+    db: &LocalDb,
+    limit: Duration,
+    every: usize,
+    phase: &str,
+    samples: &mut Vec<Json>,
+) -> Res<cairn_db::storage::check_passes::DrainReport> {
+    use cairn_db::storage::check_passes::{drain_backlog, DrainPacing};
+    let started = Instant::now();
+    drain_backlog(db, DrainPacing::PRODUCTION, |page, report| {
+        if report.pages.is_multiple_of(every) && page.rows_asked > 0 {
+            samples.push(memory_sample(
+                phase,
+                json!({"pages": report.pages, "folded": report.folded,
+                    "page_rows": page.rows_asked, "cursor": page.cursor,
+                    "s": started.elapsed().as_secs()}),
+            ));
+        }
+        started.elapsed() < limit
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+async fn one_i64(db: &LocalDb, sql: &'static str) -> Res<i64> {
+    db.query_opt_i64(sql, ())
+        .await
+        .map_err(|e| format!("{e}: {sql}"))
+        .map(|value| value.unwrap_or(0))
+}
+
+/// The memory question for the startup drain, in one run: sample this process
+/// at start, after the clone's pending migrations, after folding the log they
+/// left, and then every 1,000 pages of the drain exactly as it ships
+/// (`check_passes::drain_backlog` with `DrainPacing::PRODUCTION`: the page
+/// control, the rests, the yield) until `seconds` pass. Drain-phase growth is
+/// the last and the largest sample against the one after the fold.
+async fn backlog(path: &str, seconds: &str) -> Res<Json> {
+    use cairn_db::storage::check_passes::backlog_state;
+    use cairn_db::storage::history_pack::budget::used_bytes;
+    use cairn_db::storage::{MigrationRunner, TURSO_MIGRATIONS};
+    let limit = Duration::from_secs(
+        seconds
+            .parse()
+            .map_err(|_| format!("bad seconds {seconds}"))?,
+    );
+    let mut samples = vec![memory_sample("start", json!(null))];
+    let (db, open_s) = open(path).await?;
+    let migrated = Instant::now();
+    let applied = MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
+        .run(&db)
+        .await
+        .map_err(|e| format!("migrations: {e}"))?;
+    let migrate_s = migrated.elapsed().as_secs_f64();
+    samples.push(memory_sample("after migrations", json!(applied.len())));
+    let inherited = quiet_fold(&db).await?;
+    samples.push(memory_sample("after log fold", json!(null)));
+    let used_before = used_bytes(&db).await.map_err(|e| e.to_string())?;
+    let state_before = backlog_state(&db).await.map_err(|e| e.to_string())?;
+
+    let started = Instant::now();
+    let mut drain_samples = Vec::new();
+    let report = drain_sampled(&db, limit, 1_000, "drain", &mut drain_samples).await?;
+    let wall_s = started.elapsed().as_secs_f64();
+    drain_samples.push(memory_sample("drain end", json!(report.pages)));
+    // What holds the drain's growth: a fold drops folded row versions; closing
+    // the database drops the page caches, the pooled connections and the
+    // engine's store; a second drain from the reopened database shows whether
+    // growth restarts from the lower base at the same rate.
+    let release_fold = quiet_fold(&db).await?;
+    drain_samples.push(memory_sample("after fold", release_fold));
+    drop(db);
+    drain_samples.push(memory_sample("after close", json!(null)));
+    let (db, _) = open(path).await?;
+    drain_samples.push(memory_sample("reopened", json!(null)));
+    let again = drain_sampled(&db, limit / 3, 500, "second drain", &mut drain_samples).await?;
+    drain_samples.push(memory_sample("second drain end", json!(again.pages)));
+    let rss = |sample: &Json| sample["rss_mb"].as_f64().unwrap_or(0.0);
+    let after_fold = rss(&samples[2]);
+    let drain_peak = drain_samples.iter().map(rss).fold(0.0, f64::max);
+    let drain_last = drain_samples.last().map(rss).unwrap_or(0.0);
+    let state_after = backlog_state(&db).await.map_err(|e| e.to_string())?;
+    let used_after = used_bytes(&db).await.map_err(|e| e.to_string())?;
+    Ok(json!({
+        "open_s": open_s,
+        "migrations_applied": applied.len(),
+        "migrate_s": migrate_s,
+        "inherited_fold": inherited,
+        "state_before": format!("{state_before:?}"),
+        "wall_s": wall_s,
+        "pages": report.pages,
+        "folded": report.folded,
+        "rows_per_s": report.folded as f64 / wall_s.max(1e-9),
+        "longest_write_ms": report.longest_write.as_millis() as u64,
+        "yields": report.yields,
+        "stalls": report.stalls,
+        "folds": report.folds,
+        "state_after": format!("{state_after:?}"),
+        "max_rowid": one_i64(&db, "SELECT MAX(rowid) FROM check_test_results").await?,
+        "used_gb_before": used_before as f64 / 1e9,
+        "used_gb_after": used_after as f64 / 1e9,
+        "rss_mb_after_fold": after_fold,
+        "drain_rss_growth_mb_last": drain_last - after_fold,
+        "drain_rss_growth_mb_peak": drain_peak - after_fold,
+        "phases": samples,
+        "drain_samples": drain_samples,
+    }))
 }
 
 /// The skill prompt sharing walk (`storage::skill_prompts::share_page`) to

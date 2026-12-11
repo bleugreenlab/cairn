@@ -1405,6 +1405,14 @@ async fn merge_pr_for_job_past_barrier(
         Ok(None) => {},
         Err(error) => log::warn!("landing accepted but catch-up event lookup failed: {error}"),
     }
+    if merge_context.target_branch == resolved_default {
+        let repository = cairn_common::executor_protocol::RepositoryIdentity {
+            project_id: merge_context.project_id.clone(),
+            repository_id: merge_context.project_id.clone(),
+            object_format: cairn_common::executor_protocol::GitObjectFormat::Sha1,
+        };
+        orch.replicate_object_commit(&repository, &merged_commit);
+    }
     crate::orchestrator::catch_up::end_on_landing(
         orch, &db, &merge_context.project_id, &repo_path, &merge_context.source_branch,
     ).await;

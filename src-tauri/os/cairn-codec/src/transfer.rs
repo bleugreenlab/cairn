@@ -7,9 +7,12 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::pack_index::{index_pack, IndexBounds, IndexError};
 use crate::packfile::{pack_scratch_dir, ExecutionPack};
@@ -89,7 +92,7 @@ fn unframe_legacy_pack(bytes: &[u8]) -> Result<ExecutionPack, String> {
 
 const SHA1_HEX_LEN: usize = 40;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct PackLimits {
     max_pack_bytes: u64,
     max_object_count: u64,
@@ -619,6 +622,34 @@ impl std::fmt::Display for BoundedPackError {
     }
 }
 
+/// Stops a [`build_bounded_packs`] in progress. Cancelling kills the git
+/// child the build is waiting on (with its whole process group), waits for
+/// it, and the build returns [`BoundedPackError::Stopped`] with its spool
+/// removed. Clones share one flag.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// How often a cancellable child is checked for exit and for its token.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+fn cancelled() -> BoundedPackError {
+    BoundedPackError::Stopped("the pack build was cancelled".into())
+}
+
 /// One reachable object on its way into a pack.
 #[derive(Clone, Debug)]
 struct ListedObject {
@@ -642,12 +673,17 @@ struct ListedObject {
 /// rebuilt; one object that exceeds a limit alone is a deterministic refusal
 /// naming it. One pack exists at a time: `emit` owns it, and it is gone
 /// before the next is built.
+///
+/// `cancel` is checked between objects and polled while each git child runs;
+/// a cancelled build kills that child's process group, reaps it, removes its
+/// spool, and returns [`BoundedPackError::Stopped`].
 pub fn build_bounded_packs(
     repository: &Path,
     wants: &[String],
     haves: &[String],
     limits: PackLimits,
     scratch: &Path,
+    cancel: &CancelToken,
     emit: &mut dyn FnMut(ValidatedPackFile) -> Result<(), String>,
 ) -> Result<BoundedPackSummary, BoundedPackError> {
     if wants.is_empty() {
@@ -665,18 +701,32 @@ pub fn build_bounded_packs(
         args.push("--not");
         args.extend(haves.iter().map(String::as_str));
     }
-    git_to_file(repository, &args, None, &listed).map_err(BoundedPackError::Failed)?;
-    let sized = spool.path().join("sized");
-    git_to_file(
-        repository,
-        &[
-            "cat-file",
-            "--batch-check=%(objectname) %(objecttype) %(objectsize) %(objectsize:disk) %(rest)",
-        ],
-        Some(&listed),
-        &sized,
+    let git_command = |args: &[&str]| {
+        let mut command = Command::new("git");
+        command.current_dir(repository).args(args);
+        command
+    };
+    run_child(
+        git_command(&args),
+        ChildInput::Null,
+        ChildOutput::File(&listed),
+        &format!("git {}", args.join(" ")),
+        Some(cancel),
     )
-    .map_err(BoundedPackError::Failed)?;
+    .map_err(ChildError::into_pack_error)?;
+    let sized = spool.path().join("sized");
+    let size_args = [
+        "cat-file",
+        "--batch-check=%(objectname) %(objecttype) %(objectsize) %(objectsize:disk) %(rest)",
+    ];
+    run_child(
+        git_command(&size_args),
+        ChildInput::File(&listed),
+        ChildOutput::File(&sized),
+        "git cat-file --batch-check",
+        Some(cancel),
+    )
+    .map_err(ChildError::into_pack_error)?;
 
     // The on-disk size is the source's representation, which a pack can
     // grow past when it undeltifies, so batches aim at half the byte limit
@@ -689,6 +739,9 @@ pub fn build_bounded_packs(
     let mut batch: Vec<ListedObject> = Vec::new();
     let (mut batch_canonical, mut batch_disk) = (0u64, 0u64);
     for line in std::io::BufRead::lines(reader) {
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
         let line = line.map_err(|e| BoundedPackError::Failed(format!("reading spool: {e}")))?;
         let object = parse_listed_object(&line)?;
         let over = batch.len() as u64 + 1 > limits.max_object_count
@@ -700,6 +753,7 @@ pub fn build_bounded_packs(
                 std::mem::take(&mut batch),
                 limits,
                 spool.path(),
+                cancel,
                 emit,
                 &mut summary,
             )?;
@@ -711,7 +765,15 @@ pub fn build_bounded_packs(
         batch.push(object);
     }
     if !batch.is_empty() {
-        pack_batch(repository, batch, limits, spool.path(), emit, &mut summary)?;
+        pack_batch(
+            repository,
+            batch,
+            limits,
+            spool.path(),
+            cancel,
+            emit,
+            &mut summary,
+        )?;
     }
     Ok(summary)
 }
@@ -755,12 +817,16 @@ fn pack_batch(
     batch: Vec<ListedObject>,
     limits: PackLimits,
     scratch: &Path,
+    cancel: &CancelToken,
     emit: &mut dyn FnMut(ValidatedPackFile) -> Result<(), String>,
     summary: &mut BoundedPackSummary,
 ) -> Result<(), BoundedPackError> {
     let mut pending = vec![batch];
     while let Some(batch) = pending.pop() {
-        let built = build_candidate_pack(repository, &batch, scratch)?;
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let built = build_candidate_pack(repository, &batch, scratch, cancel)?;
         let packed_bytes = fs::metadata(&built.1).map(|meta| meta.len()).ok();
         match validate_pack_file(&built.1, limits, scratch) {
             Ok(validated) => {
@@ -809,6 +875,7 @@ fn build_candidate_pack(
     repository: &Path,
     batch: &[ListedObject],
     scratch: &Path,
+    cancel: &CancelToken,
 ) -> Result<(tempfile::TempDir, PathBuf), BoundedPackError> {
     let dir = scratch_tempdir(scratch, ".candidate-")
         .map_err(|e| BoundedPackError::Failed(format!("creating pack scratch under {e}")))?;
@@ -822,20 +889,28 @@ fn build_candidate_pack(
         }
         input.push('\n');
     }
-    let base_arg = base.to_string_lossy().into_owned();
-    let checksum = git(
-        repository,
-        &[
+    let mut command = Command::new("git");
+    command
+        .current_dir(repository)
+        .args([
             "pack-objects",
             "--quiet",
             TRANSPORT_DELTA_WINDOW,
             TRANSPORT_DELTA_DEPTH,
-            &base_arg,
-        ],
-        Some(input.as_bytes()),
-        &[],
+        ])
+        .arg(&base);
+    let checksum = run_child(
+        command,
+        ChildInput::Bytes(input.as_bytes()),
+        ChildOutput::Captured,
+        "git pack-objects",
+        Some(cancel),
     )
-    .map_err(|e| BoundedPackError::Failed(format!("building a pack: {e}")))?;
+    .map_err(|error| match error {
+        ChildError::Cancelled => cancelled(),
+        ChildError::Failed(e) => BoundedPackError::Failed(format!("building a pack: {e}")),
+    })?;
+    let checksum = String::from_utf8_lossy(&checksum);
     let checksum = checksum.trim();
     validate_oid(checksum).map_err(BoundedPackError::Failed)?;
     let pack = dir.path().join(format!("candidate-{checksum}.pack"));
@@ -1005,6 +1080,24 @@ pub fn shallow_boundary(repository: &Path, commit: &str) -> Result<Vec<String>, 
     Ok(shallow
         .into_iter()
         .filter(|boundary| reached.contains(boundary.as_str()))
+        .collect())
+}
+
+/// `commit`'s direct parents as `repository` sees them: none for a root commit
+/// or for one on the repository's shallow boundary, whose parents it does not
+/// hold.
+pub fn commit_parents(repository: &Path, commit: &str) -> Result<Vec<String>, String> {
+    validate_oid(commit)?;
+    let listed = git(
+        repository,
+        &["rev-list", "--parents", "-n", "1", commit],
+        None,
+        &[],
+    )?;
+    Ok(listed
+        .split_whitespace()
+        .skip(1)
+        .map(str::to_owned)
         .collect())
 }
 
@@ -1214,43 +1307,193 @@ fn copy_synced(from: &Path, to: &Path) -> Result<(), String> {
 
 /// Run git in `cwd` with its standard output written to `stdout` and its
 /// standard input, if any, read from a file: for listings too large to hold.
-fn git_to_file(
-    cwd: &Path,
-    args: &[&str],
-    stdin: Option<&Path>,
-    stdout: &Path,
-) -> Result<(), String> {
-    let mut command = Command::new("git");
-    command.current_dir(cwd).args(args);
-    run_to_file(command, stdin, stdout, &format!("git {}", args.join(" ")))
-}
-
 fn run_to_file(
-    mut command: Command,
+    command: Command,
     stdin: Option<&Path>,
     stdout: &Path,
     name: &str,
 ) -> Result<(), String> {
-    let output = File::create(stdout).map_err(|e| format!("creating {name} output: {e}"))?;
     let input = match stdin {
-        Some(path) => {
-            Stdio::from(File::open(path).map_err(|e| format!("opening {name} input: {e}"))?)
-        }
-        None => Stdio::null(),
+        Some(path) => ChildInput::File(path),
+        None => ChildInput::Null,
     };
-    let result = command
-        .stdin(input)
-        .stdout(Stdio::from(output))
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("spawning {name}: {e}"))?;
-    if !result.status.success() {
-        return Err(format!(
-            "{name} failed: {}",
-            String::from_utf8_lossy(&result.stderr).trim()
-        ));
+    run_child(command, input, ChildOutput::File(stdout), name, None)
+        .map(drop)
+        .map_err(ChildError::into_message)
+}
+
+/// What a child reads on its standard input.
+enum ChildInput<'a> {
+    Null,
+    File(&'a Path),
+    /// Written from a thread while the output drains, so a batch command
+    /// that answers each input line never deadlocks on full pipes.
+    Bytes(&'a [u8]),
+}
+
+/// Where a child's standard output goes.
+enum ChildOutput<'a> {
+    /// Created (truncated) and written directly, for listings too large to hold.
+    File(&'a Path),
+    /// Returned by [`run_child`].
+    Captured,
+}
+
+enum ChildError {
+    Cancelled,
+    Failed(String),
+}
+
+impl ChildError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Cancelled => "cancelled".into(),
+            Self::Failed(message) => message,
+        }
     }
-    Ok(())
+
+    fn into_pack_error(self) -> BoundedPackError {
+        match self {
+            Self::Cancelled => cancelled(),
+            Self::Failed(message) => BoundedPackError::Failed(message),
+        }
+    }
+}
+
+/// Run `command` to completion and return its captured standard output.
+///
+/// With a `cancel` token the child leads its own process group (on Unix) and
+/// is polled every [`CANCEL_POLL`]; a cancel kills the group, reaps the
+/// child, and answers [`ChildError::Cancelled`]. On Windows the child itself
+/// is killed: the git plumbing run here (`rev-list`, `cat-file`,
+/// `pack-objects`) starts no helpers of its own.
+fn run_child(
+    mut command: Command,
+    input: ChildInput<'_>,
+    output: ChildOutput<'_>,
+    name: &str,
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<u8>, ChildError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(ChildError::Cancelled);
+    }
+    let failed = |message: String| ChildError::Failed(message);
+    let stdin = match input {
+        ChildInput::Null => Stdio::null(),
+        ChildInput::File(path) => {
+            Stdio::from(File::open(path).map_err(|e| failed(format!("opening {name} input: {e}")))?)
+        }
+        ChildInput::Bytes(_) => Stdio::piped(),
+    };
+    let stdout = match output {
+        ChildOutput::File(path) => Stdio::from(
+            File::create(path).map_err(|e| failed(format!("creating {name} output: {e}")))?,
+        ),
+        ChildOutput::Captured => Stdio::piped(),
+    };
+    command.stdin(stdin).stdout(stdout).stderr(Stdio::piped());
+    #[cfg(unix)]
+    if cancel.is_some() {
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| failed(format!("spawning {name}: {e}")))?;
+    let writer = match input {
+        ChildInput::Bytes(bytes) => {
+            let bytes = bytes.to_vec();
+            let mut pipe = child.stdin.take().expect("stdin was piped");
+            Some(std::thread::spawn(move || pipe.write_all(&bytes)))
+        }
+        _ => None,
+    };
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        pipe.map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = pipe.read_to_end(&mut bytes);
+                bytes
+            })
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+    );
+    let waited = match cancel {
+        None => child.wait().map_err(|e| e.to_string()).map(Some),
+        Some(cancel) => wait_unless_cancelled(&mut child, cancel),
+    };
+    let stdout = stdout
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    let written = writer.map(|writer| writer.join());
+    let status = match waited {
+        Ok(Some(status)) => status,
+        Ok(None) => return Err(ChildError::Cancelled),
+        Err(error) => return Err(failed(format!("waiting for {name}: {error}"))),
+    };
+    if let Some(written) = written {
+        written
+            .map_err(|_| failed(format!("{name} input writer panicked")))?
+            .map_err(|e| failed(format!("writing {name} input: {e}")))?;
+    }
+    if !status.success() {
+        return Err(failed(format!(
+            "{name} failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        )));
+    }
+    Ok(stdout)
+}
+
+/// Wait for `child`, or kill its process group and reap it once `cancel`
+/// fires (`Ok(None)`).
+fn wait_unless_cancelled(
+    child: &mut Child,
+    cancel: &CancelToken,
+) -> Result<Option<std::process::ExitStatus>, String> {
+    loop {
+        if cancel.is_cancelled() {
+            kill_process_tree(child);
+            child.wait().map_err(|e| e.to_string())?;
+            return Ok(None);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) => std::thread::sleep(CANCEL_POLL),
+            Err(error) => {
+                kill_process_tree(child);
+                let _ = child.wait();
+                return Err(error.to_string());
+            }
+        }
+    }
+}
+
+/// Kill `child` and, on Unix, every process in the group it leads.
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // SAFETY: killpg only sends a signal; the group is the one this child
+        // was spawned to lead, and its leader has not been reaped yet, so the
+        // id cannot have been reused.
+        unsafe {
+            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -1311,42 +1554,24 @@ fn git(
     stdin: Option<&[u8]>,
     env: &[(OsString, OsString)],
 ) -> Result<String, String> {
-    let mut child = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .current_dir(cwd)
         .args(args)
-        .envs(env.iter().cloned())
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawning git {}: {e}", args.join(" ")))?;
-    // Batch plumbing commands write one response per input line. Writing all
-    // input before draining piped output deadlocks once both OS pipe buffers
-    // fill, which is routine for a clone-sized object closure.
-    let writer = stdin.map(|input| {
-        let input = input.to_vec();
-        let mut pipe = child.stdin.take().unwrap();
-        std::thread::spawn(move || pipe.write_all(&input))
-    });
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    if let Some(writer) = writer {
-        writer
-            .join()
-            .map_err(|_| format!("git {} input writer panicked", args.join(" ")))?
-            .map_err(|e| format!("writing git {} input: {e}", args.join(" ")))?;
-    }
-    if !output.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        .envs(env.iter().cloned());
+    let input = match stdin {
+        Some(bytes) => ChildInput::Bytes(bytes),
+        None => ChildInput::Null,
+    };
+    run_child(
+        command,
+        input,
+        ChildOutput::Captured,
+        &format!("git {}", args.join(" ")),
+        None,
+    )
+    .map(|stdout| String::from_utf8_lossy(&stdout).into_owned())
+    .map_err(ChildError::into_message)
 }
 
 fn validate_oids<'a>(oids: impl IntoIterator<Item = &'a String>) -> Result<(), String> {
@@ -1813,6 +2038,7 @@ mod tests {
             haves,
             limits,
             scratch,
+            &CancelToken::new(),
             &mut |pack| {
                 let alone = tempfile::tempdir().unwrap();
                 install_pack_file(&alone.path().join("objects"), &pack)?;
@@ -2040,6 +2266,7 @@ mod tests {
             &[],
             PackLimits::default(),
             scratch.path(),
+            &CancelToken::new(),
             &mut |pack| {
                 staged.push(StagedPack::from(install_pack_file(
                     &staging.path().join("objects"),
@@ -2064,5 +2291,85 @@ mod tests {
             );
         }
         prove_commit_closure(&objects, &[], &[], &tips[1], scratch.path()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_child_is_killed_with_its_whole_process_group_and_reaped() {
+        let cancel = CancelToken::new();
+        let pid_file = tempfile::NamedTempFile::new().unwrap();
+        let mut command = Command::new("sh");
+        // A grandchild in the same group outlives a kill of the leader alone.
+        command.args([
+            "-c",
+            &format!("sleep 30 & echo $$ > {}; wait", pid_file.path().display()),
+        ]);
+        let canceller = {
+            let cancel = cancel.clone();
+            let pid_file = pid_file.path().to_owned();
+            std::thread::spawn(move || {
+                while fs::read_to_string(&pid_file)
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                cancel.cancel();
+            })
+        };
+        let started = std::time::Instant::now();
+        let result = run_child(
+            command,
+            ChildInput::Null,
+            ChildOutput::Captured,
+            "sh",
+            Some(&cancel),
+        );
+        canceller.join().unwrap();
+        assert!(matches!(result, Err(ChildError::Cancelled)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let pgid: libc::pid_t = fs::read_to_string(pid_file.path())
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // The killed grandchild is an orphan, and stays a zombie member of the
+        // group until whichever process reaps orphans here (init, or a
+        // subreaper such as an executor) collects it. Give that a bound a
+        // surviving `sleep 30` could never meet.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let error = loop {
+            // SAFETY: signal 0 only probes for the group's existence.
+            let probe = unsafe { libc::killpg(pgid, 0) };
+            if probe == -1 {
+                break std::io::Error::last_os_error().raw_os_error();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the group must be gone"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(error, Some(libc::ESRCH));
+    }
+
+    #[test]
+    fn a_build_cancelled_before_it_starts_stops_and_leaves_no_spool() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (source, tips) = history(2, 512);
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let result = build_bounded_packs(
+            source.path(),
+            &[tips[1].clone()],
+            &[],
+            PackLimits::default(),
+            scratch.path(),
+            &cancel,
+            &mut |_| panic!("a cancelled build emits nothing"),
+        );
+        assert!(matches!(result, Err(BoundedPackError::Stopped(_))));
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
     }
 }

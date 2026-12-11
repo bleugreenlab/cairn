@@ -292,6 +292,11 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // for one metric read every five minutes.
     owned("metrics", "projects").budget(16),
     evict("metric_readings", Eviction::OldMetricReadings).budget(256),
+    // The object-plane grant journal (cairn/8794): a row per grant issued,
+    // served, refused or fallen back from, so its size follows fetch traffic.
+    // Authorization evidence, but evicted at 14 days rather than kept like
+    // `authorization_events`: a grant lives ten minutes.
+    evict("object_grant_events", Eviction::ObjectGrantEvents).budget(256),
     // An issue's success criteria (cairn/8651): a handful per issue, each
     // carrying its baseline and verdict as numbers, kept for the life of the
     // issue with no eviction, so calibration can be read over all of them.
@@ -481,8 +486,9 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     evict("check_transport_pins", Eviction::UnownedCheckTransports).budget(1),
     evict("check_transport_payloads", Eviction::UnownedCheckTransports).budget(64),
     // A row that is not a plain pass goes with its observation by cascade; the
-    // plain passes rows recorded before cairn/7717 are folded into
-    // `check_observation_passes` and deleted by the evictor.
+    // plain-pass rows recorded before cairn/7717 are folded into
+    // `check_observation_passes` and deleted by the backlog walk (cairn/8866),
+    // which this rule and a startup task share.
     evict("check_test_results", Eviction::PlainPassTestResults).budget(1_100),
     // One row per observation: a bitmap over the roster and a byte per pass.
     owned("check_observation_passes", "check_result_observations"),
@@ -814,6 +820,10 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     ),
     keep("archival_progress", "one row per maintenance pass"),
     keep(
+        "archive_remote_migration",
+        "one row: the archive's S3 migration totals",
+    ),
+    keep(
         "history_tier",
         "the catalog of history packs: the only list of them, and what sends reads to one",
     ),
@@ -828,6 +838,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("delegated_packet_backfill_state", MARKER),
     keep("cached_result_slimming_state", MARKER),
     keep("skill_prompt_sharing_state", MARKER),
+    keep("check_pass_backlog_state", MARKER),
     keep("attention_push_retirement_backfill", MARKER),
     keep("embedding_state", MARKER),
     keep("integrity_sweep_state", MARKER),
@@ -993,6 +1004,8 @@ const RESOLVED_NOTIFICATION_AGE_S: i64 = 7 * DAY_S;
 /// (`metric_readings.at_ms`); a criterion window older than that has no
 /// evidence left to judge.
 pub const METRIC_READING_AGE_S: i64 = 365 * DAY_S;
+/// An object grant journal row is kept for two weeks of `occurred_at`.
+pub const OBJECT_GRANT_EVENT_AGE_S: i64 = 14 * DAY_S;
 /// An ad-hoc compile identity not run for this long is forgotten: its next
 /// run stands on its class prior again and measures itself once.
 const AD_HOC_PROFILE_AGE_S: i64 = 30 * DAY_S;
@@ -1124,6 +1137,11 @@ pub(crate) const RESOLVED_NOTIFICATION_WALK: &str = "SELECT rowid FROM operator_
 /// time index. A `running` attempt is never deleted: recovery finalizes it.
 pub(crate) const METRIC_READING_WALK: &str = "SELECT id FROM metric_readings \
      WHERE at_ms < ?1 AND status <> 'running' ORDER BY at_ms, id LIMIT ?2";
+
+/// Grant journal rows that occurred before the cutoff, oldest first, read from
+/// the `occurred_at` index alone (it carries the rowid).
+pub(crate) const OBJECT_GRANT_EVENT_WALK: &str = "SELECT id FROM object_grant_events \
+     WHERE occurred_at < ?1 ORDER BY occurred_at LIMIT ?2";
 
 /// Ad-hoc identities' profiles last updated before the cutoff, as a seek on
 /// the primary key's `(identity_version, command_identity)` prefix.
@@ -1290,6 +1308,9 @@ pub enum Eviction {
     /// `metric_readings` observed more than [`METRIC_READING_AGE_S`] ago,
     /// successful and failed alike; a running attempt is never deleted.
     OldMetricReadings,
+    /// `object_grant_events` rows that occurred more than
+    /// [`OBJECT_GRANT_EVENT_AGE_S`] ago, every kind alike.
+    ObjectGrantEvents,
     /// `run_queue` rows whose execution, in this database, stopped being live
     /// (superseded, withdrawn, or its issue merged or closed) more than an hour
     /// ago. The queue drops these itself; this rule is the bound when no pass
@@ -1303,11 +1324,13 @@ pub enum Eviction {
     EndedPinMoves,
     /// `check_test_results` rows that are plain passes
     /// ([`check_passes::PLAIN_PASS_ROW`]), which runs before cairn/7717 stored
-    /// one per passing test. Each page folds its rows into their observation's
-    /// `check_observation_passes` and deletes them in the same write, so a test
-    /// never leaves both or neither. Every other row is kept. New runs write no
-    /// such rows, so once the history is folded a pass only reads past the kept
-    /// rows.
+    /// one per passing test. Each page ([`check_passes::fold_backlog_page`])
+    /// folds its rows into their observation's `check_observation_passes` and
+    /// deletes them in the same write, so a test never leaves both or neither.
+    /// Every other row is kept. The walk keeps its cursor in
+    /// `check_pass_backlog_state`, shared with the startup task that drains it
+    /// (cairn/8866), and once it has passed the last row every page is one
+    /// read: new runs write no such rows.
     PlainPassTestResults,
     /// Settled `check_requests` (`recorded`, `failed`, `cancelled`, `lost`):
     /// a write-cadence request a day after it settles once no wave of its job
@@ -1344,7 +1367,7 @@ pub enum Eviction {
 impl Eviction {
     /// The initial order before budget-driven rotation. Watchdog evidence gets
     /// the first runtime turn rather than waiting behind payload-heavy journals.
-    pub const ALL: [Eviction; 22] = [
+    pub const ALL: [Eviction; 23] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1357,6 +1380,7 @@ impl Eviction {
         Eviction::AdHocCommandProfiles,
         Eviction::ResolvedNotifications,
         Eviction::OldMetricReadings,
+        Eviction::ObjectGrantEvents,
         Eviction::FinishedRunQueueEntries,
         Eviction::GoneResolutionCleanups,
         Eviction::EndedPinMoves,
@@ -1383,6 +1407,7 @@ impl Eviction {
             Eviction::AdHocCommandProfiles => "ad_hoc_command_profiles",
             Eviction::ResolvedNotifications => "resolved_notifications",
             Eviction::OldMetricReadings => "old_metric_readings",
+            Eviction::ObjectGrantEvents => "object_grant_events",
             Eviction::FinishedRunQueueEntries => "finished_run_queue_entries",
             Eviction::GoneResolutionCleanups => "gone_resolution_cleanups",
             Eviction::EndedPinMoves => "ended_pin_moves",
@@ -1415,6 +1440,7 @@ impl Eviction {
             }
             Eviction::ResolvedNotifications => &["operator_notifications"],
             Eviction::OldMetricReadings => &["metric_readings"],
+            Eviction::ObjectGrantEvents => &["object_grant_events"],
             Eviction::FinishedRunQueueEntries => &["run_queue"],
             Eviction::GoneResolutionCleanups => &["resolution_cleanups"],
             Eviction::EndedPinMoves => &["inference_pin_moves"],
@@ -1514,6 +1540,18 @@ impl Eviction {
                 done,
             });
         }
+        if self == Eviction::PlainPassTestResults {
+            let page = check_passes::fold_backlog_page(db).await?;
+            return Ok(Page {
+                rows: page.folded,
+                bytes: 0,
+                select: Duration::ZERO,
+                write: page.write,
+                // A stalled walk is done for this pass; the stall's pause is
+                // in the state row, so the next pass sees it too.
+                done: page.completed || page.paused,
+            });
+        }
         if self == Eviction::PackedHistory {
             let cutoff = now.saturating_sub(cursor.history_window_secs);
             let page = history_pack::evict::page(db, now, cutoff, &mut cursor.packed).await?;
@@ -1539,6 +1577,7 @@ impl Eviction {
             Eviction::AdHocCommandProfiles => select_ad_hoc_profiles(db, now).await?,
             Eviction::ResolvedNotifications => select_resolved_notifications(db, now).await?,
             Eviction::OldMetricReadings => select_old_metric_readings(db, now).await?,
+            Eviction::ObjectGrantEvents => select_old_object_grant_events(db, now).await?,
             Eviction::FinishedRunQueueEntries => {
                 let cutoff = now - FINISHED_RUN_QUEUE_AGE_S;
                 select_flagged(db, "run_queue", RUN_QUEUE_WALK, cutoff, cursor).await?
@@ -1558,13 +1597,13 @@ impl Eviction {
                 let cutoff = (now - ENDED_PIN_MOVE_AGE_S) * 1_000;
                 select_flagged(db, "inference_pin_moves", PIN_MOVE_WALK, cutoff, cursor).await?
             }
-            Eviction::PlainPassTestResults => select_plain_passes(db, cursor).await?,
             Eviction::SettledCheckRequests => {
                 select_settled_check_requests(db, now, cursor).await?
             }
             Eviction::OldCheckCache | Eviction::OldCheckObservations => {
                 unreachable!("paged by check_retention_page")
             }
+            Eviction::PlainPassTestResults => unreachable!("paged by check_passes"),
             Eviction::PackedHistory => unreachable!("paged by history_pack::evict"),
             Eviction::QueueEvidence => unreachable!("paged by queue_evidence"),
             Eviction::UnownedCheckTransports => unreachable!("paged by check_transports"),
@@ -1574,33 +1613,6 @@ impl Eviction {
         let started = Instant::now();
         if rows > 0 && !selection.unlink_parents.is_empty() {
             delete_versions(db, &selection.unlink_parents, &selection.deletes).await?;
-        } else if rows > 0 && !selection.folds.is_empty() {
-            let folds = selection.folds.clone();
-            let deletes = selection.deletes.clone();
-            db.write(move |conn| {
-                let folds = folds.clone();
-                let deletes = deletes.clone();
-                Box::pin(async move {
-                    for fold in &folds {
-                        check_passes::record_plain_passes(
-                            conn,
-                            &fold.observation_id,
-                            &fold.project_id,
-                            &fold.check_name,
-                            &fold.passes,
-                        )
-                        .await?;
-                    }
-                    for (table, rowids) in deletes {
-                        if table == "run_queue" {
-                            retire_queue_rows(conn, &rowids, now).await?;
-                        }
-                        delete_rowids(conn, table, &rowids).await?;
-                    }
-                    Ok(())
-                })
-            })
-            .await?;
         } else if rows > 0 {
             let deletes = selection.deletes.clone();
             if deletes
@@ -2223,18 +2235,6 @@ struct Selection {
     /// Stored bytes of the selected rows, where the rule measures them
     /// ([`Eviction::measures_bytes`]).
     bytes: u64,
-    /// Plain passes the page's write records before it deletes their rows.
-    folds: Vec<PassFold>,
-}
-
-/// One observation's plain-pass rows a page folds.
-#[derive(Debug, Clone)]
-struct PassFold {
-    observation_id: String,
-    project_id: String,
-    check_name: String,
-    /// Each test with the duration its row recorded.
-    passes: Vec<(String, Option<i64>)>,
 }
 
 impl Selection {
@@ -2385,7 +2385,6 @@ fn journal_page(
         unlink_parents: Vec::new(),
         done,
         bytes: 0,
-        folds: Vec::new(),
     }
 }
 
@@ -2455,70 +2454,6 @@ async fn select_flagged(
     })
 }
 
-/// The plain-pass rows after the cursor's rowid, binding the cursor and the
-/// page size, each with its observation's project and check. A rowid range on
-/// the table filtered by the predicate, so a page reads past the rows it keeps
-/// without returning them.
-pub(crate) fn plain_pass_walk_sql() -> String {
-    format!(
-        "SELECT t.rowid, t.observation_id, t.test_id, t.duration_ms, o.project_id, o.check_name
-           FROM check_test_results t
-           JOIN check_result_observations o ON o.id = t.observation_id
-          WHERE t.rowid > ?1 AND {}
-          ORDER BY t.rowid LIMIT ?2",
-        check_passes::PLAIN_PASS_ROW
-    )
-}
-
-async fn select_plain_passes(db: &LocalDb, cursor: &mut Cursor) -> DbResult<Selection> {
-    let walked = db
-        .query_all(
-            plain_pass_walk_sql(),
-            (cursor.rowid, PAGE_ROWS as i64),
-            |row| {
-                Ok((
-                    row.i64(0)?,
-                    row.text(1)?,
-                    row.text(2)?,
-                    row.opt_i64(3)?,
-                    row.text(4)?,
-                    row.text(5)?,
-                ))
-            },
-        )
-        .await?;
-    if let Some((last, ..)) = walked.last() {
-        cursor.rowid = *last;
-    }
-    let done = walked.len() < PAGE_ROWS;
-    let mut rowids = Vec::with_capacity(walked.len());
-    let mut folds: Vec<PassFold> = Vec::new();
-    for (rowid, observation_id, test_id, duration_ms, project_id, check_name) in walked {
-        rowids.push(rowid);
-        match folds.last_mut() {
-            Some(fold) if fold.observation_id == observation_id => {
-                fold.passes.push((test_id, duration_ms));
-            }
-            _ => folds.push(PassFold {
-                observation_id,
-                project_id,
-                check_name,
-                passes: vec![(test_id, duration_ms)],
-            }),
-        }
-    }
-    Ok(Selection {
-        deletes: if rowids.is_empty() {
-            Vec::new()
-        } else {
-            vec![("check_test_results", rowids)]
-        },
-        folds,
-        done,
-        ..Selection::default()
-    })
-}
-
 async fn select_watchdog_lifecycle(db: &LocalDb, now: i64) -> DbResult<Selection> {
     let rowids = db
         .query_all(
@@ -2564,6 +2499,23 @@ async fn select_old_metric_readings(db: &LocalDb, now: i64) -> DbResult<Selectio
     Ok(Selection {
         done: rowids.len() < PAGE_ROWS,
         deletes: vec![("metric_readings", rowids)],
+        ..Selection::default()
+    })
+}
+
+/// `now` is seconds; `object_grant_events.occurred_at` is milliseconds.
+async fn select_old_object_grant_events(db: &LocalDb, now: i64) -> DbResult<Selection> {
+    let cutoff_ms = (now - OBJECT_GRANT_EVENT_AGE_S).saturating_mul(1_000);
+    let rowids = db
+        .query_all(
+            OBJECT_GRANT_EVENT_WALK,
+            (cutoff_ms, PAGE_ROWS as i64),
+            |row| row.i64(0),
+        )
+        .await?;
+    Ok(Selection {
+        done: rowids.len() < PAGE_ROWS,
+        deletes: vec![("object_grant_events", rowids)],
         ..Selection::default()
     })
 }
@@ -2687,7 +2639,6 @@ async fn select_terminal_streams(
                         unlink_parents: Vec::new(),
                         done,
                         bytes: 0,
-                        folds: Vec::new(),
                     },
                     next,
                 ))
@@ -2761,7 +2712,6 @@ async fn select_invalidated_codemaps(
                         unlink_parents: Vec::new(),
                         done,
                         bytes: 0,
-                        folds: Vec::new(),
                     },
                     next,
                 ))
@@ -2854,7 +2804,6 @@ async fn select_superseded_arcs(db: &LocalDb, cursor: &mut Cursor) -> DbResult<S
         unlink_parents: ids,
         done: false,
         bytes: 0,
-        folds: Vec::new(),
     })
 }
 
@@ -2937,7 +2886,6 @@ async fn select_settled_waits(db: &LocalDb, now: i64, cursor: &mut Cursor) -> Db
         unlink_parents: Vec::new(),
         done,
         bytes: 0,
-        folds: Vec::new(),
     })
 }
 
@@ -3055,7 +3003,6 @@ async fn select_settled_regenerations(
         },
         unlink_parents: Vec::new(),
         bytes: 0,
-        folds: Vec::new(),
     })
 }
 
@@ -3180,7 +3127,6 @@ async fn select_settled_check_requests(
         unlink_parents: Vec::new(),
         done: false,
         bytes: bytes as u64,
-        folds: Vec::new(),
     })
 }
 
@@ -3240,7 +3186,6 @@ async fn select_delivered_waves(
         unlink_parents: Vec::new(),
         done: over,
         bytes: bytes as u64,
-        folds: Vec::new(),
     })
 }
 
@@ -3381,7 +3326,6 @@ async fn select_settled_queue_entries(
         unlink_parents: Vec::new(),
         done,
         bytes: bytes.max(0) as u64,
-        folds: Vec::new(),
     })
 }
 

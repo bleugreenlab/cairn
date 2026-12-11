@@ -423,8 +423,10 @@ checks:
     - src-tauri/.cargo/**
     - src-tauri/rust-toolchain*
     - rust-toolchain*
-    # The command's import closure (it plans scoped builds with rust-related).
+    # The command's import closure (it plans scoped builds with rust-related,
+    # and takes the private crates from mirror-os).
     - scripts/workspace-hack.ts
+    - scripts/mirror-os.ts
     - scripts/lib/workspace-hack.ts
     - scripts/lib/rust-related.ts
     - scripts/lib/check-base.ts
@@ -524,6 +526,7 @@ checks:
     - src-tauri/os/cairn-core/src/fleet/colocated.rs
     - src-tauri/os/cairn-core/src/fleet/relay_authority.rs
     - src-tauri/os/cairn-core/src/fleet/residency_routes.rs
+    - src-tauri/os/cairn-core/src/fleet/object_mirrors.rs
     - src-tauri/os/cairn-core/src/fleet/purpose.rs
     - src-tauri/os/cairn-core/src/fleet/selection.rs
     - src-tauri/os/cairn-core/src/fleet/dispatch.rs

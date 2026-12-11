@@ -245,12 +245,21 @@ impl TieredContentStore {
         })
     }
 
+    /// The remote key `hash` is stored under: the prefix, then
+    /// `blobs/sha256/<ab>/<hash>`. Anything that writes or checks this store's
+    /// objects directly must use this key, never compose its own.
+    pub fn object_key(&self, hash: &str) -> Result<String, crate::keys::KeyError> {
+        Ok(format!("{}{}", self.prefix, blob_key(hash)?))
+    }
+
+    /// The remote this store is authoritative over.
+    pub fn backend(&self) -> &Arc<dyn BlobBackend> {
+        &self.backend
+    }
+
     fn key(&self, hash: &str) -> Result<String, ContentStoreError> {
-        Ok(format!(
-            "{}{}",
-            self.prefix,
-            blob_key(hash).map_err(|_| remote(StorageError::InvalidInput("sha256")))?
-        ))
+        self.object_key(hash)
+            .map_err(|_| remote(StorageError::InvalidInput("sha256")))
     }
 
     /// The owned task (not its caller) acquires the mutex and transfers it into

@@ -6599,6 +6599,7 @@ mod terminal_finalize_tests {
                     config: _,
                     operation,
                     granted_entry_id: _,
+                    object_routes: _,
                 } = message
                 else {
                     continue;

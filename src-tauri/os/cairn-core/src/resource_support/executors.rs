@@ -146,6 +146,7 @@ pub mod testing {
             connection_timeline: Vec::new(),
             project_eligibility: Vec::new(),
             room: None,
+            object_mirror: None,
         }
     }
 }

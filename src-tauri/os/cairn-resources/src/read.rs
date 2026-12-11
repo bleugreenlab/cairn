@@ -4755,7 +4755,7 @@ async fn executors_fleet_page(
         Err(error) => Err(error),
         Ok(json) => {
             let captured_at = cairn_core::internal::fleet::unix_time_ms();
-            let executors = orch.fleet.inspect_executors(captured_at);
+            let executors = orch.inspect_executors(captured_at);
             let warming_up = orch.fleet_warming_up(executors.len(), captured_at);
             let enrolled = orch.fleet.unattached_enrolled_remotes();
             let publishers = cairn_core::internal::fleet::publishers::fleet_publishers(
@@ -4948,7 +4948,7 @@ async fn executor_page(
                 return Err(error.to_string());
             }
             let captured_at = cairn_core::internal::fleet::unix_time_ms();
-            let executors = orch.fleet.inspect_executors(captured_at);
+            let executors = orch.inspect_executors(captured_at);
             let enrolled = orch.fleet.unattached_enrolled_remotes();
             let publishers = cairn_core::internal::fleet::publishers::fleet_publishers(
                 executors.iter().map(|executor| &executor.health),

@@ -67,15 +67,192 @@ pub struct DbState {
     pub local: Arc<LocalDb>,
     pub search_index: Arc<SearchIndex>,
     navigation_health: Arc<Mutex<NavigationHealth>>,
+    /// The private database's store when `storage.backend` is S3, for the
+    /// pass that drains the file archive into it.
+    remote_archive: Option<Arc<RemoteArchive>>,
 }
 
-/// Install the private database's archive: the file store its archived packs
-/// and segment blobs live in, rooted at the configured `archive.path` (by
-/// default `archive` in the Cairn home). Call once, after the private
-/// database's migrations and before anything archives or reconstructs.
-pub async fn install_private_archive(local: &LocalDb, config_dir: &std::path::Path) {
-    use crate::archival::progress;
+use crate::archival::remote::RemoteArchive;
+use cairn_config::storage::{StorageBackendSettings, StorageSettings};
+use cairn_storage::backend::BlobBackend;
+
+/// Install the private database's archive, the store its archived packs and
+/// segment blobs live in. Call once, after the private database's migrations
+/// and before anything archives or reconstructs.
+///
+/// With `storage.backend` local (the default) that is the file store at the
+/// configured `archive.path` (by default `archive` in the Cairn home). With S3
+/// it is a [`RemoteArchive`] over the bucket, reading through to the file
+/// archive until it is drained, and the returned handle is what the drain
+/// works against. Settings that cannot be used leave the file archive
+/// readable and refuse every write, so archival halts with the reason rather
+/// than writing somewhere the operator did not choose.
+pub async fn install_private_archive(
+    local: &Arc<LocalDb>,
+    config_dir: &Path,
+) -> Option<Arc<RemoteArchive>> {
+    install_archive_with(
+        local,
+        config_dir,
+        cairn_config::storage::load_storage_settings(config_dir),
+        |settings: StorageSettings| {
+            let local = local.clone();
+            async move {
+                crate::object_storage::s3_backend(local, &settings)
+                    .await?
+                    .map(|backend| Arc::new(backend) as Arc<dyn BlobBackend>)
+                    .ok_or_else(|| "storage.backend is not S3".to_string())
+            }
+        },
+    )
+    .await
+}
+
+/// [`install_private_archive`] with the settings already read and the S3
+/// backend's construction injected.
+pub(crate) async fn install_archive_with<F, Fut>(
+    local: &LocalDb,
+    config_dir: &Path,
+    storage: Result<StorageSettings, String>,
+    backend: F,
+) -> Option<Arc<RemoteArchive>>
+where
+    F: FnOnce(StorageSettings) -> Fut,
+    Fut: std::future::Future<Output = Result<Arc<dyn BlobBackend>, String>>,
+{
     let root = crate::config::settings::load_archive_settings(config_dir).root(config_dir);
+    let installed = match storage {
+        Ok(settings) if matches!(settings.backend, StorageBackendSettings::Local) => {
+            install_local_archive(local, &root).await;
+            return None;
+        }
+        Ok(settings) => install_remote_archive(local, config_dir, &root, settings, backend).await,
+        Err(error) => Err(error),
+    };
+    match installed {
+        Ok(archive) => {
+            if local.set_private_content_store(archive.clone()).is_err() {
+                log::warn!("archive: the private database already has a content store; keeping it");
+                return None;
+            }
+            Some(archive)
+        }
+        Err(reason) => {
+            log::error!(
+                "archive: storage.backend unusable ({reason}); archived content is readable from \
+                 {} but archival is paused until the storage settings are fixed",
+                root.display()
+            );
+            let store = crate::storage::FileContentStore::open_read_only(&root);
+            if local.set_private_content_store(Arc::new(store)).is_err() {
+                log::warn!("archive: the private database already has a content store; keeping it");
+            }
+            None
+        }
+    }
+}
+
+/// `path` with every existing ancestor resolved, so two paths compare by where
+/// they really are even when the tail does not exist yet.
+fn resolved(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => resolved(parent).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+async fn install_remote_archive<F, Fut>(
+    local: &LocalDb,
+    config_dir: &Path,
+    root: &Path,
+    settings: StorageSettings,
+    backend: F,
+) -> Result<Arc<RemoteArchive>, String>
+where
+    F: FnOnce(StorageSettings) -> Fut,
+    Fut: std::future::Future<Output = Result<Arc<dyn BlobBackend>, String>>,
+{
+    use crate::archival::progress;
+    let StorageBackendSettings::S3 {
+        endpoint,
+        bucket,
+        prefix,
+        local_cache_max_bytes,
+        ..
+    } = &settings.backend
+    else {
+        return Err("storage.backend is not S3".into());
+    };
+    let (endpoint, bucket, prefix, budget) = (
+        endpoint.clone(),
+        bucket.clone(),
+        prefix.clone().unwrap_or_default(),
+        *local_cache_max_bytes,
+    );
+    let cache_root = config_dir
+        .canonicalize()
+        .map_err(|error| format!("resolving {}: {error}", config_dir.display()))?
+        .join(cairn_common::home_retention::BLOB_CACHE_DIR);
+    let archive_root = resolved(root);
+    if cache_root.starts_with(&archive_root) || archive_root.starts_with(&cache_root) {
+        return Err(format!(
+            "the blob cache {} would overlap the archive {}",
+            cache_root.display(),
+            archive_root.display()
+        ));
+    }
+    let remote = backend(settings).await?;
+    let tiered = cairn_storage::tiered::TieredContentStore::open_with_prefix(
+        remote,
+        cache_root.clone(),
+        budget,
+        &prefix,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+
+    // The file archive this database used before, read through until the
+    // drain empties it. Opened without ever creating it: a fresh install on
+    // S3 never grows an `archive` directory. An unreadable record counts as
+    // one, so a possibly unmounted archive reads as offline, not as absent.
+    let recorded = match progress::load(local, progress::ARCHIVE_ROOT).await {
+        Ok(saved) => saved.cursor.is_some_and(|cursor| !cursor.is_empty()),
+        Err(error) => {
+            log::warn!("archive: reading the recorded archive root failed: {error}");
+            true
+        }
+    };
+    let legacy = (recorded || root.symlink_metadata().is_ok())
+        .then(|| crate::storage::FileContentStore::open_existing(root));
+    let legacy_state = match &legacy {
+        None => "none",
+        Some(store) if store.status().is_ok() => "online",
+        Some(_) => "offline",
+    };
+    let description = format!("s3 {endpoint} bucket {bucket} prefix {prefix:?}");
+    log::info!(
+        "archive: {description}; cache {} ({budget} bytes); legacy read-through {} ({legacy_state})",
+        cache_root.display(),
+        root.display(),
+    );
+    Ok(Arc::new(RemoteArchive::new(tiered, legacy, description)))
+}
+
+/// The file archive at `root`: created only where this database has never
+/// had one, so a missing archive reads as offline instead of as empty.
+async fn install_local_archive(local: &LocalDb, root: &Path) {
+    use crate::archival::progress;
+    if let Some(moved) = remote_objects_stranded(local).await {
+        log::error!(
+            "archive: {moved} archived objects were moved to the S3 bucket by \
+             archival::remote_migration and read as missing under storage.backend local; \
+             set storage.backend back to that bucket to read them"
+        );
+    }
+    let root = root.to_path_buf();
     let recorded = match progress::load(local, progress::ARCHIVE_ROOT).await {
         Ok(saved) => saved.cursor,
         Err(error) => {
@@ -125,13 +302,39 @@ pub async fn install_private_archive(local: &LocalDb, config_dir: &std::path::Pa
     }
 }
 
+/// How many archived objects the S3 drain has moved to (or found in) the
+/// bucket, when any: under local storage those read as missing.
+async fn remote_objects_stranded(local: &LocalDb) -> Option<i64> {
+    match crate::archival::remote_migration::status(local).await {
+        Ok(Some(status)) if status.moved_any() => {
+            Some(status.objects_migrated + status.objects_already_remote)
+        }
+        Ok(_) => None,
+        Err(error) => {
+            log::warn!("archive: {error}");
+            None
+        }
+    }
+}
+
 impl DbState {
     pub fn new(local: Arc<LocalDb>, search_index: Arc<SearchIndex>) -> Self {
         Self {
             local,
             search_index,
             navigation_health: Arc::new(Mutex::new(NavigationHealth::default())),
+            remote_archive: None,
         }
+    }
+
+    /// This state with the remote archive [`install_private_archive`] returned.
+    pub fn with_remote_archive(mut self, archive: Option<Arc<RemoteArchive>>) -> Self {
+        self.remote_archive = archive;
+        self
+    }
+
+    pub fn remote_archive(&self) -> Option<&Arc<RemoteArchive>> {
+        self.remote_archive.as_ref()
     }
 
     pub async fn for_project(&self, _project_key: &str) -> Arc<LocalDb> {
@@ -339,6 +542,7 @@ pub struct StartupRecovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::content_store::ContentStore;
     use crate::storage::SearchIndex;
 
     async fn db_state(name: &str) -> DbState {
@@ -348,10 +552,12 @@ mod tests {
         DbState::new(local, index)
     }
 
-    async fn storeless_private_db(dir: &std::path::Path) -> LocalDb {
-        LocalDb::open_migrated_without_archive_for_test(dir.join("cairn.db"))
-            .await
-            .unwrap()
+    async fn storeless_private_db(dir: &std::path::Path) -> Arc<LocalDb> {
+        Arc::new(
+            LocalDb::open_migrated_without_archive_for_test(dir.join("cairn.db"))
+                .await
+                .unwrap(),
+        )
     }
 
     #[tokio::test]
@@ -376,6 +582,126 @@ mod tests {
             .events_named("db-change")
             .iter()
             .all(|e| e["table"] == "navigation_availability"));
+    }
+
+    fn s3_settings() -> StorageSettings {
+        serde_json::from_value(serde_json::json!({"backend": {
+            "kind": "s3", "endpoint": "http://s3.test:9000", "region": "test",
+            "bucket": "cairn", "credentials": {"slot": "s3.cairn"}
+        }}))
+        .unwrap()
+    }
+
+    async fn install_s3(
+        db: &LocalDb,
+        home: &Path,
+        remote: Arc<cairn_storage::testing::MemoryBackend>,
+    ) -> Option<Arc<RemoteArchive>> {
+        install_archive_with(db, home, Ok(s3_settings()), |_| async move {
+            Ok(remote as Arc<dyn BlobBackend>)
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn s3_settings_install_the_remote_archive_without_creating_a_file_archive() {
+        use crate::storage::content_store::{content_hash, CACHE_MARKER};
+        let home = tempfile::tempdir().unwrap();
+        let db = storeless_private_db(home.path()).await;
+        let remote = cairn_storage::testing::MemoryBackend::new();
+        let archive = install_s3(&db, home.path(), remote.clone()).await.unwrap();
+        assert!(!home.path().join("archive").exists(), "never created on S3");
+        assert!(archive.legacy_root().is_none());
+        let cache = home
+            .path()
+            .join(cairn_common::home_retention::BLOB_CACHE_DIR);
+        assert!(cache.join(CACHE_MARKER).is_file());
+        let store = db.content_store().unwrap();
+        assert!(store.local_root().is_none());
+        let hash = content_hash(b"to the bucket");
+        store.put(&hash, b"to the bucket").await.unwrap();
+        assert!(remote.object(&archive.object_key(&hash).unwrap()).is_some());
+
+        // A home that has a file archive reads through it.
+        let home = tempfile::tempdir().unwrap();
+        let legacy = crate::storage::FileContentStore::open(home.path().join("archive"));
+        let old = content_hash(b"old");
+        legacy.put(&old, b"old").await.unwrap();
+        let db = storeless_private_db(home.path()).await;
+        let archive = install_s3(
+            &db,
+            home.path(),
+            cairn_storage::testing::MemoryBackend::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            archive.legacy_root(),
+            Some(home.path().join("archive").as_path())
+        );
+        assert_eq!(
+            db.content_store()
+                .unwrap()
+                .get(&old)
+                .await
+                .unwrap()
+                .unwrap(),
+            b"old"
+        );
+    }
+
+    #[tokio::test]
+    async fn unusable_storage_settings_leave_the_file_archive_read_only() {
+        use crate::storage::content_store::content_hash;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("archive");
+        let old = content_hash(b"old");
+        crate::storage::FileContentStore::open(&root)
+            .put(&old, b"old")
+            .await
+            .unwrap();
+        let db = storeless_private_db(home.path()).await;
+        let installed = install_archive_with(
+            &db,
+            home.path(),
+            Err("invalid storage.backend schema".into()),
+            |_| async { unreachable!("no backend is built from unusable settings") },
+        )
+        .await;
+        assert!(installed.is_none());
+        let store = db.content_store().unwrap();
+        assert_eq!(store.get(&old).await.unwrap().unwrap(), b"old");
+        let new = content_hash(b"new");
+        assert!(store.put(&new, b"new").await.is_err());
+        assert!(!root.join("objects").join(&new[..2]).join(&new).exists());
+        assert!(!home
+            .path()
+            .join(cairn_common::home_retention::BLOB_CACHE_DIR)
+            .exists());
+
+        // So does a backend that cannot be built.
+        let db = storeless_private_db(tempfile::tempdir().unwrap().path()).await;
+        let installed = install_archive_with(&db, home.path(), Ok(s3_settings()), |_| async {
+            Err("unknown project".to_string())
+        })
+        .await;
+        assert!(installed.is_none());
+        assert!(db.content_store().unwrap().put(&new, b"new").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn objects_moved_to_the_bucket_are_named_when_storage_is_local() {
+        let home = tempfile::tempdir().unwrap();
+        let db = storeless_private_db(home.path()).await;
+        assert_eq!(remote_objects_stranded(&db).await, None);
+        db.execute(
+            "INSERT INTO archive_remote_migration(id, objects_migrated, objects_already_remote, updated_at)
+             VALUES (1, 3, 1, 0)",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(remote_objects_stranded(&db).await, Some(4));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

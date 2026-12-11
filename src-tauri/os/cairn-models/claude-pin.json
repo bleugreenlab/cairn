@@ -1,16 +1,16 @@
 {
   "integration": 1,
-  "version": "2.1.345",
-  "reason": "Upstream latest bump from 2.1.341 with integration 1 unchanged; lands automatically only through the pinBump merge precondition, which requires claude-pin and claude-contract (macOS, Linux) passed on the PR head.",
+  "version": "2.1.346",
+  "reason": "Upstream latest bump from 2.1.345 with integration 1 unchanged; lands automatically only through the pinBump merge precondition, which requires claude-pin and claude-contract (macOS, Linux) passed on the PR head.",
   "skip": [],
   "packages": {
-    "darwin-arm64": { "sha256": "5aa4a299fe6fc9d03003c1e98684b2f27ccb9ebf0f29fd0467e98eacd5ab737c", "size": 317745840 },
-    "darwin-x64": { "sha256": "5e2e7f0ef52ea7de1d9e5442f23e9a2e5591ce534f29dc4aba4539629c4668f9", "size": 296998256 },
-    "linux-x64": { "sha256": "ae700e8ead0ca546017716bb07d708b13647de63e0cb9218eed14f3ec59139d6", "size": 303960936 },
-    "linux-arm64": { "sha256": "15c947b38f057fae24a172a02f236e5d08dab8377f2c7b152c41905f59975ac1", "size": 325969664 },
-    "linux-x64-musl": { "sha256": "9e126c423aca75b454ee768e5031b9457a490f6efc0e65177270b5be1d7f3ae1", "size": 299348432 },
-    "linux-arm64-musl": { "sha256": "3040a189f7deb9aa8b3b7736479083e78614e676e8031d62d61c62fcf77948a8", "size": 321679656 },
-    "win32-x64": { "sha256": "80e6fb7edc7adc550fb0845e47e0b260ab1b94bd7a32c12e501966723a0da6e2", "size": 307703968 },
-    "win32-arm64": { "sha256": "90d5dbb0a8d3f822da7b17703a11161c9d65db2ec8578c3c2086622b744387de", "size": 329312416 }
+    "darwin-arm64": { "sha256": "65f4f3b6c732e4207d2aec33a56242f7d56174de531c76ac7ac5af402dc62136", "size": 319535184 },
+    "darwin-x64": { "sha256": "f82a20200d901a49b42fcfba618eabcce33c6f51858f96220ab3c6634bc63fba", "size": 298533872 },
+    "linux-x64": { "sha256": "b76dfbed1b73751a5485bb8d44ea15325854909ac82010a77143b6210c220d06", "size": 305488744 },
+    "linux-arm64": { "sha256": "da5e5a2b886c5d1322ceaeb7f187007f7fb43bed5420e570d8de7f136d2f9efb", "size": 327739136 },
+    "linux-x64-musl": { "sha256": "8c07fd11c7a81970e15fd44fc94ebd1cb5afe83ffd013ef35fceab64185a15d2", "size": 300855760 },
+    "linux-arm64-musl": { "sha256": "316c7820a6f841eb7cffb2613ac39fe37d921d8e440a47d4b8f9c003c67ccbb5", "size": 323383592 },
+    "win32-x64": { "sha256": "04bb534359956e47bd24441143fa86687b55054b6fc4ed7951ae7428589a655a", "size": 309195424 },
+    "win32-arm64": { "sha256": "7bd754eda3b3f11d2a35920055bfdfeea2b5b9d8a7dd9d3cbbc0e3313b0fe7fe", "size": 331016352 }
   }
 }

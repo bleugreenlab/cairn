@@ -30,6 +30,13 @@ pub const MANAGED_OBJECTS_DIR: &str = "managed-objects";
 pub const PACK_SCRATCH_DIR: &str = "pack-scratch";
 /// The dependency catalog's directory under the build root.
 pub const DEPENDENCY_CATALOG_DIR: &str = "dependency-catalog";
+/// The object-plane mirror's store and pack spool under the build root: a
+/// disposable copy of the runner's Git objects, present only while the runner
+/// assigns this executor as a mirror.
+pub const OBJECT_MIRROR_DIR: &str = "object-mirror";
+/// The object-plane directory in the home: the executor's proof key, which
+/// binds the grants it is routed with to this machine.
+pub const OBJECT_PLANE_DIR: &str = "object-plane";
 /// The tool cache's directory under the build root.
 pub const TOOL_CACHE_DIR: &str = "tool-cache";
 /// The inference directory under the build root: everything the inference
@@ -482,6 +489,18 @@ impl ExecutorPaths {
 
     pub fn dependency_catalog(&self) -> PathBuf {
         self.build_root.join(DEPENDENCY_CATALOG_DIR)
+    }
+
+    /// See [`OBJECT_MIRROR_DIR`]. On the build root beside the managed
+    /// objects: everything in it is regenerable from the runner.
+    pub fn object_mirror(&self) -> PathBuf {
+        self.build_root.join(OBJECT_MIRROR_DIR)
+    }
+
+    /// See [`OBJECT_PLANE_DIR`]. In the home, not on the build root: the proof
+    /// key is machine identity and must survive a build-root move.
+    pub fn object_plane(&self) -> PathBuf {
+        self.home.join(OBJECT_PLANE_DIR)
     }
 
     /// Where tools a project's setup builds for itself are cached machine-wide,

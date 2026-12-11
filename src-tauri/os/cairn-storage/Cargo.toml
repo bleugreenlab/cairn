@@ -24,6 +24,7 @@ serde = { version = "1", features = ["derive"] }
 chrono = "0.4"
 httpdate = "1"
 log = "0.4"
+axum = { version = "0.8", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -34,4 +35,4 @@ tokio = { version = "1", features = ["test-util"] }
 
 [features]
 default = []
-test-utils = []
+test-utils = ["dep:axum"]

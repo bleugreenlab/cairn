@@ -24,6 +24,7 @@ pub mod canonical;
 pub mod check_evidence;
 pub mod check_identity;
 pub mod check_parsers;
+pub(crate) mod check_pass_backlog;
 pub mod check_placement;
 pub mod checkpoint_runs;
 pub mod checkpoints;

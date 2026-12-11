@@ -43,6 +43,8 @@ pub mod offload;
 mod pacing;
 pub mod pack;
 pub(crate) mod progress;
+pub mod remote;
+pub mod remote_migration;
 pub(crate) mod rewrite;
 pub mod sweep;
 

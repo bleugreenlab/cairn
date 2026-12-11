@@ -146,6 +146,18 @@ async fn every_selection_and_delete_seeks() {
     )
     .await;
     assert_seeks(&db, METRIC_READING_WALK, 2, "idx_metric_readings_at").await;
+    assert_seeks(
+        &db,
+        OBJECT_GRANT_EVENT_WALK,
+        2,
+        "idx_object_grant_events_occurred",
+    )
+    .await;
+    let plan = query_plan(&db, OBJECT_GRANT_EVENT_WALK, 2).await;
+    assert!(
+        !plan.iter().any(|line| crate::storage::plan_has_sort(line)),
+        "{plan:#?}"
+    );
     for walk in [SETTLED_WAIT_WALK, UNSTAMPED_WAIT_WALK] {
         assert_seeks(&db, walk, 3, "idx_agent_waits_settled").await;
         let plan = query_plan(&db, walk, 3).await;
@@ -204,7 +216,7 @@ async fn every_selection_and_delete_seeks() {
     for walk in [RUN_QUEUE_WALK, RESOLUTION_CLEANUP_WALK, PIN_MOVE_WALK] {
         assert_seeks(&db, walk, 3, ROWID).await;
     }
-    assert_seeks(&db, &plain_pass_walk_sql(), 2, ROWID).await;
+    assert_seeks(&db, &check_passes::backlog_walk_sql(), 3, ROWID).await;
     for walk in [CHECK_REQUEST_WALK, WRITE_WAVE_WALK] {
         assert_seeks(&db, walk, 2, ROWID).await;
     }
@@ -1684,6 +1696,43 @@ async fn only_resolved_notifications_past_the_window_are_evicted() {
     );
 }
 
+/// `count` grant journal rows named `<prefix>-<n>`, all occurring at `at` (unix
+/// seconds; the column is milliseconds).
+async fn insert_grant_events(db: &LocalDb, prefix: &str, count: usize, at: i64) {
+    db.execute_script(format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+         INSERT INTO object_grant_events (grant_id, kind, asserted_by_json, observed, occurred_at)
+         SELECT '{prefix}-' || i, 'issued', '{{}}', 'first_hand', {} FROM n",
+        at * 1_000
+    ))
+    .await
+    .unwrap();
+}
+
+/// Grant journal rows go after 14 days, whatever their kind, in pages of at
+/// most [`PAGE_ROWS`]; a row a second inside the window stays.
+#[tokio::test]
+async fn object_grant_events_go_after_fourteen_days_in_pages() {
+    let (_temp, db) = private_db().await;
+    let expired = PAGE_ROWS * 2 + 7;
+    insert_grant_events(&db, "old", expired, NOW - OBJECT_GRANT_EVENT_AGE_S - 1).await;
+    insert_grant_events(&db, "kept", 3, NOW - OBJECT_GRANT_EVENT_AGE_S + 1).await;
+    let report = run(&db, UNBOUNDED, &[Eviction::ObjectGrantEvents]).await;
+    let rule = &report.rules[0];
+    assert!(rule.error.is_none(), "{report}");
+    assert_eq!(rule.rows, expired, "{report}");
+    assert_eq!(rule.pages, 3, "{report}");
+    assert_eq!(rule.max_page_rows, PAGE_ROWS, "{report}");
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT grant_id FROM object_grant_events ORDER BY grant_id"
+        )
+        .await,
+        ["kept-1", "kept-2", "kept-3"]
+    );
+}
+
 #[tokio::test]
 async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
     let (_temp, db) = private_db().await;
@@ -2572,6 +2621,162 @@ async fn insert_observation(db: &LocalDb, id: &str) {
     .unwrap();
 }
 
+/// The backlog walk crosses kept history wider than its window, folds every
+/// plain pass with its duration, leaves every other row exactly as it was, and
+/// once past the last row every page is a read that changes nothing.
+#[tokio::test]
+async fn the_plain_pass_backlog_walk_crosses_sparse_history_and_then_stays_done() {
+    let (_temp, db) = private_db().await;
+    seed_owners(&db).await;
+    insert_observation(&db, "obs-old").await;
+    insert_observation(&db, "obs-new").await;
+    // Folded history leaves a few kept rows per window, far apart.
+    let gap = 3 * check_passes::BACKLOG_WINDOW_ROWIDS;
+    let plain_new = check_passes::BACKLOG_PAGE_ROWS + 100;
+    let mut script = format!(
+        "INSERT INTO check_test_results
+             (rowid, observation_id, test_id, status, duration_ms, attempt_count, flaky,
+              failure_excerpt, started_offset_ms)
+         VALUES (5, 'obs-old', 'kept-failed', 'failed', 9, 1, 0, 'boom', 3),
+                (10, 'obs-old', 'old-pass', 'passed', 120, 1, 0, NULL, NULL),
+                ({gap}, 'obs-old', 'kept-skip', 'skipped', NULL, 1, 0, NULL, NULL);
+         INSERT INTO check_test_results
+             (rowid, observation_id, test_id, status, duration_ms, attempt_count, flaky)
+         VALUES "
+    );
+    let values: Vec<String> = (1..=plain_new)
+        .map(|n| {
+            format!(
+                "({}, 'obs-new', 'new-{n:04}', 'passed', 40, 1, 0)",
+                gap + n as i64
+            )
+        })
+        .collect();
+    script.push_str(&values.join(","));
+    script.push(';');
+    db.execute_script(script).await.unwrap();
+
+    let mut pages = Vec::new();
+    loop {
+        let page = check_passes::fold_backlog_page(&db).await.unwrap();
+        assert!(page.folded <= page.rows_asked, "{page:?}");
+        assert!(
+            page.rows_asked <= check_passes::BACKLOG_PAGE_ROWS,
+            "{page:?}"
+        );
+        pages.push(page.folded);
+        if page.completed {
+            break;
+        }
+        assert!(pages.len() < 30, "the walk ends: {pages:?}");
+    }
+    // The first window's one pass, then two windows of kept rows only, each a
+    // page however few rows it holds; then the new observation, in pages
+    // sized by their holds.
+    assert_eq!(pages[..3], [1, 0, 0], "{pages:?}");
+    assert_eq!(pages.iter().sum::<usize>(), plain_new + 1);
+
+    let kept = db
+        .query_all(
+            "SELECT rowid, test_id, status, duration_ms, failure_excerpt, started_offset_ms
+               FROM check_test_results ORDER BY rowid",
+            (),
+            |row| {
+                Ok((
+                    row.i64(0)?,
+                    row.text(1)?,
+                    row.text(2)?,
+                    row.opt_i64(3)?,
+                    row.opt_text(4)?,
+                    row.opt_i64(5)?,
+                ))
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        kept,
+        vec![
+            (
+                5,
+                "kept-failed".into(),
+                "failed".into(),
+                Some(9),
+                Some("boom".into()),
+                Some(3)
+            ),
+            (gap, "kept-skip".into(), "skipped".into(), None, None, None),
+        ],
+        "a failed or skipped row is kept unchanged"
+    );
+    let placed = where_tests_are(&db, "obs-new").await;
+    assert_eq!(placed.len(), plain_new);
+    assert!(placed.values().all(|(row, pass)| !row && *pass));
+    let old = db
+        .read(|conn| Box::pin(async move { check_passes::plain_passes_of(conn, "obs-old").await }))
+        .await
+        .unwrap();
+    assert_eq!(old.len(), 1);
+    let duration = old[0].duration_ms.unwrap();
+    assert!((110..=130).contains(&duration), "{duration} ms");
+
+    let state = check_passes::backlog_state(&db).await.unwrap();
+    assert!(state.completed);
+    assert_eq!(state.folded, plain_new as i64 + 1);
+    assert_eq!(state.pages, pages.len() as i64);
+    assert!(
+        state.max_hold_ms >= 0 && state.resume_at.is_none(),
+        "{state:?}"
+    );
+
+    // Writers store no plain-pass rows, so a finished walk never looks again.
+    db.execute(
+        "INSERT INTO check_test_results (observation_id, test_id, status, attempt_count, flaky)
+         VALUES ('obs-old', 'late', 'passed', 1, 0)",
+        (),
+    )
+    .await
+    .unwrap();
+    let again = check_passes::fold_backlog_page(&db).await.unwrap();
+    assert!(again.completed && again.folded == 0, "{again:?}");
+    assert_eq!(check_passes::backlog_state(&db).await.unwrap(), state);
+}
+
+/// A stalled walk reads nothing until its pause runs out, then resumes where
+/// it stopped; the retention rule ends its pass on the stall.
+#[tokio::test]
+async fn a_stalled_backlog_walk_waits_out_its_pause_then_resumes() {
+    let (_temp, db) = private_db().await;
+    seed_owners(&db).await;
+    insert_observation(&db, "obs").await;
+    db.execute_script(
+        "INSERT INTO check_test_results (observation_id, test_id, status, duration_ms, attempt_count, flaky)
+         VALUES ('obs', 'a', 'passed', 5, 1, 0), ('obs', 'b', 'passed', 5, 1, 0);
+         UPDATE check_pass_backlog_state SET resume_at = unixepoch() + 600;",
+    )
+    .await
+    .unwrap();
+    let paused = check_passes::fold_backlog_page(&db).await.unwrap();
+    assert!(
+        paused.paused && !paused.completed && paused.folded == 0,
+        "{paused:?}"
+    );
+    let report = run(&db, UNBOUNDED, &[Eviction::PlainPassTestResults]).await;
+    assert_eq!(report.rows(), 0, "{report}");
+    assert!(report.rules[0].finished, "{report}");
+
+    db.execute(
+        "UPDATE check_pass_backlog_state SET resume_at = unixepoch() - 1",
+        (),
+    )
+    .await
+    .unwrap();
+    let page = check_passes::fold_backlog_page(&db).await.unwrap();
+    assert_eq!((page.folded, page.paused), (2, false), "{page:?}");
+    let state = check_passes::backlog_state(&db).await.unwrap();
+    assert_eq!(state.resume_at, None, "a page that did not stall clears it");
+}
+
 /// Every test of `observation` with whether it has a row and whether it is in
 /// the observation's plain passes.
 async fn where_tests_are(
@@ -2643,6 +2848,13 @@ async fn plain_pass_rows_fold_into_pass_sets_within_the_budget_and_resume() {
     .await
     .unwrap();
     let tests_before = where_tests_are(&db, "obs-a").await;
+    // Full pages from the start, so each pass's row budget is one page.
+    db.execute(
+        "UPDATE check_pass_backlog_state SET page_rows = ?1",
+        (PAGE_ROWS as i64,),
+    )
+    .await
+    .unwrap();
     assert_eq!(tests_before.len(), plain_a + 4);
 
     let budget = EvictorBudget {
@@ -2862,6 +3074,7 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
             .await
             .unwrap();
         }
+        Eviction::ObjectGrantEvents => insert_grant_events(db, "old", 1, NOW - 15 * DAY_S).await,
         Eviction::ResolvedNotifications => db
             .execute(
                 "INSERT INTO operator_notifications (kind, source_id, project_id, at, cause_open, resolved_at)

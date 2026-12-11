@@ -361,6 +361,7 @@ mod attached {
                         config,
                         operation,
                         granted_entry_id,
+                        object_routes: _,
                     } => {
                         if let ResidencyRuntimeConfig::Install(config) = config {
                             let pool = pool.clone();

@@ -26,6 +26,7 @@ pub mod machine_services;
 pub mod management;
 pub mod models;
 mod narrow_compile;
+mod object_mirrors;
 pub(crate) mod occupancy;
 pub(crate) mod operator_act;
 pub(crate) mod output_guard;
@@ -109,9 +110,7 @@ use cairn_common::pipe_health::PipeFloorWork;
 use cairn_common::wire_vocabulary::CellAdmissionKind;
 use cairn_uri::normalize_executor_name;
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use std::collections::BTreeMap;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1410,6 +1409,8 @@ pub struct Fleet {
     /// settings file does not. Attach stamps from it; the machine is never
     /// told.
     machine_roles: Arc<Mutex<HashMap<String, MachineRole>>>,
+    object_mirror_settings: Arc<Mutex<Option<BTreeMap<String, object_mirrors::MirrorOptIn>>>>,
+    object_mirror_refresh: Arc<Mutex<()>>,
     /// Each publisher's publication kinds, by executor identity; absent means
     /// [`PublicationKind::PUBLISHER_DEFAULT`]. A cache of
     /// [`FleetConfig::publish_kinds`], replaced whole by
@@ -2008,6 +2009,7 @@ struct ExecutorConnectionState {
     /// inventory and not yet had it, so a run of deltas against a base it
     /// does not hold asks once rather than once per delta.
     warm_roots_resync_requested: bool,
+    object_link: Arc<object_mirrors::ObjectLink>,
     generation: u64,
     sender: mpsc::UnboundedSender<ExecutorMessage>,
     /// Shared rather than owned so a placement pass can copy the connection

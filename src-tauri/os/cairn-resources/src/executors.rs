@@ -1888,6 +1888,43 @@ pub(crate) fn render_executor(executor: &ExecutorInspection) -> String {
     )
 }
 
+/// The `## Object mirror` section: what the runner's grant journal has seen of
+/// this machine as an object-plane mirror since the runner started. Nothing
+/// for a machine that is not an assigned mirror.
+fn render_object_mirror(executor: &ExecutorInspection) -> String {
+    let Some(counters) = &executor.object_mirror else {
+        return String::new();
+    };
+    let tally = |codes: &std::collections::BTreeMap<String, u64>| {
+        if codes.is_empty() {
+            "none".to_string()
+        } else {
+            codes
+                .iter()
+                .map(|(code, count)| format!("{code} {count}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    let builds = match (counters.build_ms_p50, counters.build_ms_p95) {
+        (Some(p50), Some(p95)) => format!("p50 {p50} ms, p95 {p95} ms"),
+        _ => "none yet".to_string(),
+    };
+    format!(
+        "## Object mirror\n- Grants issued: {}\n- Served: {} ({} built, {} coalesced, {} cached), {} bytes\n- Pack builds: {builds}\n- Refused: {}\n- Fallbacks to the runner: {}\n- Journal rows dropped: {}; failed writes: {}\n\n",
+        counters.issued,
+        counters.served,
+        counters.built,
+        counters.coalesced,
+        counters.cached,
+        counters.bytes,
+        tally(&counters.refused),
+        tally(&counters.fallbacks),
+        tally(&counters.dropped),
+        counters.write_failed,
+    )
+}
+
 /// `view=storage`: the machine page's storage block alone, with the quarantine
 /// census that sits under process ownership on the full page.
 pub(crate) fn render_executor_storage(executor: &ExecutorInspection) -> String {
@@ -2204,6 +2241,7 @@ pub(crate) fn render_executor_with_kills(
 
     out.push_str(&render_storage_block(executor));
     out.push('\n');
+    out.push_str(&render_object_mirror(executor));
 
     if let Some((configured, holdings)) = fleet.weight_roots_of(&executor.name) {
         out.push_str(&render_weight_roots(

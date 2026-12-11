@@ -2963,6 +2963,7 @@ fn repository_checks_declare_only_the_toolchains_their_lanes_require() {
             | "lockfile"
             | "licenses"
             | "rust-lint"
+            | "rust-lint-macos"
             | "rust-tests"
             | "external-host"
             | "codex-pin"

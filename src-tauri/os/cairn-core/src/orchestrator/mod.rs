@@ -2937,6 +2937,32 @@ impl Orchestrator {
             })
             .await;
         });
+        let orchestrator = self.object_grant_issuer();
+        if let Some(writer) = self
+            .object_plane
+            .grant_events
+            .writer(self.db.local.clone(), orchestrator)
+        {
+            self.spawn_detached(writer.run());
+        }
+        // Retry an unavailable sealed store and retire expired verifying keys
+        // from any mirror that stayed connected across the grace window.
+        let mirror_orch = self.clone();
+        self.spawn_detached(async move {
+            let interval = std::time::Duration::from_secs(30);
+            let mut ticks =
+                tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let orch = mirror_orch.clone();
+                orch.object_plane.prune_replication();
+                let _ = tokio::task::spawn_blocking(move || {
+                    orch.refresh_object_mirror_assignments(None)
+                })
+                .await;
+            }
+        });
         // Workspace config views are derived copies: retire stale ones, and
         // the `preparing-*` directories a crash left, now and daily.
         let config_dir = self.config_dir.clone();
@@ -3633,6 +3659,53 @@ impl Orchestrator {
                 "history pack: off ({PACK_ENV}={pack_setting:?}); no history packs are written"
             );
         }
+        // The archive drain, only under an S3 backend with a file archive to
+        // empty: hourly while objects remain, then on the sweep's cadence to
+        // re-check. It serializes with the other passes on the archival permit.
+        use crate::archival::remote_migration::{
+            should_spawn, MIGRATE_ENV, MIGRATE_FIRST_PASS_DELAY, MIGRATE_INTERVAL,
+        };
+        let migrate_setting = std::env::var(MIGRATE_ENV).ok();
+        if let Some(archive) = self.db.remote_archive().cloned() {
+            if should_spawn(Some(&archive), migrate_setting.as_deref()) {
+                log::info!(
+                    "archive migration: on ({MIGRATE_ENV}={migrate_setting:?}), draining {} to {}, first pass in {}s",
+                    archive.legacy_root().map(|root| root.display().to_string()).unwrap_or_default(),
+                    archive.description(),
+                    MIGRATE_FIRST_PASS_DELAY.as_secs(),
+                );
+                let db = self.db.local.clone();
+                cairn_common::task::spawn(async move {
+                    tokio::time::sleep(MIGRATE_FIRST_PASS_DELAY).await;
+                    loop {
+                        let report = crate::archival::remote_migration::run_migration_pass(
+                            &db,
+                            &archive,
+                            crate::archival::remote_migration::MigrateBudget::PRODUCTION,
+                        )
+                        .await;
+                        if report.halted.is_some()
+                            || !report.failed.is_empty()
+                            || !report.corrupt.is_empty()
+                        {
+                            log::warn!("archive migration: {report}");
+                        } else {
+                            log::info!("archive migration: {report}");
+                        }
+                        tokio::time::sleep(if report.settled {
+                            crate::archival::sweep::SWEEP_INTERVAL
+                        } else {
+                            MIGRATE_INTERVAL
+                        })
+                        .await;
+                    }
+                });
+            } else if archive.legacy_root().is_some() {
+                log::warn!(
+                    "archive migration: off ({MIGRATE_ENV}={migrate_setting:?}); the file archive stays where it is and is read through"
+                );
+            }
+        }
         // The retention evictor beside it, on its own shorter interval: its
         // passes are bounded, so a backlog clears over many short passes rather
         // than one long one. The first pass waits a full interval so it never
@@ -3772,6 +3845,36 @@ impl Orchestrator {
     pub fn spawn_skill_prompt_sharing(&self) {
         let orch = self.clone();
         cairn_common::task::spawn(async move { orch.run_skill_prompt_sharing().await });
+    }
+
+    /// Fold the plain-pass rows `check_test_results` kept from before
+    /// cairn/7717 into pass sets (cairn/8866), resuming wherever the last
+    /// start stopped. Gated by `check_pass_backlog_state`, so once the walk
+    /// has finished every later start pays one read.
+    pub async fn run_check_pass_backlog(&self) {
+        use crate::execution::check_pass_backlog::drain_check_pass_backlog;
+        match drain_check_pass_backlog(&self.db.local).await {
+            Ok(Some(report)) => log::info!(
+                "check pass backlog: folded {} rows in {} pages, longest write {} ms, \
+                 stood aside {} time(s), stalled {} time(s), {} fold(s){}",
+                report.folded,
+                report.pages,
+                report.longest_write.as_millis(),
+                report.yields,
+                report.stalls,
+                report.folds,
+                if report.completed { "; complete" } else { "" },
+            ),
+            Ok(None) => {}
+            Err(e) => log::warn!("check pass backlog failed: {e}"),
+        }
+    }
+
+    /// [`Self::run_check_pass_backlog`] on its own task: its first walk folds
+    /// tens of millions of rows on a long-lived store.
+    pub fn spawn_check_pass_backlog(&self) {
+        let orch = self.clone();
+        cairn_common::task::spawn(async move { orch.run_check_pass_backlog().await });
     }
 
     /// Spawn the live recipe scheduler: a detached loop that fires

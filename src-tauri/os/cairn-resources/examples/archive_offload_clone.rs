@@ -176,11 +176,13 @@ fn check_archive(path: &str) -> Res<()> {
     Ok(())
 }
 
-async fn open(path: &str, archive: Option<&str>) -> Res<(LocalDb, f64)> {
+async fn open(path: &str, archive: Option<&str>) -> Res<(std::sync::Arc<LocalDb>, f64)> {
     let started = Instant::now();
-    let db = LocalDb::open(path)
-        .await
-        .map_err(|e| format!("open {path}: {e}"))?;
+    let db = std::sync::Arc::new(
+        LocalDb::open(path)
+            .await
+            .map_err(|e| format!("open {path}: {e}"))?,
+    );
     MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
         .run(&db)
         .await

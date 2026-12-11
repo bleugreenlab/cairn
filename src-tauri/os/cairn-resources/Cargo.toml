@@ -55,6 +55,7 @@ libc = "0.2"
 [dev-dependencies]
 # The shared integration fixtures serve the executor relay over HTTP.
 axum = { version = "0.8", features = ["ws"] }
+cairn-object-serve = { path = "../cairn-object-serve" }
 # The pages surface tests probe the nested-sandbox headless renderer.
 cairn-sandbox = { path = "../cairn-sandbox" }
 # The embedded executor relaunches a test binary as its launch-broker helper.

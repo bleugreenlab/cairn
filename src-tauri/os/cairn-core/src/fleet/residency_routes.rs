@@ -1517,23 +1517,22 @@ impl Fleet {
                 );
             }
             let granted_request = acquisition;
+            let mut message = ExecutorMessage::ResidencyRequest {
+                correlation_id,
+                config: ResidencyRuntimeConfig::Install(prepared.executor_config.clone()),
+                operation: ResidencyOperation::Acquire {
+                    request: Box::new(granted_request.clone()),
+                },
+                granted_entry_id: Some(entry_id.clone()),
+                object_routes: Vec::new(),
+            };
+            let object_route =
+                self.attach_object_route(orch, &attempt_request, &selected, &mut message);
             if self
-                .send_new_admission(
-                    &selected,
-                    &placement,
-                    // Ordinary placement materializes a new environment.
-                    false,
-                    ExecutorMessage::ResidencyRequest {
-                        correlation_id,
-                        config: ResidencyRuntimeConfig::Install(prepared.executor_config.clone()),
-                        operation: ResidencyOperation::Acquire {
-                            request: Box::new(granted_request.clone()),
-                        },
-                        granted_entry_id: Some(entry_id.clone()),
-                    },
-                )
+                .send_new_admission(&selected, &placement, false, message)
                 .is_err()
             {
+                drop(object_route);
                 drop(dispatch);
                 if matches!(
                     self.queue.state_of(&entry_id),
@@ -1546,6 +1545,9 @@ impl Fleet {
                     "executor connection closed while granting residency acquisition",
                     None,
                 );
+            }
+            if let Some(route) = object_route {
+                route.delivered(&prepared.object_plane);
             }
             shared_grant.delivered();
             entry_guard.granted_to = Some(selected.executor_id.clone());
@@ -1563,10 +1565,10 @@ impl Fleet {
                 {
                     ResidencyGrantAnswer::Rebound { generation } => {
                         if let Some(rx) = self.redispatch_rebound_acquisition(
+                            (orch, &attempt_request),
                             &mut dispatch,
                             &entry_id,
-                            &selected.executor_id,
-                            generation,
+                            (&selected.executor_id, generation),
                             &granted_request,
                             &prepared.executor_config,
                         ) {
@@ -1712,12 +1714,12 @@ impl Fleet {
     /// correlation is forgotten first, so a late answer to it is dropped rather
     /// than delivered twice. `None` means no connection holds that generation
     /// right now; the caller keeps waiting and the next rebind asks again.
-    pub(super) fn redispatch_rebound_acquisition(
+    fn redispatch_rebound_acquisition(
         &self,
+        (orch, request): (&Orchestrator, &CellRequest),
         dispatch: &mut ResidencyDispatchGuard,
         entry_id: &str,
-        executor_id: &str,
-        generation: u64,
+        (executor_id, generation): (&str, u64),
         acquisition: &ResidencyAcquireRequest,
         config: &ExecutorConfig,
     ) -> Option<oneshot::Receiver<ResidencyResult>> {
@@ -1755,14 +1757,21 @@ impl Fleet {
         );
         // A send the new link refuses leaves the waiter bound to this
         // generation; the link that replaces it rebinds the claim again.
-        let _ = selected.sender.send(ExecutorMessage::ResidencyRequest {
+        let mut message = ExecutorMessage::ResidencyRequest {
             correlation_id,
             config: ResidencyRuntimeConfig::Install(config.clone()),
             operation: ResidencyOperation::Acquire {
                 request: Box::new(acquisition.clone()),
             },
             granted_entry_id: None,
-        });
+            object_routes: Vec::new(),
+        };
+        let route = self.attach_object_route(orch, request, &selected, &mut message);
+        if selected.sender.send(message).is_ok() {
+            if let Some(route) = route {
+                route.delivered(&orch.object_plane);
+            }
+        }
         Some(rx)
     }
 
@@ -2121,11 +2130,12 @@ impl Fleet {
             }
         }
         let correlation_id = uuid::Uuid::new_v4().to_string();
-        let message = ExecutorMessage::ResidencyRequest {
+        let mut message = ExecutorMessage::ResidencyRequest {
             correlation_id: correlation_id.clone(),
             config: executor_config,
             operation,
             granted_entry_id: None,
+            object_routes: Vec::new(),
         };
         if let Err(diagnostic) = drain_projection::validate_launch_frame(&message) {
             return residency_core_failure(
@@ -2235,6 +2245,11 @@ impl Fleet {
             &operation,
             ResidencyOperation::Acquire { .. } | ResidencyOperation::StartProcess { .. }
         );
+        // Only a refresh has a fresh object transfer in this RPC. A start
+        // runs inside the materialization already held by the residency.
+        let object_route = object_request
+            .as_ref()
+            .and_then(|request| self.attach_object_route(orch, request, &selected, &mut message));
         let sent = if new_admission {
             // The refusal's own words reach the caller: a standing drain names
             // its owner, reason and generation, which "connection closed"
@@ -2272,6 +2287,9 @@ impl Fleet {
                 .unwrap()
                 .remove(&correlation_id);
             return residency_core_failure(kind, diagnostic, None);
+        }
+        if let Some(route) = object_route {
+            route.delivered(&orch.object_plane);
         }
         let result = match self
             .await_link_bound_response(rx, &selected.executor_id, selected.generation)
@@ -3829,6 +3847,7 @@ impl Fleet {
                 correlation_id: uuid::Uuid::new_v4().to_string(),
                 config: ResidencyRuntimeConfig::NotRequired,
                 operation: ResidencyOperation::Release { fence },
+                object_routes: Vec::new(),
             },
         );
     }

@@ -1222,6 +1222,7 @@ fn make_delta_objects_available(
         Ok(installed.pack_path)
     };
     let installed = install().map_err(DeltaNotInstalled::staged)?;
+    orch.replicate_object_commit(&receipt.coordinate.repository, &delta.delta_commit);
     Ok((true, Some(installed)))
 }
 

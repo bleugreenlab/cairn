@@ -41,6 +41,7 @@ pub mod logging;
 pub mod maintenance;
 pub mod memory;
 pub mod net;
+pub mod object_grant;
 pub mod operator_stop;
 pub mod path_suffix;
 pub mod paths;
@@ -94,6 +95,7 @@ mod base_wire_edges {
         "executor_protocol",
         "executor_protocol_ledger",
         "link_transport",
+        "object_grant",
         "toolchain_requirements",
     ];
 

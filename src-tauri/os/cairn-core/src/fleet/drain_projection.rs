@@ -674,6 +674,7 @@ mod tests {
                 execution_residency: None,
                 node_scratch: None,
             }),
+            object_routes: Vec::new(),
         };
         let mut process: ResidentProcessSpec =
             serde_json::from_value(serde_json::json!({"program": "bun"})).unwrap();
@@ -702,6 +703,7 @@ mod tests {
                 reservation: None,
             },
             granted_entry_id: None,
+            object_routes: Vec::new(),
         };
         vec![grant, resident]
     }

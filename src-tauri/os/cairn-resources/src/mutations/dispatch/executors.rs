@@ -59,6 +59,10 @@ struct ConfigureRequest {
     /// removes them.
     #[serde(alias = "weight_roots")]
     weight_roots: Option<Vec<String>>,
+    /// Make this remotely enrolled machine an object-plane mirror with these
+    /// caps, or withdraw it (`null`). Absent leaves it as it is.
+    #[serde(alias = "object_mirror", default, deserialize_with = "present_or_null")]
+    object_mirror: Option<Option<cairn_config::fleet::ObjectMirrorSettings>>,
 }
 
 impl ConfigureRequest {
@@ -76,6 +80,7 @@ impl ConfigureRequest {
             || self.build_root.is_some()
             || self.memory_diagnostic.is_some()
             || self.weight_roots.is_some()
+            || self.object_mirror.is_some()
     }
 
     fn diagnostic_generation(&self) -> Result<u64, &'static str> {
@@ -89,6 +94,7 @@ impl ConfigureRequest {
             || self.repaired.is_some()
             || self.build_root.is_some()
             || self.weight_roots.is_some()
+            || self.object_mirror.is_some()
         {
             return Err("memoryDiagnostic cannot be combined with configuration changes");
         }
@@ -98,11 +104,12 @@ impl ConfigureRequest {
 }
 
 /// Tell an absent key (`None`) from an explicit `null` (`Some(None)`).
-fn present_or_null<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
 {
-    <Option<String> as serde::Deserialize>::deserialize(deserializer).map(Some)
+    <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
 fn present_diagnostic<'de, D>(
@@ -599,6 +606,12 @@ pub(super) async fn dispatch(
                 if let Some(roots) = &request.weight_roots {
                     applied.push(
                         management::set_weight_roots(orch, name, roots.clone())
+                            .map_err(|error| build_failure(index, item, error))?,
+                    );
+                }
+                if let Some(settings) = request.object_mirror {
+                    applied.push(
+                        management::set_object_mirror(orch, name, settings)
                             .map_err(|error| build_failure(index, item, error))?,
                     );
                 }

@@ -5125,11 +5125,17 @@ pub(crate) mod tests {
     }
     /// A run's plain passes are its pass set, one row, and every other outcome
     /// is a row (cairn/7717): N plain passes and M other outcomes write M rows,
-    /// and the observation reads back with every test and the same counts.
+    /// and the observation reads back with every test and the same counts. The
+    /// run is red, because the split does not depend on the verdict: a pass in
+    /// a failed observation is in the set with its duration, and its failed
+    /// row reads back whole (testing's rules for cairn/8866).
     #[tokio::test]
     async fn a_recorded_run_stores_rows_only_for_what_did_not_plainly_pass() {
         let db = cache_db().await;
         let mut write = observation("obs-split", "commit-split", "env-split");
+        write.verdict = "failed".into();
+        write.exit_code = 100;
+        write.reusable = false;
         let row = |id: &str, status: &str| CheckTestResultRow {
             test_id: id.to_string(),
             status: status.to_string(),

@@ -78,6 +78,8 @@ pub struct BackendCheck {
     pub bucket: Option<String>,
     pub listed: usize,
     pub truncated: bool,
+    /// The file archive's drain into the bucket, once it has run.
+    pub migration: Option<crate::archival::remote_migration::MigrationStatus>,
 }
 
 /// [`check`] against the workspace settings in `config_dir`, read fresh.
@@ -97,6 +99,7 @@ pub async fn check_configured(
 /// answer. `Err` is the broker's refusal, the store's reason, or the
 /// remote's error, never a credential.
 pub async fn check(db: Arc<LocalDb>, settings: &StorageSettings) -> Result<BackendCheck, String> {
+    let migration = crate::archival::remote_migration::status(&db).await?;
     let Some(backend) = s3_backend(db, settings).await? else {
         return Ok(BackendCheck {
             backend: "local",
@@ -104,6 +107,7 @@ pub async fn check(db: Arc<LocalDb>, settings: &StorageSettings) -> Result<Backe
             bucket: None,
             listed: 0,
             truncated: false,
+            migration,
         });
     };
     let StorageBackendSettings::S3 { bucket, prefix, .. } = &settings.backend else {
@@ -121,6 +125,7 @@ pub async fn check(db: Arc<LocalDb>, settings: &StorageSettings) -> Result<Backe
         bucket: Some(bucket.clone()),
         listed: page.entries.len(),
         truncated: page.next_token.is_some(),
+        migration,
     })
 }
 

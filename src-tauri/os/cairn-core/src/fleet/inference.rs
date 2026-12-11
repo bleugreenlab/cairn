@@ -518,7 +518,7 @@ impl Fleet {
     /// The machines that may serve weights to a start headed by `target`,
     /// with `target`'s own holdings; `None` when `target` cannot take peer
     /// sources (detached, or older than peer transfer). A holder is attached,
-    /// not `target`, new enough to serve, not a publisher, and not one
+    /// not `target`, not a publisher, and not one
     /// `target` recently could not reach. A drained machine still serves:
     /// drain refuses new work, and a granted read is not work.
     pub fn peer_holders(&self, target: &str) -> Option<(Option<Arc<Holdings>>, Vec<PeerHolder>)> {
@@ -531,18 +531,16 @@ impl Fleet {
         };
         let connections = self.lock_connections();
         let mut own = None;
-        let mut target_supports = false;
+        let mut target_present = false;
         let mut holders = Vec::new();
         for (id, entry) in connections.iter() {
             let name = executor_public_name(entry);
-            let supports = entry.peer_protocol.supports(PeerFeature::BlobPeerTransfer);
             if executor_names_match(target, &name) {
-                target_supports = supports;
+                target_present = true;
                 own = holdings.get(id).cloned();
                 continue;
             }
-            if !supports
-                || entry.machine_role == MachineRole::PublishOnly
+            if entry.machine_role == MachineRole::PublishOnly
                 || unreachable.contains_key(&(target.to_string(), name.clone()))
             {
                 continue;
@@ -554,7 +552,7 @@ impl Fleet {
                 });
             }
         }
-        target_supports.then_some((own, holders))
+        target_present.then_some((own, holders))
     }
 
     /// Ask `holder` to serve `grants`. The receiver answers with the

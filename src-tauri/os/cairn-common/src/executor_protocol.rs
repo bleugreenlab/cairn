@@ -11042,7 +11042,10 @@ pub struct LearnedResourceEstimate {
 /// would neither serve nor acknowledge, and as a target it drops
 /// `peer_sources` and fetches everything from Hugging Face. Neither role is
 /// given to it.
-/// Older executors: gated by [`PeerFeature::BlobPeerTransfer`].
+/// Older executors: raises the minimum to this version, because version 199
+/// (cairn/8794) would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`], and every attached executor runs
+/// v197 (`cairn://executors`, 12-11).
 ///
 /// cairn/8291 does not move the number. Shared-memory observations and the
 /// inspection projection are optional additive evidence. Older peers omit them,
@@ -11370,7 +11373,29 @@ pub struct LearnedResourceEstimate {
 /// a backtrace carries no source locations. That text goes to the executor's
 /// own stderr and never into a frame, so a runner gets nothing wrong talking
 /// to an older executor.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 198;
+///
+/// Version 199 (cairn/8794) adds the object-plane mirror. An executor the
+/// operator opts in keeps a disposable copy of the runner's Git objects and
+/// serves the unchanged [`object_fetch_stream`] at `POST /objects/v1/fetch` on
+/// its existing pinned-TLS peer listener, to a requester presenting a
+/// short-lived grant the runner signed ([`crate::object_grant`]) and bound to
+/// that requester's proof key. Every executor reports its proof key after
+/// Ready ([`ExecutorMessage::ObjectProofKey`]). The runner assigns and
+/// withdraws a mirror ([`ExecutorMessage::ObjectMirrorAssigned`],
+/// [`ExecutorMessage::ObjectMirrorRevoked`]), which answers where it serves
+/// ([`ExecutorMessage::ObjectMirrorReady`]), pulls the commits it is told to
+/// through the runner's own fetch ([`ExecutorMessage::ReplicateCommits`]),
+/// and reports what it holds ([`ExecutorMessage::MirrorHoldings`]) and how
+/// each grant was served or refused ([`ExecutorMessage::ObjectServeReport`]).
+/// `Granted` and `ResidencyRequest` gain a defaulted `object_routes`
+/// ([`ObjectMirrorRoute`]), and the runner-local [`ExecutorInspection`] gains
+/// `object_mirror` ([`ObjectMirrorCounters`]), which no executor sends or reads.
+/// What a runner gets wrong talking to an older
+/// executor: that executor cannot decode the new frames, so as a mirror it
+/// would neither serve nor report, and as a requester it drops its routes and
+/// never registers a proof key. Neither role is given to it.
+/// Older executors: gated by [`PeerFeature::ObjectPlaneMirror`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 199;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -11476,10 +11501,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// Peer weight transfer: the executor reports its weight holdings, serves
-    /// granted blobs, and fetches from peer sources. An older peer is never
-    /// chosen as a holder and is never given peer sources.
-    BlobPeerTransfer,
     /// [`ProcessSandboxMode::OperatorUnsandboxed`], and the outcome's
     /// `profile_refusal` that decides Cairn's one unsandboxed rerun. An older
     /// peer cannot run the mode, so no operator act is placed there.
@@ -11509,11 +11530,14 @@ pub enum PeerFeature {
     /// interactive work under the floor and compile work beside the hold, so
     /// such a batch is not placed there.
     StatedAdmission,
+    /// The object-plane mirror: the executor reports a proof key, takes
+    /// [`ObjectMirrorRoute`]s, and can be assigned as a mirror. An older peer
+    /// is never made a mirror and never receives a route.
+    ObjectPlaneMirror,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::BlobPeerTransfer,
         Self::OperatorUnsandboxed,
         Self::PreviewSandbox,
         Self::ResidencySupersededRefusal,
@@ -11521,6 +11545,7 @@ impl PeerFeature {
         Self::ResidencyBesideAlone,
         Self::BranchPreviewResidency,
         Self::StatedAdmission,
+        Self::ObjectPlaneMirror,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -11531,7 +11556,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::BlobPeerTransfer => "BlobPeerTransfer",
             Self::OperatorUnsandboxed => "OperatorUnsandboxed",
             Self::PreviewSandbox => "PreviewSandbox",
             Self::ResidencySupersededRefusal => "ResidencySupersededRefusal",
@@ -11539,13 +11563,13 @@ impl PeerFeature {
             Self::ResidencyBesideAlone => "ResidencyBesideAlone",
             Self::BranchPreviewResidency => "BranchPreviewResidency",
             Self::StatedAdmission => "StatedAdmission",
+            Self::ObjectPlaneMirror => "ObjectPlaneMirror",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::BlobPeerTransfer => "weight files pulled from a LAN peer",
             Self::OperatorUnsandboxed => "an accepted operator act run with no sandbox",
             Self::PreviewSandbox => "a branch preview's confinement",
             Self::ResidencySupersededRefusal => {
@@ -11556,6 +11580,9 @@ impl PeerFeature {
             Self::BranchPreviewResidency => "a branch preview's residency and processes",
             Self::StatedAdmission => {
                 "a batch whose caller stated a memory floor or exclusive admission"
+            }
+            Self::ObjectPlaneMirror => {
+                "Git objects fetched from or served as an object-plane mirror"
             }
         }
     }
@@ -11668,8 +11695,8 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v190 executor sends, as v190's serializer writes
-    /// them (its wire shape is v184's recording with v190's number), read by
+    /// The frames a deployed v191 executor sends, as v191's serializer writes
+    /// them (its wire shape is v184's recording with v191's number), read by
     /// today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
@@ -11680,32 +11707,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v190/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v191/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v190/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v191/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v190/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v191/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v190 Hello decodes as a Hello");
+            panic!("a v191 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v190"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v191"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v190 batch Result decodes as a completed outcome");
+            panic!("a v191 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -25908,6 +25935,42 @@ pub struct ExecutorInspection {
     /// when. `None` until its link has announced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room: Option<RoomAnnouncement>,
+    /// What the runner's grant journal has seen of this machine as an
+    /// object-plane mirror. `None` unless the machine is an assigned mirror.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_mirror: Option<ObjectMirrorCounters>,
+}
+
+/// The journal's counters, journal-wide or for one mirror. `routed` and
+/// `unroutedQueueFull` are counted journal-wide only: they are decided before
+/// a grant names its mirror.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectMirrorCounters {
+    /// Grants whose `issued` row was committed.
+    pub issued: u64,
+    /// Dispatches sent carrying at least one route.
+    pub routed: u64,
+    /// Dispatches sent without a route because no journal slot was free.
+    pub unrouted_queue_full: u64,
+    /// Fallbacks executors reported, by `MirrorFallbackReason` code.
+    pub fallbacks: std::collections::BTreeMap<String, u64>,
+    /// Streams served to their End record, and how their packs came to be.
+    pub served: u64,
+    pub built: u64,
+    pub coalesced: u64,
+    pub cached: u64,
+    /// Refusals mirrors reported, by refusal code.
+    pub refused: std::collections::BTreeMap<String, u64>,
+    /// Bytes served.
+    pub bytes: u64,
+    /// Over the most recent builds this tally saw.
+    pub build_ms_p50: Option<u64>,
+    pub build_ms_p95: Option<u64>,
+    /// Journal rows dropped on a full queue, by kind.
+    pub dropped: std::collections::BTreeMap<String, u64>,
+    /// Journal rows lost because the database refused every write attempt.
+    pub write_failed: u64,
 }
 
 /// The room an executor last announced, as the runner holds it (cairn/7303).
@@ -31662,6 +31725,79 @@ pub struct BlobServing {
     pub spki_sha256: String,
 }
 
+/// One object-plane mirror a granted request may fetch from before the runner.
+/// The mirror verifies `grant` offline against the runner's object-grant keys
+/// and serves [`object_fetch_stream`] at `POST /objects/v1/fetch` on its
+/// pinned-TLS peer listener (`endpoints`, pinned by `spki_sha256` as
+/// [`BlobServing`] pins). On any miss, outage or refusal the requester falls
+/// back to the runner's own fetch, so a route is never the only way to the
+/// objects.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectMirrorRoute {
+    pub mirror: crate::identity::PrincipalRef,
+    pub endpoints: Vec<String>,
+    pub spki_sha256: String,
+    pub grant: crate::object_grant::ObjectGrantToken,
+}
+
+/// The longest a mirror holds an [`ObjectServeEvent`] before reporting it.
+pub const OBJECT_SERVE_REPORT_INTERVAL_MS: u64 = 5_000;
+/// The most events one [`ExecutorMessage::ObjectServeReport`] carries.
+pub const OBJECT_SERVE_REPORT_MAX_EVENTS: usize = 256;
+
+/// How a served stream's packs came to exist on the server that streamed them.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum ObjectPackBuild {
+    /// This request led the pack build.
+    Built,
+    /// This request joined a build already running for the same key.
+    Coalesced,
+    /// This request read a completed build from the pack cache.
+    Cached,
+}
+
+impl ObjectPackBuild {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Built => "built",
+            Self::Coalesced => "coalesced",
+            Self::Cached => "cached",
+        }
+    }
+}
+
+/// What a mirror did with one granted fetch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectServeEvent {
+    pub grant_id: String,
+    pub outcome: ObjectServeOutcome,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ObjectServeOutcome {
+    /// The stream reached its End record.
+    Served {
+        bytes: u64,
+        packs: u64,
+        build: ObjectPackBuild,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build_ms: Option<u64>,
+    },
+    /// Refused before the stream began, or cut off by its Error record. A
+    /// refusal decided before any pack build starts is reported too.
+    Refused {
+        reason: crate::object_grant::ObjectGrantRefusal,
+    },
+}
+
 /// One granted peer source of one pinned file, as a start's target receives
 /// it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -32128,6 +32264,11 @@ pub enum ExecutorMessage {
         request: CellRequest,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         batch: Option<ProcessBatch>,
+        /// Mirrors holding what `request` names, each with a grant bound to
+        /// this executor's proof key. Empty unless the executor supports
+        /// [`PeerFeature::ObjectPlaneMirror`].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        object_routes: Vec<ObjectMirrorRoute>,
     },
     /// Runner → executor. The grant for this claim is never coming: the claim
     /// arrived after the entry had moved on, or the runner abandoned the entry
@@ -32263,6 +32404,53 @@ pub enum ExecutorMessage {
         file: Option<String>,
         reason: PeerSourceFailure,
     },
+    /// Executor → runner. The key this executor proves possession of when it
+    /// presents an object grant to a mirror. Sent after every Ready; the
+    /// runner binds it to this enrollment's Machine principal, replacing any
+    /// key it held, and binds every grant it issues to it.
+    ObjectProofKey {
+        alg: String,
+        #[serde(with = "crate::object_grant::b64url_bytes")]
+        public_key: Vec<u8>,
+    },
+    /// Runner → executor. Serve as an object-plane mirror, accepting grants
+    /// signed under `verifying_keys`, within these caps. Re-sent whole when
+    /// the keys rotate or the caps change. Answered by
+    /// [`Self::ObjectMirrorReady`].
+    ObjectMirrorAssigned {
+        verifying_keys: Vec<crate::object_grant::VerifyingKey>,
+        store_cap_bytes: u64,
+        pack_cache_cap_bytes: u64,
+    },
+    /// Runner → executor. Stop serving as a mirror and discard the mirror
+    /// store.
+    ObjectMirrorRevoked {},
+    /// Executor → runner. This mirror serves at `serving`.
+    ObjectMirrorReady {
+        serving: BlobServing,
+    },
+    /// Runner → executor. Pull these commits of `repository` into the mirror
+    /// store through the runner's own object fetch. Answered by
+    /// [`Self::MirrorHoldings`].
+    ReplicateCommits {
+        repository: RepositoryIdentity,
+        commits: Vec<String>,
+    },
+    /// Executor → runner. Commits of `repository` the mirror now holds whole
+    /// (`added`) or has dropped (`removed`). `full` replaces everything the
+    /// runner recorded for the repository, as after a restart.
+    MirrorHoldings {
+        repository: RepositoryIdentity,
+        added: Vec<String>,
+        removed: Vec<String>,
+        full: bool,
+    },
+    /// Executor → runner. How the mirror served or refused granted fetches,
+    /// batched by [`OBJECT_SERVE_REPORT_INTERVAL_MS`] and
+    /// [`OBJECT_SERVE_REPORT_MAX_EVENTS`].
+    ObjectServeReport {
+        events: Vec<ObjectServeEvent>,
+    },
     ResidencyRequest {
         correlation_id: String,
         config: ResidencyRuntimeConfig,
@@ -32274,6 +32462,9 @@ pub enum ExecutorMessage {
         /// that cannot converge without capacity is refused by name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         granted_entry_id: Option<String>,
+        /// As on [`Self::Granted`]: mirrors holding what an acquisition names.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        object_routes: Vec<ObjectMirrorRoute>,
     },
     ResidencyResponse {
         correlation_id: String,
@@ -33550,6 +33741,17 @@ mod tests {
                 },
                 request: request.clone(),
                 batch: None,
+                object_routes: vec![ObjectMirrorRoute {
+                    mirror: crate::identity::PrincipalRef::Machine {
+                        device_id: "bbs".into(),
+                    },
+                    endpoints: vec!["192.168.1.20:3851".into()],
+                    spki_sha256: "q83vEjRWeJA=".into(),
+                    grant: crate::object_grant::ObjectGrantToken::from_authorization(
+                        "CairnObjectGrant e30.c2ln",
+                    )
+                    .unwrap(),
+                }],
             },
             ExecutorMessage::Lost {
                 entry_id: "entry".into(),
@@ -33795,7 +33997,53 @@ mod tests {
                 file: Some("org/model@main/model.safetensors".into()),
                 reason: PeerSourceFailure::Checksum,
             },
+            ExecutorMessage::ObjectProofKey {
+                alg: "ed25519".into(),
+                public_key: vec![7; 32],
+            },
+            ExecutorMessage::ObjectMirrorAssigned {
+                verifying_keys: vec![crate::object_grant::VerifyingKey::ed25519(vec![9; 32])],
+                store_cap_bytes: 64 << 30,
+                pack_cache_cap_bytes: 2 << 30,
+            },
+            ExecutorMessage::ObjectMirrorRevoked {},
+            ExecutorMessage::ObjectMirrorReady {
+                serving: BlobServing {
+                    endpoints: vec!["192.168.1.20:3851".into()],
+                    spki_sha256: "q83vEjRWeJA=".into(),
+                },
+            },
+            ExecutorMessage::ReplicateCommits {
+                repository: sample_request().repository.identity(),
+                commits: vec!["a".repeat(40)],
+            },
+            ExecutorMessage::MirrorHoldings {
+                repository: sample_request().repository.identity(),
+                added: vec!["a".repeat(40)],
+                removed: vec!["b".repeat(40)],
+                full: false,
+            },
+            ExecutorMessage::ObjectServeReport {
+                events: vec![
+                    ObjectServeEvent {
+                        grant_id: "g1".into(),
+                        outcome: ObjectServeOutcome::Served {
+                            bytes: 1_024,
+                            packs: 1,
+                            build: ObjectPackBuild::Coalesced,
+                            build_ms: Some(40),
+                        },
+                    },
+                    ObjectServeEvent {
+                        grant_id: "g2".into(),
+                        outcome: ObjectServeOutcome::Refused {
+                            reason: crate::object_grant::ObjectGrantRefusal::NotHeld,
+                        },
+                    },
+                ],
+            },
             ExecutorMessage::ResidencyRequest {
+                object_routes: Vec::new(),
                 granted_entry_id: None,
                 correlation_id: "lease-request".into(),
                 config: ResidencyRuntimeConfig::Install(ExecutorConfig {
@@ -34026,7 +34274,7 @@ mod tests {
     /// Every variant, by position. No wildcard arm, so a new variant does not
     /// compile here until it is counted, and `every_message_variant` is held
     /// to it by the tests below.
-    const MESSAGE_VARIANTS: usize = 66;
+    const MESSAGE_VARIANTS: usize = 73;
     fn message_variant_ordinal(message: &ExecutorMessage) -> usize {
         use ExecutorMessage::*;
         match message {
@@ -34096,6 +34344,13 @@ mod tests {
             RevokeBlobGrants { .. } => 63,
             PeerSourceFailed { .. } => 64,
             WeightRoots { .. } => 65,
+            ObjectProofKey { .. } => 66,
+            ObjectMirrorAssigned { .. } => 67,
+            ObjectMirrorRevoked { .. } => 68,
+            ObjectMirrorReady { .. } => 69,
+            ReplicateCommits { .. } => 70,
+            MirrorHoldings { .. } => 71,
+            ObjectServeReport { .. } => 72,
         }
     }
 

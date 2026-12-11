@@ -1077,6 +1077,7 @@ dependencies = [
  "gix-object",
  "gix-odb",
  "gix-pack",
+ "libc",
  "tempfile",
  "zstd",
 ]
@@ -1158,6 +1159,7 @@ dependencies = [
  "axum",
  "axum-extra",
  "base64 0.22.1",
+ "bytes",
  "cairn-analytics",
  "cairn-attention",
  "cairn-cell",
@@ -1169,6 +1171,7 @@ dependencies = [
  "cairn-db",
  "cairn-inference",
  "cairn-models",
+ "cairn-object-serve",
  "cairn-packs",
  "cairn-platform",
  "cairn-procmem",
@@ -1413,6 +1416,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-object-serve"
+version = "0.14.0"
+dependencies = [
+ "axum",
+ "cairn-codec",
+ "cairn-common",
+ "futures-util",
+ "hex",
+ "log",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "cairn-packs"
 version = "0.14.0"
 dependencies = [
@@ -1482,6 +1500,7 @@ dependencies = [
  "cairn-db",
  "cairn-inference",
  "cairn-models",
+ "cairn-object-serve",
  "cairn-packs",
  "cairn-platform",
  "cairn-procmem",
@@ -1764,6 +1783,7 @@ dependencies = [
  "aho-corasick",
  "arrayvec",
  "axum",
+ "axum-core",
  "base64 0.23.0",
  "bitflags 2.13.2",
  "block-padding",
@@ -1900,6 +1920,7 @@ dependencies = [
  "subtle",
  "syn 2.0.113",
  "syn 3.0.10",
+ "sync_wrapper",
  "time",
  "time-macros",
  "tinystr",

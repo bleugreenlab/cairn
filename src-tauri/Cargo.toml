@@ -23,6 +23,7 @@ members = [
   "os/cairn-mcp-server",
   "os/cairn-models",
   "os/cairn-models-types",
+  "os/cairn-object-serve",
   "os/cairn-packs",
   "os/cairn-platform",
   "os/cairn-procmem",

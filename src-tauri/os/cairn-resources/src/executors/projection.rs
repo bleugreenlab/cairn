@@ -102,6 +102,9 @@ pub(crate) struct AttachedExecutor<'a> {
     /// refused every envelope.
     containment: Option<Containment<'a>>,
     occupancy: Occupancy<'a>,
+    /// Present only for an assigned object-plane mirror.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    object_mirror: Option<&'a cairn_common::executor_protocol::ObjectMirrorCounters>,
 }
 
 impl<'a> AttachedExecutor<'a> {
@@ -186,6 +189,7 @@ impl<'a> AttachedExecutor<'a> {
                 provisioning_holds: &executor.occupancy.provisioning_holds,
                 model_residents: &health.model_residents,
             },
+            object_mirror: executor.object_mirror.as_ref(),
         }
     }
 }

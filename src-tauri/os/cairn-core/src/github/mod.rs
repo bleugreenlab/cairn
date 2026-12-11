@@ -7,6 +7,7 @@
 //! - GitHub REST API operations (PR read/merge/close, checks, reviews, branches)
 
 pub mod api;
+pub(crate) mod cli;
 pub mod coverage;
 pub mod credentials;
 pub mod crypto;

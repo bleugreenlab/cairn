@@ -38,21 +38,15 @@ async fn update_merge_request_title_body(
     .map_err(|e| db_error("Failed to update merge request title/body", e))
 }
 
-fn gh_pr_edit_args<'a>(pr_number: &'a str, title: &'a str, body: &'a str) -> [&'a str; 7] {
-    ["pr", "edit", pr_number, "--title", title, "--body", body]
-}
-
 async fn edit_github_pr_title_body(
     repo_path: &str,
     pr_number: i32,
     title: &str,
     body: Option<&str>,
 ) -> Result<(), String> {
-    let pr_number = pr_number.to_string();
-    let body = body.unwrap_or("");
-    let output = crate::env::gh()
-        .args(gh_pr_edit_args(&pr_number, title, body))
-        .current_dir(repo_path)
+    let checkout = std::path::Path::new(repo_path);
+    let output = crate::github::cli::OriginRepo::of_checkout(checkout)?
+        .pr_edit_prose(checkout, i64::from(pr_number), title, body.unwrap_or(""))
         .output()
         .map_err(|e| format!("Failed to run gh pr edit: {e}"))?;
     if output.status.success() {

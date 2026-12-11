@@ -886,6 +886,7 @@ impl Fleet {
                         .unwrap_or_default(),
                     project_eligibility: project_eligibility(entry, &known_projects),
                     room: entry.room.as_deref().cloned(),
+                    object_mirror: None,
                 })
                 .collect()
         };

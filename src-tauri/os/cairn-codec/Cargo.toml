@@ -22,6 +22,10 @@ gix-features = { version = "0.48", features = ["zlib"] }
 # the in-crate tests. A normal dep (not dev-only) because production code needs it.
 tempfile = "3"
 
+# `killpg` for cancelling a bounded pack build's git process group.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 # Exposes the disposable-git-repo test helpers (`testutil`) and pack-index
 # introspection (`packfile::pack_index_oids`) so cairn-core's archival tests can

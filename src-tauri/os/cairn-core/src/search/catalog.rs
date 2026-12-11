@@ -207,6 +207,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "check_lane_adoptions",
             "check_observation_passes",
             "check_observation_relabels",
+            "check_pass_backlog_state",
             "check_requests",
             "check_result_cache",
             "check_result_commit_aliases",
@@ -326,6 +327,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "github_app",
             "github_installations",
             "ingress_endpoints",
+            "object_grant_events",
             "relay_channel",
             "secret_slots",
             "secret_store_escrow_events",
@@ -406,6 +408,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "app_boot_state",
             "archival_backfill_state",
             "archival_progress",
+            "archive_remote_migration",
             // Empty; artifact versions live in `artifacts`.
             "artifact_content",
             "artifact_reads",
