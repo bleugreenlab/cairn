@@ -2856,8 +2856,9 @@ pub(crate) enum ChangeBasis<'a> {
         base_entries: Option<&'a [(String, Option<String>)]>,
         /// The base finding sets this evaluation ships its base-subtracting
         /// checks ([`crate::execution::lint_baseline::lint_baseline_for`]), of
-        /// which each such check's key folds its own; `None` exactly when none
-        /// ships (the base is the head).
+        /// which each such check's key folds its own; `None` when the
+        /// evaluation runs no such check. A run of its own base carries the
+        /// own-base document, which gives no key an entry to fold.
         base_findings: Option<&'a crate::execution::lint_baseline::LintBaselines>,
     },
     /// No base was resolved, so there is no change to name.

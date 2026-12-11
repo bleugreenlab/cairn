@@ -196,6 +196,13 @@ fn a_base_subtracting_key_names_the_finding_set_it_is_shipped() {
         key("lint", &lint, ChangeBasis::Unknown),
         "shipping no set keys as the base's own row, which the lookup names"
     );
+    // Every branch's baseline lookup names the base's own row by this key, so
+    // the own-base document a run of main ships must move it by nothing.
+    assert_eq!(
+        key_shipping(&[], Some(&LintBaselines::OwnBase)),
+        key("lint", &lint, ChangeBasis::Unknown),
+        "a run of its own base keys exactly as before the own-base document existed"
+    );
 
     // The set decides the verdict; where it was read from only labels the
     // report, and lint does not read the change.

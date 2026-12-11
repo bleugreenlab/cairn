@@ -26,22 +26,28 @@
 //! The transport is a file, `CAIRN_CHECK_LINT_BASELINE`, written from the
 //! `*_CONTENT` variable like the other check transports. The fleet writes one
 //! such file per batch, and a review wave's batch can carry both lint lanes, so
-//! the file is one document ([`LintBaselines`]) with an entry per subtracting
-//! check, keyed by the parser its script writes: each script knows its parser,
-//! not the name the configuration gives its check. It is shipped only when the
-//! base is not the head: a run of main against main (the cadence, a
-//! `--branch main` baseline) carries none and gets the whole-tree verdict. A
-//! base whose finding set is not recorded still ships, naming what is missing,
-//! so the script reports no verdict instead of the whole tree's red.
+//! the file is one versioned document ([`LintBaselines`]). Every run of a
+//! subtracting check ships it, so the whole-tree verdict can rest on an
+//! explicit signal rather than on silence: a run of the base against itself
+//! (the cadence, a `--branch main` baseline) ships the
+//! [`LintBaselines::OwnBase`] document. The script still reads absence as the
+//! whole tree until every orchestrator ships that document, because older
+//! ones send nothing to main's own runs. Any other run ships an entry per subtracting check,
+//! keyed by the parser its script writes: each script knows its parser, not
+//! the name the configuration gives its check. A base whose finding set is not
+//! recorded still ships, naming what is missing, so the script reports no
+//! verdict instead of the whole tree's red. The document carries
+//! [`LINT_BASELINE_TRANSPORT_VERSION`], and a script that does not know the
+//! version names the skew as its non-verdict.
 //!
 //! A lane's verdict is a function of its own entry, so its result key folds
 //! that entry and no other (`ChangeBasis::Against::base_findings` in
 //! `execution::checks`): every caller resolves the document once, with
 //! [`lint_baseline_for`], and both keys and ships that one value. Two bases
 //! whose recorded sets differ, or a base whose set arrives after a run recorded
-//! its absence, never share a verdict. A run that ships no set keys exactly as
-//! it did before the set existed, which is what lets the lookup below name a
-//! base's own whole-tree row.
+//! its absence, never share a verdict. The own-base document gives no check an
+//! entry, so a run of the base keys exactly as it did before the set existed,
+//! which is what lets the lookup below name a base's own whole-tree row.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -61,6 +67,10 @@ use crate::storage::LocalDb;
 pub(crate) const LINT_BASELINE_CONTENT_ENV: &str = "CAIRN_CHECK_LINT_BASELINE_CONTENT";
 /// Mirrors `LINT_BASELINE_ENV` in scripts/lib/lint-baseline.ts.
 pub(crate) const LINT_BASELINE_ENV: &str = "CAIRN_CHECK_LINT_BASELINE";
+/// The shape of the document [`LintBaselines`] serializes to. A script that
+/// reads another version gives a non-verdict naming it. Mirrors
+/// `LINT_BASELINE_TRANSPORT_VERSION` in scripts/lib/lint-baseline.ts.
+pub(crate) const LINT_BASELINE_TRANSPORT_VERSION: u32 = 1;
 
 /// The checks whose branch verdict is the findings they add over their base,
 /// each with the result parser its script writes. The parser is part of the
@@ -91,16 +101,51 @@ pub(crate) fn subtracts_base_findings(check_name: &str) -> bool {
     finding_set_parser(check_name).is_some()
 }
 
-/// Every base finding set one run ships: an entry per subtracting check,
-/// keyed by its parser (`LintBaselineInput` entries in scripts/lib/lint-baseline.ts).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(transparent)]
-pub(crate) struct LintBaselines(BTreeMap<&'static str, LintBaselineTransport>);
+/// What one run of the subtracting checks is told about its base
+/// (`readLintBaseline` in scripts/lib/lint-baseline.ts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LintBaselines {
+    /// The run is of its own base, so its verdict is the whole tree,
+    /// full-strict. Serialized `{"version":1,"self":true}`.
+    OwnBase,
+    /// The run is measured against a distinct merge base: an entry per
+    /// subtracting check, keyed by its parser. Serialized
+    /// `{"version":1,"bases":{"eslint":{…},"rust-lint":{…}}}`.
+    Against(BTreeMap<&'static str, LintBaselineTransport>),
+}
+
+/// The wire form of [`LintBaselines`].
+#[derive(serde::Serialize)]
+struct LintBaselinesDocument<'a> {
+    version: u32,
+    #[serde(rename = "self", skip_serializing_if = "std::ops::Not::not")]
+    own_base: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bases: Option<&'a BTreeMap<&'static str, LintBaselineTransport>>,
+}
+
+impl serde::Serialize for LintBaselines {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        LintBaselinesDocument {
+            version: LINT_BASELINE_TRANSPORT_VERSION,
+            own_base: matches!(self, Self::OwnBase),
+            bases: match self {
+                Self::OwnBase => None,
+                Self::Against(entries) => Some(entries),
+            },
+        }
+        .serialize(serializer)
+    }
+}
 
 impl LintBaselines {
     /// `check_name`'s own entry, the one its key folds and its script reads.
+    /// A run of its own base has none, so its key is the base's own.
     pub(crate) fn for_check(&self, check_name: &str) -> Option<&LintBaselineTransport> {
-        self.0.get(finding_set_parser(check_name)?)
+        match self {
+            Self::OwnBase => None,
+            Self::Against(entries) => entries.get(finding_set_parser(check_name)?),
+        }
     }
 
     /// A document of the given checks' entries, as a run of them would ship.
@@ -108,7 +153,7 @@ impl LintBaselines {
     pub(crate) fn of<'a>(
         entries: impl IntoIterator<Item = (&'a str, LintBaselineTransport)>,
     ) -> Self {
-        Self(
+        Self::Against(
             entries
                 .into_iter()
                 .map(|(name, transport)| {
@@ -199,10 +244,11 @@ pub(crate) struct LintBaselineSource<'a> {
     pub(crate) base_label: Option<&'a str>,
 }
 
-/// The base finding sets a run of `checks` ships, one per subtracting check
-/// among them, or `None` when none subtracts its base or the base is the head.
-/// The one value both the run's transport ([`lint_baseline_env`]) and its
-/// result keys read.
+/// What a run of `checks` is told about its base: the own-base document when
+/// the base is the head, otherwise one finding set per subtracting check among
+/// them. `None` exactly when none of them subtracts its base, so a run of a
+/// subtracting check always ships a transport. The one value both the run's
+/// transport ([`lint_baseline_env`]) and its result keys read.
 ///
 /// Each entry is the base's recorded set for that check, or the reason there
 /// is none. Every failure is folded into `missing`: a baseline that cannot be
@@ -246,13 +292,21 @@ pub(crate) fn lint_baseline_keys<'n>(
         .into_iter()
         .filter(|name| subtracts_base_findings(name))
         .collect();
-    if subtracting.is_empty() || source.base == source.head {
+    if subtracting.is_empty() {
         return None;
     }
     let workspace = source.governing.is_workspace();
+    if source.base == source.head {
+        // Nothing was read, so nothing can have failed.
+        return Some(LintBaselineKeys {
+            entries: LintBaselines::OwnBase,
+            workspace,
+            complete: true,
+        });
+    }
     let template = base_template(source);
     let every = |template: &LintBaselineTransport| LintBaselineKeys {
-        entries: LintBaselines(
+        entries: LintBaselines::Against(
             subtracting
                 .iter()
                 .filter_map(|name| Some((finding_set_parser(name)?, template.clone())))
@@ -315,7 +369,7 @@ pub(crate) fn lint_baseline_keys<'n>(
         inputs: ResolvedInputs::resolve(checks, extra_inputs, &snapshot),
         entries: entries.as_deref(),
     };
-    let keyed = LintBaselines(
+    let keyed = LintBaselines::Against(
         subtracting
             .iter()
             .filter_map(|name| {
@@ -333,7 +387,8 @@ pub(crate) fn lint_baseline_keys<'n>(
 
 /// The mutable half of [`lint_baseline_for`]: each entry's base finding set
 /// as the store records it now, which a lint result landing later can supply.
-/// An entry that already names an absence is shipped as it is.
+/// An entry that already names an absence is shipped as it is, and a run of
+/// its own base reads nothing.
 ///
 /// `Err` carries the same document, each unreadable entry's absence named in
 /// `missing`, when the store could not be read, so a caller remembering what
@@ -343,9 +398,13 @@ pub(crate) fn with_recorded_findings(
     db: Arc<LocalDb>,
     project_id: &str,
 ) -> Result<LintBaselines, LintBaselines> {
+    let entries = match &keys.entries {
+        LintBaselines::OwnBase => return Ok(LintBaselines::OwnBase),
+        LintBaselines::Against(entries) => entries,
+    };
     let mut unread = false;
     let mut recorded = BTreeMap::new();
-    for (parser, transport) in &keys.entries.0 {
+    for (parser, transport) in entries {
         let mut transport = transport.clone();
         if let Some(check_name) = check_for_parser(parser) {
             unread |= !record_set(
@@ -359,7 +418,7 @@ pub(crate) fn with_recorded_findings(
         }
         recorded.insert(*parser, transport);
     }
-    let baselines = LintBaselines(recorded);
+    let baselines = LintBaselines::Against(recorded);
     if unread {
         Err(baselines)
     } else {
@@ -506,8 +565,8 @@ mod tests {
         }
     }
 
-    /// One document, an entry per lint lane keyed by the parser its script
-    /// writes (`readLintBaseline` in scripts/lib/lint-baseline.ts).
+    /// One versioned document, an entry per lint lane keyed by the parser its
+    /// script writes (`readLintBaseline` in scripts/lib/lint-baseline.ts).
     #[test]
     fn the_transport_is_the_shape_the_scripts_read() {
         let baselines = LintBaselines::of([("lint", entry("e")), ("rust-lint", entry("r"))]);
@@ -519,11 +578,57 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(&baselines).unwrap(),
-            serde_json::json!({ "eslint": shape("e"), "rust-lint": shape("r") })
+            serde_json::json!({
+                "version": LINT_BASELINE_TRANSPORT_VERSION,
+                "bases": { "eslint": shape("e"), "rust-lint": shape("r") }
+            })
         );
         assert_eq!(baselines.for_check("rust-lint"), Some(&entry("r")));
         assert_eq!(baselines.for_check("lint"), Some(&entry("e")));
         assert_eq!(baselines.for_check("rust-tests"), None);
+    }
+
+    /// The whole-tree verdict is earned by an explicit signal, never by the
+    /// transport's absence, and it gives no check an entry for its key to fold.
+    #[test]
+    fn the_own_base_document_says_so_and_keys_nothing() {
+        assert_eq!(
+            serde_json::to_value(LintBaselines::OwnBase).unwrap(),
+            serde_json::json!({ "version": LINT_BASELINE_TRANSPORT_VERSION, "self": true })
+        );
+        assert_eq!(LintBaselines::OwnBase.for_check("lint"), None);
+        assert_eq!(LintBaselines::OwnBase.for_check("rust-lint"), None);
+    }
+
+    /// A run of its own base ships the own-base document for every
+    /// subtracting check, and only a run of none of them ships nothing.
+    #[tokio::test]
+    async fn a_run_of_its_own_base_ships_the_own_base_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::storage::migrated_test_db("lint-baseline-own-base.db").await);
+        let jj = crate::jj::environment("jj", dir.path());
+        let governing = BaselineGoverning::InTree;
+        let source = LintBaselineSource {
+            governing: &governing,
+            jj: &jj,
+            object_repository: dir.path(),
+            repository: dir.path(),
+            base: "tip",
+            head: "tip",
+            base_label: Some("main"),
+        };
+        for checks in [
+            &["lint"][..],
+            &["rust-lint"],
+            &["lint", "rust-lint", "rust-tests"],
+        ] {
+            assert_eq!(
+                lint_baseline_for(&source, db.clone(), "p", checks.iter().copied()),
+                Some(LintBaselines::OwnBase),
+                "{checks:?}"
+            );
+        }
+        assert_eq!(lint_baseline_for(&source, db, "p", ["rust-tests"]), None);
     }
 
     /// Each entry is found by its parser, so no two subtracting checks may

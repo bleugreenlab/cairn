@@ -285,7 +285,11 @@ fn lint_entry(env: &[(String, String)], parser: &str) -> serde_json::Value {
         .expect("a branch lint lane carries its base"),
     )
     .unwrap();
-    document
+    assert_eq!(
+        document["version"],
+        crate::execution::lint_baseline::LINT_BASELINE_TRANSPORT_VERSION
+    );
+    document["bases"]
         .get(parser)
         .unwrap_or_else(|| panic!("no {parser} entry in {document}"))
         .clone()
@@ -373,7 +377,11 @@ async fn a_branch_rust_lint_lane_reads_rust_lint_rows_only() {
     )
     .unwrap();
     assert_eq!(
-        document.as_object().unwrap().keys().collect::<Vec<_>>(),
+        document["bases"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
         vec!["rust-lint"],
         "a rust-lint run ships its own entry"
     );
@@ -495,10 +503,11 @@ async fn a_branch_lint_lane_carries_its_fork_points_recorded_findings() {
 }
 
 /// A run of the base against itself (main's cadence, a `--branch main`
-/// baseline) carries no baseline: its verdict is the whole tree.
+/// baseline) says so explicitly: the own-base document is the one signal
+/// that earns the whole-tree verdict, so its absence never does.
 #[tokio::test]
 #[serial_test::serial(jj)]
-async fn a_lint_run_of_the_base_itself_carries_no_baseline() {
+async fn a_lint_run_of_the_base_itself_ships_the_own_base_document() {
     let Some(bin) = jj_bin() else {
         eprintln!("skipping: jj not resolvable");
         return;
@@ -522,12 +531,20 @@ async fn a_lint_run_of_the_base_itself_carries_no_baseline() {
     )
     .await
     .unwrap();
-    assert_eq!(
+    let document: serde_json::Value = serde_json::from_str(
         value(
             &env,
-            crate::execution::lint_baseline::LINT_BASELINE_CONTENT_ENV
-        ),
-        None
+            crate::execution::lint_baseline::LINT_BASELINE_CONTENT_ENV,
+        )
+        .expect("a lint run of its own base ships the own-base document"),
+    )
+    .unwrap();
+    assert_eq!(
+        document,
+        serde_json::json!({
+            "version": crate::execution::lint_baseline::LINT_BASELINE_TRANSPORT_VERSION,
+            "self": true,
+        })
     );
 }
 
