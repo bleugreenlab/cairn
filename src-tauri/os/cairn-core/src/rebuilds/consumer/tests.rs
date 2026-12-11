@@ -1026,7 +1026,7 @@ async fn cancel_writes_the_marker_and_is_refused_past_stop_runner() {
 }
 
 #[test]
-fn facts_carry_their_age_and_report_checks_without_gating() {
+fn facts_carry_timestamps_and_report_checks_without_gating() {
     let observed = 1_800_000_000;
     let facts = assemble_facts(
         FactsInputs {
@@ -1074,7 +1074,8 @@ fn facts_carry_their_age_and_report_checks_without_gating() {
     );
     let doc = &facts.document;
     assert_eq!(doc["observedAt"], observed);
-    assert_eq!(doc["checks"][0]["ageSeconds"], 3_600);
+    assert_eq!(doc["checks"][0]["ranAt"], observed - 3_600);
+    assert!(doc["checks"][0].get("ageSeconds").is_none());
     assert_eq!(doc["checks"][1]["ranAt"], observed - 60);
     assert_eq!(doc["checks"][1]["verdict"], "failed");
     assert_eq!(doc["compile"][0]["verdict"], "passed");
