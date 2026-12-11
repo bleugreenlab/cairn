@@ -404,10 +404,23 @@ impl ChecksSnapshot {
     ///
     /// Deliberately terse next to the `/checks` resource's own render: a resume
     /// carries the shape of the answer and the URI to read for the rest, not a
-    /// suite's output. Not-run lanes whose only account is their reason are
-    /// rolled up by it, so a remedy shared by a dozen main-only lanes is said
-    /// once; one that says anything more keeps its own line.
-    pub(crate) fn lane_lines(&self) -> Vec<String> {
+    /// suite's output. Lanes whose only account is a shared state and
+    /// annotation are rolled up by it, so a reason shared by a whole wave (a
+    /// conflict with base that stopped every lane) or a remedy shared by a
+    /// dozen main-only lanes is said once; a lane that says anything more (a
+    /// citation, test counts, a base attribution) keeps its own line.
+    ///
+    /// `stated_reason` is the reason the caller's own text says elsewhere (the
+    /// wave's terminal reason). A rolled-up line whose annotation carries it
+    /// leaves it out, and the account says so, so the caller can lead with it.
+    pub(crate) fn lane_account(&self, stated_reason: Option<&str>) -> LaneAccount {
+        let stated = stated_reason
+            .map(|reason| reason.trim().trim_end_matches('.').to_lowercase())
+            .filter(|reason| !reason.is_empty());
+        let verdictless: &[String] = match &self.settlement {
+            Settlement::Settled { verdictless } => verdictless,
+            Settlement::Moving(_) => &[],
+        };
         let mut attention = Vec::new();
         let mut passed = Vec::new();
         let mut not_run = Vec::new();
@@ -429,16 +442,27 @@ impl ChecksSnapshot {
                     _ => {}
                 }
             }
-            let line = self.lane_line(status, annotation);
+            let entry = LaneEntry {
+                name: &status.name,
+                state: self.state_label(status),
+                groupable: !has_own_detail(status),
+                line: self.lane_line(status, annotation.clone()),
+                annotation,
+            };
             match status.state {
-                NodeCheckState::Passed => passed.push(line),
-                NodeCheckState::NotApplicable | NodeCheckState::Unsupported => not_run.push(line),
+                NodeCheckState::Passed => passed.push(entry),
+                NodeCheckState::NotApplicable | NodeCheckState::Unsupported => not_run.push(entry),
                 NodeCheckState::Failed
                 | NodeCheckState::Unverified
                 | NodeCheckState::Running
-                | NodeCheckState::Pending => attention.push(line),
+                | NodeCheckState::Pending => attention.push(entry),
             }
         }
+        let mut account = LaneAccount::default();
+        let mut attention =
+            group_lane_entries(attention, stated.as_deref(), verdictless, &mut account);
+        let passed = group_lane_entries(passed, stated.as_deref(), verdictless, &mut account);
+        let mut not_run = group_lane_entries(not_run, stated.as_deref(), verdictless, &mut account);
         if !main_only.is_empty() {
             not_run.insert(0, format!("- {}", main_only_rollup(&main_only)));
         }
@@ -455,13 +479,13 @@ impl ChecksSnapshot {
         }
         attention.extend(passed);
         attention.extend(not_run);
-        attention
+        account.lines = attention;
+        account
     }
 
-    /// One lane on its own line: name, state, annotation, and the citation of
-    /// the observation its verdict came from.
-    fn lane_line(&self, status: &NodeCheckStatus, annotation: Option<String>) -> String {
-        let state = if status.is_compile_held() {
+    /// The bracketed state a lane line shows.
+    fn state_label(&self, status: &NodeCheckStatus) -> &'static str {
+        if status.is_compile_held() {
             "held"
         } else if self.settlement.is_settled() {
             status.state.settled_label()
@@ -470,7 +494,13 @@ impl ChecksSnapshot {
                 NodeCheckState::Pending => "pending",
                 state => state.settled_label(),
             }
-        };
+        }
+    }
+
+    /// One lane on its own line: name, state, annotation, and the citation of
+    /// the observation its verdict came from.
+    fn lane_line(&self, status: &NodeCheckStatus, annotation: Option<String>) -> String {
+        let state = self.state_label(status);
         let citation = status.citation_suffix();
         let line = match annotation {
             Some(annotation) => format!("- {} [{state}] {annotation}{citation}", status.name),
@@ -487,6 +517,105 @@ impl ChecksSnapshot {
             None => line,
         }
     }
+}
+
+/// The fewest lanes sharing one account that are said on one line. Two lanes
+/// on their own lines are no harder to read than one line naming both.
+const LANE_GROUP_MIN: usize = 3;
+
+/// The lane lines a resume inlines, and what they already said.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LaneAccount {
+    pub(crate) lines: Vec<String>,
+    /// A rolled-up line left out the stated reason its lanes carry, so the
+    /// caller must say it, once, ahead of the lines.
+    pub(crate) reason_folded: bool,
+    /// Every verdictless lane is named on one rolled-up line, so a second list
+    /// of their names would repeat it.
+    pub(crate) verdictless_grouped: bool,
+}
+
+/// Whether a lane's line says something of its own beyond its state and
+/// annotation: the observation it cites, test counts, or what the base saw.
+fn has_own_detail(status: &NodeCheckStatus) -> bool {
+    status.citation.is_some()
+        || status.base_attribution.is_some()
+        || status.passed.is_some()
+        || status.failed.is_some()
+        || status.skipped.is_some()
+}
+
+/// One lane of a bucket, before lanes that share an account are rolled up.
+struct LaneEntry<'a> {
+    name: &'a str,
+    state: &'static str,
+    annotation: Option<String>,
+    /// The lane's line says nothing beyond its state and annotation.
+    groupable: bool,
+    line: String,
+}
+
+/// Roll up a bucket's lanes that share a state and annotation and say nothing
+/// else, keeping the bucket's order: a rolled-up line stands where its first
+/// lane would have.
+fn group_lane_entries(
+    entries: Vec<LaneEntry<'_>>,
+    stated: Option<&str>,
+    verdictless: &[String],
+    account: &mut LaneAccount,
+) -> Vec<String> {
+    let mut used = vec![false; entries.len()];
+    let mut lines = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if used[index] {
+            continue;
+        }
+        let members: Vec<usize> = if entry.groupable {
+            (index..entries.len())
+                .filter(|&other| {
+                    !used[other]
+                        && entries[other].groupable
+                        && entries[other].state == entry.state
+                        && entries[other].annotation == entry.annotation
+                })
+                .collect()
+        } else {
+            vec![index]
+        };
+        if members.len() < LANE_GROUP_MIN {
+            used[index] = true;
+            lines.push(entry.line.clone());
+            continue;
+        }
+        for &member in &members {
+            used[member] = true;
+        }
+        let names: Vec<&str> = members.iter().map(|&member| entries[member].name).collect();
+        if !verdictless.is_empty()
+            && verdictless
+                .iter()
+                .all(|name| names.contains(&name.as_str()))
+        {
+            account.verdictless_grouped = true;
+        }
+        let annotation = entry.annotation.as_deref().filter(|annotation| {
+            let carries_stated =
+                stated.is_some_and(|stated| annotation.to_lowercase().contains(stated));
+            account.reason_folded |= carries_stated;
+            !carries_stated
+        });
+        let head = format!(
+            "- {} lanes [{}]: {}",
+            names.len(),
+            entry.state,
+            names.join(", ")
+        );
+        lines.push(match annotation {
+            Some(annotation) => format!("{head}. {annotation}"),
+            None => head,
+        });
+    }
+    lines
 }
 
 /// Take a node's settlement snapshot: its lane statuses, narrowed to `suite`

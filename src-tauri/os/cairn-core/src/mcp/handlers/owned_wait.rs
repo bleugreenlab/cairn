@@ -1258,12 +1258,19 @@ fn settled_result(
         Settlement::Settled { verdictless } => verdictless.clone(),
         Settlement::Moving(_) => Vec::new(),
     };
+    // The note below states the terminal reason for a live node's verdictless
+    // lanes, so a rolled-up lane line that carries it leaves it to the note.
+    let reason = snapshot.terminal_reason.as_deref().unwrap_or(
+        "legacy check state has no durable attempt reason; the restart-protection dwell elapsed",
+    );
+    let states_reason = snapshot.retired.is_none() && !verdictless.is_empty();
+    let account = snapshot.lane_account(states_reason.then_some(reason));
     let mut value = serde_json::json!({
         "outcome": snapshot.outcome(),
         "checks": uri,
         "verdict": snapshot.verdict(),
         "summary": snapshot.tally(),
-        "lanes": snapshot.lane_lines(),
+        "lanes": account.lines,
         "elapsedMs": elapsed_ms,
     });
     if let Some(suite) = suite {
@@ -1275,16 +1282,17 @@ fn settled_result(
         if !verdictless.is_empty() {
             value["verdictless"] = serde_json::json!(verdictless);
         }
-    } else if !verdictless.is_empty() {
+    } else if states_reason {
         value["verdictless"] = serde_json::json!(verdictless);
-        let reason = snapshot.terminal_reason.as_deref().unwrap_or(
-            "legacy check state has no durable attempt reason; the restart-protection dwell elapsed",
-        );
         value["terminalReason"] = serde_json::json!(reason);
+        // `lanes` already names them on one line; `verdictless` lists them.
+        let which = if account.verdictless_grouped {
+            format!("No verdict for this tree for {} lanes", verdictless.len())
+        } else {
+            format!("No verdict for this tree: {}", verdictless.join(", "))
+        };
         value["note"] = serde_json::json!(format!(
-            "No verdict for this tree: {}. Terminal reason: {reason}. \
-             Read {uri} for the node's own account.",
-            verdictless.join(", ")
+            "{which}. Terminal reason: {reason}. Read {uri} for the node's own account."
         ));
     }
     value.to_string()
@@ -1920,6 +1928,47 @@ mod tests {
         assert_eq!(value["suite"], "rust-tests");
         assert!(value.get("verdictless").is_none());
         assert!(value.get("note").is_none());
+
+        // A wave that could not be prepared stops every lane on one reason:
+        // `lanes` names them on one line, the note states the reason once,
+        // and `verdictless` stays the machine-readable list.
+        let reason = "check preparation of `agent/x` conflicts with base `main`: Cargo.toml";
+        let statuses: Vec<_> = ["api", "lint", "rust-tests"]
+            .into_iter()
+            .map(|name| NodeCheckStatus {
+                notice: Some(format!(
+                    "Conflicts with base: {reason}. No current verdict."
+                )),
+                ..lane(name, NodeCheckState::Pending)
+            })
+            .collect();
+        let conflicted = ChecksSnapshot {
+            settlement: classify(&statuses, HeadTurn::Idle, false),
+            statuses,
+            terminal_reason: Some(reason.to_string()),
+            wave_state: Some("conflicts_with_base".to_string()),
+            retired: None,
+        };
+        let rendered = settled_result(uri, None, &conflicted, 5);
+        assert_eq!(rendered.matches("Cargo.toml").count(), 2, "{rendered}");
+        let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(
+            value["lanes"],
+            serde_json::json!([
+                "- 3 lanes [no verdict recorded at this head]: api, lint, rust-tests"
+            ])
+        );
+        assert_eq!(
+            value["verdictless"],
+            serde_json::json!(["api", "lint", "rust-tests"])
+        );
+        assert!(
+            value["note"]
+                .as_str()
+                .unwrap()
+                .starts_with("No verdict for this tree for 3 lanes. Terminal reason: check"),
+            "{value}"
+        );
     }
 
     /// A child node whose issue has resolved, the way a merge or close leaves

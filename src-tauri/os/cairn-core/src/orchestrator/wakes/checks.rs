@@ -17,7 +17,7 @@ use super::routing::route_wake;
 use super::types::*;
 
 /// The resume message a subscriber sees: the node, the one-word verdict, the
-/// lane tally, the lanes as [`ChecksSnapshot::lane_lines`] orders and groups
+/// lane tally, the lanes as [`ChecksSnapshot::lane_account`] orders and groups
 /// them, and the URI to read for the output.
 pub(crate) fn format_checks_settled_message(
     label: &str,
@@ -47,11 +47,50 @@ pub(crate) fn format_checks_settled_message(
 
 /// What follows a settlement's headline: the lanes, a retired node's note, the
 /// lanes that produced no verdict, and how the wave ended when it did not answer.
+///
+/// A reason every lane shares is said once. When the lanes rolled up into one
+/// line all carry the wave's own terminal reason, the body leads with how the
+/// wave ended and the line names only the lanes; when that line already names
+/// every verdictless lane, they are not listed a second time.
 fn push_settlement_body(out: &mut String, snapshot: &ChecksSnapshot) {
-    let lanes = snapshot.lane_lines();
-    if !lanes.is_empty() {
+    let verdictless = match &snapshot.settlement {
+        crate::execution::checks_settlement::Settlement::Settled { verdictless }
+            if !verdictless.is_empty() =>
+        {
+            Some(verdictless)
+        }
+        _ => None,
+    };
+    let wave = snapshot.wave_ending();
+    // The one sentence saying why the lanes stopped, and the reason it carries.
+    // A retired node's note already says why nothing will run them.
+    let (ending, reason) = match (&wave, verdictless) {
+        (Some(wave), _) => (
+            Some(wave.clone()),
+            snapshot
+                .terminal_reason
+                .as_deref()
+                .filter(|reason| wave.contains(reason)),
+        ),
+        (None, Some(_)) if snapshot.retired.is_none() => {
+            let reason = snapshot.terminal_reason.as_deref().unwrap_or(
+                "legacy check state has no durable attempt reason; the restart-protection dwell elapsed",
+            );
+            (Some(format!("Terminal reason: {reason}.")), Some(reason))
+        }
+        _ => (None, None),
+    };
+    let account = snapshot.lane_account(reason);
+    let mut ending = ending;
+    if account.reason_folded {
+        if let Some(ending) = ending.take() {
+            out.push_str("\n\n");
+            out.push_str(&ending);
+        }
+    }
+    if !account.lines.is_empty() {
         out.push_str("\n\n");
-        out.push_str(&lanes.join("\n"));
+        out.push_str(&account.lines.join("\n"));
     }
     // With no lanes on record the headline's tally already says why.
     let lanes_on_record = snapshot
@@ -62,31 +101,17 @@ fn push_settlement_body(out: &mut String, snapshot: &ChecksSnapshot) {
         out.push_str("\n\n");
         out.push_str(&note);
     }
-    let verdictless = match &snapshot.settlement {
-        crate::execution::checks_settlement::Settlement::Settled { verdictless }
-            if !verdictless.is_empty() =>
-        {
-            Some(verdictless)
-        }
-        _ => None,
-    };
-    let wave = snapshot.wave_ending();
-    if let Some(verdictless) = verdictless {
-        out.push_str(&format!(
-            "\n\nThese lanes had no verdict: {}.",
+    let mut tail: Vec<String> = Vec::new();
+    if let Some(verdictless) = verdictless.filter(|_| !account.verdictless_grouped) {
+        tail.push(format!(
+            "These lanes had no verdict: {}.",
             verdictless.join(", ")
         ));
-        // A retired node's note already says why nothing will run them.
-        if wave.is_none() && snapshot.retired.is_none() {
-            let reason = snapshot.terminal_reason.as_deref().unwrap_or(
-                "legacy check state has no durable attempt reason; the restart-protection dwell elapsed",
-            );
-            out.push_str(&format!(" Terminal reason: {reason}."));
-        }
     }
-    if let Some(wave) = wave {
-        out.push_str(if verdictless.is_some() { " " } else { "\n\n" });
-        out.push_str(&wave);
+    tail.extend(ending);
+    if !tail.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&tail.join(" "));
     }
 }
 

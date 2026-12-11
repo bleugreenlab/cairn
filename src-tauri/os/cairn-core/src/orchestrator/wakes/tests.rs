@@ -1654,6 +1654,154 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
     }
 }
 
+/// The cairn/8862 specimen: a review wave that could not be prepared because
+/// the branch conflicts with its base leaves every lane without a verdict, each
+/// carrying the same conflict sentence. The wake says that reason once, names
+/// each lane once, and stays short.
+#[test]
+fn a_reason_every_lane_shares_is_said_once() {
+    use crate::execution::checks_status::NodeCheckState::Pending;
+
+    const NAMES: [&str; 46] = [
+        "agy-pin",
+        "api",
+        "approvals-contract",
+        "benchmark-ladder",
+        "claude-contract",
+        "claude-pin",
+        "codex-contract",
+        "codex-pin",
+        "containment-inventory",
+        "dead-code",
+        "executor-protocol",
+        "executor-windows-check",
+        "external-host",
+        "field-guide",
+        "frontend-build",
+        "frontend-tests",
+        "git-init-branch",
+        "infra-stacks",
+        "input-reads",
+        "licenses",
+        "lint",
+        "lockfile",
+        "macos-app-compile",
+        "macos-compile",
+        "macos-tests",
+        "migrations",
+        "mirror-guard",
+        "portable-paths",
+        "project-services",
+        "rust-fmt",
+        "rust-lint",
+        "rust-tests",
+        "skip-census",
+        "third-party-notices",
+        "typecheck",
+        "typecheck-chat-stream",
+        "typecheck-harness",
+        "typecheck-page-kit",
+        "typecheck-scripts",
+        "typecheck-sdk",
+        "typecheck-ui",
+        "typecheck-web",
+        "uri-wasm",
+        "uri-wasm-inputs",
+        "windows-tests",
+        "workspace-hack",
+    ];
+    let reason = "check preparation of `agent/cairn-8862-builder-0` at e19aaa2f0c1d conflicts \
+                  with base `main` at 43a20109b2e4: src-tauri/os/cairn-workspace-hack/Cargo.toml";
+    let statuses = NAMES
+        .iter()
+        .map(|name| {
+            let mut lane = handoff_lane(name, Pending, None);
+            lane.notice = Some(format!(
+                "Conflicts with base: {reason}. No current verdict; earlier observations remain \
+                 in history."
+            ));
+            lane
+        })
+        .collect();
+    let mut snapshot = handoff_snapshot(statuses, false);
+    snapshot.wave_state = Some("conflicts_with_base".to_string());
+    snapshot.terminal_reason = Some(reason.to_string());
+
+    let message = format_checks_settled_message("builder", HANDOFF_CHECKS, &snapshot);
+    assert_eq!(message.matches(reason).count(), 1, "{message}");
+    for name in NAMES {
+        let named = message
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .filter(|word| *word == name)
+            .count();
+        assert_eq!(named, 1, "{name} in:\n{message}");
+    }
+    assert!(message.len() < 2_000, "{} bytes:\n{message}", message.len());
+    assert!(
+        message.contains(&format!(
+            "\n\nThe review wave ended conflicts with base: {reason}.\n\n- 46 lanes [no verdict \
+             recorded at this head]: agy-pin, api,"
+        )),
+        "{message}"
+    );
+    assert!(!message.contains("These lanes had no verdict"), "{message}");
+}
+
+/// Lanes with their own detail keep their own lines beside a rolled-up group:
+/// passed lanes with counts and citations, and a failure with its own account.
+#[test]
+fn a_mixed_wave_rolls_up_only_the_lanes_that_share_an_account() {
+    use crate::execution::checks_status::NodeCheckState::{Failed, Passed, Pending};
+
+    let mut statuses = Vec::new();
+    for name in ["rust-tests", "frontend-tests"] {
+        let mut lane = handoff_lane(name, Passed, Some("obs"));
+        lane.citation = Some(format!("[{name}@abc](cairn://p/p/check-observations/1)"));
+        lane.parser = Some("cargo-nextest".to_string());
+        lane.passed = Some(12);
+        lane.failed = Some(0);
+        statuses.push(lane);
+    }
+    for name in ["typecheck", "typecheck-ui", "typecheck-web"] {
+        let mut lane = handoff_lane(name, Pending, None);
+        lane.notice = Some("the cell was reclaimed before it ran".to_string());
+        statuses.push(lane);
+    }
+    let mut red = handoff_lane("rust-lint", Failed, Some("obs-red"));
+    red.citation = Some("[rust-lint@abc](cairn://p/p/check-observations/2)".to_string());
+    red.notice = Some("clippy: 2 warnings denied".to_string());
+    statuses.push(red);
+    let snapshot = handoff_snapshot(statuses, false);
+
+    let lines = snapshot.lane_account(None).lines;
+    assert_eq!(lines.len(), 4, "{lines:#?}");
+    assert!(
+        lines[0].starts_with(
+            "- 3 lanes [no verdict recorded at this head]: typecheck, \
+                                  typecheck-ui, typecheck-web. the cell was reclaimed"
+        ),
+        "{lines:#?}"
+    );
+    assert!(lines[1].starts_with("- rust-lint [failed]"), "{lines:#?}");
+    assert!(lines[1].contains("clippy: 2 warnings denied"), "{lines:#?}");
+    assert!(lines[2].starts_with("- rust-tests [passed]"), "{lines:#?}");
+    assert!(
+        lines[3].starts_with("- frontend-tests [passed]"),
+        "{lines:#?}"
+    );
+
+    // One group line names every verdictless lane, so the wake does not list
+    // them again; the reason it carries is not the wave's, so it stays put.
+    let message = format_checks_settled_message("builder", HANDOFF_CHECKS, &snapshot);
+    assert!(!message.contains("These lanes had no verdict"), "{message}");
+    assert_eq!(
+        message.matches("the cell was reclaimed").count(),
+        1,
+        "{message}"
+    );
+    assert!(message.contains("Terminal reason:"), "{message}");
+}
+
 /// A node merged before any review wave recorded a plan has no lanes on
 /// record, and its wake says that in its one line and lists nothing.
 #[test]

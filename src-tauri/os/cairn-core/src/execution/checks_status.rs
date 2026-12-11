@@ -6895,25 +6895,25 @@ mod moved_wave_projection_tests {
             state("lint-a"),
             NodeCheckState::Passed,
             "{:?}",
-            snapshot.lane_lines()
+            snapshot.lane_account(None).lines
         );
         assert_eq!(
             state("tests-b"),
             NodeCheckState::Pending,
             "{:?}",
-            snapshot.lane_lines()
+            snapshot.lane_account(None).lines
         );
         assert_eq!(
             state("docs-c"),
             NodeCheckState::NotApplicable,
             "{:?}",
-            snapshot.lane_lines()
+            snapshot.lane_account(None).lines
         );
         assert_eq!(
             snapshot.verdict(),
             "incomplete",
             "{:?}",
-            snapshot.lane_lines()
+            snapshot.lane_account(None).lines
         );
     }
 

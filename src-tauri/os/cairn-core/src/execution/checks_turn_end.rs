@@ -6525,7 +6525,7 @@ mod tests {
                 wave_state: None,
                 retired: None,
             };
-            let pr = snapshot.lane_lines().join("\n");
+            let pr = snapshot.lane_account(None).lines.join("\n");
             for rendered in [node, pr] {
                 assert!(
                     rendered.contains("[fedora](cairn://executors/fedora)"),
