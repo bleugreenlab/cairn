@@ -1115,9 +1115,8 @@ async fn produce_resource_segment_at(
 /// segments: `grep` greps the rendered text, otherwise the body is line-windowed
 /// by `offset`/`limit` (negative offset tails) — then the banner is re-prepended
 /// to the surviving slice so every read leads with live status. The
-/// terminal-specific params (`new`, `full`, `annotations`) are forwarded to the
-/// handler; everything else is stripped here so the handler never sees grammar
-/// params it would reject.
+/// terminal-specific params are forwarded to the handler. A page or grep uses
+/// the retained transcript when available, unless `new` selects the live cursor.
 async fn produce_terminal_segment(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1148,7 +1147,13 @@ async fn produce_terminal_segment(
         origin: None,
         callback_id: request.callback_id.clone(),
     };
-    let raw = crate::mcp::handlers::resources::handle_read_resource(orch, &resource_request).await;
+    let read_transcript = offset.is_some() || limit.is_some() || grep_payload.is_some();
+    let raw = crate::mcp::handlers::resources::read_terminal_resource(
+        orch,
+        &resource_request,
+        read_transcript,
+    )
+    .await;
 
     // The handler returns a structured result: surface its errors as error
     // segments, otherwise window/grep the `output` text.
@@ -2288,6 +2293,71 @@ mod tests {
         )
         .await;
     }
+    #[tokio::test]
+    async fn live_terminal_ring_gap_and_transcript_views() {
+        use crate::mcp::handlers::terminal::{announce_in_terminal, transcript_session_for_test};
+        use crate::terminal_output::{self, ExpiryBasis, NewCapture, TerminalLog};
+
+        const URI: &str = "cairn://p/rb/terminal/ci";
+        const HEAD: &str = "first-line\nsecond-line\nthird-line\nfourth-line\nfifth-line";
+        let orch = seeded_orch().await;
+        seed_project_terminal(&orch).await;
+        transcript_session_for_test(&orch, "sess-rb");
+        let id = terminal_output::attach(
+            &orch.db.local,
+            "term-rb",
+            &NewCapture {
+                terminal_uri: URI.to_string(),
+                slug: "ci".to_string(),
+                job_id: None,
+                project_id: "proj-rb".to_string(),
+                basis: ExpiryBasis::Exit,
+            },
+        )
+        .await
+        .unwrap();
+        let session = orch.pty_state.sessions.lock().unwrap()["sess-rb"].clone();
+        *session
+            .lock()
+            .unwrap()
+            .output_log
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap() = Some(TerminalLog::open(&id));
+
+        assert!(announce_in_terminal(&orch, "sess-rb", &format!("{HEAD}\n")));
+        let small = read_batch_text(&orch, serde_json::json!([URI])).await;
+        assert!(small.contains(&format!("]\n\n{HEAD}")), "{small}");
+        assert!(!small.contains("not in the live buffer"), "{small}");
+
+        let burst = "later-line\n".repeat(7_000);
+        assert!(announce_in_terminal(&orch, "sess-rb", &burst));
+        let dropped = HEAD.len() + 1 + burst.len() - crate::services::MAX_BUFFER_SIZE;
+        for target in [URI.to_string(), format!("{URI}?new=true")] {
+            let result = read_batch_text(&orch, serde_json::json!([target])).await;
+            let banner = result
+                .lines()
+                .find(|line| line.starts_with("[terminal ci:"))
+                .expect("terminal status banner");
+            let gap = format!("{dropped} bytes of earlier output are not in the live buffer");
+            assert!(banner.contains(&gap), "{banner}");
+            assert!(banner.contains("?offset=0&limit=50"), "{banner}");
+            assert!(!result.contains("first-line"), "{:.300}", result);
+        }
+
+        let first_page = read_batch_text(
+            &orch,
+            serde_json::json!([format!("{URI}?offset=0&limit=5")]),
+        )
+        .await;
+        assert!(first_page.contains(HEAD), "{first_page}");
+        assert!(!first_page.contains("later-line"), "{first_page}");
+        let grep =
+            read_batch_envelope(&orch, serde_json::json!([format!("{URI}?grep=first-line")])).await;
+        assert_eq!(grep.segments[0].match_count, Some(1), "{}", grep.text);
+    }
+
     // An exited terminal with a known multi-line retained buffer, so tail windows
     // and grep actually exercise the banner-peel boundary (a one-line running
     // terminal is too small for a tail to ever drop line 1).

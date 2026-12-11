@@ -17,11 +17,10 @@ use crate::storage::{LocalDb, RowExt};
 use cairn_common::executor_protocol::{CrossingAccess, CrossingRerun};
 use cairn_common::shell_words::command_for_classification;
 use cairn_uri::CairnResource;
-use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Raw process result before body formatting.
@@ -41,9 +40,6 @@ struct ExecOutput {
     /// `sandbox::explained_profile_refusal`).
     profile_refusal: Option<(cairn_common::executor_protocol::ProfileRefusal, String)>,
 }
-
-/// Maximum output buffer size (64KB)
-pub(crate) const MAX_BUFFER_SIZE: usize = 64 * 1024;
 
 /// Default pager used for agent-launched commands.
 ///
@@ -1660,26 +1656,11 @@ async fn execute_process(
     let stdout_content = Arc::new(Mutex::new(String::new()));
     let stderr_content = Arc::new(Mutex::new(String::new()));
 
-    // A combined byte buffer, created only for promotion-eligible items (those
-    // with a run context). On promotion this same buffer becomes the terminal's
-    // output buffer — already seeded with everything captured so far, and the
-    // still-running reader threads keep appending so terminal reads show live
-    // output with no copy and no race window.
-    let combined_buffer: Option<Arc<Mutex<VecDeque<u8>>>> =
-        run_context.map(|_| Arc::new(Mutex::new(VecDeque::new())));
-    // Tracks the wall-clock time of the most recent output chunk. On promotion it
-    // becomes the terminal's `last_output_at`, feeding the "last output Ns ago"
-    // status banner the resource read path renders.
-    let last_output_at: Option<Arc<Mutex<SystemTime>>> =
-        run_context.map(|_| Arc::new(Mutex::new(SystemTime::now())));
-
     let stdout_handle = drain_host_pipe(
         stdout,
         "stdout",
         HostPipeSinks {
             content: stdout_content.clone(),
-            combined: combined_buffer.clone(),
-            last_output_at: last_output_at.clone(),
             emitter: services.emitter.clone(),
             run_id: run_context.map(|r| r.run_id.clone()),
             tool_use_id: tool_use_id.clone(),
@@ -1690,8 +1671,6 @@ async fn execute_process(
         "stderr",
         HostPipeSinks {
             content: stderr_content.clone(),
-            combined: combined_buffer.clone(),
-            last_output_at: last_output_at.clone(),
             emitter: services.emitter.clone(),
             run_id: run_context.map(|r| r.run_id.clone()),
             tool_use_id: tool_use_id.clone(),
@@ -1975,8 +1954,6 @@ fn captured(buffer: &Arc<Mutex<String>>) -> String {
 /// Everything one host pipe's output has to reach.
 struct HostPipeSinks {
     content: Arc<Mutex<String>>,
-    combined: Option<Arc<Mutex<VecDeque<u8>>>>,
-    last_output_at: Option<Arc<Mutex<SystemTime>>>,
     emitter: Arc<dyn crate::services::EventEmitter>,
     run_id: Option<String>,
     tool_use_id: String,
@@ -1984,11 +1961,8 @@ struct HostPipeSinks {
 
 /// Drain one host process pipe into every sink that observes it.
 ///
-/// The sinks are the point: the captured content becomes the item's result text,
-/// the combined buffer is what a promoted terminal adopts as its scrollback, and
-/// the live payload is what the UI renders as the command runs. They all read
-/// the *same* scrubbed text here, so they cannot fork into a raw and a redacted
-/// version of one command's output.
+/// The captured result text and the live payload both use the *same* scrubbed
+/// text, so they cannot fork into raw and redacted versions of the output.
 ///
 /// Reading is line-oriented because that is the shape both the capture and the
 /// live payload want, but scrubbing is not: one streaming scrubber spans the
@@ -2011,7 +1985,6 @@ fn drain_host_pipe<R: std::io::Read + Send + 'static>(
             }
             let text = String::from_utf8_lossy(&settled).into_owned();
             sinks.content.lock().unwrap().push_str(&text);
-            record_combined_output(&sinks.combined, &sinks.last_output_at, &text);
             if let Some(run_id) = sinks.run_id.as_ref() {
                 let _ = sinks.emitter.emit(
                     "run-output",
@@ -2038,26 +2011,6 @@ fn drain_host_pipe<R: std::io::Read + Send + 'static>(
         // output.
         publish(scrubber.flush());
     })
-}
-
-fn record_combined_output(
-    combined: &Option<Arc<Mutex<VecDeque<u8>>>>,
-    last_output_at: &Option<Arc<Mutex<SystemTime>>>,
-    text: &str,
-) {
-    if let Some(cb) = combined {
-        if let Ok(mut b) = cb.lock() {
-            b.extend(text.as_bytes());
-            while b.len() > MAX_BUFFER_SIZE {
-                b.pop_front();
-            }
-        }
-    }
-    if let Some(ts) = last_output_at {
-        if let Ok(mut t) = ts.lock() {
-            *t = SystemTime::now();
-        }
-    }
 }
 
 /// Join the stdout/stderr reader threads with a hard 2s ceiling, off the tokio

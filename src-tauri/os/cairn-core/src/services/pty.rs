@@ -567,45 +567,6 @@ impl OutputRing {
     }
 }
 
-/// Read from a source and call handlers for data/exit events.
-///
-/// This is the core loop logic extracted for testability.
-/// Returns when the reader returns EOF or an error.
-pub fn read_pty_loop<R: Read, FData, FExit>(
-    mut reader: R,
-    mut on_data: FData,
-    mut on_exit: FExit,
-    mut buffer: Option<&mut OutputRing>,
-) where
-    FData: FnMut(&str),
-    FExit: FnMut(Option<i32>),
-{
-    let mut buf = [0u8; 4096];
-
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => {
-                // EOF - process exited
-                on_exit(None);
-                break;
-            }
-            Ok(n) => {
-                let data = String::from_utf8_lossy(&buf[..n]).to_string();
-                on_data(&data);
-
-                // Buffer output if buffer provided
-                if let Some(ref mut output_buffer) = buffer.as_deref_mut() {
-                    output_buffer.push(&buf[..n]);
-                }
-            }
-            Err(_) => {
-                on_exit(None);
-                break;
-            }
-        }
-    }
-}
-
 /// Get the default shell path based on environment and platform.
 ///
 /// Resolved by [`cairn_common::toolchain_path`], which also probes this shell
@@ -618,7 +579,6 @@ pub fn get_default_shell() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
     /// Recovery is bounded by this window and nothing else: inside it, a
     /// terminal that died is one whose restart did not hold, and starting it
@@ -761,101 +721,6 @@ mod tests {
         assert!(tc.process_id().is_some());
         tc.wait().unwrap();
         assert_eq!(tc.try_wait_exit(), Some(7));
-    }
-
-    // =========================================================================
-    // read_pty_loop tests
-    // =========================================================================
-
-    #[test]
-    fn read_pty_loop_emits_data_events() {
-        let input = Cursor::new(b"hello world");
-        let mut data_received = Vec::new();
-        let mut exit_called = false;
-
-        read_pty_loop(
-            input,
-            |data| data_received.push(data.to_string()),
-            |_| exit_called = true,
-            None,
-        );
-
-        assert_eq!(data_received.len(), 1);
-        assert_eq!(data_received[0], "hello world");
-        assert!(exit_called); // EOF triggers exit
-    }
-
-    #[test]
-    fn read_pty_loop_buffers_output() {
-        let input = Cursor::new(b"data to buffer");
-        let mut buffer = OutputRing::default();
-
-        read_pty_loop(input, |_| {}, |_| {}, Some(&mut buffer));
-
-        assert_eq!(buffer.to_vec(), b"data to buffer");
-    }
-
-    #[test]
-    fn read_pty_loop_handles_multiple_reads() {
-        // Simulate chunked reads with a custom reader
-        struct ChunkedReader {
-            chunks: Vec<Vec<u8>>,
-            index: usize,
-        }
-
-        impl Read for ChunkedReader {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.index >= self.chunks.len() {
-                    return Ok(0); // EOF
-                }
-                let chunk = &self.chunks[self.index];
-                self.index += 1;
-                let len = chunk.len().min(buf.len());
-                buf[..len].copy_from_slice(&chunk[..len]);
-                Ok(len)
-            }
-        }
-
-        let reader = ChunkedReader {
-            chunks: vec![b"chunk1".to_vec(), b"chunk2".to_vec(), b"chunk3".to_vec()],
-            index: 0,
-        };
-
-        let mut data_events = Vec::new();
-
-        read_pty_loop(
-            reader,
-            |data| data_events.push(data.to_string()),
-            |_| {},
-            None,
-        );
-
-        assert_eq!(data_events.len(), 3);
-        assert_eq!(data_events[0], "chunk1");
-        assert_eq!(data_events[1], "chunk2");
-        assert_eq!(data_events[2], "chunk3");
-    }
-
-    #[test]
-    fn read_pty_loop_handles_read_error() {
-        struct FailingReader;
-
-        impl Read for FailingReader {
-            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("read failed"))
-            }
-        }
-
-        let mut exit_called = false;
-
-        read_pty_loop(
-            FailingReader,
-            |_| panic!("Should not receive data on error"),
-            |_| exit_called = true,
-            None,
-        );
-
-        assert!(exit_called);
     }
 
     // =========================================================================

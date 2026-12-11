@@ -128,6 +128,14 @@ pub(crate) async fn handle_read_resource(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> String {
+    read_terminal_resource(orch, request, false).await
+}
+
+pub(super) async fn read_terminal_resource(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    read_transcript: bool,
+) -> String {
     let payload: ReadResourcePayload = match super::parse_payload(request) {
         Ok(payload) => payload,
         Err(error) => return error,
@@ -191,7 +199,7 @@ pub(crate) async fn handle_read_resource(
         }
     };
 
-    let (output, new_bytes, total_bytes, idle_secs) = get_buffer_content(
+    let (mut output, mut new_bytes, mut total_bytes, idle_secs, mut dropped) = get_buffer_content(
         orch,
         &info.session_id,
         &info.status,
@@ -199,6 +207,16 @@ pub(crate) async fn handle_read_resource(
         info.output_tail.as_deref(),
         log_path.as_deref(),
     );
+
+    let wants_transcript = read_transcript && !consume && info.status == "running";
+    if wants_transcript {
+        if let Some(transcript) = log_path.as_deref().and_then(read_terminal_log) {
+            new_bytes = transcript.len();
+            total_bytes = new_bytes;
+            output = transcript;
+            dropped = 0;
+        }
+    }
 
     let now = unix_now();
     let runtime_secs = Some(crate::mcp::handlers::terminal::terminal_runtime_secs(
@@ -215,6 +233,23 @@ pub(crate) async fn handle_read_resource(
         settles_at,
         restart_never: info.restart_policy == "never",
         retained: record.as_ref().map(retained_clause),
+        output_gap: (dropped > 0).then(|| {
+            // If this was already a transcript read, the attempt above failed.
+            let remedy = if !wants_transcript
+                && log_path
+                    .as_ref()
+                    .and_then(|path| path.metadata().ok())
+                    .is_some_and(|meta| meta.is_file() && meta.len() > 0)
+            {
+                format!(
+                    "read {}?offset=0&limit=50 or use grep to search the retained transcript",
+                    parsed.anchor_uri
+                )
+            } else {
+                "no retained transcript is available".to_string()
+            };
+            format!("{dropped} bytes of earlier output are not in the live buffer; {remedy}")
+        }),
     };
 
     let machine = (info.status == "running")
@@ -441,6 +476,8 @@ struct BannerLifecycle {
     restart_never: bool,
     /// How the terminal's retained record is named, when it has one.
     retained: Option<String>,
+    /// Bytes omitted by the live ring, with the way to recover them.
+    output_gap: Option<String>,
 }
 
 fn describe_unix_clock(unix_secs: i64) -> String {
@@ -515,6 +552,9 @@ fn format_status_banner(
     }
     if let Some(retained) = lifecycle.retained.as_deref() {
         parts.push(retained.to_string());
+    }
+    if let Some(gap) = lifecycle.output_gap.as_deref() {
+        parts.push(gap.to_string());
     }
     // A terminal from before retained capture names its scratch log, only
     // while the file actually exists.
@@ -825,12 +865,12 @@ fn parse_terminal_uri(uri: &str) -> Result<ParsedTerminalUri, String> {
 async fn append_inline_annotations(_orch: &Orchestrator, _output: &mut String, _anchor_uri: &str) {}
 
 /// Read the live buffer for `session_id` and render it via the cursor model.
-/// Returns (output, new_bytes, total_bytes, idle_secs). Idempotent reads
+/// Returns (output, new_bytes, total_bytes, idle_secs, dropped_bytes). Idempotent reads
 /// (`consume == false`) return the whole buffer and leave the cursor untouched;
 /// incremental reads (`consume == true`) return bytes since the cursor and
 /// advance it. The cursor is the terminal's own (see `OutputRing`), shared by
-/// every reader and gone with the session; a read whose cursor the ring
-/// overtook leads with a line counting the bytes it lost.
+/// every reader and gone with the session. Plain reads count all bytes the
+/// ring has overwritten; incremental reads count only those since the cursor.
 #[allow(clippy::too_many_arguments)]
 fn get_buffer_content(
     orch: &Orchestrator,
@@ -839,7 +879,7 @@ fn get_buffer_content(
     consume: bool,
     fallback_tail: Option<&str>,
     log_path: Option<&std::path::Path>,
-) -> (String, usize, usize, Option<i64>) {
+) -> (String, usize, usize, Option<i64>, u64) {
     let snapshot = (|| {
         let sessions = orch.pty_state.sessions.lock().ok()?;
         let session_arc = sessions.get(session_id)?;
@@ -847,10 +887,16 @@ fn get_buffer_content(
         let buffer = session.output_buffer.as_ref()?;
         // Snapshot and claim under one acquisition, so two concurrent
         // `?new=true` reads of one terminal claim disjoint ranges.
-        let (bytes, claim) = {
+        let (bytes, start, dropped) = {
             let mut ring = buffer.lock().ok()?;
-            let claim = consume.then(|| ring.claim_new());
-            (ring.to_vec(), claim)
+            let bytes = ring.to_vec();
+            let (start, dropped) = if consume {
+                let claim = ring.claim_new();
+                (claim.offset, claim.dropped)
+            } else {
+                (0, ring.written() - bytes.len() as u64)
+            };
+            (bytes, start, dropped)
         };
         let idle = session
             .last_output_at
@@ -858,10 +904,10 @@ fn get_buffer_content(
             .and_then(|ts| ts.lock().ok().map(|t| *t))
             .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
             .map(|d| d.as_secs() as i64);
-        Some((bytes, claim, idle))
+        Some((bytes, start, dropped, idle))
     })();
 
-    let (bytes, claim, idle) = match snapshot {
+    let (bytes, start, dropped, idle) = match snapshot {
         Some(value) => value,
         None => {
             // No live PTY session. For an exited terminal, serve the full
@@ -871,11 +917,11 @@ fn get_buffer_content(
             if status != "running" {
                 if let Some(rendered) = log_path.and_then(read_terminal_log) {
                     let len = rendered.len();
-                    return (rendered, len, len, None);
+                    return (rendered, len, len, None, 0);
                 }
                 if let Some(tail) = fallback_tail.filter(|t| !t.is_empty()) {
                     let len = tail.len();
-                    return (tail.to_string(), len, len, None);
+                    return (tail.to_string(), len, len, None, 0);
                 }
             }
             let msg = if status == "running" {
@@ -883,18 +929,13 @@ fn get_buffer_content(
             } else {
                 "(terminal ended - no buffered output)"
             };
-            return (msg.to_string(), 0, 0, None);
+            return (msg.to_string(), 0, 0, None, 0);
         }
     };
 
-    let (start, dropped) = claim.map_or((0, 0), |claim| (claim.offset, claim.dropped));
-    let (mut output, new_bytes, total_bytes) = render_buffer_slice(&bytes, start);
-    if dropped > 0 {
-        output = format!("{}\n{output}", dropped_output_note(dropped));
-    }
-
+    let (output, new_bytes, total_bytes) = render_buffer_slice(&bytes, start);
     let idle_secs = if total_bytes == 0 { None } else { idle };
-    (output, new_bytes, total_bytes, idle_secs)
+    (output, new_bytes, total_bytes, idle_secs, dropped)
 }
 
 /// Read a terminal's persisted scratch log and render it the same way a live
@@ -906,16 +947,6 @@ fn read_terminal_log(path: &std::path::Path) -> Option<String> {
         return None;
     }
     Some(strip_ansi_sequences(&String::from_utf8_lossy(&raw)))
-}
-
-/// The line a `?new=true` read leads with when the live buffer overwrote
-/// output before the read reached it.
-fn dropped_output_note(dropped: u64) -> String {
-    format!(
-        "[{dropped} bytes of output were overwritten before this read: the live buffer holds \
-         the last {} bytes, and more than that arrived since the previous ?new=true read]",
-        crate::services::MAX_BUFFER_SIZE
-    )
 }
 
 /// Render `bytes[start..]`. Returns (output, new_bytes, total_bytes).
@@ -1161,7 +1192,7 @@ mod tests {
         let (plain, ..) = read(false);
         assert_eq!(plain, "hello\nworld");
         assert_eq!(read(false).0, plain);
-        let (first, new_bytes, total, _) = read(true);
+        let (first, new_bytes, total, _, _) = read(true);
         assert_eq!((first.as_str(), new_bytes, total), ("hello\nworld", 12, 12));
         assert_eq!(read(true).0, "(no new output)");
         assert_eq!(read(false).0, plain);
@@ -1222,11 +1253,10 @@ mod tests {
         read();
         let burst = output_piece(1, 100_000);
         announce(&burst);
-        let (output, new_bytes, ..) = read();
+        let (output, new_bytes, _, _, dropped) = read();
         let lost = burst.len() - crate::services::MAX_BUFFER_SIZE;
-        let (note, tail) = output.split_once('\n').unwrap();
-        assert_eq!(note, dropped_output_note(lost as u64));
-        assert_eq!(tail, burst[lost..].trim_end());
+        assert_eq!(dropped, lost as u64);
+        assert_eq!(output, burst[lost..].trim_end());
         assert_eq!(new_bytes, crate::services::MAX_BUFFER_SIZE);
 
         assert_eq!(read().0, "(no new output)");
@@ -1266,7 +1296,7 @@ mod tests {
         content.push_str("UNIQUE_TAIL_MARKER\n");
         std::fs::write(&log, content.as_bytes()).unwrap();
 
-        let (output, new_bytes, total_bytes, _idle) = get_buffer_content(
+        let (output, new_bytes, total_bytes, ..) = get_buffer_content(
             &orch,
             "no-such-session",
             "exited",
