@@ -19,7 +19,7 @@ pub(super) fn touches_compile_inputs(
                     | "rust-toolchain.toml"
                     | "package.json"
                     | "bun.lock"
-                    | ".cairn/config.yaml"
+                    | cairn_config::project_source::CONFIG_REL_PATH
             )
             || path.starts_with("scripts/")
             || path
