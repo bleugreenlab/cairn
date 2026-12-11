@@ -30,44 +30,65 @@ pub fn issue_db_change_ids(action: &str, issue_id: &str, project_id: Option<&str
     })
 }
 
+/// A thread home as a db-change carries it: `{name, child}`, the JSON shape
+/// of `cairn_uri::ThreadHome`, which the frontend reads as that type.
+fn thread_home_json(home: &cairn_uri::ThreadHome) -> Value {
+    let (name, child) = home.parts();
+    json!({ "name": name, "child": child })
+}
+
+fn home_of(thread: &models::Thread) -> cairn_uri::ThreadHome {
+    crate::lineage::thread_home(thread.name.clone(), thread.parent_name.clone())
+}
+
 /// Build a fully-scoped `threads` db-change payload.
 ///
 /// LOAD-BEARING INVARIANT: every row-specific thread change carries its current
-/// name and an explicit `previousName`. Name-addressed panes can only re-point
-/// after a remote rename when this payload supplies the old address; there is no
-/// rename-history lookup on the client or in thread resolution.
+/// typed `home` and an explicit `previousHome`. Address-holding panes can only
+/// re-point after a remote rename when this payload supplies the old address;
+/// there is no rename-history lookup on the client or in thread resolution. A
+/// child's address moves when its parent is renamed, so the home, not the
+/// leaf `name`, is what says whether the address moved.
 pub fn thread_db_change_ids(
     action: &str,
     thread_id: &str,
     project_id: &str,
-    name: &str,
-    previous_name: Option<&str>,
+    home: &cairn_uri::ThreadHome,
+    previous_home: Option<&cairn_uri::ThreadHome>,
 ) -> Value {
     json!({
         "table": "threads",
         "action": action,
         "threadId": thread_id,
         "projectId": project_id,
-        "name": name,
-        "previousName": previous_name,
+        "name": home.own_name(),
+        "home": thread_home_json(home),
+        "previousHome": previous_home.map(thread_home_json),
     })
 }
 
 pub fn thread_db_change(thread: &models::Thread, action: &str) -> Value {
-    thread_db_change_ids(action, &thread.id, &thread.project_id, &thread.name, None)
+    thread_db_change_ids(
+        action,
+        &thread.id,
+        &thread.project_id,
+        &home_of(thread),
+        None,
+    )
 }
 
-/// The `update` payload: `previousName` is set only when this write actually
-/// moved the thread's name, so a status or definition edit is not mistaken for
-/// a rename by the pane re-pointer.
+/// The `update` payload: `previousHome` is set only when this write actually
+/// moved the thread's address (its own rename, or its parent's), so a status
+/// or definition edit is not mistaken for a rename by the pane re-pointer.
 pub fn thread_update_db_change(previous: &models::Thread, updated: &models::Thread) -> Value {
-    let previous_name = (previous.name != updated.name).then_some(previous.name.as_str());
+    let before = home_of(previous);
+    let after = home_of(updated);
     thread_db_change_ids(
         "update",
         &updated.id,
         &updated.project_id,
-        &updated.name,
-        previous_name,
+        &after,
+        (before != after).then_some(&before),
     )
 }
 
@@ -1030,20 +1051,25 @@ pub async fn thread_db_change_for_id(db: &LocalDb, thread_id: &str, action: &str
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT project_id, name FROM threads WHERE id = ?1 LIMIT 1",
+                        "SELECT t.project_id, t.name, parent.name
+                           FROM threads t LEFT JOIN threads parent ON parent.id = t.parent_thread_id
+                          WHERE t.id = ?1 LIMIT 1",
                         (thread_id_owned.as_str(),),
                     )
                     .await?;
                 match rows.next().await? {
-                    Some(row) => Ok(Some((row.text(0)?, row.text(1)?))),
+                    Some(row) => Ok(Some((
+                        row.text(0)?,
+                        crate::lineage::thread_home(row.text(1)?, row.opt_text(2)?),
+                    ))),
                     None => Ok(None),
                 }
             })
         })
         .await;
     match scope {
-        Ok(Some((project_id, name))) => {
-            thread_db_change_ids(action, thread_id, &project_id, &name, None)
+        Ok(Some((project_id, home))) => {
+            thread_db_change_ids(action, thread_id, &project_id, &home, None)
         }
         Ok(None) => json!({"table": "threads", "action": action, "threadId": thread_id}),
         Err(error) => {

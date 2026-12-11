@@ -129,15 +129,41 @@ mod tests {
     }
 
     #[test]
-    fn thread_update_db_change_only_names_a_previous_name_for_a_rename() {
+    fn thread_update_db_change_only_names_a_previous_home_when_the_address_moved() {
         let previous = test_thread("roadmap");
         let unchanged = thread_update_db_change(&previous, &previous);
-        assert!(unchanged["previousName"].is_null());
+        assert!(unchanged["previousHome"].is_null());
+        assert_eq!(unchanged["home"], json!({"name": "roadmap", "child": null}));
 
         let updated = test_thread("north-star");
         let renamed = thread_update_db_change(&previous, &updated);
         assert_eq!(renamed["name"], "north-star");
-        assert_eq!(renamed["previousName"], "roadmap");
+        assert_eq!(
+            renamed["previousHome"],
+            json!({"name": "roadmap", "child": null})
+        );
+
+        // A child keeps its leaf when its parent is renamed, and its address
+        // still moves: the home says so where the leaf name cannot.
+        let child_before = models::Thread {
+            parent_thread_id: Some("parent".into()),
+            parent_name: Some("roadmap".into()),
+            ..test_thread("latency")
+        };
+        let child_after = models::Thread {
+            parent_name: Some("north-star".into()),
+            ..child_before.clone()
+        };
+        let moved = thread_update_db_change(&child_before, &child_after);
+        assert_eq!(moved["name"], "latency");
+        assert_eq!(
+            moved["home"],
+            json!({"name": "north-star", "child": "latency"})
+        );
+        assert_eq!(
+            moved["previousHome"],
+            json!({"name": "roadmap", "child": "latency"})
+        );
     }
 
     fn test_notifier() -> (Notifier, Arc<CapturingEmitter>) {

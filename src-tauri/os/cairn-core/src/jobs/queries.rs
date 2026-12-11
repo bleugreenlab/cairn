@@ -999,8 +999,11 @@ pub async fn thread_status_indicators(
         .map(|(thread_id, unread)| ThreadStatusIndicator {
             activity: activity
                 .get(&thread_id)
-                .copied()
+                .map(|live| live.activity)
                 .unwrap_or(NodeActivity::Idle),
+            awaiting_question: activity
+                .get(&thread_id)
+                .is_some_and(ThreadLiveActivity::awaiting_question),
             unread_count: unread.count,
             latest_event_rowid: unread.latest_event_rowid,
             pending_request_count: pending_requests
@@ -1083,6 +1086,11 @@ pub struct ThreadStatusIndicator {
     /// `AwaitingInput > Running > Idle` precedence, so a thread reads as live
     /// while either its own session or a task it delegated is working.
     activity: NodeActivity,
+    /// Awaiting input on ordinary questions alone: a job of this thread has an
+    /// open question and none has an open permission. A child thread's
+    /// questions go to its parent (tenet 1510), so on a child this is waiting
+    /// on the parent; a permission prompt is the operator's wherever it is.
+    awaiting_question: bool,
     /// Eligible transcript entries after this operator's acknowledged watermark,
     /// saturating at [`UNREAD_COUNT_CAP`] so the query cost never scales with how
     /// long a thread has gone unread. The renderer shows `99+` at the cap.
@@ -1117,17 +1125,34 @@ fn activity_of_rank(rank: i64) -> NodeActivity {
 fn thread_live_activity_sql() -> String {
     use cairn_db::stored_status::jobs::{SIDEBAR_ACTIVITY_RANK_SQL, SIDEBAR_LIVE_SQL};
     format!(
-        "SELECT thread_id, MAX({SIDEBAR_ACTIVITY_RANK_SQL})
+        "SELECT thread_id, MAX({SIDEBAR_ACTIVITY_RANK_SQL}),
+                MAX(CASE WHEN open_questions > 0 THEN 1 ELSE 0 END),
+                MAX(CASE WHEN open_permissions > 0 THEN 1 ELSE 0 END)
            FROM jobs INDEXED BY idx_jobs_sidebar_live
           WHERE project_id = ?1 AND thread_id IS NOT NULL AND {SIDEBAR_LIVE_SQL}
           GROUP BY thread_id"
     )
 }
 
+/// One thread's live jobs, rolled up: its activity, and which kinds of
+/// request hold it waiting.
+#[derive(Debug, Clone, Copy)]
+struct ThreadLiveActivity {
+    activity: NodeActivity,
+    open_question: bool,
+    open_permission: bool,
+}
+
+impl ThreadLiveActivity {
+    fn awaiting_question(&self) -> bool {
+        self.open_question && !self.open_permission
+    }
+}
+
 async fn thread_live_activity(
     db: &LocalDb,
     project_id: &str,
-) -> Result<HashMap<String, NodeActivity>, CairnError> {
+) -> Result<HashMap<String, ThreadLiveActivity>, CairnError> {
     let project_id = project_id.to_string();
     db.read(|conn| {
         let project_id = project_id.clone();
@@ -1137,7 +1162,14 @@ async fn thread_live_activity(
                 .await?;
             let mut by_thread = HashMap::new();
             while let Some(row) = rows.next().await? {
-                by_thread.insert(row.text(0)?, activity_of_rank(row.i64(1)?));
+                by_thread.insert(
+                    row.text(0)?,
+                    ThreadLiveActivity {
+                        activity: activity_of_rank(row.i64(1)?),
+                        open_question: row.i64(2)? != 0,
+                        open_permission: row.i64(3)? != 0,
+                    },
+                );
             }
             Ok::<_, DbError>(by_thread)
         })
@@ -1670,18 +1702,28 @@ pub(crate) mod sidebar_oracle {
             .read(|conn| {
                 let project = project.clone();
                 Box::pin(async move {
-                    let mut activity: BTreeMap<String, NodeActivity> = BTreeMap::new();
+                    // Each thread's activity, and whether any job holds an open
+                    // question or an open permission.
+                    let mut activity: BTreeMap<String, (NodeActivity, bool, bool)> =
+                        BTreeMap::new();
                     let mut rows = conn
                         .query(THREAD_STATUS_ROWS_SQL, params![project.as_str()])
                         .await?;
                     while let Some(row) = rows.next().await? {
-                        let derived = derive_node_activity(
-                            row.opt_text(2)?.as_deref(),
-                            row.i64(3)? != 0,
-                            row.i64(4)? != 0,
+                        let question = row.i64(3)? != 0;
+                        let permission = row.i64(4)? != 0;
+                        let derived =
+                            derive_node_activity(row.opt_text(2)?.as_deref(), question, permission);
+                        let entry = activity.entry(row.text(0)?).or_insert((
+                            NodeActivity::Idle,
+                            false,
+                            false,
+                        ));
+                        *entry = (
+                            rollup([entry.0, derived]),
+                            entry.1 || question,
+                            entry.2 || permission,
                         );
-                        let entry = activity.entry(row.text(0)?).or_insert(NodeActivity::Idle);
-                        *entry = rollup([*entry, derived]);
                     }
                     drop(rows);
                     let mut unread: HashMap<String, ThreadUnread> = HashMap::new();
@@ -1704,10 +1746,11 @@ pub(crate) mod sidebar_oracle {
             .unwrap();
         activity
             .into_iter()
-            .map(|(thread_id, activity)| {
+            .map(|(thread_id, (activity, question, permission))| {
                 let unread = unread.get(&thread_id).copied().unwrap_or_default();
                 ThreadStatusIndicator {
                     activity,
+                    awaiting_question: question && !permission,
                     unread_count: unread.count,
                     latest_event_rowid: unread.latest_event_rowid,
                     pending_tenet_count: tenets.get(&thread_id).copied().unwrap_or_default(),
@@ -2133,6 +2176,8 @@ mod tests {
                       ('t-owed', 'p', 'owed', 'active', 'none', 1, 1),
                       ('t-checks', 'p', 'checks', 'active', 'none', 1, 1),
                       ('t-empty', 'p', 'empty', 'active', 'none', 1, 1),
+                      ('t-question', 'p', 'question', 'active', 'none', 1, 1),
+                      ('t-permission', 'p', 'permission', 'active', 'none', 1, 1),
                       ('t-other', 'q', 'other', 'active', 'none', 1, 1);
              INSERT INTO jobs (id, thread_id, project_id, node_name, status, created_at, updated_at, uri_segment)
                VALUES ('j-run', 't-run', 'p', 'thread', 'running', 1, 1, 'thread'),
@@ -2140,9 +2185,13 @@ mod tests {
                       ('j-ask-task', 't-ask', 'p', 'task', 'running', 1, 1, 'task'),
                       ('j-owed', 't-owed', 'p', 'thread', 'idle', 1, 1, 'thread'),
                       ('j-checks', 't-checks', 'p', 'thread', 'idle', 1, 1, 'thread'),
+                      ('j-question', 't-question', 'p', 'thread', 'running', 1, 1, 'thread'),
+                      ('j-permission', 't-permission', 'p', 'thread', 'running', 1, 1, 'thread'),
                       ('j-other', 't-other', 'q', 'thread', 'running', 1, 1, 'thread');
              UPDATE jobs SET head_turn = 'running' WHERE id IN ('j-run', 'j-ask-task', 'j-other');
-             UPDATE jobs SET open_permissions = 1 WHERE id = 'j-ask';
+             UPDATE jobs SET open_permissions = 1, open_questions = 1 WHERE id = 'j-ask';
+             UPDATE jobs SET open_questions = 1 WHERE id = 'j-question';
+             UPDATE jobs SET open_permissions = 1 WHERE id = 'j-permission';
              UPDATE jobs SET head_turn = 'resume_owed' WHERE id = 'j-owed';
              UPDATE jobs SET turn_end_attempt_state = 'claimed' WHERE id = 'j-checks';
              INSERT INTO thread_read_positions
@@ -2157,7 +2206,9 @@ mod tests {
     /// Awaiting input beats running beats idle across a thread's jobs; an owed
     /// resume is running; checks alone are not; a thread with no live job is
     /// idle; the unread count is capped at read and its rowid is never behind
-    /// the acknowledged one.
+    /// the acknowledged one. Awaiting on questions alone is told apart from
+    /// awaiting with a permission open, which is the operator's.
+    /// The third column is `awaiting_question`.
     #[tokio::test]
     async fn a_thread_row_is_its_live_jobs_stored_facts_by_precedence() {
         let db = stored_threads_fixture().await;
@@ -2170,6 +2221,7 @@ mod tests {
                 (
                     row.thread_id.as_str(),
                     row.activity,
+                    row.awaiting_question,
                     row.unread_count,
                     row.latest_event_rowid,
                 )
@@ -2178,12 +2230,40 @@ mod tests {
         assert_eq!(
             shown,
             vec![
-                ("t-ask", NodeActivity::AwaitingInput, 2, 40),
-                ("t-checks", NodeActivity::Idle, 0, 0),
-                ("t-empty", NodeActivity::Idle, 0, 0),
-                ("t-owed", NodeActivity::Running, 0, 0),
-                ("t-run", NodeActivity::Running, super::UNREAD_COUNT_CAP, 900),
+                ("t-ask", NodeActivity::AwaitingInput, false, 2, 40),
+                ("t-checks", NodeActivity::Idle, false, 0, 0),
+                ("t-empty", NodeActivity::Idle, false, 0, 0),
+                ("t-owed", NodeActivity::Running, false, 0, 0),
+                ("t-permission", NodeActivity::AwaitingInput, false, 0, 0),
+                ("t-question", NodeActivity::AwaitingInput, true, 0, 0),
+                (
+                    "t-run",
+                    NodeActivity::Running,
+                    false,
+                    super::UNREAD_COUNT_CAP,
+                    900
+                ),
             ]
+        );
+
+        // The read-time oracle, given the pending permission row the stored
+        // counter stands for, agrees: a permission alone is not a question.
+        db.execute_script(
+            "INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at, start_mode)
+               VALUES ('r-permission', 'p', 'j-permission', 'live', 1, 1, 'resume');
+             INSERT INTO permission_requests (id, run_id, job_id, tool_use_id, tool_name, tool_input, status, created_at)
+               VALUES ('perm', 'r-permission', 'j-permission', 'u1', 'Bash', '{}', 'pending', 1);",
+        )
+        .await
+        .unwrap();
+        let derived = super::sidebar_oracle::thread_status(&db, &db, "p").await;
+        let permission = derived
+            .iter()
+            .find(|row| row.thread_id == "t-permission")
+            .unwrap();
+        assert_eq!(
+            (permission.activity, permission.awaiting_question),
+            (NodeActivity::AwaitingInput, false)
         );
     }
 

@@ -13,7 +13,9 @@
 //! `parity.test.ts` against the module built from the same commit.
 
 use cairn_uri::samples::every_resource_variant;
-use cairn_uri_wasm::{canonical, label_with, parse, parse_query_with, resolve, surface};
+use cairn_uri_wasm::{
+    canonical, label_with, parse, parse_query_with, resolve, surface, thread_uri_with,
+};
 use serde_json::json;
 
 /// Parseable shapes the resolver refuses, and strings that are not addresses.
@@ -75,7 +77,27 @@ fn main() {
         })
     })
     .collect();
-    let fixture =
-        json!({ "named": NAMED, "samples": samples, "unresolved": UNRESOLVED, "queries": queries });
+    let thread_uris: Vec<_> = [
+        r#"{"name":"design-review","child":null}"#,
+        r#"{"name":"design-review","child":"child-x"}"#,
+        r#"{"name":"design-review","child":"chat"}"#,
+        "not json",
+    ]
+    .into_iter()
+    .map(|home| {
+        json!({
+            "project": "CAIRN",
+            "home": home,
+            "result": thread_uri_with("CAIRN", home),
+        })
+    })
+    .collect();
+    let fixture = json!({
+        "named": NAMED,
+        "samples": samples,
+        "unresolved": UNRESOLVED,
+        "queries": queries,
+        "threadUris": thread_uris,
+    });
     println!("{}", serde_json::to_string_pretty(&fixture).unwrap());
 }

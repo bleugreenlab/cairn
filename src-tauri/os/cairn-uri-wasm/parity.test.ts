@@ -37,6 +37,7 @@ interface Fixture {
   samples: Sample[];
   unresolved: string[];
   queries: { query: string; keys: string; result: { Ok: string } | { Err: string } }[];
+  threadUris: { project: string; home: string; result: { Ok: string } | { Err: string } }[];
 }
 const fixture: Fixture = JSON.parse(readFileSync(join(dir, "samples.json"), "utf8"));
 
@@ -75,5 +76,13 @@ test("query parsing agrees with the native grammar, including failures", () => {
   for (const { query, keys, result } of fixture.queries) {
     if ("Ok" in result) expect(grammar.parseQuery(query, keys)).toBe(result.Ok);
     else expect(() => grammar.parseQuery(query, keys)).toThrow();
+  }
+});
+
+test("thread addresses build as the native grammar builds them, including refusals", () => {
+  expect(fixture.threadUris.length).toBeGreaterThan(0);
+  for (const { project, home, result } of fixture.threadUris) {
+    if ("Ok" in result) expect(grammar.threadUri(project, home)).toBe(result.Ok);
+    else expect(() => grammar.threadUri(project, home)).toThrow();
   }
 });

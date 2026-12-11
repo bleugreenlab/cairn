@@ -1569,20 +1569,8 @@ pub(super) async fn dispatch(
                         )
                         .await
                         .map_err(|e| build_failure(index, item, e.to_string()))?;
-                        let _ = orch.services.emitter.emit(
-                            "db-change",
-                            cairn_core::internal::notify::thread_update_db_change(
-                                &outcome.previous,
-                                &outcome.thread,
-                            ),
-                        );
-                        for (before, after) in &outcome.closed_children {
-                            let _ = orch.services.emitter.emit(
-                                "db-change",
-                                cairn_core::internal::notify::thread_update_db_change(
-                                    before, after,
-                                ),
-                            );
+                        for change in outcome.db_changes() {
+                            let _ = orch.services.emitter.emit("db-change", change);
                         }
                         let closed = if outcome.closed_children.is_empty() {
                             String::new()

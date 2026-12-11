@@ -45,7 +45,10 @@ async fn agent_thread_mutations_emit_scoped_db_changes_and_dry_runs_stay_silent(
     assert_eq!(events[0]["threadId"], thread_id);
     assert_eq!(events[0]["projectId"], "p");
     assert_eq!(events[0]["name"], "north-star");
-    assert_eq!(events[0]["previousName"], "roadmap");
+    assert_eq!(
+        events[0]["previousHome"],
+        serde_json::json!({"name": "roadmap", "child": null})
+    );
 
     let second = ChangeItem {
         target: "cairn://p/prj/north-star".into(),
@@ -54,7 +57,7 @@ async fn agent_thread_mutations_emit_scoped_db_changes_and_dry_runs_stay_silent(
     };
     apply(&orch, &second).await.unwrap();
     let transitions = emitter.events_named("db-change");
-    assert_eq!(transitions[1]["previousName"], "north-star");
+    assert_eq!(transitions[1]["previousHome"]["name"], "north-star");
     assert_eq!(transitions[1]["name"], "planning-board");
 
     let create = ChangeItem {
@@ -78,6 +81,108 @@ async fn agent_thread_mutations_emit_scoped_db_changes_and_dry_runs_stay_silent(
     assert_eq!(deleted.len(), 4);
     assert_eq!(deleted[3]["action"], "delete");
     assert_eq!(deleted[3]["name"], "planning");
+}
+
+/// A parent rename moves each child's derived address, closed children
+/// included, so each gets the pane-repair event with its old and new typed
+/// home. A same-leaf child of another parent is not announced.
+#[tokio::test]
+async fn a_parent_rename_announces_each_childs_moved_address() {
+    let (orch, emitter) = seeded_orch_with_emitter().await;
+    let parent_id = seed_thread(&orch).await;
+    let child = |parent: &str, name: &str| CreateThread {
+        parent_thread_id: Some(parent.to_string()),
+        project_id: "p".into(),
+        name: Some(name.into()),
+        jurisdiction: Some("a child".into()),
+        definition: None,
+        migrated_from_number: None,
+        model: None,
+    };
+    let db = &orch.db.local;
+    let latency = cairn_core::threads::crud::create(db, child(&parent_id, "latency"))
+        .await
+        .unwrap();
+    let archive = cairn_core::threads::crud::create(db, child(&parent_id, "archive"))
+        .await
+        .unwrap();
+    cairn_core::threads::crud::update(
+        db,
+        cairn_core::models::UpdateThread {
+            id: archive.id.clone(),
+            name: None,
+            jurisdiction: None,
+            definition: None,
+            status: Some(cairn_core::models::ThreadStatus::Closed),
+            model: None,
+        },
+    )
+    .await
+    .unwrap();
+    let other = cairn_core::threads::crud::create(
+        db,
+        CreateThread {
+            parent_thread_id: None,
+            name: Some("harness".into()),
+            ..child("", "")
+        },
+    )
+    .await
+    .unwrap();
+    let other_latency = cairn_core::threads::crud::create(db, child(&other.id, "latency"))
+        .await
+        .unwrap();
+
+    let before = emitter.events_named("db-change").len();
+    apply(&orch, &patch(serde_json::json!({ "name": "north-star" })))
+        .await
+        .unwrap();
+    let events = emitter.events_named("db-change")[before..].to_vec();
+    let home = |name: &str, child: Option<&str>| serde_json::json!({"name": name, "child": child});
+    let by_id = |id: &str| {
+        events
+            .iter()
+            .find(|event| event["threadId"] == id)
+            .unwrap_or_else(|| panic!("no event for {id}: {events:?}"))
+            .clone()
+    };
+
+    assert_eq!(events.len(), 3, "{events:?}");
+    let parent = by_id(&parent_id);
+    assert_eq!(parent["home"], home("north-star", None));
+    assert_eq!(parent["previousHome"], home("roadmap", None));
+    for (id, leaf) in [(&latency.id, "latency"), (&archive.id, "archive")] {
+        let event = by_id(id);
+        assert_eq!(event["action"], "update");
+        assert_eq!(event["projectId"], "p");
+        assert_eq!(event["name"], leaf);
+        assert_eq!(event["home"], home("north-star", Some(leaf)));
+        assert_eq!(event["previousHome"], home("roadmap", Some(leaf)));
+    }
+    assert!(events
+        .iter()
+        .all(|event| event["threadId"] != other_latency.id.as_str()));
+
+    // Only derived addresses moved: the children keep their ids, leaves and
+    // statuses, and the closed one stays closed.
+    let archived = cairn_core::threads::crud::get(db, &archive.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(archived.parent_name.as_deref(), Some("north-star"));
+    assert_eq!(archived.status, cairn_core::models::ThreadStatus::Closed);
+
+    // A patch that renames nothing announces only the thread itself.
+    let before = emitter.events_named("db-change").len();
+    let jurisdiction = ChangeItem {
+        target: "cairn://p/prj/north-star".into(),
+        mode: ChangeMode::Patch,
+        payload: Some(serde_json::json!({ "jurisdiction": "the plan" })),
+    };
+    apply(&orch, &jurisdiction).await.unwrap();
+    let quiet = emitter.events_named("db-change")[before..].to_vec();
+    assert_eq!(quiet.len(), 1, "{quiet:?}");
+    assert!(quiet[0]["previousHome"].is_null());
 }
 
 #[tokio::test]

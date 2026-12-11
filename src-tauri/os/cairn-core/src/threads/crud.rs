@@ -546,6 +546,37 @@ pub struct ThreadUpdate {
     /// as it stood before and after, so the caller runs the same teardown and
     /// announcements for each as for the parent.
     pub closed_children: Vec<(Thread, Thread)>,
+    /// Every child thread, closed ones included, whose address this update
+    /// moved by renaming its parent, each as it stood before and after. Only
+    /// derived addresses move: ids, sessions and stores are untouched, and no
+    /// stored link is rewritten (cairn/8654 owns that policy).
+    pub renamed_children: Vec<(Thread, Thread)>,
+}
+
+impl ThreadUpdate {
+    /// The `db-change` payloads this update announces, one per thread it
+    /// touched: the thread itself, then each child whose address moved or that
+    /// closed with it. A child that did both is announced once, with the
+    /// address move, which is what an open pane on it needs to follow.
+    pub fn db_changes(&self) -> Vec<serde_json::Value> {
+        let mut changes = vec![crate::notify::thread_update_db_change(
+            &self.previous,
+            &self.thread,
+        )];
+        for (before, after) in &self.renamed_children {
+            changes.push(crate::notify::thread_update_db_change(before, after));
+        }
+        for (before, after) in &self.closed_children {
+            if self
+                .renamed_children
+                .iter()
+                .all(|(_, renamed)| renamed.id != after.id)
+            {
+                changes.push(crate::notify::thread_update_db_change(before, after));
+            }
+        }
+        changes
+    }
 }
 
 pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, CairnError> {
@@ -605,6 +636,28 @@ pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, C
             } else if reopening || closing {
                 touch_hierarchy_conn(conn, &id).await?;
             }
+            // A top-level rename moves every child's derived address. Each
+            // child's row is read before and after, inside this transaction,
+            // so the announced old address is exactly the one that stopped
+            // resolving.
+            let renamed_child_rows = if previous.parent_thread_id.is_none() && name != previous.name
+            {
+                let mut rows = conn
+                    .query(
+                        &format!(
+                            "SELECT {COLUMNS} FROM threads WHERE parent_thread_id = ?1 ORDER BY name"
+                        ),
+                        params![id.as_str()],
+                    )
+                    .await?;
+                let mut before = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    before.push(from_row(&row)?);
+                }
+                before
+            } else {
+                Vec::new()
+            };
 
             conn.execute(
                 "UPDATE threads SET name=?1, jurisdiction=?2, definition=?3, status=?4, updated_at=unixepoch() WHERE id=?5",
@@ -644,6 +697,13 @@ pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, C
                     closed_children.push((before, after));
                 }
             }
+            let mut renamed_children = Vec::with_capacity(renamed_child_rows.len());
+            for before in renamed_child_rows {
+                let after = get_conn(conn, &before.id)
+                    .await?
+                    .ok_or_else(|| DbError::Row("child thread vanished".into()))?;
+                renamed_children.push((before, after));
+            }
             let thread = get_conn(conn, &id)
                 .await?
                 .ok_or_else(|| DbError::Row("updated thread was not found".into()))?;
@@ -651,6 +711,7 @@ pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, C
                 thread,
                 previous,
                 closed_children,
+                renamed_children,
             })
         })
     })

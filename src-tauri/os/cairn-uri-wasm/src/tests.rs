@@ -396,3 +396,29 @@ fn child_addresses_never_show_the_session_coordinate() {
     );
     assert_eq!(thread_home("cairn://p/cairn/42/1/builder/chat"), None);
 }
+
+/// `threadUri` builds the address `threadHome` reads, for a top-level home
+/// and a child's, and refuses a home no thread could have.
+#[test]
+fn thread_uri_is_the_inverse_of_thread_home() {
+    for home in [
+        r#"{"name":"design-review","child":null}"#,
+        r#"{"name":"design-review","child":"child-x"}"#,
+    ] {
+        let uri = thread_uri_with("CAIRN", home).unwrap();
+        assert_eq!(thread_home(&uri).as_deref(), Some(home), "{uri}");
+        assert_eq!(canonical(&uri).as_deref(), Some(uri.as_str()));
+    }
+    assert_eq!(
+        thread_uri_with("CAIRN", r#"{"name":"design-review","child":"child-x"}"#).unwrap(),
+        "cairn://p/cairn/design-review/child-x"
+    );
+    for refused in [
+        "not json",
+        r#"{"name":"design-review","child":"chat"}"#,
+        r#"{"name":"a/b","child":null}"#,
+        r#"{"name":"design-review","child":null,"extra":1}"#,
+    ] {
+        assert!(thread_uri_with("CAIRN", refused).is_err(), "{refused}");
+    }
+}

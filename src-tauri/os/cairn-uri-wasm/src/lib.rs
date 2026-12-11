@@ -16,10 +16,14 @@
 //! returning JSON or throwing for malformed key JSON or query escapes.
 //!
 //! The address functions return `undefined` for an address that names nothing. The frontend
-//! builds URIs from typed fields itself, so there is no JSON-to-URI export:
-//! deserializing a resource was most of the module's size. `canonical` takes
-//! a URI string, not a resource, and `to_uri` is already linked for
-//! `Surface::Read`, so it costs the module almost nothing.
+//! builds most URIs from typed fields itself, so there is no JSON-to-URI export
+//! for a resource: deserializing one was most of the module's size. `canonical`
+//! takes a URI string, not a resource, and `to_uri` is already linked for
+//! `Surface::Read`, so it costs the module almost nothing. The one builder is
+//! [`thread_uri`]: a child thread's segment sits in its parent's path, and
+//! that placement is the grammar's to spell, not the frontend's.
+
+use cairn_uri::ThreadHome;
 
 use cairn_uri::{delegate_thread_descendant, parse_uri, CairnResource, LabelContext};
 use wasm_bindgen::prelude::*;
@@ -79,6 +83,27 @@ pub fn canonical(uri: &str) -> Option<String> {
 pub fn thread_home(uri: &str) -> Option<String> {
     let home = cairn_uri::owning_thread_home(&resolve(uri)?)?;
     Some(serde_json::to_string(&home).expect("a home always serializes"))
+}
+
+/// The canonical address of the thread at `home_json` in `project`, the
+/// inverse of [`thread_home`]. `home_json` is `{"name", "child"}`; throws for
+/// a malformed home or a name no thread could take.
+#[wasm_bindgen(js_name = threadUri)]
+pub fn thread_uri(project: &str, home_json: &str) -> Result<String, JsError> {
+    thread_uri_with(project, home_json).map_err(|error| JsError::new(&error))
+}
+
+/// Native entry point for [`thread_uri`], without JavaScript error objects.
+pub fn thread_uri_with(project: &str, home_json: &str) -> Result<String, String> {
+    let home: ThreadHome = serde_json::from_str(home_json).map_err(|error| error.to_string())?;
+    let home = match home.parts() {
+        (name, None) => {
+            cairn_uri::thread_name::validate_thread_name(name)?;
+            home
+        }
+        (parent, Some(child)) => ThreadHome::parse_child(parent, child)?,
+    };
+    Ok(cairn_uri::build_thread_uri(project, &home))
 }
 
 /// Parse ordered query parameters with the caller's split vocabulary.
