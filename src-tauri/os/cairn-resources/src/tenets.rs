@@ -160,7 +160,10 @@ pub(crate) async fn collection_page(
     let project_id = project_id(db, project_key).await?;
     let thread_id = match value(params, "thread") {
         None => None,
-        Some(name) => Some(cairn_core::tenets::thread_named(db, &project_id, name).await?),
+        Some(name) => Some(
+            cairn_core::tenets::thread_for_home(db, &project_id, &cairn_uri::ThreadHome::top(name))
+                .await?,
+        ),
     };
     let filter = TenetFilter {
         statuses,

@@ -111,8 +111,15 @@ fn as_pre_child_wire(json: Option<String>) -> serde_json::Value {
                 map.into_iter()
                     .map(|(key, value)| {
                         let key = match key.as_str() {
-                            "home" if queue => "thread".to_string(),
-                            "home" => "name".to_string(),
+                            "home"
+                                if queue
+                                    && value.get("child") == Some(&serde_json::Value::Null) =>
+                            {
+                                "thread".to_string()
+                            }
+                            "home" if value.get("child") == Some(&serde_json::Value::Null) => {
+                                "name".to_string()
+                            }
                             _ => key,
                         };
                         (key, fold(value))
@@ -130,9 +137,6 @@ fn as_pre_child_wire(json: Option<String>) -> serde_json::Value {
 
 const CHILD_GRAMMAR_CHANGED: &[&str] = &[
     "cairn://p/cairn/design-review/plan",
-    "cairn://p/cairn/design-review/child-x",
-    "cairn://p/cairn/design-review/child-x/chat",
-    "cairn://p/cairn/design-review/child-x/task/probe",
     // A session's questions became the thread's own kind, so they parse as
     // `thread-questions`/`thread-question`; label, surface and canonical
     // form are unchanged.
@@ -172,7 +176,12 @@ fn golden_uris() -> Vec<String> {
 fn thread_addresses_read_exactly_as_they_did_before_the_typed_home() {
     let golden = thread_golden();
     let mut changed = Vec::new();
-    for expected in golden["entries"].as_array().expect("entries") {
+    for expected in golden["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .chain(golden["childEntries"].as_array().expect("child entries"))
+    {
         let uri = expected["uri"].as_str().expect("uri");
         // The fixture holds the JSON exports as strings; compare them as
         // values, which the wire fold above re-serializes.
@@ -369,15 +378,32 @@ fn child_addresses_never_show_the_session_coordinate() {
     ] {
         assert_eq!(parse(uri), None, "{uri}");
     }
-    // A child thread opens as the read of its home until the app has a child
-    // thread view; the frontend never sees a child on a thread surface.
-    let surface: serde_json::Value =
-        serde_json::from_str(&surface("cairn://p/cairn/design-review/child-x/chat").unwrap())
-            .unwrap();
-    assert_eq!(
-        surface,
-        serde_json::json!({"surface": "read", "uri": "cairn://p/cairn/design-review/child-x"})
-    );
+    let base = "cairn://p/cairn/design-review/child-x";
+    for (suffix, kind) in [
+        ("", "thread-chat"),
+        ("/chat", "thread-chat"),
+        ("/task/probe", "thread-chat"),
+        ("/task/probe/chat", "thread-chat"),
+        ("/tenets", "thread-tenets"),
+        ("/pages/board", "thread-page"),
+        ("/db", "read"),
+        ("/questions", "read"),
+        ("/services", "read"),
+    ] {
+        let uri = format!("{base}{suffix}");
+        let actual: serde_json::Value = serde_json::from_str(&surface(&uri).unwrap()).unwrap();
+        let expected = if kind == "read" {
+            serde_json::json!({"surface": kind, "uri": uri})
+        } else {
+            let mut expected =
+                serde_json::json!({"surface": kind, "project": "cairn", "home": child});
+            if kind == "thread-page" {
+                expected["page"] = "board".into();
+            }
+            expected
+        };
+        assert_eq!(actual, expected, "{uri}");
+    }
     for uri in [
         "cairn://p/cairn/design-review/child-x",
         "cairn://p/cairn/design-review/child-x/chat/turn/3",

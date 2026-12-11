@@ -222,7 +222,7 @@ pub use policy::{
 };
 pub use read::{
     for_thread, get, list, list_counted, pending_count, resolve_number, status_filter,
-    thread_named, AddedSupersession, EvidenceDismissal, TenetEvidence, TenetFilter, TenetGate,
+    thread_for_home, AddedSupersession, EvidenceDismissal, TenetEvidence, TenetFilter, TenetGate,
     TenetView,
 };
 pub(crate) use read::{lookup_conn, TenetLookup};

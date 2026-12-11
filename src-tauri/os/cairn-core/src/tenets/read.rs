@@ -297,25 +297,22 @@ pub fn status_filter(value: Option<&str>) -> Result<(Vec<TenetStatus>, bool), St
     }
 }
 
-/// The id of the thread a surface's `thread` name selects in this project, or
-/// the refusal for a name no thread of the project carries.
-pub async fn thread_named(db: &LocalDb, project_id: &str, name: &str) -> Result<String, String> {
+/// Resolve the thread selected by a tenets filter within its project.
+pub async fn thread_for_home(
+    db: &LocalDb,
+    project_id: &str,
+    home: &cairn_uri::ThreadHome,
+) -> Result<String, String> {
     let project = project_id.to_string();
-    let wanted = name.to_string();
+    let wanted = home.clone();
     db.read(|conn| {
-        Box::pin(async move {
-            // A surface's bare `thread` name selects a top-level thread.
-            crate::threads::thread_id_by_home_conn(
-                conn,
-                &project,
-                &cairn_uri::ThreadHome::top(wanted),
-            )
-            .await
-        })
+        Box::pin(
+            async move { crate::threads::thread_id_by_home_conn(conn, &project, &wanted).await },
+        )
     })
     .await
-    .map_err(|error| format!("Failed to resolve thread {name}: {error}"))?
-    .ok_or_else(|| format!("no thread named `{name}` in this project"))
+    .map_err(|error| format!("Failed to resolve thread {}: {error}", home.path()))?
+    .ok_or_else(|| format!("no thread named `{}` in this project", home.path()))
 }
 
 /// A narrowing of a project's tenets.

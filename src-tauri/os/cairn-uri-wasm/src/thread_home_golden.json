@@ -1,4 +1,66 @@
 {
+  "childEntries": [
+    {
+      "canonical": "cairn://p/cairn/design-review/child-x",
+      "label": "cairn/design-review/child-x",
+      "namedLabel": "cairn/design-review/child-x",
+      "parse": "{\"kind\":\"thread\",\"project\":\"cairn\",\"home\":{\"name\":\"design-review\",\"child\":\"child-x\"},\"path\":[]}",
+      "parses": true,
+      "refusal": null,
+      "surface": "{\"surface\":\"thread-chat\",\"project\":\"cairn\",\"home\":{\"name\":\"design-review\",\"child\":\"child-x\"}}",
+      "uri": "cairn://p/cairn/design-review/child-x"
+    },
+    {
+      "canonical": "cairn://p/cairn/design-review/child-x/chat",
+      "label": "cairn/design-review/child-x / chat",
+      "namedLabel": "cairn/design-review/child-x / chat",
+      "parse": "{\"kind\":\"node-chat\",\"project\":\"cairn\",\"number\":0,\"exec_seq\":0,\"node_id\":\"design-review:child-x\"}",
+      "parses": true,
+      "refusal": null,
+      "surface": "{\"surface\":\"thread-chat\",\"project\":\"cairn\",\"home\":{\"name\":\"design-review\",\"child\":\"child-x\"}}",
+      "uri": "cairn://p/cairn/design-review/child-x/chat"
+    },
+    {
+      "canonical": "cairn://p/cairn/design-review/child-x/task/probe",
+      "label": "cairn/design-review/child-x / probe",
+      "namedLabel": "cairn/design-review/child-x / probe",
+      "parse": "{\"kind\":\"task\",\"project\":\"cairn\",\"number\":0,\"exec_seq\":0,\"node_id\":\"design-review:child-x\",\"task_name\":\"probe\"}",
+      "parses": true,
+      "refusal": null,
+      "surface": "{\"surface\":\"thread-chat\",\"project\":\"cairn\",\"home\":{\"name\":\"design-review\",\"child\":\"child-x\"}}",
+      "uri": "cairn://p/cairn/design-review/child-x/task/probe"
+    },
+    {
+      "canonical": "cairn://p/cairn/design-review/child-x/task/probe/chat",
+      "label": "cairn/design-review/child-x / chat",
+      "namedLabel": "cairn/design-review/child-x / chat",
+      "parse": "{\"kind\":\"task-chat\",\"project\":\"cairn\",\"number\":0,\"exec_seq\":0,\"node_id\":\"design-review:child-x\",\"task_name\":\"probe\"}",
+      "parses": true,
+      "refusal": null,
+      "surface": "{\"surface\":\"thread-chat\",\"project\":\"cairn\",\"home\":{\"name\":\"design-review\",\"child\":\"child-x\"}}",
+      "uri": "cairn://p/cairn/design-review/child-x/task/probe/chat"
+    },
+    {
+      "canonical": "cairn://p/cairn/design-review/child-x/tenets",
+      "label": "cairn/design-review/child-x / tenets",
+      "namedLabel": "cairn/design-review/child-x / tenets",
+      "parse": "{\"kind\":\"node-artifact\",\"project\":\"cairn\",\"number\":0,\"exec_seq\":0,\"node_id\":\"design-review:child-x\",\"name\":\"tenets\"}",
+      "parses": true,
+      "refusal": null,
+      "surface": "{\"surface\":\"thread-tenets\",\"project\":\"cairn\",\"home\":{\"name\":\"design-review\",\"child\":\"child-x\"}}",
+      "uri": "cairn://p/cairn/design-review/child-x/tenets"
+    },
+    {
+      "canonical": "cairn://p/cairn/design-review/child-x/pages/board",
+      "label": "cairn/design-review/child-x / board",
+      "namedLabel": "cairn/design-review/child-x / board",
+      "parse": "{\"kind\":\"node-page\",\"project\":\"cairn\",\"number\":0,\"exec_seq\":0,\"node_id\":\"design-review:child-x\",\"name\":\"board\"}",
+      "parses": true,
+      "refusal": null,
+      "surface": "{\"surface\":\"thread-page\",\"project\":\"cairn\",\"home\":{\"name\":\"design-review\",\"child\":\"child-x\"},\"page\":\"board\"}",
+      "uri": "cairn://p/cairn/design-review/child-x/pages/board"
+    }
+  ],
   "builders": {
     "attachments": "cairn://p/cairn/design-review/attachments",
     "image": "cairn://p/cairn/design-review/images/4",
@@ -92,36 +154,6 @@
       "refusal": null,
       "surface": "{\"surface\":\"thread-tenets\",\"project\":\"cairn\",\"name\":\"design-review\"}",
       "uri": "cairn://p/cairn/design-review/tenets"
-    },
-    {
-      "canonical": "cairn://p/cairn/design-review/child-x",
-      "label": "cairn/design-review / child-x",
-      "namedLabel": "cairn/design-review / child-x",
-      "parse": "{\"kind\":\"node-artifact\",\"project\":\"cairn\",\"number\":0,\"exec_seq\":0,\"node_id\":\"design-review\",\"name\":\"child-x\"}",
-      "parses": true,
-      "refusal": null,
-      "surface": "{\"surface\":\"read\",\"uri\":\"cairn://p/cairn/design-review/child-x\"}",
-      "uri": "cairn://p/cairn/design-review/child-x"
-    },
-    {
-      "canonical": "cairn://p/cairn/design-review/child-x/chat",
-      "label": "cairn/design-review / chat",
-      "namedLabel": "cairn/design-review / chat",
-      "parse": "{\"kind\":\"thread\",\"project\":\"cairn\",\"name\":\"design-review\",\"path\":[\"child-x\",\"chat\"]}",
-      "parses": true,
-      "refusal": null,
-      "surface": "{\"surface\":\"thread-chat\",\"project\":\"cairn\",\"name\":\"design-review\"}",
-      "uri": "cairn://p/cairn/design-review/child-x/chat"
-    },
-    {
-      "canonical": "cairn://p/cairn/design-review/child-x/task/probe",
-      "label": "cairn/design-review / probe",
-      "namedLabel": "cairn/design-review / probe",
-      "parse": "{\"kind\":\"thread\",\"project\":\"cairn\",\"name\":\"design-review\",\"path\":[\"child-x\",\"task\",\"probe\"]}",
-      "parses": true,
-      "refusal": null,
-      "surface": "{\"surface\":\"thread-chat\",\"project\":\"cairn\",\"name\":\"design-review\"}",
-      "uri": "cairn://p/cairn/design-review/child-x/task/probe"
     },
     {
       "canonical": "cairn://p/cairn/design-review/queue",

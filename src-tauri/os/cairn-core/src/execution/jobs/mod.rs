@@ -126,6 +126,8 @@ pub(crate) use lifecycle::{select_job_coordinate, CoordinateRequest, ParentCoord
 pub use persistence::live_run_for_job;
 pub use persistence::load_job_conn;
 pub(crate) use slash_commands::resolve_skill_slash_command;
+#[cfg(feature = "test-utils")]
+pub use snapshots::deliver_queued_messages_for_test;
 pub(crate) use snapshots::queued_transcript_event;
 #[cfg(test)]
 pub(crate) use snapshots::{store_attention_push_event, AttentionDelivery};

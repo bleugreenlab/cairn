@@ -489,9 +489,7 @@ impl CairnResource {
                 node_id,
                 name,
             } => match NodeAddress::new(*number, *exec_seq, node_id) {
-                NodeAddress::Thread { home }
-                    if name.as_deref() == Some(THREAD_TENETS) && !home.is_child() =>
-                {
+                NodeAddress::Thread { home } if name.as_deref() == Some(THREAD_TENETS) => {
                     Surface::ThreadTenets {
                         project: project.clone(),
                         home,
@@ -545,7 +543,6 @@ impl CairnResource {
                 node_id,
                 name,
             } => match NodeAddress::new(*number, *exec_seq, node_id) {
-                NodeAddress::Thread { home } if home.is_child() => self.read(),
                 NodeAddress::Thread { home } => Surface::ThreadPage {
                     project: project.clone(),
                     home,
@@ -661,14 +658,7 @@ impl CairnResource {
     }
 }
 
-/// A thread's chat. A child thread (tenet 1510) has no in-app thread view of
-/// its own yet, so its addresses open as the generic read of its home.
 fn thread_chat(project: &str, home: ThreadHome) -> Surface {
-    if home.is_child() {
-        return Surface::Read {
-            uri: crate::build_thread_uri(project, &home),
-        };
-    }
     Surface::ThreadChat {
         project: project.to_string(),
         home,

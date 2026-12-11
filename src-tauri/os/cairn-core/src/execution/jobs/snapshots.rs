@@ -26,6 +26,21 @@ pub(crate) fn store_queued_event_with_turn(
     )
 }
 
+/// Exercise the resume path's durable claim and event write without a provider.
+#[cfg(feature = "test-utils")]
+pub fn deliver_queued_messages_for_test(
+    orch: &Orchestrator,
+    job_id: &str,
+    run_id: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    let now = chrono::Utc::now().timestamp() as i32;
+    for message in crate::messages::queued::claim_all_for_job(&orch.db.local, job_id)? {
+        store_queued_event_with_turn(orch, run_id, session_id, &message, now, None)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn queued_transcript_event(
     session_id: &str,
     message: &crate::messages::queued::QueuedMessage,

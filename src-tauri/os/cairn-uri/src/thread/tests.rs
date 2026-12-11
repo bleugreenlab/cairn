@@ -470,12 +470,11 @@ fn child_thread_grammar() {
     assert_eq!(resolved.to_uri(), uri);
     let label = resolved.label(&crate::LabelContext::default());
     assert_eq!(label, "cairn/design-review/latency / chat");
-    // Until the app has a child thread view, a child opens as the read of
-    // its home.
     assert_eq!(
         resolved.surface(),
-        crate::Surface::Read {
-            uri: "cairn://p/cairn/design-review/latency".into(),
+        crate::Surface::ThreadChat {
+            project: "cairn".into(),
+            home: child.clone(),
         }
     );
     assert_eq!(crate::owning_thread_home(&resolved), Some(child));
