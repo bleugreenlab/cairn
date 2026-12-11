@@ -750,7 +750,7 @@ pub(crate) const MCP_ACTION: KeySpec = KeySpec::new(
 pub(crate) const MCP_SCOPE: KeySpec = KeySpec::new(
     "scope",
     KeyType::Str,
-    "workspace (default; ~/.cairn/settings.yaml, gated by the worktree fence) | project (the run's .cairn/config.yaml)",
+    "workspace (default; ~/.cairn/settings.yaml, which waits for the operator's approval) | project (the run's .cairn/config.yaml, which does not)",
 );
 
 // --- fleet management (cairn://executors write) ---

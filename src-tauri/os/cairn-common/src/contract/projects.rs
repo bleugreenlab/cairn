@@ -23,7 +23,7 @@ const STORED_OBJECT_REMOVAL: MutationSpec = MutationSpec {
     mode: ChangeMode::Delete,
     required: &[REMOVAL_REASON],
     optional: &[REMOVAL_INCLUDE_SHARED],
-    label: "remove it, deleting its stored bytes and leaving a tombstone (the operator approves)",
+    label: operator_gated!("remove it, deleting its stored bytes and leaving a tombstone, which"),
     example: "write({changes:[{target:\"cairn://p/PROJECT/N/images/1\",mode:\"delete\",payload:{reason:\"captured private data by mistake\"}}]})",
 };
 
@@ -144,7 +144,7 @@ pub(crate) const PROJECT_QUEUE_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ProjectQueue,
     uri_template: "cairn://p/{project}/queue",
     name: "Execution queue",
-    description: "This runner's single ordered queue, across its projects, including running and waiting work, each saying what it is doing (running, waiting on something, queued with its place in line, or idle), and a separate Parked group. An entry holding a seat keeps it until it leaves, is parked, or an explicit move takes it; a free seat goes to the highest-placed entry without one. Each action that names an execution takes, as execution, the execution's URI (cairn://p/PROJECT/N/executions/SEQ), its issue (cairn://p/PROJECT/N or PROJECT/N), which means that issue's one execution in the queue and is refused naming each when it has several or none, or the execution's id; the reply says how a URI or issue was read. Move changes one execution's 1-based position; position 1 is the top. A position always means a place in the order a read of the queue shows (seated working entries, then seated waiting ones, then the rest), never a stored rank. Every successful move pins the execution against automatic placement, including a move to its current position. Park removes its position and unpark returns it at the end; both retain its pin. Unpin names project issue numbers and releases exactly one current protected execution per issue, refusing ambiguity. Each patch contains exactly one action. An authenticated agent may act only on executions in its own thread's slice. A position where the read shows the thread's own entry is an own-slice move needing no approval: the entry takes whichever of its thread's own slots shows it at that place, or nearest it, and the reply names the place it shows at. Any other position requires single-use operator approval for the exact move. A non-atomic move ask returns immediately, putting the entry in its thread's earliest own slot meanwhile; the outcome arrives as a wake. With atomic:true nothing applies until approval, so the caller waits. Park, unpark and unpin require operator approval or a grant. Operator actions use the UI credential in Settings → Queue.",
+    description: "This runner's single ordered queue, across its projects, including running and waiting work, each saying what it is doing (running, waiting on something, queued with its place in line, or idle), and a separate Parked group. An entry holding a seat keeps it until it leaves, is parked, or an explicit move takes it; a free seat goes to the highest-placed entry without one. Each action that names an execution takes, as execution, the execution's URI (cairn://p/PROJECT/N/executions/SEQ), its issue (cairn://p/PROJECT/N or PROJECT/N), which means that issue's one execution in the queue and is refused naming each when it has several or none, or the execution's id; the reply says how a URI or issue was read. Move changes one execution's 1-based position; position 1 is the top. A position always means a place in the order a read of the queue shows (seated working entries, then seated waiting ones, then the rest), never a stored rank. Every successful move pins the execution against automatic placement, including a move to its current position. Park removes its position and unpark returns it at the end; both retain its pin. Unpin names project issue numbers and releases exactly one current protected execution per issue, refusing ambiguity. Each patch contains exactly one action. An authenticated agent may act only on executions in its own thread's slice. A position where the read shows the thread's own entry is an own-slice move needing no approval: the entry takes whichever of its thread's own slots shows it at that place, or nearest it, and the reply names the place it shows at. Any other position requires single-use operator approval for the exact move. A non-atomic move ask returns immediately, putting the entry in its thread's earliest own slot meanwhile; the outcome arrives as a wake. With atomic:true nothing applies until approval, so the caller waits. Park, unpark and unpin require operator approval or a grant; without a grant each suspends the caller's turn until the operator answers. Operator actions use the UI credential in Settings → Queue.",
     read_projections: NO_PROJECTIONS,
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
@@ -157,7 +157,7 @@ pub(crate) const PROJECT_QUEUE_CONTRACT: ResourceContract = ResourceContract {
             KeySpec::new("unpark", KeyType::Object, "{execution}: return a parked execution to the end; execution as in move"),
             KeySpec::new("unpin", KeyType::Array(&KeyType::Int), "[issue numbers]: release the named issues\' current explicit-move protection"),
         ],
-        label: "move, park, unpark or unpin (own thread only; own-slot moves need no approval; any other move needs approval each time)",
+        label: operator_gated!("move, park, unpark or unpin (own thread only). An own-slot move needs no approval; any other move needs approval each time, and asks the operator and returns at once, its outcome arriving as a wake. Park, unpark, unpin, and an asking move sent with atomic:true each"),
         example: "write({changes:[{target:\"cairn:@/queue\",mode:\"patch\",payload:{move:{execution:\"cairn://p/PROJECT/N/executions/1\",position:1}}}]})",
     }],
 };
@@ -292,7 +292,7 @@ pub(crate) const SETTINGS_CONTRACT: ResourceContract =
                 SETTINGS_PRIVATE_DEDICATED_PROCESS_CAPACITY,
                 SETTINGS_CHANNELS,
             ],
-            label: "patch workspace settings",
+            label: operator_gated!("patch workspace settings; a patch touching accounts, enabledProviders, models, decisionModel, imageModel, speechModel, embeddingModel, openrouterRouting, routeCallsViaOpenRouter, defaultRecipe, buildServices, inference, servedApi, channels, externalReplies, gitIdentities, bugReports, maxConcurrentExecutions or agyPlanChoice"),
             example: "write({changes:[{target:\"cairn://settings\",mode:\"patch\",payload:{mergeType:\"squash\",keybinds:{set:[{action:\"issue.create\",key:\"n\",modifiers:[\"meta\"]}]}}}]})",
         }],
     };

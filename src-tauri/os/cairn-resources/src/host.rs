@@ -185,6 +185,28 @@ impl ResourcePort for ResourcesHost {
                 Err(error) => Prepared::Invalid(error),
             });
         }
+        // A request raised here suspends the caller's turn until the operator
+        // answers, which the agent can only plan around if the action it read
+        // said so. Every gate test that drives a write passes through here.
+        #[cfg(debug_assertions)]
+        {
+            let raises = prepared
+                .iter()
+                .any(|outcome| matches!(outcome, Prepared::Authority(_)));
+            if raises {
+                if let Ok(resource) =
+                    crate::mutations::target_resource_for_request(orch, request, item).await
+                {
+                    assert!(
+                        cairn_common::contract::is_operator_gated(resource.kind(), item.mode),
+                        "{:?} {} can raise an operator card, so its action must say it waits: \
+                         list it in OPERATOR_GATED_MUTATIONS and build its label with operator_gated!",
+                        resource.kind(),
+                        item.mode.as_str()
+                    );
+                }
+            }
+        }
         prepared
     }
 

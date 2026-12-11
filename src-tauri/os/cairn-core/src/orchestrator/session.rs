@@ -1605,7 +1605,9 @@ fn build_project_checks_section(
          needed), or stay in the turn with \
          `run({commands:[{waitFor:{kind:\"checks\",ref:\"<request URI>\",on:\"verdict\"}}]})`, \
          which holds no batch, slot or branch while it waits (`cairn check run` files the same \
-         request from a shell and exits); a suite you run in a shell answers only for that shell. What checks \
+         request from a shell and exits). A request waits behind every other kind of work, so \
+         under load it can wait an hour or more; a suite you run in a shell answers only for \
+         that shell. What checks \
          do NOT cover: live UI/feature verification and cross-system integration still need a \
          browser or a dev instance.\n\n",
     );

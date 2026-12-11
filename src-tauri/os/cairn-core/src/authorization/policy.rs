@@ -387,6 +387,34 @@ mod tests {
         }
     }
 
+    /// The `cairn://settings` action names exactly the sections whose patch
+    /// waits for the operator, so the list an agent reads moves with policy.
+    #[test]
+    fn the_settings_action_names_every_section_that_waits_for_the_operator() {
+        use cairn_common::contract::{mutation_spec, ChangeMode};
+        let spec = mutation_spec(cairn_uri::ResourceKind::Settings, ChangeMode::Patch)
+            .expect("cairn://settings takes a patch");
+        let named: Vec<&str> = spec
+            .label
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .collect();
+        for key in spec.optional.iter().map(|key| key.key) {
+            if key == "expectedRevision" {
+                continue;
+            }
+            let waits = matches!(
+                classify(&settings(key), false),
+                AuthorityPolicy::RequiresApproval(_)
+            );
+            assert_eq!(
+                named.contains(&key),
+                waits,
+                "`{key}`: the settings action must name a section exactly when its patch waits for the operator: {}",
+                spec.label
+            );
+        }
+    }
+
     #[test]
     fn unclassified_settings_section_fails_closed() {
         assert_eq!(

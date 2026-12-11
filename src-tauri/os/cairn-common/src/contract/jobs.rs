@@ -75,7 +75,7 @@ const FILE_CHECK_REQUEST: MutationSpec = MutationSpec {
             "related (default) | full: on a branch revision the default runs the change's related selection, as its review lane does; full runs the whole suite. A revision its target already contains (main's) always runs the whole suite",
         ),
     ],
-    label: "file a check request (nothing is placed for you but the check; end your turn and its outcome wakes you when it settles, or stay in the turn with run waitFor on the request URI it returns)",
+    label: "file a check request (nothing is placed for you but the check, and it waits behind every other kind of work, so under load it can wait an hour or more; end your turn and its outcome wakes you when it settles, or stay in the turn with run waitFor on the request URI it returns)",
     example: "write({changes:[{target:\"cairn:~/checks\",mode:\"append\",payload:{suite:\"rust-lint\",revision:\"main\"}}]})",
 };
 
@@ -84,7 +84,7 @@ pub(crate) const NODE_CHECKS_CONTRACT: ResourceContract =
         kind: ResourceKind::NodeChecks,
         uri_template: "cairn://p/{project}/{number}/{exec}/{node}/checks",
         name: "Node checks",
-        description: "Project check results for a node job — running: live log tail; done: cached pass/fail verdicts — and the check requests it filed (Requested). Append files a check request. Its outcome wakes the filer when it settles, so ending the turn needs no call; to stay in the turn instead, wait for one with run waitFor kind:\"checks\" ref:<request URI>, or for all of this node's open requests with ref:\"cairn:~/checks/requests\" on:\"settled\"",
+        description: "Project check results for a node job — running: live log tail; done: cached pass/fail verdicts — and the check requests it filed (Requested). Append files a check request, which waits behind every other kind of work and under load can wait an hour or more. Its outcome wakes the filer when it settles, so ending the turn needs no call; to stay in the turn instead, wait for one with run waitFor kind:\"checks\" ref:<request URI>, or for all of this node's open requests with ref:\"cairn:~/checks/requests\" on:\"settled\"",
         read_projections: NO_PROJECTIONS,
         related: NO_RELATED,
         cross_actions: NO_CROSS_ACTIONS,
