@@ -44,6 +44,7 @@ fn json_stringified_secret_cannot_cross_the_final_response_guard() {
 }
 fn read_request(path: &str) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),

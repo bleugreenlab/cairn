@@ -252,6 +252,7 @@ async fn file_read_returns_structured_text_without_implicit_2000_line_cap() {
             payload: json!({"path": "file:large.txt"}),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         },
     )
     .await;
@@ -281,6 +282,7 @@ async fn file_read_preview_is_bounded_but_reports_true_total() {
             payload: json!({"path": "file:huge.log"}),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         },
     )
     .await;
@@ -311,6 +313,7 @@ async fn file_read_negative_offset_resolves_to_tail_window() {
             payload: json!({"path": "file:tail.txt", "offset": -2}),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         },
     )
     .await;

@@ -268,6 +268,7 @@ fn change_request(payload: serde_json::Value) -> McpCallbackRequest {
 
 fn change_request_as(run_id: &str, payload: serde_json::Value) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: String::new(),
@@ -474,6 +475,7 @@ async fn raise_fence_honors_policy_and_session_grant() {
         payload: json!({"path": "file:/outside"}),
         tool_use_id: Some("toolu-x".to_string()),
         origin: None,
+        callback_id: None,
     };
 
     // Allow / Deny short-circuit without touching the DB.

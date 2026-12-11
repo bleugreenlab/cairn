@@ -123,6 +123,7 @@ async fn row(orch: &Orchestrator, event: i64, recipient: Option<&str>) -> RouteF
 
 fn request(run_id: Option<&str>, origin: Option<DispatchOrigin>) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),

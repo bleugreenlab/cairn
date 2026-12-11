@@ -57,6 +57,7 @@ async fn an_openrouter_decision_model_is_selected_by_id_and_answers_over_system_
         payload: json!({}),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     let read = |uri: &'static str| {
         let orch = orch.clone();

@@ -1309,6 +1309,7 @@ fn the_inline_write_check_wait_sits_inside_the_write_callback_contract() {
         payload: serde_json::json!({ "changes": [{ "target": "file:a", "mode": "create" }] }),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     let cairn_common::callback_contract::HostAnswerBound::Bounded(host) =
         cairn_common::callback_contract::host_answer_bound(&write)

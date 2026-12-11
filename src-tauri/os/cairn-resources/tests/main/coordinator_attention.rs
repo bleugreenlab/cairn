@@ -136,6 +136,7 @@ async fn write_as(orch: &Orchestrator, run_id: &str, changes: serde_json::Value)
         payload: serde_json::json!({ "changes": changes }),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     let cursors = Mutex::new(HashMap::new());
     dispatch_tool(orch, &request, &cursors)

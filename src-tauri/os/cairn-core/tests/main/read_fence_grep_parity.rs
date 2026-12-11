@@ -20,6 +20,7 @@ async fn read(orch: &Orchestrator, cwd: &std::path::Path, path: String) -> Strin
             payload: json!({ "path": path }),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         },
     )
     .await

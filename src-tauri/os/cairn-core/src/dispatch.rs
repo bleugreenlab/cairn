@@ -52,15 +52,97 @@ impl DispatchOutput {
 ///
 /// Only a `write` marks its first effect today; every other tool's delivery
 /// stays preparing and is aborted as before.
+///
+/// It also decides who owns the answer ([`ReplyOwner`]): the transport, if the
+/// work hands its result over before the transport gives up, or the work
+/// itself, which then reports late through a notice. And it holds the one
+/// in-memory picture of what a write has done so far ([`WriteSnapshot`]).
 #[derive(Debug, Default)]
 pub struct Delivery {
     phase: std::sync::atomic::AtomicU8,
     stop: std::sync::atomic::AtomicBool,
+    reply: std::sync::atomic::AtomicU8,
+    started: std::sync::OnceLock<std::time::Instant>,
+    /// Copied under the lock and never held across an await, a database
+    /// call or formatting.
+    snapshot: std::sync::Mutex<WriteSnapshot>,
 }
 
 const DELIVERY_PREPARING: u8 = 0;
 const DELIVERY_EFFECTFUL: u8 = 1;
 const DELIVERY_ABANDONED: u8 = 2;
+
+const REPLY_PENDING: u8 = 0;
+const REPLY_INLINE: u8 = 1;
+const REPLY_DISCONNECTED: u8 = 2;
+
+/// Who answers a delivery's caller. Exactly one transition leaves `Pending`,
+/// so a result is either handed to the waiting transport or reported late,
+/// never both and never neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyOwner {
+    /// Nobody has claimed the answer yet.
+    Pending,
+    /// The finished work handed its result to the transport still waiting.
+    InlineClaimed,
+    /// The transport gave up first (its connection closed, the sender's own
+    /// timeout fired): the work owns its late outcome and its one notice.
+    Disconnected,
+}
+
+/// What one item of a write has done, as the snapshot knows it. Waiting for
+/// bookkeeping is not an effect state: an item whose effect landed is
+/// `Applied` even while its record is still being written, and stays
+/// `Applied` whatever its handler or a stop reports after that.
+///
+/// Where each kind of item becomes `Applied`:
+///
+/// | Item | `Running` from | `Applied` at |
+/// |---|---|---|
+/// | Plain resource item | `ResourceWriteProgress::begin` | its handler returning success (`settled`) |
+/// | File item | its commit starting (`committing`) | commit acceptance (`resolved`, or the file-only acceptance in `write/mod.rs`), with the commit noted |
+/// | PR merge | dispatch | the landing postcondition in `pr_data/actions/merge.rs` (origin accepted, or the target bookmark holds the source tip), before allocations, catch-up and resolution settlement; an unknown publication (`default_landing`, `human_approval`) is `Unconfirmed`, never `Failed` |
+/// | Question append | the blocking group starting | the prompt row committing in `planning::ask_questions_owned`, before the answer wait |
+/// | Operator request filing | the blocking group starting | `operator_requests::wait::file_and_wait` filing it, before the outcome wait |
+/// | Task append (own node) | the blocking group starting | `spawn_task_packets_within` materializing each child, before the inline wait or suspend; a refused task is not marked |
+/// | Call append | the blocking group starting | `spawn_call_packets` persisting and starting every call, before the inline wait or suspend |
+///
+/// Every other compound handler (issue lifecycle, message dispatch,
+/// `create-pr`, terminal start) stays `Running` until it returns: see the
+/// audit notes beside [`note_effect_landed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemState {
+    /// Not reached yet.
+    NotStarted,
+    /// Dispatched (or, for a file item, being committed) and not returned.
+    Running,
+    /// Took effect: a resource item that returned success, or a file item
+    /// whose commit was accepted.
+    Applied,
+    /// Prepared (a file item interpreted) but stopped before it took effect.
+    NotApplied,
+    /// Its effect cannot be vouched for either way.
+    Unconfirmed,
+    /// Its handler reported a real failure.
+    Failed,
+}
+
+/// The one in-memory picture of a write's progress, fed at its handler
+/// boundaries ([`Delivery::note_items`] and friends).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WriteSnapshot {
+    pub items: Vec<ItemState>,
+    /// The commit its file items were accepted in, once accepted.
+    pub commit: Option<String>,
+    /// The ledger key whose row is known durable, once its insert returned.
+    /// Only then may an answer name `writes/<id>` as a confirmed record.
+    pub recorded_key: Option<String>,
+    /// The items now dispatched, by index in dispatch order: one resource
+    /// item, or a blocking group's appends. A handler beneath them names its
+    /// effect by position here ([`note_effect_landed`]), never by index.
+    pub in_flight: Vec<usize>,
+}
 
 /// What a transport does with a delivery it dropped before the answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,14 +164,160 @@ impl DropAction {
 
 impl Delivery {
     pub fn new() -> std::sync::Arc<Self> {
-        std::sync::Arc::default()
+        let delivery = Self::default();
+        let _ = delivery.started.set(std::time::Instant::now());
+        std::sync::Arc::new(delivery)
+    }
+
+    /// How long this delivery has been served, if its transport started it.
+    pub(crate) fn elapsed(&self) -> Option<std::time::Duration> {
+        self.started.get().map(std::time::Instant::elapsed)
+    }
+
+    /// Who owns the answer now.
+    pub fn reply_owner(&self) -> ReplyOwner {
+        match self.reply.load(std::sync::atomic::Ordering::Acquire) {
+            REPLY_INLINE => ReplyOwner::InlineClaimed,
+            REPLY_DISCONNECTED => ReplyOwner::Disconnected,
+            _ => ReplyOwner::Pending,
+        }
+    }
+
+    /// The finished work hands its result to the waiting transport. `false`
+    /// when the transport already gave up: the work owns its late outcome.
+    /// Called at response handoff, after formatting, never at handler return.
+    pub fn claim_inline(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        matches!(
+            self.reply.compare_exchange(
+                REPLY_PENDING,
+                REPLY_INLINE,
+                Ordering::AcqRel,
+                Ordering::Acquire
+            ),
+            Ok(_) | Err(REPLY_INLINE)
+        )
+    }
+
+    /// A copy of the progress snapshot.
+    pub fn snapshot(&self) -> WriteSnapshot {
+        self.snapshot_lock().clone()
+    }
+
+    fn snapshot_lock(&self) -> std::sync::MutexGuard<'_, WriteSnapshot> {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The write has `count` items, none reached yet. A second call (a
+    /// carrier re-entering) keeps what is already known.
+    pub(crate) fn note_items(&self, count: usize) {
+        let mut snapshot = self.snapshot_lock();
+        if snapshot.items.len() != count {
+            snapshot.items = vec![ItemState::NotStarted; count];
+        }
+    }
+
+    /// Item `index` is now in `state`. An `Applied` item stays applied: a
+    /// later failure of its bookkeeping, or a stop, does not undo its effect.
+    /// An item its handler called `Unconfirmed` is not made `Failed` by the
+    /// error that handler returns: whether it took effect is still unknown.
+    pub(crate) fn note_item(&self, index: usize, state: ItemState) {
+        if let Some(item) = self.snapshot_lock().items.get_mut(index) {
+            match (*item, state) {
+                (ItemState::Applied, _) | (ItemState::Unconfirmed, ItemState::Failed) => {}
+                _ => *item = state,
+            }
+        }
+    }
+
+    /// Every item still `from` is now `to`.
+    pub(crate) fn note_remaining(&self, from: ItemState, to: ItemState) {
+        for item in self.snapshot_lock().items.iter_mut() {
+            if *item == from {
+                *item = to;
+            }
+        }
+    }
+
+    /// `indices` are dispatched: each is `Running` (unless already applied),
+    /// and they are the items a handler's [`note_effect_landed`] names.
+    pub(crate) fn note_dispatched(&self, indices: &[usize]) {
+        let mut snapshot = self.snapshot_lock();
+        for &index in indices {
+            if let Some(item) = snapshot.items.get_mut(index) {
+                if *item != ItemState::Applied {
+                    *item = ItemState::Running;
+                }
+            }
+        }
+        snapshot.in_flight = indices.to_vec();
+    }
+
+    /// Nothing is dispatched any more.
+    pub(crate) fn note_returned(&self) {
+        self.snapshot_lock().in_flight.clear();
+    }
+
+    /// The in-flight items at `positions` (every one, for `None`) took
+    /// effect; `commit` is the commit it landed as, kept unless the snapshot
+    /// already names one.
+    fn note_landed(&self, positions: Option<&[usize]>, commit: Option<&str>) {
+        let mut snapshot = self.snapshot_lock();
+        let landed: Vec<usize> = match positions {
+            None => snapshot.in_flight.clone(),
+            Some(positions) => positions
+                .iter()
+                .filter_map(|&position| snapshot.in_flight.get(position).copied())
+                .collect(),
+        };
+        for index in landed {
+            if let Some(item) = snapshot.items.get_mut(index) {
+                *item = ItemState::Applied;
+            }
+        }
+        if let (None, Some(commit)) = (snapshot.commit.as_ref(), commit) {
+            snapshot.commit = Some(commit.to_string());
+        }
+    }
+
+    /// Every in-flight item not already applied may or may not have taken
+    /// effect.
+    fn note_unconfirmed(&self) {
+        let mut snapshot = self.snapshot_lock();
+        let in_flight = snapshot.in_flight.clone();
+        for index in in_flight {
+            if let Some(item) = snapshot.items.get_mut(index) {
+                if *item != ItemState::Applied {
+                    *item = ItemState::Unconfirmed;
+                }
+            }
+        }
+    }
+
+    /// The file items' commit was accepted.
+    pub(crate) fn note_commit(&self, commit: &str) {
+        self.snapshot_lock().commit = Some(commit.to_string());
+    }
+
+    /// The ledger row under `key` is known durable.
+    pub(crate) fn note_recorded(&self, key: &str) {
+        self.snapshot_lock().recorded_key = Some(key.to_string());
     }
 
     /// The transport dropped this delivery unanswered. A delivery still
     /// preparing becomes abandoned, so it can never begin an effect; one that
-    /// already began is asked to stop at its next boundary.
+    /// already began is asked to stop at its next boundary. Either way the
+    /// answer, if the work is left to finish, is no longer the transport's.
     pub fn on_unanswered_drop(&self) -> DropAction {
         use std::sync::atomic::Ordering;
+        let _ = self.reply.compare_exchange(
+            REPLY_PENDING,
+            REPLY_DISCONNECTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         match self.phase.compare_exchange(
             DELIVERY_PREPARING,
             DELIVERY_ABANDONED,
@@ -145,6 +373,38 @@ pub fn serve_delivery<F: std::future::Future>(
 /// The delivery the current task serves, if a transport scoped one.
 pub(crate) fn current_delivery() -> Option<std::sync::Arc<Delivery>> {
     DELIVERY.try_with(std::sync::Arc::clone).ok()
+}
+
+/// A compound handler's durable effect has landed, ahead of the bookkeeping
+/// or waiting it still has to do: mark the write items it serves `Applied`
+/// in the current delivery's snapshot. `positions` picks items by their place
+/// among the dispatched ones (a task group's spawned children); `None` marks
+/// every dispatched item. `commit` is the commit the effect landed as, if
+/// any. Outside a write delivery, or with nothing dispatched, it does nothing,
+/// so a handler reached another way (an operator merge, a recipe action)
+/// calls it unconditionally.
+///
+/// Audited and left `Running` until the handler returns: issue lifecycle
+/// transitions and message dispatch commit inside functions many other
+/// handlers also call for their own bookkeeping (`issues::status`,
+/// `messages::delivery::append_thread_message`), where a hook would mark
+/// whichever item happened to be in flight; `create-pr` lands across an
+/// artifact store, a branch push and a GitHub edit; a terminal's row can be
+/// rolled back until its process starts on the executor.
+pub(crate) fn note_effect_landed(positions: Option<&[usize]>, commit: Option<&str>) {
+    if let Some(delivery) = current_delivery() {
+        delivery.note_landed(positions, commit);
+    }
+}
+
+/// A handler cannot tell whether its effect landed (a publication with no
+/// known outcome): mark the dispatched items `Unconfirmed`, so the error it
+/// goes on to return reads as unknown rather than failed. A no-op outside a
+/// write delivery.
+pub(crate) fn note_effect_unconfirmed() {
+    if let Some(delivery) = current_delivery() {
+        delivery.note_unconfirmed();
+    }
 }
 
 /// The least of a write's report kept beside its reminders: its failure line,
@@ -354,6 +614,27 @@ fn elide_result_text(tool: &str, content: String, budget: usize) -> String {
         }
     }
     cairn_common::read::elide_tail_biased(&content, budget)
+}
+
+/// Hand a finished call's result to its transport, or, when the transport gave
+/// up first, report it late. Called by the task that served the call, at
+/// response handoff (after formatting), so a drop during formatting still
+/// leaves the result with an owner. Only a write reports late: its effect may
+/// have outlived its answer. Another tool's late result is simply dropped, as
+/// before.
+pub async fn finish_delivery(
+    orch: &crate::orchestrator::Orchestrator,
+    request: &crate::mcp::types::McpCallbackRequest,
+    delivery: &Delivery,
+    output: &ObservedSafe<DispatchOutput>,
+) {
+    if delivery.claim_inline() {
+        return;
+    }
+    if crate::mcp::handlers::write::is_change_tool_name(&request.tool) {
+        crate::mcp::handlers::write::outcome::finish_late(orch, request, delivery, &output.content)
+            .await;
+    }
 }
 
 /// [`Delivery::begin_effect`] on the current delivery. With none scoped there
@@ -2264,6 +2545,56 @@ mod tests {
     use super::*;
     use crate::mcp::types::McpCallbackRequest;
 
+    /// A handler names its effect by position among the dispatched items, and
+    /// an applied item stays applied through a later failure or stop.
+    #[tokio::test]
+    async fn a_landed_effect_marks_its_dispatched_items_and_stays_applied() {
+        let delivery = Delivery::new();
+        delivery.note_items(4);
+        delivery.note_dispatched(&[1, 3]);
+        serve_delivery(delivery.clone(), async {
+            note_effect_landed(Some(&[1]), Some("abc123"));
+        })
+        .await;
+        let snapshot = delivery.snapshot();
+        assert_eq!(
+            snapshot.items,
+            [
+                ItemState::NotStarted,
+                ItemState::Running,
+                ItemState::NotStarted,
+                ItemState::Applied
+            ]
+        );
+        assert_eq!(snapshot.commit.as_deref(), Some("abc123"));
+
+        delivery.note_item(3, ItemState::Failed);
+        delivery.note_item(3, ItemState::Unconfirmed);
+        delivery.note_returned();
+        let snapshot = delivery.snapshot();
+        assert_eq!(snapshot.items[3], ItemState::Applied);
+        assert!(snapshot.in_flight.is_empty());
+
+        // Every dispatched item, and an existing commit is kept.
+        delivery.note_dispatched(&[0]);
+        serve_delivery(delivery.clone(), async {
+            note_effect_landed(None, Some("later"));
+        })
+        .await;
+        let snapshot = delivery.snapshot();
+        assert_eq!(snapshot.items[0], ItemState::Applied);
+        assert_eq!(snapshot.commit.as_deref(), Some("abc123"));
+
+        // Outside a delivery it is a no-op.
+        note_effect_landed(None, None);
+
+        // An unknown outcome stays unknown through the error that follows.
+        delivery.note_dispatched(&[2]);
+        serve_delivery(delivery.clone(), async { note_effect_unconfirmed() }).await;
+        delivery.note_item(2, ItemState::Failed);
+        assert_eq!(delivery.snapshot().items[2], ItemState::Unconfirmed);
+    }
+
     #[test]
     fn disowned_reason_fails_open_on_an_unreadable_status() {
         // An absent or unrecognized status says nothing about liveness, and the
@@ -2342,6 +2673,7 @@ mod tests {
             cairn_common::protocol::MODEL_FACING_ORIGIN,
         );
         McpCallbackRequest {
+            callback_id: None,
             answer_bound_ms: None,
             thread_id: None,
             cwd: "/tmp".to_string(),
@@ -2798,7 +3130,7 @@ mod job_process_tests {
 
 #[cfg(test)]
 mod delivery_tests {
-    use super::{Delivery, DropAction};
+    use super::{Delivery, DropAction, ReplyOwner};
 
     /// A delivery dropped before its handler took any effect is aborted, and
     /// the handler, still running until its next await, can take none.
@@ -2848,5 +3180,67 @@ mod delivery_tests {
         assert_eq!(stops.raise("other-run"), 0);
         drop(twin_registration);
         assert!(!stops.is_applying("run", "toolu"));
+    }
+
+    /// The work claimed the answer first: a later drop cannot take it back,
+    /// and claiming again still says the answer is the transport's.
+    #[test]
+    fn a_drop_after_the_inline_claim_leaves_the_answer_inline() {
+        let delivery = Delivery::new();
+        assert!(delivery.begin_effect());
+        assert!(delivery.claim_inline());
+        assert_eq!(delivery.on_unanswered_drop(), DropAction::Finish);
+        assert_eq!(delivery.reply_owner(), ReplyOwner::InlineClaimed);
+        assert!(delivery.claim_inline());
+    }
+
+    /// The transport gave up first: the work's claim fails, and the answer
+    /// stays the work's own to report late.
+    #[test]
+    fn a_claim_after_the_drop_fails_and_the_answer_stays_disconnected() {
+        let delivery = Delivery::new();
+        assert!(delivery.begin_effect());
+        assert_eq!(delivery.on_unanswered_drop(), DropAction::Finish);
+        assert!(!delivery.claim_inline());
+        assert_eq!(delivery.reply_owner(), ReplyOwner::Disconnected);
+        assert!(!delivery.claim_inline());
+        assert_eq!(delivery.reply_owner(), ReplyOwner::Disconnected);
+    }
+
+    /// Completion racing the drop leaves exactly one owner every time: the
+    /// claim succeeds if and only if the final owner is the transport.
+    #[test]
+    fn completion_racing_a_drop_has_exactly_one_owner() {
+        const RACERS: usize = 4;
+        for _ in 0..500 {
+            let delivery = Delivery::new();
+            assert!(delivery.begin_effect());
+            let start = std::sync::Arc::new(std::sync::Barrier::new(RACERS * 2));
+            let mut claims = Vec::new();
+            let mut drops = Vec::new();
+            for _ in 0..RACERS {
+                let (work, ready) = (delivery.clone(), start.clone());
+                claims.push(std::thread::spawn(move || {
+                    ready.wait();
+                    work.claim_inline()
+                }));
+                let (transport, ready) = (delivery.clone(), start.clone());
+                drops.push(std::thread::spawn(move || {
+                    ready.wait();
+                    transport.on_unanswered_drop()
+                }));
+            }
+            let claimed: Vec<bool> = claims.into_iter().map(|t| t.join().unwrap()).collect();
+            for dropped in drops {
+                assert_eq!(dropped.join().unwrap(), DropAction::Finish);
+            }
+            let owner = delivery.reply_owner();
+            assert_ne!(owner, ReplyOwner::Pending);
+            let inline = owner == ReplyOwner::InlineClaimed;
+            assert!(
+                claimed.iter().all(|&claim| claim == inline),
+                "{owner:?} with claims {claimed:?}"
+            );
+        }
     }
 }

@@ -313,6 +313,7 @@ mod tests {
 
     fn request(run_id: Option<&str>) -> McpCallbackRequest {
         McpCallbackRequest {
+            callback_id: None,
             answer_bound_ms: None,
             cwd: "/empty/scratch".to_string(),
             run_id: run_id.map(str::to_string),

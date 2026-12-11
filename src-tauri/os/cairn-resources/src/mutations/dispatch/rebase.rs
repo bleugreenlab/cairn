@@ -1523,6 +1523,7 @@ mod tests {
             tool_use_id: None,
             answer_bound_ms: None,
             origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
+            callback_id: None,
         };
         let resource = CairnResource::NodeRebase {
             project: "proj".into(),
@@ -1601,6 +1602,7 @@ mod tests {
 
     fn run_less_request() -> McpCallbackRequest {
         McpCallbackRequest {
+            callback_id: None,
             thread_id: None,
             cwd: String::new(),
             run_id: None,

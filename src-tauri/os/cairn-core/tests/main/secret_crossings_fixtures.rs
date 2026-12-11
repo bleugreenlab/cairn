@@ -49,6 +49,7 @@ pub async fn fixture() -> (
 
 pub fn write_request(target: &str, content: &str) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),

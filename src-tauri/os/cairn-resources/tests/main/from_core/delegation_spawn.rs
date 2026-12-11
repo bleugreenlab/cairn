@@ -126,6 +126,7 @@ async fn a_task_delegates_a_grandchild_under_itself_on_its_branch() {
         tool_use_id: None,
         thread_id: None,
         origin: None,
+        callback_id: None,
     };
     let collection =
         cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri(
@@ -191,6 +192,7 @@ async fn blocking_write_envelope_preserves_journal_replay_without_spawning() {
                 }]
             }),
             origin: None,
+            callback_id: None,
         };
         let result =
             cairn_core::internal::mcp::handlers::write::handle_write(&orch, &request).await;
@@ -231,6 +233,7 @@ async fn write_tasks(
             }]
         }),
         origin: None,
+        callback_id: None,
     };
     let result = cairn_core::internal::mcp::handlers::write::handle_write(orch, &request).await;
     serde_json::Deserializer::from_str(&result)

@@ -230,6 +230,13 @@ Notes: `atomic` defaults to false: matching items apply, failed items are report
             tool_use_id: provider_tool_use_id(&meta),
             thread_id,
             origin: self.origin(),
+            // Minted once, before the first transmission; the sink's retries
+            // resend this same request, so they keep it. A run-less call has
+            // no outcome record to name.
+            callback_id: self
+                .run_id
+                .is_some()
+                .then(cairn_common::protocol::mint_callback_id),
         };
 
         let outcome = self.callback(&request).await;
@@ -238,6 +245,7 @@ Notes: `atomic` defaults to false: matching items apply, failed items are report
             self.sink.describe(),
             "write",
             &request.payload,
+            request.callback_id.as_deref(),
         ))
     }
 
@@ -372,6 +380,7 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
             tool_use_id,
             thread_id,
             origin: self.origin(),
+            callback_id: None,
         };
         self.callback(&request).await
     }
@@ -445,6 +454,7 @@ A sole `{waitFor:...}` item suspends until a duration elapses (`{duration:"3m"}`
             tool_use_id: provider_tool_use_id(&meta),
             thread_id,
             origin: self.origin(),
+            callback_id: None,
         };
 
         let outcome = self.callback(&request).await;
@@ -676,6 +686,7 @@ impl CairnMcpServer {
             tool_use_id: provider_tool_use_id(&context.meta),
             thread_id,
             origin: server.origin(),
+            callback_id: None,
         };
         let response = server.callback(&callback_request).await;
         let content = serde_json::from_str::<ReadBatchEnvelope>(&response.result)

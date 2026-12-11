@@ -115,6 +115,7 @@ async fn thread_write(orch: &Orchestrator, payload: serde_json::Value, preview: 
         }], "preview": preview }),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     cairn_core::internal::mcp::handlers::write::handle_write(orch, &request).await
 }
@@ -129,6 +130,7 @@ async fn read_uri(orch: &Orchestrator, uri: &str) -> String {
         payload: serde_json::json!({ "uri": uri }),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     cairn_core::internal::mcp::handlers::issue_resources::handle_read_issue_resource(orch, &request)
         .await

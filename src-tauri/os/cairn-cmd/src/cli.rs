@@ -90,6 +90,7 @@ fn check_run_status_request(client: &CairnMcpServer, request_uri: &str) -> Callb
         tool: "read".to_string(),
         payload: serde_json::json!({ "path": format!("{request_uri}?format=json") }),
         tool_use_id: None,
+        callback_id: None,
         origin: None,
     }
 }
@@ -455,6 +456,7 @@ pub(crate) async fn run_cli_watch(issue_uri: String, since: Option<i64>) -> bool
             payload,
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         let outcome = client.callback(&request).await;
         if !outcome.transport_ok {
@@ -586,6 +588,7 @@ fn check_request_filing(
         tool: "write".to_string(),
         payload,
         tool_use_id: None,
+        callback_id: None,
         origin: None,
     }
 }

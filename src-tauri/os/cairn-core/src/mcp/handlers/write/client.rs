@@ -113,6 +113,7 @@ pub(crate) async fn serve_client_write(
 
     let mut applied = Vec::new();
     let mut failures = Vec::new();
+    let mut unsettled = Vec::new();
     let mut adjustments = Vec::new();
     for (index, item) in payload.changes.iter().enumerate() {
         let refusal = match whole_batch {
@@ -169,14 +170,19 @@ pub(crate) async fn serve_client_write(
                     failure.index = index;
                     failure
                 }));
+                unsettled.extend(report.unsettled.into_iter().map(|mut item| {
+                    item.index = index;
+                    item
+                }));
                 adjustments.extend(report.adjustments);
             }
             Err(_) => failures.push(build_failure(index, item, served).failure),
         }
     }
     failures.sort_by_key(|failure| failure.index);
-    let partial = !applied.is_empty() && !failures.is_empty();
+    let partial = !applied.is_empty() && !(failures.is_empty() && unsettled.is_empty());
     let mut report = empty_change_report(applied, failures, None, partial, false);
+    report.unsettled = unsettled;
     report.adjustments = adjustments;
     serde_json::to_string(&report)
         .unwrap_or_else(|error| format!("Failed to serialize change report: {error}"))

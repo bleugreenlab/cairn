@@ -49,6 +49,7 @@ async fn a_refused_turns_cause_reads_in_the_digest_the_turn_and_markdown_raw() {
         payload: json!({}),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     for surface in ["chat", "chat/turn/1", "chat/raw"] {
         let read = produce_cairn_resource(&orch, &request, &format!("{NODE}/{surface}")).await;

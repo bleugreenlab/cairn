@@ -1637,6 +1637,7 @@ pub async fn read_resource_as_run(
         payload: json!({ "uri": uri.as_ref() }),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     handle_read_issue_resource(orch, &request).await
 }
@@ -1659,6 +1660,7 @@ pub async fn change_resource_as_run(
         payload: json!({ "changes": changes }),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     handle_write(orch, &request).await
 }

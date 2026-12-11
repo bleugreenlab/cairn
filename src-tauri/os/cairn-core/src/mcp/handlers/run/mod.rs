@@ -3836,6 +3836,7 @@ pub mod slot_publication_testing {
             tool_use_id: Some(format!("call-{id}")),
             payload: serde_json::json!({"commands":[{"command":"true"}],"commit_msg":"the batch"}),
             origin: None,
+            callback_id: None,
         };
         let mut request = fx.request.clone();
         request.request_id = id.into();
@@ -4079,6 +4080,7 @@ pub mod slot_publication_testing {
             tool_use_id: Some("own-call".into()),
             payload: serde_json::json!({"commands":[{"command":"true"}],"commit_msg":"the batch"}),
             origin: None,
+            callback_id: None,
         };
         let deadlines = CallDeadlines::new(
             tokio::time::Instant::now(),
@@ -5173,6 +5175,7 @@ pub(crate) mod slot_publication_tests {
             tool_use_id: None,
             payload: serde_json::json!({"commands":[{"command":"true"}],"commit_msg":"batch"}),
             origin: None,
+            callback_id: None,
         };
         // A commit message outside a managed publication coordinate must not
         // cause grant to resolve an agent's branch or require a detached row.
@@ -17005,6 +17008,7 @@ mod decide_door_tests {
 
     fn request(payload: Value) -> McpCallbackRequest {
         McpCallbackRequest {
+            callback_id: None,
             answer_bound_ms: None,
             thread_id: None,
             cwd: std::env::temp_dir().to_string_lossy().into_owned(),
@@ -17327,6 +17331,7 @@ pub mod host_batch_testing {
             tool_use_id: parkable.then(|| "tool-1".to_string()),
             payload: json!({"commands": [{"target": "cairn://responses/slow"}]}),
             origin: None,
+            callback_id: None,
         };
         let context = crate::mcp::handlers::run_context::lookup_run_by_id(&orch.db.local, "run-1")
             .await
@@ -17648,6 +17653,7 @@ pub mod host_batch_testing {
     /// A `run` call from the fixture's live turn, bound to its tool call.
     pub fn call_request(payload: serde_json::Value) -> McpCallbackRequest {
         McpCallbackRequest {
+            callback_id: None,
             answer_bound_ms: None,
             thread_id: None,
             cwd: std::env::temp_dir().to_string_lossy().into_owned(),
@@ -18467,6 +18473,7 @@ pub(crate) mod host_batch_tests {
                 tool_use_id: None,
                 payload: json!({}),
                 origin: None,
+                callback_id: None,
             },
             cwd: String::new(),
             tool_use_id: String::new(),
@@ -18523,6 +18530,7 @@ pub(crate) mod host_batch_tests {
                     tool_use_id: None,
                     payload: json!({}),
                     origin: None,
+                    callback_id: None,
                 },
                 cwd: String::new(),
                 tool_use_id: String::new(),

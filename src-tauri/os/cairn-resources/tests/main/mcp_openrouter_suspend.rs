@@ -128,6 +128,7 @@ async fn owned_loop_question_suspends_without_inline_wait() {
         }),
         tool_use_id: Some("toolu-or-write".to_string()),
         origin: None,
+        callback_id: None,
     };
 
     // Returns promptly with the suspend marker (no 45s inline wait).

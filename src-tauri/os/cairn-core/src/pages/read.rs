@@ -652,6 +652,7 @@ pub async fn dispatch_as_owner(
         tool_use_id: None,
         thread_id: None,
         origin: None,
+        callback_id: None,
     };
     let cursors = Mutex::new(HashMap::new());
     crate::mcp::handlers::read::read_batch(

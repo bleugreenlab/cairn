@@ -22,6 +22,7 @@ const SENDER: &str = "cairn://p/proj/42/1/sender";
 
 fn request(tool: &str, run_id: Option<&str>, payload: serde_json::Value) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),

@@ -199,6 +199,7 @@ async fn node_messages_append_routes_like_bare_node() {
         }),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
 
     let result = handle_write(&orch, &request).await;
@@ -232,6 +233,7 @@ async fn node_messages_read_returns_directs() {
         payload: serde_json::json!({ "uri": "cairn://p/proj/42/1/builder/messages" }),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
 
     let result = handle_read_issue_resource(&orch, &request).await;

@@ -938,6 +938,7 @@ mod runtime_tests {
                 }],"atomic":true}),
                 tool_use_id: Some("own-slot".into()),
                 origin: None,
+                callback_id: None,
             };
             // Shown order is foreign, foreign-two (the seated waiter), a, b:
             // place 3 shows the thread's own `a`, so this is an own trade.
@@ -1319,6 +1320,7 @@ mod runtime_tests {
                 payload: json!({}),
                 tool_use_id: None,
                 origin: None,
+                callback_id: None,
             };
             let actor = resolve_actor(&orch, &request).await.unwrap();
             assert!(
@@ -1419,6 +1421,7 @@ mod runtime_tests {
             payload: json!({}),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         queue::read(&orch).await.unwrap();
         let rank = |id: &'static str| {
@@ -1618,6 +1621,7 @@ mod runtime_tests {
             payload: json!({"actor":"operator","thread_id":"queue-dispatch-other"}),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         queue::read(&orch).await.unwrap();
         // The visible reason follows only this execution's current membership.

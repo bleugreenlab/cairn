@@ -75,6 +75,8 @@ impl CairnResource {
             | NodeBatch { project, .. }
             | TaskBatches { project, .. }
             | TaskBatch { project, .. }
+            | NodeWrite { project, .. }
+            | TaskWrite { project, .. }
             | TaskChecks { project, .. }
             | TaskCheckRequests { project, .. }
             | NodeQuestions { project, .. }
@@ -227,6 +229,8 @@ impl CairnResource {
             | Self::NodeBatch { project, .. }
             | Self::TaskBatches { project, .. }
             | Self::TaskBatch { project, .. }
+            | Self::NodeWrite { project, .. }
+            | Self::TaskWrite { project, .. }
             | Self::TaskChecks { project, .. }
             | Self::TaskCheckRequests { project, .. }
             | Self::NodeQuestions { project, .. }
@@ -433,6 +437,8 @@ impl CairnResource {
             | Self::NodeBatch { number, .. }
             | Self::TaskBatches { number, .. }
             | Self::TaskBatch { number, .. }
+            | Self::NodeWrite { number, .. }
+            | Self::TaskWrite { number, .. }
             | Self::TaskChecks { number, .. }
             | Self::TaskCheckRequests { number, .. }
             | Self::NodeQuestions { number, .. }
@@ -694,6 +700,15 @@ impl CairnResource {
             | Self::NodePage { node_id, .. }
             | Self::NodePageLog { node_id, .. }
             | Self::NodeSymbols { node_id, .. } => Some(node_id),
+            _ => None,
+        }
+    }
+
+    /// The opaque id of the write outcome this resource names, at a node or a
+    /// sub-agent task; `None` for anything that is not one write outcome.
+    pub fn write_id(&self) -> Option<&str> {
+        match self {
+            Self::NodeWrite { write_id, .. } | Self::TaskWrite { write_id, .. } => Some(write_id),
             _ => None,
         }
     }

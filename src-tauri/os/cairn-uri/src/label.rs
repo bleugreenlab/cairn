@@ -718,6 +718,17 @@ impl CairnResource {
                 Job::node(project, *number, *exec_seq, node_id),
                 Some(format!("batch {}", handle_label(request_id))),
             ),
+            Self::NodeWrite {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                write_id,
+            } => self.job(
+                ctx,
+                Job::node(project, *number, *exec_seq, node_id),
+                Some(format!("write {}", handle_label(write_id))),
+            ),
             Self::NodeQuestions {
                 project,
                 number,
@@ -923,6 +934,18 @@ impl CairnResource {
                 ctx,
                 Job::task(project, *number, *exec_seq, node_id, task_name),
                 Some(format!("batch {}", handle_label(request_id))),
+            ),
+            Self::TaskWrite {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+                write_id,
+            } => self.job(
+                ctx,
+                Job::task(project, *number, *exec_seq, node_id, task_name),
+                Some(format!("write {}", handle_label(write_id))),
             ),
             Self::TaskChecks {
                 project,

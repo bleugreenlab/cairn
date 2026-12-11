@@ -41,6 +41,7 @@ fn read_request(run_id: &str, path: &str) -> McpCallbackRequest {
     let mut payload = serde_json::json!({ "path": path });
     stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),

@@ -164,6 +164,7 @@ async fn composed_public_merge(disable_cancel: bool) {
         }),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     let raw = handle_write(&orch, &request).await;
     let written: serde_json::Value = serde_json::from_str(&raw).expect(&raw);

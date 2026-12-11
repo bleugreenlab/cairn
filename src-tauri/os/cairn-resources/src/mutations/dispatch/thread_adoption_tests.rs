@@ -246,6 +246,7 @@ pub(crate) async fn thread_run(env: &Env, run: &str, thread: Option<&str>, paren
 
 pub(crate) fn request(run: Option<&str>) -> cairn_core::internal::mcp::types::McpCallbackRequest {
     cairn_core::internal::mcp::types::McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         cwd: "/".into(),
         run_id: run.map(str::to_string),

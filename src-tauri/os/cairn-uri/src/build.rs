@@ -837,6 +837,34 @@ pub fn build_task_batch_uri(
     task_batch_path(project, number, exec_seq, node_id, task_name, batch)
 }
 
+/// One write outcome: `.../{node}/writes/{write_id}`, by the opaque id the
+/// write's answer named (see [`crate::is_valid_write_id`]).
+pub fn build_node_write_uri(
+    project: &str,
+    number: i32,
+    exec_seq: i32,
+    node_id: &str,
+    write_id: &str,
+) -> String {
+    build_node_segmented_resource_uri(project, number, exec_seq, node_id, "writes", write_id)
+}
+
+/// One write outcome of a sub-agent task:
+/// `.../{node}/task/{task}/writes/{write_id}`.
+pub fn build_task_write_uri(
+    project: &str,
+    number: i32,
+    exec_seq: i32,
+    node_id: &str,
+    task_name: &str,
+    write_id: &str,
+) -> String {
+    format!(
+        "{}/{write_id}",
+        build_task_subresource_uri(project, number, exec_seq, node_id, task_name, "writes")
+    )
+}
+
 pub fn build_task_checks_uri(
     project: &str,
     number: i32,
@@ -1770,6 +1798,21 @@ impl CairnResource {
                 task_name,
                 request_id,
             } => task_batch_path(project, *number, *exec_seq, node_id, task_name, request_id),
+            Self::NodeWrite {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                write_id,
+            } => build_node_write_uri(project, *number, *exec_seq, node_id, write_id),
+            Self::TaskWrite {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+                write_id,
+            } => build_task_write_uri(project, *number, *exec_seq, node_id, task_name, write_id),
             Self::TaskChecks {
                 project,
                 number,

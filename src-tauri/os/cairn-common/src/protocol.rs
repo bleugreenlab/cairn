@@ -28,6 +28,14 @@ pub struct CallbackRequest {
     /// transcript identity takes precedence. Absent for callers without an ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_use_id: Option<String>,
+    /// The sender's own handle for one write call: minted once by the client
+    /// before the call's first transmission and kept across that transmission's
+    /// retries. It names the call's outcome record (`cairn:~/writes/<id>`) and,
+    /// for a run-owned call no provider id or transcript correlates, keys its
+    /// replay row as `cb:<id>`. Like `tool_use_id` it is an assertion paired
+    /// with the authenticated run, never provenance. Relays must carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_id: Option<String>,
     /// Codex's thread id (CAIRN-2549). Set by `cairn-cmd` from the `tools/call`
     /// request's `_meta.threadId`, which Codex injects on every tool call. Only a
     /// pool credential resolves it: one shared app-server hosts N ephemeral call
@@ -55,6 +63,12 @@ pub struct CallbackRequest {
     /// survive a round trip that would detach it from the check that set it.
     #[serde(skip)]
     pub origin: Option<DispatchOrigin>,
+}
+
+/// A fresh [`CallbackRequest::callback_id`]: one opaque segment that
+/// `cairn_uri::is_valid_write_id` accepts.
+pub fn mint_callback_id() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 /// A non-run dispatcher of a [`CallbackRequest`].

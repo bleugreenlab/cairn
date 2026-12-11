@@ -2532,6 +2532,65 @@ fn task_batch_uris_roundtrip_with_owner_coordinates() {
 }
 
 #[test]
+fn write_outcome_uris_take_one_opaque_id_and_never_an_artifact() {
+    let node = build_node_write_uri("CAIRN", 42, 2, "builder", "toolu_01AbC");
+    let task = build_task_write_uri("CAIRN", 42, 2, "builder", "probe", "call_abc");
+    assert_eq!(node, "cairn://p/cairn/42/2/builder/writes/toolu_01AbC");
+    assert_eq!(
+        task,
+        "cairn://p/cairn/42/2/builder/task/probe/writes/call_abc"
+    );
+    for (uri, kind, id) in [
+        (&node, ResourceKind::NodeWrite, "toolu_01AbC"),
+        (&task, ResourceKind::TaskWrite, "call_abc"),
+    ] {
+        let parsed = parse_uri(uri).unwrap();
+        assert_eq!(parsed.kind(), kind);
+        assert_eq!(parsed.to_uri(), *uri);
+        assert_eq!(parsed.write_id(), Some(id));
+    }
+    let longest = "a".repeat(128);
+    assert!(is_valid_write_id(&longest));
+    for bad in ["", "a.b", "a~b", "a%2Fb", &"a".repeat(129)] {
+        assert!(!is_valid_write_id(bad), "{bad:?}");
+    }
+    // A bare `writes`, a bad id, or a multi-segment tail names no write and is
+    // never read as an artifact type-name.
+    for uri in [
+        "cairn://p/cairn/1/1/builder/writes",
+        "cairn://p/cairn/1/1/builder/writes/",
+        "cairn://p/cairn/1/1/builder/writes/a.b",
+        "cairn://p/cairn/1/1/builder/writes/a/b",
+        "cairn://p/cairn/1/1/builder/task/probe/writes",
+        "cairn://p/cairn/1/1/builder/task/probe/writes/a/b",
+    ] {
+        assert!(
+            !matches!(
+                parse_uri(uri).map(|resource| resource.kind()),
+                Some(
+                    ResourceKind::NodeWrite
+                        | ResourceKind::TaskWrite
+                        | ResourceKind::NodeArtifact
+                        | ResourceKind::TaskArtifact
+                )
+            ),
+            "{uri}"
+        );
+    }
+    // The thread form resolves to the same item variants.
+    let thread = parse_uri("cairn://p/cairn/design-review/writes/toolu_01AbC").unwrap();
+    assert_eq!(
+        crate::delegate_thread_descendant(thread).unwrap().kind(),
+        ResourceKind::NodeWrite
+    );
+    let thread = parse_uri("cairn://p/cairn/design-review/task/probe/writes/call_abc").unwrap();
+    assert_eq!(
+        crate::delegate_thread_descendant(thread).unwrap().kind(),
+        ResourceKind::TaskWrite
+    );
+}
+
+#[test]
 fn request_uris_roundtrip_and_reject_unsafe_ids() {
     for (uri, kind) in [
         ("cairn://requests", ResourceKind::Requests),

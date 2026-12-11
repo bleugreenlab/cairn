@@ -1380,6 +1380,7 @@ pub fn thread_read_request(run_id: &str) -> McpCallbackRequest {
         cairn_common::protocol::MODEL_FACING_ORIGIN,
     );
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: String::new(),

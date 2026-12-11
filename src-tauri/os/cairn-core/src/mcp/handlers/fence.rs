@@ -416,6 +416,7 @@ impl Crossing {
                 tool_use_id: Some("tool-1".to_string()),
                 payload: serde_json::json!({}),
                 origin: None,
+                callback_id: None,
             },
         })
         .to_string()
@@ -930,6 +931,7 @@ mod tests {
 
     fn run_request() -> McpCallbackRequest {
         McpCallbackRequest {
+            callback_id: None,
             answer_bound_ms: None,
             thread_id: None,
             cwd: "/wt".to_string(),

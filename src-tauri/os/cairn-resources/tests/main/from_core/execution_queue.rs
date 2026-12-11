@@ -753,6 +753,7 @@ async fn placement_evidence_tables_read_through_the_db_resource() {
         payload: serde_json::json!({}),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     for (index, (table, _)) in tables.iter().enumerate() {
         let uri = format!("cairn://db?sql=SELECT '{table}:' || COUNT(*) AS evidence FROM {table}");

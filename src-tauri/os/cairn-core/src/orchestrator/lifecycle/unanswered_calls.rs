@@ -112,7 +112,7 @@ const POST_EFFECT_STOP_ANNOTATION: &str =
     "The user stopped the turn after this write took effect. The applied report below is authoritative. Do not retry this write.";
 
 const DURING_WRITE_STOP_ANNOTATION: &str =
-    "The user stopped the turn during this write. Items under applied took effect; do not resend them. Items marked not applied did not run. Read the target of any item marked not confirmed before retrying.";
+    "The user stopped the turn during this write. Items under applied took effect; do not resend them. Items under unsettled did not finish: one in state not_started or not_applied did not take effect, and the target of one in state unconfirmed must be read before retrying it.";
 
 /// How long a stop waits for a resource write that is applying items to stop
 /// at its next item boundary and seal its report.
@@ -160,7 +160,7 @@ async fn write_ledger_row(
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "SELECT report, finalized FROM write_replay_ledger
+                    "SELECT report, finalized, callback_id FROM write_replay_ledger
                      WHERE run_id = ?1 AND tool_use_id = ?2",
                     (run_id.as_str(), tool_use_id.as_str()),
                 )
@@ -169,6 +169,11 @@ async fn write_ledger_row(
                 Some(row) => Some(LedgerRow {
                     report: row.text(0)?,
                     finalized: row.i64(1)? != 0,
+                    outcome_id: row
+                        .opt_text(2)?
+                        .into_iter()
+                        .chain(Some(tool_use_id.clone()))
+                        .find(|id| cairn_uri::is_valid_write_id(id)),
                 }),
                 None => None,
             })
@@ -229,6 +234,8 @@ pub(crate) struct LedgerRow {
     /// row settled. A pending resource claim reads as finalized here: it is told
     /// apart by [`replay::is_pending`].
     pub(crate) finalized: bool,
+    /// The id `cairn:~/writes/<id>` reads this row at, if it has a valid one.
+    pub(crate) outcome_id: Option<String>,
 }
 
 /// Every clause of a restart answer but a run's follows this one. A run's own
@@ -242,7 +249,7 @@ const RESTART_WRITE_NEVER_STARTED: &str = "None of its items ran. Re-send it if 
 
 const RESTART_WRITE_FILES_UNKNOWN: &str = "Its file edits may or may not have been committed. Look for its commit message in `cairn:@/vcs/log` and read the files before re-sending it.";
 
-const RESTART_WRITE_PARTIAL: &str = "Items under applied took effect, so do not resend them. Items marked not applied did not run. Read the target of every item marked not confirmed before retrying it.";
+const RESTART_WRITE_PARTIAL: &str = "Items under applied took effect, so do not resend them. Items under unsettled did not finish: one in state not_started or not_applied did not take effect, and the target of every one in state unconfirmed must be read before retrying it.";
 
 const RESTART_WRITE_POST_SEAL_UNFINISHED: &str = "Its file edits were committed, but the work that follows the commit, such as publishing the branch or opening its pull request, may not have finished. Do not re-send the file edits. Check the branch and its pull request before retrying the rest.";
 
@@ -400,11 +407,17 @@ fn lost_write_answer(
             answer_saying(loss, RESTART_WRITE_NEVER_STARTED, CallEffect::None)
         };
     };
+    // The row outlives this answer: name where it can be read again, since a
+    // late notice is never sent for a write the runner did not survive.
+    let detail = |text: &str| match &row.outcome_id {
+        Some(id) => format!("{text} Its outcome record is at `cairn:~/writes/{id}`."),
+        None => text.to_string(),
+    };
     if replay::is_pending(&row.report) {
         let report = replay::restart_write_report(&row.report, input);
         return answer_with_report(
             loss,
-            RESTART_WRITE_PARTIAL,
+            &detail(RESTART_WRITE_PARTIAL),
             &report,
             CallEffect::Partial,
             Some(report.clone()),
@@ -413,7 +426,7 @@ fn lost_write_answer(
     if !row.finalized {
         return answer_with_report(
             loss,
-            RESTART_WRITE_POST_SEAL_UNFINISHED,
+            &detail(RESTART_WRITE_POST_SEAL_UNFINISHED),
             &row.report,
             CallEffect::Partial,
             None,
@@ -422,7 +435,7 @@ fn lost_write_answer(
     if replay::report_was_stopped(&row.report) {
         return answer_with_report(
             loss,
-            RESTART_WRITE_PARTIAL,
+            &detail(RESTART_WRITE_PARTIAL),
             &row.report,
             CallEffect::Partial,
             None,
@@ -430,7 +443,7 @@ fn lost_write_answer(
     }
     answer_with_report(
         loss,
-        RESTART_WRITE_LANDED,
+        &detail(RESTART_WRITE_LANDED),
         &row.report,
         CallEffect::Landed,
         None,

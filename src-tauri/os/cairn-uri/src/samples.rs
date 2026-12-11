@@ -278,6 +278,14 @@ resource_samples! {
     } => Parser,
     TaskBatches { project: project(), number: 42, exec_seq: 2, node_id: node(), task_name: "task-1".to_string() } => Parser,
     TaskBatch { project: project(), number: 42, exec_seq: 2, node_id: node(), task_name: "task-1".to_string(), request_id: "3".to_string() } => Parser,
+    NodeWrite {
+        project: project(),
+        number: 42,
+        exec_seq: 2,
+        node_id: node(),
+        write_id: "toolu_01AbC".to_string(),
+    } => Parser,
+    TaskWrite { project: project(), number: 42, exec_seq: 2, node_id: node(), task_name: "task-1".to_string(), write_id: "call_abc-1".to_string() } => Parser,
     NodeQuestions { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeQuestion {
         project: project(),

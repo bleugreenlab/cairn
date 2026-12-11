@@ -130,6 +130,7 @@ async fn send(
         tool_use_id: None,
         answer_bound_ms: None,
         origin: None,
+        callback_id: None,
     };
     cairn_resources::testing::mutations::dispatch_resource_change(
         &h.orch, &request, 0, &item, dry_run,

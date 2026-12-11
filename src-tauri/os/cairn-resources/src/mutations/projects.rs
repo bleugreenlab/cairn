@@ -1338,6 +1338,7 @@ mod tests {
             thread_id: None,
             answer_bound_ms: None,
             origin: None,
+            callback_id: None,
         };
         assert_eq!(
             cairn_core::authorization::mutation_principal(orch, &request)

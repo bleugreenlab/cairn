@@ -492,6 +492,7 @@ async fn a_dry_run_reports_the_refusal_without_journaling_it() {
             }),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         },
     )
     .await;

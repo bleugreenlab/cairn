@@ -94,6 +94,7 @@ pub const RESERVED_THREAD_SEGMENTS: &[&str] = &[
     "threads",
     "todos",
     "wakes",
+    "writes",
 ];
 
 /// Whether `name` may be a child thread's name: a valid thread name that is

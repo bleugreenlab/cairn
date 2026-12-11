@@ -23,6 +23,7 @@ async fn patch_task(
             "changes": [{ "target": task_uri, "mode": "patch", "payload": payload }]
         }),
         origin: None,
+        callback_id: None,
     };
     let result = cairn_core::internal::mcp::handlers::write::handle_write(orch, &request).await;
     serde_json::Deserializer::from_str(&result)
@@ -225,6 +226,7 @@ async fn a_stop_interrupts_and_ends_the_live_processes_of_a_task_and_its_sub_tas
         tool_use_id: Some("late-read".to_string()),
         payload: serde_json::json!({"paths": ["cairn:~/todos"]}),
         origin: None,
+        callback_id: None,
     };
     let cursors = std::sync::Mutex::new(std::collections::HashMap::new());
     let answer = cairn_core::dispatch::dispatch_tool(&orch, &late, &cursors).await;

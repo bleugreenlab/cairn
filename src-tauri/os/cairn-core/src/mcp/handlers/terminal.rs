@@ -9975,6 +9975,7 @@ mod terminal_finalize_tests {
             payload: serde_json::json!({ "uri": uri }),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         let cursors = Mutex::new(std::collections::HashMap::new());
         let raw = super::super::resources::handle_read_resource(orch, &request, &cursors).await;

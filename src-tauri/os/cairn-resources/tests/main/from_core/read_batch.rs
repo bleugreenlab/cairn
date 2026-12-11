@@ -120,6 +120,7 @@ async fn failure_of(orch: &Orchestrator, uri: &str) -> (String, String) {
         payload: serde_json::json!({}),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     let rendered = orch.resources().produce_resource(orch, &request, uri).await;
     assert!(rendered.failed, "{uri} did not fail: {}", rendered.content);

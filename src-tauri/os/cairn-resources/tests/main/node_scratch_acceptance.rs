@@ -132,6 +132,7 @@ async fn cancel_batch(node: &Node, request_id: &str) -> String {
             }]}),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         },
     )
     .await

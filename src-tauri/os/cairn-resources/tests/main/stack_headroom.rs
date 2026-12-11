@@ -54,6 +54,7 @@ async fn dispatch(orch: &Orchestrator, tool: &str, payload: Value) -> String {
         payload,
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     let cursors = Mutex::new(HashMap::new());
     dispatch_tool(orch, &request, &cursors)

@@ -634,6 +634,7 @@ impl CairnResource {
             | Self::NodeCheckRequests { .. }
             | Self::NodeBatches { .. }
             | Self::NodeBatch { .. }
+            | Self::NodeWrite { .. }
             | Self::NodeMessages { .. }
             | Self::NodeProgress { .. }
             | Self::NodeEras { .. }
@@ -645,6 +646,7 @@ impl CairnResource {
             | Self::TaskBrowserNetworkRequest { .. }
             | Self::TaskBatches { .. }
             | Self::TaskBatch { .. }
+            | Self::TaskWrite { .. }
             | Self::TaskChecks { .. }
             | Self::TaskCheckRequests { .. }
             | Self::TaskMessages { .. }

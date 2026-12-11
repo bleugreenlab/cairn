@@ -288,6 +288,7 @@ pub(crate) async fn setup_with_agent(
 /// green while no batch on the machine ever suspended (CAIRN-3229).
 pub(crate) fn request(cwd: &str, run_id: Option<&str>, payload: Value) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: cwd.to_string(),

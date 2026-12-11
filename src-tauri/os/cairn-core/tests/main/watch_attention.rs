@@ -68,6 +68,7 @@ fn watch_request(issue_uri: &str, since: Option<i64>) -> McpCallbackRequest {
         None => json!({ "issue_uri": issue_uri }),
     };
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: String::new(),
@@ -549,6 +550,7 @@ async fn ask_questions_handler_emits_typed_question_event() {
         payload: serde_json::to_value(&payload).unwrap(),
         tool_use_id: Some("tool-1".to_string()),
         origin: None,
+        callback_id: None,
     };
 
     // Background=true so the handler stores the prompt + emits the typed event

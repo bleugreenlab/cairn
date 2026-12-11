@@ -2325,6 +2325,7 @@ mod tests {
             tool_use_id: None,
             payload: serde_json::json!({}),
             origin: None,
+            callback_id: None,
         };
         let item: super::super::types::RunItem =
             serde_json::from_value(serde_json::json!({ "command": command })).unwrap();

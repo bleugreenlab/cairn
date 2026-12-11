@@ -161,6 +161,7 @@ async fn absent_store_is_unknown_and_is_not_initialized() {
         payload: serde_json::json!({}),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     let default_root = crate::produce_cairn_resource(&orch, &request, "cairn://p/p/topic")
         .await
@@ -195,6 +196,7 @@ async fn absent_store_is_unknown_and_is_not_initialized() {
         payload: serde_json::json!({}),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     let issue_page = crate::produce_cairn_resource(&orch, &request, "cairn://p/p/1").await;
     assert!(

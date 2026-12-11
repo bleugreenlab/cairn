@@ -1019,6 +1019,7 @@ mod tests {
             payload: serde_json::Value::Null,
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         for (number, parent) in [
             (1, Some("cairn://p/proj/general")),
@@ -1156,6 +1157,7 @@ mod tests {
             payload: serde_json::Value::Null,
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
 
         for (title, parent) in [

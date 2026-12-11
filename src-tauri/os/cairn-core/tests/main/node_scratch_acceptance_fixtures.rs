@@ -538,6 +538,7 @@ impl Node {
                 payload,
                 tool_use_id: Some(format!("toolu-{}", uuid::Uuid::new_v4().simple())),
                 origin: None,
+                callback_id: None,
             },
         )
         .await;
@@ -607,6 +608,7 @@ impl Node {
                 }]}),
                 tool_use_id: None,
                 origin: None,
+                callback_id: None,
             },
         )
         .await;

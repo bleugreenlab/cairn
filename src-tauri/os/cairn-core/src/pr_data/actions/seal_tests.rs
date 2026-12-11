@@ -292,6 +292,7 @@ pub fn write_request(mode: &str, payload: serde_json::Value) -> McpCallbackReque
 }
 pub fn write_request_to(name: &str, mode: &str, payload: serde_json::Value) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: std::env::temp_dir().to_string_lossy().to_string(),

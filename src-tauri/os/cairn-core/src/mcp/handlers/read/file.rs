@@ -1363,6 +1363,7 @@ pub async fn handle_read_file(orch: &Orchestrator, request: &McpCallbackRequest)
             payload: serde_json::json!({ "uri": payload.path }),
             tool_use_id: request.tool_use_id.clone(),
             origin: None,
+            callback_id: request.callback_id.clone(),
         };
         return match &resource {
             CairnResource::NodeTerminal { .. } | CairnResource::ProjectTerminal { .. } => {
@@ -1660,6 +1661,7 @@ pub(crate) async fn produce_file_segment_with(
                     }),
                     tool_use_id: request.tool_use_id.clone(),
                     origin: None,
+                    callback_id: request.callback_id.clone(),
                 };
                 run_glob_projection(orch, &glob_request, shape).await
             };
@@ -2882,6 +2884,7 @@ mod tests {
 
     fn grep_request(cwd: &std::path::Path) -> McpCallbackRequest {
         McpCallbackRequest {
+            callback_id: None,
             answer_bound_ms: None,
             thread_id: None,
             cwd: cwd.display().to_string(),

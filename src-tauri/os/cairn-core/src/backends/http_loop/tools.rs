@@ -190,6 +190,7 @@ pub(super) fn model_callback_request(
         verb.to_string()
     };
     crate::mcp::types::McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: working_dir.to_string(),

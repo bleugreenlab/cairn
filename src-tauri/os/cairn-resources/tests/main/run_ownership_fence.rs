@@ -98,6 +98,7 @@ async fn seed_run_as(
 /// issue. Dispatched, it leaves a row; fenced, it must leave nothing.
 fn commenting_write(run_id: &str) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),
@@ -132,6 +133,7 @@ async fn comment_count(db: &LocalDb) -> i64 {
 /// A `read` of an absolute file, as the agent's own `read` tool sends it.
 fn file_read(run_id: &str, path: &std::path::Path) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),

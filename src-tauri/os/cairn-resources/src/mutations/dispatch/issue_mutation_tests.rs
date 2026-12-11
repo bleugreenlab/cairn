@@ -447,6 +447,7 @@ async fn seed_issue(orch: &Orchestrator) -> (String, i32) {
 
 pub(super) fn request() -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),
@@ -776,6 +777,7 @@ pub(super) async fn apply_as_run(
         payload: serde_json::json!({}),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     dispatch_resource_change(orch, &req, 0, item, false)
         .await
@@ -3840,6 +3842,7 @@ async fn read_as(orch: &Orchestrator, run_id: Option<&str>, uri: &str) -> String
         payload: serde_json::json!({}),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     crate::read_cairn_resource(orch, &request, uri).await
 }

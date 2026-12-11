@@ -113,6 +113,7 @@ pub async fn count(db: &LocalDb, sql: &'static str) -> i64 {
 
 pub fn commenting_write(run_id: &str) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),

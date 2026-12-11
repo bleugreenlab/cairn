@@ -64,6 +64,7 @@ pub async fn insert_question_fixture(db: &LocalDb) {
 
 pub fn change_request(payload: serde_json::Value) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: String::new(),

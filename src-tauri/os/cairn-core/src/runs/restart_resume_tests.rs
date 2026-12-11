@@ -1352,6 +1352,7 @@ fn each_kind_of_call_is_answered_with_what_the_restart_can_know() {
     let row = |report: &str| LedgerRow {
         report: report.to_string(),
         finalized: true,
+        outcome_id: Some("toolu_restart".to_string()),
     };
     let write = "mcp__cairn__write";
     let none = serde_json::Value::Null;
@@ -1371,20 +1372,31 @@ fn each_kind_of_call_is_answered_with_what_the_restart_can_know() {
     );
     let pending = restart_answer(write, &resource_write, Some(&row(&checkpoint)), false);
     assert_eq!(pending.effect, CallEffect::Partial);
+    // No late notice survives a restart, so the answer leads to the record.
+    assert!(
+        pending
+            .text
+            .contains("Its outcome record is at `cairn:~/writes/toolu_restart`."),
+        "{}",
+        pending.text
+    );
+    assert!(!never_started.text.contains("cairn:~/writes/"));
     let sealed = pending
         .seal_report
         .as_deref()
         .expect("a pending row is sealed");
     let report: serde_json::Value = serde_json::from_str(sealed).unwrap();
     assert_eq!(report["applied"][0]["target"], "cairn:~/todos");
-    assert_eq!(report["failures"].as_array().unwrap().len(), 1, "{report}");
-    assert_eq!(report["failures"][0]["target"], "cairn:~/plan");
-    report["failures"][0]["error"].as_str().unwrap();
+    assert!(report.get("failures").is_none(), "{report}");
+    assert_eq!(report["unsettled"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["unsettled"][0]["target"], "cairn:~/plan");
+    assert_eq!(report["unsettled"][0]["state"], "unconfirmed");
+    report["unsettled"][0]["note"].as_str().unwrap();
 
     let recorded = r#"{"applied":[{"index":0}],"commit":{"status":"committed"}}"#;
 
-    let stopped = json!({"applied": [], "failures": [
-        {"index": 0, "kind": crate::mcp::handlers::write::replay::STOPPED_KIND, "error": "not applied"}
+    let stopped = json!({"applied": [], "unsettled": [
+        {"index": 0, "state": "not_started", "note": "not applied"}
     ]})
     .to_string();
     let sealed_by_stop = restart_answer(write, &resource_write, Some(&row(&stopped)), false);
@@ -1393,6 +1405,7 @@ fn each_kind_of_call_is_answered_with_what_the_restart_can_know() {
     let post_seal = LedgerRow {
         report: recorded.to_string(),
         finalized: false,
+        outcome_id: None,
     };
     let unfinished = restart_answer(write, &file_write, Some(&post_seal), false);
     assert_eq!(unfinished.effect, CallEffect::Partial);

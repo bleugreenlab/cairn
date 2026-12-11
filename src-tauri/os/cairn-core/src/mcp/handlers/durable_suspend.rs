@@ -2787,20 +2787,16 @@ async fn queue_wait_notice_conn(
     content: &str,
     now_secs: i64,
 ) -> DbResult<()> {
-    c.execute(
-        "INSERT OR IGNORE INTO suppressed_wakes (id, subscription_id, job_id, source_kind, source_ref, fact_kind, occurrences, latest_detail_uri, content, created_at, updated_at, delivered_at) VALUES (?1, NULL, ?2, ?3, ?4, ?5, 1, NULL, ?6, ?7, ?7, NULL)",
-        params![
-            crate::orchestrator::wakes::durable_wait_notice_id(wait_id),
-            job_id,
-            crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT,
-            wait_id,
-            crate::orchestrator::wakes::FACT_KIND_MESSAGE,
-            content,
-            now_secs
-        ],
+    crate::messages::side_channel::queue_owed_notice(
+        c,
+        &crate::orchestrator::wakes::durable_wait_notice_id(wait_id),
+        job_id,
+        crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT,
+        wait_id,
+        content,
+        now_secs,
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 /// Hand a resolved call's result to its job as Cairn's notice, in the same

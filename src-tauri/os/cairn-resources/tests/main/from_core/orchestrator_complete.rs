@@ -51,6 +51,7 @@ async fn a_prompt_goes_to_the_named_model_and_is_journaled() {
             payload: json!({}),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         },
         &outcome.history,
     )

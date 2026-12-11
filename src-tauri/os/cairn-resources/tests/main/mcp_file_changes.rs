@@ -206,6 +206,7 @@ fn make_request_as_run(
     run_id: Option<&str>,
 ) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: cwd.to_string(),
@@ -1123,6 +1124,7 @@ async fn a_carried_id_meeting_a_legacy_row_is_refused() {
 
 fn make_read_request(cwd: &str, path: &str) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: cwd.to_string(),
@@ -3353,6 +3355,29 @@ fn indices(report: &serde_json::Value, key: &str) -> Vec<u64> {
         .unwrap_or_default()
 }
 
+/// The note on item `index` under a report's `unsettled` (a stopped write's
+/// items that neither applied nor failed), led by its state: `not_started: not
+/// applied: ...`. A stopped item is never also a failure.
+fn unsettled_note(report: &serde_json::Value, index: u64) -> String {
+    assert!(
+        report["failures"]
+            .as_array()
+            .is_none_or(|failures| failures.iter().all(|failure| failure["index"] != index)),
+        "a stopped item is never a failure: {report}"
+    );
+    report["unsettled"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["index"] == index))
+        .map(|item| {
+            format!(
+                "{}: {}",
+                item["state"].as_str().unwrap_or_default(),
+                item["note"].as_str().unwrap_or_default()
+            )
+        })
+        .unwrap_or_default()
+}
+
 fn failure_error(report: &serde_json::Value, index: u64) -> String {
     report["failures"]
         .as_array()
@@ -3401,14 +3426,14 @@ async fn a_write_stopped_between_items_reports_exactly_what_it_applied() {
 
     let delivered = parse_report(&delivered);
     assert_eq!(indices(&delivered, "applied"), vec![0, 1], "{delivered}");
-    assert_eq!(indices(&delivered, "failures"), vec![2], "{delivered}");
+    assert_eq!(indices(&delivered, "unsettled"), vec![2], "{delivered}");
     assert_eq!(item_counts(&repo).await, vec![1, 1, 0]);
 
     let stopped = parse_report(&stopped_result(&repo.orch.db.local, tool_use_id).await);
     let stopped = parse_report(stopped["toolResult"].as_str().unwrap());
     assert_eq!(indices(&stopped, "applied"), vec![0, 1], "{stopped}");
     assert!(
-        failure_error(&stopped, 2).starts_with("not applied"),
+        unsettled_note(&stopped, 2).starts_with("not_started: not applied"),
         "{stopped}"
     );
     assert!(
@@ -3425,7 +3450,7 @@ async fn a_write_stopped_between_items_reports_exactly_what_it_applied() {
     let replayed = replay_within(&repo, &request).await;
     assert!(replayed.get("replayed").is_some(), "{replayed}");
     assert_eq!(indices(&replayed, "applied"), vec![0, 1], "{replayed}");
-    assert_eq!(indices(&replayed, "failures"), vec![2], "{replayed}");
+    assert_eq!(indices(&replayed, "unsettled"), vec![2], "{replayed}");
     assert_eq!(
         item_counts(&repo).await,
         vec![1, 1, 0],
@@ -3457,7 +3482,7 @@ async fn a_write_dropped_between_items_seals_what_it_applied() {
     let replayed = replay_within(&repo, &request).await;
     assert_eq!(indices(&replayed, "applied"), vec![0, 1], "{replayed}");
     assert!(
-        failure_error(&replayed, 2).starts_with("not applied"),
+        unsettled_note(&replayed, 2).starts_with("not_started: not applied"),
         "{replayed}"
     );
     assert_eq!(item_counts(&repo).await, vec![1, 1, 0]);
@@ -3488,7 +3513,7 @@ async fn a_write_dropped_during_an_item_reports_it_not_confirmed() {
     let replayed = replay_within(&repo, &request).await;
     assert_eq!(indices(&replayed, "applied"), vec![0, 1], "{replayed}");
     assert!(
-        failure_error(&replayed, 2).starts_with("not confirmed"),
+        unsettled_note(&replayed, 2).starts_with("unconfirmed: not confirmed"),
         "{replayed}"
     );
     assert_eq!(
@@ -3543,11 +3568,11 @@ async fn a_mixed_write_dropped_between_items_runs_nothing_twice() {
     assert!(replayed.get("replayed").is_some(), "{replayed}");
     assert_eq!(indices(&replayed, "applied"), vec![1, 2], "{replayed}");
     assert!(
-        failure_error(&replayed, 0).starts_with("not applied"),
+        unsettled_note(&replayed, 0).starts_with("not_applied: not applied"),
         "the file item was never committed: {replayed}"
     );
     assert!(
-        failure_error(&replayed, 3).starts_with("not applied"),
+        unsettled_note(&replayed, 3).starts_with("not_started: not applied"),
         "{replayed}"
     );
     assert_eq!(
@@ -3591,7 +3616,7 @@ async fn a_mixed_write_stopped_between_items_commits_nothing() {
 
     let delivered = parse_report(&delivered);
     assert_eq!(indices(&delivered, "applied"), vec![1, 2], "{delivered}");
-    assert_eq!(indices(&delivered, "failures"), vec![0, 3], "{delivered}");
+    assert_eq!(indices(&delivered, "unsettled"), vec![0, 3], "{delivered}");
     assert_eq!(item_counts(&repo).await, vec![1, 1, 0]);
     assert_eq!(repo.branch_head(), head, "nothing was committed");
 
@@ -3600,7 +3625,7 @@ async fn a_mixed_write_stopped_between_items_commits_nothing() {
     assert_eq!(indices(&stopped, "applied"), vec![1, 2], "{stopped}");
     for index in [0, 3] {
         assert!(
-            failure_error(&stopped, index).starts_with("not applied"),
+            unsettled_note(&stopped, index).contains("not applied"),
             "{stopped}"
         );
     }
@@ -4197,11 +4222,11 @@ async fn a_mixed_write_cut_off_between_items_stops_there_and_is_answered_partial
     let report = parse_report(text.split_once('\n').unwrap().1);
     assert_eq!(indices(&report, "applied"), vec![1, 2], "{report}");
     assert!(
-        failure_error(&report, 0).starts_with("not applied"),
+        unsettled_note(&report, 0).starts_with("not_applied: not applied"),
         "{report}"
     );
     assert!(
-        failure_error(&report, 3).starts_with("not applied"),
+        unsettled_note(&report, 3).starts_with("not_started: not applied"),
         "{report}"
     );
 }
@@ -4236,14 +4261,111 @@ async fn an_uncorrelated_resource_write_cut_off_between_items_stops_there() {
 
     assert_eq!(indices(&delivered, "applied"), vec![0], "{delivered}");
     assert!(
-        failure_error(&delivered, 1).starts_with("not applied"),
+        unsettled_note(&delivered, 1).starts_with("not_started: not applied"),
         "{delivered}"
     );
     assert!(
-        failure_error(&delivered, 2).starts_with("not applied"),
+        unsettled_note(&delivered, 2).starts_with("not_started: not applied"),
         "{delivered}"
     );
     assert_eq!(item_counts(&repo).await, vec![1, 0, 0]);
+}
+
+/// cairn/8800: a file-only write takes no ledger write before its seal, and
+/// its effect is its commit. While its bookkeeping is parked after that
+/// commit, its delivery already reads applied with the commit, and the late
+/// notice built from it says applied with the commit, never failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_write_parked_in_bookkeeping_reads_applied_with_its_commit() {
+    use cairn_core::internal::dispatch::{
+        finish_delivery, serve_delivery, Delivery, DispatchOutput, DropAction, ItemState,
+    };
+    use cairn_core::internal::security::{Crossing, ObservedSafe};
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let tool_use_id = "toolu-parked-bookkeeping";
+    let payload = json!({
+        "changes": [{"target": "file:parked.txt", "mode": "create",
+                     "payload": {"content": "parked\n"}}],
+        "commit_msg": "parked bookkeeping"
+    });
+    let mut request = guarded_request(&repo, tool_use_id, &payload).await;
+    request.callback_id = Some("cb-parked-file".to_string());
+    let (sealing, seal) =
+        cairn_core::internal::mcp::handlers::write::test_pause::before_seal(tool_use_id);
+    let gate = gate_settled_delivery("run-change", tool_use_id);
+    let delivery = Delivery::new();
+    let write = {
+        let (orch, request) = (repo.orch.clone(), request.clone());
+        cairn_common::task::spawn(serve_delivery(delivery.clone(), async move {
+            handle_write(&orch, &request).await
+        }))
+    };
+    let ledger_rows = || async {
+        repo.orch
+            .db
+            .local
+            .query_opt_i64(
+                "SELECT COUNT(*) FROM write_replay_ledger WHERE run_id = 'run-change' AND tool_use_id = ?1",
+                params![tool_use_id],
+            )
+            .await
+            .unwrap()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), sealing.notified())
+        .await
+        .expect("the write parks before it seals");
+    assert_eq!(
+        ledger_rows().await,
+        Some(0),
+        "no ledger write before the seal"
+    );
+    assert_eq!(delivery.snapshot().commit, None);
+
+    seal.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(60), gate.entered())
+        .await
+        .expect("the write parks in its bookkeeping after the commit");
+    let snapshot = delivery.snapshot();
+    assert_eq!(snapshot.items, [ItemState::Applied]);
+    let sha = snapshot
+        .commit
+        .expect("the accepted commit is checkpointed");
+    assert_eq!(delivery.on_unanswered_drop(), DropAction::Finish);
+    gate.release();
+    let content = write.await.unwrap();
+    assert_eq!(sha, repo.branch_head());
+    assert_eq!(ledger_rows().await, Some(1));
+
+    let output = ObservedSafe::observe(
+        DispatchOutput {
+            content,
+            ..Default::default()
+        },
+        Crossing::FinalResponse,
+    );
+    finish_delivery(&repo.orch, &request, &delivery, &output).await;
+    let notice = repo
+        .orch
+        .db
+        .local
+        .query_one(
+            "SELECT content FROM suppressed_wakes WHERE source_kind = 'write_outcome'",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        notice.contains(&format!(
+            "It has now finished: 1 applied (commit {})",
+            &sha[..12]
+        )),
+        "{notice}"
+    );
+    assert!(!notice.contains("failed"), "{notice}");
 }
 
 #[path = "branch_library_write_tests.rs"]

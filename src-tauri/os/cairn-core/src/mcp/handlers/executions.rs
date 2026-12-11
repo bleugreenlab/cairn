@@ -1362,6 +1362,7 @@ mod snapshot_edit_guard_tests {
 
     fn request(run_id: Option<&str>) -> CallbackRequest {
         CallbackRequest {
+            callback_id: None,
             answer_bound_ms: None,
             thread_id: None,
             cwd: "/tmp/no-such-worktree".to_string(),

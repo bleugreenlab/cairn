@@ -1586,6 +1586,7 @@ mod tests {
             tool_use_id: None,
             thread_id: None,
             origin: None,
+            callback_id: None,
         };
         let events_before = pack_events(&ws);
         super::super::routes::delete(&ws.orch, &request, "ping", None, false)

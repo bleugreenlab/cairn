@@ -798,6 +798,7 @@ pub(super) async fn preview_change(
     serde_json::to_string(&ChangeReport {
         applied,
         failures: Vec::new(),
+        unsettled: Vec::new(),
         commit: None,
         partial_success: false,
         transactional: true,

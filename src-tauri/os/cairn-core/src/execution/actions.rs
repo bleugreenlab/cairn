@@ -365,6 +365,7 @@ fn shell_action_request(
     action_run_id: &str,
 ) -> crate::mcp::types::McpCallbackRequest {
     crate::mcp::types::McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         cwd,
         run_id: Some(run_id),

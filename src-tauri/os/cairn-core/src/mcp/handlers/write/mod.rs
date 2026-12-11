@@ -4,6 +4,7 @@ mod client;
 pub(crate) mod file_mutations;
 mod home_targets;
 mod logical_snapshot;
+pub(crate) mod outcome;
 mod preview;
 #[cfg_attr(feature = "test-utils", doc(hidden))]
 pub mod replay;
@@ -851,6 +852,9 @@ fn compact_runless_report(report: &str) -> String {
     if !failures.is_empty() {
         compact.insert("failures".into(), failures.into());
     }
+    if let Some(Value::Array(unsettled)) = map.get("unsettled") {
+        compact.insert("unsettled".into(), unsettled.clone().into());
+    }
     if let Some(status) = map.get("commit").and_then(|commit| commit.get("status")) {
         compact.insert("commit".into(), serde_json::json!({ "status": status }));
     }
@@ -873,10 +877,13 @@ fn cut_report(report: &str, room: usize, footer: &str) -> String {
         let count = |map: &serde_json::Map<String, Value>, key: &str| {
             map.get(key).and_then(Value::as_array).map_or(0, Vec::len)
         };
-        let full = serde_json::json!({
+        let mut full = serde_json::json!({
             "applied": count(&map, "applied"),
             "failures": count(&map, "failures"),
         });
+        if map.contains_key("unsettled") {
+            full["unsettled"] = count(&map, "unsettled").into();
+        }
         map.insert("truncated".into(), full);
         if let Some(Value::Array(applied)) = map.get_mut("applied") {
             for item in applied.iter_mut().filter_map(Value::as_object_mut) {
@@ -905,7 +912,7 @@ fn cut_report(report: &str, room: usize, footer: &str) -> String {
                 map.remove(key);
                 continue;
             }
-            if pop_last(&mut map, "failures") {
+            if pop_last(&mut map, "unsettled") || pop_last(&mut map, "failures") {
                 continue;
             }
             // Last, the commit keeps only its status and sha: its message (a
@@ -1914,6 +1921,9 @@ async fn handle_write_attempt(
             .changes
             .iter()
             .any(|item| matches!(target_family(&item.target), Ok(TargetFamily::File)));
+        if let Some(delivery) = crate::dispatch::current_delivery() {
+            delivery.note_items(payload.changes.len());
+        }
 
         // Resolve the provider call before either serialization boundary: file
         // batches use the store lock, and any batch carrying a resource item also
@@ -2527,10 +2537,36 @@ async fn handle_write_attempt(
             if !crate::dispatch::begin_delivery_effect() {
                 return replay::stopped_unclaimed_report(&payload, &[], &[], atomic);
             }
-            match replay::claim_resource_call(&orch.db.local, call).await {
+            let remaining = remaining_answer_time(request);
+            let answer_deadline = remaining.map(|left| tokio::time::Instant::now() + left);
+            let claim = if call.is_fallback() {
+                replay::write_outcome_fallback_claim(&orch.db.local, call, remaining).await
+            } else {
+                replay::claim_resource_call(&orch.db.local, call).await
+            };
+            match claim {
                 replay::ResourceClaim::Claimed => {
                     resource_progress = Some(replay::ResourceWriteProgress::claimed(
                         orch, call, &payload, atomic,
+                    ));
+                }
+                // Never a gate on the effect: the write proceeds as an
+                // unidentified one would, with no confirmed record.
+                replay::ResourceClaim::Unrecorded {
+                    reason,
+                    admitted_by_ms,
+                } => {
+                    log::info!(
+                        "write {} proceeds without an outcome record: {reason}",
+                        call.tool_use_id()
+                    );
+                    resource_progress = Some(replay::ResourceWriteProgress::unrecorded(
+                        orch,
+                        call,
+                        &payload,
+                        atomic,
+                        admitted_by_ms,
+                        answer_deadline,
                     ));
                 }
                 replay::ResourceClaim::Replayed(report) => return replay::mark_as_replay(&report),
@@ -2539,27 +2575,32 @@ async fn handle_write_attempt(
                 }
                 replay::ResourceClaim::Stalled => {
                     return change_report_json(
-                    Vec::new(),
-                    vec![ChangeFailure {
-                        index: 0,
-                        target: payload
-                            .changes
-                            .first()
-                            .map(|change| change.target.clone())
-                            .unwrap_or_default(),
-                        mode: payload
-                            .changes
-                            .first()
-                            .map(|change| mode_name(change.mode))
-                            .unwrap_or("append")
-                            .to_string(),
-                        kind: "replay".to_string(),
-                        error: "A previous delivery claimed this resource write but did not settle within 30 seconds. Nothing was applied again because the first delivery may already have produced side effects."
-                            .to_string(),
-                    }],
-                    None,
-                    atomic,
-                );
+                        Vec::new(),
+                        vec![ChangeFailure {
+                            index: 0,
+                            target: payload
+                                .changes
+                                .first()
+                                .map(|change| change.target.clone())
+                                .unwrap_or_default(),
+                            mode: payload
+                                .changes
+                                .first()
+                                .map(|change| mode_name(change.mode))
+                                .unwrap_or("append")
+                                .to_string(),
+                            kind: "replay".to_string(),
+                            // A fallback retransmission waited only what was left
+                            // of its own answer bound.
+                            error: call.stalled_error(if call.is_fallback() {
+                                replay::fallback_collision_wait(remaining)
+                            } else {
+                                replay::RESOURCE_CLAIM_WAIT
+                            }),
+                        }],
+                        None,
+                        atomic,
+                    );
                 }
             }
         }
@@ -3217,6 +3258,24 @@ async fn handle_write_attempt(
             // file-only one records only if it actually sealed a commit: a write that
             // published nothing has no application to suppress and should stay
             // freely retryable.
+            //
+            // A file-only write's items take effect here, at commit acceptance:
+            // the snapshot says so before any bookkeeping, so a later ledger
+            // failure cannot erase the effect from the answer.
+            if resource_progress.is_none() {
+                if let (Some(delivery), Some(sha)) = (
+                    crate::dispatch::current_delivery(),
+                    commit.as_ref().and_then(|report| report.sha.as_deref()),
+                ) {
+                    for change in &applied {
+                        delivery.note_item(change.index, crate::dispatch::ItemState::Applied);
+                    }
+                    for failure in &failures {
+                        delivery.note_item(failure.index, crate::dispatch::ItemState::Failed);
+                    }
+                    delivery.note_commit(sha);
+                }
+            }
             if let Some(progress) = resource_progress.as_mut() {
                 progress.resolved(&applied, &failures, commit.clone()).await;
             } else if let (Some(call), Some(_)) = (
@@ -3557,6 +3616,14 @@ async fn handle_write_attempt(
                 match checkpoint {
                     Ok(()) => {
                         blocking_checkpointed = write_call.is_some();
+                        // The group's appends are dispatched together. Each
+                        // producer marks what it created applied before it
+                        // waits for a result: waiting is not failing.
+                        let delivery = crate::dispatch::current_delivery();
+                        if let Some(delivery) = delivery.as_ref() {
+                            delivery.note_items(payload.changes.len());
+                            delivery.note_dispatched(&blocking_indices);
+                        }
                         let outcome = orch
                             .resources()
                             .run_blocking_group(
@@ -3567,6 +3634,25 @@ async fn handle_write_attempt(
                                 kind,
                             )
                             .await;
+                        if let Some(delivery) = delivery.as_ref() {
+                            use crate::dispatch::ItemState;
+                            for applied in &outcome.applied {
+                                delivery.note_item(applied.index, ItemState::Applied);
+                            }
+                            for (index, _) in &outcome.failures {
+                                delivery.note_item(*index, ItemState::Failed);
+                            }
+                            // The group returned, so nothing of it still runs;
+                            // an append it neither listed nor marked cannot be
+                            // vouched for.
+                            let snapshot = delivery.snapshot();
+                            for &index in &blocking_indices {
+                                if snapshot.items.get(index) == Some(&ItemState::Running) {
+                                    delivery.note_item(index, ItemState::Unconfirmed);
+                                }
+                            }
+                            delivery.note_returned();
+                        }
                         let lists_effects =
                             !outcome.applied.is_empty() || !outcome.failures.is_empty();
                         for applied in outcome.applied {
@@ -3651,6 +3737,21 @@ async fn handle_write_attempt(
 /// report it is about to return. Every return past the claim comes through
 /// here: a claimed row left to the carrier's drop would be sealed as if the
 /// write had been stopped.
+/// What is left of the call's answer bound: the most a best-effort step on
+/// the write's own path may spend. `None` for an unbounded call.
+fn remaining_answer_time(request: &McpCallbackRequest) -> Option<std::time::Duration> {
+    use cairn_common::callback_contract::{effective_answer_bound, HostAnswerBound};
+    match effective_answer_bound(request) {
+        HostAnswerBound::Bounded(bound) => {
+            let elapsed = crate::dispatch::current_delivery()
+                .and_then(|delivery| delivery.elapsed())
+                .unwrap_or_default();
+            Some(bound.saturating_sub(elapsed))
+        }
+        HostAnswerBound::Unbounded => None,
+    }
+}
+
 async fn settle_claim(
     progress: &mut Option<replay::ResourceWriteProgress>,
     report: String,

@@ -752,6 +752,7 @@ pub mod testing {
 
     pub fn read_request() -> crate::mcp::types::McpCallbackRequest {
         crate::mcp::types::McpCallbackRequest {
+            callback_id: None,
             answer_bound_ms: None,
             thread_id: None,
             cwd: String::new(),

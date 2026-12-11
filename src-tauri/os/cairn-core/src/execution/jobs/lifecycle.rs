@@ -9365,6 +9365,7 @@ mod tests {
             payload: serde_json::Value::Null,
             tool_use_id: Some("question-call".to_string()),
             origin: None,
+            callback_id: None,
         };
         let payload = crate::mcp::types::AskUserPayload {
             questions: vec![crate::mcp::types::Question {

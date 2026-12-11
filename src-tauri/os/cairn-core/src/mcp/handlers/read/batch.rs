@@ -789,6 +789,7 @@ async fn produce_web_segment(
         payload: serde_json::json!({ "target": clean, "full": full }),
         tool_use_id: request.tool_use_id.clone(),
         origin: None,
+        callback_id: request.callback_id.clone(),
     };
     let affordance = cairn_common::read::Affordance {
         kind: SegmentKind::Web,
@@ -1075,6 +1076,7 @@ async fn produce_terminal_segment(
         payload: serde_json::json!({ "uri": clean }),
         tool_use_id: request.tool_use_id.clone(),
         origin: None,
+        callback_id: request.callback_id.clone(),
     };
     let raw = crate::mcp::handlers::resources::handle_read_resource(
         orch,
@@ -1277,6 +1279,7 @@ pub mod testing {
             payload: serde_json::json!({ "paths": paths }),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         let cursors = Mutex::new(HashMap::new());
         let result = handle_read_batch(orch, &request, &cursors).await;
@@ -1370,6 +1373,7 @@ pub mod testing {
             payload,
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         let cursors = Mutex::new(HashMap::new());
         let result = handle_read_batch(orch, &request, &cursors).await;
@@ -1534,6 +1538,7 @@ mod tests {
             }),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         let cursors = Mutex::new(HashMap::new());
         let result = handle_read_batch(&orch, &request, &cursors).await;
@@ -1577,6 +1582,7 @@ mod tests {
             })),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         let cursors = Mutex::new(HashMap::new());
         let structured_raw = handle_read_batch(&orch, &structured_request, &cursors).await;
@@ -1852,6 +1858,7 @@ mod tests {
             payload: serde_json::json!({ "paths": paths }),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         let cursors = Mutex::new(HashMap::new());
         serde_json::from_str(&handle_read_batch(orch, &request, &cursors).await).unwrap()
@@ -1926,6 +1933,7 @@ mod tests {
             ]}),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         let cursors = Mutex::new(HashMap::new());
         let result = handle_read_batch(&orch, &request, &cursors).await;
@@ -2312,6 +2320,7 @@ omega-24')",
             payload: serde_json::json!({}),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         let options = ReadOptions {
             budget: view::ReadBudget::Context {

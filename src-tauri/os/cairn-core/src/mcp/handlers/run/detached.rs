@@ -1717,15 +1717,23 @@ async fn never_queued(orch: &Orchestrator, request_id: &str) -> bool {
     }
 }
 
-/// Jobs with a result notice Cairn owes them still queued: a run batch's, or a
-/// suspended call's whose turn had ended (`durable_suspend`).
+/// Jobs with a result notice Cairn owes them still queued: a run batch's, a
+/// suspended call's whose turn had ended (`durable_suspend`), or a write's
+/// that outlived its answer (`write::outcome`).
 async fn jobs_with_waiting_notices(db: &LocalDb) -> Vec<String> {
-    use crate::orchestrator::wakes::{SOURCE_KIND_DURABLE_WAIT, SOURCE_KIND_RUN_BATCH};
+    use crate::orchestrator::wakes::{
+        SOURCE_KIND_DURABLE_WAIT, SOURCE_KIND_RUN_BATCH, SOURCE_KIND_WRITE_OUTCOME,
+    };
     let cutoff =
         chrono::Utc::now().timestamp() - crate::orchestrator::wakes::NOTICE_DELIVERY_HORIZON_SECS;
     db.query_all(
-        "SELECT DISTINCT job_id FROM suppressed_wakes WHERE source_kind IN (?2, ?3) AND delivered_at IS NULL AND created_at > ?1",
-        params![cutoff, SOURCE_KIND_RUN_BATCH, SOURCE_KIND_DURABLE_WAIT],
+        "SELECT DISTINCT job_id FROM suppressed_wakes WHERE source_kind IN (?2, ?3, ?4) AND delivered_at IS NULL AND created_at > ?1",
+        params![
+            cutoff,
+            SOURCE_KIND_RUN_BATCH,
+            SOURCE_KIND_DURABLE_WAIT,
+            SOURCE_KIND_WRITE_OUTCOME
+        ],
         |row| row.text(0),
     )
     .await
@@ -2015,20 +2023,16 @@ async fn queue_notice_as(
     sentence: &str,
     now_secs: i64,
 ) -> DbResult<()> {
-    c.execute(
-        "INSERT OR IGNORE INTO suppressed_wakes (id, subscription_id, job_id, source_kind, source_ref, fact_kind, occurrences, latest_detail_uri, content, created_at, updated_at, delivered_at) VALUES (?1, NULL, ?2, ?3, ?4, ?5, 1, NULL, ?6, ?7, ?7, NULL)",
-        params![
-            notice_id,
-            job_id,
-            crate::orchestrator::wakes::SOURCE_KIND_RUN_BATCH,
-            request_id,
-            crate::orchestrator::wakes::FACT_KIND_MESSAGE,
-            sentence,
-            now_secs
-        ],
+    crate::messages::side_channel::queue_owed_notice(
+        c,
+        notice_id,
+        job_id,
+        crate::orchestrator::wakes::SOURCE_KIND_RUN_BATCH,
+        request_id,
+        sentence,
+        now_secs,
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 /// End a parked or running batch, and, when `notify`, queue its notice in the same

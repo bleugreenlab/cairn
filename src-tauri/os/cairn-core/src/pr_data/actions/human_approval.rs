@@ -1143,6 +1143,8 @@ impl Ceremony<'_> {
                 reason,
                 approved_head,
             } => {
+                // A write that asked for this merge is unconfirmed, not failed.
+                crate::dispatch::note_effect_unconfirmed();
                 let evidence = serde_json::json!({
                     "route": world.route(),
                     "reason": reason,

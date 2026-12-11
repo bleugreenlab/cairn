@@ -89,6 +89,7 @@ async fn act(
         payload: serde_json::json!({}),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     let item = ChangeItem {
         target: target.into(),

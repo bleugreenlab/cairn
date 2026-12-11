@@ -463,6 +463,7 @@ async fn live_read_batch_round_trips_through_archival() {
                 }),
                 tool_use_id: None,
                 origin: None,
+                callback_id: None,
             };
             let raw = handle_read_batch(orch, &request, cursors).await;
             serde_json::from_str::<ReadBatchEnvelope>(&raw)

@@ -187,7 +187,8 @@ pub fn oversized_reminder_reference(bytes: usize, limit: usize, uri: &str) -> St
 
 /// A write's final text before reminders, and whether it is a tool error: its
 /// change report, led by one line naming its failures when any item failed or
-/// its commit did.
+/// its commit did, and one naming the items a stopped write left unsettled
+/// (never called failures, but still an error: the write did not finish).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeResultText {
     pub text: String,
@@ -215,6 +216,8 @@ struct ChangeReportSummary {
     #[serde(default)]
     failures: Vec<ChangeFailureSummary>,
     #[serde(default)]
+    unsettled: Vec<ChangeUnsettledSummary>,
+    #[serde(default)]
     applied: Vec<serde_json::Value>,
     #[serde(default)]
     commit: Option<ChangeCommitSummary>,
@@ -231,6 +234,26 @@ struct ChangeFailureSummary {
 }
 
 #[derive(serde::Deserialize)]
+struct ChangeUnsettledSummary {
+    index: usize,
+    target: String,
+    mode: String,
+    state: String,
+    note: String,
+}
+
+/// How the leading line names an unsettled item's state, in the words the
+/// late-outcome notice uses for the same states.
+fn unsettled_state_label(state: &str) -> &str {
+    match state {
+        "not_started" => "not started",
+        "not_applied" => "prepared but not applied",
+        "running" => "still running",
+        other => other,
+    }
+}
+
+#[derive(serde::Deserialize)]
 struct ChangeCommitSummary {
     status: String,
 }
@@ -240,6 +263,8 @@ struct ChangeCommitSummary {
 struct ChangeTruncation {
     applied: usize,
     failures: usize,
+    #[serde(default)]
+    unsettled: usize,
 }
 
 /// A report is its JSON object, optionally followed by a blank line and more
@@ -253,14 +278,35 @@ fn change_report_failure_line(raw: &str) -> Option<String> {
                 .and_then(serde_json::from_str)
         })
         .ok()?;
-    let (applied, failed) = match &report.truncated {
-        Some(full) => (full.applied, full.failures),
-        None => (report.applied.len(), report.failures.len()),
+    let (applied, failed, unsettled) = match &report.truncated {
+        Some(full) => (full.applied, full.failures, full.unsettled),
+        None => (
+            report.applied.len(),
+            report.failures.len(),
+            report.unsettled.len(),
+        ),
     };
+    let total = applied + failed + unsettled;
+    let lines: Vec<String> = [
+        failure_line(&report, failed, total),
+        unsettled_line(&report, unsettled, total),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !lines.is_empty() {
+        return Some(lines.join("\n"));
+    }
+    let commit_status = report.commit?.status;
+    commit_status
+        .eq_ignore_ascii_case("failed")
+        .then(|| "change commit failed".to_string())
+}
+
+fn failure_line(report: &ChangeReportSummary, failed: usize, total: usize) -> Option<String> {
     if failed > 0 && report.failures.is_empty() {
         return Some(format!(
-            "{failed} of {} changes failed (listed in the full report)",
-            applied + failed
+            "{failed} of {total} changes failed (listed in the full report)"
         ));
     }
     if failed > 0 {
@@ -279,15 +325,59 @@ fn change_report_failure_line(raw: &str) -> Option<String> {
         if unlisted > 0 {
             listed.push_str(&format!("; and {unlisted} more in the full report"));
         }
+        return Some(format!("{failed} of {total} changes failed: {listed}"));
+    }
+    None
+}
+
+/// `2 of 3 changes were stopped before they settled (1 not started, 1
+/// unconfirmed); these are not failures: [1] ...`: what a stopped write left
+/// undone or cannot vouch for, item by item.
+fn unsettled_line(report: &ChangeReportSummary, unsettled: usize, total: usize) -> Option<String> {
+    if unsettled == 0 {
+        return None;
+    }
+    let lead = format!("{unsettled} of {total} changes were stopped before they settled");
+    if report.unsettled.is_empty() {
         return Some(format!(
-            "{failed} of {} changes failed: {listed}",
-            applied + failed
+            "{lead}; these are not failures (listed in the full report)"
         ));
     }
-    let commit_status = report.commit?.status;
-    commit_status
-        .eq_ignore_ascii_case("failed")
-        .then(|| "change commit failed".to_string())
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for item in &report.unsettled {
+        let label = unsettled_state_label(&item.state);
+        match counts.iter_mut().find(|(seen, _)| *seen == label) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((label, 1)),
+        }
+    }
+    let counts = counts
+        .iter()
+        .map(|(label, count)| format!("{count} {label}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut listed = report
+        .unsettled
+        .iter()
+        .map(|item| {
+            format!(
+                "[{}] {} {} ({}): {}",
+                item.index,
+                item.target,
+                item.mode,
+                unsettled_state_label(&item.state),
+                item.note
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let unlisted = unsettled.saturating_sub(report.unsettled.len());
+    if unlisted > 0 {
+        listed.push_str(&format!("; and {unlisted} more in the full report"));
+    }
+    Some(format!(
+        "{lead} ({counts}); these are not failures: {listed}"
+    ))
 }
 
 const fn min(a: usize, b: usize) -> usize {
@@ -339,6 +429,61 @@ mod tests {
             "{}",
             shown.text
         );
+    }
+
+    /// A stopped write's unsettled items lead the text as their own line,
+    /// naming each one's state, and are never counted or worded as failures;
+    /// the result is still an error, because the write did not finish.
+    #[test]
+    fn a_stopped_write_names_its_unsettled_items_without_calling_them_failures() {
+        let report = serde_json::json!({
+            "applied": [{"index": 0, "target": "cairn:~/todos", "mode": "patch"}],
+            "unsettled": [
+                {"index": 1, "target": "cairn:~/plan", "mode": "patch",
+                 "state": "unconfirmed", "note": "not confirmed: read it"},
+                {"index": 2, "target": "file:a.txt", "mode": "create",
+                 "state": "not_applied", "note": "not applied: not committed"},
+            ],
+            "partial_success": true
+        })
+        .to_string();
+        let shown = change_result_text(&report);
+        assert!(shown.is_error);
+        let first = shown.text.lines().next().unwrap();
+        assert_eq!(
+            first,
+            "2 of 3 changes were stopped before they settled (1 unconfirmed, 1 prepared but not applied); these are not failures: [1] cairn:~/plan patch (unconfirmed): not confirmed: read it; [2] file:a.txt create (prepared but not applied): not applied: not committed"
+        );
+        assert!(!first.contains("failed"), "{first}");
+
+        // A real failure beside them keeps its own line and count.
+        let mixed = serde_json::json!({
+            "applied": [],
+            "failures": [{"index": 0, "target": "t", "mode": "append", "error": "refused"}],
+            "unsettled": [{"index": 1, "target": "u", "mode": "append",
+                            "state": "not_started", "note": "not applied"}],
+        })
+        .to_string();
+        let shown = change_result_text(&mixed);
+        let mut lines = shown.text.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "1 of 2 changes failed: [0] t append: refused"
+        );
+        assert_eq!(
+            lines.next().unwrap(),
+            "1 of 2 changes were stopped before they settled (1 not started); these are not failures: [1] u append (not started): not applied"
+        );
+
+        // Cut to fit, the full counts still say how many.
+        let cut = serde_json::json!({
+            "applied": [],
+            "truncated": {"applied": 4, "failures": 0, "unsettled": 2},
+        })
+        .to_string();
+        assert!(change_result_text(&cut).text.starts_with(
+            "2 of 6 changes were stopped before they settled; these are not failures (listed in the full report)"
+        ));
     }
 
     #[test]

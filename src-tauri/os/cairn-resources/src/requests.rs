@@ -742,6 +742,7 @@ mod tests {
             payload: serde_json::json!({}),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         let public = crate::read::produce_cairn_resource(
             &orch,

@@ -34,16 +34,52 @@ pub enum SideChannelOrigin {
     DurableWait {
         wait_id: String,
     },
+    /// Cairn reporting how a `write` that outlived its answer finished.
+    /// Cairn's own account, rendered as it stands: nobody sent it.
+    WriteOutcome {
+        write: String,
+    },
 }
 
 /// The `suppressed_wakes.source_kind`s whose notice is a result Cairn owes the
 /// job. The one list both [`SideChannelOrigin::is_owed_result`] and the SQL
 /// readers that ask the same question in a query are built from.
-pub(crate) const OWED_RESULT_SOURCE_KINDS: [&str; 3] = [
+pub(crate) const OWED_RESULT_SOURCE_KINDS: [&str; 4] = [
     crate::orchestrator::wakes::SOURCE_KIND_RUN_BATCH,
     crate::orchestrator::wakes::SOURCE_KIND_INFERENCE_VERIFICATION,
     crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT,
+    crate::orchestrator::wakes::SOURCE_KIND_WRITE_OUTCOME,
 ];
+
+/// Queue a result Cairn owes `job_id` as one notice row, on the connection
+/// that settles it. `notice_id` is deterministic for the result, so queuing
+/// it again (a repeated settlement, a drain, a restart) inserts nothing, and
+/// the row's `delivered_at`, stamped with its carrying event, is the receipt
+/// that makes delivery once-only at the sink.
+pub(crate) async fn queue_owed_notice(
+    c: &cairn_db::storage::TrackedConnection,
+    notice_id: &str,
+    job_id: &str,
+    source_kind: &str,
+    source_ref: &str,
+    content: &str,
+    now_secs: i64,
+) -> crate::storage::DbResult<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO suppressed_wakes (id, subscription_id, job_id, source_kind, source_ref, fact_kind, occurrences, latest_detail_uri, content, created_at, updated_at, delivered_at) VALUES (?1, NULL, ?2, ?3, ?4, ?5, 1, NULL, ?6, ?7, ?7, NULL)",
+        params![
+            notice_id,
+            job_id,
+            source_kind,
+            source_ref,
+            crate::orchestrator::wakes::FACT_KIND_MESSAGE,
+            content,
+            now_secs
+        ],
+    )
+    .await?;
+    Ok(())
+}
 
 impl SideChannelOrigin {
     /// A result Cairn owes the job, which is reason enough to resume an idle
@@ -62,6 +98,7 @@ impl SideChannelOrigin {
                 crate::orchestrator::wakes::SOURCE_KIND_INFERENCE_VERIFICATION
             }
             Self::DurableWait { .. } => crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT,
+            Self::WriteOutcome { .. } => crate::orchestrator::wakes::SOURCE_KIND_WRITE_OUTCOME,
         }
     }
 }
@@ -115,7 +152,8 @@ impl SideChannelNotice {
             }
             SideChannelOrigin::RunBatch { .. }
             | SideChannelOrigin::InferenceVerification { .. }
-            | SideChannelOrigin::DurableWait { .. } => self.content.clone(),
+            | SideChannelOrigin::DurableWait { .. }
+            | SideChannelOrigin::WriteOutcome { .. } => self.content.clone(),
         }
     }
 
@@ -216,6 +254,9 @@ fn notice_from_wake(wake: crate::orchestrator::wakes::SuppressedWake) -> SideCha
     } else if wake.source_kind == crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT {
         let wait_id = source_ref.unwrap_or_default();
         (SideChannelOrigin::DurableWait { wait_id }, rendered)
+    } else if wake.source_kind == crate::orchestrator::wakes::SOURCE_KIND_WRITE_OUTCOME {
+        let write = source_ref.unwrap_or_default();
+        (SideChannelOrigin::WriteOutcome { write }, rendered)
     } else if wake.source_kind == "issue_comment" {
         let (source, content) = parse_issue_notice_content(
             rendered,

@@ -1236,6 +1236,7 @@ async fn emit_permission_attention(
         payload: serde_json::Value::Null,
         tool_use_id: Some(tool_use_id.to_string()),
         origin: None,
+        callback_id: None,
     };
     let Ok(ctx) = super::run_context::lookup_run(&orch.db.local, &request).await else {
         return;
@@ -4904,6 +4905,7 @@ pub(crate) mod tests {
             tool_use_id: Some(tool_use_id.to_string()),
             payload: serde_json::json!({}),
             origin: None,
+            callback_id: None,
         };
         matches!(
             tokio::time::timeout(

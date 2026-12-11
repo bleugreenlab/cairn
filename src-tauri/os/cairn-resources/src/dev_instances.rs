@@ -275,6 +275,7 @@ pub(crate) async fn query_db(
         payload: serde_json::json!({ "paths": [inner_uri] }),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     let url = format!("http://127.0.0.1:{}/api/mcp", instance.runner_port);
 
@@ -346,6 +347,7 @@ async fn query_pid(instance: &DevInstance) -> Result<u32, String> {
         payload: serde_json::json!({}),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     let url = format!("http://127.0.0.1:{}/api/mcp", instance.runner_port);
 

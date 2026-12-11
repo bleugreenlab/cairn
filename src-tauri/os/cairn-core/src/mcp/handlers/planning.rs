@@ -646,6 +646,8 @@ async fn ask_questions_owned(
                 return format!("Failed to store prompt: {}", e).into();
             }
         };
+        // The question exists now; waiting for its answer is not its effect.
+        crate::dispatch::note_effect_landed(None, None);
         // A child thread's question was owed to its parent with the prompt
         // (tenet 1510); tell the parent now rather than at the next sweep.
         crate::notifications::parent_wakes::deliver_due_in(

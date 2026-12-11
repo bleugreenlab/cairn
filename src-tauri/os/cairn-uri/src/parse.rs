@@ -2,8 +2,8 @@
 
 use super::build::{canonical_project, decode_path_segment};
 use super::types::{
-    fold_task_path, is_reserved_node_segment, AttachmentRef, AttachmentScopeRef, CairnResource,
-    ThreadHome, DEFAULT_BROWSER_SLUG, PROJECT_SCOPE,
+    fold_task_path, is_reserved_node_segment, is_valid_write_id, AttachmentRef, AttachmentScopeRef,
+    CairnResource, ThreadHome, DEFAULT_BROWSER_SLUG, PROJECT_SCOPE,
 };
 use crate::thread_name::validate_thread_name;
 
@@ -1135,6 +1135,17 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 request_id: (*request_id).to_string(),
             })
         }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "writes", write_id]
+            if is_valid_write_id(write_id) =>
+        {
+            Some(CairnResource::NodeWrite {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                write_id: (*write_id).to_string(),
+            })
+        }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "questions"] => {
             Some(CairnResource::NodeQuestions {
                 project: canonical_project(project),
@@ -1377,6 +1388,18 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 node_id: (*node_id).to_string(),
                 task_name: (*task_name).to_string(),
                 request_id: (*request_id).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, "writes", write_id]
+            if is_valid_write_id(write_id) =>
+        {
+            Some(CairnResource::TaskWrite {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                task_name: (*task_name).to_string(),
+                write_id: (*write_id).to_string(),
             })
         }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, "checks"] => {

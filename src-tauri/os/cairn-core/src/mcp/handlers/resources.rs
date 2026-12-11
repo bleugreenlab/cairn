@@ -1277,6 +1277,7 @@ mod tests {
             payload: serde_json::json!({ "uri": uri }),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         let cursors = StdMutex::new(HashMap::new());
         let raw = handle_read_resource(orch, &request, &cursors).await;

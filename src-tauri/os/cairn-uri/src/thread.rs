@@ -389,6 +389,11 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         // node's does, so the handle has to resolve from a thread too.
         ["batches"] => at_thread!(NodeBatches),
         ["batches", request_id] => at_thread!(NodeBatch, request_id: (*request_id).to_string()),
+        // A lost write's answer names `cairn:~/writes/<id>`, resolved against
+        // the reader's home, so a thread agent's handle resolves here too.
+        ["writes", write_id] if crate::is_valid_write_id(write_id) => {
+            at_thread!(NodeWrite, write_id: (*write_id).to_string())
+        }
         ["wakes"] => at_thread!(NodeWakes),
         // A session's questions are stored as the session job's, but they are
         // the thread's to advertise: their own kind, so the affordance names
@@ -464,6 +469,11 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             TaskBatch,
             task_name: (*task).to_string(),
             request_id: (*request_id).to_string(),
+        ),
+        ["task", task, "writes", write_id] if crate::is_valid_write_id(write_id) => at_thread!(
+            TaskWrite,
+            task_name: (*task).to_string(),
+            write_id: (*write_id).to_string(),
         ),
         ["task", task, "artifact"] => at_thread!(
             TaskArtifact,

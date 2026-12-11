@@ -42,6 +42,11 @@ pub const SOURCE_KIND_INFERENCE_VERIFICATION: &str = "inference_verification";
 /// its content is Cairn's own sentence carrying the result, never anyone's
 /// message.
 pub const SOURCE_KIND_DURABLE_WAIT: &str = "durable_wait";
+/// A `write` that outlived its answer (its caller's connection closed before
+/// Cairn replied) finished, reported once to its job. The row's `source_ref`
+/// is the call's outcome address when it has a confirmed record, else its
+/// key; its content is Cairn's own account, never anyone's message.
+pub const SOURCE_KIND_WRITE_OUTCOME: &str = "write_outcome";
 pub const FACT_KIND_MESSAGE: &str = "message";
 pub const FACT_KIND_TERMINAL_EXIT: &str = "terminal_exit";
 pub const FACT_KIND_TERMINAL_OUTPUT: &str = "terminal_output";

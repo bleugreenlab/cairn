@@ -69,6 +69,7 @@ pub(crate) async fn read_node_symbols(
         payload: serde_json::Value::Null,
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     // The same coordinate the node's own `file:` reads resolve: its branch, else
     // the base branch it runs on (a thread), else the project default.

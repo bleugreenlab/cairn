@@ -249,6 +249,8 @@ pub async fn file_and_wait(
 ) -> Result<(FiledOperatorRequest, String, String), String> {
     let parsed = split_filing(payload)?;
     let filed = super::file_for(orch, request, parsed.input, true).await?;
+    // Filed: the write's effect. Holding for its outcome is not.
+    crate::dispatch::note_effect_landed(None, None);
     let summary = filed_summary(&filed, &parsed.adjustments);
     // Attempts already settled when this call joined are some earlier
     // filer's outcome; only a later one answers this wait. A fresh request has

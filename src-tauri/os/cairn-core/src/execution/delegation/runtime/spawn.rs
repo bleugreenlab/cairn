@@ -523,6 +523,11 @@ pub async fn spawn_task_packets_within(
         });
     }
 
+    // Each materialized child is its append's effect, whether or not this call
+    // goes on to wait for it; a refused one is not marked.
+    let landed: Vec<usize> = spawned.iter().map(|task| task.index).collect();
+    crate::dispatch::note_effect_landed(Some(&landed), None);
+
     let response = if input.background {
         background_task_response(orch, &parent_ctx, &materialized).await
     } else if input
@@ -972,6 +977,9 @@ pub async fn spawn_call_packets(
             launch: None,
         });
     }
+    // Every call is persisted and started: the appends' effect, ahead of any
+    // wait for their results.
+    crate::dispatch::note_effect_landed(None, None);
 
     if input.background {
         // Ordinary (non-workflow) callers never journal, so their response is

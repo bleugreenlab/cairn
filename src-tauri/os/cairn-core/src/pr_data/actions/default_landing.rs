@@ -265,15 +265,19 @@ impl Publish {
             },
             // Origin may hold the landing, so the store keeps it: rolling
             // back would report as unpublished a commit origin may have taken.
+            // A write that asked for it is unconfirmed, never failed.
             Self::Unknown(error) => Unaccepted {
-                result: Err(format!(
+                result: Err({
+                    crate::dispatch::note_effect_unconfirmed();
+                    format!(
                     "The landing of `{source}` as {commit} on `{target}` has an unknown outcome \
                      ({error}). Origin may hold it. Refresh this PR to run landing recovery, then \
                      read it again to confirm settlement. Do not merge again until recovery \
                      records the landing or settles this attempt as definitely not landed. An \
                      unreadable origin leaves the hold in place; restore access in the merge \
                      host's context first."
-                )),
+                    )
+                }),
                 outcome: PublicationOutcome::Unknown(error),
                 keeps_pin: true,
             },

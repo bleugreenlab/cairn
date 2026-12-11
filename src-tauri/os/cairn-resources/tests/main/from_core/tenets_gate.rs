@@ -170,6 +170,7 @@ async fn thread_messages(env: &Env) -> Vec<String> {
 
 fn request(run: Option<&str>) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),

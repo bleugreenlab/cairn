@@ -32,6 +32,7 @@ async fn a_committing_batch_binds_at_grant_and_still_admits_file_writes() {
         tool_use_id: Some("capturing-call".into()),
         payload: serde_json::json!({"commands":[{"command":"true"}],"commit_msg":"batch"}),
         origin: None,
+        callback_id: None,
     };
     let deadlines = CallDeadlines::new(
         tokio::time::Instant::now(),

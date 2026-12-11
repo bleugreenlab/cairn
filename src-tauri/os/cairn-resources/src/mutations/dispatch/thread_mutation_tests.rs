@@ -440,6 +440,7 @@ async fn seeded_orch_with_emitter() -> (Orchestrator, Arc<CapturingEmitter>) {
 
 fn request() -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),

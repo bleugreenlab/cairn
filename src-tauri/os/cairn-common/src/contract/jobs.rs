@@ -141,6 +141,17 @@ pub(crate) const NODE_BATCH_CONTRACT: ResourceContract = ResourceContract {
     }],
 };
 
+pub(crate) const NODE_WRITE_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::NodeWrite,
+    uri_template: "cairn://p/{project}/{number}/{exec}/{node}/writes/{id}",
+    name: "Node write outcome",
+    description: "The recorded outcome of one `write` call of this job whose answer may not have reached it: each item's state (applied, running, not started, not applied, unconfirmed, or failed), the commit it made, and its final report once it settles. Read `cairn:~/writes/<id>` with the id a lost write's answer named. Readable by whoever may read this job's transcript. A missing record means no outcome was recorded and the effect is unknown, never that the write did not apply",
+    read_projections: NO_PROJECTIONS,
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: NO_MUTATIONS,
+};
+
 pub(crate) const TASK_CHECKS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::TaskChecks,
     uri_template: "cairn://p/{project}/{number}/{exec}/{node}/task/{task}/checks",
@@ -542,4 +553,15 @@ pub(crate) const TASK_BATCH_CONTRACT: ResourceContract = ResourceContract {
         label: "cancel this run batch",
         example: "write({changes:[{target:\"cairn://p/PROJ/1/1/builder/task/review/batches/3\",mode:\"patch\",payload:{action:\"cancel\"}}]})",
     }],
+};
+
+pub(crate) const TASK_WRITE_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::TaskWrite,
+    uri_template: "cairn://p/{project}/{number}/{exec}/{node}/task/{task}/writes/{id}",
+    name: "Task write outcome",
+    description: "The recorded outcome of one `write` call of this job whose answer may not have reached it: each item's state (applied, running, not started, not applied, unconfirmed, or failed), the commit it made, and its final report once it settles. Read `cairn:~/writes/<id>` with the id a lost write's answer named. Readable by whoever may read this job's transcript. A missing record means no outcome was recorded and the effect is unknown, never that the write did not apply",
+    read_projections: NO_PROJECTIONS,
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: NO_MUTATIONS,
 };

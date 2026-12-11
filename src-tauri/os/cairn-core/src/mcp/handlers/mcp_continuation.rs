@@ -491,6 +491,7 @@ async fn drive_inner(
             tool_use_id: None,
             thread_id: None,
             origin: None,
+            callback_id: None,
         };
         let _ = super::planning::ask_mcp_questions(orch, &request, payload, &record.id).await;
         let prompt_id = latest_prompt(db, &record.id)

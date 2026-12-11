@@ -143,6 +143,7 @@ async fn an_unaddressed_post_reaches_the_thread_it_concerns_as_the_route_queued(
         payload: json!({}),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     let item = ChangeItem {
         target: cairn_uri::build_project_event_feedback_uri(PROJECT),
@@ -453,6 +454,7 @@ async fn issue_parent_facts_route_without_deciding_and_other_parents_classify() 
             payload: json!({}),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         let item = ChangeItem {
             target: cairn_uri::build_project_event_feedback_uri(PROJECT),

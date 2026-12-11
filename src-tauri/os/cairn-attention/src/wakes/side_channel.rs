@@ -86,6 +86,13 @@ pub fn durable_wait_notice_id(wait_id: &str) -> String {
     format!("durable-wait:{wait_id}")
 }
 
+/// The notice row a late write outcome is queued under, keyed by the call
+/// (`run_id` and its callback id or ledger key), so finishing, draining or
+/// restarting again queues nothing new.
+pub fn write_outcome_notice_id(run_id: &str, call: &str) -> String {
+    format!("write-outcome:{run_id}:{call}")
+}
+
 pub async fn peek_pending_live_side_channel_for_job(
     db: &LocalDb,
     job_id: &str,

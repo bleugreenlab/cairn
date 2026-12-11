@@ -1155,6 +1155,7 @@ async fn edit_plan_as(orch: &Orchestrator, editor: PlanEditor) {
         payload: serde_json::json!({}),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     crate::mcp::handlers::comments_artifacts::write_artifact_change(
         orch,
@@ -3184,6 +3185,7 @@ async fn write_declared_review_output(orch: &Orchestrator, name: &str, task: Opt
         payload: serde_json::json!({}),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     crate::mcp::handlers::comments_artifacts::write_artifact_change(
         orch,

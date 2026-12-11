@@ -1387,6 +1387,10 @@ async fn merge_pr_for_job_past_barrier(
             ));
         }
     }
+    // The landing is authoritative from here: origin accepted it, or the
+    // target bookmark holds the source tip. Whatever the bookkeeping below
+    // does, a write that asked for this merge applied it.
+    crate::dispatch::note_effect_landed(None, Some(&merged_commit));
     super::merge_metrics::landed(&merged_commit);
     if let Some(landed) = landing.as_ref() {
         super::default_landing::record_allocations(orch, &db, &merge_context, landed).await;

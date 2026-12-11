@@ -35,6 +35,7 @@ mod doors {
             payload: json!({ "changes": [{ "target": target, "mode": mode, "payload": payload }] }),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         let raw =
             cairn_core::internal::mcp::handlers::write::handle_write(&env.orch, &request).await;
@@ -204,6 +205,7 @@ mod doors {
             payload: json!({}),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         let read = cairn_resources::testing::read_cairn_resource(
             &env.orch,

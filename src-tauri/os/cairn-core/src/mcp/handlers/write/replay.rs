@@ -322,11 +322,19 @@ async fn resolve_write_call(orch: &Orchestrator, request: &McpCallbackRequest) -
     };
     let expected = delivery_identity(request, &home_uri);
     let input_digest = expected.as_ref().map(input_digest);
+    let alias = CallAlias {
+        callback_id: request
+            .callback_id
+            .clone()
+            .filter(|id| cairn_uri::is_valid_write_id(id)),
+        descriptor: expected.as_ref().and_then(descriptor_of),
+    };
     let carried = request.tool_use_id.clone().map(|id| WriteCall {
         run_id: run_id.clone(),
         id,
         source: IdentitySource::Carried,
         input_digest: input_digest.clone(),
+        alias: alias.clone(),
     });
     let turn_id = orch.process_state.get_current_turn_id(&run_id);
     let transcript = match (turn_id, expected.as_ref()) {
@@ -360,19 +368,70 @@ async fn resolve_write_call(orch: &Orchestrator, request: &McpCallbackRequest) -
                 id,
                 source: IdentitySource::Transcript,
                 input_digest,
+                alias,
             })
         }
         Some(Claim::Ambiguous(count)) => {
             log::warn!("write for run {run_id} matches {count} indistinguishable open write calls; retaining carried identity if available");
             carried
         }
-        _ => {
-            if carried.is_none() {
-                log::debug!("write for run {run_id} found no unanswered `write` call of its own in the transcript; it cannot be guarded against replay");
-            }
-            carried
-        }
+        _ => carried.or_else(|| fallback_call(run_id, input_digest, alias)),
     })
+}
+
+/// The `cb:` key and input digest a delivery of `request` would claim its
+/// fallback row under, or `None` when it would not take the fallback path.
+#[cfg(feature = "test-utils")]
+pub async fn fallback_key_for_test(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+) -> Option<(String, Option<String>)> {
+    resolve_write_call(orch, request)
+        .await
+        .ok()
+        .flatten()
+        .filter(|call| call.is_fallback())
+        .map(|call| (call.id, call.input_digest))
+}
+
+/// The residual key for a run-owned call neither a provider id nor the
+/// transcript correlated: `cb:<callback id>`, when the sender minted one and
+/// the input has a digest to bind it to. `None` keeps today's unguarded path.
+fn fallback_call(
+    run_id: String,
+    input_digest: Option<String>,
+    alias: CallAlias,
+) -> Option<WriteCall> {
+    let (Some(callback_id), Some(_)) = (alias.callback_id.as_deref(), input_digest.as_ref()) else {
+        log::debug!("write for run {run_id} found no unanswered `write` call of its own in the transcript and carries no callback id; it cannot be guarded against replay");
+        return None;
+    };
+    Some(WriteCall {
+        id: format!("{FALLBACK_KEY_PREFIX}{callback_id}"),
+        run_id,
+        source: IdentitySource::Fallback,
+        input_digest,
+        alias,
+    })
+}
+
+/// A call's items as the compact `[[target, mode], ...]` its row keeps, from
+/// its [`change_identity`]. Targets and modes only, never payloads.
+fn descriptor_of(identity: &serde_json::Value) -> Option<String> {
+    let items: Vec<[&str; 2]> = identity
+        .get("changes")?
+        .as_array()?
+        .iter()
+        .map(|item| {
+            let field = |key: &str| {
+                item.get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+            };
+            [field("target"), field("mode")]
+        })
+        .collect();
+    serde_json::to_string(&items).ok()
 }
 
 const FILE_REPLAY_LEASE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -437,9 +496,12 @@ pub(super) async fn answer_file_replay(
             return match await_settled_report(db, call, deadline).await {
                 Some(ResourceClaim::Replayed(report)) => mark_as_replay(&report),
                 Some(ResourceClaim::Refused(refusal)) => refuse(refusal),
-                Some(ResourceClaim::Claimed | ResourceClaim::Stalled) | None => {
-                    STILL_COMPLETING.to_string()
-                }
+                Some(
+                    ResourceClaim::Claimed
+                    | ResourceClaim::Stalled
+                    | ResourceClaim::Unrecorded { .. },
+                )
+                | None => STILL_COMPLETING.to_string(),
             };
         }
         Ok(_) => {}
@@ -568,7 +630,24 @@ enum IdentitySource {
     Carried,
     /// The transcript's own invocation of this input named the id.
     Transcript,
+    /// Neither named one: the key is `cb:<callback id>`, the sender's own
+    /// handle for the call, kept across its retransmissions. An assertion like
+    /// [`Self::Carried`], and only ever claimed by a bounded best-effort
+    /// insert ([`write_outcome_fallback_claim`]) that never gates the effect.
+    Fallback,
 }
+
+/// What a ledger row carries beside its key, so the call's outcome can be
+/// found and described: the sender's callback id (the `writes/<id>` handle)
+/// and the call's items as compact `[target, mode]` pairs. Never input bodies.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CallAlias {
+    callback_id: Option<String>,
+    descriptor: Option<String>,
+}
+
+/// The prefix of a replay key the sender's callback id stands in for.
+pub(crate) const FALLBACK_KEY_PREFIX: &str = "cb:";
 
 /// The provider call one delivery of a `write` belongs to.
 #[derive(Debug, Clone)]
@@ -580,6 +659,7 @@ pub(crate) struct WriteCall {
     /// input is not a well-formed change batch. A home that could not be
     /// resolved never gets this far: see [`IdentityUnavailable`].
     input_digest: Option<String>,
+    alias: CallAlias,
 }
 
 impl WriteCall {
@@ -607,6 +687,41 @@ impl WriteCall {
 
     pub(super) fn run_id(&self) -> &str {
         &self.run_id
+    }
+
+    /// Whether this call is keyed only by its callback id.
+    pub(super) fn is_fallback(&self) -> bool {
+        self.source == IdentitySource::Fallback
+    }
+
+    /// The id `cairn:~/writes/<id>` finds this call's row by: its callback id,
+    /// else its key when that is a valid address segment.
+    pub(super) fn outcome_id(&self) -> Option<&str> {
+        self.alias
+            .callback_id
+            .as_deref()
+            .filter(|id| cairn_uri::is_valid_write_id(id))
+            .or_else(|| Some(self.id.as_str()).filter(|id| cairn_uri::is_valid_write_id(id)))
+    }
+
+    /// The failure a delivery answers with when an earlier delivery of its
+    /// call holds the row and had not settled it after `waited`. The row exists,
+    /// so its address is a confirmed record.
+    pub(super) fn stalled_error(&self, waited: std::time::Duration) -> String {
+        let waited = if waited < std::time::Duration::from_secs(1) {
+            format!("{} ms", waited.as_millis())
+        } else {
+            format!("{} seconds", waited.as_secs())
+        };
+        let mut error = format!(
+            "A previous delivery claimed this resource write but did not settle within {waited}. Nothing was applied again because the first delivery may already have produced side effects."
+        );
+        if let Some(id) = self.outcome_id() {
+            error.push_str(&format!(
+                " Read `cairn:~/writes/{id}` for its outcome before repeating any part of this write."
+            ));
+        }
+        error
     }
 
     /// Register the current delivery under its selected canonical call.
@@ -724,7 +839,7 @@ fn input_digest(identity: &serde_json::Value) -> String {
 }
 
 /// The report a previous delivery of this call already produced, if any.
-pub(crate) const RESOURCE_PENDING: &str = "__cairn_write_resource_pending__";
+pub const RESOURCE_PENDING: &str = "__cairn_write_resource_pending__";
 
 /// Save the outer report before a blocking producer can suspend or complete.
 /// Resource replay must still see a pending claim, not a settled partial write.
@@ -829,7 +944,7 @@ pub(crate) async fn complete_blocking_report(
 
 /// The checkpoint contains completed nonblocking effects even while the group
 /// is pending. Stop-time settlement may report those effects without the marker.
-pub(crate) fn blocking_checkpoint_report(report: &str) -> Option<&str> {
+pub fn blocking_checkpoint_report(report: &str) -> Option<&str> {
     let report = report
         .strip_prefix(RESOURCE_PENDING)
         .unwrap_or(report)
@@ -884,10 +999,27 @@ pub(super) enum ResourceClaim {
     /// not be read or written: nothing may be applied.
     Refused(Refusal),
     Stalled,
+    /// A fallback claim that recorded nothing in time: the write proceeds
+    /// without a confirmed outcome record. `admitted_by_ms` bounds when the
+    /// dropped insert could have stamped a row it still leaves behind.
+    Unrecorded {
+        reason: String,
+        admitted_by_ms: i64,
+    },
 }
 
 /// How long a redelivery waits for a claimed row to settle.
-const RESOURCE_CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(super) const RESOURCE_CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a retransmission colliding with its own fallback row waits for the
+/// first delivery to settle it: as long as a correlated redelivery waits, so
+/// the retry can replay the real report, but never past what is left of its
+/// own answer bound.
+pub(super) fn fallback_collision_wait(
+    remaining: Option<std::time::Duration>,
+) -> std::time::Duration {
+    remaining.map_or(RESOURCE_CLAIM_WAIT, |left| left.min(RESOURCE_CLAIM_WAIT))
+}
 
 /// Claim a call carrying a resource item before any resource dispatcher can
 /// observe it. The unique ledger key is the serialization point shared by
@@ -916,6 +1048,174 @@ async fn claim_resource_call_with_timeout(
         // The row the insert collided with is gone again: claim afresh.
         if tokio::time::Instant::now() >= deadline {
             return ResourceClaim::Stalled;
+        }
+    }
+}
+
+/// How long the residual fallback claim may take before the write proceeds
+/// without a confirmed record.
+const FALLBACK_CLAIM_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The residual claim of a run-owned resource call keyed `cb:<callback id>`:
+/// the same pending-marker insert as [`claim_resource_call`], bounded to
+/// [`FALLBACK_CLAIM_BOUND`] clamped by `remaining` (what is left of the call's
+/// answer bound). Unlike a correlated claim it never gates the effect: an
+/// insert that fails or outlasts the bound answers [`ResourceClaim::Unrecorded`]
+/// and the write proceeds exactly as an unidentified one does, claiming no
+/// durable outcome. The pending insert is dropped at the bound, not shielded
+/// (tenet 1514): the turso group leader still finishes a transaction already
+/// handed to it, and Cairn discards the connection so its destructor releases
+/// the read lock the drop would otherwise skip (cairn/8762). So an insert that
+/// commits after the bound can leave a row; it records that the call was
+/// admitted, never that it took effect, and is never claimed a second time.
+///
+/// A row that already exists is a retransmission of this call (same callback
+/// id): it is answered as a correlated claim's collision is, except that the
+/// wait for the first delivery to settle is clamped to this delivery's own
+/// remaining answer time ([`fallback_collision_wait`]).
+///
+/// A row the dropped insert leaves behind is settled by the carrier that
+/// proceeded unrecorded, once it finishes ([`seal_unrecorded_row`]), so it
+/// never reads as running for the life of the run.
+pub(super) async fn write_outcome_fallback_claim(
+    db: &LocalDb,
+    call: &WriteCall,
+    remaining: Option<std::time::Duration>,
+) -> ResourceClaim {
+    let started = tokio::time::Instant::now();
+    let bound = remaining.map_or(FALLBACK_CLAIM_BOUND, |left| left.min(FALLBACK_CLAIM_BOUND));
+    // `try_record_report` stamps the row no later than this.
+    let admitted_by_ms = chrono::Utc::now().timestamp_millis()
+        + i64::try_from(bound.as_millis()).unwrap_or(i64::MAX / 2);
+    let unrecorded = |reason: String| ResourceClaim::Unrecorded {
+        reason,
+        admitted_by_ms,
+    };
+    match tokio::time::timeout(bound, try_record_report(db, call, RESOURCE_PENDING)).await {
+        Ok(Ok(LedgerClaim::Claimed)) => ResourceClaim::Claimed,
+        Ok(Ok(LedgerClaim::NotClaimed)) => {
+            let left = remaining.map(|left| left.saturating_sub(started.elapsed()));
+            let deadline = tokio::time::Instant::now() + fallback_collision_wait(left);
+            await_settled_report(db, call, deadline)
+                .await
+                .unwrap_or_else(|| unrecorded("its row vanished".to_string()))
+        }
+        Ok(Err(error)) => unrecorded(error),
+        Err(_) => unrecorded(format!(
+            "the outcome record was not written within {} ms",
+            bound.as_millis()
+        )),
+    }
+}
+
+/// Settle the row a fallback claim's dropped insert may have left, with the
+/// final `report` of the carrier that proceeded unrecorded. Nothing else ever
+/// settles that row: left alone it would read as running for the life of the
+/// run, and every retransmission colliding with it would wait out its bound.
+///
+/// One update, bounded like the claim and best effort, touching only a row
+/// still pending and stamped no later than `admitted_by_ms`, so it never
+/// settles a row a later retransmission claimed for itself. The dropped
+/// insert, if it ran at all, was handed to the writer before any of this
+/// carrier's own effects, so by the time the carrier finishes it has landed
+/// or never will. `true` when it settled a row: that row is now a true record.
+///
+/// Residual: when the first insert never lands, a retransmission that claims
+/// the key inside the first claim's bound is stamped within `admitted_by_ms`,
+/// and can be sealed with the first carrier's report while it applies the
+/// write a second time. That double apply is the unguarded path's existing
+/// behaviour, which this claim narrows and does not remove.
+pub(super) async fn seal_unrecorded_row(
+    db: &LocalDb,
+    call: &WriteCall,
+    admitted_by_ms: i64,
+    report: &str,
+) -> bool {
+    try_seal_unrecorded_row(db, call, admitted_by_ms, report, FALLBACK_CLAIM_BOUND)
+        .await
+        .unwrap_or(false)
+}
+
+/// [`seal_unrecorded_row`] on a carrier's own answer path, where it may spend
+/// only what is left of the call's answer time (`answer_deadline`), never more
+/// than [`FALLBACK_CLAIM_BOUND`]. When no time is left, or the bounded update
+/// does not return in time, the seal is handed to a detached task, as a
+/// dropped carrier's is, and the answer names no record. `true` only when the
+/// row was settled inline.
+pub(super) async fn seal_unrecorded_within(
+    db: &std::sync::Arc<LocalDb>,
+    call: &WriteCall,
+    admitted_by_ms: i64,
+    report: &str,
+    answer_deadline: Option<tokio::time::Instant>,
+) -> bool {
+    let bound = answer_deadline
+        .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .map_or(FALLBACK_CLAIM_BOUND, |left| left.min(FALLBACK_CLAIM_BOUND));
+    if !bound.is_zero() {
+        if let Some(sealed) = try_seal_unrecorded_row(db, call, admitted_by_ms, report, bound).await
+        {
+            return sealed;
+        }
+    }
+    spawn_unrecorded_seal(db.clone(), call.clone(), admitted_by_ms, report.to_string());
+    false
+}
+
+/// Settle a row an unrecorded claim may have left, off the answer path.
+fn spawn_unrecorded_seal(
+    db: std::sync::Arc<LocalDb>,
+    call: WriteCall,
+    admitted_by_ms: i64,
+    report: String,
+) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => {
+            cairn_common::task::spawn_on(&runtime, async move {
+                seal_unrecorded_row(&db, &call, admitted_by_ms, &report).await;
+            });
+        }
+        Err(_) => log::warn!(
+            "an unrecorded write ended outside a runtime; a row its claim may have left stays pending"
+        ),
+    }
+}
+
+/// The guarded update itself, bounded by `bound`: `None` when it did not
+/// return in time.
+async fn try_seal_unrecorded_row(
+    db: &LocalDb,
+    call: &WriteCall,
+    admitted_by_ms: i64,
+    report: &str,
+    bound: std::time::Duration,
+) -> Option<bool> {
+    let update = db.execute(
+        "UPDATE write_replay_ledger SET report=?3
+         WHERE run_id=?1 AND tool_use_id=?2 AND substr(report, 1, length(?4)) = ?4 AND created_at <= ?5",
+        cairn_db::turso::params![
+            call.run_id.clone(),
+            call.id.clone(),
+            report.to_string(),
+            RESOURCE_PENDING,
+            admitted_by_ms
+        ],
+    );
+    match tokio::time::timeout(bound, update).await {
+        Ok(Ok(1)) => Some(true),
+        Ok(Ok(_)) => Some(false),
+        Ok(Err(error)) => {
+            log::info!(
+                "an unrecorded write could not settle a row its claim may have left: {error}"
+            );
+            Some(false)
+        }
+        Err(_) => {
+            log::info!(
+                "an unrecorded write could not settle a row its claim may have left within {} ms",
+                bound.as_millis()
+            );
+            None
         }
     }
 }
@@ -978,6 +1278,7 @@ pub async fn recorded_write_report(
         id: tool_use_id.to_string(),
         source: IdentitySource::Carried,
         input_digest: Some(input_digest(&change_identity(recorded_input, &home_uri)?)),
+        alias: CallAlias::default(),
     };
     replayable_report_checked(db, &call)
         .await
@@ -1006,6 +1307,7 @@ pub async fn record_write_report_for_test(
         id: tool_use_id.to_string(),
         source: IdentitySource::Carried,
         input_digest: Some(input_digest(&identity)),
+        alias: CallAlias::default(),
     };
     assert_eq!(
         try_record_report(db, &call, report).await,
@@ -1124,14 +1426,19 @@ async fn try_record_report(
     let now = chrono::Utc::now().timestamp_millis();
     let inserted = db
         .execute(
-            "INSERT OR IGNORE INTO write_replay_ledger(run_id, tool_use_id, report, created_at, input_digest)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            cairn_db::turso::params![run_id, tool_use_id, report.clone(), now, call.input_digest.clone()],
+            "INSERT OR IGNORE INTO write_replay_ledger(run_id, tool_use_id, report, created_at, input_digest, callback_id, descriptor)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            cairn_db::turso::params![run_id, tool_use_id, report.clone(), now, call.input_digest.clone(), call.alias.callback_id.clone(), call.alias.descriptor.clone()],
         )
         .await
         .map_err(|error| format!("record the write-replay ledger: {error}"))?;
     if inserted != 1 {
         return Ok(LedgerClaim::NotClaimed);
+    }
+    // From here the row is durable: an answer may name it as a confirmed
+    // outcome record.
+    if let Some(delivery) = crate::dispatch::current_delivery() {
+        delivery.note_recorded(&call.id);
     }
     if report != RESOURCE_PENDING {
         hold_settled_delivery(call).await;
@@ -1218,10 +1525,10 @@ pub(super) fn mark_as_replay(report: &str) -> String {
 //
 // A sealed row is final, so a redelivery replays it and applies nothing.
 
-/// The failure kind of an item a stopped write did not apply, or cannot
-/// vouch for.
-pub(crate) const STOPPED_KIND: &str = "stopped";
-const NOT_APPLIED: &str = "not applied: the write was stopped before this item";
+// A stopped write lists the items it did not settle under the report's
+// `unsettled`, never under `failures`: none of them failed. Each carries its
+// effect state and one of these notes.
+const NOT_REACHED: &str = "not applied: the write was stopped before this item";
 const NOT_CONFIRMED: &str =
     "not confirmed: the write was stopped while this item ran; read its target before retrying";
 const NOT_COMMITTED: &str =
@@ -1256,6 +1563,7 @@ pub(super) fn stopped_unclaimed_report(
     let partial_success = !applied.is_empty() && !failures.is_empty();
     let report =
         super::empty_change_report(applied, failures.to_vec(), None, partial_success, atomic);
+    use crate::dispatch::ItemState;
     let Ok(mut value) = serde_json::to_value(&report) else {
         return String::new();
     };
@@ -1271,9 +1579,9 @@ pub(super) fn stopped_unclaimed_report(
         .collect();
     mark_unsettled(&mut value, &items, |index| {
         if file_items.contains(&index) {
-            NOT_COMMITTED.to_string()
+            (ItemState::NotApplied, NOT_COMMITTED.to_string())
         } else {
-            NOT_APPLIED.to_string()
+            (ItemState::NotStarted, NOT_REACHED.to_string())
         }
     });
     serde_json::to_string(&value).unwrap_or_default()
@@ -1403,6 +1711,17 @@ pub(super) struct ResourceWriteProgress {
     /// Whether dropping this seals the row. Cleared once the carrier
     /// finalizes the row itself or hands it to the blocking group.
     armed: bool,
+    /// Whether a ledger row backs this write. A fallback claim that recorded
+    /// nothing ([`ResourceClaim::Unrecorded`]) still tracks progress and
+    /// stops between items, but writes no checkpoint: it only settles, on
+    /// every exit, a row its dropped insert may have left
+    /// ([`seal_unrecorded_row`]).
+    recorded: bool,
+    /// For an unrecorded write, the latest stamp such a row can carry.
+    admitted_by_ms: i64,
+    /// When the call's answer is due, if it is bounded: the most the seal of
+    /// an unrecorded write may hold its answer.
+    answer_deadline: Option<tokio::time::Instant>,
 }
 
 impl ResourceWriteProgress {
@@ -1442,6 +1761,85 @@ impl ResourceWriteProgress {
             phase: CommitPhase::Interpreting,
             in_flight: None,
             armed: true,
+            recorded: true,
+            admitted_by_ms: i64::MAX,
+            answer_deadline: None,
+        }
+        .fed()
+    }
+
+    /// Track a fallback-keyed write whose claim recorded nothing in time: the
+    /// same progress and stops, no checkpoints. It stays armed, so even a
+    /// dropped carrier settles a row its claim may have left.
+    pub(super) fn unrecorded(
+        orch: &Orchestrator,
+        call: &WriteCall,
+        payload: &ChangePayload,
+        atomic: bool,
+        admitted_by_ms: i64,
+        answer_deadline: Option<tokio::time::Instant>,
+    ) -> Self {
+        let mut progress = Self::claimed(orch, call, payload, atomic);
+        progress.recorded = false;
+        progress.admitted_by_ms = admitted_by_ms;
+        progress.answer_deadline = answer_deadline;
+        progress
+    }
+
+    /// Settle a row an unrecorded claim may have left, within what is left of
+    /// the answer time; if one is settled, the delivery may name it as its
+    /// record.
+    async fn seal_unrecorded(&self, report: &str) {
+        if seal_unrecorded_within(
+            &self.db,
+            &self.call,
+            self.admitted_by_ms,
+            report,
+            self.answer_deadline,
+        )
+        .await
+        {
+            self.delivery.note_recorded(&self.call.id);
+        }
+    }
+
+    fn fed(self) -> Self {
+        self.feed();
+        self
+    }
+
+    /// Copy what this carrier knows into the delivery's snapshot: the one
+    /// in-memory picture an answer or a late notice reads.
+    fn feed(&self) {
+        use crate::dispatch::ItemState;
+        let delivery = &self.delivery;
+        delivery.note_items(self.items.len());
+        let committed = self.phase == CommitPhase::Resolved;
+        for change in &self.applied {
+            if !self.file_items.contains(&change.index) || committed {
+                delivery.note_item(change.index, ItemState::Applied);
+            }
+        }
+        for failure in &self.failures {
+            delivery.note_item(failure.index, ItemState::Failed);
+        }
+        match self.in_flight {
+            Some(index) => delivery.note_dispatched(&[index]),
+            None => delivery.note_returned(),
+        }
+        if self.phase == CommitPhase::Committing {
+            for &index in &self.file_items {
+                if !self.failures.iter().any(|failure| failure.index == index) {
+                    delivery.note_item(index, ItemState::Running);
+                }
+            }
+        }
+        if let Some(sha) = self
+            .commit
+            .as_ref()
+            .and_then(|commit| commit.sha.as_deref())
+        {
+            delivery.note_commit(sha);
         }
     }
 
@@ -1461,6 +1859,7 @@ impl ResourceWriteProgress {
         self.applied = applied.to_vec();
         self.failures = failures.to_vec();
         self.in_flight = Some(index);
+        self.feed();
     }
 
     /// The item in flight has settled into `applied` or `failures`: record
@@ -1473,6 +1872,10 @@ impl ResourceWriteProgress {
         self.applied = applied.to_vec();
         self.failures = failures.to_vec();
         self.in_flight = None;
+        self.feed();
+        if !self.recorded {
+            return;
+        }
         let partial = self.report(false);
         if let Err(error) =
             update_blocking_checkpoint(&self.db, &self.call, LedgerClaim::NotClaimed, &partial)
@@ -1494,6 +1897,7 @@ impl ResourceWriteProgress {
         self.failures = failures.to_vec();
         self.in_flight = None;
         self.phase = CommitPhase::Committing;
+        self.feed();
     }
 
     /// The commit attempt returned, still inside the store-lock epoch that
@@ -1509,6 +1913,10 @@ impl ResourceWriteProgress {
         self.failures = failures.to_vec();
         self.commit = commit;
         self.phase = CommitPhase::Resolved;
+        self.feed();
+        if !self.recorded {
+            return;
+        }
         let partial = self.report(false);
         if let Err(error) =
             update_blocking_checkpoint(&self.db, &self.call, LedgerClaim::NotClaimed, &partial)
@@ -1521,12 +1929,16 @@ impl ResourceWriteProgress {
     /// Settle the row with the carrier's final `report`. The one way a
     /// carrier holding the claim answers for itself.
     pub(super) async fn finish(&mut self, report: &str) {
-        finalize_report(&self.db, &self.call, report).await;
+        if self.recorded {
+            finalize_report(&self.db, &self.call, report).await;
+        } else {
+            self.seal_unrecorded(report).await;
+        }
         self.disarm();
     }
 
-    /// The report as it stands; `stopped` adds a failure for every item not
-    /// yet settled. A file item is listed applied only once its commit has
+    /// The report as it stands; `stopped` lists every item not yet settled
+    /// under `unsettled`. A file item is listed applied only once its commit has
     /// resolved: before that it was interpreted, never committed.
     fn report(&self, stopped: bool) -> String {
         let committed = self.phase == CommitPhase::Resolved;
@@ -1548,18 +1960,21 @@ impl ResourceWriteProgress {
             return String::new();
         };
         if stopped {
+            use crate::dispatch::ItemState;
             mark_unsettled(&mut value, &self.items, |index| {
                 if self.file_items.contains(&index) {
                     match self.phase {
-                        CommitPhase::Interpreting => NOT_COMMITTED.to_string(),
+                        CommitPhase::Interpreting => {
+                            (ItemState::NotApplied, NOT_COMMITTED.to_string())
+                        }
                         CommitPhase::Committing | CommitPhase::Resolved => {
-                            NOT_CONFIRMED.to_string()
+                            (ItemState::Unconfirmed, NOT_CONFIRMED.to_string())
                         }
                     }
                 } else if Some(index) == self.in_flight {
-                    NOT_CONFIRMED.to_string()
+                    (ItemState::Unconfirmed, NOT_CONFIRMED.to_string())
                 } else {
-                    NOT_APPLIED.to_string()
+                    (ItemState::NotStarted, NOT_REACHED.to_string())
                 }
             });
         }
@@ -1575,11 +1990,46 @@ impl ResourceWriteProgress {
     ) -> String {
         self.applied = applied.to_vec();
         self.failures = failures.to_vec();
-        self.in_flight = None;
+        let in_flight = self.in_flight.take();
         self.armed = false;
+        self.feed();
+        self.note_stopped(in_flight);
         let report = self.report(true);
-        finalize_report(&self.db, &self.call, &report).await;
+        if self.recorded {
+            finalize_report(&self.db, &self.call, &report).await;
+        } else {
+            self.seal_unrecorded(&report).await;
+        }
         report
+    }
+
+    /// The snapshot after a stop: an item not reached was never started, the
+    /// one in flight cannot be vouched for, and file items were prepared but
+    /// not applied unless their commit had begun.
+    fn note_stopped(&self, in_flight: Option<usize>) {
+        use crate::dispatch::ItemState;
+        let delivery = &self.delivery;
+        if let Some(index) = in_flight {
+            delivery.note_item(index, ItemState::Unconfirmed);
+        }
+        let committed = self.phase != CommitPhase::Interpreting;
+        for &index in &self.file_items {
+            let snapshot = delivery.snapshot();
+            if matches!(
+                snapshot.items.get(index),
+                Some(ItemState::NotStarted | ItemState::Running)
+            ) {
+                delivery.note_item(
+                    index,
+                    if committed {
+                        ItemState::Unconfirmed
+                    } else {
+                        ItemState::NotApplied
+                    },
+                );
+            }
+        }
+        delivery.note_remaining(ItemState::Running, ItemState::Unconfirmed);
     }
 
     /// The carrier finalizes the row itself from here on.
@@ -1598,10 +2048,15 @@ impl Drop for ResourceWriteProgress {
         // row still pending is sealed; one the carrier finalized is final.
         let report = self.report(true);
         let (db, call) = (self.db.clone(), self.call.clone());
+        let (recorded, admitted_by_ms) = (self.recorded, self.admitted_by_ms);
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 cairn_common::task::spawn_on(&runtime, async move {
-                    seal_if_pending(&db, &call.run_id, &call.id, &report).await
+                    if recorded {
+                        seal_if_pending(&db, &call.run_id, &call.id, &report).await
+                    } else {
+                        seal_unrecorded_row(&db, &call, admitted_by_ms, &report).await;
+                    }
                 });
             }
             Err(_) => log::warn!(
@@ -1631,14 +2086,16 @@ pub(crate) async fn seal_if_pending(db: &LocalDb, run_id: &str, tool_use_id: &st
     }
 }
 
-/// Add a `stopped` failure, worded by `phrase`, for every item of `items` the
-/// report neither applied nor failed.
+/// List under `unsettled`, with the state and note `outcome` gives it, every
+/// item of `items` the report does not already account for. A stop is not a
+/// failure, so nothing is added to `failures`; a report that applied anything
+/// is a partial success.
 fn mark_unsettled(
     report: &mut serde_json::Value,
     items: &[(String, String)],
-    phrase: impl Fn(usize) -> String,
+    outcome: impl Fn(usize) -> (crate::dispatch::ItemState, String),
 ) {
-    let settled: std::collections::HashSet<u64> = ["applied", "failures"]
+    let settled: std::collections::HashSet<u64> = ["applied", "failures", "unsettled"]
         .iter()
         .filter_map(|key| report.get(*key).and_then(serde_json::Value::as_array))
         .flatten()
@@ -1652,22 +2109,23 @@ fn mark_unsettled(
         if settled.contains(&(index as u64)) {
             continue;
         }
+        let (state, note) = outcome(index);
         added.push(serde_json::json!({
             "index": index,
             "target": target,
             "mode": mode,
-            "kind": STOPPED_KIND,
-            "error": phrase(index),
+            "state": state,
+            "note": note,
         }));
     }
     if added.is_empty() {
         return;
     }
-    let failures = object
-        .entry("failures")
+    let unsettled = object
+        .entry("unsettled")
         .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-    if let Some(failures) = failures.as_array_mut() {
-        failures.extend(added);
+    if let Some(unsettled) = unsettled.as_array_mut() {
+        unsettled.extend(added);
     }
     let applied = object
         .get("applied")
@@ -1683,7 +2141,12 @@ fn mark_unsettled(
 /// `{changes:[...]}`) `not confirmed`. Never `not applied`: the carrier may
 /// still be running, and must not be contradicted.
 pub(crate) fn unsettled_write_report(row: &str, input: &serde_json::Value) -> String {
-    unsettled_report(row, input, |_| NOT_CONFIRMED.to_string())
+    unsettled_report(row, input, |_| {
+        (
+            crate::dispatch::ItemState::Unconfirmed,
+            NOT_CONFIRMED.to_string(),
+        )
+    })
 }
 
 /// A restart's report for a resource write whose row is still pending: what its
@@ -1698,10 +2161,13 @@ pub(crate) fn restart_write_report(row: &str, input: &serde_json::Value) -> Stri
         .cloned()
         .unwrap_or_default();
     unsettled_report(row, input, |index| {
-        changes
-            .get(index)
-            .map(restart_item_phrase)
-            .unwrap_or_else(|| NOT_CONFIRMED.to_string())
+        (
+            crate::dispatch::ItemState::Unconfirmed,
+            changes
+                .get(index)
+                .map(restart_item_phrase)
+                .unwrap_or_else(|| NOT_CONFIRMED.to_string()),
+        )
     })
 }
 
@@ -1730,7 +2196,7 @@ fn restart_item_phrase(change: &serde_json::Value) -> String {
 fn unsettled_report(
     row: &str,
     input: &serde_json::Value,
-    phrase: impl Fn(usize) -> String,
+    outcome: impl Fn(usize) -> (crate::dispatch::ItemState, String),
 ) -> String {
     let mut report = blocking_checkpoint_report(row)
         .and_then(|body| {
@@ -1760,7 +2226,7 @@ fn unsettled_report(
                 .collect()
         })
         .unwrap_or_default();
-    mark_unsettled(&mut report, &items, phrase);
+    mark_unsettled(&mut report, &items, outcome);
     serde_json::to_string(&report).unwrap_or_else(|_| row.to_string())
 }
 
@@ -1768,17 +2234,17 @@ fn unsettled_report(
 pub(crate) fn report_was_stopped(report: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(report)
         .ok()
-        .and_then(|value| value.get("failures").cloned())
-        .and_then(|failures| failures.as_array().cloned())
-        .is_some_and(|failures| {
-            failures.iter().any(|failure| {
-                failure.get("kind").and_then(serde_json::Value::as_str) == Some(STOPPED_KIND)
-            })
+        .and_then(|value| {
+            value
+                .get("unsettled")
+                .and_then(serde_json::Value::as_array)
+                .map(|unsettled| !unsettled.is_empty())
         })
+        .unwrap_or(false)
 }
 
 /// Whether a ledger row is still behind the pending marker.
-pub(crate) fn is_pending(row: &str) -> bool {
+pub fn is_pending(row: &str) -> bool {
     row.starts_with(RESOURCE_PENDING)
 }
 
@@ -2243,6 +2709,7 @@ mod tests {
             id: "toolu-1".to_string(),
             source,
             input_digest: digest.map(str::to_owned),
+            alias: CallAlias::default(),
         }
     }
 
@@ -2280,6 +2747,7 @@ mod tests {
             id: id.to_string(),
             source: IdentitySource::Carried,
             input_digest: None,
+            alias: CallAlias::default(),
         }
     }
 
@@ -2475,7 +2943,21 @@ mod tests {
     /// the redelivery that used to fall through as unguarded.
     #[tokio::test]
     async fn a_present_row_that_cannot_be_read_refuses_the_claim() {
-        let (db, call) = ledger_db("write-replay-read-failure.db").await;
+        let (db, _) = ledger_db("write-replay-read-failure.db").await;
+        // Reads fail by a process-global key, so this call has a key of its
+        // own: every sibling test shares `run-1`/`toolu-1`, and a threaded
+        // run would otherwise fail their reads while this one holds the fault.
+        db.execute(
+            "INSERT INTO runs(id, status, created_at, updated_at) VALUES ('run-read-failure', 'running', 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        let call = WriteCall {
+            run_id: "run-read-failure".to_string(),
+            id: "toolu-read-failure".to_string(),
+            ..delivered(IdentitySource::Carried, Some("digest-1"))
+        };
         assert!(matches!(
             claim_resource_call(&db, &call).await,
             ResourceClaim::Claimed
@@ -2710,6 +3192,7 @@ mod tests {
                 id: request.tool_use_id.unwrap(),
                 source: IdentitySource::Carried,
                 input_digest: Some(digest.into()),
+                alias: CallAlias::default(),
             };
             assert!(matches!(
                 claim_resource_call(&db, &call).await,
@@ -2994,6 +3477,302 @@ mod tests {
         );
 
         assert_eq!(status_of(&stored(&db, &call).await.unwrap()), "committed");
+    }
+
+    /// A fallback-keyed delivery of `run-1` carrying callback id `callback`.
+    fn fallback(callback: &str, digest: &str) -> WriteCall {
+        fallback_call(
+            "run-1".to_string(),
+            Some(digest.to_string()),
+            CallAlias {
+                callback_id: Some(callback.to_string()),
+                descriptor: None,
+            },
+        )
+        .expect("a callback id and a digest make a fallback key")
+    }
+
+    /// Rows written before 0627 have no callback alias or descriptor. One
+    /// settled with a digest still replays to its own input and refuses
+    /// another; one still pending still reads as pending.
+    #[tokio::test]
+    async fn rows_from_before_the_outcome_alias_still_replay() {
+        let (db, call) = ledger_db("write-replay-pre-alias.db").await;
+        db.execute(
+            "INSERT INTO write_replay_ledger(run_id, tool_use_id, report, created_at, input_digest)
+             VALUES ('run-1', 'toolu-1', ?1, 1, 'digest-1'), ('run-1', 'toolu-pending', ?2, 1, 'digest-1')",
+            cairn_db::turso::params![report("saved"), RESOURCE_PENDING],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            claim_resource_call_with_timeout(&db, &call, std::time::Duration::ZERO).await,
+            ResourceClaim::Replayed(stored) if status_of(&stored) == "saved"
+        ));
+        assert!(matches!(
+            claim_resource_call_with_timeout(
+                &db,
+                &delivered(IdentitySource::Carried, Some("digest-2")),
+                std::time::Duration::ZERO
+            )
+            .await,
+            ResourceClaim::Refused(Refusal::Differs)
+        ));
+        assert!(is_pending(
+            &stored(&db, &key("run-1", "toolu-pending")).await.unwrap()
+        ));
+    }
+
+    /// Hold the database's exclusive writer slot until `release` is notified,
+    /// returning once it is held, so every other write waits behind it.
+    async fn hold_writer(
+        db: std::sync::Arc<LocalDb>,
+        release: std::sync::Arc<tokio::sync::Notify>,
+    ) -> tokio::task::JoinHandle<()> {
+        let held = std::sync::Arc::new(tokio::sync::Notify::new());
+        let task = {
+            let held = held.clone();
+            cairn_common::task::spawn(async move {
+                db.exclusive(|_| {
+                    let (held, release) = (held.clone(), release.clone());
+                    Box::pin(async move {
+                        held.notify_one();
+                        release.notified().await;
+                        Ok(())
+                    })
+                })
+                .await
+                .unwrap();
+            })
+        };
+        held.notified().await;
+        task
+    }
+
+    /// The fallback claim never gates the effect: an insert still waiting at
+    /// its bound answers `Unrecorded`, and the delivery's snapshot names no
+    /// record, even if the dropped insert commits afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_expired_fallback_claim_is_unrecorded_and_names_no_record() {
+        let (db, _) = ledger_db("write-fallback-expired.db").await;
+        let db = std::sync::Arc::new(db);
+        let call = fallback("cb-expired", "digest-1");
+        assert_eq!(call.id, "cb:cb-expired");
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let holder = hold_writer(db.clone(), release.clone()).await;
+
+        let delivery = crate::dispatch::Delivery::new();
+        let claim = crate::dispatch::serve_delivery(delivery.clone(), async {
+            write_outcome_fallback_claim(&db, &call, Some(std::time::Duration::from_millis(50)))
+                .await
+        })
+        .await;
+        assert!(
+            matches!(&claim, ResourceClaim::Unrecorded { reason, .. } if reason.contains("50 ms")),
+            "an insert held past its bound is unrecorded"
+        );
+        release.notify_one();
+        holder.await.unwrap();
+
+        // Whether or not the dropped insert landed, nothing names it.
+        let late = stored(&db, &call).await;
+        assert!(late.as_deref().is_none_or(is_pending), "{late:?}");
+        assert_eq!(delivery.snapshot().recorded_key, None);
+    }
+
+    /// An unrecorded write's seal never holds its answer past the answer
+    /// time: with the writer held and little time left it returns at once,
+    /// naming nothing, and a detached seal settles the row once the writer is
+    /// free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unrecorded_seal_answers_inside_the_bound_and_settles_detached() {
+        use std::time::Duration;
+        let (db, _) = ledger_db("write-fallback-seal-bound.db").await;
+        let db = std::sync::Arc::new(db);
+        let call = fallback("cb-slow", "digest-1");
+        assert!(matches!(
+            write_outcome_fallback_claim(&db, &call, None).await,
+            ResourceClaim::Claimed
+        ));
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let holder = hold_writer(db.clone(), release.clone()).await;
+
+        for left in [Duration::ZERO, Duration::from_millis(150)] {
+            let started = tokio::time::Instant::now();
+            let sealed = seal_unrecorded_within(
+                &db,
+                &call,
+                i64::MAX,
+                &report("sealed"),
+                Some(started + left),
+            )
+            .await;
+            assert!(!sealed, "nothing settled inline while the writer is held");
+            assert!(
+                started.elapsed() < left + Duration::from_millis(500),
+                "{left:?}: {:?}",
+                started.elapsed()
+            );
+        }
+
+        release.notify_one();
+        holder.await.unwrap();
+        let settled = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if stored(&db, &call)
+                    .await
+                    .is_some_and(|row| !is_pending(&row))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(settled.is_ok(), "the detached seal settles the row");
+        assert_eq!(status_of(&stored(&db, &call).await.unwrap()), "sealed");
+    }
+
+    /// A retransmission colliding with its own fallback row waits for the first
+    /// delivery only as long as its own answer time allows, then answers
+    /// stalled, naming the record.
+    #[tokio::test]
+    async fn a_fallback_retransmission_waits_no_longer_than_its_answer_time() {
+        use std::time::Duration;
+        let (db, _) = ledger_db("write-fallback-retx-bound.db").await;
+        let call = fallback("cb-busy", "digest-1");
+        assert!(matches!(
+            write_outcome_fallback_claim(&db, &call, None).await,
+            ResourceClaim::Claimed
+        ));
+        let started = tokio::time::Instant::now();
+        let retry =
+            write_outcome_fallback_claim(&db, &call, Some(Duration::from_millis(300))).await;
+        assert!(matches!(retry, ResourceClaim::Stalled));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(fallback_collision_wait(None), RESOURCE_CLAIM_WAIT);
+        assert_eq!(
+            fallback_collision_wait(Some(Duration::from_secs(90))),
+            RESOURCE_CLAIM_WAIT
+        );
+        let error = call.stalled_error(Duration::from_millis(300));
+        assert!(
+            error.contains("within 300 ms") && error.contains("`cairn:~/writes/cb-busy`"),
+            "{error}"
+        );
+    }
+
+    /// The carrier that proceeded unrecorded settles the row its claim's
+    /// dropped insert left, but only a row still pending and stamped within
+    /// that claim's bound; a retransmission then replays it at once.
+    #[tokio::test]
+    async fn an_unrecorded_write_settles_only_the_row_its_own_claim_could_have_left() {
+        use std::time::Duration;
+        let (db, _) = ledger_db("write-fallback-orphan.db").await;
+        let call = fallback("cb-orphan", "digest-1");
+        assert!(matches!(
+            write_outcome_fallback_claim(&db, &call, None).await,
+            ResourceClaim::Claimed
+        ));
+        assert!(
+            !seal_unrecorded_row(&db, &call, 0, &report("later")).await,
+            "a row stamped after the claim's bound is a later delivery's"
+        );
+        assert!(stored(&db, &call).await.as_deref().is_some_and(is_pending));
+        assert!(seal_unrecorded_row(&db, &call, i64::MAX, &report("sealed")).await);
+        assert!(
+            !seal_unrecorded_row(&db, &call, i64::MAX, &report("again")).await,
+            "a settled row is final"
+        );
+        assert_eq!(status_of(&stored(&db, &call).await.unwrap()), "sealed");
+
+        let started = tokio::time::Instant::now();
+        let retry = write_outcome_fallback_claim(&db, &call, Some(Duration::from_secs(10))).await;
+        assert!(matches!(&retry, ResourceClaim::Replayed(stored) if status_of(stored) == "sealed"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            !seal_unrecorded_row(&db, &fallback("cb-none", "digest-1"), i64::MAX, "{}").await,
+            "no row, nothing settled"
+        );
+    }
+
+    /// A retransmission under the same callback id collides exactly as a
+    /// correlated claim does: the settled report replays, another input is
+    /// refused.
+    #[tokio::test]
+    async fn a_fallback_collision_is_answered_as_a_correlated_claims() {
+        let (db, _) = ledger_db("write-fallback-collision.db").await;
+        let call = fallback("cb-again", "digest-1");
+        assert!(matches!(
+            write_outcome_fallback_claim(&db, &call, None).await,
+            ResourceClaim::Claimed
+        ));
+        finalize_report(&db, &call, &report("saved")).await;
+        for retransmission in [
+            write_outcome_fallback_claim(&db, &call, None).await,
+            claim_resource_call_with_timeout(&db, &call, std::time::Duration::ZERO).await,
+        ] {
+            assert!(
+                matches!(&retransmission, ResourceClaim::Replayed(stored) if status_of(stored) == "saved")
+            );
+        }
+        let other = fallback("cb-again", "digest-2");
+        for refused in [
+            write_outcome_fallback_claim(&db, &other, None).await,
+            claim_resource_call_with_timeout(&db, &other, std::time::Duration::ZERO).await,
+        ] {
+            assert!(matches!(refused, ResourceClaim::Refused(Refusal::Differs)));
+        }
+    }
+
+    /// Two intentional identical calls carry their own callback ids, so their
+    /// fallback keys differ and each is claimed on its own.
+    #[tokio::test]
+    async fn identical_calls_with_their_own_callback_ids_stay_distinct() {
+        let (db, _) = ledger_db("write-fallback-distinct.db").await;
+        let (first, second) = (fallback("cb-a", "digest-1"), fallback("cb-b", "digest-1"));
+        assert_ne!(first.id, second.id);
+        for call in [&first, &second] {
+            assert!(matches!(
+                write_outcome_fallback_claim(&db, call, None).await,
+                ResourceClaim::Claimed
+            ));
+        }
+    }
+
+    /// No callback id, or an input with no digest, takes no fallback key; a
+    /// run-less call has no identity at all, whatever it carries.
+    #[tokio::test]
+    async fn only_a_run_owned_call_with_a_callback_id_takes_a_fallback_key() {
+        let alias = |callback: Option<&str>| CallAlias {
+            callback_id: callback.map(str::to_owned),
+            descriptor: None,
+        };
+        assert!(fallback_call("r".into(), Some("d".into()), alias(None)).is_none());
+        assert!(fallback_call("r".into(), None, alias(Some("cb-1"))).is_none());
+
+        let (orch, _dir) = identity_orch().await;
+        let mut runless = identity_request(None);
+        runless.callback_id = Some("cb-1".to_string());
+        runless.run_id = None;
+        assert_eq!(
+            scope_delivery(invoking_write_call(&orch, &runless))
+                .await
+                .map(|call| call.map(|call| call.id)),
+            Ok(None)
+        );
+        let mut owned = runless.clone();
+        owned.run_id = Some("r".to_string());
+        assert_eq!(
+            scope_delivery(invoking_write_call(&orch, &owned))
+                .await
+                .map(|call| call.map(|call| call.id)),
+            Ok(Some("cb:cb-1".to_string()))
+        );
     }
 
     #[tokio::test]

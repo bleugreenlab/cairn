@@ -445,6 +445,7 @@ mod tests {
             tool_use_id: None,
             thread_id: None,
             origin: None,
+            callback_id: None,
         };
         let target = crate::resource_support::home::resolve_home_relative_resource_uri(
             &dbs,

@@ -282,6 +282,7 @@ mod tests {
     /// shape production ever produces for an MCP-hosted agent.
     fn mcp_request(payload: Value) -> McpCallbackRequest {
         McpCallbackRequest {
+            callback_id: None,
             answer_bound_ms: None,
             thread_id: None,
             cwd: "/tmp/wt".to_string(),

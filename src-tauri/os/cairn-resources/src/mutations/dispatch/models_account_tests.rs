@@ -49,6 +49,7 @@ async fn fixture_on(orch: Orchestrator) -> Fixture {
 
 fn as_run(run_id: &str) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),

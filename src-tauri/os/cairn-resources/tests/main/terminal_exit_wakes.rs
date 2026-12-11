@@ -96,6 +96,7 @@ async fn change_resource_as_run(orch: &Orchestrator, changes: Value, run_id: &st
         payload: json!({ "changes": changes }),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     handle_write(orch, &request).await
 }

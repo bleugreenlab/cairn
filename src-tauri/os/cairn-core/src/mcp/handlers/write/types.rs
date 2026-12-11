@@ -13,6 +13,11 @@ pub(super) struct ChangeReport {
     pub(super) blocking: Option<BlockingResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) failures: Vec<ChangeFailure>,
+    /// Items a stopped or interrupted write left without an outcome: never
+    /// started, prepared but not applied, or unconfirmed. None of them failed,
+    /// so none is listed under `failures`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) unsettled: Vec<UnsettledChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) commit: Option<CommitReport>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -75,6 +80,17 @@ pub(super) struct ChangeFailure {
     pub(super) mode: String,
     pub(super) kind: String,
     pub(super) error: String,
+}
+
+/// An item of a report's `unsettled` list: its effect state (never `applied`
+/// or `failed`) and a note saying what to do about it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct UnsettledChange {
+    pub(super) index: usize,
+    pub(super) target: String,
+    pub(super) mode: String,
+    pub(super) state: crate::dispatch::ItemState,
+    pub(super) note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +172,7 @@ pub(super) fn empty_change_report(
         applied,
         blocking: None,
         failures,
+        unsettled: Vec::new(),
         commit,
         partial_success,
         transactional,

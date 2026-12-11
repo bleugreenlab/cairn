@@ -406,14 +406,25 @@ pub fn write_recovery_reads(submitted: &serde_json::Value) -> (Vec<String>, usiz
 /// followed effects the host applied, so the answer forbids a repeat until the
 /// recovery reads settle it, and never treats an absent item or a matching
 /// commit subject alone as proof either way.
+///
+/// `callback_id` is the outcome handle this call carried. The host keeps an
+/// outcome record under it only if the call reached a ledger row, which this
+/// side cannot know, so the lookup it names is offered as one that may find
+/// nothing, never as a confirmed address.
 pub fn write_transport_verdict(
     failure: Option<&CallbackFailure>,
     submitted: &serde_json::Value,
+    callback_id: Option<&str>,
 ) -> String {
     if proven_not_sent(failure) {
         return "Not sent. The request never reached the host, so nothing this write asked for was done. Reissue it.".to_string();
     }
     let mut verdict = "Effect unknown. The host may have applied some, all, or none of this write before its answer was lost, and may still be applying it. Do not repeat this write until the recovery reads establish its outcome.".to_string();
+    if let Some(id) = callback_id {
+        verdict.push_str(&format!(
+            "\nlookup: read({{paths:[\"cairn:~/writes/{id}\"]}}) may show Cairn's outcome record for this call, and if this write outlived its answer Cairn sends this job one notice when it finishes. A record may not exist: if the lookup finds none, the effect is still unknown and the recovery reads below decide."
+        ));
+    }
     let (reads, omitted) = write_recovery_reads(submitted);
     if !reads.is_empty() {
         verdict.push_str(&format!(
@@ -449,8 +460,9 @@ fn write_transport_error_result(
     callback_url: &str,
     tool: &str,
     submitted: &serde_json::Value,
+    callback_id: Option<&str>,
 ) -> CallToolResult {
-    let verdict = write_transport_verdict(outcome.failure.as_ref(), submitted);
+    let verdict = write_transport_verdict(outcome.failure.as_ref(), submitted, callback_id);
     CallToolResult::error(vec![ContentBlock::text(failure_with_verdict(
         outcome,
         callback_url,
@@ -543,9 +555,13 @@ pub(crate) fn handler_panic_result(
     let text = if dispatched {
         let verdict = match tool {
             "read" => "A read changes nothing, so it is safe to retry.".to_string(),
-            "write" => {
-                write_transport_verdict(None, submitted.unwrap_or(&serde_json::Value::Null))
-            }
+            // The outcome handle is minted inside the write handler, past this
+            // boundary, so a panicked write names no lookup.
+            "write" => write_transport_verdict(
+                None,
+                submitted.unwrap_or(&serde_json::Value::Null),
+                None,
+            ),
             "run" => "Effect unknown. The batch may have run, may still be running, and may have committed if it carried a `commit_msg`. Before reissuing it, read `cairn:~/batches` for a batch still running and `cairn:@/vcs/log?limit=5` for a commit it made: an unrefused reissue may run it twice.".to_string(),
             _ => "Effect unknown. The runner may have done what this call asked; observe its effect before repeating it.".to_string(),
         };
@@ -612,15 +628,17 @@ pub fn refusal_class(result: &CallToolResult) -> Option<cairn_common::protocol::
 }
 
 /// A `write` callback's outcome as a tool result. `submitted` is the change
-/// payload that was sent, from which a lost answer's recovery reads are drawn.
+/// payload that was sent, from which a lost answer's recovery reads are drawn;
+/// `callback_id` is the outcome handle the call carried, if any.
 pub fn change_callback_result(
     outcome: CallbackOutcome,
     callback_url: &str,
     tool: &str,
     submitted: &serde_json::Value,
+    callback_id: Option<&str>,
 ) -> CallToolResult {
     if !outcome.transport_ok {
-        return write_transport_error_result(&outcome, callback_url, tool, submitted);
+        return write_transport_error_result(&outcome, callback_url, tool, submitted, callback_id);
     }
     if let Some(class) = outcome.refusal {
         return refused_callback_result(outcome, class);
@@ -947,6 +965,7 @@ mod tests {
             "http://user:secret@127.0.0.1:3847/api/mcp?token=secret",
             "write",
             &submitted,
+            None,
         );
 
         assert!(result.is_error.unwrap_or(false));
@@ -981,7 +1000,7 @@ mod tests {
             "changes": [{"target": "cairn:~/tasks", "mode": "append"}]
         });
         for kind in [ClientBuild, Connect] {
-            let verdict = write_transport_verdict(Some(&failure(kind, 0)), &submitted);
+            let verdict = write_transport_verdict(Some(&failure(kind, 0)), &submitted, None);
             assert!(verdict.starts_with("Not sent."), "{kind:?}: {verdict}");
             assert!(!verdict.contains("recovery:"), "{kind:?}: {verdict}");
         }
@@ -997,7 +1016,7 @@ mod tests {
             None,
         ];
         for failure in unknown {
-            let verdict = write_transport_verdict(failure.as_ref(), &submitted);
+            let verdict = write_transport_verdict(failure.as_ref(), &submitted, None);
             assert!(
                 verdict.starts_with("Effect unknown.")
                     && verdict.contains("Do not repeat this write")
@@ -1091,16 +1110,19 @@ mod tests {
         let (reads, omitted) = write_recovery_reads(&submitted);
         assert_eq!((reads.len(), omitted), (MAX_RECOVERY_READS, 4));
         assert!(!verdict_text_invites_resubmission(
-            &write_transport_verdict(None, &submitted)
+            &write_transport_verdict(None, &submitted, None)
         ));
-        let verdict =
-            write_transport_verdict(Some(&failure(CallbackFailureKind::Timeout, 9)), &submitted);
+        let verdict = write_transport_verdict(
+            Some(&failure(CallbackFailureKind::Timeout, 9)),
+            &submitted,
+            None,
+        );
         assert!(
             verdict.contains("Also read the 4 other target(s)"),
             "{verdict}"
         );
         // Nothing recognizable to read still forbids a repeat.
-        let bare = write_transport_verdict(None, &serde_json::Value::Null);
+        let bare = write_transport_verdict(None, &serde_json::Value::Null, None);
         assert!(
             bare.contains("Do not repeat") && !bare.contains("recovery:"),
             "{bare}"
@@ -1150,6 +1172,7 @@ mod tests {
                 "http://127.0.0.1:3847/api/mcp",
                 "write",
                 &submitted,
+                None,
             );
             let text = get_text(&result);
             assert!(text.len() <= MAX_RESULT_BYTES, "{} bytes", text.len());
@@ -1185,7 +1208,7 @@ mod tests {
             "changes": [{"target": "file:src/a.rs", "mode": "patch"}],
             "commit_msg": "tighten parser\n\nbody"
         });
-        let verdict = write_transport_verdict(Some(&timeout), &files);
+        let verdict = write_transport_verdict(Some(&timeout), &files, None);
         assert!(
             verdict.contains("`tighten parser` is not proof by itself")
                 && verdict.contains("An absent item is not proof"),
@@ -1195,12 +1218,12 @@ mod tests {
             "changes": [{"target": "file:src/a.rs", "mode": "patch"}],
             "commit_msg": "^"
         });
-        assert!(!write_transport_verdict(Some(&timeout), &amend).contains("subject"));
+        assert!(!write_transport_verdict(Some(&timeout), &amend, None).contains("subject"));
         let resource = serde_json::json!({
             "changes": [{"target": "cairn:~/tasks", "mode": "append"}],
             "commit_msg": "tighten parser"
         });
-        assert!(!write_transport_verdict(Some(&timeout), &resource).contains("subject"));
+        assert!(!write_transport_verdict(Some(&timeout), &resource, None).contains("subject"));
     }
 
     #[test]
@@ -1239,6 +1262,7 @@ mod tests {
             "http://127.0.0.1:3847/api/mcp",
             "write",
             &serde_json::Value::Null,
+            None,
         );
         assert!(result.is_error.unwrap_or(false));
         assert_eq!(get_text(&result), "This run is no longer served.");
@@ -1256,6 +1280,7 @@ mod tests {
             "http://127.0.0.1:3847/api/mcp",
             "write",
             &serde_json::Value::Null,
+            None,
         );
         assert_eq!(refusal_class(&served), None);
     }
@@ -1287,6 +1312,7 @@ mod tests {
             "http://127.0.0.1:3847/api/mcp",
             "write",
             &serde_json::Value::Null,
+            None,
         );
 
         assert!(result.is_error.unwrap_or(false));
@@ -1294,6 +1320,44 @@ mod tests {
         assert!(text.contains("1 of 1 changes failed: [1] src/lib.rs patch"));
         assert!(text.contains("old_string not found"));
         assert!(text.contains("partial_success"));
+    }
+
+    /// A stopped write whose only unfinished items are `unsettled` is still a
+    /// tool error, as it was when they were listed as failures, but its text
+    /// never calls them failed.
+    #[test]
+    fn test_stopped_change_report_is_a_tool_error_without_failures() {
+        let report = serde_json::json!({
+            "applied": [{"index": 0, "target": "cairn:~/todos", "mode": "patch"}],
+            "unsettled": [{
+                "index": 1,
+                "target": "cairn:~/plan",
+                "mode": "patch",
+                "state": "not_started",
+                "note": "not applied: the write was stopped before this item"
+            }],
+            "partial_success": true
+        })
+        .to_string();
+        let result = change_callback_result(
+            CallbackOutcome {
+                result: report,
+                transport_ok: true,
+                ..Default::default()
+            },
+            "http://127.0.0.1:3847/api/mcp",
+            "write",
+            &serde_json::Value::Null,
+            None,
+        );
+
+        assert!(result.is_error.unwrap_or(false));
+        let text = get_text(&result);
+        assert!(
+            text.starts_with("1 of 2 changes were stopped before they settled (1 not started)"),
+            "{text}"
+        );
+        assert!(!text.contains("failed"), "{text}");
     }
 
     #[test]
@@ -1320,6 +1384,7 @@ mod tests {
             "http://127.0.0.1:3847/api/mcp",
             "write",
             &serde_json::Value::Null,
+            None,
         );
 
         assert!(result.is_error.unwrap_or(false));
@@ -1359,6 +1424,7 @@ mod tests {
             "http://127.0.0.1:3847/api/mcp",
             "write",
             &serde_json::Value::Null,
+            None,
         );
 
         assert!(result.is_error.unwrap_or(false));
@@ -1391,6 +1457,7 @@ mod tests {
             "http://127.0.0.1:3847/api/mcp",
             "write",
             &serde_json::Value::Null,
+            None,
         );
 
         assert!(!result.is_error.unwrap_or(false));

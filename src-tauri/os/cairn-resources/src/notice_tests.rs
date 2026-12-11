@@ -5,6 +5,7 @@ use serde_json::json;
 
 fn request() -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: String::new(),

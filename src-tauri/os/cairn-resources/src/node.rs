@@ -935,6 +935,130 @@ pub(super) async fn read_node_batches(
     })
 }
 
+/// What a write-outcome read answers when the owning job keeps no ledger row
+/// under the id. A missing row never means the write did not apply.
+pub(super) const NO_WRITE_OUTCOME: &str = "No outcome record for this write in this job. Its effect is unknown: read the targets it named to establish what happened.";
+
+/// One `write` call's recorded outcome (`writes/<id>`), looked up only among the
+/// owning job's runs, since an id is a key, not a capability: first as the
+/// call's callback id, then as its tool-use id, newest row first. Renders the
+/// report the call's answer carried, or, for a row still behind the pending
+/// marker, its last checkpoint and the items that checkpoint does not settle.
+/// The ledger stores no input bodies, so none can be shown.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn read_job_write(
+    db: &LocalDb,
+    project_key: &str,
+    number: i32,
+    exec_seq: i32,
+    node_name: &str,
+    task_name: Option<&str>,
+    write_id: &str,
+) -> Result<String, String> {
+    use cairn_core::internal::mcp::handlers::write::replay;
+    let job_id = resolve_node_or_task_job_id_for_read(
+        db,
+        project_key,
+        number,
+        exec_seq,
+        node_name,
+        task_name,
+    )
+    .await?;
+    let uri = match task_name {
+        Some(task) => cairn_uri::build_task_write_uri(
+            project_key,
+            number,
+            exec_seq,
+            node_name,
+            task,
+            write_id,
+        ),
+        None => cairn_uri::build_node_write_uri(project_key, number, exec_seq, node_name, write_id),
+    };
+    let rows = db
+        .query_all(
+            "SELECT l.report, l.descriptor
+               FROM write_replay_ledger l JOIN runs r ON r.id = l.run_id
+              WHERE r.job_id = ?1 AND (l.callback_id = ?2 OR l.tool_use_id = ?2)
+              ORDER BY CASE WHEN l.callback_id = ?2 THEN 0 ELSE 1 END, l.created_at DESC
+              LIMIT 1",
+            (job_id, write_id.to_string()),
+            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .map_err(|error| format!("Could not read this write's outcome: {error}"))?;
+    let Some((report, descriptor)) = rows.into_iter().next() else {
+        return Err(NO_WRITE_OUTCOME.to_string());
+    };
+    let mut out = format!("# {uri}\n\n");
+    if !replay::is_pending(&report) {
+        out.push_str("settled\n\n");
+        out.push_str(&cairn_common::delivery::change_result_text(&report).text);
+        out.push('\n');
+        return Ok(out);
+    }
+    out.push_str(
+        "in progress or interrupted: Cairn has recorded the call but not its final outcome. It may still be running, or it may have ended without recording one, so its effect is unknown and must not be assumed either way: read the targets below before repeating any part of it.\n",
+    );
+    let checkpoint = replay::blocking_checkpoint_report(&report);
+    let unconfirmed = unconfirmed_items(checkpoint, descriptor.as_deref());
+    if !unconfirmed.is_empty() {
+        out.push_str("\nunconfirmed (read each target to establish what happened):\n");
+        for (index, target, mode) in unconfirmed {
+            out.push_str(&format!("- item {index}: {mode} `{target}`\n"));
+        }
+    }
+    if let Some(checkpoint) = checkpoint {
+        out.push_str("\nlast checkpoint:\n\n");
+        out.push_str(&cairn_common::delivery::change_result_text(checkpoint).text);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// The `descriptor` items (`[target, mode]` pairs, by position) that the
+/// checkpoint report neither applied, failed, nor certified as never having
+/// taken effect (`unsettled` in state `not_started` or `not_applied`).
+fn unconfirmed_items(
+    checkpoint: Option<&str>,
+    descriptor: Option<&str>,
+) -> Vec<(usize, String, String)> {
+    let Some(items) = descriptor
+        .and_then(|descriptor| serde_json::from_str::<Vec<(String, String)>>(descriptor).ok())
+    else {
+        return Vec::new();
+    };
+    let report = checkpoint
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let settled: HashSet<u64> = ["applied", "failures"]
+        .iter()
+        .filter_map(|key| report.get(*key).and_then(serde_json::Value::as_array))
+        .flatten()
+        .chain(
+            report
+                .get("unsettled")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|entry| {
+                    matches!(
+                        entry.get("state").and_then(serde_json::Value::as_str),
+                        Some("not_started" | "not_applied")
+                    )
+                }),
+        )
+        .filter_map(|entry| entry.get("index").and_then(serde_json::Value::as_u64))
+        .collect();
+    items
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| !settled.contains(&(*index as u64)))
+        .map(|(index, (target, mode))| (index, target, mode))
+        .collect()
+}
+
 /// One batch's page under its owning job: its lifecycle, and its cancel while
 /// it can still be cancelled. `shown` is the segment the page names it by.
 #[allow(clippy::too_many_arguments)]

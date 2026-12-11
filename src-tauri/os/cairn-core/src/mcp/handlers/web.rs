@@ -124,6 +124,7 @@ mod tests {
             payload: serde_json::json!({ "target": format!("http://{address}/paper.pdf") }),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         };
         let markdown = read_web_markdown(&orch, &request).await.unwrap();
         assert!(markdown.contains("remote-pdf-text"), "{markdown}");
@@ -153,6 +154,7 @@ mod tests {
                 payload: serde_json::json!({ "target": target }),
                 tool_use_id: None,
                 origin: None,
+                callback_id: None,
             };
             read_web_markdown(&orch, &request).await.unwrap_err();
         }

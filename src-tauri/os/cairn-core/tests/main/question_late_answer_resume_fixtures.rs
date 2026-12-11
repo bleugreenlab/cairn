@@ -134,6 +134,7 @@ pub fn model_call(run_id: Option<&str>, paths: &[&str]) -> McpCallbackRequest {
         cairn_common::protocol::MODEL_FACING_ORIGIN,
     );
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/tmp".to_string(),

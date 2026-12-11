@@ -20,6 +20,7 @@ async fn read(orch: &Orchestrator, uri: &str) -> String {
         payload: serde_json::json!({}),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
     cairn_resources::testing::read_cairn_resource(orch, &request, uri).await
 }

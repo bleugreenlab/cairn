@@ -157,15 +157,18 @@ impl EffectsNotice {
         }
         if let Some(failed) = value.get("failures").and_then(Value::as_array) {
             for item in failed {
-                // A stopped item may have taken effect before its receipt was
-                // lost. The replay contract deliberately does not certify it
-                // as a failed action; do not infer safety from free-form text.
-                let outcome = if item.get("kind").and_then(Value::as_str)
-                    == Some(crate::mcp::handlers::write::replay::STOPPED_KIND)
-                {
-                    EffectOutcome::Unknown
-                } else {
-                    EffectOutcome::Failed
+                self.add(category(item), EffectOutcome::Failed, 1);
+            }
+        }
+        if let Some(unsettled) = value.get("unsettled").and_then(Value::as_array) {
+            for item in unsettled {
+                // A stopped write certifies an item it never reached, or only
+                // prepared, as not taken effect. Anything else (an item that
+                // was running, or one a restart cannot vouch for) may have
+                // taken effect before its receipt was lost.
+                let outcome = match item.get("state").and_then(Value::as_str) {
+                    Some("not_started" | "not_applied") => EffectOutcome::Cancelled,
+                    _ => EffectOutcome::Unknown,
                 };
                 self.add(category(item), outcome, 1);
             }
@@ -577,11 +580,14 @@ mod tests {
         assert!(pending.context().unwrap().contains("outcome unknown"));
         let mut stopped = EffectsNotice::default();
         stopped.write_report(
-            r#"{"failures":[{"kind":"stopped","target":"cairn://p/p/1/messages","error":"SECRET_CANARY"},{"kind":"stopped","target":"file:SECRET_CANARY","error":"SECRET_CANARY"}]}"#,
+            r#"{"unsettled":[{"state":"unconfirmed","target":"cairn://p/p/1/messages","note":"SECRET_CANARY"},{"state":"unconfirmed","target":"file:SECRET_CANARY","note":"SECRET_CANARY"},{"state":"not_started","target":"cairn://p/p/2/messages","note":"SECRET_CANARY"}]}"#,
             true,
         );
         let text = stopped.context().unwrap();
-        assert!(text.contains("Messages: 1 outcome unknown."));
+        assert!(
+            text.contains("Messages: 1 cancelled, 1 outcome unknown."),
+            "{text}"
+        );
         assert!(text.contains("File changes: 1 outcome unknown."));
         assert!(!text.contains("failed"));
         assert!(!text.contains("SECRET_CANARY"));

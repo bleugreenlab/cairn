@@ -1955,6 +1955,7 @@ pub(crate) mod tests {
             tool_use_id: None,
             thread_id: None,
             origin: None,
+            callback_id: None,
         };
         patch_execution_gates(
             &env.orch,
@@ -2370,6 +2371,7 @@ pub(crate) mod tests {
             tool_use_id: None,
             thread_id: None,
             origin: None,
+            callback_id: None,
         };
         patch_execution_gates(&env.orch, &request, "prj", number, 1, patch, false).await
     }

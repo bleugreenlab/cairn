@@ -39,6 +39,7 @@ async fn settings_patch_runs_under_the_write_batch_guard() {
                 payload: serde_json::json!({}),
                 tool_use_id: None,
                 origin: None,
+                callback_id: None,
             };
             cairn_resources::testing::mutations::dispatch_resource_change_under_store(
                 &fixture.orch,
@@ -93,6 +94,7 @@ async fn project_create_refuses_a_default_contradicting_the_declared_one() {
         payload: serde_json::json!({}),
         tool_use_id: None,
         origin: None,
+        callback_id: None,
     };
 
     let error = cairn_resources::testing::mutations::dispatch_resource_change_under_store(

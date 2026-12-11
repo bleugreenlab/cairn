@@ -31,6 +31,7 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "wakes",
     "checks",
     "batches",
+    "writes",
     "questions",
     "question",
     // A sub-resource the parser handles with its own arms, ordered ahead of the
@@ -64,6 +65,17 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
 /// [`RESERVED_NODE_SEGMENTS`]) and therefore not a valid artifact type-name.
 pub fn is_reserved_node_segment(segment: &str) -> bool {
     RESERVED_NODE_SEGMENTS.contains(&segment)
+}
+
+/// Whether `id` may name one write outcome (`.../writes/{id}`): a single
+/// opaque segment of 1 to 128 characters from `[A-Za-z0-9_-]`, the alphabet
+/// of a minted UUID and of a provider tool-use id (`toolu_01AbC`, `call_abc`).
+/// The id is never parsed for structure.
+pub fn is_valid_write_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 /// What joins the generations of a task path.
@@ -845,6 +857,25 @@ pub enum CairnResource {
         node_id: String,
         task_name: String,
         request_id: String,
+    },
+    /// The recorded outcome of one `write` call of a node job whose answer
+    /// may not have reached it, by the id that answer named. Item-only: there
+    /// is no collection of write outcomes.
+    NodeWrite {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+        write_id: String,
+    },
+    /// The recorded outcome of one `write` call of a sub-agent task job.
+    TaskWrite {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+        task_name: String,
+        write_id: String,
     },
     /// Turn-end project check results owned by a sub-agent task job (collection).
     TaskChecks {
@@ -1716,6 +1747,8 @@ impl CairnResource {
             Self::NodeBatch { .. } => ResourceKind::NodeBatch,
             Self::TaskBatches { .. } => ResourceKind::TaskBatches,
             Self::TaskBatch { .. } => ResourceKind::TaskBatch,
+            Self::NodeWrite { .. } => ResourceKind::NodeWrite,
+            Self::TaskWrite { .. } => ResourceKind::TaskWrite,
             Self::TaskChecks { .. } => ResourceKind::TaskChecks,
             Self::TaskCheckRequests { .. } => ResourceKind::TaskCheckRequests,
             Self::NodeQuestions { .. } => ResourceKind::NodeQuestions,

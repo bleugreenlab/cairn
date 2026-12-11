@@ -36,6 +36,7 @@ async fn public_batch_filing_lines_match_applied_snapshots() {
             ]}),
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         },
     )
     .await;
@@ -136,6 +137,7 @@ mod issue_filing_reply {
                 ]}),
                 tool_use_id: None,
                 origin: None,
+                callback_id: None,
             },
         )
         .await;

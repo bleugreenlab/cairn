@@ -132,6 +132,7 @@ async fn change_target(
 
 fn write_request(target: &str, payload: serde_json::Value, preview: bool) -> McpCallbackRequest {
     McpCallbackRequest {
+        callback_id: None,
         answer_bound_ms: None,
         thread_id: None,
         cwd: std::env::temp_dir().to_string_lossy().to_string(),

@@ -235,6 +235,7 @@ impl Fixture {
             tool_use_id: None,
             answer_bound_ms: None,
             origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
+            callback_id: None,
         };
         let resource = CairnResource::NodeRebase {
             project: "proj".into(),

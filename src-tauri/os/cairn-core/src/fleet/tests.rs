@@ -5311,6 +5311,7 @@ fn resolved_process_batch(
             payload: serde_json::Value::Null,
             tool_use_id: None,
             origin: None,
+            callback_id: None,
         },
         run_context: None,
         resolved: timeouts
