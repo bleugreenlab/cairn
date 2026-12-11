@@ -650,17 +650,20 @@ pub(crate) enum RevisionCaptureError {
 }
 
 impl RevisionCaptureError {
-    /// The managed branch cannot take its base cleanly: an outcome of its own,
-    /// recorded as "conflicts with base", never as a test result.
-    pub(crate) fn conflicts_with_base(&self) -> bool {
-        matches!(
-            self,
-            Self::Preparation { refusal, .. }
-                if matches!(
-                    **refusal,
-                    crate::orchestrator::base_advance::preparation::PreparationRefusal::Conflict(_)
-                )
-        )
+    /// The conflict a managed branch's preparation met, when that is why
+    /// nothing was captured: an outcome of its own, recorded as "conflicts
+    /// with base", never as a test result.
+    pub(crate) fn base_conflict(
+        &self,
+    ) -> Option<&crate::orchestrator::base_advance::preparation::BaseConflict> {
+        use crate::orchestrator::base_advance::preparation::PreparationRefusal;
+        match self {
+            Self::Preparation { refusal, .. } => match &**refusal {
+                PreparationRefusal::Conflict(conflict) => Some(conflict),
+                _ => None,
+            },
+            Self::Resolution(_) => None,
+        }
     }
 }
 
@@ -688,17 +691,16 @@ impl std::fmt::Display for RevisionCaptureError {
                             "The branch's owner already holds this conflict in its open conflict \
                              session {intent_id} (`cairn:~/rebase` on its node)"
                         ),
-                        ConflictRecord::CheckEvidence { .. } => "The branch's owner meets this \
-                                                                 conflict at its next commit or \
-                                                                 merge"
-                            .to_string(),
+                        ConflictRecord::CheckEvidence { owner_notice, .. } => {
+                            told_owner(owner_notice.as_ref())
+                        }
                     };
                     write!(
                         f,
                         "Conflicts with base: branch `{branch}` at {} cannot take its base \
                      `{base_branch}@{}` cleanly (conflicting paths: {}). Nothing on the branch \
-                     changed, nobody was woken, and nothing ran, so this is not a test result. \
-                     {owner}; to test the branch as it stands, name its commit {} instead.",
+                     changed and nothing ran, so this is not a test result. {owner}; to test \
+                     the branch as it stands, name its commit {} instead.",
                         short_commit(head),
                         short_commit(base_commit),
                         if paths.is_empty() {
@@ -716,6 +718,38 @@ impl std::fmt::Display for RevisionCaptureError {
                 ),
             },
         }
+    }
+}
+
+/// Who a conflicting capture told, from the branch's conflict episode: one
+/// waking notice per unresolved conflict, whoever's preparation met it.
+fn told_owner(notice: Option<&crate::orchestrator::conflict_wake::OwnerNotice>) -> String {
+    use crate::orchestrator::conflict_wake::NoticeDelivery;
+    let opens = "its next commit opens the conflict to resolve";
+    let Some(notice) = notice else {
+        return "Nobody was told; the branch's owner meets this conflict at its next commit or \
+                merge"
+            .to_string();
+    };
+    let because = notice
+        .reason
+        .as_deref()
+        .map(|reason| format!(" ({reason})"))
+        .unwrap_or_default();
+    match notice.delivery {
+        NoticeDelivery::Delivered => {
+            format!("The branch's owner has received a waking conflict notice, and {opens}")
+        }
+        NoticeDelivery::Queued => format!(
+            "A waking conflict notice is queued for the branch's owner{because}, and {opens}"
+        ),
+        NoticeDelivery::Undeliverable => {
+            format!("The branch's owner cannot be resumed to receive the conflict notice{because}")
+        }
+        NoticeDelivery::Pending => format!(
+            "The conflict notice to the branch's owner is not delivered yet{because} and is \
+             retried at the next observation"
+        ),
     }
 }
 
@@ -1521,6 +1555,48 @@ mod tests {
         BranchRefResolutionError, PublicationAuthority, RetirementCause,
     };
 
+    /// A capture that met a conflict says who its conflict episode told, never
+    /// that nobody was woken when the owner was.
+    #[test]
+    fn a_conflicting_capture_says_who_was_told() {
+        use crate::orchestrator::base_advance::preparation::{
+            BaseConflict, ConflictRecord, PreparationRefusal,
+        };
+        use crate::orchestrator::conflict_wake::{NoticeDelivery, OwnerNotice};
+        let refusal = |owner_notice: Option<OwnerNotice>| {
+            super::RevisionCaptureError::Preparation {
+                branch: "agent/b".into(),
+                refusal: Box::new(PreparationRefusal::Conflict(Box::new(BaseConflict {
+                    branch: "agent/b".into(),
+                    head: "e19aaa2f9b5487122fb1".into(),
+                    base_branch: "main".into(),
+                    base_commit: "43a201093337308ff876".into(),
+                    paths: vec!["src-tauri/os/cairn-workspace-hack/Cargo.toml".into()],
+                    record: ConflictRecord::CheckEvidence {
+                        intent_id: "intent".into(),
+                        owner_notice,
+                    },
+                }))),
+            }
+            .to_string()
+        };
+        let delivered = refusal(Some(OwnerNotice {
+            delivery: NoticeDelivery::Delivered,
+            reason: None,
+        }));
+        assert!(
+            delivered.contains("The branch's owner has received a waking conflict notice"),
+            "{delivered}"
+        );
+        assert!(!delivered.contains("nobody was woken"), "{delivered}");
+        assert!(
+            delivered.contains("(conflicting paths: src-tauri/os/cairn-workspace-hack/Cargo.toml)"),
+            "{delivered}"
+        );
+        let untold = refusal(None);
+        assert!(untold.contains("Nobody was told"), "{untold}");
+    }
+
     async fn authority_db(issue_status: &str, job_status: &str) -> crate::storage::LocalDb {
         let db = crate::storage::migrated_test_db("publication-authority.db").await;
         db.execute_script(format!(
@@ -1678,7 +1754,7 @@ mod tests {
                 branch: "agent/x".into(),
                 refusal: Box::new(refusal),
             };
-            assert!(!error.conflicts_with_base());
+            assert!(error.base_conflict().is_none());
         }
     }
 

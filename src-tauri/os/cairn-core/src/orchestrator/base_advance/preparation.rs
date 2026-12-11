@@ -636,8 +636,14 @@ impl PreparedBranch {
 /// What a conflict refusal left on the record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConflictRecord {
-    /// Non-actionable evidence on this branch's item. Nothing woke.
-    CheckEvidence { intent_id: String },
+    /// Non-actionable evidence on this branch's item: no session opened. The
+    /// branch's owner is told through its conflict episode, and `owner_notice`
+    /// is how far that notice had got when this refusal was made (`None` when
+    /// no episode is open, so nobody was told).
+    CheckEvidence {
+        intent_id: String,
+        owner_notice: Option<crate::orchestrator::conflict_wake::OwnerNotice>,
+    },
     /// The owner's conflict session. `reopened` is false when the same
     /// conflict was already open and was left as it was.
     Session { intent_id: String, reopened: bool },
@@ -3571,6 +3577,7 @@ impl Context<'_> {
                                     paths,
                                     record: ConflictRecord::CheckEvidence {
                                         intent_id: String::new(),
+                                        owner_notice: None,
                                     },
                                 },
                             )));
@@ -5963,7 +5970,24 @@ impl Context<'_> {
                     log::warn!("conflict wake for `{branch}`: {error}");
                 }
             }
-            ConflictRecord::CheckEvidence { intent_id }
+            let owner_notice = if diagnostic.heal_refusal.is_none() {
+                crate::orchestrator::conflict_wake::owner_notice(
+                    self.db,
+                    &self.request.project_id,
+                    branch,
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    log::warn!("conflict notice state for `{branch}`: {error}");
+                    None
+                })
+            } else {
+                None
+            };
+            ConflictRecord::CheckEvidence {
+                intent_id,
+                owner_notice,
+            }
         };
         Err(PreparationRefusal::Conflict(Box::new(BaseConflict {
             branch: branch.to_string(),

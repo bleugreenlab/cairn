@@ -600,6 +600,80 @@ pub(crate) async fn settled_wave_head(
     }))
 }
 
+/// The base conflict a review wave met instead of a head to check: the branch
+/// head, the exact base it could not take, and the paths that conflicted.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WaveConflict {
+    pub(crate) head: String,
+    pub(crate) base_branch: String,
+    pub(crate) base: String,
+    pub(crate) paths: Vec<String>,
+}
+
+impl WaveConflict {
+    fn of(conflict: &crate::orchestrator::base_advance::preparation::BaseConflict) -> Self {
+        let mut paths = conflict.paths.clone();
+        paths.sort();
+        Self {
+            head: conflict.head.clone(),
+            base_branch: conflict.base_branch.clone(),
+            base: conflict.base_commit.clone(),
+            paths,
+        }
+    }
+}
+
+/// Keep the conflict a wave met on its attempt row. Best-effort like the plan:
+/// without it the wave still ends `conflicts_with_base`, and only the
+/// handed-off node's reviewers go untold.
+async fn record_wave_conflict(
+    db: &LocalDb,
+    job_id: &str,
+    attempt_id: &str,
+    conflict: &WaveConflict,
+) {
+    let recorded = match serde_json::to_string(conflict) {
+        Ok(json) => db
+            .execute(
+                "UPDATE turn_end_check_attempts SET conflict_json = ?1 WHERE id = ?2 AND job_id = ?3",
+                (json.as_str(), attempt_id, job_id),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    if let Err(error) = recorded {
+        log::warn!(
+            "turn-end checks for job {}: could not record the wave's base conflict ({error}); \
+             its reviewers will not hear of it",
+            short_id(job_id)
+        );
+    }
+}
+
+/// The base conflict `job_id`'s current review wave ended on, once it ended
+/// `conflicts_with_base`. `None` for any other wave, one still moving, and a
+/// conflict that went unrecorded.
+pub(crate) async fn conflicted_wave(
+    db: &LocalDb,
+    job_id: &str,
+) -> Result<Option<WaveConflict>, String> {
+    let json = db
+        .query_opt(
+            "SELECT a.conflict_json
+               FROM jobs j JOIN turn_end_check_attempts a ON a.id = j.turn_end_check_attempt_id
+              WHERE j.id = ?1 AND a.state = 'conflicts_with_base'",
+            (job_id.to_string(),),
+            |row| row.opt_text(0),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .flatten();
+    json.map(|json| serde_json::from_str(&json).map_err(|error| error.to_string()))
+        .transpose()
+}
+
 /// Append evidence to the exact wave captured before an advance. Updating both
 /// columns atomically keeps the row self-contained even if it settles while this
 /// write is queued. Lifecycle writes compose their reason with the durable suffix.
@@ -2362,8 +2436,13 @@ async fn run_turn_end_checks_inner(
                 "turn-end checks for job {}: nothing to run: {refusal}",
                 short_id(job_id)
             );
-            return Ok(if refusal.conflicts_with_base() {
-                TurnEndDisposition::ConflictsWithBase(refusal.to_string())
+            return Ok(if let Some(conflict) = refusal.base_conflict() {
+                record_wave_conflict(&owning_db, job_id, attempt_id, &WaveConflict::of(conflict))
+                    .await;
+                TurnEndDisposition::ConflictsWithBase(format!(
+                    "{refusal} Once this node has handed off, its reviewers are told the same \
+                     through the handoff."
+                ))
             } else {
                 TurnEndDisposition::Unprepared(refusal.to_string())
             });
@@ -5236,6 +5315,48 @@ mod tests {
         assert!(
             timing.lanes.is_empty(),
             "an id with no row contributes no lane"
+        );
+    }
+
+    /// A wave that could not be prepared seals no commit, so the settled-head
+    /// reading names nothing for it. The conflict it recorded is what the
+    /// handoff edge reads instead, and only while that wave is the current one.
+    #[tokio::test]
+    async fn a_conflicting_wave_names_its_conflict_and_no_sealed_head() {
+        let orch = launchability_orchestrator("active", "complete").await;
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "INSERT INTO turn_end_check_attempts(id,job_id,state,reason,created_at,updated_at)
+             VALUES('conflicted','j-1','conflicts_with_base','Conflicts with base: ...',1,1);
+             UPDATE jobs SET turn_end_check_attempt_id='conflicted' WHERE id='j-1';",
+        )
+        .await
+        .unwrap();
+        let conflict = WaveConflict {
+            head: "e19aaa2f9b5487122fb1".into(),
+            base_branch: "main".into(),
+            base: "43a201093337308ff876".into(),
+            paths: vec!["src-tauri/os/cairn-workspace-hack/Cargo.toml".into()],
+        };
+        record_wave_conflict(&db, "j-1", "conflicted", &conflict).await;
+        assert_eq!(
+            settled_wave_head(&db, "j-1").await.unwrap(),
+            None,
+            "a wave that never planned a head names none"
+        );
+        assert_eq!(conflicted_wave(&db, "j-1").await.unwrap(), Some(conflict));
+
+        db.execute_script(
+            "INSERT INTO turn_end_check_attempts(id,job_id,state,created_at,updated_at)
+             VALUES('next','j-1','requested',2,2);
+             UPDATE jobs SET turn_end_check_attempt_id='next' WHERE id='j-1';",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            conflicted_wave(&db, "j-1").await.unwrap(),
+            None,
+            "a newer wave replaces the conflict it recorded"
         );
     }
 

@@ -263,6 +263,9 @@ pub(crate) struct HandoffWave {
     /// patch, as the carry describes itself. The verdicts stand for the carried
     /// head because the change they judge is the same change.
     pub(crate) kept_across: Vec<String>,
+    /// The base conflict the wave met instead of checking `head`, which is then
+    /// the branch head that could not take its base. No lane ran.
+    pub(crate) conflict: Option<crate::execution::checks_turn_end::WaveConflict>,
 }
 
 /// Whether a settlement reading is one a reviewer is owed: settled, with lanes
@@ -290,13 +293,24 @@ pub(crate) fn format_handoff_checks_message(
         .strip_suffix("/checks")
         .unwrap_or(&wave.checks_uri);
     let head = &wave.head[..wave.head.len().min(12)];
-    let mut out = format!(
-        "[Handoff checks settled] `{issue}` ({node}) at head `{head}` \u{2014} {} ({}). Read {} \
-         for the lanes' own output.",
-        snapshot.verdict(),
-        snapshot.tally(),
-        wave.checks_uri
-    );
+    let mut out = match &wave.conflict {
+        Some(conflict) => format!(
+            "[Handoff checks did not run] `{issue}` ({node}) at head `{head}` cannot take its \
+             base `{}@{}` cleanly, so no lane ran and there is no verdict ({}). Read {} for the \
+             lanes.",
+            conflict.base_branch,
+            &conflict.base[..conflict.base.len().min(12)],
+            snapshot.tally(),
+            wave.checks_uri
+        ),
+        None => format!(
+            "[Handoff checks settled] `{issue}` ({node}) at head `{head}` \u{2014} {} ({}). Read \
+             {} for the lanes' own output.",
+            snapshot.verdict(),
+            snapshot.tally(),
+            wave.checks_uri
+        ),
+    };
     push_settlement_body(&mut out, snapshot);
     if !wave.kept_across.is_empty() {
         out.push_str(&format!(
@@ -309,8 +323,19 @@ pub(crate) fn format_handoff_checks_message(
 }
 
 /// The receipt key of one handed-off head's settlement: once per recipient for
-/// each head, and again only for a new verdict on it.
+/// each head, and again only for a new verdict on it. A conflict is keyed by
+/// what it is (head, base and paths), not by its wording, so the same conflict
+/// met by another wave is not told again while a new base is.
 pub(crate) fn handoff_checks_fact_key(wave: &HandoffWave, snapshot: &ChecksSnapshot) -> String {
+    if let Some(conflict) = &wave.conflict {
+        return format!(
+            "handoff-checks:{}@{}:conflict:{}:{}",
+            wave.checks_uri,
+            wave.head,
+            conflict.base,
+            conflict.paths.join(",")
+        );
+    }
     format!(
         "handoff-checks:{}@{}:{}",
         wave.checks_uri,
@@ -354,13 +379,19 @@ pub(crate) async fn route_handoff_checks(
 
 /// The handed-off half of a review evaluation: once `job_id` owns its issue's
 /// reviewable output and the issue is quiescent (the caller's gate), tell the
-/// reviewers what the review wave on its head settled to.
+/// reviewers what the review wave on its head settled to, or that it could not
+/// run because the branch conflicts with its base.
 ///
 /// The review evaluation runs both when a wave releases its slot and when a
 /// handoff is made, so this answers both orders: the wave settling after the
 /// artifact wake, and a head whose wave settled before the handoff named it.
 /// A wave released by a newer head arms that head's wave first, so the reading
 /// here is moving and nothing is sent for the replaced head.
+///
+/// A conflict also wakes the node itself through the branch's conflict
+/// episode. A node that takes that turn is not quiescent, so its reviewers hear
+/// nothing until it ends: with a resolved head (whose own wave they hear), or
+/// with the same conflict still standing, which a later evaluation tells them.
 pub(crate) async fn route_handoff_checks_edge(
     orch: &Orchestrator,
     db: &crate::storage::LocalDb,
@@ -369,14 +400,26 @@ pub(crate) async fn route_handoff_checks_edge(
 ) {
     // The attempt row first: it is one indexed read, and a node that never ran
     // a review wave (a plan, a report) has nothing to tell.
-    let settled = match crate::execution::checks_turn_end::settled_wave_head(db, job_id).await {
-        Ok(Some(settled)) => settled,
-        Ok(None) => return,
-        Err(error) => {
-            log::warn!("handoff checks for job {job_id}: wave head unread ({error})");
-            return;
-        }
-    };
+    let (head, kept_across, conflict) =
+        match crate::execution::checks_turn_end::settled_wave_head(db, job_id).await {
+            Ok(Some(settled)) => (settled.head, settled.kept_across, None),
+            Ok(None) => {
+                match crate::execution::checks_turn_end::conflicted_wave(db, job_id).await {
+                    Ok(Some(conflict)) => (conflict.head.clone(), Vec::new(), Some(conflict)),
+                    Ok(None) => return,
+                    Err(error) => {
+                        log::warn!(
+                            "handoff checks for job {job_id}: wave conflict unread ({error})"
+                        );
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                log::warn!("handoff checks for job {job_id}: wave head unread ({error})");
+                return;
+            }
+        };
     let Ok(Some(coords)) = crate::execution::checks_turn_end::resolve_job_coords(db, job_id).await
     else {
         return;
@@ -395,8 +438,9 @@ pub(crate) async fn route_handoff_checks_edge(
     let wave = HandoffWave {
         issue_uri: issue_uri.to_string(),
         checks_uri,
-        head: settled.head,
-        kept_across: settled.kept_across,
+        head,
+        kept_across,
+        conflict,
     };
     if let Err(error) = route_handoff_checks(orch, &wave, &snapshot).await {
         log::warn!(

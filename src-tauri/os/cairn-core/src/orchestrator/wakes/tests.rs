@@ -1046,6 +1046,7 @@ fn handoff_wave(head: &str) -> HandoffWave {
         checks_uri: HANDOFF_CHECKS.to_string(),
         head: head.to_string(),
         kept_across: Vec::new(),
+        conflict: None,
     }
 }
 
@@ -1202,6 +1203,118 @@ async fn a_muted_reviewer_is_not_woken_and_a_kept_wave_names_its_carry() {
         "{}",
         told[0]
     );
+}
+
+/// The cairn/8862 shape. A handed-off node's wave could not be prepared because
+/// its branch conflicts with base, so it seals no head and no lane runs. Its
+/// reviewer, who never subscribed, is still told through the handoff edge:
+/// once per conflict (head, base and paths) however the wave's wording of who
+/// was told changes, and again when a new base still conflicts.
+#[tokio::test(flavor = "current_thread")]
+async fn a_handoff_wave_that_conflicts_with_base_tells_its_reviewer_once_per_conflict() {
+    use crate::execution::checks_status::NodeCheckState::Pending;
+    const PATH: &str = "src-tauri/os/cairn-workspace-hack/Cargo.toml";
+
+    let db = migrated_db().await;
+    seed_job(&db).await;
+    seed_child_issue(&db).await;
+    let orch = test_orchestrator(db);
+
+    let wave = |base: &str| HandoffWave {
+        conflict: Some(crate::execution::checks_turn_end::WaveConflict {
+            head: "e19aaa2f9b5487122fb1".to_string(),
+            base_branch: "main".to_string(),
+            base: base.to_string(),
+            paths: vec![PATH.to_string()],
+        }),
+        ..handoff_wave("e19aaa2f9b5487122fb1")
+    };
+    let snapshot = |base: &str, told: &str| {
+        let statuses = ["rust-tests", "rust-lint", "typecheck"]
+            .into_iter()
+            .map(|name| handoff_lane(name, Pending, None))
+            .collect();
+        let mut snapshot = handoff_snapshot(statuses, false);
+        snapshot.wave_state = Some("conflicts_with_base".to_string());
+        snapshot.terminal_reason = Some(format!(
+            "Conflicts with base: branch `agent/b` at e19aaa2f9b54 cannot take its base \
+             `main@{}` cleanly (conflicting paths: {PATH}). Nothing on the branch changed and \
+             nothing ran, so this is not a test result. {told}",
+            &base[..12]
+        ));
+        snapshot
+    };
+    let conflict_messages = || async {
+        orch.db
+            .local
+            .query_all(
+                "SELECT m.content FROM messages m JOIN message_recipients mr ON mr.message_id = m.id
+                  WHERE mr.recipient_run_id = 'j-run'
+                    AND m.content LIKE '[Handoff checks did not run]%'
+                  ORDER BY m.created_at, m.rowid",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap()
+    };
+
+    let base = "43a201093337308ff876";
+    let queued = snapshot(
+        base,
+        "A waking conflict notice is queued for the branch's owner.",
+    );
+    assert!(handoff_wave_due(&queued));
+    route_handoff_checks(&orch, &wave(base), &queued)
+        .await
+        .unwrap();
+    let received = snapshot(
+        base,
+        "The branch's owner has received a waking conflict notice.",
+    );
+    route_handoff_checks(&orch, &wave(base), &received)
+        .await
+        .unwrap();
+
+    let told = conflict_messages().await;
+    assert_eq!(told.len(), 1, "the same conflict is told once: {told:#?}");
+    let message = &told[0];
+    assert!(
+        message.starts_with(
+            "[Handoff checks did not run] `p/2` (cairn://p/p/2/1/builder) at head `e19aaa2f9b54` \
+             cannot take its base `main@43a201093337` cleanly, so no lane ran and there is no \
+             verdict"
+        ),
+        "{message}"
+    );
+    assert!(
+        message.contains("The review wave ended conflicts with base:"),
+        "{message}"
+    );
+    assert!(message.contains(PATH), "{message}");
+    assert!(
+        handoff_messages(&orch.db.local).await.is_empty(),
+        "a conflict is not reported as a settled verdict"
+    );
+
+    let moved = "f43e6130c95bba30d514";
+    route_handoff_checks(
+        &orch,
+        &wave(moved),
+        &snapshot(
+            moved,
+            "A waking conflict notice is queued for the branch's owner.",
+        ),
+    )
+    .await
+    .unwrap();
+    let told = conflict_messages().await;
+    assert_eq!(
+        told.len(),
+        2,
+        "a new base that still conflicts is told: {told:#?}"
+    );
+    assert!(told[1].contains("`main@f43e6130c95b`"), "{}", told[1]);
 }
 
 /// A settled-checks subscription is keyed on the node's canonical `/checks`
