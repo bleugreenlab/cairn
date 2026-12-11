@@ -16,6 +16,7 @@
   "by",
   "cacheRead",
   "cacheWrite",
+  "call",
   "capacity",
   "char_offset",
   "children",

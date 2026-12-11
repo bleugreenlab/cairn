@@ -771,6 +771,23 @@ mod tests {
     use cairn_uri::query::RAW_VALUE_KEYS;
 
     #[test]
+    fn transcript_call_selector_survives_target_split() {
+        let event = "cairn://p/cairn/1/1/build/chat/1/16";
+        let split = split_target_query(&format!("{event}?call=2")).unwrap();
+        assert!(cairn_uri::parse_transcript_event_uri(&split.identity).is_some());
+        assert_eq!(
+            split.params,
+            [QueryParam {
+                key: "call".into(),
+                value: "2".into()
+            }]
+        );
+        let split = split_target_query(&format!("{event}?offset=0&call=2")).unwrap();
+        assert_eq!(split.params.len(), 2);
+        assert_eq!(split.params[1].key, "call");
+    }
+
+    #[test]
     fn generated_query_keys_match_registry() {
         let committed: Vec<String> = serde_json::from_str(include_str!(
             "../../../../packages/ui/src/generated/query-keys.json"

@@ -1480,6 +1480,17 @@ pub async fn produce_cairn_resource(
         Err(refusal) => return RenderedResource::failed(refusal, None),
     };
 
+    if matches!(
+        resource,
+        CairnResource::NodeChatEvent { .. } | CairnResource::TaskChatEvent { .. }
+    ) && find_query_value(&split.params, "call").is_some()
+    {
+        return RenderedResource::failed(
+            format!("The `call` selector is for write with mode=apply. To read the transcript event, use {identity}."),
+            None,
+        );
+    }
+
     // `?wait` on a call/task-artifact URI: block until the delegated run behind
     // it is terminal, then return the raw artifact JSON (or a pending/failed
     // sentinel). No affordance — the harness (`@cairn/harness`) parses the body

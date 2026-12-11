@@ -181,6 +181,10 @@ pub(crate) const NODE_CHAT_EVENT_CONTRACT: ResourceContract = ResourceContract {
     description: "Single event from a node transcript",
     read_projections: &[
         ProjectionSpec {
+            key: "call",
+            values: "N (one-based tool call for write mode=apply; omit on read)",
+        },
+        ProjectionSpec {
             key: "offset",
             values: "N",
         },

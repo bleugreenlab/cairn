@@ -9,6 +9,7 @@ use super::types::{
     IndexedChange,
 };
 use crate::mcp::handlers::target::{target_family, TargetFamily};
+use crate::mcp::handlers::tool_use_correlation::Claim;
 use crate::mcp::types::{ChangeMode, ChangePayload, McpCallbackRequest};
 use crate::orchestrator::Orchestrator;
 use crate::storage::RowExt;
@@ -22,6 +23,7 @@ pub(super) struct ChangePreviewEvent {
     pub(super) tool_use_id: String,
     data: serde_json::Value,
     status: Option<String>,
+    call: usize,
 }
 
 /// Whether a stored change tool-use input is preview-shaped — its tool result is
@@ -52,60 +54,59 @@ fn tool_id(tool: &serde_json::Value) -> Option<&str> {
         .and_then(|value| value.as_str())
 }
 
+fn preview_calls(data: &serde_json::Value) -> impl Iterator<Item = (usize, &str)> {
+    data.get("toolUses")
+        .and_then(|uses| uses.as_array())
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, tool)| {
+            let id = tool_id(tool)?;
+            (is_change_tool_name(tool.get("name")?.as_str()?)
+                && input_is_preview_shaped(tool.get("input")?))
+            .then_some((index + 1, id))
+        })
+}
+
+fn select_preview(
+    run_id: &str,
+    sequence: i32,
+    data: serde_json::Value,
+    status: Option<String>,
+    select: impl Fn(usize, &str) -> bool,
+) -> Option<ChangePreviewEvent> {
+    let (call, tool_use_id) = {
+        let mut matches = preview_calls(&data).filter(|(call, id)| select(*call, id));
+        let (call, id) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        (call, id.to_string())
+    };
+    Some(ChangePreviewEvent {
+        run_id: run_id.to_string(),
+        sequence,
+        tool_use_id,
+        data,
+        status,
+        call,
+    })
+}
+
 pub(super) fn find_change_preview_in_assistant_rows(
     run_id: &str,
-    rows: Vec<(i32, String, Option<String>)>,
+    rows: Vec<(i32, String)>,
     tool_use_id: &str,
-) -> Result<Option<ChangePreviewEvent>, String> {
-    for (sequence, data, status) in rows {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
-            continue;
-        };
-        let Some(tool_uses) = value.get("toolUses").and_then(|value| value.as_array()) else {
-            continue;
-        };
-        let mut preview_count = 0usize;
-        let mut matching_preview: Option<ChangePreviewEvent> = None;
-        for tool in tool_uses {
-            let id_matches = tool_id(tool) == Some(tool_use_id);
-            let is_change = tool
-                .get("name")
-                .and_then(|value| value.as_str())
-                .map(is_change_tool_name)
-                .unwrap_or(false);
-            let is_preview = tool
-                .get("input")
-                .map(input_is_preview_shaped)
-                .unwrap_or(false);
-            if is_change && is_preview {
-                preview_count += 1;
-            }
-            if id_matches && is_change && is_preview {
-                let Some(actual_tool_use_id) = tool_id(tool) else {
-                    continue;
-                };
-                matching_preview = Some(ChangePreviewEvent {
-                    run_id: run_id.to_string(),
-                    sequence,
-                    tool_use_id: actual_tool_use_id.to_string(),
-                    data: value.clone(),
-                    status: status.clone(),
-                });
-            }
-        }
-        if matching_preview.is_some() {
-            // The address and pending status identify the event, not a tool
-            // within it. Never mint one address for different preview inputs.
-            if preview_count > 1 {
-                return Err(
-                    "the assistant event contains multiple preview calls sharing one event address"
-                        .into(),
-                );
-            }
-            return Ok(matching_preview);
-        }
-    }
-    Ok(None)
+) -> Option<ChangePreviewEvent> {
+    rows.into_iter().find_map(|(sequence, data)| {
+        select_preview(
+            run_id,
+            sequence,
+            serde_json::from_str(&data).ok()?,
+            None,
+            |_, id| id == tool_use_id,
+        )
+    })
 }
 
 async fn find_current_change_event(
@@ -126,7 +127,7 @@ async fn find_current_change_event(
                 // rewrites events to coordinates. It never sees an archived row.
                 let mut rows = conn
                     .query(
-                        "SELECT sequence, data, change_preview_status
+                        "SELECT sequence, data
                          FROM events
                          WHERE run_id = ?1 AND event_type = 'assistant'
                          ORDER BY sequence DESC",
@@ -135,10 +136,13 @@ async fn find_current_change_event(
                     .await?;
                 let mut event_rows = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    event_rows.push((row.i64(0)? as i32, row.text(1)?, row.opt_text(2)?));
+                    event_rows.push((row.i64(0)? as i32, row.text(1)?));
                 }
-                find_change_preview_in_assistant_rows(&run_id, event_rows, &tool_use_id)
-                    .map_err(crate::storage::DbError::Row)
+                Ok(find_change_preview_in_assistant_rows(
+                    &run_id,
+                    event_rows,
+                    &tool_use_id,
+                ))
             })
         })
         .await
@@ -171,10 +175,25 @@ async fn await_current_change_event(
     loop {
         let tool_use_id = match request.tool_use_id.clone() {
             Some(id) => Some(id),
-            None => correlate_preview_call(orch, request).await?,
+            None => match correlate_preview_call(orch, request).await {
+                Ok(Claim::One(id)) => Some(id),
+                Ok(Claim::None) => None,
+                Ok(Claim::Ambiguous(_)) => {
+                    return Err("multiple unanswered preview calls have the same input".into());
+                }
+                Err(error) => {
+                    log::warn!("Preview call correlation failed for run {run_id}: {error}");
+                    return Err("its tool call could not be matched in the transcript".into());
+                }
+            },
         };
         if let Some(event) = match tool_use_id.as_deref() {
-            Some(id) => find_current_change_event(orch, run_id, id).await?,
+            Some(id) => find_current_change_event(orch, run_id, id)
+                .await
+                .map_err(|error| {
+                    log::warn!("Preview event lookup failed for run {run_id}: {error}");
+                    "its transcript event could not be read".to_string()
+                })?,
             None => None,
         } {
             return Ok(Some(event));
@@ -196,9 +215,9 @@ async fn await_current_change_event(
 async fn correlate_preview_call(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-) -> Result<Option<String>, String> {
+) -> Result<Claim, String> {
     use crate::mcp::handlers::tool_use_correlation::{
-        answered_or_actively_owned_ids, claim_from_events, Claim,
+        answered_or_actively_owned_ids, claim_from_events,
     };
     let run_id = request.run_id.as_deref().ok_or("Preview has no run")?;
     let db = &orch.db.local;
@@ -233,15 +252,9 @@ async fn correlate_preview_call(
         })
         .await
         .map_err(|error| error.to_string())?;
-    match claim_from_events(&rows, &closed, |name, input| {
+    Ok(claim_from_events(&rows, &closed, |name, input| {
         super::replay::is_this_writes_call(name, input, &expected, &home)
-    }) {
-        Claim::One(id) => Ok(Some(id)),
-        Claim::None => Ok(None),
-        Claim::Ambiguous(_) => {
-            Err("multiple indistinguishable preview calls are still unanswered".into())
-        }
-    }
+    }))
 }
 
 async fn run_has_open_message_stream(db: &crate::storage::LocalDb, run_id: &str) -> bool {
@@ -264,35 +277,27 @@ async fn run_has_open_message_stream(db: &crate::storage::LocalDb, run_id: &str)
     .unwrap_or(false)
 }
 
-/// Mark the transcript event carrying this preview pending and return the URI
-/// that applies it, or a plain reason why it cannot be applied by reference.
+/// The receipt is the pending record for this call, once its tool result lands.
 async fn register_preview_event(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let Some(run_id) = request.run_id.as_deref() else {
         return Err("the call carries no run to record it in".to_string());
     };
-    let event = match await_current_change_event(orch, run_id, request).await {
-        Ok(Some(event)) => event,
-        Ok(None) => return Err("its tool call did not appear in the transcript".to_string()),
-        Err(error) => {
-            log::warn!("Preview event lookup failed for run {run_id}: {error}");
-            return Err(error);
-        }
+    let Some(event) = await_current_change_event(orch, run_id, request).await? else {
+        return Err("its tool call did not appear in the transcript".to_string());
     };
     let Some(event_uri) = build_current_event_uri(&orch.db.local, run_id, event.sequence).await
     else {
         return Err("its transcript event has no address".to_string());
     };
-    if let Err(error) = update_preview_status(orch, run_id, event.sequence, "pending", None).await {
-        log::warn!(
-            "Marking preview event {} of run {run_id} pending failed: {error}",
-            event.sequence
-        );
-        return Err("its transcript event could not be marked pending".to_string());
-    }
-    Ok(event_uri)
+    let apply_uri = preview_call_uri(&event_uri, event.call);
+    Ok((event_uri, apply_uri))
+}
+
+fn preview_call_uri(event_uri: &str, call: usize) -> String {
+    format!("{event_uri}?call={call}")
 }
 
 async fn update_preview_status(
@@ -324,43 +329,38 @@ async fn update_preview_status(
         .map_err(|e| e.to_string())
 }
 
-fn extract_event_seq_from_apply_target(target: &str) -> Result<i32, String> {
-    match parse_transcript_event_uri(target) {
-        Some(CairnResource::NodeChatEvent { event_seq, .. })
-        | Some(CairnResource::TaskChatEvent { event_seq, .. }) => Ok(event_seq),
-        _ => Err("mode=apply target must name a transcript event: <home>/chat/<run>/<event>, for example cairn://p/cairn/harness/chat/280/32. Use the apply_uri returned by the preview.".to_string()),
-    }
+fn parse_apply_target(target: &str) -> Option<(CairnResource, i32, Option<usize>)> {
+    let split = cairn_common::query::split_target_query(target).ok()?;
+    let call = match split.params.as_slice() {
+        [] if split.raw_query.is_none() => None,
+        [selector] if selector.key == "call" => {
+            let call = selector.value.parse().ok()?;
+            if preview_call_uri(&split.identity, call) != target {
+                return None;
+            }
+            Some(call)
+        }
+        _ => return None,
+    };
+    let resource = parse_transcript_event_uri(&split.identity)?;
+    let event_seq = match resource {
+        CairnResource::NodeChatEvent { event_seq, .. }
+        | CairnResource::TaskChatEvent { event_seq, .. } => event_seq,
+        _ => return None,
+    };
+    Some((resource, event_seq, call))
 }
 
-fn tool_input_from_event(event: &ChangePreviewEvent) -> Result<serde_json::Value, String> {
-    let tool_uses = event
-        .data
-        .get("toolUses")
-        .and_then(|value| value.as_array())
-        .ok_or_else(|| "Preview event does not contain tool uses".to_string())?;
-    for tool in tool_uses {
-        let id_matches = tool_id(tool)
-            .map(|id| id == event.tool_use_id)
-            .unwrap_or(false);
-        let is_change = tool
-            .get("name")
-            .and_then(|value| value.as_str())
-            .map(is_change_tool_name)
-            .unwrap_or(false);
-        if id_matches && is_change {
-            return tool
-                .get("input")
-                .cloned()
-                .ok_or_else(|| "Preview change event is missing tool input".to_string());
-        }
-    }
-    Err("Preview event does not contain the matching change tool use".to_string())
+struct PreviewResult {
+    data: String,
+    sequence: i32,
+    status: Option<String>,
 }
 
 async fn load_tool_result_for_event(
     orch: &Orchestrator,
     event: &ChangePreviewEvent,
-) -> Result<Option<String>, String> {
+) -> Result<Option<PreviewResult>, String> {
     let run_id = event.run_id.clone();
     let tool_use_id = event.tool_use_id.clone();
     let sequence = event.sequence;
@@ -372,7 +372,7 @@ async fn load_tool_result_for_event(
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT data
+                        "SELECT data, sequence, change_preview_status
                          FROM events
                          WHERE run_id = ?1 AND sequence > ?2 AND event_type IN ('user', 'tool_result')
                          ORDER BY sequence ASC",
@@ -391,11 +391,18 @@ async fn load_tool_result_for_event(
                         .map(|id| id == tool_use_id)
                         .unwrap_or(false);
                     if matches_id {
-                        return Ok(value
+                        let Some(data) = value
                             .get("toolResult")
                             .or_else(|| value.get("tool_result"))
                             .and_then(|value| value.as_str())
-                            .map(ToOwned::to_owned));
+                        else {
+                            return Ok(None);
+                        };
+                        return Ok(Some(PreviewResult {
+                            data: data.to_owned(),
+                            sequence: row.i64(1)? as i32,
+                            status: row.opt_text(2)?,
+                        }));
                     }
                 }
                 Ok(None)
@@ -785,12 +792,13 @@ pub(super) async fn preview_change(
     // The preview itself succeeded; failing to register it for `mode:"apply"`
     // only costs the by-reference apply, so it is said plainly rather than
     // reported as a failed change.
-    let (event_uri, apply_unavailable) = match register_preview_event(orch, request).await {
-        Ok(uri) => (Some(uri), None),
+    let (event_uri, apply_uri, apply_unavailable) = match register_preview_event(orch, request).await {
+        Ok((event_uri, apply_uri)) => (Some(event_uri), Some(apply_uri), None),
         Err(reason) => (
             None,
+            None,
             Some(format!(
-                "This preview cannot be applied by reference because {reason}; re-send the same write without `preview` to make the change."
+                "This preview cannot be applied by reference because {reason}. Re-send this preview on its own to get an apply address, or re-send the same write without `preview` to make the change now."
             )),
         ),
     };
@@ -803,8 +811,8 @@ pub(super) async fn preview_change(
         partial_success: false,
         transactional: true,
         preview: true,
-        event_uri: event_uri.clone(),
-        apply_uri: event_uri,
+        event_uri,
+        apply_uri,
         apply_unavailable,
         target_hashes,
         // A preview applies nothing, so it is never a replay to suppress.
@@ -842,18 +850,15 @@ pub(super) async fn handle_apply_change(
     // the commit_msg that commits the landed edits. Without one, the message
     // is written from the previewed call's targets once it is loaded.
     let apply_commit_msg = payload.commit_msg.clone();
-    let event_seq = match extract_event_seq_from_apply_target(&payload.changes[0].target) {
-        Ok(seq) => seq,
-        Err(error) => return Some(error),
+    let target = &payload.changes[0].target;
+    let Some((address, event_seq, call)) = parse_apply_target(target) else {
+        return Some("mode=apply requires the apply_uri returned by the preview.".to_string());
     };
 
     let Some(current_uri) = build_current_event_uri(&orch.db.local, run_id, event_seq).await else {
         return Some("Current run has no transcript event address".to_string());
     };
-    if parse_transcript_event_uri(&payload.changes[0].target)
-        != parse_transcript_event_uri(&current_uri)
-    {
-        let target = &payload.changes[0].target;
+    if Some(address) != parse_transcript_event_uri(&current_uri) {
         let current_run_uri = current_uri
             .rsplit_once('/')
             .map_or(current_uri.as_str(), |(run, _)| run);
@@ -878,70 +883,77 @@ pub(super) async fn handle_apply_change(
                     )
                     .await?;
                 let Some(row) = rows.next().await? else {
-                    return Ok(None);
+                    return Ok(Err(Vec::new()));
                 };
                 let data = row.text(0)?;
                 let status = row.opt_text(1)?;
                 let value = serde_json::from_str::<serde_json::Value>(&data)
                     .map_err(|e| crate::storage::DbError::Row(e.to_string()))?;
-                let Some(tool_uses) = value.get("toolUses").and_then(|value| value.as_array())
-                else {
-                    return Ok(None);
-                };
-                for tool in tool_uses {
-                    let is_change = tool
-                        .get("name")
-                        .and_then(|value| value.as_str())
-                        .map(is_change_tool_name)
-                        .unwrap_or(false);
-                    let preview = tool
-                        .get("input")
-                        .map(input_is_preview_shaped)
-                        .unwrap_or(false);
-                    if is_change && preview {
-                        let Some(tool_use_id) = tool_id(tool).map(ToOwned::to_owned) else {
-                            continue;
-                        };
-                        return Ok(Some(ChangePreviewEvent {
-                            run_id: run_id.clone(),
-                            sequence: event_seq,
-                            tool_use_id,
-                            data: value,
-                            status,
-                        }));
-                    }
-                }
-                Ok(None)
+                let calls = preview_calls(&value)
+                    .map(|(call, _)| call)
+                    .collect::<Vec<_>>();
+                Ok(
+                    select_preview(&run_id, event_seq, value, status, |index, _| {
+                        call.is_none_or(|call| call == index)
+                    })
+                    .ok_or(calls),
+                )
             })
         })
         .await
     {
-        Ok(Some(event)) => event,
-        Ok(None) => return Some("No pending change preview found for apply target".to_string()),
+        Ok(Ok(event)) => event,
+        Ok(Err(calls)) if calls.is_empty() => {
+            return Some("No pending change preview found for apply target".to_string());
+        }
+        Ok(Err(calls)) => {
+            let previews = calls
+                .into_iter()
+                .map(|index| preview_call_uri(&current_uri, index))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let reason = if let Some(call) = call {
+                format!("Call {call} is not a write preview in this event.")
+            } else {
+                "This event contains multiple write previews.".to_string()
+            };
+            return Some(format!("{reason} Preview targets: {previews}"));
+        }
         Err(error) => return Some(format!("Failed to load preview event: {error}")),
     };
-
-    if event.status.as_deref() != Some("pending") {
-        return Some(format!(
-            "Preview is not pending (status: {})",
-            event.status.as_deref().unwrap_or("none")
-        ));
-    }
 
     let result = match load_tool_result_for_event(orch, &event).await {
         Ok(Some(result)) => result,
         Ok(None) => return Some("Preview tool result is not available yet".to_string()),
         Err(error) => return Some(format!("Failed to load preview result: {error}")),
     };
-    let preview_report: ChangeReport = match serde_json::from_str(&result) {
+    let preview_report: ChangeReport = match serde_json::from_str(&result.data) {
         Ok(report) => report,
         Err(error) => return Some(format!("Preview result is not a change report: {error}")),
     };
 
-    let original_input = match tool_input_from_event(&event) {
-        Ok(input) => input,
-        Err(error) => return Some(error),
+    // New receipts are pending until their own tool result is marked applied or
+    // stale. Legacy receipts used the assistant event as both address and state.
+    let (status_seq, status) = if let Some(call) = call {
+        let receipt = preview_report
+            .apply_uri
+            .as_deref()
+            .and_then(parse_apply_target);
+        if !matches!(receipt, Some((_, seq, Some(index))) if seq == event_seq && index == call) {
+            return Some("No pending change preview found for apply target".to_string());
+        }
+        (
+            result.sequence,
+            result.status.as_deref().unwrap_or("pending"),
+        )
+    } else {
+        (event.sequence, event.status.as_deref().unwrap_or("none"))
     };
+    if status != "pending" {
+        return Some(format!("Preview is not pending (status: {status})"));
+    }
+
+    let original_input = event.data["toolUses"][event.call - 1]["input"].clone();
     let mut original_payload: ChangePayload = match serde_json::from_value(original_input) {
         Ok(payload) => payload,
         Err(error) => return Some(format!("Stored preview payload is invalid: {error}")),
@@ -1091,7 +1103,7 @@ pub(super) async fn handle_apply_change(
     }
 
     if !stale.is_empty() {
-        let _ = update_preview_status(orch, &event.run_id, event.sequence, "stale", None).await;
+        let _ = update_preview_status(orch, &event.run_id, status_seq, "stale", None).await;
         return Some(format!(
             "Preview is stale; no changes applied:\n{}",
             stale.join("\n")
@@ -1121,8 +1133,7 @@ pub(super) async fn handle_apply_change(
         if report.failures.is_empty() {
             let now = chrono::Utc::now().timestamp();
             let _ =
-                update_preview_status(orch, &event.run_id, event.sequence, "applied", Some(now))
-                    .await;
+                update_preview_status(orch, &event.run_id, status_seq, "applied", Some(now)).await;
         }
     }
     match (derived_note, first_file) {

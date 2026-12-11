@@ -2338,9 +2338,9 @@ async fn change_default_non_atomic_failures_are_reported_with_blocking_appends()
 }
 
 /// `mode:"apply"` without a `commit_msg` lands the previewed edits under a
-/// message written from the previewed targets, and says so.
+/// message written from the previewed targets, even with a legacy event address.
 #[tokio::test]
-async fn an_apply_without_commit_msg_commits_under_a_message_from_the_preview() {
+async fn a_legacy_preview_address_still_applies_and_derives_a_commit_message() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
         eprintln!("skipping: jj not resolvable");
         return;
@@ -2362,15 +2362,24 @@ async fn an_apply_without_commit_msg_commits_under_a_message_from_the_preview() 
     let mut request = make_request_as_run(repo.cwd(), payload, Some("run-change"));
     request.tool_use_id = Some("toolu-derived-preview".to_string());
     let result = handle_write(&repo.orch, &request).await;
-    let preview = parse_report(&result);
+    let mut preview = parse_report(&result);
     assert_successful_change(&preview, 1);
+    preview["apply_uri"] = preview["event_uri"].clone();
+    assert_eq!(preview["apply_uri"], "cairn://p/chg/1/1/builder/chat/1/1");
+    repo.orch.db.local.execute(
+        "UPDATE events SET change_preview_status='pending' WHERE run_id='run-change' AND sequence=1",
+        (),
+    ).await.unwrap();
     repo.orch
         .db
         .local
         .execute(
             "INSERT INTO events(id,run_id,session_id,sequence,timestamp,event_type,data,created_at)
          VALUES ('derived-preview-result','run-change','session-change',2,1,'tool_result',?1,1)",
-            params![json!({"toolUseId":"toolu-derived-preview","toolResult":result}).to_string()],
+            params![
+                json!({"toolUseId":"toolu-derived-preview","toolResult":preview.to_string()})
+                    .to_string()
+            ],
         )
         .await
         .unwrap();
@@ -2607,6 +2616,141 @@ async fn record_parallel_resource_result(db: &LocalDb, sequence: i64, id: &str, 
     ).await.unwrap();
 }
 
+#[tokio::test]
+async fn parallel_write_previews_have_independent_addresses_hashes_and_status() {
+    let orch = test_file_change_orchestrator().await;
+    let db = &orch.db.local;
+    let project = common::create_project(db, "mcp").await;
+    seed_change_run(db, &project, Path::new("/tmp"), "unused", "unused").await;
+    db.execute(
+        "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+         VALUES ('issue-sibling',?1,2,'Sibling','active',1,1)",
+        params![project],
+    )
+    .await
+    .unwrap();
+    let targets = [
+        "cairn://p/mcp/messages",
+        "cairn://p/mcp/1/messages",
+        "cairn://p/mcp/2/messages",
+        "cairn://p/mcp/messages",
+    ];
+    let call_ids = ["preview-1", "preview-2", "preview-3", "preview-4"];
+    let payloads = std::array::from_fn::<_, 4, _>(|i| {
+        json!({
+            "preview":true,
+            "changes":[{"target":targets[i],"mode":"append",
+                        "payload":{"content":format!("preview {}", i + 1)}}]
+        })
+    });
+    let mut uses = call_ids
+        .iter()
+        .zip(&payloads)
+        .map(|(id, input)| json!({"id":id,"name":"mcp__cairn__write","input":input}))
+        .collect::<Vec<_>>();
+    uses.insert(
+        1,
+        json!({"id":"side-read","name":"mcp__cairn__read","input":{"paths":["file:"]}}),
+    );
+    db.execute(
+        "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+         VALUES ('parallel-previews','run-change','session-change','turn-change',1,1,'assistant',?1,1)",
+        params![json!({"eventType":"assistant","toolUses":uses}).to_string()],
+    ).await.unwrap();
+
+    // Drive concurrent MCP callbacks without provider IDs; each is correlated
+    // to its distinct input in the same event.
+    let write = |payload| async {
+        handle_write(
+            &orch,
+            &make_request_as_run("/tmp", payload, Some("run-change")),
+        )
+        .await
+    };
+    let [a, b, c, d] = payloads.map(&write);
+    let (a, b, c, d) = tokio::join!(a, b, c, d);
+    let mut receipts = Vec::new();
+    let event = "cairn://p/mcp/1/1/builder/chat/1/1";
+    for (i, reply) in [a, b, c, d].into_iter().enumerate() {
+        let report = parse_report(&reply);
+        assert_successful_change(&report, 1);
+        assert_eq!(report["event_uri"], event);
+        let uri = format!("{event}?call={}", if i == 0 { 1 } else { i + 2 });
+        assert_eq!(report["apply_uri"], uri);
+        assert!(report["apply_unavailable"].is_null(), "{reply}");
+        if i < 2 {
+            eprintln!("{reply}");
+        }
+        record_parallel_resource_result(db, 2 + i as i64, call_ids[i], &reply).await;
+        receipts.push(uri);
+    }
+    let apply = |uri| write(json!({"changes":[{"mode":"apply","target":uri}]}));
+    let stored_messages = || async {
+        db.read(|conn| {
+            Box::pin(async move {
+                let mut rows = conn
+                    .query("SELECT content FROM messages ORDER BY content", ())
+                    .await?;
+                let mut content = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    content.push(row.text(0)?);
+                }
+                Ok(content)
+            })
+        })
+        .await
+        .unwrap()
+    };
+    let read = orch
+        .resources()
+        .read_resource(
+            &orch,
+            &make_read_request("/tmp", &receipts[0]),
+            &receipts[0],
+        )
+        .await;
+    assert!(
+        read.contains("mode=apply") && read.contains(event),
+        "{read}"
+    );
+    for invalid in [
+        event.to_string(),
+        format!("{event}?call=0"),
+        format!("{event}?call=2"),
+        format!("{event}?call=6"),
+    ] {
+        let rejected = apply(invalid).await;
+        for uri in &receipts {
+            assert!(rejected.contains(uri), "{rejected}");
+        }
+    }
+    assert!(stored_messages().await.is_empty());
+
+    let mut expected = Vec::new();
+    for index in [0, 3, 2, 1] {
+        let reply = apply(receipts[index].clone()).await;
+        if index == 3 {
+            assert!(
+                reply.starts_with("Preview is stale; no changes applied:"),
+                "{reply}"
+            );
+        } else {
+            assert_successful_change(&parse_report(&reply), 1);
+            expected.push(format!("preview {}", index + 1));
+            expected.sort();
+        }
+        assert_eq!(stored_messages().await, expected);
+    }
+    assert_eq!(
+        apply(receipts[0].clone()).await,
+        "Preview is not pending (status: applied)"
+    );
+    assert_eq!(
+        apply(receipts[3].clone()).await,
+        "Preview is not pending (status: stale)"
+    );
+}
+
 /// The reporter's shape: a provider dispatches the `write` while later tool
 /// uses of the same message are still streaming, and the message's event lands
 /// only when the stream finishes, past the plain grace period. The preview
@@ -2647,7 +2791,7 @@ async fn a_preview_waits_past_its_grace_while_its_message_is_still_streaming() {
 
 /// When the event never lands, the preview is still the successful preview it
 /// is: one change, no invented failure, not an error, and one sentence saying
-/// to re-send without `preview`.
+/// to retry the preview or write directly.
 #[tokio::test]
 async fn a_preview_whose_tool_use_never_lands_is_a_plain_success_without_apply_uri() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -2666,6 +2810,7 @@ async fn a_preview_whose_tool_use_never_lands_is_a_plain_success_without_apply_u
     let note = report["apply_unavailable"].as_str().unwrap();
     assert!(
         note.contains("cannot be applied by reference")
+            && note.contains("Re-send this preview on its own")
             && note.contains("re-send the same write without `preview`"),
         "{note}"
     );

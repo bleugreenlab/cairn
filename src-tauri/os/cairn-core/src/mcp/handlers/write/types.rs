@@ -30,10 +30,9 @@ pub(super) struct ChangeReport {
     pub(super) event_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) apply_uri: Option<String>,
-    /// Set on a successful preview that has no `apply_uri`: one sentence saying
-    /// why it cannot be applied by reference and that the call should be
-    /// re-sent without `preview`. Never a failure, because the preview itself
-    /// succeeded and the caller's items are all in `applied`.
+    /// Set on a successful preview that has no `apply_uri`: explains why and
+    /// how to retry the preview or apply directly. The preview itself succeeded,
+    /// so its items are still in `applied` rather than `failures`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) apply_unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

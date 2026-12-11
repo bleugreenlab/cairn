@@ -71,7 +71,7 @@ impl schemars::JsonSchema for ChangeInput {
                             "mode": {
                                 "type": "string",
                                 "enum": ["create", "append", "patch", "unified_patch", "replace", "delete", "rename", "apply", "revert"],
-                                "description": "Mutation mode. Use unified_patch for native *** Begin Patch envelopes on file: targets, rename for an ast-grep-backed structural identifier rename on a file: target, apply only with a single transcript event URI from a pending preview, and revert only as a sole bare-file: item naming an immutable commit. Unsupported target/mode pairs fail explicitly."
+                                "description": "Mutation mode. Use unified_patch for native *** Begin Patch envelopes on file: targets, rename for an ast-grep-backed structural identifier rename on a file: target, apply only with the apply_uri from a pending preview, and revert only as a sole bare-file: item naming an immutable commit. Unsupported target/mode pairs fail explicitly."
                             },
                             "payload": {
                                 "type": "object",
@@ -87,7 +87,7 @@ impl schemars::JsonSchema for ChangeInput {
                 },
                 "preview": {
                     "type": "boolean",
-                    "description": "When true, validate and compute the change report without applying side effects. Apply later with a single change item using mode=apply and the preview event URI."
+                    "description": "When true, validate and compute the change report without applying side effects. Apply later with a single change item using mode=apply and the returned apply_uri."
                 },
                 "atomic": {
                     "type": "boolean",

@@ -4540,11 +4540,7 @@ mod change_preview_tests {
         assert!(!is_change_tool_name("mcp__cairn__write_extra"));
     }
 
-    fn assistant_preview_event(
-        sequence: i32,
-        id: &str,
-        name: &str,
-    ) -> (i32, String, Option<String>) {
+    fn assistant_preview_event(sequence: i32, id: &str, name: &str) -> (i32, String) {
         (
             sequence,
             serde_json::json!({
@@ -4555,7 +4551,6 @@ mod change_preview_tests {
                 }]
             })
             .to_string(),
-            None,
         )
     }
 
@@ -4565,17 +4560,11 @@ mod change_preview_tests {
             assistant_preview_event(12, "other", "mcp__cairn__write"),
             assistant_preview_event(11, "current", "mcp__cairn__write"),
         ];
-        let found = find_change_preview_in_assistant_rows("run", rows, "current")
-            .unwrap()
-            .unwrap();
+        let found = find_change_preview_in_assistant_rows("run", rows, "current").unwrap();
         assert_eq!(found.tool_use_id, "current");
         assert_eq!(found.sequence, 11);
         let rows = vec![assistant_preview_event(10, "old", "mcp__cairn__write")];
-        assert!(
-            find_change_preview_in_assistant_rows("run", rows, "current")
-                .unwrap()
-                .is_none()
-        );
+        assert!(find_change_preview_in_assistant_rows("run", rows, "current").is_none());
         let rows = vec![(
             11,
             serde_json::json!({"toolUses": [
@@ -4583,16 +4572,12 @@ mod change_preview_tests {
                 {"id":"two", "name":"write", "input":{"preview":true}}
             ]})
             .to_string(),
-            None,
         )];
-        assert!(find_change_preview_in_assistant_rows("run", rows, "one").is_err());
+        let found = find_change_preview_in_assistant_rows("run", rows, "one").unwrap();
+        assert_eq!(found.tool_use_id, "one");
     }
 
-    fn assistant_rename_event(
-        sequence: i32,
-        id: &str,
-        name: &str,
-    ) -> (i32, String, Option<String>) {
+    fn assistant_rename_event(sequence: i32, id: &str, name: &str) -> (i32, String) {
         // A bare rename call: no `preview` field in the input, mode "rename".
         (
             sequence,
@@ -4608,7 +4593,6 @@ mod change_preview_tests {
                 }]
             })
             .to_string(),
-            None,
         )
     }
 
@@ -4618,9 +4602,7 @@ mod change_preview_tests {
         // the agent passing preview:true, so the transcript matcher must still
         // recognize it as a preview event to mark pending and enable apply.
         let rows = vec![assistant_rename_event(11, "rename-1", "mcp__cairn__write")];
-        let found = find_change_preview_in_assistant_rows("run", rows, "rename-1")
-            .unwrap()
-            .unwrap();
+        let found = find_change_preview_in_assistant_rows("run", rows, "rename-1").unwrap();
         assert_eq!(found.tool_use_id, "rename-1");
     }
 
