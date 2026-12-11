@@ -874,11 +874,7 @@ fn forget_remote_bookmarks_where(
             .view()
             .git_refs()
             .keys()
-            .filter(|name| {
-                name.as_str()
-                    .strip_prefix(&prefix)
-                    .is_some_and(|name| names(name))
-            })
+            .filter(|name| name.as_str().strip_prefix(&prefix).is_some_and(&names))
             .cloned()
             .collect();
         for name in &git_refs {
@@ -1004,7 +1000,6 @@ pub fn remote_bookmark_names(
 
 /// Take [`RemoteSnapshot`] of `remote` at the store's head.
 pub(crate) fn snapshot_remote(store: &Path, remote: &str) -> Result<RemoteSnapshot, String> {
-    use jj_lib::repo::Repo as _;
     futures::executor::block_on(async {
         let repo = crate::load_repo_at_head(store)
             .await
@@ -1035,7 +1030,6 @@ pub(crate) fn restore_remote(
     snapshot: &RemoteSnapshot,
     allowed: &std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
-    use jj_lib::repo::Repo as _;
     let ctx = format!("keep {remote} out of the general import");
     futures::executor::block_on(async {
         let repo = crate::load_repo_at_head(store)
