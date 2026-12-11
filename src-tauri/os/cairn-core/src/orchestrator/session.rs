@@ -3319,7 +3319,7 @@ pub fn start_agent_session(
     let message_text = final_prompt.clone();
     let resolve_project_id = project_id.clone();
     let resolve_project_key = project_key.clone();
-    let message_content = crate::storage::run_db_blocking(move || async move {
+    let resolved = crate::storage::run_db_blocking(move || async move {
         crate::agent_process::stdin::resolve_stable_images(
             &orch.db,
             &resolve_project_id,
@@ -3328,6 +3328,8 @@ pub fn start_agent_session(
         )
         .await
     })?;
+    resolved.record_note(orch, run_id, Some(&session_id_for_timing), None);
+    let message_content = resolved.content;
     let mut event = crate::resume_timing::ResumeTimingEvent::new("stable_images_resolved")
         .elapsed(stable_images_started);
     event.run_id = Some(run_id);
@@ -3397,6 +3399,7 @@ mod tests {
     struct CapturingClaudeBackend {
         identity: Arc<std::sync::Mutex<Option<crate::identity::UserIdentity>>>,
         prompts: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+        messages: Option<Arc<std::sync::Mutex<Vec<crate::agent_process::stdin::MessageContent>>>>,
     }
 
     impl crate::backends::AgentBackend for CapturingClaudeBackend {
@@ -3436,6 +3439,12 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(flatten_prompt_segments(&segments));
+            }
+            if let Some(messages) = &self.messages {
+                messages
+                    .lock()
+                    .unwrap()
+                    .push(config.message_content.clone());
             }
             *self.identity.lock().unwrap() = config.identity;
             Ok(())
@@ -3926,6 +3935,7 @@ mod tests {
                 *slot.borrow_mut() = Some(Box::new(CapturingClaudeBackend {
                     identity: Arc::new(std::sync::Mutex::new(None)),
                     prompts: Some(prompts.clone()),
+                    messages: None,
                 }));
             });
             start_agent_session(
@@ -4673,6 +4683,7 @@ mod tests {
             *slot.borrow_mut() = Some(Box::new(CapturingClaudeBackend {
                 identity: launched_identity.clone(),
                 prompts: None,
+                messages: None,
             }));
         });
 
@@ -4707,6 +4718,130 @@ mod tests {
             launched_identity.lock().unwrap().as_ref().and_then(|identity| identity.claude_auth.as_ref()),
             Some(crate::credentials::ClaudeAuth::ManagedProfile { account_id }) if account_id == &healthy.id
         ));
+    }
+
+    /// A launch prompt that quotes another project's image starts anyway: the
+    /// project's own image is attached, the other is left in the text as
+    /// written, and one note naming it reaches both the agent and the
+    /// transcript. An image of its own that no longer resolves degrades the
+    /// same way.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_launch_quoting_another_projects_image_starts_without_it_and_says_so() {
+        let db = Arc::new(migrated_db().await);
+        seed_session(&db).await;
+        db.execute_script(
+            "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
+               VALUES('e', 'build', 'i', 'p', 'running', 1, 1);
+             UPDATE jobs SET execution_id='e', uri_segment='builder', node_name='Builder' WHERE id='j';
+             INSERT INTO runs(id, project_id, job_id, issue_id, session_id, status, created_at, updated_at)
+               VALUES('run-images', 'p', 'j', 'i', 'sess', 'running', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES('other', 'w', 'Other', 'agg', '/tmp/other', 1, 1);",
+        )
+        .await
+        .unwrap();
+        let store = |project_id: &'static str, key: &'static str, bytes: &'static [u8]| {
+            let db = db.clone();
+            async move {
+                crate::attachments::store_attachment_bytes(
+                    &db,
+                    &crate::attachments::AttachmentScope::new(project_id, key),
+                    bytes.to_vec(),
+                    "shot.png",
+                    None,
+                    &crate::attachments::AttachmentProvenance::default(),
+                )
+                .await
+                .unwrap()
+                .uri
+            }
+        };
+        let own_bytes: &[u8] = b"\x89PNG\r\n\x1a\nown";
+        let own = store("p", "proj", own_bytes).await;
+        let foreign = store("other", "agg", b"\x89PNG\r\n\x1a\nforeign").await;
+        let missing = "cairn://p/proj/images/9";
+        let orch = test_orchestrator(db.clone());
+        orch.add_account(
+            crate::credentials::ApiProvider::Anthropic,
+            "Image fixture".to_string(),
+            crate::credentials::ProviderAuth::ClaudeProfile { oauth: None },
+            None,
+        )
+        .unwrap();
+        let messages = Arc::new(std::sync::Mutex::new(Vec::new()));
+        TEST_SESSION_BACKEND.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(CapturingClaudeBackend {
+                identity: Arc::new(std::sync::Mutex::new(None)),
+                prompts: None,
+                messages: Some(messages.clone()),
+            }));
+        });
+        let quoted = format!("> they said: ![shot]({foreign})");
+        let prompt = format!("Classify these.\n\n![own]({own})\n\n{quoted}\n\n![gone]({missing})");
+
+        start_agent_session(
+            &orch,
+            "run-images",
+            &prompt,
+            SessionStart::New {
+                session_id: "sess".to_string(),
+            },
+            Some(Model::new("opus")),
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            cairn_models::interface::session::InputAuthor::Operator,
+        )
+        .expect("another project's image does not refuse the launch");
+
+        let delivered = messages
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("the backend got the launch message");
+        assert_eq!(
+            delivered.images.len(),
+            1,
+            "only the project's own image is attached"
+        );
+        assert_eq!(delivered.images[0].bytes, own_bytes);
+        assert!(delivered.text.contains(&quoted), "{}", delivered.text);
+        let note_line = delivered
+            .text
+            .lines()
+            .last()
+            .expect("the delivered text ends with the note");
+        assert!(
+            note_line.starts_with(&format!(
+                "Not attached by Cairn: {foreign} belongs to another project; {missing} could not be read ("
+            )),
+            "{note_line}"
+        );
+
+        let recorded: Vec<String> = db
+            .query_all(
+                "SELECT data FROM events WHERE run_id = ?1 AND event_type = 'system:message'",
+                ("run-images",),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|data| {
+                serde_json::from_str::<serde_json::Value>(&data).ok()?["content"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![note_line.to_string()],
+            "the transcript records the same note"
+        );
     }
 
     /// A test reads back only the selection lines naming its own run.
@@ -4754,6 +4889,7 @@ mod tests {
             *slot.borrow_mut() = Some(Box::new(CapturingClaudeBackend {
                 identity: Arc::new(std::sync::Mutex::new(None)),
                 prompts: None,
+                messages: None,
             }));
         });
 
@@ -4974,6 +5110,7 @@ mod tests {
                 *slot.borrow_mut() = Some(Box::new(CapturingClaudeBackend {
                     identity: Arc::new(std::sync::Mutex::new(None)),
                     prompts: Some(prompts.clone()),
+                    messages: None,
                 }));
             });
             start_agent_session(

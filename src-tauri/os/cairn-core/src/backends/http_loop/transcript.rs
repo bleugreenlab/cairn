@@ -85,14 +85,16 @@ pub(in crate::backends) fn load_prior_rows(
                 let Some(text) = event.content.filter(|text| !text.trim().is_empty()) else {
                     continue;
                 };
-                let content = crate::agent_process::stdin::resolve_stable_images(
+                // The first delivery recorded any unattached-image note; the
+                // replay re-derives the same text without recording it again.
+                let resolved = crate::agent_process::stdin::resolve_stable_images(
                     &orch.db,
                     &project_id,
                     &project_key,
                     text,
                 )
                 .await?;
-                out.push(ReplayRow::User(content));
+                out.push(ReplayRow::User(resolved.content));
             } else {
                 out.push(ReplayRow::Event {
                     event_type,

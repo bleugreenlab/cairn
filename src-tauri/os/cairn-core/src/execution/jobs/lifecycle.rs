@@ -79,7 +79,7 @@ pub(super) fn deliver_prepared_warm_continuation(
     })?;
     let image_project_id = project_id.to_string();
     let prompt = launch.prompt.clone();
-    let message_content = crate::storage::run_db_blocking(move || async move {
+    let resolved = crate::storage::run_db_blocking(move || async move {
         crate::agent_process::stdin::resolve_stable_images(
             &orch.db,
             &image_project_id,
@@ -88,10 +88,11 @@ pub(super) fn deliver_prepared_warm_continuation(
         )
         .await
     })?;
+    resolved.record_note(orch, run_id, Some(&launch.session_id), Some(turn_id));
     crate::backends::stdin::send_user_message(
         &orch.process_state,
         run_id,
-        &message_content,
+        &resolved.content,
         &launch.session_id,
         None,
         prepared_launch_author(launch.origin, launch.resume_json.as_deref()),
@@ -5121,7 +5122,7 @@ fn continue_job_launch_locked_inner(
                     .ok_or_else(|| "resume project authority is unavailable".to_string())
             }
         })?;
-        let message_content = crate::storage::run_db_blocking(move || async move {
+        let resolved = crate::storage::run_db_blocking(move || async move {
             crate::agent_process::stdin::resolve_stable_images(
                 &orch.db,
                 &image_project_id,
@@ -5130,6 +5131,8 @@ fn continue_job_launch_locked_inner(
             )
             .await
         })?;
+        resolved.record_note(orch, &run_id, Some(&session_id), Some(&turn_id));
+        let message_content = resolved.content;
         let mut prompt_event = crate::resume_timing::ResumeTimingEvent::new("warm_prompt_resolved");
         prompt_event.step_us = Some(warm_prompt_started.elapsed().as_micros());
         prompt_event.resume_id = Some(resume_id);
