@@ -8,10 +8,11 @@
 //! intent independently and does not instantiate a backend.
 //!
 //! [`signing::S3RequestSigner`] is injected by the caller. Production storage
-//! neither loads nor retains raw credentials. A future broker must validate the
-//! exact final request origin and its standing grant on every signing call,
-//! including after configuration changes. Path-style and virtual-hosted bucket
-//! origins are different audiences, not a wildcard permission.
+//! neither loads nor retains raw credentials. The broker's signer
+//! (`broker::slot::s3_signer` in cairn-core) validates the exact final request
+//! origin and its standing grant on every signing call, including after
+//! configuration changes. Path-style and virtual-hosted bucket origins are
+//! different audiences, not a wildcard permission.
 //!
 //! # Integrity and publication
 //!

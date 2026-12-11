@@ -669,6 +669,12 @@ mod tests {
             // returned payload (a recovery code, a status, a restore report),
             // a log line or a spawn environment. Desktop process only.
             "src-tauri/src/commands/secret_store.rs",
+            // The storage backend's check: main-webview only, it forwards
+            // `storage_backend_check` with empty arguments through
+            // `invoke_as_operator` and returns only the runner's payload,
+            // which carries no key, header or object name. Desktop process
+            // only; the credential stays in the loopback request header.
+            "src-tauri/src/commands/storage_backend.rs",
             // Served-API client revocation (Settings -> Served API): the same
             // shape as `grants.rs`. Routed through `operator_target` with no
             // peer, it names only `invoke_as_operator`, forwards the client id

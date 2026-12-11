@@ -5966,12 +5966,18 @@ mod secret_slot_supply {
         );
     }
 
-    /// The process store, watched: counts unseals and can be locked.
+    /// The process store, watched: counts unseals, can be locked, and can hold
+    /// its next unseal until released.
     struct Watched {
         inner: Arc<dyn cairn_secret_store::SecretBackend>,
         unseals: std::sync::atomic::AtomicUsize,
         locked: std::sync::atomic::AtomicBool,
+        /// Taken by the next unseal: it signals the first and waits on the
+        /// second before reaching the store.
+        pause: std::sync::Mutex<Option<UnsealPause>>,
     }
+
+    type UnsealPause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
     impl Watched {
         fn gate(&self) -> Result<(), cairn_secret_store::Unavailable> {
@@ -6029,6 +6035,11 @@ mod secret_slot_supply {
             self.gate()?;
             self.unseals
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let paused = self.pause.lock().unwrap().take();
+            if let Some((entered, release)) = paused {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
             self.inner.unseal_slot(key, slot)
         }
         fn put(
@@ -6059,6 +6070,7 @@ mod secret_slot_supply {
             &SlotScope::Workspace,
             name,
             &["secretAccessKey".to_string()],
+            &[],
             SlotConsumer::StorageBackend,
             Some(HttpOrigin::parse(audience).unwrap()),
             Some("run"),
@@ -6072,6 +6084,7 @@ mod secret_slot_supply {
                 .expose()
                 .to_string()
         })
+        .map_err(|error| error.to_string())
     }
 
     #[tokio::test]
@@ -6085,6 +6098,7 @@ mod secret_slot_supply {
             inner: crate::security::secret_store::backend().unwrap(),
             unseals: Default::default(),
             locked: Default::default(),
+            pause: Default::default(),
         };
         let elsewhere = "http://other.lan:9000";
         // A use no grant allows is refused without decrypting anything.
@@ -6111,6 +6125,692 @@ mod secret_slot_supply {
         assert_eq!(granted, ungranted);
         assert!(granted.contains("locked"), "{granted}");
         assert_eq!(store.unseals.load(Ordering::SeqCst), 1);
+    }
+
+    // ── The storage backend's signer (broker::slot::s3_signer) ──
+
+    const AWS_ACCESS: &str = "AKIAIOSFODNN7EXAMPLE";
+    const AWS_SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    const AWS_TOKEN: &str = "FwoGZXIvYXdzEXAMPLEtokenK7MDENGbPxRfiCYq81Sv";
+    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const BROKER_LOG: &str = "cairn_core::security::broker::slot";
+
+    impl Watched {
+        fn over_process_store() -> Arc<Self> {
+            Arc::new(Self {
+                inner: crate::security::secret_store::backend().unwrap(),
+                unseals: Default::default(),
+                locked: Default::default(),
+                pause: Default::default(),
+            })
+        }
+
+        fn unseal_count(&self) -> usize {
+            self.unseals.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// File a storage_backend card for `name` declaring exactly `fields`, and
+    /// supply them bound to [`AUDIENCE`].
+    async fn supply_fields(orch: &Orchestrator, name: &str, fields: &[(&str, &str)]) {
+        supply_fields_to(
+            orch,
+            name,
+            fields,
+            json!({"kind": "storage_backend"}),
+            binding(),
+        )
+        .await
+    }
+
+    /// [`supply_fields`] for a card naming `consumer`, supplied as `binding`.
+    async fn supply_fields_to(
+        orch: &Orchestrator,
+        name: &str,
+        fields: &[(&str, &str)],
+        consumer: serde_json::Value,
+        binding: SecretSlotBinding,
+    ) {
+        let filing = json!({
+            "kind": "secret_slot",
+            "rationale": "Storage backend needs its S3 keys",
+            "wait": false,
+            "slot": {
+                "name": name, "label": "bglab S3",
+                "fields": fields.iter().map(|(field, _)| json!({"name": field, "label": field})).collect::<Vec<_>>(),
+                "consumer": consumer,
+                "audience": AUDIENCE
+            },
+            "rotate": false
+        });
+        let filed = file(
+            orch,
+            &callback("run"),
+            wait::split_filing(&filing).unwrap().input,
+        )
+        .await
+        .unwrap();
+        let request = get(orch, &filed.request.id).await.unwrap().unwrap();
+        let (principal, appearance) = device_owner(chrono::Utc::now().timestamp_millis());
+        accepted(
+            secret_slot::supply(
+                orch,
+                secret_slot::Supply {
+                    id: request.id.clone(),
+                    revision: request.revision,
+                    facts_version: request.facts.as_ref().unwrap().version,
+                    binding,
+                    source: SlotSource::Typed,
+                    source_path: None,
+                    security_key: None,
+                    values: fields
+                        .iter()
+                        .map(|(field, value)| {
+                            (field.to_string(), Zeroizing::new(value.to_string()))
+                        })
+                        .collect(),
+                },
+                &principal,
+                &appearance,
+            )
+            .await,
+        )
+        .unwrap();
+    }
+
+    /// The signer for slot `name` (in `project`, else the workspace), aimed at
+    /// [`AUDIENCE`] with bucket `cairn`, resolving through `store`.
+    async fn signer_in(
+        orch: &Orchestrator,
+        store: &Arc<Watched>,
+        name: &str,
+        project: Option<&str>,
+        path_style: bool,
+    ) -> crate::security::broker::slot::SlotS3Signer {
+        crate::security::broker::slot::s3_signer_in(
+            crate::security::broker::slot::StoreSource::Fixed(store.clone()),
+            orch.db.local.clone(),
+            &cairn_config::storage::CredentialSlotRef {
+                slot: name.into(),
+                project: project.map(str::to_string),
+            },
+            &crate::security::broker::slot::S3Target {
+                endpoint: url::Url::parse(AUDIENCE).unwrap(),
+                bucket: "cairn".into(),
+                region: "us-east-1".into(),
+                path_style,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn signer_for(
+        orch: &Orchestrator,
+        store: &Arc<Watched>,
+        name: &str,
+    ) -> crate::security::broker::slot::SlotS3Signer {
+        signer_in(orch, store, name, None, true).await
+    }
+
+    /// The AWS GET-object example request, sent to `url`.
+    fn get_object(url: &str) -> cairn_storage::signing::SignableS3Request {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("range", "bytes=0-9".parse().unwrap());
+        cairn_storage::signing::SignableS3Request {
+            method: reqwest::Method::GET,
+            url: url::Url::parse(url).unwrap(),
+            region: "us-east-1".into(),
+            headers,
+            payload_sha256: EMPTY_SHA256.into(),
+            // 2013-05-24T00:00:00Z, the AWS example's signing time.
+            signing_time: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_369_353_600),
+        }
+    }
+
+    fn presign_get(
+        url: &str,
+        ttl: std::time::Duration,
+    ) -> cairn_storage::signing::PresignS3Request {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        cairn_storage::signing::PresignS3Request {
+            method: reqwest::Method::GET,
+            url: url::Url::parse(url).unwrap(),
+            region: "us-east-1".into(),
+            signing_time: std::time::UNIX_EPOCH + std::time::Duration::from_secs(now),
+            ttl,
+        }
+    }
+
+    fn credentials<'a>(
+        access: &'a str,
+        secret: &'a str,
+        token: Option<&'a str>,
+    ) -> cairn_storage::signing::SigningCredentials<'a> {
+        cairn_storage::signing::SigningCredentials::new(access, secret, token).unwrap()
+    }
+
+    /// The `Authorization` header signing `request` directly with these keys
+    /// would produce.
+    fn authorization_with(
+        access: &str,
+        secret: &str,
+        token: Option<&str>,
+        request: &cairn_storage::signing::SignableS3Request,
+    ) -> String {
+        cairn_storage::signing::sign_request_with(&credentials(access, secret, token), request)
+            .unwrap()
+            .into_headers()["authorization"]
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn journal_rows(orch: &Orchestrator) -> i64 {
+        orch.db
+            .local
+            .query_opt("SELECT COUNT(*) FROM authorization_events", (), |row| {
+                crate::storage::RowExt::i64(row, 0)
+            })
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The journal rows of the storage backend's uses of `name`, as (summary,
+    /// outcome, principal): the summary's purpose is the only place the
+    /// consumer shows.
+    async fn storage_uses(orch: &Orchestrator, name: &str) -> Vec<(String, String, String)> {
+        orch.db
+            .local
+            .query_all(
+                "SELECT summary, outcome, principal_json FROM authorization_events \
+                 WHERE summary LIKE ?1 ORDER BY decided_at",
+                (format!("use secret slot {name} (storage_backend %"),),
+                |row| {
+                    Ok((
+                        crate::storage::RowExt::text(row, 0)?,
+                        crate::storage::RowExt::text(row, 1)?,
+                        crate::storage::RowExt::text(row, 2)?,
+                    ))
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    /// The signer signs exactly what the storage helper signs with the same
+    /// keys (whose AWS vector storage's own fixtures pin), unsealing once per
+    /// call, and each use journals one allowed row naming no principal: the
+    /// operator who starts a check authorizes the check, not the slot's use.
+    #[tokio::test]
+    async fn the_signer_signs_for_its_bound_origin() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.signs";
+        supply_fields(
+            &orch,
+            name,
+            &[("accessKeyId", AWS_ACCESS), ("secretAccessKey", AWS_SECRET)],
+        )
+        .await;
+        let store = Watched::over_process_store();
+        let signer = signer_for(&orch, &store, name).await;
+        let request = get_object(&format!("{AUDIENCE}/cairn/test.txt"));
+        let headers = signer.sign_request(&request).await.unwrap().into_headers();
+        assert_eq!(
+            headers["authorization"].to_str().unwrap(),
+            authorization_with(AWS_ACCESS, AWS_SECRET, None, &request)
+        );
+        assert!(headers.get("x-amz-security-token").is_none());
+        assert_eq!(store.unseal_count(), 1);
+
+        let presign = presign_get(
+            &format!("{AUDIENCE}/cairn/blobs/key"),
+            std::time::Duration::from_secs(60),
+        );
+        let url = signer.presign_url(&presign).await.unwrap();
+        let direct = cairn_storage::signing::presign_url_with(
+            &credentials(AWS_ACCESS, AWS_SECRET, None),
+            &presign,
+        )
+        .unwrap();
+        assert_eq!(url.expose().unwrap(), direct.expose().unwrap());
+        assert_eq!(store.unseal_count(), 2);
+
+        let uses = storage_uses(&orch, name).await;
+        let summaries: Vec<&str> = uses.iter().map(|(summary, ..)| summary.as_str()).collect();
+        assert_eq!(
+            summaries,
+            [
+                format!("use secret slot {name} (storage_backend sign)"),
+                format!("use secret slot {name} (storage_backend presign)"),
+            ]
+        );
+        let empty =
+            serde_json::to_value(cairn_common::authorization::AuthorityPrincipal::default())
+                .unwrap();
+        for (_, outcome, principal) in &uses {
+            assert!(outcome.starts_with("allowed"), "{outcome}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(principal).unwrap(),
+                empty
+            );
+        }
+    }
+
+    /// A request to any origin but the bound one (another host, port or
+    /// scheme, or the other bucket style) or to another region is refused
+    /// with the one sentence before anything is read: the store is locked,
+    /// so a lookup would have answered with its reason instead, nothing is
+    /// unsealed or journaled, and the log names the origin, never the key.
+    #[tokio::test]
+    async fn another_origin_port_or_scheme_is_refused_before_lookup() {
+        use cairn_storage::signing::{S3RequestSigner, SignerError};
+        let orch = installed().await;
+        let name = "s3.origins";
+        supply_fields(
+            &orch,
+            name,
+            &[("accessKeyId", AWS_ACCESS), ("secretAccessKey", AWS_SECRET)],
+        )
+        .await;
+        crate::test_support::capture_log(BROKER_LOG);
+        let store = Watched::over_process_store();
+        let path_style = signer_in(&orch, &store, name, None, true).await;
+        let hosted = signer_in(&orch, &store, name, None, false).await;
+        store
+            .locked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let before = journal_rows(&orch).await;
+        let refused = Some(SignerError::Denied(crate::security::broker::slot::refusal(
+            name,
+        )));
+        for (signer, url) in [
+            (&path_style, "http://other.lan:9000/cairn/hidden-object-key"),
+            (
+                &path_style,
+                "http://s3.bglab.lan:9001/cairn/hidden-object-key",
+            ),
+            (
+                &path_style,
+                "https://s3.bglab.lan:9000/cairn/hidden-object-key",
+            ),
+            (
+                &path_style,
+                "http://cairn.s3.bglab.lan:9000/hidden-object-key",
+            ),
+            (&hosted, "http://s3.bglab.lan:9000/cairn/hidden-object-key"),
+        ] {
+            assert_eq!(
+                signer.sign_request(&get_object(url)).await.err(),
+                refused,
+                "{url}"
+            );
+            let presign = presign_get(url, std::time::Duration::from_secs(60));
+            assert_eq!(signer.presign_url(&presign).await.err(), refused, "{url}");
+        }
+        let mut elsewhere = get_object(&format!("{AUDIENCE}/cairn/hidden-object-key"));
+        elsewhere.region = "eu-west-1".into();
+        assert_eq!(path_style.sign_request(&elsewhere).await.err(), refused);
+        assert_eq!(store.unseal_count(), 0);
+        assert_eq!(journal_rows(&orch).await, before);
+        let logged = crate::test_support::captured_log(BROKER_LOG);
+        assert!(
+            logged
+                .iter()
+                .any(|line| line.contains(name) && line.contains("other.lan:9000")),
+            "{logged:?}"
+        );
+        assert!(
+            !logged.iter().any(|line| line.contains("hidden-object-key")),
+            "{logged:?}"
+        );
+    }
+
+    /// Signing stays in the configured bucket, which on a path-style endpoint
+    /// shares its origin with every other bucket; a presigned URL must name
+    /// one object, with no query, so a bucket listing is never handed out as a
+    /// bearer URL. Each is refused before the slot is touched, and the
+    /// header-signed listing the backend's check uses still signs.
+    #[tokio::test]
+    async fn signing_is_bound_to_the_bucket_and_presigning_to_one_object() {
+        use cairn_storage::signing::{S3RequestSigner, SignerError};
+        let orch = installed().await;
+        let name = "s3.bounds";
+        supply_fields(
+            &orch,
+            name,
+            &[("accessKeyId", AWS_ACCESS), ("secretAccessKey", AWS_SECRET)],
+        )
+        .await;
+        let store = Watched::over_process_store();
+        let signer = signer_for(&orch, &store, name).await;
+        let refused = Some(SignerError::Denied(crate::security::broker::slot::refusal(
+            name,
+        )));
+        let minute = std::time::Duration::from_secs(60);
+        for url in [
+            format!("{AUDIENCE}/other-bucket/key"),
+            format!("{AUDIENCE}/cairnx/key"),
+        ] {
+            assert_eq!(
+                signer.sign_request(&get_object(&url)).await.err(),
+                refused,
+                "{url}"
+            );
+            assert_eq!(
+                signer.presign_url(&presign_get(&url, minute)).await.err(),
+                refused,
+                "{url}"
+            );
+        }
+        for url in [
+            format!("{AUDIENCE}/cairn/"),
+            format!("{AUDIENCE}/cairn"),
+            format!("{AUDIENCE}/cairn/?list-type=2&prefix="),
+            format!("{AUDIENCE}/cairn/key?uploads"),
+        ] {
+            assert_eq!(
+                signer.presign_url(&presign_get(&url, minute)).await.err(),
+                refused,
+                "{url}"
+            );
+        }
+        assert_eq!(store.unseal_count(), 0);
+        let listing = get_object(&format!("{AUDIENCE}/cairn/?list-type=2&max-keys=1&prefix="));
+        assert!(signer.sign_request(&listing).await.is_ok());
+        assert_eq!(store.unseal_count(), 1);
+
+        // A virtual-hosted signer: the bucket is the host, so its root is the
+        // bucket and is refused for presigning.
+        let hosted = signer_in(&orch, &store, name, None, false).await;
+        let root = presign_get("http://cairn.s3.bglab.lan:9000/", minute);
+        assert_eq!(hosted.presign_url(&root).await.err(), refused);
+    }
+
+    /// A presign whose URL would already be dead cannot be held for
+    /// scrubbing, so it is refused before the slot is used.
+    #[tokio::test]
+    async fn an_already_expired_presign_is_refused() {
+        use cairn_storage::signing::{S3RequestSigner, SignerError};
+        let orch = installed().await;
+        let name = "s3.expired";
+        supply_fields(
+            &orch,
+            name,
+            &[("accessKeyId", AWS_ACCESS), ("secretAccessKey", AWS_SECRET)],
+        )
+        .await;
+        let store = Watched::over_process_store();
+        let signer = signer_for(&orch, &store, name).await;
+        let mut stale = presign_get(
+            &format!("{AUDIENCE}/cairn/key"),
+            std::time::Duration::from_secs(60),
+        );
+        stale.signing_time -= std::time::Duration::from_secs(120);
+        assert_eq!(
+            signer.presign_url(&stale).await.err(),
+            Some(SignerError::Expired)
+        );
+        assert_eq!(store.unseal_count(), 0);
+    }
+
+    /// A slot never supplied, and one granted to an MCP server at this very
+    /// origin, are both refused with the one sentence, before any unseal.
+    #[tokio::test]
+    async fn no_grant_or_an_mcp_grant_is_the_fixed_sentence() {
+        use cairn_storage::signing::{S3RequestSigner, SignerError};
+        let orch = installed().await;
+        let store = Watched::over_process_store();
+        let request = get_object(&format!("{AUDIENCE}/cairn/key"));
+        let never = "s3.never";
+        assert_eq!(
+            signer_for(&orch, &store, never)
+                .await
+                .sign_request(&request)
+                .await
+                .err(),
+            Some(SignerError::Denied(crate::security::broker::slot::refusal(
+                never
+            )))
+        );
+        let name = "s3.mcp-bound";
+        let server = "bglab-s3";
+        crate::config::mcp_servers::upsert_workspace_mcp_server(
+            &orch.config_dir,
+            server,
+            &remote_server(name, AUDIENCE),
+        )
+        .unwrap();
+        supply_fields_to(
+            &orch,
+            name,
+            &[("accessKeyId", AWS_ACCESS), ("secretAccessKey", AWS_SECRET)],
+            json!({"kind": "mcp_server", "server": server}),
+            SecretSlotBinding {
+                scope: SlotScope::Workspace,
+                consumer: SlotConsumerSpec::McpServer {
+                    server: server.into(),
+                },
+                audience: Some(AUDIENCE.into()),
+            },
+        )
+        .await;
+        assert_eq!(
+            signer_for(&orch, &store, name)
+                .await
+                .sign_request(&request)
+                .await
+                .err(),
+            Some(SignerError::Denied(crate::security::broker::slot::refusal(
+                name
+            )))
+        );
+        assert_eq!(store.unseal_count(), 0);
+    }
+
+    /// A rotation that lands between the grant check and the unseal refuses
+    /// that one signature (the generation authorized is gone), and the next
+    /// call signs with the new keys.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn rotation_between_grant_and_unseal_is_refused_then_retry_succeeds() {
+        use cairn_storage::signing::{S3RequestSigner, SignerError};
+        let orch = installed().await;
+        let name = "s3.rotating";
+        let filed = file_slot(&orch, name, false).await;
+        supply(&orch, &filed.request, SECRET).await.unwrap();
+        let store = Watched::over_process_store();
+        let signer = Arc::new(signer_for(&orch, &store, name).await);
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *store.pause.lock().unwrap() = Some((entered, release_rx));
+        let url = format!("{AUDIENCE}/cairn/key");
+        let first = {
+            let signer = signer.clone();
+            let url = url.clone();
+            cairn_common::task::spawn(async move {
+                signer.sign_request(&get_object(&url)).await.map(|_| ())
+            })
+        };
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let rotated = "rotated-wJalrXUtnFEMI/K7MDENG+signer";
+        let rotate = file_slot(&orch, name, true).await;
+        supply(&orch, &rotate.request, rotated).await.unwrap();
+        release.send(()).unwrap();
+        assert_eq!(
+            first.await.unwrap().err(),
+            Some(SignerError::Denied(crate::security::broker::slot::refusal(
+                name
+            )))
+        );
+        let request = get_object(&url);
+        let headers = signer.sign_request(&request).await.unwrap().into_headers();
+        assert_eq!(
+            headers["authorization"].to_str().unwrap(),
+            authorization_with(ACCESS, rotated, None, &request)
+        );
+    }
+
+    /// A locked store answers a granted use and an ungranted one (the same
+    /// slot name, in a project scope no grant covers) with the same text, its
+    /// own reason, before any grant is read.
+    #[tokio::test]
+    async fn a_locked_store_answers_granted_and_ungranted_alike() {
+        use cairn_storage::signing::{S3RequestSigner, SignerError};
+        let orch = installed().await;
+        let name = "s3.locked";
+        let filed = file_slot(&orch, name, false).await;
+        supply(&orch, &filed.request, SECRET).await.unwrap();
+        let store = Watched::over_process_store();
+        let granted = signer_in(&orch, &store, name, None, true).await;
+        let ungranted = signer_in(&orch, &store, name, Some("project"), true).await;
+        let request = get_object(&format!("{AUDIENCE}/cairn/key"));
+        assert!(matches!(
+            ungranted.sign_request(&request).await.err(),
+            Some(SignerError::Denied(_))
+        ));
+        store
+            .locked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let before = journal_rows(&orch).await;
+        let a = granted.sign_request(&request).await.err();
+        let b = ungranted.sign_request(&request).await.err();
+        assert_eq!(a, b);
+        let Some(SignerError::Unavailable(reason)) = a else {
+            panic!("expected the store's reason, got {a:?}");
+        };
+        assert!(reason.contains("locked"), "{reason}");
+        assert_eq!(journal_rows(&orch).await, before);
+        assert_eq!(store.unseal_count(), 0);
+    }
+
+    /// Each presigned URL's signature is scrubbed from output while the URL
+    /// lives (two at once under one id), and released once it is dead; a
+    /// lifetime the helper would refuse is refused before the slot is used.
+    #[tokio::test]
+    async fn a_presigned_url_is_scrubbed_while_it_lives() {
+        use crate::security::broker::slot::presigned;
+        use crate::security::registry::registry;
+        use cairn_storage::signing::{S3RequestSigner, SignerError};
+        let orch = installed().await;
+        let name = "s3.presigned";
+        supply_fields(
+            &orch,
+            name,
+            &[("accessKeyId", AWS_ACCESS), ("secretAccessKey", AWS_SECRET)],
+        )
+        .await;
+        let store = Watched::over_process_store();
+        let signer = signer_for(&orch, &store, name).await;
+        for ttl in [0, 901] {
+            let request = presign_get(
+                &format!("{AUDIENCE}/cairn/a"),
+                std::time::Duration::from_secs(ttl),
+            );
+            assert_eq!(
+                signer.presign_url(&request).await.err(),
+                Some(SignerError::InvalidTtl)
+            );
+        }
+        assert_eq!(store.unseal_count(), 0);
+        let mut urls = Vec::new();
+        for (key, ttl) in [("a", 60), ("b", 120)] {
+            let request = presign_get(
+                &format!("{AUDIENCE}/cairn/{key}"),
+                std::time::Duration::from_secs(ttl),
+            );
+            urls.push(signer.presign_url(&request).await.unwrap());
+        }
+        let signature = |url: &cairn_storage::signing::PresignedUrl| {
+            url.expose()
+                .unwrap()
+                .query_pairs()
+                .find(|(key, _)| key == "X-Amz-Signature")
+                .unwrap()
+                .1
+                .into_owned()
+        };
+        let scrubbed = |text: &str| crate::security::Sanitizer::exact().text(text).into_owned();
+        for url in &urls {
+            let text = url.expose().unwrap().to_string();
+            assert!(!scrubbed(&text).contains(&signature(url)), "{text}");
+        }
+        let id = presigned::id(&SlotScope::Workspace, name);
+        let held = registry()
+            .metadata()
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .unwrap();
+        assert_eq!(held.values, 2);
+        let last = urls.iter().map(|url| url.expires_at()).max().unwrap();
+        presigned::prune(last + presigned::GRACE + std::time::Duration::from_secs(1));
+        assert!(!registry().metadata().iter().any(|entry| entry.id == id));
+        let text = urls[0].expose().unwrap().to_string();
+        assert!(scrubbed(&text).contains(&signature(&urls[0])));
+    }
+
+    /// A slot that declares `sessionToken` signs with it; one that does not
+    /// signs without; one missing `secretAccessKey` is refused.
+    #[tokio::test]
+    async fn the_session_token_is_optional_and_the_secret_key_is_not() {
+        use cairn_storage::signing::{S3RequestSigner, SignerError};
+        let orch = installed().await;
+        let store = Watched::over_process_store();
+        let request = get_object(&format!("{AUDIENCE}/cairn/key"));
+        let with = "s3.with-token";
+        supply_fields(
+            &orch,
+            with,
+            &[
+                ("accessKeyId", AWS_ACCESS),
+                ("secretAccessKey", AWS_SECRET),
+                ("sessionToken", AWS_TOKEN),
+            ],
+        )
+        .await;
+        let headers = signer_for(&orch, &store, with)
+            .await
+            .sign_request(&request)
+            .await
+            .unwrap()
+            .into_headers();
+        assert_eq!(
+            headers["authorization"].to_str().unwrap(),
+            authorization_with(AWS_ACCESS, AWS_SECRET, Some(AWS_TOKEN), &request)
+        );
+        assert_eq!(headers["x-amz-security-token"], AWS_TOKEN);
+
+        let without = "s3.without-token";
+        let filed = file_slot(&orch, without, false).await;
+        supply(&orch, &filed.request, SECRET).await.unwrap();
+        let headers = signer_for(&orch, &store, without)
+            .await
+            .sign_request(&request)
+            .await
+            .unwrap()
+            .into_headers();
+        assert!(headers.get("x-amz-security-token").is_none());
+
+        let missing = "s3.no-secret";
+        supply_fields(&orch, missing, &[("accessKeyId", AWS_ACCESS)]).await;
+        let unseals = store.unseal_count();
+        assert_eq!(
+            signer_for(&orch, &store, missing)
+                .await
+                .sign_request(&request)
+                .await
+                .err(),
+            Some(SignerError::Denied(crate::security::broker::slot::refusal(
+                missing
+            )))
+        );
+        assert_eq!(store.unseal_count(), unseals);
     }
 
     const LINEAR_TOKEN: &str = "lin_api_wJalrXUtnFEMIK7MDENGbPxRfiCY";
@@ -6224,6 +6924,7 @@ mod secret_slot_supply {
             &SlotScope::Workspace,
             slot,
             &["token".to_string()],
+            &[],
             crate::security::broker::slot::mcp_consumer(server, config),
             crate::security::broker::slot::mcp_audience(config).unwrap(),
             None,
@@ -6231,6 +6932,7 @@ mod secret_slot_supply {
         )
         .await
         .map(|values| values.field("token").unwrap().expose().to_string())
+        .map_err(|error| error.to_string())
     }
 
     async fn connect(
@@ -6392,6 +7094,7 @@ mod secret_slot_supply {
             inner: crate::security::secret_store::backend().unwrap(),
             unseals: Default::default(),
             locked: Default::default(),
+            pause: Default::default(),
         });
         let dyn_store = || Some(store.clone() as Arc<dyn cairn_secret_store::SecretBackend>);
         assert_eq!(

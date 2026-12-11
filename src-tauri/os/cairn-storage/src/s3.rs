@@ -201,17 +201,21 @@ impl S3Backend {
                 payload_sha256: format!("{:x}", Sha256::digest(&body)),
                 signing_time: (self.options.clock)(),
             };
+            // A signing failure returns at once and is never retried: a
+            // refused grant or a locked store answers the same on every
+            // attempt, and each attempt would journal another slot use.
             let signed = self
                 .signer
                 .sign_request(&request)
+                .await
                 .map_err(|error| match error {
                     crate::signing::SignerError::InvalidRequest(_)
                     | crate::signing::SignerError::InvalidTtl
                     | crate::signing::SignerError::Expired => {
                         StorageError::InvalidInput("signing request")
                     }
-                    crate::signing::SignerError::Unavailable => StorageError::Offline,
-                    crate::signing::SignerError::Denied => StorageError::Authentication,
+                    error @ (crate::signing::SignerError::Unavailable(_)
+                    | crate::signing::SignerError::Denied(_)) => StorageError::Signing(error),
                 })?;
             let mut sent_headers = headers.clone();
             sent_headers.extend(signed.into_headers());

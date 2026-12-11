@@ -40,6 +40,7 @@ pub mod merge_requests;
 pub mod messages;
 pub mod navigation;
 pub mod notifications;
+pub mod object_storage;
 pub mod operator;
 pub mod operator_requests;
 pub mod pages;

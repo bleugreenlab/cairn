@@ -318,6 +318,7 @@ mod tests {
         reads: AtomicUsize,
         deletes: AtomicUsize,
         offline: AtomicBool,
+        refused: AtomicBool,
     }
     #[async_trait]
     impl BlobBackend for Remote {
@@ -328,6 +329,11 @@ mod tests {
             self.reads.fetch_add(1, Ordering::SeqCst);
             if self.offline.load(Ordering::SeqCst) {
                 return Err(StorageError::Offline);
+            }
+            if self.refused.load(Ordering::SeqCst) {
+                return Err(StorageError::Signing(crate::signing::SignerError::Denied(
+                    REFUSAL.into(),
+                )));
             }
             Ok(self.objects.lock().await.get(key).cloned())
         }
@@ -367,6 +373,29 @@ mod tests {
     }
     fn path(root: &std::path::Path, hash: &str) -> PathBuf {
         root.join("objects").join(&hash[..2]).join(hash)
+    }
+
+    const REFUSAL: &str = "This consumer cannot use secret slot s3.cairn. File a secret_slot request naming this consumer and audience; the operator decides.";
+
+    /// A signer's refusal reaches the content store's caller as its own
+    /// sentence, and a warm local copy is still served while the remote
+    /// refuses.
+    #[tokio::test]
+    async fn a_signing_refusal_keeps_its_sentence_and_spares_the_warm_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("cache");
+        let remote = Arc::new(Remote::default());
+        let store = TieredContentStore::open(remote.clone(), root, 100)
+            .await
+            .unwrap();
+        let warm = content_hash(b"warm");
+        store.put(&warm, b"warm").await.unwrap();
+        remote.refused.store(true, Ordering::SeqCst);
+        assert_eq!(store.get(&warm).await.unwrap().unwrap(), b"warm");
+        match store.get(&content_hash(b"cold")).await {
+            Err(ContentStoreError::Remote(message)) => assert_eq!(message, REFUSAL),
+            other => panic!("expected the refusal, got {:?}", other.map(|_| ())),
+        }
     }
 
     #[tokio::test]

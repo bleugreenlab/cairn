@@ -1,11 +1,13 @@
 //! AWS Signature Version 4 for S3, without custody of credentials.
 //!
 //! Storage never owns an access key. A caller injects an [`S3RequestSigner`];
-//! the future credential broker implements it by resolving a credential slot,
-//! validating the exact request origin against its standing grant, and calling
-//! the pure helpers here with borrowed [`SigningCredentials`] for the duration
-//! of one call. The only key-owning signer, `StaticCredentialsSigner`, exists
-//! under `cfg(any(test, feature = "test-utils"))`.
+//! the credential broker's `broker::slot::s3_signer` (in cairn-core)
+//! implements it by checking the exact request origin, resolving a secret slot
+//! through its standing grant, and calling the pure helpers here with borrowed
+//! [`SigningCredentials`] for the duration of one call. The grant check reads
+//! the database, so the trait is async. The only key-owning signer,
+//! `StaticCredentialsSigner`, exists under
+//! `cfg(any(test, feature = "test-utils"))`.
 //!
 //! The signed description is the request that is sent. Host comes from the URL
 //! (including a non-default port and a virtual-hosted bucket label), the
@@ -41,6 +43,11 @@ const DERIVED_HEADERS: [&str; 5] = [
 ];
 
 /// Signing failures. Messages never carry URLs, header values or credentials.
+///
+/// `Unavailable` and `Denied` carry the signer's own sentence (the credential
+/// store's reason, or the broker's one refusal), so an operator can tell a
+/// refused grant from a remote 403. The signer authors it and never puts a
+/// URL, header or credential in it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SignerError {
     #[error("invalid signing request: {0}")]
@@ -49,17 +56,21 @@ pub enum SignerError {
     InvalidTtl,
     #[error("presigned URL has expired")]
     Expired,
-    #[error("signing credentials are unavailable")]
-    Unavailable,
-    #[error("signing is not authorized for this request")]
-    Denied,
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    Denied(String),
 }
 
 /// Signs S3 requests on behalf of storage. Implementations decide whether the
 /// exact request may be signed; storage holds only this capability.
+#[async_trait::async_trait]
 pub trait S3RequestSigner: Send + Sync {
-    fn sign_request(&self, request: &SignableS3Request) -> Result<SignedS3Headers, SignerError>;
-    fn presign_url(&self, request: &PresignS3Request) -> Result<PresignedUrl, SignerError>;
+    async fn sign_request(
+        &self,
+        request: &SignableS3Request,
+    ) -> Result<SignedS3Headers, SignerError>;
+    async fn presign_url(&self, request: &PresignS3Request) -> Result<PresignedUrl, SignerError>;
 }
 
 /// The final request as it will be transmitted.
@@ -613,12 +624,16 @@ impl StaticCredentialsSigner {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
+#[async_trait::async_trait]
 impl S3RequestSigner for StaticCredentialsSigner {
-    fn sign_request(&self, request: &SignableS3Request) -> Result<SignedS3Headers, SignerError> {
+    async fn sign_request(
+        &self,
+        request: &SignableS3Request,
+    ) -> Result<SignedS3Headers, SignerError> {
         sign_request_with(&self.credentials()?, request)
     }
 
-    fn presign_url(&self, request: &PresignS3Request) -> Result<PresignedUrl, SignerError> {
+    async fn presign_url(&self, request: &PresignS3Request) -> Result<PresignedUrl, SignerError> {
         presign_url_with(&self.credentials()?, request)
     }
 }

@@ -55,16 +55,23 @@ impl Drop for Server {
     }
 }
 async fn serve(app: Router, options: S3Options) -> (S3Backend, Server) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-    let server = Server(tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    }));
     let signer = Arc::new(crate::signing::StaticCredentialsSigner::new(
         "test-access",
         "test-secret",
         None,
     ));
+    serve_signed(app, options, signer).await
+}
+async fn serve_signed(
+    app: Router,
+    options: S3Options,
+    signer: Arc<dyn S3RequestSigner>,
+) -> (S3Backend, Server) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let server = Server(tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    }));
     let backend = S3Backend::new(
         endpoint,
         "bucket".into(),
@@ -104,6 +111,53 @@ fn part() -> Reply {
 fn completed() -> Reply {
     ok("<CompleteMultipartUploadResult><ETag>\"not-a-hash\"</ETag></CompleteMultipartUploadResult>")
 }
+/// A signer that refuses every request with a fixed error, counting calls.
+struct Refusing {
+    error: crate::signing::SignerError,
+    calls: std::sync::atomic::AtomicUsize,
+}
+#[async_trait]
+impl S3RequestSigner for Refusing {
+    async fn sign_request(
+        &self,
+        _: &SignableS3Request,
+    ) -> Result<crate::signing::SignedS3Headers, crate::signing::SignerError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(self.error.clone())
+    }
+    async fn presign_url(
+        &self,
+        _: &crate::signing::PresignS3Request,
+    ) -> Result<crate::signing::PresignedUrl, crate::signing::SignerError> {
+        unimplemented!()
+    }
+}
+
+/// A refused or unavailable signer ends the operation at its first call with
+/// its own sentence: nothing is sent and nothing is retried, so a refused
+/// grant costs one slot use per operation, not one per attempt.
+#[tokio::test]
+async fn a_signing_refusal_is_returned_at_once_and_never_retried() {
+    use crate::signing::SignerError;
+    for error in [
+        SignerError::Denied("This consumer cannot use secret slot s3.cairn.".into()),
+        SignerError::Unavailable("The secret store cannot answer: locked".into()),
+    ] {
+        let state = Arc::new(Mock::default());
+        let app = Router::new().fallback(handle).with_state(state.clone());
+        let signer = Arc::new(Refusing {
+            error: error.clone(),
+            calls: Default::default(),
+        });
+        let (backend, _server) = serve_signed(app, test_options(), signer.clone()).await;
+        let refused = backend.get_bytes("x").await.unwrap_err();
+        assert_eq!(refused.to_string(), error.to_string());
+        assert!(matches!(refused, StorageError::Signing(ref e) if *e == error));
+        assert_eq!(signer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(state.seen.lock().unwrap().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn object_wire_encoding_ranges_and_errors() {
     let (backend, state, _server) = setup(vec![

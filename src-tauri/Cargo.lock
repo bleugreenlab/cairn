@@ -1175,6 +1175,7 @@ dependencies = [
  "cairn-sandbox",
  "cairn-secret-store",
  "cairn-session",
+ "cairn-storage",
  "cairn-symbols",
  "cairn-tls",
  "cairn-tokenize",

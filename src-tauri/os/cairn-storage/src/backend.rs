@@ -31,6 +31,11 @@ pub enum StorageError {
     AmbiguousOutcome,
     #[error("{primary}; multipart cleanup failed")]
     CleanupFailed { primary: Box<StorageError> },
+    /// The signer refused or could not answer, with its own sentence. Never
+    /// retried; distinct from [`Self::Authentication`], which is the remote's
+    /// refusal of a signed request.
+    #[error("{0}")]
+    Signing(crate::signing::SignerError),
 }
 /// Safe HTTP operation context; never contains a signed URL or object key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

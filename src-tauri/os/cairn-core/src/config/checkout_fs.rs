@@ -315,6 +315,9 @@ mod imp {
             )
             .map_err(|error| Fail::Io(phrase(error)))?;
             let mut file = std::fs::File::from(fd);
+            // `st_mode` is a `u32` on Linux but a `u16` on macOS, so the
+            // widening is a no-op only on some targets.
+            #[allow(clippy::useless_conversion)]
             let mode = rustix::fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)
                 .ok()
                 .filter(|stat| FileType::from_raw_mode(stat.st_mode as _) == FileType::RegularFile)

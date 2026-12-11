@@ -95,6 +95,9 @@ cairn-tokenize = { path = "../cairn-tokenize" }
 cairn-web = { path = "../cairn-web" }
 cairn-sandbox = { path = "../cairn-sandbox" }
 cairn-secret-store = { path = "../cairn-secret-store" }
+# Object storage: the broker signs its S3 requests from a secret slot, and
+# `object_storage` builds the configured backend around that signer.
+cairn-storage = { path = "../cairn-storage" }
 ignore = "0.4"
 globset = "0.4"
 # The line merge the ordered-set landing merge re-runs around merged lists.

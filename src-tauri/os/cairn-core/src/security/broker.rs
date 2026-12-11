@@ -1611,9 +1611,37 @@ pub mod slot {
     ) -> Result<SlotValues, String> {
         let backend = store::backend().map_err(|error| unavailable(name, &error))?;
         resolve_in(
-            &*backend, db, scope, name, fields, consumer, audience, run_id, purpose,
+            &*backend,
+            db,
+            scope,
+            name,
+            fields,
+            &[],
+            consumer,
+            audience,
+            run_id,
+            purpose,
         )
         .await
+        .map_err(|error| error.to_string())
+    }
+
+    /// Why a use of a slot resolved nothing. Its text is what the caller is
+    /// told: the one [`refusal`] sentence, or the store's own reason.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum SlotUseError {
+        /// This consumer may not use the slot, whatever the cause.
+        Refused(String),
+        /// The store could not answer: the same for every caller.
+        StoreUnavailable(String),
+    }
+
+    impl std::fmt::Display for SlotUseError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Refused(text) | Self::StoreUnavailable(text) => f.write_str(text),
+            }
+        }
     }
 
     /// Which consumer and audience [`admit`] asks about.
@@ -1804,6 +1832,10 @@ pub mod slot {
     /// [`resolve`] against a given store: [`admit`], journaled, and only then
     /// the unseal, refused if the slot has moved past the generation
     /// authorized.
+    ///
+    /// `fields` must all be declared by the slot, or the use is refused;
+    /// each of `optional` is resolved too when the slot declares it, and is
+    /// otherwise simply absent from the values.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn resolve_in(
         backend: &dyn SecretBackend,
@@ -1811,16 +1843,17 @@ pub mod slot {
         scope: &SlotScope,
         name: &str,
         fields: &[String],
+        optional: &[String],
         consumer: SlotConsumer,
         audience: Option<HttpOrigin>,
         run_id: Option<&str>,
         purpose: &str,
-    ) -> Result<SlotValues, String> {
+    ) -> Result<SlotValues, SlotUseError> {
         let refuse = |cause: String| {
             log::warn!("secret slot {name} refused for {purpose}: {cause}");
-            refusal(name)
+            SlotUseError::Refused(refusal(name))
         };
-        let Admitted { meta, .. } = admit(
+        let Admitted { meta, row, .. } = admit(
             backend,
             db,
             scope,
@@ -1832,10 +1865,20 @@ pub mod slot {
         )
         .await
         .map_err(|refused| match refused {
-            Refused::Unavailable(reason) | Refused::Denied(reason) => reason,
+            Refused::Unavailable(reason) => SlotUseError::StoreUnavailable(reason),
+            Refused::Denied(reason) => SlotUseError::Refused(reason),
             Refused::Absent => refuse("the store holds no slot".into()),
         })?;
-        let wanted: Vec<&str> = fields.iter().map(String::as_str).collect();
+        let declared = |field: &String| row.fields.iter().any(|known| known.name == *field);
+        let wanted: Vec<&str> = fields
+            .iter()
+            .chain(
+                optional
+                    .iter()
+                    .filter(|field| declared(field) && !fields.contains(field)),
+            )
+            .map(String::as_str)
+            .collect();
         // Only an admitted caller reaches the unseal, so a store failure here
         // (a value that needs entering again) may carry the store's reason.
         match store::resolve_with(
@@ -1846,23 +1889,394 @@ pub mod slot {
             &|field| source(scope, name, field),
             purpose,
         )
-        .map_err(|error| unavailable(name, &error))?
+        .map_err(|error| SlotUseError::StoreUnavailable(unavailable(name, &error)))?
         {
             store::SlotFields::Absent => Err(refuse("the slot left the store".into())),
             store::SlotFields::Moved { generation } => Err(refuse(format!(
                 "rotated to generation {generation} after generation {} was authorized",
                 meta.generation
             ))),
-            store::SlotFields::Resolved { mut values, .. } => {
-                let mut resolved = BTreeMap::new();
-                for field in fields {
-                    let value = values
-                        .remove(field.as_str())
-                        .ok_or_else(|| refuse(format!("field {field} is absent")))?;
-                    resolved.insert(field.clone(), value);
+            store::SlotFields::Resolved { values, .. } => {
+                if let Some(field) = fields.iter().find(|field| !values.contains_key(*field)) {
+                    return Err(refuse(format!("field {field} is absent")));
                 }
-                Ok(SlotValues { values: resolved })
+                Ok(SlotValues { values })
             }
+        }
+    }
+
+    /// Where a storage backend sends its S3 requests: the endpoint, bucket
+    /// and region its configuration names, and whether the bucket rides in
+    /// the path or the host.
+    pub struct S3Target {
+        pub endpoint: url::Url,
+        pub bucket: String,
+        pub region: String,
+        pub path_style: bool,
+    }
+
+    const S3_SIGN: &str = "storage_backend sign";
+    const S3_PRESIGN: &str = "storage_backend presign";
+    const S3_ACCESS_KEY: &str = "accessKeyId";
+    const S3_SECRET_KEY: &str = "secretAccessKey";
+    const S3_SESSION_TOKEN: &str = "sessionToken";
+
+    /// Which secret store a signer resolves through: the process's, looked up
+    /// on every call because it opens beside startup, or (in tests) a given
+    /// one.
+    pub(crate) enum StoreSource {
+        Global,
+        #[cfg(test)]
+        Fixed(Arc<dyn SecretBackend>),
+    }
+
+    impl StoreSource {
+        fn backend(&self) -> Result<Arc<dyn SecretBackend>, Unavailable> {
+            match self {
+                Self::Global => store::backend(),
+                #[cfg(test)]
+                Self::Fixed(backend) => Ok(backend.clone()),
+            }
+        }
+    }
+
+    /// The signer a storage backend is given: it signs S3 requests with the
+    /// secret slot `credentials` names, for the one origin `target` sends to.
+    ///
+    /// Nothing is looked up, granted or unsealed here. Every signing call
+    /// checks the request's exact origin first (reading nothing), then uses
+    /// the slot as [`SlotConsumer::StorageBackend`] through [`resolve_in`]:
+    /// the store's lookup, the standing grant against that generation
+    /// (journaled), the generation-pinned unseal and registration. The
+    /// credentials are borrowed for that one call and dropped before it
+    /// returns. There is no other source of keys: no environment, no file, no
+    /// fallback.
+    pub async fn s3_signer(
+        db: Arc<LocalDb>,
+        credentials: &cairn_config::storage::CredentialSlotRef,
+        target: &S3Target,
+    ) -> Result<Arc<dyn cairn_storage::signing::S3RequestSigner>, String> {
+        Ok(Arc::new(
+            s3_signer_in(StoreSource::Global, db, credentials, target).await?,
+        ))
+    }
+
+    pub(crate) async fn s3_signer_in(
+        store: StoreSource,
+        db: Arc<LocalDb>,
+        credentials: &cairn_config::storage::CredentialSlotRef,
+        target: &S3Target,
+    ) -> Result<SlotS3Signer, String> {
+        let scope = match &credentials.project {
+            None => SlotScope::Workspace,
+            Some(project) => SlotScope::Project {
+                project_id: project_id(&db, project).await?,
+            },
+        };
+        Ok(SlotS3Signer {
+            db,
+            scope,
+            name: credentials.slot.clone(),
+            origin: s3_origin(target)?,
+            region: target.region.clone(),
+            bucket: target.bucket.clone(),
+            path_style: target.path_style,
+            store,
+        })
+    }
+
+    /// The project a storage configuration names, by id or by key, as the
+    /// slot's scope records it (the id).
+    async fn project_id(db: &LocalDb, project: &str) -> Result<String, String> {
+        db.query_opt(
+            "SELECT id FROM projects WHERE id=?1 OR lower(key)=?1 LIMIT 1".to_string(),
+            (project.to_string(),),
+            |row| crate::storage::RowExt::text(row, 0),
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("storage credentials name project {project}, which is not known"))
+    }
+
+    /// The one origin a storage backend's requests go to: the endpoint's for
+    /// path-style buckets, the bucket's own host under it for virtual-hosted
+    /// ones. Each is a different audience; neither covers the other.
+    pub fn s3_origin(target: &S3Target) -> Result<HttpOrigin, String> {
+        let mut url = target.endpoint.clone();
+        if !target.path_style {
+            let host = url
+                .host_str()
+                .ok_or("the storage endpoint names no host")?
+                .to_string();
+            url.set_host(Some(&format!("{}.{host}", target.bucket)))
+                .map_err(|_| "the storage bucket does not make a host name".to_string())?;
+        }
+        HttpOrigin::of_url(url.as_str())
+            .map_err(|_| "the storage endpoint is not an http(s) origin".to_string())
+    }
+
+    /// [`s3_signer`]'s signer. Holds no credential: only where the slot is,
+    /// and the origin, region and bucket it may sign for.
+    pub(crate) struct SlotS3Signer {
+        db: Arc<LocalDb>,
+        scope: SlotScope,
+        name: String,
+        origin: HttpOrigin,
+        region: String,
+        bucket: String,
+        path_style: bool,
+        store: StoreSource,
+    }
+
+    impl SlotS3Signer {
+        /// Why `url` is outside what this signer may sign, if it is: on a
+        /// path-style endpoint another bucket shares the origin, so the path
+        /// must sit in the configured bucket. A presigned URL is a bearer
+        /// credential, so it must also name exactly one object, with no
+        /// query (a bucket listing or subresource is never presigned).
+        fn out_of_bounds(&self, url: &url::Url, presign: bool) -> Option<&'static str> {
+            let path = url.path();
+            let key = if self.path_style {
+                match path.strip_prefix(&format!("/{}", self.bucket)) {
+                    Some("") => "",
+                    Some(rest) if rest.starts_with('/') => &rest[1..],
+                    _ => return Some("the request is for another bucket"),
+                }
+            } else {
+                path.strip_prefix('/').unwrap_or(path)
+            };
+            if presign && key.is_empty() {
+                return Some("a presigned URL must name one object");
+            }
+            if presign && url.query().is_some() {
+                return Some("a presigned URL may not carry a query");
+            }
+            None
+        }
+
+        /// The slot's fields for one request to `url` in `region`, or why
+        /// not. A request to any origin or region but the bound one is
+        /// refused before the store, the grant or the database is read.
+        async fn resolve(
+            &self,
+            url: &url::Url,
+            region: &str,
+            purpose: &str,
+        ) -> Result<SlotValues, cairn_storage::signing::SignerError> {
+            use cairn_storage::signing::SignerError;
+            let name = &self.name;
+            // `of_url`'s error quotes the URL, which can name an object key,
+            // so only the origin is ever logged.
+            let Ok(origin) = HttpOrigin::of_url(url.as_str()) else {
+                log::warn!(
+                    "secret slot {name} refused for {purpose}: the request has no http(s) origin"
+                );
+                return Err(SignerError::Denied(refusal(name)));
+            };
+            if origin != self.origin {
+                log::warn!(
+                    "secret slot {name} refused for {purpose}: the request goes to {origin}, not {}",
+                    self.origin
+                );
+                return Err(SignerError::Denied(refusal(name)));
+            }
+            if region != self.region {
+                log::warn!(
+                    "secret slot {name} refused for {purpose}: the request is scoped to another region"
+                );
+                return Err(SignerError::Denied(refusal(name)));
+            }
+            let backend = self
+                .store
+                .backend()
+                .map_err(|error| SignerError::Unavailable(unavailable(name, &error)))?;
+            resolve_in(
+                &*backend,
+                &self.db,
+                &self.scope,
+                name,
+                &[S3_ACCESS_KEY.to_string(), S3_SECRET_KEY.to_string()],
+                &[S3_SESSION_TOKEN.to_string()],
+                SlotConsumer::StorageBackend,
+                Some(origin),
+                None,
+                purpose,
+            )
+            .await
+            .map_err(|error| match error {
+                SlotUseError::Refused(text) => SignerError::Denied(text),
+                SlotUseError::StoreUnavailable(text) => SignerError::Unavailable(text),
+            })
+        }
+
+        /// Run `sign` with credentials borrowed from `values` for the call.
+        fn with_credentials<T>(
+            &self,
+            values: &SlotValues,
+            sign: impl FnOnce(
+                &cairn_storage::signing::SigningCredentials<'_>,
+            ) -> Result<T, cairn_storage::signing::SignerError>,
+        ) -> Result<T, cairn_storage::signing::SignerError> {
+            let field = |field: &str| values.field(field).map(BrokeredSecret::expose);
+            let (Some(access), Some(secret)) = (field(S3_ACCESS_KEY), field(S3_SECRET_KEY)) else {
+                return Err(cairn_storage::signing::SignerError::Denied(refusal(
+                    &self.name,
+                )));
+            };
+            sign(&cairn_storage::signing::SigningCredentials::new(
+                access,
+                secret,
+                field(S3_SESSION_TOKEN),
+            )?)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl cairn_storage::signing::S3RequestSigner for SlotS3Signer {
+        async fn sign_request(
+            &self,
+            request: &cairn_storage::signing::SignableS3Request,
+        ) -> Result<cairn_storage::signing::SignedS3Headers, cairn_storage::signing::SignerError>
+        {
+            if let Some(cause) = self.out_of_bounds(&request.url, false) {
+                log::warn!("secret slot {} refused for {S3_SIGN}: {cause}", self.name);
+                return Err(cairn_storage::signing::SignerError::Denied(refusal(
+                    &self.name,
+                )));
+            }
+            let values = self.resolve(&request.url, &request.region, S3_SIGN).await?;
+            self.with_credentials(&values, |credentials| {
+                cairn_storage::signing::sign_request_with(credentials, request)
+            })
+        }
+
+        async fn presign_url(
+            &self,
+            request: &cairn_storage::signing::PresignS3Request,
+        ) -> Result<cairn_storage::signing::PresignedUrl, cairn_storage::signing::SignerError>
+        {
+            use cairn_storage::signing::SignerError;
+            // A lifetime or method the helper would refuse is refused before
+            // the slot is touched.
+            let ttl = request.ttl;
+            if ttl.subsec_nanos() != 0
+                || ttl.is_zero()
+                || ttl > cairn_storage::signing::MAX_PRESIGN_TTL
+            {
+                return Err(SignerError::InvalidTtl);
+            }
+            if !matches!(
+                request.method,
+                reqwest::Method::GET | reqwest::Method::PUT | reqwest::Method::HEAD
+            ) {
+                return Err(SignerError::InvalidRequest("presign method"));
+            }
+            // A URL already dead when signed could not be held for scrubbing.
+            if request
+                .signing_time
+                .checked_add(ttl)
+                .is_none_or(|expires| expires <= std::time::SystemTime::now())
+            {
+                return Err(SignerError::Expired);
+            }
+            if let Some(cause) = self.out_of_bounds(&request.url, true) {
+                log::warn!(
+                    "secret slot {} refused for {S3_PRESIGN}: {cause}",
+                    self.name
+                );
+                return Err(SignerError::Denied(refusal(&self.name)));
+            }
+            let values = self
+                .resolve(&request.url, &request.region, S3_PRESIGN)
+                .await?;
+            let url = self.with_credentials(&values, |credentials| {
+                cairn_storage::signing::presign_url_with(credentials, request)
+            })?;
+            // Only a URL whose signature is held for scrubbing is returned.
+            presigned::hold(&self.scope, &self.name, &url)?;
+            Ok(url)
+        }
+    }
+
+    /// Presigned URLs stay scrubbed for as long as they authorize anything.
+    ///
+    /// A URL is a bearer credential only through its `X-Amz-Signature`, so
+    /// that (64 lowercase hex characters, which survive percent-encoding,
+    /// reordering and quoting) is what is registered, not the whole URL. Each
+    /// is held until its expiry plus a clock-skew grace, then released, so
+    /// the held set stays bounded by the URLs still alive.
+    pub(crate) mod presigned {
+        use std::sync::Mutex;
+        use std::time::{Duration, SystemTime};
+
+        use cairn_common::secret_slot::SlotScope;
+        use cairn_storage::signing::{PresignedUrl, SignerError};
+
+        use crate::security::registry::{registry, SecretGuard};
+        use crate::security::{SecretCategory, SecretId, SecretMaterial};
+
+        /// How long past its expiry a URL stays scrubbed: a server whose
+        /// clock runs behind still honours it for that long.
+        pub(crate) const GRACE: Duration = Duration::from_secs(60);
+
+        static HELD: Mutex<Vec<(SystemTime, SecretGuard<'static>)>> = Mutex::new(Vec::new());
+
+        pub(crate) fn id(scope: &SlotScope, name: &str) -> SecretId {
+            SecretId::new(format!("s3-presigned:{}/{name}", scope.key()))
+        }
+
+        /// Register `url`'s signature until it is dead, pruning the dead.
+        /// Fails closed: a URL that is already expired, carries no signature,
+        /// or whose signature the registry refuses is an error, and the
+        /// caller drops it rather than hand out an unprotected bearer URL.
+        pub(super) fn hold(
+            scope: &SlotScope,
+            name: &str,
+            url: &PresignedUrl,
+        ) -> Result<(), SignerError> {
+            prune(SystemTime::now());
+            let exposed = url.expose()?;
+            let signature = exposed
+                .query_pairs()
+                .find(|(key, _)| key == "X-Amz-Signature")
+                .map(|(_, value)| value.into_owned())
+                .ok_or(SignerError::InvalidRequest("presigned query"))?;
+            let id = id(scope, name);
+            let guard = registry()
+                .register(
+                    id.clone(),
+                    SecretCategory::ProviderToken,
+                    format!("storage_backend presign ({})", scope.key()),
+                    SecretMaterial::from_string(signature),
+                )
+                .map_err(|error| {
+                    log::warn!("presigned URL signature for {id} not registered: {error}");
+                    SignerError::InvalidRequest("presigned signature cannot be held for scrubbing")
+                })?;
+            let dead_at = url.expires_at() + GRACE;
+            let mut held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            held.push((dead_at, guard));
+            let latest = held
+                .iter()
+                .filter(|(_, guard)| *guard.id() == id)
+                .map(|(dead_at, _)| *dead_at)
+                .max()
+                .unwrap_or(dead_at);
+            registry().set_expiry(
+                &id,
+                latest
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .ok()
+                    .map(|since| since.as_secs() as i64),
+            );
+            Ok(())
+        }
+
+        /// Release every signature whose URL (with its grace) is dead at `now`.
+        pub(crate) fn prune(now: SystemTime) {
+            HELD.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|(dead_at, _)| *dead_at > now);
         }
     }
 

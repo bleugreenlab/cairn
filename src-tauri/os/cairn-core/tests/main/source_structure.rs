@@ -1008,6 +1008,92 @@ fn the_github_app_key_is_signed_with_only_in_the_broker() {
     );
 }
 
+/// S3 signing credentials are built and used only inside the broker's slot
+/// signer, beside storage's signing module that defines them and its contract
+/// test. The scan asserts it reaches the storage crate, so the ban cannot pass
+/// by not looking.
+#[test]
+fn s3_credentials_are_signed_with_only_in_the_broker() {
+    let files = workspace_rust_files();
+    assert!(
+        files.iter().any(|(path, _)| path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .ends_with("cairn-storage/src/signing.rs")),
+        "the source scan must include cairn-storage"
+    );
+    let offenders = offenders_outside(
+        &files,
+        &[
+            "SigningCredentials::new",
+            "sign_request_with(",
+            "presign_url_with(",
+        ],
+        &[
+            "security/broker.rs",
+            "cairn-storage/src/signing.rs",
+            "cairn-storage/tests/signing_contract.rs",
+        ],
+    );
+    assert!(
+        offenders.is_empty(),
+        "S3 signing credentials must be built and used only inside broker::slot: {offenders:?}"
+    );
+}
+
+/// The key-owning `StaticCredentialsSigner` exists only under cairn-storage's
+/// `test-utils`, so no manifest may enable that feature outside a
+/// dev-dependency or a test-only feature (`test-utils`, and the generated
+/// workspace-hack's `ws-*` forwarders for scoped test builds).
+#[test]
+fn no_production_build_enables_the_key_owning_s3_signer() {
+    fn manifests(dir: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if path.is_dir() {
+                if !matches!(name.to_string_lossy().as_ref(), "target" | "node_modules") {
+                    manifests(&path, found);
+                }
+            } else if name == "Cargo.toml" {
+                found.push(path);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    manifests(&workspace_root(), &mut found);
+    assert!(found
+        .iter()
+        .any(|path| path.ends_with("cairn-storage/Cargo.toml")));
+    let mut offenders = Vec::new();
+    for path in found {
+        let source = std::fs::read_to_string(&path).unwrap();
+        let mut section = String::new();
+        for (index, line) in source.lines().enumerate() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                section = line.to_string();
+                continue;
+            }
+            let enables = line.contains("cairn-storage/test-utils")
+                || (line.starts_with("cairn-storage") && line.contains("\"test-utils\""));
+            let test_only = section.contains("dev-dependencies")
+                || (section == "[features]"
+                    && (line.starts_with("test-utils") || line.starts_with("ws-")));
+            if enables && !test_only {
+                offenders.push(format!("{}:{}", path.display(), index + 1));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "cairn-storage/test-utils compiles a signer that owns keys: {offenders:?}"
+    );
+}
+
 /// Credential plaintext is unwrapped only where it is injected.
 ///
 /// `BrokeredSecret::expose` and `Presented::expose` are the ways brokered

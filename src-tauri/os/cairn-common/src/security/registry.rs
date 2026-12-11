@@ -409,8 +409,11 @@ impl SecretRegistry {
                 values: Vec::new(),
             });
             // Forms are a deterministic function of the value, so equal forms
-            // mean the same value.
-            let generation = match entry.values.iter_mut().find(|held| held.forms == forms) {
+            // mean the same value. Another hold on a value already held leaves
+            // the needle set as it was, so it publishes no new snapshot: a
+            // signer re-registering the same fields on every request must not
+            // rebuild the scrubber each time.
+            match entry.values.iter_mut().find(|held| held.forms == forms) {
                 Some(held) => {
                     held.holders += 1;
                     held.generation
@@ -422,11 +425,10 @@ impl SecretRegistry {
                         holders: 1,
                         forms,
                     });
+                    self.rebuild(&entries);
                     generation
                 }
-            };
-            self.rebuild(&entries);
-            generation
+            }
         };
         Ok(SecretGuard {
             registry: self,
@@ -971,6 +973,38 @@ mod tests {
                 && entry.rule == MatchRule::ExactJsonString
                 && entry.count == 1
         }));
+    }
+
+    /// Another hold on a value already held publishes no new snapshot; a new
+    /// value under the same id does.
+    #[test]
+    fn a_repeat_hold_does_not_rebuild_the_snapshot() {
+        let registry = local();
+        let id = SecretId::new("repeat");
+        let hold = || {
+            registry
+                .register(
+                    id.clone(),
+                    SecretCategory::ProviderKey,
+                    "test",
+                    material("wJalrXUtnFEMIK7MDENGbPxRfiCY"),
+                )
+                .unwrap()
+        };
+        let _first = hold();
+        let before = registry.snapshot();
+        let _second = hold();
+        assert!(Arc::ptr_eq(&before, &registry.snapshot()));
+        assert_eq!(registry.metadata()[0].holders, 2);
+        let _other = registry
+            .register(
+                id.clone(),
+                SecretCategory::ProviderKey,
+                "test",
+                material("q8Zr2LmXv9TpKs4NwYb7HcEe"),
+            )
+            .unwrap();
+        assert!(!Arc::ptr_eq(&before, &registry.snapshot()));
     }
 
     #[test]
