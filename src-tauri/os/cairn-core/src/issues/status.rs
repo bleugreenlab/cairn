@@ -900,7 +900,7 @@ pub(crate) const SETTLEMENT_STEP_STUCK: std::time::Duration = std::time::Duratio
 /// sequence, and a step held inline beside its stuck timer costs about twice
 /// its child in every caller's state and debug poll frame: enough to take the
 /// merge path past the 2 MiB a tokio worker has (`stack_headroom`).
-pub(crate) async fn settlement_step<T, F: std::future::Future<Output = T>>(
+pub(crate) async fn settlement_step<T, F: std::future::Future<Output = T> + Send>(
     subject: &str,
     step: &str,
     make: impl FnOnce() -> F,

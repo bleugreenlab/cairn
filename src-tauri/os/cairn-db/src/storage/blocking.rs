@@ -4,7 +4,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
 
 use cairn_platform::runtime_regions::hand_off_and_block;
-use cairn_platform::stack::off_frame;
+use cairn_platform::stack::off_frame_local;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 static BRIDGE_RUNTIME: OnceLock<Handle> = OnceLock::new();
@@ -111,7 +111,7 @@ where
     // Boxed because the future's state would otherwise land on the caller's
     // stack, which on a worker is already part-way down a task's poll.
     catch_unwind(AssertUnwindSafe(|| {
-        runtime.block_on(off_frame(make_future))
+        runtime.block_on(off_frame_local(make_future))
     }))
     .map_err(|payload| database_task_panicked(&*payload))?
 }

@@ -22,6 +22,14 @@
 //! awaits many times over, as `cairn-db`'s `LocalDb` entry points do. The cost
 //! is one allocation per call.
 //!
+//! The result is erased to `dyn Future`. A concrete `Pin<Box<Fut>>` would
+//! still name every child's future type inside the parent's, so a dispatcher
+//! with hundreds of arms would carry all of them through its borrow check and
+//! monomorphization graph; that, not code generation, dominated
+//! `cairn-resources`' compile time. The vtable costs one pointer per call.
+//! [`off_frame_local`] is the same for a future that is not `Send`, driven on
+//! the calling thread by `block_on`.
+//!
 //! On a deep chain, the lowest large child is the one to cut first. A child
 //! held inline is part of its parent's state, and so of every ancestor's, and
 //! each ancestor pays for it again in its poll frame.
@@ -58,6 +66,50 @@ use std::pin::Pin;
 /// because a closure capturing by mutable reference cannot let a borrow of it
 /// escape through its result.
 #[inline(never)]
-pub fn off_frame<Fut: Future>(make: impl FnOnce() -> Fut) -> Pin<Box<Fut>> {
+pub fn off_frame<'a, Fut: Future + Send + 'a>(
+    make: impl FnOnce() -> Fut,
+) -> Pin<Box<dyn Future<Output = Fut::Output> + Send + 'a>> {
     Box::pin(make())
+}
+
+/// [`off_frame`] for a future that is not `Send`, such as one a caller drives
+/// to completion on its own thread with `block_on`.
+#[inline(never)]
+pub fn off_frame_local<'a, Fut: Future + 'a>(
+    make: impl FnOnce() -> Fut,
+) -> Pin<Box<dyn Future<Output = Fut::Output> + 'a>> {
+    Box::pin(make())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
+
+    fn poll_ready<F: Future + ?Sized>(mut future: Pin<&mut F>) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("an immediately ready future returned Pending"),
+        }
+    }
+
+    fn assert_send<T: Send>(_: &T) {}
+
+    #[test]
+    fn off_frame_erases_to_a_send_future_borrowing_its_captures() {
+        let base = 40;
+        let borrowed = &base;
+        let mut future = off_frame(|| async move { *borrowed + 2 });
+        assert_send(&future);
+        assert_eq!(poll_ready(future.as_mut()), 42);
+    }
+
+    #[test]
+    fn off_frame_local_accepts_a_future_that_is_not_send() {
+        let shared = Rc::new(41);
+        let mut future = off_frame_local(move || async move { *shared + 1 });
+        assert_eq!(poll_ready(future.as_mut()), 42);
+    }
 }

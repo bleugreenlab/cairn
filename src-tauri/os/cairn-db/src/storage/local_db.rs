@@ -4718,10 +4718,10 @@ fn may_commit(sql: &str) -> bool {
 /// the poll it returned on. A commit that returned on a re-poll the engine
 /// never asked for was a lost wakeup that the re-poll contained; one that
 /// returned on an engine wake was a real wait that the re-poll only observed.
-fn watched_commit<T>(
-    commit: impl Future<Output = turso::Result<T>>,
-    slot: &ConnectionSlot,
-) -> impl Future<Output = turso::Result<T>> + Captures<&'_ ()> {
+fn watched_commit<'s, T: Send + 's>(
+    commit: impl Future<Output = turso::Result<T>> + Send + 's,
+    slot: &'s ConnectionSlot,
+) -> impl Future<Output = turso::Result<T>> + Send + Captures<&'s ()> {
     watched_commit_parts(commit, &slot.holder, &slot.gate)
 }
 
@@ -4749,11 +4749,11 @@ impl Drop for PendingCommit<'_> {
     }
 }
 
-fn watched_commit_parts<'s, T>(
-    commit: impl Future<Output = turso::Result<T>>,
+fn watched_commit_parts<'s, T: Send + 's>(
+    commit: impl Future<Output = turso::Result<T>> + Send + 's,
     holder: &'s Holder,
     gate: &'s ConnectionGate,
-) -> impl Future<Output = turso::Result<T>> + Captures<&'s ()> {
+) -> impl Future<Output = turso::Result<T>> + Send + Captures<&'s ()> {
     // Statements and row stepping both await this watch. Build its engine and
     // timer state off-frame so each caller carries only a pointer, including
     // in unoptimized builds where Box::pin alone leaves construction inline.
