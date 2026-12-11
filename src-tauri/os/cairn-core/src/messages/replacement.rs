@@ -384,6 +384,12 @@ pub fn replace_operator_delivery(
         (ReserveOutcome::Existing(prior), _) => return Ok(outcome_of(&prior)),
         (ReserveOutcome::Conflict(conflict), _) => return Ok(refused(conflict, &request.source)),
     };
+    #[cfg(any(test, feature = "test-utils"))]
+    super::replacement_lifecycle_tests::reach(
+        orch,
+        &request.job_id,
+        super::replacement_lifecycle_tests::LifecyclePoint::Reserved,
+    );
     emit_changed(orch, &db, &request.job_id);
     if let Err(failure) = drive(orch, &db, &operation, &request.source, fence) {
         if let Failure::Code(code, detail) = &failure {
@@ -761,6 +767,12 @@ fn drive(
         .map_err(|error| Failure::Code("install_failed", error))?
         .map_err(Failure::Conflict)?
     };
+    #[cfg(any(test, feature = "test-utils"))]
+    super::replacement_lifecycle_tests::reach(
+        orch,
+        &operation.job_id,
+        super::replacement_lifecycle_tests::LifecyclePoint::Installed,
+    );
     emit_changed(orch, db, &operation.job_id);
     let _ = orch.services.emitter.emit(
         "db-change",

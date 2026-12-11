@@ -121,9 +121,7 @@ async fn a_withdrawn_replacement_launch_keeps_the_correction_and_delivers_it_onc
         host_recording("replacement-withdrawn", false).await;
     job_with_answered_message(&orch, &db, job, 1).await;
     let request = edit_request(&orch, job, "k").await;
-    hook(&mut orch, installed_change(job), || {
-        panic!("host crash after install")
-    });
+    crash_at(&mut orch, job, LifecyclePoint::Installed);
     assert!(replace(&orch, request).await.is_err());
     let installed = operations(&db, job).await.remove(0);
     let session = installed.new_session_id.clone().unwrap();
@@ -243,9 +241,7 @@ async fn a_correction_queued_behind_a_reserved_edit_is_withheld_then_delivered_o
         host_recording("replacement-queued-blocked", false).await;
     job_with_answered_message(&orch, &db, job, 1).await;
     let first = edit_request(&orch, job, "first").await;
-    hook(&mut orch, installed_change(job), || {
-        panic!("host crash after install")
-    });
+    crash_at(&mut orch, job, LifecyclePoint::Installed);
     assert!(replace(&orch, first).await.is_err());
     let installed = operations(&db, job).await.remove(0);
     let turn = installed.new_turn_id.clone().unwrap();
@@ -307,7 +303,7 @@ async fn a_correction_queued_behind_a_reserved_edit_is_withheld_then_delivered_o
         source: AGAIN.into(),
     };
     let promoter = booted.clone();
-    hook(&mut booted, reserved_change, move || {
+    hook(&mut booted, job, LifecyclePoint::Reserved, move || {
         promoter.mark_startup_recovery_ready();
         cairn_core::execution::jobs::promote_private_lanes_for_test(&promoter);
     });
@@ -1144,9 +1140,7 @@ async fn a_correction_held_until_readiness_is_delivered_once_on_its_run() {
         host_recording("replacement-held-ready", false).await;
     job_with_answered_message(&orch, &db, job, 1).await;
     let request = edit_request(&orch, job, "k").await;
-    hook(&mut orch, installed_change(job), || {
-        panic!("host crash after install")
-    });
+    crash_at(&mut orch, job, LifecyclePoint::Installed);
     assert!(replace(&orch, request).await.is_err());
     let installed = operations(&db, job).await.remove(0);
     let preallocated = installed.new_run_id.clone().unwrap();

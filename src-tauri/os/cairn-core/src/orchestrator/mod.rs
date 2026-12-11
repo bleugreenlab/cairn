@@ -798,6 +798,8 @@ impl OrchestratorBuilder {
         let orchestrator = Orchestrator {
             db: self.db,
             services: self.services,
+            #[cfg(any(test, feature = "test-utils"))]
+            replacement_lifecycle_hook: None,
             resources: self.resources,
             process_state: self.process_state,
             mcp_auth: self.mcp_auth,
@@ -1504,6 +1506,9 @@ pub struct Orchestrator {
     pub db: Arc<DbState>,
     /// Service abstractions (event emitter, process spawner, clock, filesystem)
     pub services: Arc<Services>,
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) replacement_lifecycle_hook:
+        Option<Arc<crate::messages::replacement_lifecycle_tests::LifecycleHook>>,
     /// The resource surface, which sits above the engine; see
     /// [`crate::resource_support::port`].
     resources: Arc<dyn crate::resource_support::port::ResourcePort>,

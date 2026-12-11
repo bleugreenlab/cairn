@@ -32,8 +32,7 @@ use crate::runs::queries::restart_resume_tests::{
     host_recording, reboot, reboot_recording, resume, seed_node_job, seed_turn,
 };
 use crate::runs::queries::RestartResumeSummary;
-use crate::services::testing::TestServicesBuilder;
-use crate::services::EventEmitter;
+use crate::services::testing::CapturingEmitter;
 use crate::storage::LocalDb;
 
 pub const TYPO: &str = "fix teh bug";
@@ -46,62 +45,58 @@ pub fn actor() -> cairn_common::identity::PrincipalRef {
     }
 }
 
-/// Runs `action` once, on the first emit `when` accepts. The action runs on the
-/// emitting thread, which is how a hook lands inside the replacement's own
-/// sequence: a send between reserve and stop, or a crash after a stage commits.
-type EmitFilter = Box<dyn Fn(&str, &serde_json::Value) -> bool + Send + Sync>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LifecyclePoint {
+    Reserved,
+    Installed,
+    RecoveryTurnCommitted,
+}
 
-struct OnEmit {
-    when: EmitFilter,
+pub(crate) struct LifecycleHook {
+    job: String,
+    point: LifecyclePoint,
     action: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-impl EventEmitter for OnEmit {
-    fn emit(&self, event: &str, payload: serde_json::Value) -> Result<(), String> {
-        if (self.when)(event, &payload) {
-            let action = self.action.lock().unwrap().take();
+/// Run an action once at a durable step, on the operation's own stack.
+/// Clones made after arming share the hook; a reboot starts without one.
+pub fn hook(
+    orch: &mut Orchestrator,
+    job: &str,
+    point: LifecyclePoint,
+    action: impl FnOnce() + Send + 'static,
+) {
+    orch.replacement_lifecycle_hook = Some(Arc::new(LifecycleHook {
+        job: job.into(),
+        point,
+        action: Mutex::new(Some(Box::new(action))),
+    }));
+}
+
+pub(crate) fn reach(orch: &Orchestrator, job: &str, point: LifecyclePoint) {
+    if let Some(hook) = &orch.replacement_lifecycle_hook {
+        if hook.job == job && hook.point == point {
+            let action = hook.action.lock().unwrap().take();
             if let Some(action) = action {
                 action();
             }
         }
-        Ok(())
-    }
-    fn emit_empty(&self, event: &str) -> Result<(), String> {
-        self.emit(event, serde_json::Value::Null)
     }
 }
 
-pub fn hook(
-    orch: &mut Orchestrator,
-    when: impl Fn(&str, &serde_json::Value) -> bool + Send + Sync + 'static,
-    action: impl FnOnce() + Send + 'static,
-) {
-    orch.services = Arc::new(
-        TestServicesBuilder::new()
-            .with_emitter(OnEmit {
-                when: Box::new(when),
-                action: Mutex::new(Some(Box::new(action))),
-            })
-            .build(),
-    );
+#[derive(Debug)]
+struct SimulatedHostCrash;
+
+pub fn crash_at(orch: &mut Orchestrator, job: &str, point: LifecyclePoint) {
+    hook(orch, job, point, || {
+        std::panic::resume_unwind(Box::new(SimulatedHostCrash));
+    });
 }
 
-/// The first journal change after reservation commits.
-pub fn reserved_change(event: &str, payload: &serde_json::Value) -> bool {
-    event == "db-change" && payload["table"] == "message_replacements"
-}
-
-/// The installed corrected event's change: emitted after the install
-/// transaction commits and before the installed turn is launched.
-pub fn installed_change(job: &str) -> impl Fn(&str, &serde_json::Value) -> bool + Send + Sync {
-    let old_session = format!("s-{job}");
-    move |event, payload| {
-        event == "db-change"
-            && payload["table"] == "events"
-            && payload["runId"].is_string()
-            && payload["sessionId"]
-                .as_str()
-                .is_some_and(|s| s != old_session)
+fn catch_crash<T>(operation: impl FnOnce() -> T) -> std::thread::Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)) {
+        Err(panic) if !panic.is::<SimulatedHostCrash>() => std::panic::resume_unwind(panic),
+        result => result,
     }
 }
 
@@ -255,13 +250,9 @@ pub async fn replace(
     request: ReplaceRequest,
 ) -> std::thread::Result<Result<ReplaceOutcome, String>> {
     let orch = orch.clone();
-    tokio::task::spawn_blocking(move || {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            replace_operator_delivery(&orch, request)
-        }))
-    })
-    .await
-    .unwrap()
+    tokio::task::spawn_blocking(move || catch_crash(|| replace_operator_delivery(&orch, request)))
+        .await
+        .unwrap()
 }
 
 /// The boot sweep a restarted host runs before readiness, at `boot_at`.
@@ -309,9 +300,7 @@ async fn crash_after_install_with(
     ReplacementOperation,
 ) {
     let request = edit_request(&orch, job, "k").await;
-    hook(&mut orch, installed_change(job), || {
-        panic!("host crash after install")
-    });
+    crash_at(&mut orch, job, LifecyclePoint::Installed);
     assert!(
         replace(&orch, request).await.is_err(),
         "the crash cut the replacement off"
@@ -562,7 +551,24 @@ pub async fn crash_after_install_running(
         prompts.lock().unwrap().is_empty(),
         "the provider received no input"
     );
+    finish_running_launch(&booted, db, installed.new_run_id.as_deref().unwrap()).await;
     (booted, backend, installed)
+}
+
+/// A running turn is published before admission becomes active. The next
+/// boot would preserve a still-starting launch rather than interrupt its turn.
+async fn finish_running_launch(orch: &Orchestrator, db: &LocalDb, run: &str) {
+    let lanes = orch.private_lanes.clone();
+    tokio::task::spawn_blocking(move || lanes.wait_for_passes())
+        .await
+        .unwrap();
+    assert!(
+        !crate::storage::pending_launch_run_ids(db)
+            .await
+            .unwrap()
+            .contains(run),
+        "the running turn's launch is no longer pending admission"
+    );
 }
 
 /// Crash `host` and boot its successor over the same database: the stale-run
@@ -865,9 +871,7 @@ pub async fn correction_control_queued(
     ReplacementOperation,
 ) {
     let request = edit_request(&orch, job, "queued").await;
-    hook(&mut orch, installed_change(job), || {
-        panic!("host crash after install")
-    });
+    crash_at(&mut orch, job, LifecyclePoint::Installed);
     assert!(replace(&orch, request).await.is_err());
     let installed = operations(db, job).await.remove(0);
     assert_eq!(installed.stage, ReplacementStage::Installed);
@@ -1140,7 +1144,7 @@ async fn a_send_between_reserve_and_stop_fails_the_edit_and_is_delivered_once() 
     let fenced_launch = Arc::new(Mutex::new(None));
     let observed = fenced_launch.clone();
     let sender = orch.clone();
-    hook(&mut orch, reserved_change, move || {
+    hook(&mut orch, job, LifecyclePoint::Reserved, move || {
         crate::messages::queued::enqueue_idempotent_attributed(
             &sender.db.local,
             "edit-send",
@@ -1230,9 +1234,7 @@ async fn a_crash_after_reserve_before_install_fails_on_boot_and_keeps_the_draft(
         host_recording("replacement-crash-reserved", false).await;
     job_with_answered_message(&orch, &db, job, 1).await;
     let request = edit_request(&orch, job, "k").await;
-    hook(&mut orch, reserved_change, || {
-        panic!("host crash after reserve")
-    });
+    crash_at(&mut orch, job, LifecyclePoint::Reserved);
 
     assert!(replace(&orch, request).await.is_err());
     assert!(
@@ -1401,25 +1403,15 @@ pub async fn recovery_control_crash_after_recovery_turn(
         .unwrap();
     const SESSIONS: &str = "SELECT COUNT(*) FROM sessions WHERE job_id = ?1";
     let sessions = count(db, SESSIONS, job).await;
-    let job_id = job.to_string();
-    hook(
-        &mut booted,
-        move |event, payload| {
-            event == "db-change"
-                && payload["table"] == "turns"
-                && payload["action"] == "insert"
-                && payload["jobId"] == job_id.as_str()
-        },
-        || panic!("host crash after the recovery turn commits"),
-    );
+    crash_at(&mut booted, job, LifecyclePoint::RecoveryTurnCommitted);
     let resuming = booted.clone();
     let crashed = tokio::task::spawn_blocking(move || {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        catch_crash(|| {
             crate::runs::queries::resume_jobs_interrupted_by_restart(
                 &resuming,
                 crate::runs::queries::restart_resume_tests::BOOT_AT,
             )
-        }))
+        })
     })
     .await
     .unwrap();
@@ -1469,10 +1461,7 @@ pub async fn recovery_control_assert_adoption_rolls_back(
         .await
         .unwrap();
     let before = recovery_control_rotation_state(db, job, &session_id, stale_turn).await;
-    let silent = OnEmit {
-        when: Box::new(|_, _| false),
-        action: Mutex::new(None),
-    };
+    let silent = CapturingEmitter::new();
     let rotated = crate::sessions::queries::rotate_job_session_with_backend(
         db,
         &session,
@@ -1572,6 +1561,7 @@ pub async fn recovery_control_restart_swallowing(
         prompts.lock().unwrap().is_empty() && starts.lock().unwrap().is_empty(),
         "the provider received no input"
     );
+    finish_running_launch(&booted, db, &run).await;
     (booted, backend, session)
 }
 

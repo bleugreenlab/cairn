@@ -1388,6 +1388,8 @@ pub(crate) fn create_followup_turn(
     supersede_pending_retry: bool,
     start_reason: TurnStartReason,
 ) -> Result<String, String> {
+    #[cfg(any(test, feature = "test-utils"))]
+    let is_correction_recovery = matches!(start_reason, TurnStartReason::CorrectionRecovery);
     let (db, turn_id, created) = run_db({
         let dbs = orch.db.clone();
         let session_id = session_id.to_string();
@@ -1441,6 +1443,11 @@ pub(crate) fn create_followup_turn(
         }
     })?;
     if created {
+        #[cfg(any(test, feature = "test-utils"))]
+        if is_correction_recovery {
+            use crate::messages::replacement_lifecycle_tests::{reach, LifecyclePoint};
+            reach(orch, job_id, LifecyclePoint::RecoveryTurnCommitted);
+        }
         let change = run_db({
             let db = db.clone();
             let turn_id = turn_id.clone();
