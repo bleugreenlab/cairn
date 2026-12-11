@@ -11259,6 +11259,13 @@ pub struct LearnedResourceEstimate {
 /// age and bound. Both are executor-local judgements carried in the existing
 /// `StorageFailure` diagnostic text; no frame, field or obligation changes,
 /// so a runner talking to an older executor gets nothing wrong.
+///
+/// cairn/8957 does not move the number. The executor's storage guard now
+/// wakes a running command's stop watch when its stop latches instead of
+/// re-judging every registration on a 25 ms poll, and judges all owners
+/// against one per-volume summary per pass. Stops, floors, reservations and
+/// the reported guard state are computed as before, so no frame, field or
+/// obligation changes and a runner gets nothing wrong from an older executor.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 197;
 
 /// The version `build.rs` derived from the paragraphs above
