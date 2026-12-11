@@ -136,7 +136,12 @@ pub async fn compose_read(
     // the full reference blocks. A decline aborts it the same way.
     let mut segments: Vec<ReadSegment> = Vec::with_capacity(paths.len());
     for path in paths {
-        match produce_segment(orch, request, read_cursors, path, options.fence_ask).await {
+        // Each target's production time goes on the callback's answered log
+        // line, in input order, named by family.
+        let started = std::time::Instant::now();
+        let produced = produce_segment(orch, request, read_cursors, path, options.fence_ask).await;
+        crate::mcp::answer_timeline::record_phase(target_family(path), started.elapsed());
+        match produced {
             Produced::Segment(segment) => segments.push(segment),
             Produced::Suspended(message) => return Composed::Suspended(message),
             Produced::Declined(reason) => {
@@ -677,6 +682,56 @@ fn refused_query_key(content: &str, target: &str) -> Option<String> {
 /// every other file before its bytes are read.
 fn is_web_target(target: &str) -> bool {
     target.starts_with("http://") || target.starts_with("https://")
+}
+
+/// The family one read target belongs to, as its answered log line names its
+/// production time: `web`, `file`, `websearch`, `mcp`, `db`, `terminal`,
+/// `browser`, `vcs`, `search`, any other resource as `cairn`, and anything
+/// unreadable as `other`. A resource is classified by the route it parses to,
+/// so a project, thread or artifact that happens to be named `search` stays
+/// `cairn`.
+fn target_family(target: &str) -> &'static str {
+    use cairn_uri::ResourceKind as Kind;
+    if is_web_target(target) {
+        return "web";
+    }
+    if target.starts_with("file:") || bare_path_file_target(target).is_some() {
+        return "file";
+    }
+    if !is_cairn_resource_target(target) {
+        return "other";
+    }
+    // A home-relative target names the same route under any home, so a
+    // stand-in home classifies it without the run's home lookup.
+    let canonical = if crate::resource_support::home::is_home_relative_target(target) {
+        crate::resource_support::home::resolve_home_relative_against(
+            "cairn://p/family/1/1/node",
+            target,
+        )
+    } else {
+        Some(target.to_string())
+    };
+    let Some((resource, _)) = canonical.as_deref().and_then(classify_resource) else {
+        return "cairn";
+    };
+    match resource.kind() {
+        Kind::ProjectTerminal | Kind::NodeTerminal | Kind::TaskTerminal => "terminal",
+        Kind::ProjectBrowser
+        | Kind::ProjectBrowserNetworkRequest
+        | Kind::NodeBrowser
+        | Kind::NodeBrowserNetworkRequest
+        | Kind::TaskBrowser
+        | Kind::TaskBrowserNetworkRequest => "browser",
+        Kind::ProjectVcsDiff
+        | Kind::ProjectVcsAncestry
+        | Kind::ProjectVcsLog
+        | Kind::ProjectVcsBlame => "vcs",
+        Kind::WebSearch => "websearch",
+        Kind::ProjectSearch | Kind::WorkspaceSearch | Kind::JobSearch => "search",
+        Kind::Db | Kind::DbTable | Kind::DbRow => "db",
+        Kind::Mcp => "mcp",
+        _ => "cairn",
+    }
 }
 
 /// A canonical `cairn://` target, or a deictic `cairn:~` / `cairn:@` one. The
@@ -2390,6 +2445,75 @@ omega-24')",
         )
         .build()
     }
+    #[test]
+    fn target_family_names_each_read_target_kind() {
+        for (target, family) in [
+            ("https://example.com/a.pdf", "web"),
+            ("file:src/lib.rs?grep=x", "file"),
+            ("src/lib.rs", "file"),
+            ("cairn://websearch?q=a b", "websearch"),
+            ("cairn://db?sql=select 1", "db"),
+            ("cairn://mcp/axon/click", "mcp"),
+            ("cairn:~/terminal/dev?new=true", "terminal"),
+            ("cairn://p/cairn/1/1/builder/terminal/dev", "terminal"),
+            ("cairn:~/browser?screenshot", "browser"),
+            ("cairn:@/vcs/diff?commit=abc", "vcs"),
+            ("cairn://search?q=x", "search"),
+            ("cairn:@/search?q=x", "search"),
+            ("cairn://p/cairn/8924", "cairn"),
+            ("cairn:~/feed", "cairn"),
+            ("ftp://example.com", "other"),
+            // Names that collide with a family word classify by route.
+            ("cairn://p/search/123", "cairn"),
+            ("cairn://p/terminal/7", "cairn"),
+            ("cairn://p/vcs/1/1/browser", "cairn"),
+        ] {
+            assert_eq!(target_family(target), family, "{target}");
+        }
+    }
+
+    /// A read records one phase per target, in input order, named by family;
+    /// outside an answer scope it records nothing.
+    #[tokio::test]
+    async fn compose_read_records_one_phase_per_target_in_order() {
+        let orch = seeded_orch().await;
+        // A request that speaks for no run is refused each of these targets
+        // before any I/O, which still produces one segment per target.
+        let request = McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: "/".to_string(),
+            run_id: None,
+            tool: "read_batch".to_string(),
+            payload: serde_json::json!({}),
+            tool_use_id: None,
+            origin: Some(cairn_common::protocol::DispatchOrigin::UnverifiedLocal),
+            callback_id: None,
+        };
+        let options = ReadOptions {
+            budget: view::ReadBudget::Whole,
+            include_bodies: false,
+            fence_ask: FenceAsk::Ask,
+        };
+        let cursors = Mutex::new(HashMap::new());
+        let paths = [
+            "file:a.txt".to_string(),
+            "https://example.com".to_string(),
+            "ftp://x".to_string(),
+        ];
+        let (composed, timeline) = crate::mcp::answer_timeline::scope(compose_read(
+            &orch, &request, &cursors, &paths, options,
+        ))
+        .await;
+        assert!(matches!(composed, Composed::Envelope(_)));
+        let names: Vec<&str> = timeline.phases.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["file", "web", "other"]);
+
+        // Outside an answer scope, recording is a no-op.
+        let unscoped = compose_read(&orch, &request, &cursors, &paths, options).await;
+        assert!(matches!(unscoped, Composed::Envelope(_)));
+    }
+
     /// One target composed exactly as an agent's `read` composes it, returning
     /// its single segment's kind and final body.
     async fn compose_one(

@@ -888,18 +888,20 @@ fn get_buffer_content(
         }
     };
 
-    let prior_cursor = {
-        let cursors = read_cursors.lock().unwrap_or_else(|e| e.into_inner());
-        *cursors.get(session_id).unwrap_or(&0)
+    // Read and advance the cursor under one acquisition, so two concurrent
+    // `?new=true` reads of one terminal claim disjoint ranges and a read with
+    // an older snapshot cannot move the cursor backward.
+    let start = {
+        let mut cursors = read_cursors.lock().unwrap_or_else(|e| e.into_inner());
+        let prior = cursors.get(session_id).copied().unwrap_or(0);
+        let (start, next) = claim_range(prior, bytes.len(), consume);
+        if consume {
+            cursors.insert(session_id.to_string(), next);
+        }
+        start
     };
 
-    let (output, new_bytes, total_bytes, next_cursor) =
-        render_buffer_slice(&bytes, prior_cursor, consume);
-
-    if consume {
-        let mut cursors = read_cursors.lock().unwrap_or_else(|e| e.into_inner());
-        cursors.insert(session_id.to_string(), next_cursor);
-    }
+    let (output, new_bytes, total_bytes) = render_buffer_slice(&bytes, start);
 
     let idle_secs = if total_bytes == 0 { None } else { idle };
     (output, new_bytes, total_bytes, idle_secs)
@@ -916,17 +918,23 @@ fn read_terminal_log(path: &std::path::Path) -> Option<String> {
     Some(strip_ansi_sequences(&String::from_utf8_lossy(&raw)))
 }
 
-/// Pure cursor/render core, isolated for testing. `consume == false` reads the
-/// whole buffer and leaves the cursor where it was; `consume == true` reads from
-/// the cursor and advances it to the end. Returns
-/// (output, new_bytes, total_bytes, next_cursor).
-fn render_buffer_slice(
-    bytes: &[u8],
-    cursor: usize,
-    consume: bool,
-) -> (String, usize, usize, usize) {
+/// The range one read of a `total`-byte snapshot claims, given the cursor
+/// `prior`: `(start, next_cursor)`. A non-consuming read takes the whole
+/// snapshot and leaves the cursor alone. A consuming read takes from the
+/// cursor to the end, and the cursor only moves forward, so a read whose
+/// snapshot predates the cursor claims nothing.
+fn claim_range(prior: usize, total: usize, consume: bool) -> (usize, usize) {
+    if consume {
+        (prior.min(total), prior.max(total))
+    } else {
+        (0, prior)
+    }
+}
+
+/// Render `bytes[start..]`. Returns (output, new_bytes, total_bytes).
+fn render_buffer_slice(bytes: &[u8], start: usize) -> (String, usize, usize) {
     let total = bytes.len();
-    let start = if consume { cursor.min(total) } else { 0 };
+    let start = start.min(total);
     let new_bytes = total.saturating_sub(start);
     let output = if total == 0 {
         "(no output yet)".to_string()
@@ -935,8 +943,7 @@ fn render_buffer_slice(
     } else {
         "(no new output)".to_string()
     };
-    let next_cursor = if consume { total } else { cursor };
-    (output, new_bytes, total, next_cursor)
+    (output, new_bytes, total)
 }
 
 /// Strip ANSI escape sequences from terminal output for cleaner agent consumption.
@@ -1162,8 +1169,10 @@ mod tests {
     fn render_buffer_slice_is_idempotent_until_consumed() {
         let bytes = b"hello\nworld\n";
         // Idempotent: full buffer, cursor untouched, repeatable.
-        let (out1, new1, total1, cur1) = render_buffer_slice(bytes, 0, false);
-        let (out2, _new2, _total2, cur2) = render_buffer_slice(bytes, 0, false);
+        let (start1, cur1) = claim_range(0, bytes.len(), false);
+        let (out1, new1, total1) = render_buffer_slice(bytes, start1);
+        let (start2, cur2) = claim_range(cur1, bytes.len(), false);
+        let (out2, _new2, _total2) = render_buffer_slice(bytes, start2);
         assert_eq!(out1, out2);
         assert_eq!(cur1, 0);
         assert_eq!(cur2, 0);
@@ -1172,13 +1181,40 @@ mod tests {
         assert!(out1.contains("hello") && out1.contains("world"));
 
         // Consume: first read returns all and advances; second returns nothing new.
-        let (_o, n_first, total, next) = render_buffer_slice(bytes, 0, true);
+        let (start, next) = claim_range(0, bytes.len(), true);
+        let (_o, n_first, total) = render_buffer_slice(bytes, start);
         assert_eq!(n_first, bytes.len());
         assert_eq!(next, total);
-        let (o2, n_second, _t, next2) = render_buffer_slice(bytes, next, true);
+        let (start2, next2) = claim_range(next, bytes.len(), true);
+        let (o2, n_second, _t) = render_buffer_slice(bytes, start2);
         assert_eq!(n_second, 0);
         assert_eq!(next2, total);
         assert_eq!(o2, "(no new output)");
+    }
+
+    /// Two consuming reads of one terminal with snapshots of 100 and 120 bytes
+    /// claim disjoint ranges in either order, and the cursor ends at 120.
+    #[test]
+    fn concurrent_consuming_claims_are_disjoint_and_monotonic() {
+        for order in [[100, 120], [120, 100]] {
+            let mut cursor = 0;
+            let mut claimed = Vec::new();
+            for total in order {
+                let (start, next) = claim_range(cursor, total, true);
+                claimed.push(start..total.max(start));
+                cursor = next;
+            }
+            assert_eq!(cursor, 120, "{order:?}");
+            let [first, second] = [claimed[0].clone(), claimed[1].clone()];
+            assert!(
+                first.end <= second.start || second.is_empty(),
+                "{order:?}: {first:?} overlaps {second:?}"
+            );
+            let delivered: usize = claimed.iter().map(|range| range.len()).sum();
+            assert_eq!(delivered, 120, "{order:?}: every byte exactly once");
+        }
+        // A non-consuming read leaves the cursor where it was.
+        assert_eq!(claim_range(80, 120, false), (0, 80));
     }
 
     #[tokio::test]
