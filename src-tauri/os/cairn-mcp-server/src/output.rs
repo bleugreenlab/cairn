@@ -543,24 +543,24 @@ pub fn run_transport_error_result(
 /// that never reached the runner did nothing and is safe to retry. One that
 /// did may have had its effect: a `read` is still safe to retry, a `write`
 /// gets the same effect-unknown verdict and recovery reads as a write whose
-/// answer the transport lost, and a `run` is told where to look before
+/// answer the transport lost, naming the outcome lookup for `callback_id`, the
+/// handle the call was sent with; a `run` is told where to look before
 /// reissuing. The shim never retries the call itself.
 pub(crate) fn handler_panic_result(
     tool: &str,
     panic_message: &str,
     dispatched: bool,
     submitted: Option<&serde_json::Value>,
+    callback_id: Option<&str>,
 ) -> CallToolResult {
     let detail = truncate_chars(&redact_command(panic_message), 300);
     let text = if dispatched {
         let verdict = match tool {
             "read" => "A read changes nothing, so it is safe to retry.".to_string(),
-            // The outcome handle is minted inside the write handler, past this
-            // boundary, so a panicked write names no lookup.
             "write" => write_transport_verdict(
                 None,
                 submitted.unwrap_or(&serde_json::Value::Null),
-                None,
+                callback_id,
             ),
             "run" => "Effect unknown. The batch may have run, may still be running, and may have committed if it carried a `commit_msg`. Before reissuing it, read `cairn:~/batches` for a batch still running and `cairn:@/vcs/log?limit=5` for a commit it made: an unrefused reissue may run it twice.".to_string(),
             _ => "Effect unknown. The runner may have done what this call asked; observe its effect before repeating it.".to_string(),
@@ -690,12 +690,12 @@ mod tests {
             result.content[0].as_text().unwrap().text.clone()
         };
         assert_eq!(
-            text(&handler_panic_result("run", "boom", false, None)),
+            text(&handler_panic_result("run", "boom", false, None, None)),
             "Cairn's tool shim hit an internal error handling this `run` call before sending it to the runner.\nverdict: Not sent. Nothing this call asked for was done, so it is safe to retry.\ninternal error: boom"
         );
-        let read = text(&handler_panic_result("read", "boom", true, None));
+        let read = text(&handler_panic_result("read", "boom", true, None, None));
         assert!(read.contains("safe to retry"), "{read}");
-        let run = text(&handler_panic_result("run", "boom", true, None));
+        let run = text(&handler_panic_result("run", "boom", true, None, None));
         assert!(
             run.contains("Effect unknown") && run.contains("cairn:~/batches"),
             "{run}"
@@ -708,17 +708,46 @@ mod tests {
             "boom",
             true,
             Some(&submitted),
+            None,
         ));
         assert!(
             write.contains("Effect unknown")
-                && write.contains(r#"recovery: read({paths:["cairn:~/todos"]})"#),
+                && write.contains(r#"recovery: read({paths:["cairn:~/todos"]})"#)
+                && !write.contains("cairn:~/writes/"),
             "{write}"
+        );
+        // A sent write names its outcome lookup, as a lost transport answer does.
+        let with_id = text(&handler_panic_result(
+            "write",
+            "boom",
+            true,
+            Some(&submitted),
+            Some("cb-7"),
+        ));
+        assert!(
+            with_id.contains("Effect unknown")
+                && with_id.contains(r#"read({paths:["cairn:~/writes/cb-7"]})"#)
+                && with_id.contains(r#"recovery: read({paths:["cairn:~/todos"]})"#),
+            "{with_id}"
+        );
+        // One that never left says only that it was not sent.
+        let unsent = text(&handler_panic_result(
+            "write",
+            "boom",
+            false,
+            Some(&submitted),
+            Some("cb-7"),
+        ));
+        assert!(
+            unsent.contains("Not sent") && !unsent.contains("cairn:~/writes/"),
+            "{unsent}"
         );
         // The panic text is redacted and cut on a character boundary.
         let long = text(&handler_panic_result(
             "run",
             &format!("Bearer abcdef {}", "✗".repeat(400)),
             false,
+            None,
             None,
         ));
         assert!(long.contains("Bearer [REDACTED]"), "{long}");

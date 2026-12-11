@@ -616,8 +616,9 @@ impl CairnMcpServer {
     /// reminders into the model-visible text at the edge, after parsing any
     /// structured result.
     pub async fn callback(&self, request: &CallbackRequest) -> CallbackOutcome {
-        // From here a panic can no longer claim the call was not sent.
-        mark_dispatched();
+        // From here a panic can no longer claim the call was not sent, and its
+        // answer can name the outcome handle the call carries.
+        mark_dispatched(request.callback_id.as_deref());
         self.sink.call(request).await
     }
 
@@ -799,6 +800,7 @@ impl ServerHandler for CairnMcpServer {
                     &panic.message,
                     panic.dispatched,
                     submitted.as_ref(),
+                    panic.callback_id.as_deref(),
                 )
                 .into())
             }

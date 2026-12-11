@@ -760,13 +760,21 @@ async fn a_run_with_a_multibyte_character_at_byte_100_is_forwarded_and_answered(
 }
 
 /// A sink that panics on any call whose payload carries `PANIC_HOOK`, and
-/// otherwise answers as the host does.
-struct PanicOnMarkerSink;
+/// otherwise answers as the host does. It keeps the outcome handles of the
+/// calls it panicked on.
+#[derive(Default)]
+struct PanicOnMarkerSink {
+    panicked_callback_ids: std::sync::Mutex<Vec<Option<String>>>,
+}
 
 #[async_trait::async_trait]
 impl crate::sink::CallbackSink for PanicOnMarkerSink {
     async fn call(&self, request: &cairn_common::protocol::CallbackRequest) -> CallbackOutcome {
         if request.payload.to_string().contains("PANIC_HOOK") {
+            self.panicked_callback_ids
+                .lock()
+                .unwrap()
+                .push(request.callback_id.clone());
             panic!("test hook: the sink panicked");
         }
         host_answer()
@@ -794,8 +802,9 @@ async fn send_line(
 #[tokio::test]
 async fn a_panicking_handler_answers_its_request_once_and_the_connection_serves_the_next() {
     use tokio::io::{AsyncBufReadExt, BufReader};
+    let sink = Arc::new(PanicOnMarkerSink::default());
     let server = CairnMcpServer::new(
-        Arc::new(PanicOnMarkerSink),
+        Arc::clone(&sink) as Arc<dyn crate::sink::CallbackSink>,
         Caller::Fixed {
             run_id: Some(RUN.to_string()),
             cwd: String::new(),
@@ -855,10 +864,21 @@ async fn a_panicking_handler_answers_its_request_once_and_the_connection_serves_
         }}),
     )
     .await;
+    send_line(
+        &mut write,
+        serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+            "name": "write", "arguments": {"changes": [{
+                "target": "cairn:~/todos", "mode": "append",
+                "payload": {"content": "PANIC_HOOK"}
+            }]}
+        }}),
+    )
+    .await;
 
     let mut replies = Vec::new();
-    while !(replies.iter().any(|r: &serde_json::Value| r["id"] == 2)
-        && replies.iter().any(|r: &serde_json::Value| r["id"] == 3))
+    while ![2, 3, 4]
+        .iter()
+        .all(|id| replies.iter().any(|r: &serde_json::Value| r["id"] == *id))
     {
         let message = next_message(&mut lines, deadline).await;
         if message.get("id").is_some() {
@@ -879,6 +899,7 @@ async fn a_panicking_handler_answers_its_request_once_and_the_connection_serves_
     };
     assert_eq!(for_id(2).len(), 1, "{replies:?}");
     assert_eq!(for_id(3).len(), 1, "{replies:?}");
+    assert_eq!(for_id(4).len(), 1, "{replies:?}");
 
     let panicked = &for_id(2)[0]["result"];
     assert_eq!(panicked["isError"], true, "{panicked}");
@@ -900,5 +921,21 @@ async fn a_panicking_handler_answers_its_request_once_and_the_connection_serves_
             .unwrap()
             .contains("body"),
         "{answered}"
+    );
+
+    // A write that panicked after it was sent names the outcome handle the
+    // request carried, as an answer the transport lost does.
+    let sent_ids = sink.panicked_callback_ids.lock().unwrap().clone();
+    let write_id = sent_ids
+        .iter()
+        .flatten()
+        .next()
+        .expect("the write was sent with an outcome handle");
+    let panicked_write = &for_id(4)[0]["result"];
+    assert_eq!(panicked_write["isError"], true, "{panicked_write}");
+    let text = panicked_write["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("Effect unknown") && text.contains(&format!("cairn:~/writes/{write_id}")),
+        "{text}"
     );
 }
