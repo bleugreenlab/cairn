@@ -715,11 +715,16 @@ pub fn mcp_tool_call_items(env: &ContractEnv) -> CaseResult {
 }
 
 /// The Codex-native tools a Cairn-only thread is still offered beside its MCP
-/// servers' own, measured on 0.174.0. None reaches a machine, a file, or the
-/// network: the resource tools read only what the thread's own MCP servers
-/// publish, the goal tools keep the thread's own native goal (Cairn turns
-/// `goals` on deliberately), and `request_user_input` asks the app-server's
-/// client, which is Cairn.
+/// servers' own, measured on 0.174.0 and 0.177.0. None reaches a machine, a
+/// file, or the network: the resource tools read only what the thread's own
+/// MCP servers publish, the goal tools keep the thread's own native goal (Cairn
+/// turns `goals` on deliberately), and `request_user_input` asks the
+/// app-server's client, which is Cairn.
+///
+/// Codex 0.176 offers the goal tools under a `goals/` namespace and
+/// `request_user_input` under `message_user/`. Each namespaced form is listed
+/// exactly rather than by stripping prefixes, so a new tool in a familiar
+/// namespace is still red until it is judged.
 const CAIRN_ONLY_NATIVE: &[&str] = &[
     "list_mcp_resources",
     "list_mcp_resource_templates",
@@ -728,6 +733,10 @@ const CAIRN_ONLY_NATIVE: &[&str] = &[
     "create_goal",
     "update_goal",
     "request_user_input",
+    "goals/get_goal",
+    "goals/create_goal",
+    "goals/update_goal",
+    "message_user/request_user_input",
 ];
 
 /// A scope-restricted agent's thread ([`CodexToolScope::CairnOnly`]) is
