@@ -1313,6 +1313,15 @@ pub async fn validate_pending_metrics(
     boot: &super::rebuild::RunnerBoot,
     containment: &dyn Containment,
 ) -> Result<usize, String> {
+    settle_pending_metrics(orch, Some(boot), containment, None).await
+}
+
+pub(super) async fn settle_pending_metrics(
+    orch: &Orchestrator,
+    boot: Option<&super::rebuild::RunnerBoot>,
+    containment: &dyn Containment,
+    only_issue: Option<&str>,
+) -> Result<usize, String> {
     let mut settled = 0;
     for db in orch.db.all_dbs().await {
         let pending = db
@@ -1323,13 +1332,17 @@ pub async fn validate_pending_metrics(
             let Some(issue) = metric.validation_issue_uri.as_deref() else {
                 continue;
             };
-            if !matches!(
-                measures::issue_deployment(orch, issue, Some(boot), containment).await?,
-                measures::IssueDeployment::Deployed
-            ) {
+            if only_issue.is_some_and(|target| !target.eq_ignore_ascii_case(issue)) {
                 continue;
             }
-            let error = validation_error(orch, &db, &metric).await;
+            let (error, closed) =
+                match measures::issue_deployment(orch, issue, boot, containment).await? {
+                    measures::IssueDeployment::Deployed => {
+                        (validation_error(orch, &db, &metric).await, false)
+                    }
+                    measures::IssueDeployment::Closed(reason) => (Some(reason), true),
+                    _ => continue,
+                };
             let (id, generation, now) = (metric.id, metric.generation, now_ms());
             let nudges = db
                 .write(move |conn| {
@@ -1349,10 +1362,18 @@ pub async fn validate_pending_metrics(
                         let Some(error) = error else {
                             return Ok(Vec::new());
                         };
+                        let content = if closed {
+                            cairn_db::storage::criteria::withdraw_for_metric_conn(
+                                conn, &metric.project_id, &metric.name, &error, now,
+                            ).await?;
+                            format!("Metric `{}` will not be read: {error}. Its unanswered criteria were withdrawn.", metric.name)
+                        } else {
+                            validation_failure(&metric, &error)
+                        };
                         tell_owner_conn(
                             conn,
                             &metric,
-                            &validation_failure(&metric, &error),
+                            &content,
                             &format!("metric-validation:{id}:{generation}"),
                         )
                         .await

@@ -278,7 +278,7 @@ pub const NEXT_DUE: &str = "SELECT deadline_at_ms FROM issue_criteria \
 /// A project's criteria on one metric that a landed reading may move: a
 /// pending baseline, or a start waiting on revision readings.
 pub const WAITING: &str = "WHERE project_id = ?1 AND metric_name = ?2 \
-     AND state IN ('pending_baseline','awaiting_start') ORDER BY id";
+     AND (state IN ('pending_baseline','awaiting_start') OR (state = 'judging' AND baseline_at_ms IS NULL)) ORDER BY id";
 /// Frozen criteria whose start the merge left for the scheduler to resolve
 /// (the base commit, the `liveAt` there, the boot): no start kind yet and no
 /// `liveAt` recorded. Neither is set by the merge, so the store is never read
@@ -296,6 +296,20 @@ pub async fn issue_criteria_conn(
     issue_id: &str,
 ) -> DbResult<Vec<Criterion>> {
     all(conn, ISSUE_CRITERIA, vec![issue_id.into()]).await
+}
+
+/// Criteria shown on an issue, including withdrawals Cairn made with a reason.
+pub async fn issue_criteria_for_display_conn(
+    conn: &TrackedConnection,
+    issue_id: &str,
+) -> DbResult<Vec<Criterion>> {
+    all(
+        conn,
+        "WHERE issue_id = ?1 AND (state <> 'withdrawn' OR reason <> 'withdrawn before merge')
+         ORDER BY metric_name, id",
+        vec![issue_id.into()],
+    )
+    .await
 }
 
 pub async fn issue_metric_conn(
@@ -526,7 +540,26 @@ pub async fn withdraw_conn(
     Ok(changed > 0)
 }
 
-/// Record a pending criterion's baseline and open it.
+/// Withdraw every unanswered prediction whose metric can never deploy.
+pub async fn withdraw_for_metric_conn(
+    conn: &TrackedConnection,
+    project_id: &str,
+    metric_name: &str,
+    reason: &str,
+    now_ms: i64,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE issue_criteria SET state = 'withdrawn', reason = ?3,
+         updated_at_ms = ?4, verdict_at_ms = ?4
+         WHERE project_id = ?1 AND metric_name = ?2 AND
+           (state IN ('pending_baseline','open','awaiting_start','judging')
+            OR (state = 'dropped' AND reason IN ('issue closed without merging','resolved done without a merge')))",
+        params![project_id, metric_name, reason, now_ms],
+    ).await?;
+    Ok(())
+}
+
+/// Record the first evidence baseline without changing a frozen criterion's state.
 pub async fn capture_baseline_conn(
     conn: &TrackedConnection,
     id: i64,
@@ -537,10 +570,13 @@ pub async fn capture_baseline_conn(
     binds.extend(baseline_params(Some(baseline)));
     let changed = conn
         .execute(
-            "UPDATE issue_criteria SET state = 'open', reason = NULL, metric_id = ?2, \
+            "UPDATE issue_criteria SET \
+             state = CASE WHEN state = 'pending_baseline' THEN 'open' ELSE state END, \
+             reason = CASE WHEN state = 'pending_baseline' THEN NULL ELSE reason END, metric_id = ?2, \
              baseline_from_ms = ?3, baseline_to_ms = ?4, baseline_value = ?5, \
              baseline_readings = ?6, baseline_failed = ?7, baseline_at_ms = ?8 \
-             WHERE id = ?1 AND state = 'pending_baseline'",
+             WHERE id = ?1 AND (state = 'pending_baseline' OR (metric_id = ?2 \
+             AND state IN ('awaiting_start','judging') AND baseline_at_ms IS NULL))",
             binds,
         )
         .await?;

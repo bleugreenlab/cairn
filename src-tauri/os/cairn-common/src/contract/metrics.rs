@@ -41,7 +41,7 @@ const DESCRIPTION: KeySpec = KeySpec::new(
 const ISSUE: KeySpec = KeySpec::new(
     "issue",
     KeyType::Str,
-    "an issue URI whose merged but undeployed change adds a table or column the sql names: the metric is accepted with its validation pending until a build contains it",
+    "an open or merged issue URI whose branch or merge adds a table or column the SQL names: validation waits for a build containing the merge. If the issue closes unmerged, the metric is never read, its owner is notified, and its unanswered criteria are withdrawn",
 );
 const ALERT: KeySpec = KeySpec::new(
     "alert",

@@ -480,6 +480,102 @@ async fn a_metric_not_defined_yet_waits_for_its_first_reading() {
     assert_eq!(captured.baseline.unwrap().value, Some(2489.0));
 }
 
+struct MeasurementBranch;
+
+impl crate::orchestrator::wakes::measures::MergePatch for MeasurementBranch {
+    fn open_patch<'a>(
+        &'a self,
+        project: &'a str,
+        number: i32,
+    ) -> futures_util::future::BoxFuture<'a, Result<String, String>> {
+        assert_eq!((project, number), ("p", 1));
+        Box::pin(async {
+            Ok("diff --git a/migrations/new.sql b/migrations/new.sql\n+++ b/migrations/new.sql\n@@ -0,0 +1 @@\n+CREATE TABLE feature_readings (value REAL);".into())
+        })
+    }
+
+    fn patch<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<String, String>> {
+        panic!("the issue has not merged at filing")
+    }
+}
+
+async fn define_pending_measurement(fx: &Fixture) -> i64 {
+    use crate::orchestrator::wakes::measures::{validate_measure_filing, APP_DB_SOURCE};
+    let issue = "cairn://p/p/1";
+    let sql = "SELECT count(*) FROM feature_readings";
+    let deferred = validate_measure_filing(
+        &fx.orch,
+        APP_DB_SOURCE,
+        sql,
+        Some(issue),
+        None,
+        &Graph,
+        &MeasurementBranch,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(deferred.issue_open);
+    let mut metric = new_metric("m.feature", SourceKind::Sql, Some(300));
+    metric.sql = Some(sql.into());
+    metric.validation_issue_uri = Some(issue.into());
+    metric.validation = Validation::Pending;
+    let id = define(&fx.db, metric).await;
+    file(
+        fx,
+        1,
+        json!([{"metric":"m.feature","comparison":">=","threshold":1,"within":"14d"}]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        one(&fx.db, "i1").await.state,
+        CriterionState::PendingBaseline
+    );
+    id
+}
+
+#[tokio::test]
+async fn closing_the_schema_issue_withdraws_its_criteria_and_tells_the_owner_once() {
+    let fx = fixture("criteria-open-metric-close.db").await;
+    let id = define_pending_measurement(&fx).await;
+    crate::issues::crud::resolve(
+        &fx.db,
+        &FixedClock(now() / 1_000),
+        "i1",
+        Resolution::Closed,
+        "device",
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        crate::orchestrator::wakes::measures::settle_closed_issue(&fx.orch, "cairn://p/p/1")
+            .await
+            .unwrap();
+    }
+    assert!(criteria(&fx.db, "i1").await.is_empty());
+    let shown = section(&fx.db, "i1").await;
+    assert!(
+        shown.contains("withdrawn: p/1 was resolved without merging"),
+        "{shown}"
+    );
+    let metric = fx
+        .db
+        .read(move |conn| Box::pin(async move { metrics_store::metric_by_id_conn(conn, id).await }))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(metric.validation, Validation::Failed);
+    assert_eq!(metric.next_due_at_ms, None);
+    assert_eq!(fx.db.query_opt_i64(
+        "SELECT COUNT(*) FROM messages WHERE content LIKE 'Metric `m.feature` will not be read:%'", (),
+    ).await.unwrap(), Some(1));
+}
+
 #[tokio::test]
 async fn edits_are_refused_once_the_issue_merges() {
     let fx = fixture("criteria-frozen.db").await;

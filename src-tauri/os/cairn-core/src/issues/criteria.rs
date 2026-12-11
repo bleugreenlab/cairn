@@ -669,7 +669,11 @@ pub(crate) async fn on_reading_conn(
     let mut nudges = Vec::new();
     for criterion in store::waiting_conn(conn, &metric.project_id, &metric.name).await? {
         match criterion.state {
-            CriterionState::PendingBaseline => {
+            CriterionState::PendingBaseline
+            | CriterionState::AwaitingStart
+            | CriterionState::Judging
+                if criterion.baseline.is_none() && criterion.spec.starts != Starts::Revision =>
+            {
                 if !is_evidence(reading, criterion.spec.min_n) {
                     continue;
                 }
@@ -1169,9 +1173,11 @@ pub(crate) async fn freeze_for_resolution_conn(
             }
             continue;
         };
-        // The verdict never rests on the baseline, so a metric that read
-        // nothing before the merge is still judged; the record says so.
-        let baseline = if criterion.baseline.is_none() && criterion.spec.starts != Starts::Revision
+        // A metric waiting for deployment cannot have read yet. Freeze the
+        // prediction now, but let its first evidence reading supply the baseline.
+        let baseline = if criterion.baseline.is_none()
+            && criterion.spec.starts != Starts::Revision
+            && metric.validation != metrics_store::Validation::Pending
         {
             let from = now - criterion.spec.within_seconds * 1_000;
             let window =
@@ -2003,7 +2009,10 @@ fn render_one(criterion: &Criterion) -> String {
             "dropped: {}",
             criterion.reason.as_deref().unwrap_or("no reason recorded")
         )),
-        CriterionState::Withdrawn => parts.push("withdrawn".to_string()),
+        CriterionState::Withdrawn => parts.push(format!(
+            "withdrawn: {}",
+            criterion.reason.as_deref().unwrap_or("no reason recorded")
+        )),
     }
     if criterion.moved_since_filing() {
         parts.push(format!(
@@ -2019,7 +2028,7 @@ fn render_one(criterion: &Criterion) -> String {
 /// The issue read's `## Success criteria` section, or nothing when the issue
 /// carries none.
 pub async fn render_section_conn(conn: &TrackedConnection, issue_id: &str) -> DbResult<String> {
-    let criteria = store::issue_criteria_conn(conn, issue_id).await?;
+    let criteria = store::issue_criteria_for_display_conn(conn, issue_id).await?;
     if criteria.is_empty() {
         return Ok(String::new());
     }

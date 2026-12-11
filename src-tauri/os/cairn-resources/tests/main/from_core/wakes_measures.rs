@@ -210,6 +210,16 @@ async fn due_measures_deliver_rows_or_their_error_and_fire_once() {
 #[tokio::test]
 async fn a_due_unvalidated_measure_runs_and_delivers_its_rows_or_error() {
     let (db, job_id) = fixture("measure-unvalidated-fire.db").await;
+    db.local
+        .execute_script(format!(
+            "UPDATE issues SET status = 'merged' WHERE id = 'issue-7';
+             INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch,
+                                        target_branch, status, opened_at, updated_at, merged_commit)
+               VALUES ('mr', '{job_id}', 'p', 'issue-7', 'Judged change', 'agent/b', 'main',
+                       'merged', 1, 5, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');"
+        ))
+        .await
+        .unwrap();
     let orch = orchestrator_over(db.clone());
     let arrived = file_as(
         &db.local,

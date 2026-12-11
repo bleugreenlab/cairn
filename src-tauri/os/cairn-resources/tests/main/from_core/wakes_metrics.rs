@@ -479,20 +479,96 @@ mod pending_validation {
             .await
     }
 
-    /// Pending, the metric is never admitted, records no reading and says
-    /// what it waits for; a boot that predates its issue leaves it waiting,
-    /// and the first that contains it validates it, after which it is due at
-    /// once and its first reading is a real one.
+    struct OpenBranch;
+    impl cairn_core::internal::orchestrator::wakes::measures::MergePatch for OpenBranch {
+        fn open_patch<'a>(
+            &'a self,
+            project: &'a str,
+            issue: i32,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            assert_eq!((project, issue), ("p", 7));
+            Box::pin(async {
+                Ok("diff --git a/migrations/new.sql b/migrations/new.sql\n+++ b/migrations/new.sql\n@@ -0,0 +1 @@\n+CREATE TABLE later(id INTEGER PRIMARY KEY);".into())
+            })
+        }
+
+        fn patch<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            panic!("filing has no merge to read")
+        }
+    }
+
+    struct At(i64);
+    impl cairn_core::internal::services::Clock for At {
+        fn now(&self) -> i64 {
+            self.0
+        }
+        fn now_u64(&self) -> u64 {
+            self.0 as u64
+        }
+    }
+
+    /// The real SQL resource reads only after deployment and captures the
+    /// frozen criterion's baseline in the same write as the first reading.
     #[tokio::test]
-    async fn a_pending_metric_waits_unread_then_reads_at_the_boot_containing_its_issue() {
-        let (orch, db) = merged_fixture("metrics-pending-ok.db").await;
-        insert_pending(&db, "later.count", "SELECT count(*), count(*) FROM later").await;
+    async fn a_pending_metric_baselines_its_frozen_criterion_on_the_first_reading() {
+        use cairn_core::internal::orchestrator::wakes::measures::{
+            validate_measure_filing, APP_DB_SOURCE,
+        };
+        use cairn_core::issues::{criteria, crud};
+        use cairn_core::transitions::Resolution;
+        let (orch, db) = fixture("metrics-open-criterion.db").await;
+        db.execute_script(
+            "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
+            VALUES('issue-7','p',7,'Adds later','active',1,1);",
+        )
+        .await
+        .unwrap();
+        let sql = "SELECT count(*), count(*) FROM later";
+        let deferred = validate_measure_filing(
+            &orch,
+            APP_DB_SOURCE,
+            sql,
+            Some("cairn://p/p/7"),
+            Some(&boot(OLDER)),
+            &Graph,
+            &OpenBranch,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(deferred.issue_open);
+        let refusal = validate_measure_filing(
+            &orch,
+            APP_DB_SOURCE,
+            "SELECT count(*) FROM sampless",
+            Some("cairn://p/p/7"),
+            Some(&boot(OLDER)),
+            &Graph,
+            &OpenBranch,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refusal.contains("Nearest existing tables: `samples`"),
+            "{refusal}"
+        );
+        insert_pending(&db, "later.count", sql).await;
+        let edits = criteria::payload::parse_success(&serde_json::json!([
+            {"metric":"later.count","comparison":">=","threshold":1,"within":"14d","starts":"merge"}
+        ]))
+        .unwrap();
+        criteria::apply(&orch, &Default::default(), "p", 7, edits.value, false)
+            .await
+            .unwrap();
         assert_eq!(
             validation(&db, "later.count").await,
             ("pending".into(), None)
         );
-        let far = now_ms() + 30 * 86_400_000;
-        assert!(admit(&db, far).await.unwrap().started.is_empty());
+        assert!(admit(&db, now_ms()).await.unwrap().started.is_empty());
         assert!(readings(&db).await.is_empty());
         for uri in ["cairn://p/p/metrics", "cairn://p/p/metrics/later.count"] {
             let page = read(&orch, uri).await;
@@ -503,13 +579,33 @@ mod pending_validation {
             assert!(!page.contains("last read failed"), "{page}");
         }
 
+        db.execute(
+            "INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch,
+              target_branch, status, opened_at, updated_at, merged_commit, merged_at)
+             SELECT 'mr', id, 'p', 'issue-7', 'Adds later', 'agent/b', 'main', 'merged', 1, 5, ?1, 5
+             FROM jobs WHERE thread_id = 't-exec' LIMIT 1",
+            params![MERGED],
+        )
+        .await
+        .unwrap();
+        crud::resolve(
+            &db,
+            &At(now_ms() / 1_000),
+            "issue-7",
+            Resolution::Merged,
+            "device",
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.query_opt_i64(
+            "SELECT COUNT(*) FROM issue_criteria WHERE state = 'judging' AND baseline_at_ms IS NULL", (),
+        ).await.unwrap(), Some(1));
         assert_eq!(
             validate_pending_metrics(&orch, &boot(OLDER), &Graph)
                 .await
                 .unwrap(),
             0
         );
-        assert_eq!(validation(&db, "later.count").await.0, "pending");
 
         db.execute_script(
             "CREATE TABLE later(id INTEGER PRIMARY KEY); INSERT INTO later VALUES (1), (2), (3);",
@@ -528,6 +624,9 @@ mod pending_validation {
         assert_eq!(admission.started.len(), 1);
         evaluate(orch.clone(), db.clone(), admission.started[0].clone()).await;
         assert_eq!(readings(&db).await, vec![("ok".to_string(), Some(3.0))]);
+        assert_eq!(db.query_opt_i64(
+            "SELECT COUNT(*) FROM issue_criteria WHERE state = 'judging' AND baseline_value = 3", (),
+        ).await.unwrap(), Some(1));
         assert!(owner_messages(&db).await.is_empty());
     }
 

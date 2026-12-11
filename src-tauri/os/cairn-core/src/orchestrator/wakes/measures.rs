@@ -10,20 +10,11 @@
 //! the rows or the error, and a link that re-runs it. A measurement that names
 //! an issue also lands there as a comment, beside the change it judges.
 //!
-//! A change that adds a table or column merges before it is deployed, so its
-//! own measurement names schema the running build lacks. When that is the only
-//! reason the statement does not prepare, the measure's `issue` is merged but
-//! not contained in the running build (the rebuild wake's store-ancestry
-//! test, under which a build that records no source commit contains nothing),
-//! and the issue's merge commit adds the missing name (a line its diff adds
-//! declares it), the filing is accepted with its validation pending. A
-//! missing name the merge does not add is a typo, refused now with the nearest
-//! existing names. The boot pass
-//! ([`validate_pending_measures`]) prepares it at the first stamped boot whose
-//! build contains the issue: silently recorded `validated`, or `failed` with
-//! one wake to the thread so it can re-file long before the due time. A due
-//! time that arrives first runs the query as any measurement does, and its
-//! report says the validation was still pending.
+//! A filing can depend on schema added by an open issue's current branch or
+//! by an undeployed merge. Both must declare the missing name in an added line
+//! of their diff. At the first boot containing the merge, pending validation
+//! prepares the query and reports failure once. An unmerged resolution cancels
+//! the filing instead; it never runs against schema that will not deploy.
 
 use super::rebuild::{
     boot_containment, current_boot, issue_merge_commit, unstamped_build_wait, BootContainment,
@@ -339,6 +330,11 @@ pub fn issue_label(issue_uri: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssueDeployment {
     Deployed,
+    Open {
+        project: String,
+        number: i32,
+    },
+    Closed(String),
     /// Merged as `merge` in `project`'s store, and the running build does not
     /// contain that commit; `unstamped` when that is because it records no
     /// source commit and so contains nothing.
@@ -363,7 +359,26 @@ pub async fn issue_deployment(
     let project = cairn_uri::canonical_project(&project);
     let label = format!("{project}/{number}");
     let Some(merge) = issue_merge_commit(orch, &project, number).await? else {
-        return Ok(IssueDeployment::Unknown(format!("{label} has not merged")));
+        let status = orch
+            .db
+            .for_project(&project)
+            .await
+            .query_opt_text(
+                "SELECT i.status FROM issues i JOIN projects p ON p.id = i.project_id
+             WHERE lower(p.key) = lower(?1) AND i.number = ?2",
+                params![project.as_str(), i64::from(number)],
+            )
+            .await
+            .map_err(|error| format!("could not read {label}: {error}"))?;
+        return Ok(match status.as_deref() {
+            Some("closed" | "done" | "superseded") => {
+                IssueDeployment::Closed(format!("{label} was resolved without merging"))
+            }
+            None | Some("merged") => {
+                IssueDeployment::Unknown(format!("{label} has no recorded merge"))
+            }
+            Some(_) => IssueDeployment::Open { project, number },
+        });
     };
     let Some(boot) = boot else {
         return Ok(IssueDeployment::Unknown(
@@ -400,11 +415,18 @@ pub struct DeferredValidation {
     /// The running build records no source commit, so it is taken to predate
     /// the merge.
     pub build_unstamped: bool,
+    pub issue_open: bool,
 }
 
 impl DeferredValidation {
     pub fn describe(&self) -> String {
         let label = issue_label(&self.issue_uri);
+        if self.issue_open {
+            return format!(
+                "Its query names `{}`, which the running build lacks and {label}'s branch adds in `{}`; waiting for {label} to merge and reach a build.",
+                self.missing, self.added_in
+            );
+        }
         if self.build_unstamped {
             return format!(
                 "Its query names `{}`, which the running build lacks and cannot contain {label}'s merge, which adds it in `{}`; the query is validated at the first stamped boot whose build contains {label}. {}",
@@ -420,13 +442,25 @@ impl DeferredValidation {
     }
 }
 
-const DEFER_HINT: &str = "naming in issue the merged issue that adds it lets the measure be accepted while the running build predates that merge, validated at the first boot whose build contains it";
+const DEFER_HINT: &str = "naming in issue the open or merged issue that adds it lets the measure be accepted while the running build predates that merge, validated at the first boot whose build contains it";
 
 /// The change a merge commit made, as a unified patch against its first
 /// parent. Production reads the project's object database
 /// ([`StoreMergePatch`], the patch `vcs/diff?commit=` renders); a test
 /// answers with a fixed patch.
 pub trait MergePatch: Send + Sync {
+    fn open_patch<'a>(
+        &'a self,
+        project: &'a str,
+        number: i32,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            Err(format!(
+                "{project}/{number} has not merged and has no available branch diff"
+            ))
+        })
+    }
+
     fn patch<'a>(
         &'a self,
         project: &'a str,
@@ -445,6 +479,45 @@ impl<'a> StoreMergePatch<'a> {
 }
 
 impl MergePatch for StoreMergePatch<'_> {
+    fn open_patch<'a>(
+        &'a self,
+        project: &'a str,
+        number: i32,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let db = self.orch.db.for_project(project).await;
+            let project_key = project.to_owned();
+            let (repo, branch, base) = db.read(move |conn| {
+                let project = project_key.clone();
+                Box::pin(async move {
+                    let mut rows = conn.query(
+                        "SELECT p.repo_path, j.branch, COALESCE(j.base_branch, p.default_branch, 'main')
+                         FROM jobs j JOIN executions e ON e.id = j.execution_id
+                           JOIN issues i ON i.id = j.issue_id JOIN projects p ON p.id = i.project_id
+                         WHERE lower(p.key) = lower(?1) AND i.number = ?2
+                           AND j.branch IS NOT NULL AND j.parent_job_id IS NULL
+                           AND COALESCE(e.lifecycle, '') <> 'superseded'
+                         ORDER BY e.seq DESC, j.updated_at DESC, j.id LIMIT 1",
+                        params![project, i64::from(number)],
+                    ).await?;
+                    rows.next().await?.map(|row| Ok((row.text(0)?, row.text(1)?, row.text(2)?))).transpose()
+                })
+            }).await.map_err(|error| error.to_string())?
+              .ok_or_else(|| "the open issue has no recorded branch".to_string())?;
+            let repo = std::path::PathBuf::from(repo);
+            let range =
+                crate::diff::live_branch_range("", &self.orch.config_dir, &repo, &branch, &base)
+                    .await?;
+            tokio::task::spawn_blocking(move || {
+                let store = cairn_codec::objects::ObjectStore::new(&repo, None)?;
+                cairn_codec::diff::render_range_patch(&store, &range.base, &range.tip, &|_| true)
+                    .map(|range| range.patch)
+            })
+            .await
+            .map_err(|error| format!("rendering the branch's diff failed: {error}"))?
+        })
+    }
+
     fn patch<'a>(
         &'a self,
         project: &'a str,
@@ -498,32 +571,38 @@ pub async fn validate_measure_filing(
     let name = &missing.name;
     let Some(issue) = issue_uri else {
         return Err(refused(format!(
-            ". If `{name}` comes from a change that is merged but not yet deployed, {DEFER_HINT}"
+            ". If `{name}` comes from a change that has not yet deployed, {DEFER_HINT}"
         )));
     };
     let label = issue_label(issue);
-    let (project, merge, unstamped) = match issue_deployment(orch, issue, boot, containment).await?
+    let (patch, unstamped, issue_open) = match issue_deployment(orch, issue, boot, containment).await?
     {
         IssueDeployment::Undeployed {
             project,
             merge,
             unstamped,
-        } => (project, merge, unstamped),
+        } => (merges.patch(&project, &merge).await, unstamped, false),
+        IssueDeployment::Open { project, number } => (merges.open_patch(&project, number).await, false, true),
         IssueDeployment::Deployed => {
             return Err(refused(format!(
-                ". The running build already contains {label}, so its schema is what the query runs against; if `{name}` comes from another change that is merged but not yet deployed, {DEFER_HINT}"
+                ". The running build already contains {label}, so its schema is what the query runs against; if `{name}` comes from another change that has not yet deployed, {DEFER_HINT}"
             )))
         }
-        IssueDeployment::Unknown(why) => {
+        IssueDeployment::Unknown(why) | IssueDeployment::Closed(why) => {
             return Err(refused(format!(
                 ". It cannot be accepted pending deployment of {label} because {why}; {DEFER_HINT}"
             )))
         }
     };
     let bare = missing.bare();
-    let patch = merges.patch(&project, &merge).await.map_err(|why| {
+    let change = if issue_open {
+        "is open, but its branch"
+    } else {
+        "is merged and not yet deployed, but its merge"
+    };
+    let patch = patch.map_err(|why| {
         refused(format!(
-            ". {label} is merged and not yet deployed, but its merge could not be read from the store to confirm it adds `{bare}` ({why}), so the measure cannot be accepted pending that deployment; file it again once a build contains {label}"
+            ". {label} {change} could not be read from the store to confirm it adds `{bare}` ({why}), so the measure cannot be accepted pending deployment"
         ))
     })?;
     if let Some(added_in) = schema_added_in(&patch, &missing) {
@@ -532,11 +611,12 @@ pub async fn validate_measure_filing(
             issue_uri: issue.to_string(),
             added_in,
             build_unstamped: unstamped,
+            issue_open,
         }));
     }
     let nearest = nearest_existing(orch, sql, &missing).await;
     Err(refused(format!(
-        ". {label} is merged and not yet deployed, but its merge does not add `{bare}`: no line its diff adds declares that {noun}, so the query would not prepare on a build containing {label} either.{nearest} The query is not rewritten, since a close name can still be the wrong one; correct it and file again.",
+        ". {label} {change} does not add `{bare}`: no line its diff adds declares that {noun}, so the query would not prepare on a build containing {label} either.{nearest} The query is not rewritten, since a close name can still be the wrong one; correct it and file again.",
         noun = missing.kind.noun(),
     )))
 }
@@ -1027,6 +1107,21 @@ pub async fn fire_wake_measure(
     measure: &WakeMeasure,
     now: i64,
 ) -> Result<MeasureFiring, String> {
+    if measure.validation == MeasureValidation::Pending {
+        if let Some(issue) = measure.issue_uri.as_deref() {
+            match issue_deployment(orch, issue, None, &StoreContainment::new(orch)).await? {
+                IssueDeployment::Open { .. } => return Ok(MeasureFiring::Waiting),
+                IssueDeployment::Closed(reason) => {
+                    return if report_validation_failure(orch, measure, &reason, true).await? {
+                        Ok(MeasureFiring::Closed)
+                    } else {
+                        Ok(MeasureFiring::Waiting)
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
     let db = orch.db.local.clone();
     let (id, thread_id) = (measure.id.clone(), measure.home_id.clone());
     let recipient = db
@@ -1172,15 +1267,49 @@ pub async fn validate_pending_measures(
     boot: &RunnerBoot,
     containment: &dyn Containment,
 ) -> Result<MeasureValidationPass, String> {
+    settle_pending_measures(orch, Some(boot), containment, None).await
+}
+
+/// Settle definitions after an unmerged resolution without pretending a new build booted.
+pub(crate) async fn settle_closed_issue(
+    orch: &Orchestrator,
+    issue_uri: &str,
+) -> Result<(), String> {
+    let containment = StoreContainment::new(orch);
+    let metrics =
+        super::metrics::settle_pending_metrics(orch, None, &containment, Some(issue_uri)).await;
+    let measures = settle_pending_measures(orch, None, &containment, Some(issue_uri)).await;
+    metrics?;
+    measures?;
+    Ok(())
+}
+
+async fn settle_pending_measures(
+    orch: &Orchestrator,
+    boot: Option<&RunnerBoot>,
+    containment: &dyn Containment,
+    only_issue: Option<&str>,
+) -> Result<MeasureValidationPass, String> {
     let mut pass = MeasureValidationPass::default();
     for measure in validation_pending_measures(&orch.db.local).await? {
         let Some(issue) = measure.issue_uri.as_deref() else {
             pass.waiting += 1;
             continue;
         };
-        match issue_deployment(orch, issue, Some(boot), containment).await? {
+        if only_issue.is_some_and(|target| !target.eq_ignore_ascii_case(issue)) {
+            continue;
+        }
+        match issue_deployment(orch, issue, boot, containment).await? {
             IssueDeployment::Deployed => {}
-            IssueDeployment::Undeployed { .. } => {
+            IssueDeployment::Closed(reason) => {
+                if report_validation_failure(orch, &measure, &reason, true).await? {
+                    pass.failed += 1;
+                } else {
+                    pass.waiting += 1;
+                }
+                continue;
+            }
+            IssueDeployment::Undeployed { .. } | IssueDeployment::Open { .. } => {
                 pass.waiting += 1;
                 continue;
             }
@@ -1204,7 +1333,7 @@ pub async fn validate_pending_measures(
                 pass.validated += 1;
             }
             Err(error) => {
-                if report_validation_failure(orch, &measure, &error.message).await? {
+                if report_validation_failure(orch, &measure, &error.message, false).await? {
                     pass.failed += 1;
                 } else {
                     pass.waiting += 1;
@@ -1232,8 +1361,16 @@ async fn report_validation_failure(
     orch: &Orchestrator,
     measure: &WakeMeasure,
     error: &str,
+    cancelled: bool,
 ) -> Result<bool, String> {
-    let content = render_validation_failure(measure, error);
+    let content = if cancelled {
+        format!(
+            "Scheduled measurement `{}` was cancelled: {error}.",
+            measure.id
+        )
+    } else {
+        render_validation_failure(measure, error)
+    };
     let (id, thread_id, error) = (
         measure.id.clone(),
         measure.home_id.clone(),
@@ -1262,15 +1399,36 @@ async fn report_validation_failure(
                     return Ok(ValidationReport::Settled);
                 }
                 let recipient = thread_recipient_conn(conn, &thread_id).await?;
-                if matches!(recipient, Recipient::Waiting) {
+                if !cancelled && matches!(recipient, Recipient::Waiting) {
                     return Ok(ValidationReport::Waiting);
                 }
                 conn.execute(
-                    "UPDATE wake_measures SET validation = 'failed', validation_error = ?1, \
-                     updated_at = ?2 WHERE id = ?3",
-                    params![error.as_str(), chrono::Utc::now().timestamp(), id.as_str()],
+                    "UPDATE wake_measures SET validation = 'failed', validation_error = ?1,
+                     updated_at = ?2, state = CASE WHEN ?4 THEN 'fired' ELSE state END,
+                     outcome = CASE WHEN ?4 THEN 'closed' ELSE outcome END,
+                     fired_at = CASE WHEN ?4 THEN ?2 ELSE fired_at END WHERE id = ?3",
+                    params![
+                        error.as_str(),
+                        chrono::Utc::now().timestamp(),
+                        id.as_str(),
+                        i64::from(cancelled)
+                    ],
                 )
                 .await?;
+                if cancelled && matches!(recipient, Recipient::Waiting) {
+                    let job =
+                        crate::threads::ensure_thread_session_conn(conn, &thread_id, None).await?;
+                    crate::messages::delivery::insert_system_direct_push_once_conn(
+                        conn,
+                        &job,
+                        None,
+                        &content,
+                        DeliveryUrgency::Steer,
+                        &format!("measure-validation:{id}"),
+                    )
+                    .await?;
+                    return Ok(ValidationReport::Settled);
+                }
                 let Recipient::Run { job_id, run_id } = recipient else {
                     return Ok(ValidationReport::RecordedClosed);
                 };
@@ -1348,6 +1506,11 @@ pub async fn validate_pending_measures_at_boot(orch: &Orchestrator) {
 /// The `cairn:~/wakes` state of a measurement.
 pub fn describe_measure_state(measure: &WakeMeasure) -> String {
     if measure.state != "pending" {
+        if measure.outcome.as_deref() == Some("closed") {
+            if let Some(reason) = &measure.validation_error {
+                return format!("cancelled: {reason}");
+            }
+        }
         return measure.state.clone();
     }
     let issue = measure
@@ -1656,6 +1819,124 @@ index 0000000..1111111
         }
     }
 
+    struct OpenPatch;
+
+    impl MergePatch for OpenPatch {
+        fn open_patch<'a>(
+            &'a self,
+            project: &'a str,
+            number: i32,
+        ) -> BoxFuture<'a, Result<String, String>> {
+            assert_eq!((project, number), ("p", 8));
+            Box::pin(async { Ok(DONE_AT_PATCH.to_string()) })
+        }
+
+        fn patch<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<String, String>> {
+            panic!("filing against an open issue must read its branch, not a merge")
+        }
+    }
+
+    async fn file_on_open_issue(orch: &Orchestrator) -> WakeMeasure {
+        let issue = "cairn://p/p/8";
+        let deferred = validate_measure_filing(
+            orch,
+            APP_DB_SOURCE,
+            UNDEPLOYED_SQL,
+            Some(issue),
+            Some(&boot(OLDER)),
+            &Graph,
+            &OpenPatch,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(deferred
+            .describe()
+            .contains("waiting for p/8 to merge and reach a build"));
+        let typo = validate_measure_filing(
+            orch,
+            APP_DB_SOURCE,
+            "SELECT labell FROM samples",
+            Some(issue),
+            Some(&boot(OLDER)),
+            &Graph,
+            &OpenPatch,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            typo.contains("does not add `labell`") && typo.contains("`samples.label`"),
+            "{typo}"
+        );
+        create_wake_measure(
+            &orch.db.local,
+            "thread",
+            MeasureSpec {
+                due_at: chrono::Utc::now().timestamp() + 60,
+                source: APP_DB_SOURCE.to_string(),
+                sql: UNDEPLOYED_SQL.to_string(),
+                reason: "adoption of done_at".to_string(),
+                issue_uri: Some(issue.to_string()),
+                validation: MeasureValidation::Pending,
+            },
+            "agent",
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_open_issue_measure_waits_for_merge_and_then_validates() {
+        let (orch, _) = merged_fixture("measure-open-merge.db").await;
+        let measure = file_on_open_issue(&orch).await;
+        assert_eq!(
+            fire_wake_measure(&orch, &measure, measure.due_at)
+                .await
+                .unwrap(),
+            MeasureFiring::Waiting,
+        );
+        orch.db
+            .local
+            .execute_script(
+                "UPDATE merge_requests SET issue_id = 'issue-8' WHERE id = 'mr';
+             UPDATE issues SET status = 'merged' WHERE id = 'issue-8';
+             ALTER TABLE samples ADD COLUMN done_at INTEGER;",
+            )
+            .await
+            .unwrap();
+        let pass = validate_pending_measures(&orch, &boot(CONTAINING), &Graph)
+            .await
+            .unwrap();
+        assert_eq!(pass.validated, 1);
+        assert_eq!(listed(&orch).await.validation, MeasureValidation::Validated);
+        assert!(validation_pushes(&orch).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn closing_an_open_issue_cancels_its_measure_once() {
+        let (orch, _) = merged_fixture("measure-open-close.db").await;
+        let measure = file_on_open_issue(&orch).await;
+        orch.db
+            .local
+            .execute(
+                "UPDATE issues SET status = 'closed' WHERE id = 'issue-8'",
+                (),
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            settle_closed_issue(&orch, "cairn://p/p/8").await.unwrap();
+        }
+        let state = describe_measure_state(&listed(&orch).await);
+        assert!(
+            state.starts_with("cancelled:") && state.contains("without merging"),
+            "{state}"
+        );
+        let pushes = validation_pushes(&orch).await;
+        assert_eq!(pushes.len(), 1, "{pushes:?}");
+        assert!(pushes[0].contains(&measure.id) && pushes[0].contains("cancelled"));
+    }
+
     fn boot(source_commit: &str) -> RunnerBoot {
         RunnerBoot {
             booted_at: 1_800_000_000,
@@ -1830,7 +2111,7 @@ index 0000000..1111111
                 .unwrap_err()
             }
         };
-        let hint = "naming in issue the merged issue that adds it";
+        let hint = "naming in issue the open or merged issue that adds it";
 
         let no_issue = refusal(UNDEPLOYED_SQL, None, OLDER).await;
         assert!(no_issue.contains("no such column"), "{no_issue}");

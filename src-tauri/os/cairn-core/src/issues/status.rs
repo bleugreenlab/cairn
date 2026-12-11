@@ -750,6 +750,10 @@ pub(crate) fn resolve_terminal_locked<'a>(
             // `criterion` gate reads.
             crate::orchestrator::wakes::metrics::wake_scheduler();
             crate::execution::gates::sweep::notify_gate_evidence_changed();
+        } else if let Err(error) =
+            crate::orchestrator::wakes::measures::settle_closed_issue(orch, &issue_uri).await
+        {
+            log::warn!("Could not settle pending measurements for {issue_uri}: {error}");
         }
         for session in &closed_sessions {
             let Some(run) = orch.process_state.find_process_by_session(session) else {
