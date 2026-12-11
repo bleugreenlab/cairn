@@ -364,8 +364,8 @@ async fn cancel_unheld(
     let before_grant = row
         .as_ref()
         .is_some_and(|batch| batch.state == detached::DetachedState::Parked);
-    match detached::cancel_unheld(orch, db, request_id, by).await {
-        Ok(Some(_)) => {}
+    let lost = match detached::cancel_unheld(orch, db, request_id, by).await {
+        Ok(Some(lost)) => lost,
         // Something settled it first, or its result was adopted.
         Ok(None) => {
             return match detached::load(db, request_id).await {
@@ -378,15 +378,13 @@ async fn cancel_unheld(
             }
         }
         Err(error) => return CancelReport::Unread { error },
-    }
+    };
     // Should the runner stop before this, the loss written above still
     // resumes the call: `adopted::judge_unheard` answers a parked call whose
-    // batch is lost from that loss before it asks any machine.
+    // batch is lost from that loss before it asks any machine. Either way the
+    // call is told the loss as persisted, so its answer and the durable record
+    // name the same cancellation time.
     if let Some(record) = wait {
-        let commits = matches!(
-            record.condition,
-            crate::mcp::handlers::durable_suspend::Condition::RunBatch { commits: true, .. }
-        );
         adopted::resolve_wait(
             orch,
             db,
@@ -399,7 +397,7 @@ async fn cancel_unheld(
                     before_grant_cancel_sentence(&handle)
                 )
             } else {
-                unheld_cancel_text(&detached::handle_for(orch, request_id).await, by, commits)
+                detached::lost_wait_text(&lost)
             },
         )
         .await;
@@ -455,12 +453,6 @@ fn before_grant_cancel_sentence(batch: &str) -> String {
     format!(
         "Cancelled run batch `{batch}` before a machine was granted it: it held no branch and committed nothing. A result that arrives later is reported to the job and not published."
     )
-}
-
-/// What a parked call waiting on a batch nothing held is told when the batch
-/// is cancelled.
-pub(crate) fn unheld_cancel_text(handle: &str, by: &str, commits: bool) -> String {
-    detached::lost_text_for_wait(handle, &detached::cancel_evidence(by), commits)
 }
 
 /// Whether a settled verdict is a cancellation's (or a stop before any
@@ -649,8 +641,9 @@ mod lifecycle_link_tests {
         assert!(continuing.contains("slot-490"));
         assert!(continuing.contains("00:00:00 UTC (5s)"));
         assert!(!continuing.contains("publishing"));
+        let evidence = detached::cancel_evidence("operator", chrono::DateTime::UNIX_EPOCH);
         for commits in [false, true] {
-            let text = unheld_cancel_text("cairn:~/batches/7", "operator", commits);
+            let text = detached::lost_text_for_wait("cairn:~/batches/7", &evidence, commits);
             assert!(text.ends_with("Lifecycle: `cairn:~/batches/7`."), "{text}");
         }
     }

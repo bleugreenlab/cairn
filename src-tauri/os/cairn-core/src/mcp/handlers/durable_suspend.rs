@@ -5481,6 +5481,12 @@ mod tests {
             use crate::mcp::handlers::run::{cancel, detached};
             let (orch, base, _) = durable_env().await;
             parked(&orch, &run_batch_record(&base, false)).await;
+            // Every clock reading lands a minute after the last, so a text
+            // stamped from anything but the one persisted reading differs.
+            let cancelled_at = chrono::DateTime::parse_from_rfc3339("2026-12-11T15:50:59Z")
+                .unwrap()
+                .to_utc();
+            detached::pin_cancel_clock(cancelled_at, chrono::Duration::minutes(1));
 
             let report = cancel::cancel_batch(
                 &orch,
@@ -5492,20 +5498,27 @@ mod tests {
             .await;
             assert_eq!(report, cancel::CancelReport::SettledUnheld);
             assert!(report.reached());
-            assert_eq!(
-                resolution(&orch).await,
-                cancel::unheld_cancel_text(
-                    &crate::mcp::handlers::run::detached::handle_for(&orch, "request-1").await,
-                    "operator",
-                    false
-                )
-            );
-            assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
             let lost = detached::load(&orch.db.local, "request-1")
                 .await
                 .unwrap()
                 .expect("the cancelled batch has a durable record");
             assert_eq!(lost.state, detached::DetachedState::Lost);
+            assert_eq!(
+                lost.lost_evidence,
+                Some(detached::cancel_evidence("operator", cancelled_at))
+            );
+            // The answer the call got is the durable loss record's text, the
+            // same one a restart would resume it with.
+            assert_eq!(
+                resolution(&orch).await,
+                detached::lost_text_for_wait(
+                    &detached::handle_for(&orch, "request-1").await,
+                    &detached::cancel_evidence("operator", cancelled_at),
+                    false
+                )
+            );
+            assert_eq!(resolution(&orch).await, detached::lost_wait_text(&lost));
+            assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
 
             let mut frames = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
             adopted::start(&orch);
@@ -5554,9 +5567,17 @@ mod tests {
         #[tokio::test]
         async fn a_loss_whose_call_was_never_resumed_resumes_it_after_a_restart() {
             use crate::mcp::handlers::run::{cancel, detached};
+            let lost_at = chrono::DateTime::parse_from_rfc3339("2026-12-11T15:50:59Z")
+                .unwrap()
+                .to_utc();
             for retry_by_cancel in [false, true] {
                 let (orch, base, _) = durable_env().await;
                 parked(&orch, &run_batch_record(&base, false)).await;
+                // Any fresh reading after the loss lands in a later minute.
+                detached::pin_cancel_clock(
+                    lost_at + chrono::Duration::minutes(1),
+                    chrono::Duration::minutes(1),
+                );
                 detached::insert(
                     &orch.db.local,
                     &detached::DetachedBatch {
@@ -5572,7 +5593,7 @@ mod tests {
                         output: None,
                         commit_id: None,
                         reason: "test".into(),
-                        lost_evidence: Some(detached::cancel_evidence("operator")),
+                        lost_evidence: Some(detached::cancel_evidence("operator", lost_at)),
                         created_ms: 1,
                         settled_ms: Some(2),
                         notified_ms: Some(2),
@@ -5604,9 +5625,9 @@ mod tests {
                 }
                 assert_eq!(
                     resolution(&orch).await,
-                    cancel::unheld_cancel_text(
-                        &crate::mcp::handlers::run::detached::handle_for(&orch, "request-1").await,
-                        "operator",
+                    detached::lost_text_for_wait(
+                        &detached::handle_for(&orch, "request-1").await,
+                        &detached::cancel_evidence("operator", lost_at),
                         false
                     ),
                     "retry by cancel: {retry_by_cancel}"

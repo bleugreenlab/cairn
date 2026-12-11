@@ -2202,12 +2202,40 @@ pub(crate) fn lost_wait_text(batch: &DetachedBatch) -> String {
     )
 }
 
-/// Why a cancel that reached no runner task and no machine settled a batch.
-pub(crate) fn cancel_evidence(by: &str) -> String {
+/// Why a cancel that reached no runner task and no machine settled a batch,
+/// stamped with when it was cancelled.
+pub(crate) fn cancel_evidence(by: &str, at: chrono::DateTime<chrono::Utc>) -> String {
     format!(
         "cancelled by {by} at {}; no runner task or machine held it, so its outcome is unknown",
-        chrono::Utc::now().format("%H:%M UTC")
+        at.format("%H:%M UTC")
     )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A pinned reading for [`cancel_clock`] and the step it advances by on
+    /// every read, so a test can make any second reading land in another
+    /// minute.
+    static PINNED_CANCEL_CLOCK: std::cell::Cell<Option<(chrono::DateTime<chrono::Utc>, chrono::Duration)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Pin this thread's [`cancel_clock`] to `at`, advancing by `step` after
+/// every read.
+#[cfg(test)]
+pub(crate) fn pin_cancel_clock(at: chrono::DateTime<chrono::Utc>, step: chrono::Duration) {
+    PINNED_CANCEL_CLOCK.with(|clock| clock.set(Some((at, step))));
+}
+
+/// When an unheld cancel happened: read once per cancellation, and from then
+/// on carried only by the evidence persisted on its row.
+fn cancel_clock() -> chrono::DateTime<chrono::Utc> {
+    #[cfg(test)]
+    if let Some((at, step)) = PINNED_CANCEL_CLOCK.with(std::cell::Cell::get) {
+        PINNED_CANCEL_CLOCK.with(|clock| clock.set(Some((at + step, step))));
+        return at;
+    }
+    chrono::Utc::now()
 }
 
 /// Settle as lost, on `by`'s cancel, a parked or running batch that no task in
@@ -2221,7 +2249,7 @@ pub(crate) async fn cancel_unheld(
     request_id: &str,
     by: &str,
 ) -> Result<Option<DetachedBatch>, String> {
-    let ended = mark_lost(orch, db, request_id, &cancel_evidence(by)).await?;
+    let ended = mark_lost(orch, db, request_id, &cancel_evidence(by, cancel_clock())).await?;
     if let Some(batch) = ended.as_ref() {
         wake_job(orch, &batch.job_id, request_id).await;
     }
