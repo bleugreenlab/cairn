@@ -11241,6 +11241,10 @@ pub struct LearnedResourceEstimate {
 /// executor: nothing new; that executor omits the field, so such a refresh is
 /// reported failed and left for the next command or advance, as before. An
 /// older runner ignores the field.
+///
+/// Enumerating the executor IDs already named by a placement decision is a
+/// runner-side inspection change. It adds no wire fields and neither peer
+/// interprets any existing field differently; an older executor works as before.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 197;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -26109,30 +26113,29 @@ impl PlacementDecision {
     /// Whether this decision names the given executor at all — as the machine
     /// that won it, or as one that was passed over.
     pub fn mentions_executor(&self, executor_id: &str) -> bool {
-        match &self.outcome {
-            PlacementOutcome::Selected(selection) if selection.executor_id == executor_id => true,
-            _ if self
-                .unpinned_winner
-                .as_ref()
-                .is_some_and(|winner| winner.executor_id == executor_id) =>
-            {
-                true
-            }
-            _ => {
+        self.mentioned_executor_ids().any(|id| id == executor_id)
+    }
+
+    /// Executors named by the decision. An executor may appear in multiple roles.
+    pub fn mentioned_executor_ids(&self) -> impl Iterator<Item = &str> {
+        let selected = match &self.outcome {
+            PlacementOutcome::Selected(selection) => Some(selection.executor_id.as_str()),
+            _ => None,
+        };
+        selected
+            .into_iter()
+            .chain(
+                self.unpinned_winner
+                    .iter()
+                    .map(|winner| winner.executor_id.as_str()),
+            )
+            .chain(
                 self.rejected
                     .iter()
-                    .any(|rejection| rejection.executor_id == executor_id)
-                    // A machine that declined an offer must show that decline on
-                    // its own page. It is not in `rejected` — placement did not
-                    // pass it over, it was asked and said no — and leaving it out
-                    // here would hide the most informative thing that ever
-                    // happens to a machine in the placement record.
-                    || self
-                        .binding
-                        .iter()
-                        .any(|event| event.executor_id() == executor_id)
-            }
-        }
+                    .map(|rejection| rejection.executor_id.as_str()),
+            )
+            // Declined offers are binding events, not placement rejections.
+            .chain(self.binding.iter().map(|event| event.executor_id()))
     }
 }
 

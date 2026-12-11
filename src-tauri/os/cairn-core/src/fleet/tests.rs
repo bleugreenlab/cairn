@@ -7270,6 +7270,110 @@ fn fleet_entry(
     fleet_entry_at(id, os, load, warm, NOW)
 }
 
+#[test]
+fn inspection_preserves_placement_and_reach_history_per_executor() {
+    use cairn_common::executor_protocol::{ReachOutcome, ReachVerdict};
+
+    let fleet = Fleet::default();
+    let _beta = fleet.attach_reported_machine_for_test("beta", &[]);
+    let _alpha = fleet.attach_reported_machine_for_test("alpha", &[]);
+    for id in ["alpha", "beta"] {
+        fleet.runner_events.record_reach_probe(
+            id,
+            &[ReachVerdict {
+                measurement: None,
+                endpoint: format!("wss://{id}/executor"),
+                outcome: ReachOutcome::Reached,
+                detail: "pinned TLS".into(),
+            }],
+        );
+    }
+
+    let make_decision = |id: &str, time, machines: &[&str]| {
+        let mut request = targeted_request("linux");
+        request.request_id = id.into();
+        selection::placement_decision(
+            &request,
+            time,
+            None,
+            None,
+            PlacementOutcome::Waiting {
+                diagnostic: "waiting".into(),
+            },
+            machines
+                .iter()
+                .map(|&machine| PlacementRejection {
+                    executor_id: machine.into(),
+                    executor_name: machine.into(),
+                    unreadable_memory: Vec::new(),
+                    reason: PlacementRejectionReason::Drained,
+                    prediction: None,
+                    drain_blockers: Vec::new(),
+                })
+                .collect(),
+        )
+    };
+    let evicted = make_decision("evicted", 99, &["beta"]);
+    let waiting = make_decision("shared", 10, &["alpha", "beta", "alpha"]);
+    let mut refused = waiting.clone();
+    refused.outcome = PlacementOutcome::Refused {
+        diagnostic: "wait horizon reached".into(),
+    };
+    let tied = make_decision("before-shared", 10, &["alpha"]);
+    let newest = make_decision("newest", 11, &["beta"]);
+    let mut live_request = targeted_request("linux");
+    live_request.request_id = waiting.request_id.clone();
+    let (_entry_id, _waiter) = fleet
+        .queue
+        .enqueue(
+            queue::NewEntry {
+                request: live_request,
+                admission_kind: CellAdmissionKind::Command,
+                interactive: false,
+                execution_residency: None,
+                seat: seat::Seat::Ordinary,
+            },
+            NOW,
+        )
+        .unwrap();
+
+    fleet.record_placement_decision(evicted);
+    for _ in 0..RECENT_PLACEMENT_DECISIONS - 5 {
+        fleet.record_placement_decision(make_decision("unattached", 0, &[]));
+    }
+    for decision in [&refused, &tied, &newest, &refused, &waiting] {
+        fleet.record_placement_decision(decision.clone());
+    }
+    // With identical sort keys the live row precedes newer history, even
+    // when history also contains the live decision.
+    fleet.queue.record_placement(&refused);
+
+    let rows = fleet.inspect_executors(NOW);
+    let [alpha, beta] = rows.as_slice() else {
+        panic!("expected exactly two attached executors");
+    };
+    assert_eq!(alpha.name, "alpha");
+    assert_eq!(beta.name, "beta");
+    assert_eq!(
+        alpha.recent_placements,
+        [tied, refused.clone(), waiting.clone()]
+    );
+    assert_eq!(beta.recent_placements, [newest, refused, waiting]);
+    for row in rows {
+        let history = row.reach_history.expect("attached executor's reach report");
+        assert_eq!(
+            history.answered_endpoints,
+            [format!("wss://{}/executor", row.name)]
+        );
+        assert_eq!(
+            Some(history),
+            fleet
+                .runner_events
+                .reach_history(&row.health.identity.executor_id)
+        );
+    }
+}
+
 /// What this runner sends a machine about its results: a settled result is
 /// acknowledged at once unless a run batch deferred it, and then only when
 /// the batch's guard drops; requests an earlier process's rows still claim

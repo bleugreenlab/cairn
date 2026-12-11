@@ -772,27 +772,57 @@ impl Fleet {
         recent.push_back(decision);
     }
 
-    /// Every placement decision this machine took part in, newest first.
+    #[cfg(test)]
     pub(super) fn placements_naming(&self, executor_id: &str) -> Vec<PlacementDecision> {
-        let mut values: Vec<_> = self
-            .queue
-            .live_placements()
+        self.placements_by_executor(std::iter::once(executor_id))
+            .remove(executor_id)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn placements_by_executor<'a>(
+        &self,
+        executor_ids: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<&'a str, Vec<PlacementDecision>> {
+        let mut grouped: HashMap<_, Vec<_>> = executor_ids
             .into_iter()
-            .filter(|decision| decision.mentions_executor(executor_id))
+            .map(|id| (id, Vec::new()))
             .collect();
-        for decision in self.recent_placements.lock().unwrap().iter().rev() {
-            // The live entry duplicates its latest history row, not every
-            // earlier outcome for the same attempt (for example wait → refuse).
-            if decision.mentions_executor(executor_id) && !values.contains(decision) {
-                values.push(decision.clone());
-            }
+        if grouped.is_empty() {
+            return grouped;
         }
-        values.sort_by(|a, b| {
-            b.decided_at_unix_ms
-                .cmp(&a.decided_at_unix_ms)
-                .then_with(|| a.request_id.cmp(&b.request_id))
-        });
-        values
+
+        let mut seen = std::collections::HashSet::new();
+        let mut add = |decision: &PlacementDecision, historical: bool| {
+            seen.clear();
+            for id in decision.mentioned_executor_ids() {
+                let Some((&id, _)) = grouped.get_key_value(id) else {
+                    continue;
+                };
+                if !seen.insert(id) {
+                    continue;
+                }
+                let values = grouped.get_mut(id).expect("executor bucket exists");
+                // Only history is deduped against live rows and newer history.
+                // Earlier, distinct outcomes for the same attempt still count.
+                if !historical || !values.contains(decision) {
+                    values.push(decision.clone());
+                }
+            }
+        };
+        for decision in self.queue.live_placements() {
+            add(&decision, false);
+        }
+        for decision in self.recent_placements.lock().unwrap().iter().rev() {
+            add(decision, true);
+        }
+        for values in grouped.values_mut() {
+            values.sort_by(|a, b| {
+                b.decided_at_unix_ms
+                    .cmp(&a.decided_at_unix_ms)
+                    .then_with(|| a.request_id.cmp(&b.request_id))
+            });
+        }
+        grouped
     }
 
     /// The public address of an attached executor, by internal identity.

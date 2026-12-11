@@ -38,7 +38,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 
 use async_trait::async_trait;
-use cairn_common::executor_protocol::{executor_names_match, ExecutorRuntimePolicy};
+use cairn_common::executor_protocol::{
+    executor_names_match, ExecutorRuntimePolicy, RemotePlatform,
+};
 pub use cairn_config::drain::RemovalApplication;
 use cairn_db::storage::RowExt;
 use cairn_uri::normalize_executor_name;
@@ -100,7 +102,6 @@ pub struct LeftOnHost {
 impl LeftOnHost {
     /// What the host of `config` holds once the runner has forgotten it.
     pub fn after_removal(config: &RemoteExecutorConfig) -> Self {
-        use cairn_common::executor_protocol::RemotePlatform;
         let service = match config.platform {
             RemotePlatform::LinuxX86_64 | RemotePlatform::LinuxArm64 => format!(
                 "the systemd user unit {}",
@@ -654,39 +655,78 @@ impl OccupancyReading {
     }
 }
 
+impl super::Fleet {
+    fn management_occupancy(&self, executor_id: &str, now: u64) -> OccupancyReading {
+        let connections = self.lock_connections();
+        let Some(entry) = connections.get(executor_id) else {
+            // Work lives in the executor process; an unattached machine has no
+            // occupancy visible to this runner.
+            return OccupancyReading::default();
+        };
+        let snapshot = entry.occupancy();
+        OccupancyReading {
+            occupancy: ExecutorOccupancy {
+                running: snapshot.executing_requests.len(),
+                queued: snapshot.queued_requests.len(),
+                resident_cells: snapshot
+                    .cells
+                    .iter()
+                    .filter(|cell| cell.residency.is_some())
+                    .count(),
+                resident_processes: snapshot
+                    .cells
+                    .iter()
+                    .map(|cell| cell.occupancy.processes.len())
+                    .sum(),
+            },
+            // Use the same liveness bound placement applies.
+            silence_ms: super::residency_routes::link_silence_ms(entry, now),
+        }
+    }
+
+    fn attached_executor_id(&self, reference: &str) -> Option<String> {
+        self.lock_connections()
+            .values()
+            .filter_map(|entry| {
+                let name = super::executor_public_name(entry);
+                (executor_names_match(&name, reference) || entry.identity.executor_id == reference)
+                    .then_some((name, &entry.identity.executor_id))
+            })
+            // Preserve the first match in public-name order.
+            .min_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, id)| id.clone())
+    }
+
+    fn attached_executor_names(&self) -> Vec<String> {
+        self.lock_connections()
+            .values()
+            .map(super::executor_public_name)
+            .collect()
+    }
+
+    fn has_attached_executor(&self, executor_id: &str) -> bool {
+        self.lock_connections().contains_key(executor_id)
+    }
+
+    fn attached_executor_device_id(&self, executor_id: &str) -> Option<String> {
+        self.lock_connections()
+            .get(executor_id)
+            .map(|entry| entry.identity.device_id.clone())
+    }
+
+    fn attached_executor_platform(&self, name: &str) -> Option<RemotePlatform> {
+        let connections = self.lock_connections();
+        let entry = connections
+            .values()
+            .find(|entry| super::executor_public_name(entry) == name)?;
+        let capabilities = &entry.advertisement.capabilities;
+        RemotePlatform::from_os_arch(&capabilities.os, &capabilities.arch)
+    }
+}
+
 /// What is currently on one machine, from the authoritative fleet snapshot.
 pub fn occupancy(orch: &Orchestrator, executor_id: &str) -> OccupancyReading {
-    let now = unix_time_ms();
-    let inspections = orch.fleet.inspect_executors(now);
-    let Some(inspection) = inspections
-        .iter()
-        .find(|inspection| inspection.health.identity.executor_id == executor_id)
-    else {
-        // A machine that is not attached is running nothing by definition: the
-        // work it could hold lives in its own process, and there is no process.
-        return OccupancyReading::default();
-    };
-    let snapshot = &inspection.occupancy;
-    OccupancyReading {
-        occupancy: ExecutorOccupancy {
-            running: snapshot.executing_requests.len(),
-            queued: snapshot.queued_requests.len(),
-            resident_cells: snapshot
-                .cells
-                .iter()
-                .filter(|cell| cell.residency.is_some())
-                .count(),
-            resident_processes: snapshot
-                .cells
-                .iter()
-                .map(|cell| cell.occupancy.processes.len())
-                .sum(),
-        },
-        // The same liveness bound placement applies. A machine placement has
-        // already stopped considering is not one whose counts a removal should
-        // treat as live.
-        silence_ms: orch.fleet.peer_silence_ms(executor_id, now),
-    }
+    orch.fleet.management_occupancy(executor_id, unix_time_ms())
 }
 
 /// Refuse a removal while the machine still holds work, unless the caller has
@@ -792,12 +832,8 @@ pub fn resolve_executor_reference(orch: &Orchestrator, reference: &str) -> Resul
     }
     // Attached machines include the runner's own colocated executor, which has
     // no remote declaration but is still a live target for drain and policy.
-    let attached = orch.fleet.inspect_executors(unix_time_ms());
-    if let Some(inspection) = attached.iter().find(|inspection| {
-        executor_names_match(&inspection.name, reference)
-            || inspection.health.identity.executor_id == reference
-    }) {
-        return Ok(inspection.health.identity.executor_id.clone());
+    if let Some(executor_id) = orch.fleet.attached_executor_id(reference) {
+        return Ok(executor_id);
     }
     let operations = orch.fleet.management().operations.all();
     if let Some(operation) = operations.iter().rev().find(|operation| {
@@ -819,7 +855,7 @@ pub fn resolve_executor_reference(orch: &Orchestrator, reference: &str) -> Resul
         .remote_executors
         .values()
         .filter_map(|config| normalize_executor_name(&config.display_name))
-        .chain(attached.iter().map(|inspection| inspection.name.clone()))
+        .chain(orch.fleet.attached_executor_names())
         .chain(operations.iter().map(|operation| operation.name.clone()))
         .collect();
     known.sort();
@@ -1187,11 +1223,7 @@ pub async fn remove(
     let configured = mutate_fleet(orch, |config| {
         Ok(config.remote_executors.contains_key(&executor_id))
     })?;
-    let attached = orch
-        .fleet
-        .inspect_executors(unix_time_ms())
-        .iter()
-        .any(|inspection| inspection.health.identity.executor_id == executor_id);
+    let attached = orch.fleet.has_attached_executor(&executor_id);
     if !configured && !attached {
         let operation = orch
             .fleet
@@ -2715,10 +2747,7 @@ fn executor_device_id(orch: &Orchestrator, executor_id: &str) -> String {
         return config.device_id.clone();
     }
     orch.fleet
-        .inspect_executors(unix_time_ms())
-        .into_iter()
-        .find(|executor| executor.health.identity.executor_id == executor_id)
-        .map(|executor| executor.health.identity.device_id)
+        .attached_executor_device_id(executor_id)
         .unwrap_or_default()
 }
 
@@ -3181,19 +3210,8 @@ fn cairn_home_place(rest: &[String]) -> String {
 /// The artifact-plane target a machine runs, from its live advertisement, else
 /// its enrollment's platform. `None` for a machine neither can name.
 fn machine_target(orch: &Orchestrator, executor_id: &str, machine: &str) -> Option<&'static str> {
-    let attached = orch
-        .fleet
-        .inspect_executors(unix_time_ms())
-        .into_iter()
-        .find(|executor| executor.name == machine)
-        .and_then(|executor| {
-            let capabilities = &executor.health.advertisement.capabilities;
-            cairn_common::executor_protocol::RemotePlatform::from_os_arch(
-                &capabilities.os,
-                &capabilities.arch,
-            )
-        });
-    attached
+    orch.fleet
+        .attached_executor_platform(machine)
         .or_else(|| {
             crate::config::settings::load_fleet(&orch.config_dir)
                 .remote_executors

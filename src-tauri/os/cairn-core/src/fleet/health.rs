@@ -841,49 +841,66 @@ impl Fleet {
 
     pub fn inspect_executors(&self, captured_at_unix_ms: u64) -> Vec<ExecutorInspection> {
         let known_projects = self.known_project_requirements.lock().unwrap().clone();
-        let connections = self.lock_connections();
-        let expected_build_ids = self.expected_build_ids(&connections);
-        let artifacts = self.executor_artifact_builds.lock().unwrap().clone();
-        let self_update = self.self_update.lock().unwrap();
-        let enrolled_remotes = self.enrolled_remotes.lock().unwrap();
-        let mut values: Vec<_> = connections
-            .values()
-            .map(|entry| ExecutorInspection {
-                shared_host_memory: shared_host_projection(
-                    entry,
-                    &connections,
-                    &enrolled_remotes,
-                    super::host_memory::elapsed_ms(),
-                ),
-                reach_history: self
-                    .runner_events
-                    .reach_history(&entry.identity.executor_id),
-                drain_state: entry.drain_state.clone(),
-                name: executor_public_name(entry),
-                link_path: entry.link_path,
-                recent_placements: self.placements_naming(&entry.identity.executor_id),
-                colocated: entry.colocated,
-                health: executor_health_snapshot(entry, captured_at_unix_ms, &expected_build_ids),
-                executor_build_id: entry.executor_build_id.clone(),
-                protocol_version: Some(entry.peer_protocol.version()),
-                last_update: entry.last_update.clone(),
-                self_update: if entry.colocated {
-                    None
-                } else {
-                    self_update.status(&rollout_candidate(entry, captured_at_unix_ms), &artifacts)
-                },
-                occupancy: entry.occupancy(),
-                live_usage_gap: entry.live_usage.gap(),
-                slots: entry.health.slots.clone(),
-                captured_at_unix_ms,
-                connection_timeline: enrolled_remotes
-                    .get(&entry.identity.executor_id)
-                    .map(|record| record.connection_timeline.iter().rev().cloned().collect())
-                    .unwrap_or_default(),
-                project_eligibility: project_eligibility(entry, &known_projects),
-                room: entry.room.as_deref().cloned(),
-            })
+        let mut values: Vec<_> = {
+            let connections = self.lock_connections();
+            let expected_build_ids = self.expected_build_ids(&connections);
+            let artifacts = self.executor_artifact_builds.lock().unwrap().clone();
+            let self_update = self.self_update.lock().unwrap();
+            let enrolled_remotes = self.enrolled_remotes.lock().unwrap();
+            connections
+                .values()
+                .map(|entry| ExecutorInspection {
+                    shared_host_memory: shared_host_projection(
+                        entry,
+                        &connections,
+                        &enrolled_remotes,
+                        super::host_memory::elapsed_ms(),
+                    ),
+                    reach_history: None,
+                    drain_state: entry.drain_state.clone(),
+                    name: executor_public_name(entry),
+                    link_path: entry.link_path,
+                    recent_placements: Vec::new(),
+                    colocated: entry.colocated,
+                    health: executor_health_snapshot(
+                        entry,
+                        captured_at_unix_ms,
+                        &expected_build_ids,
+                    ),
+                    executor_build_id: entry.executor_build_id.clone(),
+                    protocol_version: Some(entry.peer_protocol.version()),
+                    last_update: entry.last_update.clone(),
+                    self_update: if entry.colocated {
+                        None
+                    } else {
+                        self_update
+                            .status(&rollout_candidate(entry, captured_at_unix_ms), &artifacts)
+                    },
+                    occupancy: entry.occupancy(),
+                    live_usage_gap: entry.live_usage.gap(),
+                    slots: entry.health.slots.clone(),
+                    captured_at_unix_ms,
+                    connection_timeline: enrolled_remotes
+                        .get(&entry.identity.executor_id)
+                        .map(|record| record.connection_timeline.iter().rev().cloned().collect())
+                        .unwrap_or_default(),
+                    project_eligibility: project_eligibility(entry, &known_projects),
+                    room: entry.room.as_deref().cloned(),
+                })
+                .collect()
+        };
+        // Queue and reach evidence have their own locks and do not need a live
+        // connection guard. Group placement history once for the captured IDs.
+        let ids: Vec<_> = values
+            .iter()
+            .map(|row| row.health.identity.executor_id.clone())
             .collect();
+        let mut placements = self.placements_by_executor(ids.iter().map(String::as_str));
+        for row in &mut values {
+            let id = &row.health.identity.executor_id;
+            row.recent_placements = placements.remove(id.as_str()).unwrap_or_default();
+            row.reach_history = self.runner_events.reach_history(id);
+        }
         values.sort_by(|a, b| a.name.cmp(&b.name));
         values
     }
