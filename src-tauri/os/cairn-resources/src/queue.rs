@@ -17,6 +17,8 @@ pub struct QueueRow {
     pub thread_name: Option<String>,
     pub seq: Option<i64>,
     pub state: String,
+    pub wait_label: Option<String>,
+    pub seated_external: bool,
     pub pinned: bool,
     pub placement_reason: Option<String>,
     /// Distinct other threads whose held work waits on this entry, as the
@@ -36,8 +38,16 @@ pub struct QueueView {
 /// admission always come from the queue authority.
 pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
     let state = queue::read(orch).await?;
-    let mut items = Vec::with_capacity(state.items.len());
-    for item in state.items {
+    view_items(orch, state.items, state.global_cap).await
+}
+
+async fn view_items(
+    orch: &Orchestrator,
+    source: Vec<QueueItem>,
+    global_cap: usize,
+) -> Result<QueueView, String> {
+    let mut items = Vec::with_capacity(source.len());
+    for item in source {
         let mut row = QueueRow {
             state: item.state(None),
             item,
@@ -48,6 +58,8 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
             thread_name: None,
             seq: None,
             pinned: false,
+            wait_label: None,
+            seated_external: false,
             placement_reason: None,
             demand_threads: None,
             endorsed_by: Vec::new(),
@@ -168,7 +180,14 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
                 });
                 row.thread_name = thread;
                 row.seq = Some(seq);
-                row.state = row.item.state(waiting.as_deref());
+                let label = if row.item.activity == Activity::Dormant {
+                    row.item.external_wait
+                } else {
+                    waiting.as_deref()
+                };
+                row.state = row.item.state(label);
+                row.seated_external = row.item.runs && row.item.external_wait.is_some();
+                row.wait_label = label.map(str::to_owned);
                 break;
             }
         }
@@ -241,10 +260,168 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
         }
         items.push(row);
     }
-    Ok(QueueView {
-        items,
-        global_cap: state.global_cap,
-    })
+    Ok(QueueView { items, global_cap })
+}
+
+pub async fn move_message(
+    orch: &Orchestrator,
+    execution_id: &str,
+    change: &queue::QueueChange,
+) -> String {
+    // The position is the entry's place in the list as every surface shows
+    // it, never its stored rank.
+    let shown = change
+        .items
+        .iter()
+        .filter(|item| !item.parked)
+        .position(|item| item.execution_id == execution_id);
+    let mut message = match (shown, change.item(execution_id)) {
+        (Some(at), Some(item)) => {
+            let position = at + 1;
+            let mut message = format!("Moved to position {position}");
+            if let Some(queue::QueuePlace::Seat { place, of }) = item.place {
+                if place != position {
+                    message.push_str(&format!(" (seat {place}/{of})"));
+                }
+            }
+            if change.own_slice && item.thread_id.is_some() {
+                let own: Vec<&str> = change
+                    .items
+                    .iter()
+                    .filter(|other| !other.parked && other.thread_id == item.thread_id)
+                    .map(|other| other.execution_id.as_str())
+                    .collect();
+                if let Some(at) = own.iter().position(|id| *id == execution_id) {
+                    message.push_str(&format!(", place {} of your {} entries", at + 1, own.len()));
+                }
+            }
+            message
+        }
+        _ => "Moved the execution".into(),
+    };
+    let seated = change.runs(execution_id);
+    let gave_up = change
+        .lost_seats
+        .iter()
+        .find(|item| item.execution_id == execution_id);
+    let victims: Vec<&QueueItem> = change
+        .lost_seats
+        .iter()
+        .filter(|item| item.execution_id != execution_id)
+        .collect();
+    if victims.is_empty() && gave_up.is_none() {
+        if change.own_slice && !seated {
+            message.push_str("; it holds no seat because none of your entries gave one up. It runs at the next free seat, or when the operator moves it in.");
+        } else if !seated {
+            message.push_str(&format!(
+                "; it holds no seat, so no seat changed hands. {}",
+                unseated_outlook(change, execution_id)
+            ));
+        } else {
+            message.push_str("; no seat changed hands.");
+        }
+        return message;
+    }
+    message.push('.');
+    // A seat the moved entry gave up goes to whoever the same pass seated.
+    let replacements: Vec<&QueueItem> = if gave_up.is_some() {
+        change
+            .gained_seats
+            .iter()
+            .filter(|item| item.execution_id != execution_id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let metadata = if victims.is_empty() && replacements.is_empty() {
+        None
+    } else {
+        view_items(
+            orch,
+            victims
+                .iter()
+                .chain(&replacements)
+                .map(|item| (*item).clone())
+                .collect(),
+            change.global_cap,
+        )
+        .await
+        .ok()
+    };
+    let identity = |item: &QueueItem| {
+        metadata
+            .as_ref()
+            .and_then(|view| {
+                let row = view
+                    .items
+                    .iter()
+                    .find(|row| row.item.execution_id == item.execution_id)?;
+                Some(format!(
+                    "{}/{}",
+                    row.project_key.as_ref()?,
+                    row.issue_number?
+                ))
+            })
+            .unwrap_or_else(|| format!("issue {}", item.issue_id))
+    };
+    if let Some(item) = gave_up {
+        message.push_str(match item.activity {
+            Activity::Active => " It gave up its seat, and eligible running work will yield at its next safe boundary.",
+            _ => " It gave up its seat.",
+        });
+        message.push(' ');
+        message.push_str(unseated_outlook(change, execution_id));
+        if !replacements.is_empty() {
+            let names: Vec<String> = replacements.iter().map(|item| identity(item)).collect();
+            let seats = if names.len() == 1 { "seat" } else { "seats" };
+            message.push_str(&format!(" {} took the freed {seats}.", names.join(" and ")));
+        }
+    }
+    for victim in victims {
+        let identity = identity(victim);
+        match victim.activity {
+            Activity::Dormant => {
+                if let Some(waiting) = victim.external_wait {
+                    message.push_str(&format!(
+                        " {identity}, waiting on {waiting}, gave up its seat. If it wakes, it will wait for a free seat."
+                    ));
+                } else {
+                    message.push_str(&format!(" {identity}, idle, gave up its seat."));
+                }
+            }
+            Activity::Active => {
+                if change.own_slice {
+                    message.push_str(&format!(
+                        " {identity} gave up its seat in the trade and eligible running work will yield at its next safe boundary."
+                    ));
+                } else if !change
+                    .items
+                    .iter()
+                    .any(|item| item.runs && item.activity == Activity::Dormant)
+                {
+                    message.push_str(&format!(
+                        " {identity} lost its seat and eligible running work will yield at its next safe boundary; no seated entry was waiting."
+                    ));
+                } else {
+                    message.push_str(&format!(
+                        " {identity} lost its seat and eligible running work will yield at its next safe boundary."
+                    ));
+                }
+            }
+            Activity::Wanting => message.push_str(&format!(
+                " {identity} lost its seat and will wait for a free seat."
+            )),
+        }
+    }
+    message
+}
+
+/// What an unseated moved entry does next, in the receipt's words.
+fn unseated_outlook(change: &queue::QueueChange, execution_id: &str) -> &'static str {
+    match change.item(execution_id).map(|item| item.activity) {
+        Some(Activity::Dormant) => "When its work is due, it waits for the next free seat.",
+        _ => "It runs at the next free seat.",
+    }
 }
 
 /// A thread child's question, plan or open pull request is answered by its
@@ -284,7 +461,7 @@ pub(super) fn render(view: &QueueView) -> String {
     let queued = view
         .items
         .iter()
-        .filter(|row| !row.item.runs && !row.item.parked && row.item.activity == Activity::Wanting)
+        .filter(|row| row.item.in_line().is_some())
         .count();
     let mut out = format!(
         "# Queue\n\nRunning {running} of {}; {queued} queued\n",
@@ -294,11 +471,9 @@ pub(super) fn render(view: &QueueView) -> String {
     // number, and only when the row takes room.
     let groups: [QueueGroup; 4] = [
         ("Running", |item| item.runs),
-        ("Queued", |item| {
-            !item.runs && !item.parked && item.activity == Activity::Wanting
-        }),
+        ("Queued", |item| item.in_line().is_some()),
         ("Waiting", |item| {
-            !item.runs && !item.parked && item.activity != Activity::Wanting
+            !item.runs && !item.parked && item.in_line().is_none()
         }),
         ("Parked", |item| item.parked),
     ];
@@ -392,10 +567,13 @@ mod tests {
             runs,
             parked: rank.is_none(),
             activity,
+            external_wait: (activity == Activity::Dormant).then_some("review"),
             place: place.filter(|_| rank.is_some()),
         };
         QueueRow {
             state: item.state((activity == Activity::Dormant).then_some("review")),
+            wait_label: (activity == Activity::Dormant).then(|| "review".into()),
+            seated_external: runs && activity == Activity::Dormant,
             item,
             project_id: Some("p".into()),
             project_key: Some("prj".into()),
@@ -522,5 +700,125 @@ mod tests {
         assert!(text
             .lines()
             .all(|line| !line.starts_with(|c: char| c.is_ascii_digit())));
+    }
+
+    /// Hand-worked cases (c) and (e) through the operator's move. A seated
+    /// waiter dropped among working seats still shows with the waiting seats,
+    /// but is stored where it shows at the drop once it works again, not at
+    /// the top of the list. A working entry dropped into the backlog gives its
+    /// seat up, and the receipt names the entry that took it.
+    #[tokio::test]
+    async fn an_operator_drop_stores_a_waiter_for_its_wake_and_names_who_fills_a_freed_seat() {
+        use cairn_core::internal::execution::placement::protection::{Actor, Mutation};
+        use cairn_core::internal::execution::queue::testing::{
+            seed_execution, seed_job, seed_project, seed_stored_status,
+        };
+        let orch = crate::test_support::test_orchestrator(
+            cairn_core::internal::storage::migrated_test_db("queue-operator-drops.db").await,
+        );
+        let db = &orch.db.local;
+        seed_project(db).await;
+        let ids = ["d1", "d2", "w1", "w2", "w3", "q1"];
+        for (n, id) in ids.iter().enumerate() {
+            seed_execution(db, n + 1, id).await;
+        }
+        // d1 and d2 wait on review, w1 to w3 work, and q1 is ready. The
+        // waiters rank first, as on the live line the review measured.
+        for (id, status) in [
+            ("d1", "complete"),
+            ("d2", "complete"),
+            ("w1", "running"),
+            ("w2", "running"),
+            ("w3", "running"),
+            ("q1", "pending"),
+        ] {
+            seed_job(db, id, &format!("job-{id}"), status).await;
+        }
+        db.execute_script(
+            "INSERT INTO merge_requests
+               (id,job_id,project_id,issue_id,title,source_branch,target_branch,status,merge_method,opened_at,updated_at)
+             VALUES('pr-d1','job-d1','p','i-d1','PR','d1','main','open','squash',1,1),
+                   ('pr-d2','job-d2','p','i-d2','PR','d2','main','open','squash',1,1);
+             INSERT INTO run_queue(execution_id,issue_id,rank,added_at,seat_place) VALUES
+               ('d1','i-d1',1,1,1),('d2','i-d2',2,1,2),('w1','i-w1',3,1,3),
+               ('w2','i-w2',4,1,4),('w3','i-w3',5,1,5),('q1','i-q1',6,1,0);",
+        )
+        .await
+        .unwrap();
+        seed_stored_status(db).await;
+        orch.update_settings(cairn_core::models::UpdateSettings {
+            max_concurrent_executions: Some(5),
+            ..Default::default()
+        })
+        .unwrap();
+        let shown = |state: &queue::QueueState| -> Vec<String> {
+            state
+                .items
+                .iter()
+                .filter(|item| !item.parked)
+                .map(|item| item.execution_id.clone())
+                .collect()
+        };
+        let stored = || async {
+            queue::stored_rows(db)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.execution_id)
+                .collect::<Vec<_>>()
+        };
+        let operator_move = |id: &str, beside: &'static str, after: bool| {
+            let id = id.to_owned();
+            let orch = &orch;
+            async move {
+                let change = queue::apply_override_with_delta(
+                    orch,
+                    Actor {
+                        provenance: serde_json::json!({"source": "desktop"}),
+                        project_id: None,
+                        thread_id: None,
+                    },
+                    Mutation::Move {
+                        execution_id: id.clone(),
+                        position: 1,
+                    },
+                    Some((beside, after)),
+                )
+                .await
+                .unwrap();
+                let message = move_message(orch, &id, &change).await;
+                (change, message)
+            }
+        };
+        let before = queue::read(&orch).await.unwrap();
+        assert_eq!(shown(&before), ["w1", "w2", "w3", "d1", "d2", "q1"]);
+
+        // (c) d2 dragged up before w2. It cannot show there while it waits.
+        let (change, message) = operator_move("d2", "w2", false).await;
+        assert_eq!(shown(&change), ["w1", "w2", "w3", "d1", "d2", "q1"]);
+        assert_eq!(message, "Moved to position 5; no seat changed hands.");
+        assert_eq!(
+            stored().await,
+            ["d1", "w1", "d2", "w2", "w3", "q1"],
+            "stored just before w2, not at the top"
+        );
+        assert!(change.lost_seats.is_empty() && change.gained_seats.is_empty());
+
+        // (e) w3 dragged to the head of the backlog: q1 takes its seat.
+        let (change, message) = operator_move("w3", "q1", true).await;
+        assert_eq!(shown(&change), ["w1", "w2", "q1", "d1", "d2", "w3"]);
+        assert_eq!(
+            message,
+            "Moved to position 6. It gave up its seat, and eligible running work will yield \
+             at its next safe boundary. It runs at the next free seat. p/6 took the freed seat."
+        );
+
+        // d2 wakes and shows where it was dropped: after w1, before w2.
+        db.execute("UPDATE jobs SET status='running' WHERE id='job-d2'", ())
+            .await
+            .unwrap();
+        seed_stored_status(db).await;
+        let woken = queue::read(&orch).await.unwrap();
+        assert_eq!(&shown(&woken)[..3], ["w1", "d2", "w2"]);
     }
 }

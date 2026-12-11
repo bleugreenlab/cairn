@@ -54,6 +54,10 @@ pub use private_lane::{
     promote_private_lanes_blocking, spawn_produced_first_output, spawn_reports_first_output,
     withdraw_orphaned_ordinary_admissions, CallLaneBudget, PrivateLaneLedger, BOOT_RAMP_HORIZON,
 };
+pub(super) fn promote_private_queue_after_reseat(orch: &crate::orchestrator::Orchestrator) {
+    private_lane::promote_private_lanes(orch);
+}
+
 /// Drive queued private admission deterministically without a scheduler task.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn promote_private_lanes_for_test(orch: &Orchestrator) {

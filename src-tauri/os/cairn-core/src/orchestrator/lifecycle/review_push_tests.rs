@@ -654,11 +654,21 @@ async fn startup_respawns_only_the_waves_a_restart_interrupted_and_resets_nothin
             .await
             .unwrap()
     }
-    for (interrupted, expected) in [(false, 0), (true, 1)] {
+    for (interrupted, prepared, expected) in [(false, false, 0), (true, false, 1), (true, true, 1)]
+    {
         let db = test_db().await;
         seed(&db, "initial").await;
         attach_planbuild_topology(&db, "j-prod", NodeRole::Builder).await;
-        insert_artifact(&db, "create-pr", 1).await;
+        if prepared {
+            db.execute_script(
+                "UPDATE turns SET state='running' WHERE id='t-prod';
+                 UPDATE jobs SET status='running', current_turn_id='t-prod' WHERE id='j-prod';",
+            )
+            .await
+            .unwrap();
+        } else {
+            insert_artifact(&db, "create-pr", 1).await;
+        }
         insert_failed_check(
             &db,
             "infrastructure",
@@ -666,16 +676,30 @@ async fn startup_respawns_only_the_waves_a_restart_interrupted_and_resets_nothin
         )
         .await;
         let orch = test_orchestrator(db);
-        let attempt =
-            crate::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-prod").unwrap();
-        crate::execution::checks_turn_end::transition_turn_end_attempt(
-            &orch,
-            "j-prod",
-            &attempt,
-            "runtime_started",
-            None,
-        )
-        .unwrap();
+        if prepared {
+            // Stop between the two halves: there is neither a live slot nor
+            // any review artifact that would make this job a candidate.
+            super::common::settle_turn_outcome(
+                &orch,
+                "t-prod",
+                crate::models::TurnState::Complete,
+                None,
+                super::common::FailureOwner::Operator,
+            )
+            .unwrap();
+        } else {
+            let attempt =
+                crate::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-prod")
+                    .unwrap();
+            crate::execution::checks_turn_end::transition_turn_end_attempt(
+                &orch,
+                "j-prod",
+                &attempt,
+                "runtime_started",
+                None,
+            )
+            .unwrap();
+        }
         if interrupted {
             crate::execution::checks_turn_end::reconcile_turn_end_attempts_on_startup(&orch).await;
         }
@@ -683,7 +707,7 @@ async fn startup_respawns_only_the_waves_a_restart_interrupted_and_resets_nothin
         assert_eq!(
             super::rearm_review_checks_on_startup(&orch).await,
             expected,
-            "interrupted={interrupted}: a wave is owed only to an attempt the restart cut off"
+            "interrupted={interrupted}, prepared={prepared}: a wave is owed only to an attempt the restart cut off"
         );
         assert_eq!(wave_scheduled(&orch, "j-prod"), interrupted);
         assert_eq!(
@@ -759,7 +783,7 @@ async fn seed(db: &LocalDb, start_reason: &str) {
         .unwrap();
 }
 
-enum NodeRole {
+pub(super) enum NodeRole {
     Builder,
     Planner,
     Review,
@@ -770,7 +794,7 @@ enum NodeRole {
 /// the issue non-quiescent (its other nodes have no jobs in this fixture), which
 /// is the correct answer for a real execution but not what the review-push
 /// tests around it are modelling.
-async fn attach_planbuild_topology(db: &LocalDb, job_id: &str, role: NodeRole) {
+pub(super) async fn attach_planbuild_topology(db: &LocalDb, job_id: &str, role: NodeRole) {
     let recipe = crate::models::RecipeFile::from_yaml(PLANBUILD_YAML)
         .expect("bundled planbuild recipe parses")
         .into_recipe(Some("default".to_string()), None);
@@ -821,8 +845,8 @@ async fn attach_planbuild_topology(db: &LocalDb, job_id: &str, role: NodeRole) {
         let job_id = job_id.clone();
         Box::pin(async move {
             conn.execute(
-                "UPDATE executions SET snapshot = ?1 WHERE id = 'e-rev'",
-                (snapshot_json.as_str(),),
+                "UPDATE executions SET snapshot = ?1 WHERE id = (SELECT execution_id FROM jobs WHERE id = ?2)",
+                (snapshot_json.as_str(), job_id.as_str()),
             )
             .await?;
             conn.execute(
@@ -2431,14 +2455,14 @@ async fn a_delegated_sub_agents_turn_end_schedules_no_review_wave() {
     .unwrap();
     let orch = test_orchestrator(db);
 
-    spawn_turn_end_checks(&orch, "j-task");
+    spawn_turn_end_checks(&orch, "j-task", None);
     assert!(
         !wave_scheduled(&orch, "j-task"),
         "a sub-agent task ships no PR, so its turn end runs no review cadence"
     );
 
     // The builder it belongs to is unaffected: its branch is the one that ships.
-    spawn_turn_end_checks(&orch, "j-prod");
+    spawn_turn_end_checks(&orch, "j-prod", None);
     assert!(
         wave_scheduled(&orch, "j-prod"),
         "the builder whose branch ships the PR still runs its review cadence"
@@ -2460,7 +2484,7 @@ async fn only_the_node_whose_branch_ships_runs_the_review_cadence() {
         attach_planbuild_topology(&db, "j-prod", role).await;
         let orch = test_orchestrator(db);
 
-        spawn_turn_end_checks(&orch, "j-prod");
+        spawn_turn_end_checks(&orch, "j-prod", None);
         assert_eq!(
             wave_scheduled(&orch, "j-prod"),
             expected,
@@ -2629,7 +2653,7 @@ async fn a_wave_is_never_armed_for_a_resolved_issue_or_a_cancelled_job() {
         db.execute_script(script).await.unwrap();
         let orch = test_orchestrator(db);
 
-        spawn_turn_end_checks(&orch, "j-prod");
+        spawn_turn_end_checks(&orch, "j-prod", None);
         assert!(!wave_scheduled(&orch, "j-prod"), "{why}");
     }
 }
@@ -2831,7 +2855,7 @@ async fn a_claim_write_failure_leaves_the_slot_free_and_the_attempt_failed() {
     let orch = test_orchestrator(db);
 
     crate::execution::checks_turn_end::transition_faults::fail("j-claim-fault", "claimed", 1);
-    spawn_turn_end_checks(&orch, "j-claim-fault");
+    spawn_turn_end_checks(&orch, "j-claim-fault", None);
 
     assert!(
         !orch.turn_end_checks_in_flight("j-claim-fault"),
@@ -2841,7 +2865,7 @@ async fn a_claim_write_failure_leaves_the_slot_free_and_the_attempt_failed() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].1, "failed", "{rows:?}");
 
-    spawn_turn_end_checks(&orch, "j-claim-fault");
+    spawn_turn_end_checks(&orch, "j-claim-fault", None);
     assert!(
         wave_scheduled(&orch, "j-claim-fault"),
         "the next turn end claims the slot"
@@ -2917,7 +2941,7 @@ async fn a_terminal_write_failure_still_releases_the_slot() {
     let row = rows.iter().find(|row| row.0 == id).unwrap();
     assert_eq!(row.1, "claimed", "the write never landed: {rows:?}");
 
-    spawn_turn_end_checks(&orch, "j-terminal-fault");
+    spawn_turn_end_checks(&orch, "j-terminal-fault", None);
     assert!(
         wave_scheduled(&orch, "j-terminal-fault"),
         "the next turn end claims the slot and becomes the current attempt"
@@ -2956,7 +2980,7 @@ async fn an_owed_successor_survives_a_resume_but_not_a_resolved_issue() {
         let orch = test_orchestrator(db);
         let (wave, slot) = claimed_slot(&orch, "j-prod");
         slot.cancel().set_runtime_status(&wave, plan_at("earlier"));
-        spawn_turn_end_checks(&orch, "j-prod");
+        spawn_turn_end_checks(&orch, "j-prod", None);
 
         match gate {
             "live turn" => set_prod_head_turn(&orch.db.local, "running", None).await,

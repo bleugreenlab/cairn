@@ -215,8 +215,8 @@ fn job_ships_a_pr(orch: &Orchestrator, job_id: &str) -> Result<bool, String> {
 /// instead of dropping the wave. A turn end refused by
 /// single-flight is not dropped: the running wave owes the job one successor,
 /// armed when it releases if the head has moved past the commit it checked.
-pub(crate) fn spawn_turn_end_checks(orch: &Orchestrator, job_id: &str) {
-    arm_review_wave(orch, job_id, WaveTrigger::TurnEnd);
+pub(crate) fn spawn_turn_end_checks(orch: &Orchestrator, job_id: &str, turn_id: Option<&str>) {
+    arm_review_wave(orch, job_id, WaveTrigger::TurnEnd(turn_id));
 }
 
 /// Arm a review wave for a job from an edge that is NOT one of its turn ends:
@@ -241,10 +241,10 @@ pub(crate) fn spawn_review_wave_unless_in_flight(orch: &Orchestrator, job_id: &s
 
 /// Which edge asked for a wave, which decides what a refused claim means.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum WaveTrigger {
+pub(super) enum WaveTrigger<'a> {
     /// A turn end. Refused by single-flight, it leaves the holder owing one
     /// successor.
-    TurnEnd,
+    TurnEnd(Option<&'a str>),
     /// Any other edge. Refused by single-flight, it owes nothing.
     Recovery,
 }
@@ -309,7 +309,7 @@ pub(crate) async fn arm_turn_end_successor(
 pub(crate) const OWED_SUCCESSOR_REASON: &str =
     "a wave for an earlier head is running; one successor is owed";
 
-fn arm_review_wave(orch: &Orchestrator, job_id: &str, trigger: WaveTrigger) {
+fn arm_review_wave(orch: &Orchestrator, job_id: &str, trigger: WaveTrigger<'_>) {
     let Some(slot) = claim_review_wave(orch, job_id, trigger) else {
         return;
     };
@@ -320,11 +320,32 @@ fn arm_review_wave(orch: &Orchestrator, job_id: &str, trigger: WaveTrigger) {
 pub(super) fn claim_review_wave(
     orch: &Orchestrator,
     job_id: &str,
-    trigger: WaveTrigger,
+    trigger: WaveTrigger<'_>,
 ) -> Option<crate::orchestrator::TurnEndSlot> {
     let short = &job_id[..job_id.len().min(8)];
-    let attempt_id = match crate::execution::checks_turn_end::request_turn_end_attempt(orch, job_id)
-    {
+    use crate::execution::checks_turn_end::{
+        request_recovery_attempt, request_turn_end_attempt, take_prepared_turn_end_attempt,
+        PreparedTurnEndAttempt,
+    };
+    let request = match trigger {
+        WaveTrigger::TurnEnd(Some(turn_id)) => {
+            match take_prepared_turn_end_attempt(orch, job_id, turn_id) {
+                Ok(PreparedTurnEndAttempt::Taken) => Ok(turn_id.to_owned()),
+                Ok(PreparedTurnEndAttempt::AlreadyTaken) => return None,
+                // Non-shipping, unsuccessful, and already-terminal (legacy)
+                // turns can still take the ordinary cadence path.
+                Ok(PreparedTurnEndAttempt::Missing) => request_turn_end_attempt(orch, job_id),
+                Err(error) => Err(error),
+            }
+        }
+        WaveTrigger::TurnEnd(None) => request_turn_end_attempt(orch, job_id),
+        WaveTrigger::Recovery => match request_recovery_attempt(orch, job_id) {
+            Ok(Some(id)) => Ok(id),
+            Ok(None) => return None,
+            Err(error) => Err(error),
+        },
+    };
+    let attempt_id = match request {
         Ok(id) => id,
         Err(error) => {
             log::warn!("turn-end checks for job {short}: could not persist arm intent ({error})");
@@ -391,14 +412,14 @@ pub(super) fn claim_review_wave(
             break;
         }
         match trigger {
-            WaveTrigger::TurnEnd if orch.owe_turn_end_successor(job_id) => {
+            WaveTrigger::TurnEnd(_) if orch.owe_turn_end_successor(job_id) => {
                 terminal("superseded", OWED_SUCCESSOR_REASON);
                 log::debug!(
                     "turn-end checks for job {short}: a run is already in flight; it owes one successor"
                 );
                 return None;
             }
-            WaveTrigger::TurnEnd => {
+            WaveTrigger::TurnEnd(_) => {
                 claim = orch.try_begin_turn_end_checks(job_id, &attempt_id);
             }
             WaveTrigger::Recovery => break,
@@ -1409,21 +1430,31 @@ pub(super) fn rearm_candidate_jobs_sql() -> String {
         "SELECT j.id, j.issue_id FROM issues i
           CROSS JOIN jobs j INDEXED BY idx_jobs_issue_id ON j.issue_id = i.id
           WHERE i.status NOT IN ({resolved})
-            AND j.status IN ('idle', 'complete', 'failed', 'blocked', 'cancelled')
             AND (
               EXISTS (
-                SELECT 1 FROM {REVIEW_ARTIFACTS}
-                 WHERE a.job_id = j.id
-                   AND {REVIEWABLE_ARTIFACT_PREDICATE}
+                SELECT 1 FROM turn_end_check_attempts a
+                 WHERE a.id = j.turn_end_check_attempt_id AND a.id = j.current_turn_id
+                   AND a.state = 'failed' AND a.reason LIKE '{restart_interrupted}%'
               )
-              OR EXISTS (
-                SELECT 1 FROM merge_requests mr
-                 WHERE mr.issue_id = j.issue_id
-                   AND mr.source_branch = j.branch
-                   AND mr.status = 'open'
+              OR (
+                j.status IN ('idle', 'complete', 'failed', 'blocked', 'cancelled')
+                AND (
+                  EXISTS (
+                    SELECT 1 FROM {REVIEW_ARTIFACTS}
+                     WHERE a.job_id = j.id
+                       AND {REVIEWABLE_ARTIFACT_PREDICATE}
+                  )
+                  OR EXISTS (
+                    SELECT 1 FROM merge_requests mr
+                     WHERE mr.issue_id = j.issue_id
+                       AND mr.source_branch = j.branch
+                       AND mr.status = 'open'
+                  )
+                )
               )
             )",
         resolved = cairn_db::resolved_issue_statuses_sql!(),
+        restart_interrupted = crate::execution::checks_turn_end::RESTART_INTERRUPTED_REASON,
     )
 }
 

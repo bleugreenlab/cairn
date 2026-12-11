@@ -565,7 +565,7 @@ pub(super) fn enqueue_or_start(
         let run_id = prepared.run_id.clone();
         let origin = prepared.origin;
         async move {
-            crate::storage::enqueue_prepared_ordinary_launch(
+            crate::execution::queue::publish_prepared_admission(
                 &db,
                 crate::storage::NewAdmissionRequest {
                     request_id: durable_request_id,
@@ -1265,6 +1265,21 @@ fn start_leased_inner(
     let launch_guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !snapshot.origin.is_urgent() && !snapshot.execution_id.is_empty() {
+        let blocked = crate::storage::run_db_blocking(|| async {
+            let (_queue, boundary) =
+                crate::execution::queue::displacement_boundary(orch, &snapshot.execution_id)
+                    .await?;
+            if boundary.is_some() {
+                transition(orch, lease, "leased", "queued")?;
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        if blocked {
+            return Ok(false);
+        }
+    }
     if let Some(warm_run_id) = orch
         .process_state
         .find_warm_by_session(&snapshot.session_id)

@@ -181,6 +181,13 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("queue_overrides", "project_id = ?1"),
     spec("queue_comparisons", "project_id = ?1"),
     spec("queue_placements", "project_id = ?1"),
+    // The run queue's observation ledgers. Their parent `queue_decisions` names
+    // no project and outlives this sweep, so they key the project directly.
+    spec("queue_seat_losses", "project_id = ?1"),
+    spec("queue_thread_pressure", "project_id = ?1"),
+    spec("queue_unseated_wakes", "project_id = ?1"),
+    spec("queue_turn_stop_outbox", "project_id = ?1"),
+    spec("queue_turn_stops", "project_id = ?1"),
     spec("action_configs", "project_id = ?1"),
     spec("skill_configs", "project_id = ?1"),
     spec("threads", "project_id = ?1"),

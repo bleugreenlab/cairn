@@ -1372,9 +1372,18 @@ mod warm_provider_run_tests {
         .await;
         add_artifact(&db, "j-planner", "a-plan", "plan", 1).await;
         add_run(&db, "j-planner", "r-planner", "live").await;
+        crate::execution::queue::tests::seed_stored_status(&db).await;
 
         let (orch, _effects) = orchestrator(db, temp.path());
+        // A claim on a full line, taken on each side of the handoff, never
+        // reads the execution as waiting on someone.
+        crate::execution::queue::tests::admit(&orch, "j-planner").await;
+        let spares = |step: &'static str| {
+            crate::execution::queue::tests::assert_a_claim_spares(&orch, "e-1", step)
+        };
+        spares("before the confirmed plan completes its planner").await;
         recompute_job(&orch, "j-planner").unwrap();
+        spares("after the planner completes, before the builder is dispatched").await;
 
         let planner_status = orch
             .db
@@ -1401,6 +1410,7 @@ mod warm_provider_run_tests {
             vec!["j-builder"],
             "a completed planner dispatches the builder"
         );
+        spares("once the builder is dispatched").await;
 
         // The fix is a derivation change, never a teardown: the warm session and
         // its backend id are exactly as the provider left them.
@@ -1468,9 +1478,23 @@ mod warm_provider_run_tests {
         .await;
         add_artifact(&db, "j-builder", "a-pr", "create-pr", 1).await;
         add_run(&db, "j-builder", "r-builder", "live").await;
+        crate::execution::queue::tests::seed_stored_status(&db).await;
 
         let (orch, _effects) = orchestrator(db, temp.path());
+        // The turn end requests its checks before the recompute, as both
+        // turn-end callers do. A claim on a full line, taken at each step from
+        // there to the owed PR action, never reads the execution as waiting.
+        crate::execution::queue::tests::admit(&orch, "j-builder").await;
+        let spares = |step: &'static str| {
+            crate::execution::queue::tests::assert_a_claim_spares(&orch, "e-1", step)
+        };
+        spares("while the builder's create-PR turn ends").await;
+        let attempt =
+            crate::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-builder")
+                .unwrap();
+        spares("with the builder's turn-end checks requested").await;
         recompute_job(&orch, "j-builder").unwrap();
+        spares("after the builder completes, before the PR action is dispatched").await;
 
         let builder_status = orch
             .db
@@ -1505,6 +1529,22 @@ mod warm_provider_run_tests {
             .await
             .unwrap();
         assert_eq!(advance_count, 1, "the completed builder advances the DAG");
+        for state in ["claimed", "completed"] {
+            crate::execution::checks_turn_end::transition_turn_end_attempt(
+                &orch,
+                "j-builder",
+                &attempt,
+                state,
+                None,
+            )
+            .unwrap();
+            spares(if state == "claimed" {
+                "with the builder's checks claimed and the PR action owed"
+            } else {
+                "with the builder's checks settled and the PR action owed"
+            })
+            .await;
+        }
 
         let run_status = orch
             .db

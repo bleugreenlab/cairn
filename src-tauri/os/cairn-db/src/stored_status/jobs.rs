@@ -463,15 +463,31 @@ pub async fn add_open_check_requests(
 }
 
 /// Every execution in this database some job is not dormant in, with the
-/// greatest activity among its jobs. Reads only those jobs, through
-/// `idx_jobs_queue_activity`.
+/// greatest activity among its jobs. Reads listed jobs through the activity
+/// index, and active hold rows to distinguish ungated supply rechecks from
+/// operator-gated holds that share the same stored standing.
 pub async fn non_dormant_executions(
     conn: &TrackedConnection,
 ) -> DbResult<std::collections::HashMap<String, Activity>> {
     use crate::storage::RowExt;
     let sql = format!(
         "SELECT execution_id, {QUEUE_ACTIVITY_SQL} FROM jobs INDEXED BY idx_jobs_queue_activity
-          WHERE {QUEUE_LISTED_SQL} AND execution_id IS NOT NULL"
+          WHERE {QUEUE_LISTED_SQL} AND execution_id IS NOT NULL
+         UNION ALL
+         SELECT j.execution_id, 'active'
+           FROM provider_limit_holds h INDEXED BY idx_provider_limit_holds_one_active
+           CROSS JOIN jobs j ON j.id = h.job_id
+          WHERE h.state = 'active' AND h.resume_gate IS NULL
+            AND j.hold_standing = 'other' AND j.status IN ('pending', 'running')
+            AND j.execution_id IS NOT NULL
+         UNION ALL
+         SELECT j.execution_id, 'active'
+           FROM provider_limit_holds h INDEXED BY idx_provider_limit_holds_undriven_supply
+           CROSS JOIN jobs j ON j.id=h.job_id AND j.current_turn_id=h.turn_id
+          WHERE h.state='resolved' AND h.kind='resume'
+            AND h.boundary_source IN ('supply_reset','recheck')
+            AND j.hold_standing='none' AND j.status IN ('pending','running')
+            AND j.execution_id IS NOT NULL"
     );
     let mut rows = conn.query(&sql, ()).await?;
     let mut out = std::collections::HashMap::<String, Activity>::new();

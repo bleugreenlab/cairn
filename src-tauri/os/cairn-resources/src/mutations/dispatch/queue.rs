@@ -2,8 +2,8 @@
 //! authenticated asking thread's own slice.
 use super::super::{build_failure, target_resource_for_request};
 use cairn_common::authorization::{
-    ActDigest, AuthorityAction, AuthorityDecision, AuthorityMutation, AuthorityPlace,
-    AuthorityRequest, AuthorityScope,
+    ActDigest, AuthorityAction, AuthorityDecision, AuthorityLifetimeKind, AuthorityMutation,
+    AuthorityPlace, AuthorityRequest, AuthorityScope,
 };
 use cairn_core::authorization::prepare::Prepared;
 use cairn_core::internal::execution::queue;
@@ -452,9 +452,15 @@ pub(crate) async fn queue_authority(
         Ok((authority, ids, Act::Move(position), _)) => {
             let state = queue::read(orch).await.ok()?;
             let subject = state.item(&ids[0])?;
-            if let Some(destination) = state.items.iter().find(|item| {
-                item.rank == Some(position) && item.thread_id == subject.thread_id && !item.parked
-            }) {
+            // `position` is a shown place: an own-slice move when the entry
+            // shown there is the subject thread's.
+            if let Some(destination) = state
+                .items
+                .iter()
+                .filter(|item| !item.parked)
+                .nth(position.saturating_sub(1))
+                .filter(|item| position > 0 && item.thread_id == subject.thread_id)
+            {
                 // A thread can parent work in several projects. Direct moves
                 // share both the target project's identity and the thread.
                 let db = orch.db.for_project(&project).await;
@@ -485,21 +491,45 @@ pub(crate) async fn queue_authority(
     })
 }
 
+/// The final check before a queue act persists, answering with the decision
+/// that admitted it: the grant this consumes may differ from the one the gate
+/// saw, and only the admitting grant says whether a move may claim.
 async fn authorize(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     authority: &AuthorityRequest,
-) -> Result<(), String> {
+) -> Result<AuthorityDecision, String> {
     let actor = cairn_core::authorization::resolve_actor(orch, request)
         .await
         .ok_or("Denied: queue actions require an authenticated run.")?;
     let (decision, _) = cairn_core::authorization::authorize_recorded(&actor, authority).await?;
     match decision {
-        AuthorityDecision::Direct | AuthorityDecision::AllowedByGrant { .. } => Ok(()),
+        AuthorityDecision::Direct | AuthorityDecision::AllowedByGrant { .. } => Ok(decision),
         AuthorityDecision::ApprovalRequired(reason) | AuthorityDecision::Forbidden(reason) => Err(
             cairn_core::authorization::refusal_message(authority, reason),
         ),
     }
+}
+
+/// Whether an admitted move may make a competitive claim on an occupied seat:
+/// only when the operator approved this exact act, which is a single-use grant
+/// (the matcher covers with a once grant only when it binds the act). A turn,
+/// session or standing grant lets a thread reorder across threads, never claim.
+/// `Direct` cannot reach here, since policy asks approval for every thread's
+/// queue write; the operator's own move goes through Settings → Queue.
+async fn approves_exact_act(
+    actor: &cairn_core::authorization::AuthorityActor,
+    decision: &AuthorityDecision,
+) -> Result<bool, String> {
+    let AuthorityDecision::AllowedByGrant { grant_id, .. } = decision else {
+        return Ok(false);
+    };
+    Ok(cairn_core::authorization::get_grant(&actor.db, grant_id)
+        .await?
+        .is_some_and(|grant| {
+            grant.lifetime.kind() == AuthorityLifetimeKind::Once
+                && grant.constraints.binds_exact_act()
+        }))
 }
 
 pub(super) async fn dispatch(
@@ -546,30 +576,44 @@ pub(super) async fn dispatch(
         thread_id: Some(asker.thread_id),
     };
     if let Act::Move(position) = act {
-        if queue::move_within_slice(orch, queue_actor.clone(), ids[0].clone(), position, false)
-            .await
-            .map_err(fail)?
-            .is_some()
+        if let Some(change) =
+            queue::move_within_slice(orch, queue_actor.clone(), ids[0].clone(), position, false)
+                .await
+                .map_err(fail)?
         {
-            return Ok(Some(reply(authority.summary)));
+            return Ok(Some(reply(
+                crate::queue::move_message(orch, &ids[0], &change).await,
+            )));
         }
         let decision = cairn_core::authorization::gate(&actor, &authority)
             .await
             .map_err(fail)?;
         match decision {
             AuthorityDecision::Direct | AuthorityDecision::AllowedByGrant { .. } => {
-                authorize(orch, request, &authority).await.map_err(fail)?;
-                queue::apply_override(
-                    orch,
-                    queue_actor,
-                    Mutation::Move {
-                        execution_id: ids[0].clone(),
-                        position,
-                    },
-                )
-                .await
+                let admitted = authorize(orch, request, &authority).await.map_err(fail)?;
+                let claims = approves_exact_act(&actor, &admitted).await.map_err(fail)?;
+                let change = if claims {
+                    queue::apply_override_with_delta(
+                        orch,
+                        queue_actor,
+                        Mutation::Move {
+                            execution_id: ids[0].clone(),
+                            position,
+                        },
+                        None,
+                    )
+                    .await
+                } else {
+                    queue::apply_move_without_claim(orch, queue_actor, ids[0].clone(), position)
+                        .await
+                }
                 .map_err(fail)?;
-                return Ok(Some(reply(authority.summary)));
+                let mut moved = crate::queue::move_message(orch, &ids[0], &change).await;
+                let seats = change.items.iter().filter(|item| item.runs).count();
+                if !claims && position <= seats && !change.runs(&ids[0]) {
+                    moved.push_str(" The grant reorders but cannot take a seat; a seat needs the operator's own move or his single-use approval of this move.");
+                }
+                return Ok(Some(reply(moved)));
             }
             AuthorityDecision::Forbidden(reason) => {
                 return Err(fail(cairn_core::authorization::refusal_message(
@@ -602,12 +646,17 @@ pub(super) async fn dispatch(
                         .await
                         .map_err(fail)?
                         .ok_or_else(|| fail("Queue move could not be applied.".into()))?;
+                // Compared as a shown place, the meaning the request has.
                 let current = state
-                    .item(&ids[0])
-                    .and_then(|item| item.rank)
+                    .items
+                    .iter()
+                    .filter(|item| !item.parked)
+                    .position(|item| item.execution_id == ids[0])
+                    .map(|at| at + 1)
                     .ok_or_else(|| fail("Execution left the queue.".into()))?;
+                let moved = crate::queue::move_message(orch, &ids[0], &state).await;
                 if current == position {
-                    return Ok(Some(reply(authority.summary)));
+                    return Ok(Some(reply(moved)));
                 }
                 let mut isolated = request.clone();
                 isolated.payload = serde_json::json!({"changes":[{
@@ -621,11 +670,11 @@ pub(super) async fn dispatch(
                     authority::ask_queue_move(orch, &actor, isolated, &authority, reason).await
                 {
                     return Ok(Some(reply(format!(
-                        "Moved the entry within its own slice to position {current}, but position {position} was not asked of the operator: {error}. No approval outcome is pending."
+                        "{moved} Position {position} was not asked of the operator: {error}. No approval outcome is pending."
                     ))));
                 }
                 return Ok(Some(reply(format!(
-                    "Asked the operator to move {} to position {position}; meanwhile it is at position {current}, first among {}'s own entries, and the outcome will arrive as a wake.",
+                    "{moved} Asked the operator to move {} to position {position}; it holds the earliest of {}'s own slots meanwhile. The outcome will arrive as a wake.",
                     execution_name(orch, &ids[0]).await, asker.thread_name,
                 ))));
             }
@@ -752,24 +801,37 @@ mod runtime_tests {
     }
 
     async fn grant(orch: &Orchestrator, request: &McpCallbackRequest, payload: &Value) {
+        grant_for(orch, request, payload, AuthorityLifetimeKind::Standing).await;
+    }
+
+    /// An operator's approval of `payload` for `lifetime`, anchored to the
+    /// asking run's own turn or session as the answer path anchors it.
+    async fn grant_for(
+        orch: &Orchestrator,
+        request: &McpCallbackRequest,
+        payload: &Value,
+        lifetime: AuthorityLifetimeKind,
+    ) {
         let (authority, ..) = request_for(orch, request, "p", payload).await.unwrap();
         let actor = resolve_actor(orch, request).await.unwrap();
+        let turn_id = actor.context.turn_id.clone();
+        let session_id = actor.context.session_id.clone();
         issue_grant(
             &orch.db.local,
             GrantIssue {
                 constraints: AuthorityConstraintSet::for_approval(
                     &authority,
                     authority.bind_act().as_ref(),
-                    AuthorityLifetimeKind::Standing,
+                    lifetime,
                 )
                 .unwrap(),
                 request: authority,
                 principal: actor.principal,
                 audience: actor.audience,
-                lifetime: AuthorityLifetimeKind::Standing,
+                lifetime,
                 request_id: None,
-                turn_id: None,
-                session_id: None,
+                turn_id,
+                session_id,
                 expires_at: None,
                 provenance: AuthorityProvenance {
                     issuer: "operator_prompt".into(),
@@ -841,12 +903,29 @@ mod runtime_tests {
             )
             .await
             .unwrap();
-            // Set an interleaved list through the real operator primitive so the
-            // test does not rely on initial ranking/tie-breaking order.
-            queue::read(&orch).await.unwrap();
-            for (index, id) in ["foreign", "a", "foreign-two", "b"].iter().enumerate() {
-                queue::move_to(&orch, id, index + 1).await.unwrap();
-            }
+            // The interleaved line is full: a working foreign incumbent and
+            // a foreign PR waiter. Neither own entry holds a seat to trade.
+            seed_job(db, "foreign", "foreign-worker", "running").await;
+            seed_job(db, "foreign-two", "foreign-review", "complete").await;
+            db.execute_script(
+                "INSERT INTO merge_requests
+                   (id,job_id,project_id,issue_id,title,source_branch,target_branch,status,merge_method,opened_at,updated_at)
+                 VALUES('foreign-pr','foreign-review','p','i-foreign-two','PR','review','main','open','squash',1,1);
+                 INSERT INTO run_queue(execution_id,issue_id,rank,added_at,seat_place) VALUES
+                   ('foreign','i-foreign',1,1,1),('a','i-a',2,1,0),
+                   ('foreign-two','i-foreign-two',3,1,2),('b','i-b',4,1,0);",
+            )
+            .await
+            .unwrap();
+            cairn_core::internal::execution::queue::testing::seed_stored_status(db).await;
+            orch.update_settings(cairn_core::models::UpdateSettings {
+                max_concurrent_executions: Some(2),
+                ..Default::default()
+            })
+            .unwrap();
+            let before_fallback = queue::read(&orch).await.unwrap();
+            assert!(before_fallback.runs("foreign") && before_fallback.runs("foreign-two"));
+            assert!(!before_fallback.runs("a") && !before_fallback.runs("b"));
             let mut request = McpCallbackRequest {
                 answer_bound_ms: None,
                 thread_id: None,
@@ -855,14 +934,22 @@ mod runtime_tests {
                 tool: "write".into(),
                 payload: json!({"changes":[{
                     "target":"cairn://p/p/queue","mode":"patch",
-                    "payload":{"move":{"execution":"b","position":2}}
+                    "payload":{"move":{"execution":"b","position":3}}
                 }],"atomic":true}),
                 tool_use_id: Some("own-slot".into()),
                 origin: None,
             };
+            // Shown order is foreign, foreign-two (the seated waiter), a, b:
+            // place 3 shows the thread's own `a`, so this is an own trade.
             let result = write::handle_write(&orch, &request).await;
             let result: Value = serde_json::from_str(&result).unwrap();
             assert!(result.get("failures").is_none(), "{result}");
+            let summary = result["applied"][0]["summary"].as_str().unwrap();
+            assert!(
+                summary
+                    .contains("Moved to position 3, place 1 of your 2 entries; it holds no seat"),
+                "{summary}"
+            );
             assert_eq!(
                 queue::stored_rows(db)
                     .await
@@ -928,7 +1015,10 @@ mod runtime_tests {
             assert_eq!(result["applied"].as_array().unwrap().len(), 2, "{result}");
             let summary = result["applied"][0]["summary"].as_str().unwrap();
             assert!(
-                summary.contains("position 1") && summary.contains("position 2"),
+                // The receipt names where the list shows it: below both
+                // foreign seats, though its stored rank is 2.
+                summary.contains("Moved to position 3, place 1 of your 2 entries")
+                    && summary.contains("to position 1"),
                 "{summary}"
             );
             assert_eq!(
@@ -947,6 +1037,13 @@ mod runtime_tests {
                     .collect::<Vec<_>>(),
                 ["foreign", "a", "foreign-two", "b"]
             );
+            let fallback = queue::read(&orch).await.unwrap();
+            for id in ["foreign", "foreign-two"] {
+                let before = before_fallback.item(id).unwrap();
+                let after = fallback.item(id).unwrap();
+                assert_eq!((after.rank, after.runs), (before.rank, before.runs));
+            }
+            assert!(!fallback.runs("a"));
             let (ask_id, input) = db
                 .query_opt(
                     "SELECT id,tool_input FROM permission_requests WHERE status='pending'",
@@ -1007,6 +1104,19 @@ mod runtime_tests {
                 .await
                 .unwrap();
             assert!(!outcome.duplicate);
+            let after_answer = queue::read(&orch).await.unwrap();
+            assert!(after_answer.runs("foreign"));
+            assert_eq!(after_answer.runs("a"), approve);
+            assert_eq!(after_answer.runs("foreign-two"), !approve);
+            let loss = db
+                .query_opt_text(
+                    "SELECT execution_id FROM queue_seat_losses
+                     WHERE old_group='external' ORDER BY loss_decision_id DESC LIMIT 1",
+                    (),
+                )
+                .await
+                .unwrap();
+            assert_eq!(loss.as_deref(), approve.then_some("foreign-two"));
             let rows = queue::stored_rows(db).await.unwrap();
             let expected = if approve {
                 vec!["a", "foreign", "foreign-two", "b"]
@@ -1097,7 +1207,8 @@ mod runtime_tests {
                 .collect();
             request.tool_use_id = Some("atomic-cross-owner".into());
             request.payload = json!({"atomic":true,"changes":[
-                {"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"b","position":3}}},
+                // Place 2 shows a foreign entry whether or not `a` was approved.
+                {"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"b","position":2}}},
                 {"target":"cairn://p/p/2","mode":"patch","payload":{"title":"Must not apply"}}
             ]});
             let result = write::handle_write(&orch, &request).await;
@@ -1129,6 +1240,139 @@ mod runtime_tests {
                 .await
                 .unwrap(),
                 Some(1)
+            );
+        }
+    }
+
+    /// A turn, session or standing queue grant lets a thread reorder across
+    /// threads but never claim an occupied seat: on a full mixed line the
+    /// moved entry takes the top rank with no seat, and the foreign waiter
+    /// keeps its own. Only the once approval of the exact act claims, which
+    /// `queue_move_ask_returns_applies_other_items_and_resolves_once` covers.
+    #[tokio::test]
+    async fn a_queue_grant_that_is_not_once_reorders_without_claiming_a_seat() {
+        for lifetime in [
+            AuthorityLifetimeKind::Turn,
+            AuthorityLifetimeKind::Session,
+            AuthorityLifetimeKind::Standing,
+        ] {
+            let orch = crate::test_support::test_orchestrator(
+                cairn_core::internal::storage::migrated_test_db("queue-grant-no-claim.db").await,
+            );
+            let db = &orch.db.local;
+            seed_project(db).await;
+            for (number, id) in [(1, "foreign"), (2, "a"), (3, "foreign-two"), (4, "b")] {
+                seed_execution(db, number, id).await;
+            }
+            db.execute_script(
+                "INSERT INTO threads(id,project_id,name,created_at,updated_at)
+                 VALUES('grant-own','p','grant-own',1,1),('grant-other','p','grant-other',1,1);
+                 UPDATE issues SET parent_thread_id='grant-own' WHERE id IN ('i-a','i-b');
+                 UPDATE issues SET parent_thread_id='grant-other' WHERE id IN ('i-foreign','i-foreign-two');",
+            )
+            .await
+            .unwrap();
+            seed_job(db, "a", "asking", "running").await;
+            db.execute_script(
+                "UPDATE jobs SET thread_id='grant-own',agent_config_id='builder',node_name='Thread',uri_segment='thread',current_session_id='s-asking' WHERE id='asking';
+                 UPDATE runs SET issue_id='i-a',project_id='p' WHERE id='r-asking';
+                 INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+                 VALUES('live-turn','s-asking','r-asking','asking',1,'running','initial',1,1);
+                 UPDATE jobs SET current_turn_id='live-turn' WHERE id='asking';",
+            )
+            .await
+            .unwrap();
+            db.execute(
+                "UPDATE executions SET snapshot=?1 WHERE id='a'",
+                [crate::test_support::shipping_execution_snapshot_json(
+                    "i-a", "p",
+                )],
+            )
+            .await
+            .unwrap();
+            // A full line of two: a working foreign incumbent and a foreign
+            // PR waiter. The own entry `a` is ready and holds no seat.
+            seed_job(db, "foreign", "foreign-worker", "running").await;
+            seed_job(db, "foreign-two", "foreign-review", "complete").await;
+            db.execute_script(
+                "INSERT INTO merge_requests
+                   (id,job_id,project_id,issue_id,title,source_branch,target_branch,status,merge_method,opened_at,updated_at)
+                 VALUES('foreign-pr','foreign-review','p','i-foreign-two','PR','review','main','open','squash',1,1);
+                 INSERT INTO run_queue(execution_id,issue_id,rank,added_at,seat_place) VALUES
+                   ('foreign','i-foreign',1,1,1),('a','i-a',2,1,0),
+                   ('foreign-two','i-foreign-two',3,1,2),('b','i-b',4,1,0);",
+            )
+            .await
+            .unwrap();
+            cairn_core::internal::execution::queue::testing::seed_stored_status(db).await;
+            orch.update_settings(cairn_core::models::UpdateSettings {
+                max_concurrent_executions: Some(2),
+                ..Default::default()
+            })
+            .unwrap();
+            let request = McpCallbackRequest {
+                answer_bound_ms: None,
+                thread_id: None,
+                cwd: "/tmp".into(),
+                run_id: Some("r-asking".into()),
+                tool: "write".into(),
+                payload: json!({}),
+                tool_use_id: None,
+                origin: None,
+            };
+            let actor = resolve_actor(&orch, &request).await.unwrap();
+            assert!(
+                actor.context.turn_id.is_some() && actor.context.session_id.is_some(),
+                "the fixture anchors turn and session grants"
+            );
+            let before = queue::read(&orch).await.unwrap();
+            assert!(before.runs("foreign") && before.runs("foreign-two"));
+            assert!(!before.runs("a"));
+
+            let move_a = json!({"move":{"execution":"a","position":1}});
+            grant_for(&orch, &request, &move_a, lifetime).await;
+            let receipt = apply(&orch, &request, move_a)
+                .await
+                .unwrap_or_else(|failure| panic!("{lifetime:?}: {}", failure.error))
+                .unwrap();
+            assert!(
+                receipt.contains("The grant reorders but cannot take a seat; a seat needs the operator's own move or his single-use approval"),
+                "{lifetime:?}: {receipt}"
+            );
+
+            // The grant reordered across threads ...
+            assert_eq!(
+                queue::stored_rows(db)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.execution_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["a", "foreign", "foreign-two", "b"],
+                "{lifetime:?}"
+            );
+            // ... but claimed nothing: no intent, no seat, no loss.
+            assert_eq!(
+                db.query_opt_i64(
+                    "SELECT move_intent FROM run_queue WHERE execution_id='a'",
+                    ()
+                )
+                .await
+                .unwrap(),
+                Some(0),
+                "{lifetime:?}"
+            );
+            let after = queue::read(&orch).await.unwrap();
+            assert!(
+                after.runs("foreign") && after.runs("foreign-two") && !after.runs("a"),
+                "{lifetime:?}: a non-once grant must not take the waiter's seat"
+            );
+            assert_eq!(
+                db.query_opt_i64("SELECT COUNT(*) FROM queue_seat_losses", ())
+                    .await
+                    .unwrap(),
+                Some(0),
+                "{lifetime:?}"
             );
         }
     }
@@ -1218,10 +1462,8 @@ mod runtime_tests {
             ),
             "{reply}"
         );
-        assert!(
-            reply.contains("move cairn://p/p/2/executions/1 to position 1"),
-            "{reply}"
-        );
+        // Waiting with nothing due, b shows below the working entry a.
+        assert!(reply.contains("Moved to position 2"), "{reply}");
         assert!(rank("b").await < rank("a").await);
 
         // The issue's URI and its short reference, each its one queued execution.
@@ -1254,7 +1496,7 @@ mod runtime_tests {
         .unwrap();
         assert_eq!(
             reply,
-            "move cairn://p/p/2/executions/1 to position 1 (queue-forms-own asks)"
+            "Moved to position 2, place 2 of your 2 entries; no seat changed hands."
         );
         assert!(rank("b").await < rank("a").await);
 

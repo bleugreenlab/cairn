@@ -506,6 +506,7 @@ async fn unbounded_facts(
                         joinable: row.i64(3)? != 0,
                         since: row.opt_i64(4)?.unwrap_or(0),
                         activity: Activity::Dormant,
+                        external_wait: None,
                     },
                     row.opt_text(5)?,
                 ))

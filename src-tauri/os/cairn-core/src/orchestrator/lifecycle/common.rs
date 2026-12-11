@@ -141,6 +141,13 @@ pub(super) fn settle_turn_outcome(
                         }
                     }
 
+                    if outcome == TurnState::Complete {
+                        crate::execution::checks_turn_end::request_checks_for_completed_turn(
+                            conn, &turn_id,
+                        )
+                        .await?;
+                    }
+
                     let now = chrono::Utc::now().timestamp();
                     conn.execute(
                         "UPDATE turns

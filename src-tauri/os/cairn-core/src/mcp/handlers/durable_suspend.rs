@@ -8302,13 +8302,19 @@ mod tests {
     }
     #[tokio::test]
     async fn durable_duration_resolves_once_with_single_successor_and_resumes_warm() {
+        use crate::execution::queue::tests::{admit, assert_a_claim_spares, seed_stored_status};
         let (orch, record, _) = durable_env().await;
+        seed_stored_status(&orch.db.local).await;
+        admit(&orch, "job-1").await;
+        assert_a_claim_spares(&orch, "e", "with the turn running").await;
         insert(&orch.db.local, &record).await.unwrap();
+        assert_a_claim_spares(&orch, "e", "with the turn parked on its wait").await;
         register_warm(&orch);
 
         resolve(&orch, &orch.db.local, &record, ELAPSED, false)
             .await
             .unwrap();
+        assert_a_claim_spares(&orch, "e", "once the wait resumes its successor").await;
 
         // Exactly one WaitResolved successor, and it is running (started on resume).
         let successors = wait_resolved_turns(&orch).await;

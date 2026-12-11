@@ -27,13 +27,9 @@ pub struct DemandStep {
     pub seated_before: HashSet<String>,
 }
 
-/// The entries that held a seat before this pass: the first `cap` unparked
-/// rows of the stored list (`before`, read before membership changed) that an
-/// open database knows, that are still listed, plus any rerun that inherits a
-/// seated sibling's place. Never `decide` on this pass's rows: once a finished
-/// entry has left, that would count the waiting entry that slid up into its
-/// seat as already seated, and the freed seat would go by position instead of
-/// by demand.
+/// Protect committed incumbents, including a rerun that inherits a seated
+/// sibling's slot. Deciding on the changed rows would protect the work that
+/// slid up into a vacancy before demand had a chance to order it.
 pub fn previously_seated(
     before: &[StoredRow],
     rows: &[StoredRow],
@@ -42,13 +38,24 @@ pub fn previously_seated(
     inherited: &HashMap<String, String>,
     cap: usize,
 ) -> HashSet<String> {
+    let mut legacy_places = 0;
     let mut seated: HashSet<String> = before
         .iter()
         .filter(|row| {
-            !row.parked
+            if row.parked {
+                return false;
+            }
+            if row.seat_place >= 0 {
+                return row.seat_place > 0;
+            }
+            if legacy_places < cap
                 && (facts.contains_key(&row.execution_id) || known.contains(&row.execution_id))
+            {
+                legacy_places += 1;
+                return true;
+            }
+            false
         })
-        .take(cap)
         .map(|row| row.execution_id.clone())
         .collect();
     for (rerun, sibling) in inherited {
@@ -148,6 +155,11 @@ mod tests {
                 issue_id: format!("issue-{id}"),
                 rank: at as i64 + 1,
                 parked: false,
+                seat_place: -1,
+                move_intent: false,
+                admitted_at: None,
+                external_wait: None,
+                observed_group: None,
                 demand: 0,
                 support: Default::default(),
                 endorsed_by: Vec::new(),

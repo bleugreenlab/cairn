@@ -66,7 +66,7 @@ pub fn transition_owned_completion_to_warm(
     if !release_owned_completion(orch, identity, owner, outcome, FailureOwner::Operator) {
         return false;
     }
-    finish_warm_transition(orch, identity.run_id())
+    finish_warm_transition(orch, identity.run_id(), owner.map(|owner| owner.turn_id()))
 }
 
 /// `failure_owner` says who answers a failed `outcome`: the operator, unless
@@ -141,7 +141,7 @@ pub fn release_owned_completion(
     true
 }
 
-fn finish_warm_transition(orch: &Orchestrator, run_id: &str) -> bool {
+fn finish_warm_transition(orch: &Orchestrator, run_id: &str, turn_id: Option<&str>) -> bool {
     log::info!(
         "Run {} transitioned to warm state (process retained for potential follow-up)",
         &run_id[..run_id.len().min(8)]
@@ -158,7 +158,7 @@ fn finish_warm_transition(orch: &Orchestrator, run_id: &str) -> bool {
         // blocks the turn from ending. Detached review-cadence checks are
         // child feedback and do not gate the parent review wake; semantic
         // liveness remains owned by `issue_settled` in the recompute hook.
-        spawn_turn_end_checks(orch, &job_id);
+        spawn_turn_end_checks(orch, &job_id, turn_id);
         // Immediately after, so a turn end that arms NO wave still settles
         // this node's watchers instead of leaving them asleep on lanes
         // nothing will ever run (CAIRN-3437).
@@ -1384,7 +1384,7 @@ fn finalize_run_inner(
             // job's checks in-flight and defers rather than racing the launch and
             // pushing a premature parent review (CAIRN-2483). Mirrors the
             // warm-transition turn-end caller above.
-            spawn_turn_end_checks(orch, &job_id);
+            spawn_turn_end_checks(orch, &job_id, turn_id.as_deref());
             spawn_checks_settled_edge(orch, &job_id);
             if let Err(e) = crate::execution::advancement::recompute_job(orch, &job_id) {
                 log::error!(

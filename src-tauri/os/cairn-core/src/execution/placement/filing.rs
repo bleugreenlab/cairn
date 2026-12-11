@@ -1142,6 +1142,7 @@ mod tests {
             rank: Some(rank),
             runs: matches!(place, Some(QueuePlace::Seat { .. })),
             parked: false,
+            external_wait: None,
             activity: if place.is_some() {
                 Activity::Wanting
             } else {

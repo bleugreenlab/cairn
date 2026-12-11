@@ -839,6 +839,145 @@ async fn one_owners_backlog_does_not_hide_another_owners_due_work() {
     );
 }
 
+/// The lifecycle map's evaluator definitions (`docs/execution-lifecycle-map.md`,
+/// "Evaluator definitions") as `(name, sql)`, copied verbatim: that document
+/// is not published to the public mirror, so a test cannot include it.
+fn documented_queue_metrics() -> Vec<(String, String)> {
+    const WINDOW: &str = "WITH day AS (
+  SELECT unixepoch('now', 'start of day', '-1 day') AS starts_at,
+         unixepoch('now', 'start of day') AS ends_at
+), runner AS (
+  SELECT runner_id FROM queue_coverage
+  ORDER BY observed_through DESC, started_at DESC LIMIT 1
+), project AS (
+  SELECT id FROM projects WHERE key = 'cairn'
+), covered AS (
+  SELECT CASE WHEN seconds >= 82080 THEN seconds ELSE 0 END AS n FROM (
+    SELECT COALESCE(sum(min(c.observed_through, d.ends_at)
+                      - max(c.started_at, d.starts_at)), 0) AS seconds
+    FROM queue_coverage c, runner r, day d
+    WHERE c.runner_id = r.runner_id AND c.started_at < d.ends_at
+      AND c.observed_through > d.starts_at
+  )
+)";
+    [
+        (
+            "harness.queue-stops-with-waiter-seated-24h",
+            "SELECT (
+  SELECT count(*) FROM (
+    SELECT DISTINCT s.runner_id, s.loss_decision_id, s.membership_id
+    FROM queue_turn_stops s, runner r, day d
+    WHERE s.runner_id = r.runner_id AND s.project_id IN (SELECT id FROM project)
+      AND s.stopped_at >= d.starts_at AND s.stopped_at < d.ends_at
+      AND s.cause = 'seat_displacement' AND s.seated_external_at_decision > 0
+  )
+) AS value, n FROM covered;",
+        ),
+        (
+            "harness.queue-unseated-wakes-24h",
+            "SELECT (
+  SELECT count(*)
+  FROM queue_unseated_wakes w, runner r, day d
+  WHERE w.runner_id = r.runner_id AND w.project_id IN (SELECT id FROM project)
+    AND w.ready_at >= d.starts_at AND w.ready_at < d.ends_at
+) AS value, n FROM covered;",
+        ),
+        (
+            "Longest completed unseated wake",
+            "SELECT (
+  SELECT COALESCE(max(w.seated_at - w.ready_at), 0)
+  FROM queue_unseated_wakes w, runner r, day d
+  WHERE w.runner_id = r.runner_id AND w.project_id IN (SELECT id FROM project)
+    AND w.ready_at >= d.starts_at AND w.ready_at < d.ends_at
+) AS value, n FROM covered;",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, query)| (name.to_owned(), format!("{WINDOW}\n{query}")))
+    .collect()
+}
+
+/// Each documented definition is one read-only statement the typed evaluator
+/// accepts. A covered day counts only a displacement whose decision left a
+/// waiter seated, and `n` is the day's covered seconds: summed across
+/// intervals, so a twenty-minute restart keeps the day, while six hours
+/// asleep leaves it under 95 percent and reads `n = 0`, which is not evidence.
+#[tokio::test]
+async fn documented_queue_metrics_read_through_the_typed_evaluator() {
+    let (_, db) = fixture("queue-metric-evaluator.db").await;
+    db.execute_script(
+        "UPDATE projects SET key='cairn' WHERE id='p';
+         INSERT INTO queue_turn_stops(runner_id,project_id,membership_id,loss_decision_id,
+             turn_id,stopped_at,cause,seated_external_at_decision)
+         VALUES('runner','p','member',1,'turn',unixepoch('now','start of day','-1 day'),
+             'seat_displacement',1),
+               ('runner','p','own',2,'demoted',unixepoch('now','start of day','-1 day')+1,
+             'self_demotion',1),
+               ('runner','p','lawful',3,'all-working',unixepoch('now','start of day','-1 day')+2,
+             'seat_displacement',0);
+         INSERT INTO queue_decisions(seq,runner_id,observed_at,cause,cap,
+             prior_seated_external,seated_external)
+         VALUES(1,'runner',unixepoch('now','start of day','-1 day'),'settle',1,0,0);
+         INSERT INTO queue_unseated_wakes(runner_id,project_id,membership_id,wait_cycle,
+             ready_at,seated_at)
+         VALUES('runner','p','member',1,unixepoch('now','start of day','-1 day'),
+             unixepoch('now','start of day','-1 day')+42);",
+    )
+    .await
+    .unwrap();
+    let definitions = documented_queue_metrics();
+    let read = |sql: String| {
+        let db = db.clone();
+        async move {
+            crate::resource_support::sql_policy::validate_read_only_sql(&sql).unwrap();
+            let read = crate::storage::AdHocRead {
+                bound: std::time::Duration::from_secs(5),
+                on_behalf_of: None,
+            };
+            let rows = crate::resource_support::sql_values::read_typed_rows(&db, read, &sql, 1)
+                .await
+                .unwrap();
+            reading_from_rows(&rows).unwrap()
+        }
+    };
+    // Intervals as offsets from the start of the previous UTC day.
+    let day = 86_400;
+    for (label, intervals, covered) in [
+        ("whole day", vec![(-600, day + 60)], 86_400),
+        (
+            "twenty-minute restart",
+            vec![(-600, 30_000), (31_200, day + 60)],
+            85_200,
+        ),
+        (
+            "six hours asleep",
+            vec![(-600, 20_000), (41_600, day + 60)],
+            0,
+        ),
+    ] {
+        db.execute("DELETE FROM queue_coverage", ()).await.unwrap();
+        for (started, through) in intervals {
+            db.execute(
+                "INSERT INTO queue_coverage(runner_id,started_at,observed_through)
+                 VALUES('runner', unixepoch('now','start of day','-1 day')+?1,
+                        unixepoch('now','start of day','-1 day')+?2)",
+                (started, through),
+            )
+            .await
+            .unwrap();
+        }
+        for ((name, sql), expected) in definitions.iter().zip([1.0, 1.0, 42.0]) {
+            let reading = read(sql.clone()).await;
+            println!("{label}: {name}: {reading:?}");
+            assert_eq!(reading, (expected, Some(covered)), "{label}: {name}");
+        }
+    }
+    db.execute("DELETE FROM queue_coverage", ()).await.unwrap();
+    for (name, sql) in &definitions {
+        assert_eq!(read(sql.clone()).await, (0.0, Some(0)), "{name} uncovered");
+    }
+}
+
 /// A metric accepted pending its issue's deployment is not promised a read
 /// now: its reply says when it will be read instead.
 #[test]

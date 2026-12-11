@@ -418,6 +418,68 @@ pub async fn is_job_dag_ready_conn(
     Ok(true)
 }
 
+/// A pending row may have been created with the rest of the recipe, long
+/// before its prerequisites release. Only the DAG can say it is actionable.
+pub async fn has_ready_pending_job_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    execution_id: &str,
+) -> DbResult<bool> {
+    let sql = format!(
+        "SELECT {JOB_COLUMNS} FROM jobs
+         WHERE execution_id=?1 AND status='pending' AND hold_standing='none'
+           AND open_questions=0 AND open_permissions=0
+           AND (recipe_node_id IS NULL OR EXISTS (
+               SELECT 1 FROM executions e WHERE e.id=?1 AND e.snapshot IS NOT NULL))"
+    );
+    let mut rows = conn.query(&sql, (execution_id,)).await?;
+    let mut candidates = Vec::new();
+    while let Some(row) = rows.next().await? {
+        candidates.push(db_job_from_row(&row)?);
+    }
+    drop(rows);
+    for job in candidates {
+        if is_job_ready_conn(conn, &job).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Work before, or during, dispatch of an action node. A blocked PR action
+/// is a human gate rather than a machine obligation.
+pub async fn has_owed_action_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    execution_id: &str,
+) -> DbResult<bool> {
+    let mut running = conn
+        .query(
+            "SELECT 1 FROM action_runs
+             WHERE execution_id=?1 AND status IN ('pending','running') LIMIT 1",
+            (execution_id,),
+        )
+        .await?;
+    if running.next().await?.is_some() {
+        return Ok(true);
+    }
+    drop(running);
+    let mut snapshot = conn
+        .query(
+            "SELECT 1 FROM executions WHERE id=?1 AND snapshot IS NOT NULL",
+            (execution_id,),
+        )
+        .await?;
+    let has_snapshot = snapshot.next().await?.is_some();
+    drop(snapshot);
+    if !has_snapshot {
+        return Ok(false);
+    }
+    Ok(
+        !find_ready_nodes_conn(conn, execution_id, &["action", "pr"], "action_runs")
+            .await?
+            .is_empty(),
+    )
+}
+
 /// Whether an issue's executions have gone fully quiescent for review-wake
 /// purposes. This is the structural "nothing is imminently happening" predicate
 /// the review evaluator gates on (CAIRN-2483): a review is pushed to watchers
@@ -1110,6 +1172,49 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn queue_readiness_follows_the_builder_and_pr_workflow_edges() {
+        let db = test_db().await;
+        db.write(|conn| Box::pin(async move {
+            seed(conn).await;
+            let mut graph = snapshot("child");
+            graph.recipe.nodes = vec![
+                node("planner", RecipeNodeType::Agent),
+                node("builder", RecipeNodeType::Agent),
+                node("pr", RecipeNodeType::Pr),
+            ];
+            graph.recipe.edges = vec![
+                required_edge("planner", "builder"),
+                required_edge("builder", "pr"),
+            ];
+            conn.execute(
+                "UPDATE executions SET snapshot=?1 WHERE id='e-1'",
+                params![graph.to_json().unwrap()],
+            ).await?;
+            dependency_job(conn, "p-job", "planner", "running", Some("running"), 1).await;
+            dependency_job(conn, "b-job", "builder", "pending", None, 2).await;
+            assert!(!has_ready_pending_job_conn(conn, "e-1").await?);
+            assert!(!has_owed_action_conn(conn, "e-1").await?);
+
+            conn.execute("UPDATE jobs SET status='complete' WHERE id='p-job'", ()).await?;
+            conn.execute("UPDATE turns SET state='complete' WHERE job_id='p-job'", ()).await?;
+            assert!(has_ready_pending_job_conn(conn, "e-1").await?);
+            assert!(!has_owed_action_conn(conn, "e-1").await?);
+
+            conn.execute("UPDATE jobs SET status='complete' WHERE id='b-job'", ()).await?;
+            assert!(has_owed_action_conn(conn, "e-1").await?);
+            conn.execute(
+                "INSERT INTO action_runs(id,execution_id,recipe_node_id,action_config_id,issue_id,project_id,status,created_at)
+                   VALUES('pr-action','e-1','pr','builtin:pr','child','p-1','running',3)",
+                (),
+            ).await?;
+            assert!(has_owed_action_conn(conn, "e-1").await?);
+            conn.execute("UPDATE action_runs SET status='blocked' WHERE id='pr-action'", ()).await?;
+            assert!(!has_owed_action_conn(conn, "e-1").await?);
+            Ok(())
+        })).await.unwrap();
     }
 
     #[tokio::test]

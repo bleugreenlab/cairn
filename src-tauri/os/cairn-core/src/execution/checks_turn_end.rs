@@ -334,26 +334,195 @@ impl TurnEndDisposition {
 }
 
 pub fn request_turn_end_attempt(orch: &Orchestrator, job_id: &str) -> Result<String, String> {
+    request_turn_end_attempt_inner(orch, job_id, false)?
+        .ok_or_else(|| "unconditional turn-end request was not inserted".to_owned())
+}
+
+pub(crate) fn request_recovery_attempt(
+    orch: &Orchestrator,
+    job_id: &str,
+) -> Result<Option<String>, String> {
+    request_turn_end_attempt_inner(orch, job_id, true)
+}
+
+fn request_turn_end_attempt_inner(
+    orch: &Orchestrator,
+    job_id: &str,
+    recovery: bool,
+) -> Result<Option<String>, String> {
     let attempt_id = cairn_common::ids::mint_child(job_id);
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
-    let stored_id = attempt_id.clone();
     crate::storage::run_db_blocking(move || async move {
         let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
-        db.write(move |conn| { let id=stored_id.clone(); let job=job_id.clone(); Box::pin(async move {
-            conn.execute("INSERT INTO turn_end_check_attempts(id,job_id,state,reason,created_at,updated_at) VALUES (?1,?2,'requested',NULL,unixepoch()*1000,unixepoch()*1000)",(id.as_str(),job.as_str())).await?;
-            let repointed = conn.execute("UPDATE jobs SET turn_end_check_attempt_id=?1 WHERE id=?2 AND (turn_end_check_attempt_id IS NULL OR NOT EXISTS (SELECT 1 FROM turn_end_check_attempts current WHERE current.id=jobs.turn_end_check_attempt_id AND current.state IN ('requested','claimed','runtime_started','deferred','submitted')))",(id.as_str(),job.as_str())).await?;
-            // Repointed, the job's attempt is this new one; otherwise its
-            // pointer still names the active attempt it had.
-            if repointed > 0 {
-                let _ = cairn_db::stored_status::jobs::set_turn_end_attempt_state(conn, &job, Some("requested")).await?;
-            }
-            Ok::<_,crate::storage::DbError>(())
-        })}).await.map_err(|e|e.to_string())
-    })?;
-    Ok(attempt_id)
+        db.write(move |conn| {
+            let (id, job) = (attempt_id.clone(), job_id.clone());
+            Box::pin(async move {
+                if recovery {
+                    // A successful turn already handed its work to the arming
+                    // hook. Recovery must not mint a second attempt in between.
+                    let mut rows = conn.query(
+                        "SELECT 1 FROM jobs j
+                           JOIN turn_end_check_attempts a ON a.id=j.current_turn_id AND a.job_id=j.id
+                          WHERE j.id=?1 AND a.state IN ('requested','claimed','runtime_started','deferred','submitted')",
+                        (job.as_str(),),
+                    ).await?;
+                    if rows.next().await?.is_some() {
+                        return Ok(None);
+                    }
+                }
+                insert_turn_end_request(conn, &job, &id).await?;
+                Ok::<_, crate::storage::DbError>(Some(id))
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())
+    })
+}
+
+async fn insert_turn_end_request(
+    conn: &cairn_db::storage::TrackedConnection,
+    job: &str,
+    id: &str,
+) -> crate::storage::DbResult<()> {
+    conn.execute(
+        "INSERT INTO turn_end_check_attempts(id,job_id,state,reason,created_at,updated_at)
+         VALUES (?1,?2,'requested',NULL,unixepoch()*1000,unixepoch()*1000)",
+        (id, job),
+    )
+    .await?;
+    point_idle_job_at_request(conn, job, id, "requested").await
+}
+
+async fn point_idle_job_at_request(
+    conn: &cairn_db::storage::TrackedConnection,
+    job: &str,
+    id: &str,
+    state: &str,
+) -> crate::storage::DbResult<()> {
+    let repointed = conn.execute(
+        "UPDATE jobs SET turn_end_check_attempt_id=?1 WHERE id=?2
+           AND NOT EXISTS (SELECT 1 FROM turn_end_check_attempts current
+                            WHERE current.id=jobs.turn_end_check_attempt_id
+                              AND current.state IN ('requested','claimed','runtime_started','deferred','submitted'))",
+        (id, job),
+    ).await?;
+    if repointed > 0 {
+        let _ = cairn_db::stored_status::jobs::set_turn_end_attempt_state(conn, job, Some(state))
+            .await?;
+    }
+    Ok(())
+}
+
+/// Record the obligation using the completed turn's id, so only the hook for
+/// that exact turn can consume it. The caller owns the terminal transaction.
+pub(crate) async fn request_checks_for_completed_turn(
+    conn: &cairn_db::storage::TrackedConnection,
+    turn: &str,
+) -> crate::storage::DbResult<()> {
+    let mut rows = conn
+        .query(
+            "SELECT j.id, j.recipe_node_id, j.execution_id
+           FROM turns t JOIN jobs j ON j.id=t.job_id AND j.current_turn_id=t.id
+          WHERE t.id=?1",
+            (turn,),
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(());
+    };
+    let job = row.text(0)?;
+    let (Some(node), Some(execution)) = (row.opt_text(1)?, row.opt_text(2)?) else {
+        return Ok(());
+    };
+    drop(rows);
+    match crate::execution::jobs::node_ships_a_pr_conn(conn, &node, &execution).await {
+        Ok(false) => Ok(()),
+        // Same fail-open policy as the live arming gate.
+        Ok(true) => insert_turn_end_request(conn, &job, turn).await,
+        Err(error) => {
+            log::warn!(
+                "turn-end checks for job {job}: PR topology unresolved ({error}); recording intent"
+            );
+            insert_turn_end_request(conn, &job, turn).await
+        }
+    }
+}
+
+pub(crate) enum PreparedTurnEndAttempt {
+    Missing,
+    AlreadyTaken,
+    Taken,
+}
+
+/// Reserve this request once, without displacing a wave already in flight.
+/// The single-flight winner sets the canonical pointer when claiming the slot.
+pub(crate) fn take_prepared_turn_end_attempt(
+    orch: &Orchestrator,
+    job: &str,
+    turn: &str,
+) -> Result<PreparedTurnEndAttempt, String> {
+    let dbs = orch.db.clone();
+    let (job, turn) = (job.to_string(), turn.to_string());
+    crate::storage::run_db_blocking(move || async move {
+        let db = crate::execution::routing::owning_db_for_job(&dbs, &job)
+            .await
+            .map_err(|e| e.to_string())?;
+        db.write(move |conn| {
+            let (job, turn) = (job.clone(), turn.clone());
+            Box::pin(async move {
+                let taken = conn.execute(
+                    "UPDATE turn_end_check_attempts SET state='claimed',updated_at=unixepoch()*1000
+                       WHERE id=?1 AND job_id=?2 AND state='requested'",
+                    (turn.as_str(), job.as_str()),
+                ).await?;
+                if taken == 0 {
+                    let mut rows = conn
+                        .query(
+                            "SELECT 1 FROM turn_end_check_attempts WHERE id=?1 AND job_id=?2",
+                            (turn.as_str(), job.as_str()),
+                        )
+                        .await?;
+                    return Ok(if rows.next().await?.is_some() {
+                        PreparedTurnEndAttempt::AlreadyTaken
+                    } else {
+                        PreparedTurnEndAttempt::Missing
+                    });
+                }
+                let _ = cairn_db::stored_status::jobs::set_turn_end_attempt_state_if_pointed(
+                    conn, &job, &turn, "claimed",
+                )
+                .await?;
+                Ok::<_, crate::storage::DbError>(PreparedTurnEndAttempt::Taken)
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())
+    })
+}
+
+/// If an older wave settled while the turn-end hook was still arming, keep
+/// the completed head's prepared request visible to activity and recovery.
+async fn promote_prepared_turn_end_attempt(
+    conn: &cairn_db::storage::TrackedConnection,
+    job: &str,
+) -> crate::storage::DbResult<()> {
+    let mut rows = conn
+        .query(
+            "SELECT a.id, a.state FROM jobs j
+           JOIN turn_end_check_attempts a ON a.id=j.current_turn_id AND a.job_id=j.id
+          WHERE j.id=?1 AND a.state IN ('requested','claimed')",
+            (job,),
+        )
+        .await?;
+    if let Some(row) = rows.next().await? {
+        let (id, state) = (row.text(0)?, row.text(1)?);
+        drop(rows);
+        point_idle_job_at_request(conn, job, &id, &state).await?;
+    }
+    Ok(())
 }
 
 /// Append evidence to the exact wave captured before an advance. Updating both
@@ -486,6 +655,9 @@ pub fn transition_turn_end_attempt(
                 let _ = cairn_db::stored_status::jobs::set_turn_end_attempt_state(conn, &job, Some(&state)).await?;
             } else {
                 let _ = cairn_db::stored_status::jobs::set_turn_end_attempt_state_if_pointed(conn, &job, &id, &state).await?;
+                if !matches!(state.as_str(), "requested" | "runtime_started" | "deferred" | "submitted") {
+                    promote_prepared_turn_end_attempt(conn, &job).await?;
+                }
             }
             Ok::<_,crate::storage::DbError>(())
         })}).await.map_err(|e|e.to_string())
@@ -533,6 +705,7 @@ pub fn abandon_turn_end_attempt(
                         conn, &job, &id, "failed",
                     )
                     .await?;
+                    promote_prepared_turn_end_attempt(conn, &job).await?;
                 }
                 Ok(())
             })
@@ -1007,6 +1180,15 @@ pub(crate) async fn reconcile_turn_end_attempts_on_startup(orch: &Orchestrator) 
             while let Some(row) = rows.next().await? { failed.push((row.text(0)?, row.text(1)?)); }
             drop(rows);
             for (id, job) in &failed {
+                // An interrupted pre-arm request is independently recoverable,
+                // including when an older wave owned the pointer at shutdown.
+                // The guard only reads the job's current turn (a pre-arm request
+                // carries its turn's id), so no notification input moves here.
+                conn.execute(
+                    "UPDATE jobs SET turn_end_check_attempt_id=?2
+                       WHERE id=?1 AND current_turn_id=?2",
+                    (job.as_str(), id.as_str()),
+                ).await?;
                 let _ = cairn_db::stored_status::jobs::set_turn_end_attempt_state_if_pointed(conn, job, id, "failed").await?;
             }
             Ok::<_,crate::storage::DbError>(())

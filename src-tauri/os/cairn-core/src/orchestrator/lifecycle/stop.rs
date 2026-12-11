@@ -53,6 +53,7 @@ pub async fn displace_execution(orch: &Orchestrator, execution_id: &str) -> Resu
         // synchronous critical section on the database runtime.
         let orch = orch.clone();
         let db = db.clone();
+        let execution_id = execution_id.to_owned();
         tokio::task::spawn_blocking(move || {
             let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             run_db_blocking(|| async {
@@ -72,17 +73,16 @@ pub async fn displace_execution(orch: &Orchestrator, execution_id: &str) -> Resu
                     return Ok(());
                 }
                 // The seat may have come back since the settle that chose it.
-                if crate::orchestrator::wakes::queue_job_refusal(&orch, &db, &job_id)
-                    .await?
-                    .is_none()
-                {
+                let (_queue, boundary) =
+                    crate::execution::queue::displacement_boundary(&orch, &execution_id).await?;
+                let Some((seat_epoch, _)) = boundary else {
                     return Ok(());
-                }
+                };
                 crate::orchestrator::wakes::arm_queue_hold(
                     &db,
                     &job_id,
                     crate::orchestrator::wakes::HoldKind::Yield,
-                    None,
+                    Some(seat_epoch),
                     orch.services.clock.now(),
                 )
                 .await?;
@@ -95,76 +95,63 @@ pub async fn displace_execution(orch: &Orchestrator, execution_id: &str) -> Resu
     Ok(())
 }
 
-/// What a turn stopped by a park reads as the last line of its tool result.
-pub(crate) const PARKED_LINE: &str = "Parked";
-
-/// What a tool boundary's displacement check found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Displacement {
-    /// No queue hold stops the turn here.
-    None,
-    /// The turn stops after this result, which ends on this line.
-    Line(&'static str),
-    /// A hold would stop the turn, but its line does not fit what this result
-    /// may still carry. The hold stays armed for a boundary it fits, and every
-    /// reminder behind the line waits with it.
-    Deferred,
-}
-
-/// A model-facing tool return is the displacement boundary. Persisted holds
-/// are the intent; no in-memory notification is needed to survive a restart.
-/// Let the response reach the provider transcript before interrupting it.
-/// When this boundary stops the turn, the one line its result ends on:
-/// [`PARKED_LINE`] when its execution is parked, `Queued` when it was
-/// displaced below the running line. The line is the first reminder this
-/// result claims from `budget`, and the turn is stopped only once it is.
-pub(crate) async fn displace_at_tool_boundary(
-    orch: &Orchestrator,
-    run_id: &str,
-    job_id: &str,
-    budget: &mut crate::dispatch::ReminderBudget,
-) -> Displacement {
+/// Schedule the boundary yield after the tool response. The transcript
+/// records the queue notice only if the fenced yield actually commits.
+pub(crate) async fn displace_at_tool_boundary(orch: &Orchestrator, run_id: &str, job_id: &str) {
     let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
-        return Displacement::None;
+        return;
     };
-    let Ok(Some(execution_id)) = db
-        .query_opt_text(
-            "SELECT COALESCE(j.execution_id, '') FROM provider_limit_holds h JOIN jobs j ON j.id=h.job_id
-              WHERE h.job_id=?1 AND h.run_id=?2
-                AND h.state='active' AND h.kind='yield' AND h.boundary_source='queue'",
+    let Ok(Some((execution_id, hold_id, seat_epoch))) = db
+        .query_opt(
+            "SELECT j.execution_id,h.id,h.subject FROM provider_limit_holds h
+               JOIN jobs j ON j.id=h.job_id JOIN turns t ON t.id=j.current_turn_id
+              WHERE h.job_id=?1 AND h.run_id=?2 AND t.id=h.turn_id AND t.state='running'
+                AND h.state='active' AND h.kind='yield' AND h.boundary_source='queue'
+                AND NOT EXISTS (SELECT 1 FROM queued_messages q
+                    WHERE q.job_id=j.id AND q.kind='operator'
+                    AND (q.delivered_at IS NULL OR q.delivered_at >= COALESCE(
+                        (SELECT COALESCE(p.ended_at,p.updated_at)
+                           FROM turns p WHERE p.id=t.predecessor_id), t.created_at)))",
             (job_id.to_string(), run_id.to_string()),
+            |row| Ok((row.text(0)?, row.text(1)?, row.opt_text(2)?)),
         )
         .await
     else {
-        return Displacement::None;
+        return;
     };
-    let parked = orch
-        .db
-        .local
-        .query_opt_i64(
-            "SELECT 1 FROM run_queue WHERE execution_id=?1 AND parked_at IS NOT NULL",
-            (execution_id,),
+    let Ok((_queue, boundary)) =
+        crate::execution::queue::displacement_boundary(orch, &execution_id).await
+    else {
+        return;
+    };
+    if !boundary.is_some_and(|(epoch, _)| Some(epoch) == seat_epoch) {
+        if let Err(error) = crate::orchestrator::wakes::cancel_stale_queue_yield(
+            &db,
+            &hold_id,
+            orch.services.clock.now(),
         )
         .await
-        .is_ok_and(|row| row.is_some());
-    let line = if parked {
-        PARKED_LINE
-    } else {
-        crate::orchestrator::wakes::QUEUED
-    };
-    if budget.fit(line, None).is_none() {
-        return Displacement::Deferred;
+        {
+            log::warn!("Could not retire stale queue yield {hold_id}: {error}");
+        }
+        return;
     }
-    budget.spend(line);
     let orch = orch.clone();
     let run_id = run_id.to_string();
     let job_id = job_id.to_string();
     cairn_common::task::spawn(async move {
         loop {
             tokio::time::sleep(SUSPEND_HANDOFF_GRACE).await;
-            let (worker, run, job) = (orch.clone(), run_id.clone(), job_id.clone());
-            let parked =
-                tokio::task::spawn_blocking(move || park_queue_boundary(&worker, &run, &job)).await;
+            let (worker, run, job, hold) = (
+                orch.clone(),
+                run_id.clone(),
+                job_id.clone(),
+                hold_id.clone(),
+            );
+            let parked = tokio::task::spawn_blocking(move || {
+                park_queue_boundary_for_hold(&worker, &run, &job, Some(&hold))
+            })
+            .await;
             match parked {
                 Ok(Ok(Some(true))) => {
                     // The entry may have risen above the line during handoff.
@@ -188,13 +175,22 @@ pub(crate) async fn displace_at_tool_boundary(
             }
         }
     });
-    Displacement::Line(line)
 }
 
+#[cfg(test)]
 pub(crate) fn park_queue_boundary(
     orch: &Orchestrator,
     run_id: &str,
     job_id: &str,
+) -> Result<Option<bool>, String> {
+    park_queue_boundary_for_hold(orch, run_id, job_id, None)
+}
+
+fn park_queue_boundary_for_hold(
+    orch: &Orchestrator,
+    run_id: &str,
+    job_id: &str,
+    expected_hold: Option<&str>,
 ) -> Result<Option<bool>, String> {
     let lock = orch.job_launch_lock(job_id);
     let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -205,18 +201,34 @@ pub(crate) fn park_queue_boundary(
             orch.process_state
                 .capture_turn_owner_for_identity(&identity)
         });
-    let yielded = run_db_blocking(|| async {
+    let (yielded, notice) = run_db_blocking(|| async {
         let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
             .await
             .map_err(|error| error.to_string())?;
-        let Some(turn_id) = db.query_opt_text(
-            "SELECT t.id FROM jobs j JOIN turns t ON t.id=j.current_turn_id
+        let Some((turn_id, execution_id, hold_id, seat_epoch)) = db.query_opt(
+            "SELECT t.id,j.execution_id,h.id,h.subject FROM jobs j JOIN turns t ON t.id=j.current_turn_id
              JOIN provider_limit_holds h ON h.job_id=j.id AND h.turn_id=t.id
              WHERE j.id=?1 AND t.run_id=?2 AND t.state='running'
                AND h.state='active' AND h.kind='yield' AND h.boundary_source='queue'
                AND NOT EXISTS (SELECT 1 FROM agent_waits w WHERE w.job_id=j.id AND w.state IN ('pending','resolving') AND COALESCE(w.hold,'parked')<>'inline')",
             (job_id.to_string(), run_id.to_string()),
-        ).await.map_err(|error| error.to_string())? else { return Ok(None); };
+            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.opt_text(3)?)),
+        ).await.map_err(|error| error.to_string())? else { return Ok((None, None)); };
+        if expected_hold.is_some_and(|expected| expected != hold_id) {
+            return Ok((None, None));
+        }
+        let (_queue, boundary) =
+            crate::execution::queue::displacement_boundary(orch, &execution_id).await?;
+        let Some((_, parked)) = boundary.filter(|(epoch, _)| Some(epoch) == seat_epoch.as_ref())
+        else {
+            crate::orchestrator::wakes::cancel_stale_queue_yield(
+                &db,
+                &hold_id,
+                orch.services.clock.now(),
+            )
+            .await?;
+            return Ok((None, None));
+        };
         // Parallel calls already issued by this turn all keep their real result.
         // Their own return reaches this same seam once the last one finishes.
         if !super::unanswered_calls::open_call_names(&db, run_id, &turn_id)
@@ -224,26 +236,77 @@ pub(crate) fn park_queue_boundary(
             .map_err(|error| error.to_string())?
             .is_empty()
         {
-            return Ok(Some(false));
+            return Ok((Some(false), None));
         }
         let now = orch.services.clock.now();
-        db.write(move |conn| {
-            let turn_id = turn_id.clone();
-            Box::pin(async move {
-                crate::transitions::turn::yield_running_turn_conn(
-                    conn,
-                    &turn_id,
-                    crate::models::TurnYieldReason::ProviderLimit,
-                    now,
-                )
-                .await?;
-                Ok(())
+        let evidence = crate::execution::queue::verified_stop(orch, &execution_id).await?;
+        let notice_turn = turn_id.clone();
+        let stopped = db
+            .write(move |conn| {
+                let turn_id = turn_id.clone();
+                let hold_id = hold_id.clone();
+                let evidence = evidence.clone();
+                Box::pin(async move {
+                    let mut current = conn
+                        .query(
+                            "SELECT 1 FROM provider_limit_holds h JOIN jobs j ON j.id=h.job_id
+                     JOIN turns t ON t.id=j.current_turn_id
+                     WHERE h.id=?1 AND t.id=?2 AND t.state='running'
+                     AND h.turn_id=t.id AND h.state='active' AND h.kind='yield'
+                     AND h.boundary_source='queue'
+                     AND NOT EXISTS (SELECT 1 FROM queued_messages q
+                         WHERE q.job_id=j.id AND q.kind='operator'
+                         AND (q.delivered_at IS NULL OR q.delivered_at >= COALESCE(
+                            (SELECT COALESCE(p.ended_at,p.updated_at)
+                               FROM turns p WHERE p.id=t.predecessor_id), t.created_at)))",
+                            (hold_id.as_str(), turn_id.as_str()),
+                        )
+                        .await?;
+                    let eligible = current.next().await?.is_some();
+                    drop(current);
+                    if !eligible {
+                        return Ok(false);
+                    }
+                    if !crate::transitions::turn::yield_running_turn_conn(
+                        conn,
+                        &turn_id,
+                        crate::models::TurnYieldReason::ProviderLimit,
+                        now,
+                    )
+                    .await?
+                    {
+                        return Ok(false);
+                    }
+                    if let Some(evidence) = evidence {
+                        evidence.record_conn(conn, &turn_id, now).await?;
+                    }
+                    Ok(true)
+                })
             })
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-        Ok::<_, String>(Some(true))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>((
+            stopped.then_some(true),
+            stopped.then_some((notice_turn, parked)),
+        ))
     })?;
+    if let Some((turn, parked)) = notice {
+        let line = if parked {
+            "Parked"
+        } else {
+            crate::orchestrator::wakes::QUEUED
+        };
+        if let Err(error) = crate::messages::transcript::insert_system_message_sync(
+            orch,
+            run_id,
+            None,
+            Some(&turn),
+            line,
+            serde_json::json!({"kind":"queue_yield", "parked":parked}),
+        ) {
+            log::warn!("Could not record committed queue yield for {turn}: {error}");
+        }
+    }
     if yielded == Some(true) {
         park_owned_turn_launch_locked(orch, run_id, owner.as_ref())?;
     }

@@ -45,7 +45,8 @@ pub use job_creation::{
 };
 pub use persistence::{load_job, load_project_repo_path, run_advancement_db};
 pub use readiness::{
-    find_ready_action_nodes, find_ready_condition_nodes, is_action_node_ready, issue_settled,
+    find_ready_action_nodes, find_ready_condition_nodes, has_owed_action_conn,
+    has_ready_pending_job_conn, is_action_node_ready, issue_settled,
 };
 pub use recompute::{
     heal_parked_parents, heal_stuck_delegated_children, issue_is_terminal_conn,

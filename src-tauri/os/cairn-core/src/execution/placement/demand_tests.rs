@@ -416,7 +416,7 @@ async fn a_seated_blocker_shows_its_count_and_its_owner_gets_a_note() {
         .unwrap();
     assert_eq!(
         serde_json::from_str::<Vec<String>>(&notes).unwrap(),
-        ["p/1: 1 thread waiting (gamma); running 1/1"]
+        ["p/1: 1 thread waiting (gamma); idle 1/1"]
     );
     assert_eq!(
         db.query_opt_i64("SELECT COUNT(*) FROM queued_messages", ())
@@ -791,6 +791,11 @@ async fn a_waiter_in_another_database_counts() {
         issue_id: "i-x".into(),
         rank: 1,
         parked: false,
+        seat_place: -1,
+        move_intent: false,
+        admitted_at: None,
+        external_wait: None,
+        observed_group: None,
         demand: 0,
         support: Default::default(),
         endorsed_by: Vec::new(),

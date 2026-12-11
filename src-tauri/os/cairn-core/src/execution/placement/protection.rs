@@ -84,17 +84,11 @@ pub fn validate(
     Ok(())
 }
 
+/// Apply a park or unpin. A move is planned in the shown order by
+/// `queue::plan_shown_move` or within an own slice, never here.
 pub fn apply(rows: &mut Vec<StoredRow>, mutation: &Mutation) -> Result<(), String> {
     let found = match mutation {
-        Mutation::Move {
-            execution_id,
-            position,
-        } => {
-            if *position == 0 {
-                return Err("Position must be positive.".into());
-            }
-            queue::plan_move(rows, execution_id, *position)
-        }
+        Mutation::Move { .. } => return Err("A move is planned in the shown order.".into()),
         Mutation::Park {
             execution_id,
             parked,

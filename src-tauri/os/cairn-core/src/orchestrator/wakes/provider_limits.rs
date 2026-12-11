@@ -533,7 +533,7 @@ pub async fn queue_job_refusal(
     if operator_message {
         return Ok(None);
     }
-    let state = crate::execution::queue::read(orch).await?;
+    let state = crate::execution::queue::read_for_launch(orch, &execution).await?;
     // An execution the list does not hold (superseded, resolved, another
     // runner's) is not the queue's to refuse: the ownership and supersession
     // fences later in the same launch answer it.
@@ -571,7 +571,7 @@ pub async fn arm_queue_hold(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "held job disappeared".to_string())?;
     if kind == HoldKind::Yield {
-        return arm_queue_yield(db, job_id, backend, run_id, turn_id, now).await;
+        return arm_queue_yield(db, job_id, backend, run_id, turn_id, resume_json, now).await;
     }
     arm_job_hold(
         db,
@@ -602,6 +602,7 @@ async fn arm_queue_yield(
     backend: String,
     run_id: Option<String>,
     turn_id: Option<String>,
+    seat_epoch: Option<String>,
     now: i64,
 ) -> Result<ProviderLimitHold, String> {
     let (Some(run_id), Some(turn_id)) = (run_id, turn_id) else {
@@ -611,6 +612,7 @@ async fn arm_queue_yield(
     db.write(move |conn| {
         let (job, backend, run_id, turn_id) =
             (job.clone(), backend.clone(), run_id.clone(), turn_id.clone());
+        let seat_epoch = seat_epoch.clone();
         Box::pin(async move {
             let mut rows = conn
                 .query(
@@ -628,11 +630,11 @@ async fn arm_queue_yield(
                         .execute(
                             "INSERT INTO provider_limit_holds
                              (id,job_id,run_id,turn_id,backend,boundary_source,observed_text,created_at,updated_at,kind,subject)
-                             SELECT ?1,?2,?3,?4,?5,'queue',?6,?7,?7,'yield','queue'
+                             SELECT ?1,?2,?3,?4,?5,'queue',?6,?7,?7,'yield',?8
                               WHERE EXISTS (SELECT 1 FROM jobs j JOIN turns t ON t.id=j.current_turn_id
                                              WHERE j.id=?2 AND t.id=?4 AND t.state='running')",
                             params![id.as_str(), job.as_str(), run_id.as_str(), turn_id.as_str(),
-                                backend.as_str(), QUEUED, now],
+                                backend.as_str(), QUEUED, now, seat_epoch.as_deref()],
                         )
                         .await?;
                     if armed == 0 {
@@ -680,6 +682,32 @@ pub async fn resume_queue_held(orch: &Orchestrator, execution_id: &str) -> Resul
         .map_err(|error| error.to_string())?;
     let now = orch.services.clock.now();
     for hold in held {
+        if hold.kind == HoldKind::Yield {
+            let (_queue, boundary) =
+                crate::execution::queue::displacement_boundary(orch, execution_id).await?;
+            if boundary.is_none() {
+                let hold_id = hold.id.clone();
+                db.write(move |conn| {
+                    let hold_id = hold_id.clone();
+                    Box::pin(async move {
+                        let mut live = conn.query(
+                            "SELECT 1 FROM provider_limit_holds h JOIN turns t ON t.id=h.turn_id
+                             JOIN jobs j ON j.id=h.job_id AND j.current_turn_id=t.id
+                             WHERE h.id=?1 AND h.state='active' AND t.state='running'",
+                            [hold_id.as_str()],
+                        ).await?;
+                        let still_running = live.next().await?.is_some();
+                        drop(live);
+                        if still_running {
+                            set_state_conn(conn, &hold_id, "superseded", now).await?;
+                        }
+                        Ok(())
+                    })
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            }
+        }
         if let Err(error) = resolve(orch, &hold, now, Trigger::Queue).await {
             log::warn!("Queue hold {} could not release: {error}", hold.id);
         }
@@ -825,8 +853,9 @@ async fn recover_undriven_resumes(
     let candidates = db.query_all(
         "SELECT h.id,h.job_id FROM provider_limit_holds h
            JOIN jobs j ON j.id=h.job_id JOIN turns t ON t.id=j.current_turn_id
-          WHERE h.state='resolved' AND h.kind='resume' AND h.resume_json IS NOT NULL
-            AND h.boundary_source='queue'
+          WHERE h.state='resolved' AND h.kind='resume'
+            AND ((h.resume_json IS NOT NULL AND h.boundary_source='queue')
+                 OR h.boundary_source IN ('supply_reset','recheck'))
             AND NOT EXISTS (SELECT 1 FROM agent_waits aw WHERE aw.id=json_extract(h.resume_json,'$.durable_wait')
               AND (aw.state='cancelled' OR (aw.state='resolved' AND NOT (
                 aw.successor_turn_id=t.id AND (t.state='pending' OR (t.state='cancelled' AND t.end_reason='launch_refused'))))))
@@ -1199,6 +1228,20 @@ pub async fn cancel_provider_limit_holds_for_job(db: &LocalDb, job_id: &str) -> 
             }
             Ok(())
         })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn cancel_stale_queue_yield(
+    db: &LocalDb,
+    hold_id: &str,
+    now: i64,
+) -> Result<(), String> {
+    let hold_id = hold_id.to_owned();
+    db.write(move |conn| {
+        let hold_id = hold_id.clone();
+        Box::pin(async move { set_state_conn(conn, &hold_id, "superseded", now).await })
     })
     .await
     .map_err(|error| error.to_string())
@@ -2483,11 +2526,19 @@ mod tests {
     /// No refresh of the test's own follows a write.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hold_writers_store_the_activity_they_leave() {
-        use crate::execution::queue::tests::{assert_activity, seed_project, seed_turn_job};
-        let db = crate::storage::migrated_test_db("hold-activity.db").await;
+        use crate::execution::queue::tests::{
+            admit, assert_a_claim_spares, assert_activity, assert_job_facts, seed_project,
+            seed_turn_job,
+        };
+        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+        let db = orch.db.local.clone();
         seed_project(&db).await;
         seed_turn_job(&db, 1, "running", "running").await;
         assert_activity(&db, "e1", "active", "seeding").await;
+        admit(&orch, "j1").await;
+        // Every hold that still owes the job machine work keeps its seat
+        // against a claim on a full line.
+        let spares = |step: &'static str| assert_a_claim_spares(&orch, "e1", step);
 
         let armed = yield_and_arm_provider_limit_hold(
             &db,
@@ -2508,9 +2559,11 @@ mod tests {
         .await
         .unwrap();
         assert_activity(&db, "e1", "active", "yield and arm").await;
+        spares("with a timed provider hold armed").await;
 
         let (claimed, successor, _) = claim(&db, &armed.id, NOW, true).await.unwrap().unwrap();
         assert_activity(&db, "e1", "active", "claim (its successor is due)").await;
+        spares("with the provider hold claimed").await;
 
         assert!(
             restore_after_launch_failure(&db, &claimed, &successor, NOW, "boom")
@@ -2518,16 +2571,30 @@ mod tests {
                 .unwrap()
         );
         assert_activity(&db, "e1", "active", "restore after launch failure").await;
+        spares("with the hold restored after a launch failure").await;
 
         hold_on_queue(&db, &loaded(&db, &armed.id).await, QUEUED, NOW)
             .await
             .unwrap();
         assert_activity(&db, "e1", "wanting", "hold on the queue").await;
+        spares("with the release refused by the queue").await;
 
         rearm(&db, &loaded(&db, &armed.id).await, None, None, None, NOW)
             .await
             .unwrap();
-        assert_activity(&db, "e1", "dormant", "rearm with no reset").await;
+        // The row's own standing is an untimed hold; the hold row itself is
+        // what keeps the recheck in the working group.
+        assert_job_facts(&db, "e1", "rearm with no reset").await;
+        spares("with an ungated recheck armed").await;
+        let queue_activity = db
+            .read(|conn| Box::pin(cairn_db::stored_status::jobs::non_dormant_executions(conn)))
+            .await
+            .unwrap();
+        assert_eq!(
+            queue_activity.get("e1"),
+            Some(&cairn_db::stored_status::jobs::Activity::Active),
+            "an ungated recheck is still machine work even without a provider deadline"
+        );
 
         let resume = arm_supply_hold(
             &db,
@@ -2550,9 +2617,20 @@ mod tests {
         .unwrap();
         assert_eq!(loaded(&db, &armed.id).await.state, "superseded");
         assert_activity(&db, "e1", "active", "a supply hold supersedes the yield").await;
+        spares("with a supply hold armed").await;
 
         assert!(claim_supply_hold(&db, &resume, NOW).await.unwrap());
-        assert_activity(&db, "e1", "dormant", "claim the supply hold").await;
+        assert_job_facts(&db, "e1", "claim the supply hold").await;
+        spares("with the supply hold claimed, before its successor owns the job").await;
+        let claimed_activity = db
+            .read(|conn| Box::pin(cairn_db::stored_status::jobs::non_dormant_executions(conn)))
+            .await
+            .unwrap();
+        assert_eq!(
+            claimed_activity.get("e1"),
+            Some(&cairn_db::stored_status::jobs::Activity::Active),
+            "the resolved claim still owes a successor"
+        );
 
         let id = resume.id.clone();
         let restored = db
@@ -2564,6 +2642,7 @@ mod tests {
             .unwrap();
         assert!(restored);
         assert_activity(&db, "e1", "active", "restore the resume claim").await;
+        spares("with the resume claim restored").await;
 
         cancel_provider_limit_holds_for_job(&db, "j1")
             .await
@@ -2571,14 +2650,17 @@ mod tests {
         assert_activity(&db, "e1", "dormant", "cancel the job's holds").await;
     }
 
-    /// Antigravity's refusals hold on the operator: a lapsed sign-in, or a
-    /// usage limit that printed no reset. Each arms, and is never due.
+    /// Every gate a provider's refusal arms holds on the operator: a lapsed
+    /// sign-in, a usage limit that printed no reset, a limit that landed with a
+    /// tool call unanswered. Each arms, is never due, and leaves the entry
+    /// waiting on a provider decision rather than working.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_operator_gated_refusal_arms_and_waits_for_the_operator() {
         use crate::execution::queue::tests::{seed_project, seed_turn_job};
         for gate in [
             RESUME_GATE_AUTHENTICATION_REQUIRED,
             RESUME_GATE_UNDECLARED_RESET,
+            RESUME_GATE_TOOL_IN_FLIGHT,
         ] {
             let db = crate::storage::migrated_test_db(&format!("gate-{gate}.db")).await;
             seed_project(&db).await;
@@ -2605,7 +2687,88 @@ mod tests {
             assert_eq!(hold.resume_gate.as_deref(), Some(gate));
             assert_eq!(hold.due_at(i64::MAX), None, "{gate}");
             assert!(!hold.releasable(), "{gate}");
+            let queue_activity = db
+                .read(|conn| Box::pin(cairn_db::stored_status::jobs::non_dormant_executions(conn)))
+                .await
+                .unwrap();
+            assert!(
+                !queue_activity.contains_key("e1"),
+                "{gate} waits on the operator"
+            );
+            assert_eq!(
+                db.query_opt_text("SELECT hold_standing FROM jobs WHERE id='j1'", ())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("other"),
+                "{gate}"
+            );
         }
+    }
+
+    /// The fourth gate, `launch_failed`, is never observed: only a resume
+    /// restored onto a terminal session carries it. The ungated supply hold
+    /// it replaces is machine work; once gated, the entry waits on the
+    /// operator like every other gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_launch_failed_gate_turns_a_working_hold_into_a_wait_on_the_operator() {
+        use crate::execution::queue::tests::{seed_project, seed_turn_job};
+        let db = crate::storage::migrated_test_db("gate-launch_failed.db").await;
+        seed_project(&db).await;
+        seed_turn_job(&db, 1, "running", "complete").await;
+        db.execute_script("UPDATE jobs SET current_session_id='s-j1' WHERE id='j1';")
+            .await
+            .unwrap();
+        let non_dormant = || async {
+            db.read(|conn| Box::pin(cairn_db::stored_status::jobs::non_dormant_executions(conn)))
+                .await
+                .unwrap()
+        };
+        let held = arm_supply_hold(
+            &db,
+            SupplyRefusal {
+                job_id: "j1".into(),
+                kind: HoldKind::Resume,
+                backend: "claude".into(),
+                run_id: None,
+                turn_id: Some("t1".into()),
+                refusal: CapacityRefusal {
+                    subject: "claude/opus".into(),
+                    reason: "out of usage".into(),
+                    retry_at: None,
+                    retry_account: None,
+                },
+                now: NOW,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            non_dormant().await.get("e1"),
+            Some(&cairn_db::stored_status::jobs::Activity::Active),
+            "an ungated supply hold is machine work"
+        );
+        db.execute_script(
+            "UPDATE sessions SET status='closed',terminal_reason='node_removed' WHERE id='s-j1';",
+        )
+        .await
+        .unwrap();
+        assert!(claim_supply_hold(&db, &held, NOW).await.unwrap());
+        assert!(restore_resume(&db, &held.id).await);
+        let hold = loaded(&db, &held.id).await;
+        assert_eq!(hold.resume_gate.as_deref(), Some(RESUME_GATE_LAUNCH_FAILED));
+        assert_eq!(hold.due_at(i64::MAX), None);
+        assert!(
+            !non_dormant().await.contains_key("e1"),
+            "launch_failed waits on the operator"
+        );
+        assert_eq!(
+            db.query_opt_text("SELECT hold_standing FROM jobs WHERE id='j1'", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("other")
+        );
     }
 
     /// Job `a` running on a stored selection that chose `claude/opus`; job `b`

@@ -42,6 +42,13 @@ impl RuntimeResourceClaim {
     }
 }
 
+// A prepared launch can outlive the queue seat that allowed its preparation.
+const RUN_QUEUE_ALLOWS_ADMISSION_SQL: &str = "NOT EXISTS (
+    SELECT 1 FROM prepared_ordinary_launches p JOIN run_queue q ON q.execution_id=p.execution_id
+     WHERE p.request_id=runtime_admission_requests.request_id AND p.origin='background'
+       AND (q.seat_place=0 OR q.parked_at IS NOT NULL)
+)";
+
 /// Idempotently records an ordinary admission request and its immutable launch
 /// identity in one transaction. A queued ordinary request is authoritative only
 /// when its prepared launch can be reconstructed after a crash.
@@ -98,7 +105,7 @@ pub async fn enqueue_prepared_ordinary_launch(
             }
             conn.execute(
                 "INSERT OR IGNORE INTO prepared_ordinary_launches(request_id,job_id,run_id,session_id,turn_id,execution_id,prompt,reason,session_start_json,model,agent_config_json,output_schema_json,runtime_capability_json,provider_account_id,identity_override_json,created_at,origin,resume_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
-                params![request_id.clone(),launch.job_id,launch.run_id,launch.session_id,launch.turn_id,launch.execution_id,launch.prompt,reason,session_start,launch.model,agent_config,output_schema,capability,launch.provider_account_id,identity_override,launch.created_at,launch.origin.as_str(),launch.resume_json],
+                params![request_id.clone(),launch.job_id,launch.run_id,launch.session_id,launch.turn_id,launch.execution_id.as_str(),launch.prompt,reason,session_start,launch.model,agent_config,output_schema,capability,launch.provider_account_id,identity_override,launch.created_at,launch.origin.as_str(),launch.resume_json],
             ).await?;
             let mut prepared = conn.query(
                 "SELECT 1 FROM prepared_ordinary_launches WHERE request_id=?1",
@@ -109,6 +116,13 @@ pub async fn enqueue_prepared_ordinary_launch(
                     "ordinary admission request conflicts with another prepared run",
                 ));
             }
+            drop(prepared);
+            conn.execute(
+                "UPDATE run_queue SET move_intent=0
+                 WHERE execution_id=?1 AND seat_place>0 AND admitted_at IS NOT NULL
+                   AND move_intent<>0",
+                params![launch.execution_id.as_str()],
+            ).await?;
             Ok(request_id)
         })
     }).await?;
@@ -1167,7 +1181,13 @@ pub async fn lease_next_admission_within(
         // unmeasured claim for the next one to arrive.
         let interactive_room = match (memory, &yields_to) {
             (Some(memory), Some(interactive)) => {
-                let mut rows = conn.query("SELECT resource_lane,state,claim_json FROM runtime_admission_requests WHERE workspace_key=?1 AND state IN ('queued','leased','starting','active') ORDER BY enqueue_seq", params![interactive.clone()]).await?;
+                let interactive_sql = format!(
+                    "SELECT resource_lane,state,claim_json FROM runtime_admission_requests
+                     WHERE workspace_key=?1 AND state IN ('queued','leased','starting','active')
+                       AND (state<>'queued' OR {RUN_QUEUE_ALLOWS_ADMISSION_SQL})
+                     ORDER BY enqueue_seq"
+                );
+                let mut rows = conn.query(&interactive_sql, params![interactive.clone()]).await?;
                 let mut servers = HashSet::new();
                 let mut queued = Vec::new();
                 while let Some(row) = rows.next().await? {
@@ -1201,7 +1221,13 @@ pub async fn lease_next_admission_within(
             _ => 0,
         };
 
-        let mut rows = conn.query("SELECT request_id,priority,claim_json FROM runtime_admission_requests WHERE workspace_key=?1 AND resource_lane=?2 AND state='queued' ORDER BY CASE WHEN ?3=1 THEN priority ELSE 1-priority END DESC, enqueue_seq", params![workspace.clone(),lane.clone(),i64::from(prefer_urgent)]).await?;
+        let candidates = format!(
+            "SELECT request_id,priority,claim_json FROM runtime_admission_requests
+             WHERE workspace_key=?1 AND resource_lane=?2 AND state='queued'
+               AND {RUN_QUEUE_ALLOWS_ADMISSION_SQL}
+             ORDER BY CASE WHEN ?3=1 THEN priority ELSE 1-priority END DESC, enqueue_seq"
+        );
+        let mut rows = conn.query(&candidates, params![workspace.clone(),lane.clone(),i64::from(prefer_urgent)]).await?;
         let mut selected = None;
         let mut head: Option<(String, LaneShortfall)> = None;
         let mut memory_blocked = false;

@@ -3377,6 +3377,52 @@ mod honest_pause_regressions {
         assert_eq!(set_statuses(&requests), ["paused", "active"]);
     }
 }
+/// A turn ending into its turn-end checks, through the two writers both
+/// turn-end callers run in this order: the turn's outcome, then the checks
+/// attempt. A claim on a full line taken on each side never reads the
+/// execution as waiting on someone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_ending_into_its_checks_keeps_its_seat_against_a_claim() {
+    use crate::execution::queue::tests::{
+        admit, assert_a_claim_spares, seed_project, seed_turn_job,
+    };
+    let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+    let db = orch.db.local.clone();
+    seed_project(&db).await;
+    seed_turn_job(&db, 1, "running", "running").await;
+    super::review_push_tests::attach_planbuild_topology(
+        &db,
+        "j1",
+        super::review_push_tests::NodeRole::Builder,
+    )
+    .await;
+    admit(&orch, "j1").await;
+    assert_a_claim_spares(&orch, "e1", "with the turn running").await;
+    super::common::settle_turn_outcome(
+        &orch,
+        "t1",
+        crate::models::TurnState::Complete,
+        None,
+        super::FailureOwner::Operator,
+    )
+    .unwrap();
+    assert_a_claim_spares(&orch, "e1", "after completion, before arming the checks").await;
+    use super::review_push::{claim_review_wave, WaveTrigger};
+    assert!(claim_review_wave(&orch, "j1", WaveTrigger::Recovery).is_none());
+    let trigger = WaveTrigger::TurnEnd(Some("t1"));
+    let slot = claim_review_wave(&orch, "j1", trigger).expect("arm the prepared attempt");
+    assert_eq!(slot.attempt_id(), "t1");
+    assert!(claim_review_wave(&orch, "j1", trigger).is_none());
+    let attempt = slot.attempt_id();
+    assert_a_claim_spares(&orch, "e1", "after claiming the prepared checks").await;
+    for state in ["runtime_started", "submitted"] {
+        crate::execution::checks_turn_end::transition_turn_end_attempt(
+            &orch, "j1", attempt, state, None,
+        )
+        .unwrap();
+        assert_a_claim_spares(&orch, "e1", "while its turn-end checks run").await;
+    }
+}
 /// Record an open `read` call `tool_use_id` on `turn`, as run `run`'s process
 /// made it, in that turn's own session.
 async fn seed_open_read(db: &LocalDb, run: &str, turn: &str, tool_use_id: &str) {

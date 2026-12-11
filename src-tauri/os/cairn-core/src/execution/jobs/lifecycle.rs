@@ -8736,7 +8736,10 @@ mod tests {
             "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
              VALUES('call-event','r1','s1','t',1,1,'assistant',?1,1)", (call.to_string(),),
         ).await.unwrap();
+        crate::execution::queue::testing::seed_stored_status(&db).await;
         crate::execution::queue::settle(&orch).await.unwrap();
+        crate::execution::queue::tests::assert_a_claim_spares(&orch, "ex", "before displacement")
+            .await;
         crate::execution::queue::set_parked(&orch, "ex", true)
             .await
             .unwrap();
@@ -8757,6 +8760,23 @@ mod tests {
             .unwrap(),
             Some(0)
         );
+        crate::execution::queue::set_parked(&orch, "ex", false)
+            .await
+            .unwrap();
+        crate::execution::queue::tests::assert_a_claim_spares(
+            &orch,
+            "ex",
+            "after reseat with a stale displacement hold",
+        )
+        .await;
+        assert_eq!(
+            park_queue_boundary(&orch, "r1", "j").unwrap(),
+            None,
+            "the tool boundary cannot park a reseated turn using its stale hold"
+        );
+        crate::execution::queue::set_parked(&orch, "ex", true)
+            .await
+            .unwrap();
         // The real call completes; displacement must not replace it with Stop.
         let result = serde_json::json!({
             "eventType":"tool_result", "isError":false, "toolUseId":"call", "toolResult":"build succeeded"
@@ -8824,7 +8844,7 @@ mod tests {
                VALUES('ex','recipe-default','i','p','running',1,1),
                      ('moved','recipe-default','i2','p','running',2,1);
              INSERT INTO jobs(id,execution_id,issue_id,project_id,status,created_at,updated_at)
-               VALUES('j-moved','moved','i2','p','complete',1,1);
+               VALUES('j-moved','moved','i2','p','running',1,1);
              INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
                VALUES('t','s1','r1','j',1,'running','initial',1,1,1);
              UPDATE jobs SET issue_id='i',execution_id='ex',status='running',current_turn_id='t' WHERE id='j';",
@@ -8896,6 +8916,317 @@ mod tests {
             orch.process_state.get_occupancy("r1"),
             Some(RunOccupancy::ServingTurn(successor))
         );
+    }
+
+    /// Two seats. The warm standing node `j` (execution `ex`, ranked first)
+    /// finished its turn and waits on review of its open pull request; `busy`
+    /// runs a turn; `moved` has a launch in flight and no seat yet.
+    async fn mixed_line(name: &str) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
+        let (orch, db) = standing_node(name).await;
+        orch.update_settings(crate::models::UpdateSettings {
+            max_concurrent_executions: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+        db.execute_script(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('i','p',1,'Waiter','active',1,1), ('i-busy','p',2,'Busy','active',1,1),
+                     ('i2','p',3,'Moved','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('ex','recipe-default','i','p','running',1,1),
+                     ('busy','recipe-default','i-busy','p','running',2,1),
+                     ('moved','recipe-default','i2','p','running',3,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,ended_at,updated_at)
+               VALUES('t0','s1','r1','j',1,'complete','initial',1,2,2);
+             UPDATE jobs SET issue_id='i',execution_id='ex',current_turn_id='t0' WHERE id='j';
+             INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,source_branch,target_branch,status,opened_at,updated_at)
+               VALUES('mr','j','p','i','Waiter','agent/waiter','main','open',2,2);
+             INSERT INTO jobs(id,execution_id,issue_id,project_id,status,created_at,updated_at)
+               VALUES('j-busy','busy','i-busy','p','running',1,1),
+                     ('j-moved','moved','i2','p','running',1,1);
+             INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
+               VALUES('s-busy','j-busy','claude','native-busy','open',1,1,1);
+             INSERT INTO runs(id,job_id,session_id,status,created_at,updated_at)
+               VALUES('r-busy','j-busy','s-busy','live',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+               VALUES('t-busy','s-busy','r-busy','j-busy',1,'running','initial',1,1);
+             UPDATE jobs SET current_turn_id='t-busy' WHERE id='j-busy';",
+        )
+        .await
+        .unwrap();
+        crate::execution::queue::tests::seed_stored_status(&db).await;
+        let line = crate::execution::queue::settle(&orch).await.unwrap();
+        assert!(line.runs("ex") && line.runs("busy") && !line.runs("moved"));
+        assert_eq!(line.item("ex").unwrap().external_wait, Some("review"));
+        (orch, db)
+    }
+
+    async fn count(db: &crate::storage::LocalDb, sql: &str) -> i64 {
+        db.query_opt_i64(sql, ()).await.unwrap().unwrap_or(0)
+    }
+
+    /// What unseating `j` must leave alone: no hold of any kind, no stop
+    /// evidence, its session open and current, its warm process as it was.
+    async fn assert_untouched(
+        orch: &Orchestrator,
+        db: &crate::storage::LocalDb,
+        warm: Option<RunOccupancy>,
+        step: &str,
+    ) {
+        assert_eq!(
+            count(
+                db,
+                "SELECT COUNT(*) FROM provider_limit_holds WHERE job_id='j'"
+            )
+            .await,
+            0,
+            "no hold on the waiter {step}"
+        );
+        assert_eq!(
+            count(db, "SELECT COUNT(*) FROM queue_turn_stops").await,
+            0,
+            "no stop {step}"
+        );
+        assert_eq!(
+            db.query_opt_text("SELECT status FROM sessions WHERE id='s1'", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("open"),
+            "session open {step}"
+        );
+        assert_eq!(session_state(db).await.1.as_deref(), Some("s1"), "{step}");
+        assert_eq!(orch.process_state.get_occupancy("r1"), warm, "{step}");
+    }
+
+    /// The mixed counterpart of the move above: on a full line holding a
+    /// waiter, the move takes the waiter's seat and stops nothing (no yield
+    /// hold, no stop, no session closure). When the reviewer's reply wakes
+    /// it, the queue refuses the wake into the backlog without undoing the
+    /// move; at the next vacancy it resumes on its warm session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_into_a_mixed_line_unseats_the_waiter_unstopped_and_it_resumes_warm_once_woken()
+    {
+        let (orch, db) = mixed_line("queue-mixed-move").await;
+        let warm = orch.process_state.get_occupancy("r1");
+        assert!(
+            !matches!(warm, Some(RunOccupancy::ServingTurn(_)) | None),
+            "{warm:?}"
+        );
+
+        let after = crate::execution::queue::move_to(&orch, "moved", 1)
+            .await
+            .unwrap();
+        assert!(after.runs("moved"), "the moved entry takes a seat");
+        assert!(after.runs("busy"), "running work keeps its seat");
+        assert!(!after.runs("ex"), "the waiter gives up its seat");
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM queue_seat_losses WHERE execution_id='ex'"
+            )
+            .await,
+            1
+        );
+        assert_untouched(&orch, &db, warm.clone(), "after the move").await;
+        crate::execution::queue::settle(&orch).await.unwrap();
+        assert_untouched(&orch, &db, warm.clone(), "after a repeated settle").await;
+
+        // The reviewer replies: the wake asks the queue and is held.
+        let woken = tokio::task::spawn_blocking({
+            let orch = orch.clone();
+            move || {
+                super::continue_job_impl(
+                    crate::execution::jobs::WakeCause::System,
+                    &orch,
+                    "j",
+                    Some("Review: one change requested."),
+                    None,
+                    None,
+                )
+            }
+        })
+        .await
+        .unwrap();
+        let refusal = woken.expect_err("an unseated waiter's wake is refused by the queue");
+        assert!(refusal.starts_with("Queued"), "{refusal}");
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT kind FROM provider_limit_holds
+                  WHERE job_id='j' AND state='active' AND boundary_source='queue'",
+                ()
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("resume")
+        );
+        let backlog = crate::execution::queue::settle(&orch).await.unwrap();
+        assert!(
+            backlog.runs("moved") && backlog.runs("busy") && !backlog.runs("ex"),
+            "the wake cannot undo the move"
+        );
+        assert_eq!(backlog.item("ex").unwrap().in_line(), Some(1));
+        assert_eq!(orch.process_state.get_occupancy("r1"), warm);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM queue_turn_stops").await, 0);
+
+        // A seat frees: the held wake resumes on the warm session.
+        db.execute_script("UPDATE issues SET merged_at=3 WHERE id='i2';")
+            .await
+            .unwrap();
+        let freed = crate::execution::queue::settle(&orch).await.unwrap();
+        assert!(freed.runs("ex"));
+        let successor = orch
+            .process_state
+            .get_current_turn_id("r1")
+            .expect("the queue resumed the warm run");
+        assert_ne!(successor, "t0");
+        assert_eq!(
+            orch.process_state.get_occupancy("r1"),
+            Some(RunOccupancy::ServingTurn(successor))
+        );
+        assert_eq!(session_state(&db).await.1.as_deref(), Some("s1"));
+    }
+
+    /// A lowered cap cuts the waiter before running work, though the waiter
+    /// ranks above it, and unseating the waiter stops nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cap_cut_unseats_the_waiter_before_running_work() {
+        let (orch, db) = mixed_line("queue-mixed-cap-cut").await;
+        let warm = orch.process_state.get_occupancy("r1");
+        orch.update_settings(crate::models::UpdateSettings {
+            max_concurrent_executions: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+        let narrow = crate::execution::queue::settle(&orch).await.unwrap();
+        assert!(narrow.runs("busy"), "running work keeps the one seat");
+        assert!(!narrow.runs("ex"), "the waiter is cut first");
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM provider_limit_holds WHERE kind='yield'"
+            )
+            .await,
+            0,
+            "nothing is displaced"
+        );
+        assert_untouched(&orch, &db, warm, "after the cap cut").await;
+    }
+
+    /// The operator-turn race: the queue arms a displacement on a running turn,
+    /// then the operator's message reaches it before its tool boundary. The
+    /// boundary must not stop a turn the operator is now addressing, whether
+    /// the message is still pending or already delivered into the turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_operator_message_after_the_displacement_is_armed_spares_the_turn() {
+        use crate::orchestrator::lifecycle::park_queue_boundary;
+        let (orch, db) = standing_node("queue-operator-race").await;
+        orch.update_settings(crate::models::UpdateSettings {
+            max_concurrent_executions: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+        db.execute_script(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('i','p',1,'I','active',1,1), ('i2','p',2,'Moved','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('ex','recipe-default','i','p','running',1,1),
+                     ('moved','recipe-default','i2','p','running',2,1);
+             INSERT INTO jobs(id,execution_id,issue_id,project_id,status,created_at,updated_at)
+               VALUES('j-moved','moved','i2','p','running',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
+               VALUES('t','s1','r1','j',1,'running','initial',1,1,1);
+             UPDATE jobs SET issue_id='i',execution_id='ex',status='running',current_turn_id='t' WHERE id='j';",
+        )
+        .await
+        .unwrap();
+        crate::execution::queue::tests::seed_stored_status(&db).await;
+        assert!(orch.process_state.begin_turn("r1", "t"));
+        let call = serde_json::json!({
+            "eventType": "assistant", "isError": false,
+            "toolUses": [{"id":"call","name":"mcp__cairn__run","input":{"commands":[{"command":"build"}]}}]
+        });
+        db.execute(
+            "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+             VALUES('call-event','r1','s1','t',1,1,'assistant',?1,1)", (call.to_string(),),
+        ).await.unwrap();
+        assert!(crate::execution::queue::settle(&orch)
+            .await
+            .unwrap()
+            .runs("ex"));
+        let after = crate::execution::queue::move_to(&orch, "moved", 1)
+            .await
+            .unwrap();
+        assert!(after.runs("moved") && !after.runs("ex"));
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM provider_limit_holds
+                  WHERE job_id='j' AND state='active' AND kind='yield' AND boundary_source='queue'"
+            )
+            .await,
+            1,
+            "the displacement is armed"
+        );
+
+        // The operator writes to the agent while its batch is still running.
+        db.execute_script(
+            "INSERT INTO queued_messages(id,job_id,content,delivery,created_at,kind)
+               VALUES('m','j','keep going','queue',2,'operator');",
+        )
+        .await
+        .unwrap();
+        let result = serde_json::json!({
+            "eventType":"tool_result", "isError":false, "toolUseId":"call", "toolResult":"build succeeded"
+        });
+        db.execute(
+            "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+             VALUES('result-event','r1','s1','t',2,2,'tool_result',?1,2)", (result.to_string(),),
+        ).await.unwrap();
+        let spared = |step: &'static str| {
+            let (orch, db) = (orch.clone(), db.clone());
+            async move {
+                assert_eq!(
+                    park_queue_boundary(&orch, "r1", "j").unwrap(),
+                    None,
+                    "the boundary does not stop the operator's turn {step}"
+                );
+                assert_eq!(
+                    db.query_opt_text("SELECT state FROM turns WHERE id='t'", ())
+                        .await
+                        .unwrap()
+                        .as_deref(),
+                    Some("running"),
+                    "{step}"
+                );
+                assert_eq!(
+                    orch.process_state.get_occupancy("r1"),
+                    Some(RunOccupancy::ServingTurn("t".into())),
+                    "{step}"
+                );
+                assert_eq!(
+                    count(&db, "SELECT COUNT(*) FROM queue_turn_stops").await,
+                    0,
+                    "{step}"
+                );
+                assert_eq!(
+                    count(
+                        &db,
+                        "SELECT COUNT(*) FROM events WHERE event_type='system' AND turn_id='t'"
+                    )
+                    .await,
+                    0,
+                    "no queue notice {step}"
+                );
+            }
+        };
+        spared("while the message is pending").await;
+        // Delivered into the running turn (a steer), it still addresses it.
+        db.execute_script("UPDATE queued_messages SET delivered_at=3 WHERE id='m';")
+            .await
+            .unwrap();
+        spared("once the message is delivered into the turn").await;
     }
     /// Acceptance 3. A busy node is not a node talking to its provider. None of
     /// this reached the API, so none of it may extend the horizon.

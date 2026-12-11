@@ -7,33 +7,22 @@
 //! superseded, withdrawn, or its issue merged or closed. Starting to run, and
 //! finishing its recipe, do not remove it.
 //!
-//! Seats go by position alone ([`cairn_workflow::queue::selection`]): the
-//! first entries of the list, as many as the fleet cap
-//! (`maxConcurrentExecutions`) allows, hold the seats, and that is the running
-//! line. A thread has no cap of its own: it orders its children with `after:`
-//! gates, which keep an execution out of the list until they release. Whatever an entry above
-//! the line is doing, it keeps its seat: a turn in flight, its checks, a batch,
-//! a timer, a provider limit, a question, a plan awaiting confirmation, an open
-//! pull request. A seat frees only when an entry leaves the list (its issue
-//! resolved) or is parked, or the cap rises. No timer and no age enter it.
+//! Stored rank is durable priority, not seat order. The pure workflow decision
+//! orders eligible rows in stable bands: incumbents with machine work and
+//! authorized ready move claims, other incumbents, then the ordinary backlog.
+//! The first entries, up to the fleet cap, hold the seats. Threads use
+//! `after:` gates, not their own seat limit.
 //!
-//! What an entry is doing (its [`Activity`], the greatest among its jobs, a
-//! fixed `CASE` over facts each job row stores:
-//! [`cairn_db::stored_status::jobs::QUEUE_ACTIVITY_SQL`]) decides only what
-//! the queue does about a seat, never who has one. Above the line, the held
-//! work of a seated entry is resumed. Below it (or parked), an entry whose work
-//! is active is displaced: every running job of the execution, its sub-agent
-//! tasks included, stops at its next tool boundary, resumably, through
-//! [`crate::orchestrator::lifecycle::displace_execution`]. A batch it already
-//! started runs to completion and keeps its result. A displaced entry keeps
-//! its place and resumes by itself once the line reaches it again. A wanting
-//! entry below the line reads as queued.
+//! Waking changes what an execution is doing, not whether it can claim an
+//! occupied seat. A seated waiter keeps its seat; an unseated waiter waits
+//! for a vacancy by durable rank. An explicit ready move inside the line
+//! can take the lowest waiting incumbent's seat, or the lowest working
+//! incumbent's if no waiter is seated. A cap reduction uses the same order.
 //!
-//! So anything that changes the order or the cap can displace: a move, a
-//! higher entry that wants its seat, a lowered cap. A new filing joins at the
-//! end and so displaces no one. A launch asks [`read`], the same decision, so
-//! no turn starts that its next boundary would cut. The operator's own message
-//! runs the addressed agent wherever it is, and that turn is not displaced.
+//! An unseated waiter has no machine work to stop. Displaced running work
+//! yields at a safe tool boundary and keeps its session warm; a batch
+//! already started runs to completion and keeps its result. An operator's
+//! addressed turn runs wherever it is and is not displaced.
 //!
 //! What a reader sees is never the stored rank: a seated entry shows its seat
 //! against the fleet cap, whatever it waits on (`running 4/25`,
@@ -47,7 +36,7 @@
 //!
 //! Every change to the list ends in [`settle`], which reads the list, decides,
 //! and acts. The same pass runs at startup and on the gate sweep's cadence, so
-//! a restart reproduces the seats from the stored list alone.
+//! a restart reproduces seats from committed membership, priority, and activity.
 //!
 //! A settle pass also derives demand and exact endorsement support ([`demand`]).
 //! Each entry records both facts, and movable waiting entries go by descending
@@ -89,6 +78,12 @@ pub struct StoredRow {
     pub issue_id: String,
     pub rank: i64,
     pub parked: bool,
+    /// Last committed seat; -1 marks a row present at the legacy migration.
+    pub seat_place: i64,
+    pub move_intent: bool,
+    pub admitted_at: Option<i64>,
+    pub external_wait: Option<String>,
+    pub observed_group: Option<String>,
     /// Distinct other threads whose held work waits on this entry's issue, as
     /// the last settle derived it: its fact tier.
     pub demand: u32,
@@ -107,6 +102,7 @@ pub struct ExecutionFact {
     /// When it became runnable, which orders a batch of joiners.
     pub since: i64,
     pub activity: Activity,
+    pub external_wait: Option<&'static str>,
 }
 
 /// Where an entry is, and whether it runs.
@@ -123,6 +119,7 @@ pub struct QueueItem {
     pub runs: bool,
     pub parked: bool,
     pub activity: Activity,
+    pub external_wait: Option<&'static str>,
     /// Its seat against the fleet cap, or its place in line below the line; `None` when parked, or below the line with no work due.
     pub place: Option<QueuePlace>,
 }
@@ -175,8 +172,11 @@ impl QueueItem {
         match (self.parked, self.runs, self.activity, waiting) {
             (true, ..) => "parked".into(),
             (false, true, _, Some(waiting)) => format!("waiting on {waiting}{seat}"),
-            (false, true, _, _) => format!("running{seat}"),
-            (false, false, Activity::Wanting, _) => self.queued_label().to_lowercase(),
+            (false, true, Activity::Dormant, None) => format!("idle{seat}"),
+            (false, true, _, None) => format!("running{seat}"),
+            (false, false, Activity::Wanting | Activity::Active, _) if self.in_line().is_some() => {
+                self.queued_label().to_lowercase()
+            }
             (false, false, _, Some(waiting)) => format!("waiting on {waiting}"),
             (false, false, _, None) => "idle".into(),
         }
@@ -275,6 +275,11 @@ pub fn plan_membership(
             issue_id: fact.issue_id.clone(),
             rank: 0,
             parked: false,
+            seat_place: 0,
+            move_intent: false,
+            admitted_at: None,
+            external_wait: None,
+            observed_group: None,
             demand: 0,
             support: Default::default(),
             endorsed_by: Vec::new(),
@@ -325,18 +330,22 @@ pub fn decide(
         .map(|row| QueueEntry {
             execution_id: row.execution_id.clone(),
             activity: activity(&row.execution_id),
+            incumbent: row.seat_place > 0,
+            move_intent: row.move_intent,
         })
         .collect();
-    let decisions: HashMap<&str, cairn_workflow::queue::QueueDecision> = entries
-        .iter()
-        .zip(selection(&entries, cap))
-        .map(|(entry, decision)| (entry.execution_id.as_str(), decision))
+    let decisions: HashMap<_, _> = selection(&entries, cap)
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, decision))| (id, (index, decision)))
         .collect();
     let mut items: Vec<QueueItem> = listed
         .iter()
         .enumerate()
         .map(|(index, row)| {
-            let decision = decisions.get(row.execution_id.as_str());
+            let decision = decisions
+                .get(row.execution_id.as_str())
+                .map(|(_, decision)| decision);
             QueueItem {
                 execution_id: row.execution_id.clone(),
                 issue_id: row.issue_id.clone(),
@@ -347,12 +356,20 @@ pub fn decide(
                 runs: decision.is_some_and(|decision| decision.admitted),
                 parked: false,
                 activity: activity(&row.execution_id),
+                external_wait: facts
+                    .get(&row.execution_id)
+                    .and_then(|fact| fact.external_wait),
                 place: decision
                     .and_then(|decision| decision.place)
                     .map(QueuePlace::from),
             }
         })
         .collect();
+    items.sort_by_key(|item| {
+        decisions
+            .get(item.execution_id.as_str())
+            .map_or(usize::MAX, |(index, _)| *index)
+    });
     items.extend(rows.iter().filter(|row| row.parked).map(|row| {
         QueueItem {
             execution_id: row.execution_id.clone(),
@@ -364,6 +381,9 @@ pub fn decide(
             runs: false,
             parked: true,
             activity: activity(&row.execution_id),
+            external_wait: facts
+                .get(&row.execution_id)
+                .and_then(|fact| fact.external_wait),
             place: None,
         }
     }));
@@ -373,59 +393,322 @@ pub fn decide(
     }
 }
 
-/// Move one unparked row to one-based `position` (clamped to the list).
-pub fn plan_move(rows: &mut Vec<StoredRow>, execution_id: &str, position: usize) -> bool {
-    let Some(from) = rows
-        .iter()
-        .position(|row| row.execution_id == execution_id && !row.parked)
-    else {
-        return false;
-    };
-    let row = rows.remove(from);
-    let listed = rows.iter().filter(|row| !row.parked).count();
-    let to = position.saturating_sub(1).min(listed);
-    rows.insert(to, row);
-    renumber(rows);
-    true
+/// Mark only the legacy rows from which the positional policy would have
+/// selected incumbents. The first queue mutation persists this alongside its
+/// decision, so an interrupted bootstrap either commits all rows or none.
+fn bootstrap(rows: &mut [StoredRow], facts: &HashMap<String, ExecutionFact>, cap: usize) {
+    let mut place = 0;
+    for row in rows.iter_mut().filter(|row| row.seat_place < 0) {
+        row.seat_place = if !row.parked && place < cap && facts.contains_key(&row.execution_id) {
+            place += 1;
+            place as i64
+        } else {
+            0
+        };
+    }
 }
 
-/// Permute owned slots without displacing another owner's entry. A position
-/// outside those slots takes the earliest owned slot while approval is pending.
-fn plan_slice_move(
+/// The list in the order every surface shows it: the seated entries, working
+/// ones first and each group in rank order, then everyone else in admission
+/// order. An operator's move is judged in this order, never in stored rank.
+fn shown(rows: &[StoredRow], facts: &HashMap<String, ExecutionFact>, cap: usize) -> QueueState {
+    let mut state = decide(rows, facts, cap);
+    let seat_count = state.items.iter().take_while(|item| item.runs).count();
+    // Reproject only the funded prefix, without running another admission
+    // decision.
+    state.items[..seat_count].sort_by_key(|item| (item.activity == Activity::Dormant, item.rank));
+    for (index, item) in state.items[..seat_count].iter_mut().enumerate() {
+        item.place = Some(QueuePlace::Seat {
+            place: index + 1,
+            of: cap,
+        });
+    }
+    state
+}
+
+fn update_seats(
     rows: &mut [StoredRow],
     facts: &HashMap<String, ExecutionFact>,
+    cap: usize,
+) -> QueueState {
+    // Filling a vacancy promotes the selected entry to incumbency.
+    let state = shown(rows, facts, cap);
+    let seat_count = state.items.iter().take_while(|item| item.runs).count();
+    let places: HashMap<_, _> = state.items[..seat_count]
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.execution_id.as_str(), index + 1))
+        .collect();
+    let mut eligible = 0;
+    for row in rows {
+        let fact = facts.get(&row.execution_id);
+        if let Some(fact) = fact {
+            row.external_wait = fact.external_wait.map(str::to_owned);
+            row.observed_group = Some(
+                match (fact.activity, fact.external_wait) {
+                    (Activity::Dormant, Some(_)) => "external",
+                    (Activity::Dormant, None) => "idle",
+                    _ => "machine",
+                }
+                .into(),
+            );
+            if !row.parked {
+                eligible += 1;
+            }
+        }
+        row.seat_place = places.get(row.execution_id.as_str()).copied().unwrap_or(0) as i64;
+        if row.parked || fact.is_none() || eligible > cap || row.seat_place == 0 {
+            row.move_intent = false;
+        }
+    }
+    state
+}
+
+/// Where an explicit move drops an entry, in the shown list.
+#[derive(Debug, Clone, Copy)]
+pub enum ShownTarget<'a> {
+    /// One-based place among the unparked entries as the list shows them.
+    Position(usize),
+    /// Directly before or after another unparked entry.
+    Beside { execution_id: &'a str, after: bool },
+}
+
+/// Plan an explicit, non-slice move as the list shows it. A drop among the
+/// shown seats is an in-line move: an unseated entry that is due claims a
+/// seat when `claim` allows, and a seated entry keeps its own. A drop in the
+/// shown backlog only reorders, and a seated entry dropped there gives up its
+/// seat. The entry then takes the stored rank that shows it where it was
+/// dropped, as near as the shown order allows. A waiting entry never shows
+/// above working seats, so a seated waiter dropped among them takes the rank
+/// that shows it at the drop once it works again, and shows among the
+/// waiting seats until then. Returns the shown one-based place it takes now.
+pub fn plan_shown_move(
+    rows: &mut Vec<StoredRow>,
+    facts: &HashMap<String, ExecutionFact>,
+    cap: usize,
+    execution_id: &str,
+    target: ShownTarget<'_>,
+    claim: bool,
+) -> Result<usize, String> {
+    const ABSENT: &str = "Execution is absent or parked; unpark it before moving it.";
+    let listed = |rows: &[StoredRow], facts: &HashMap<String, ExecutionFact>| -> Vec<QueueItem> {
+        shown(rows, facts, cap)
+            .items
+            .into_iter()
+            .filter(|item| !item.parked)
+            .collect()
+    };
+    let before = listed(rows, facts);
+    let seats = before.iter().filter(|item| item.runs).count();
+    let working = before
+        .iter()
+        .take_while(|item| item.runs && item.activity != Activity::Dormant)
+        .count();
+    let moved = before
+        .iter()
+        .find(|item| item.execution_id == execution_id)
+        .ok_or(ABSENT)?;
+    let held = moved.runs;
+    let waiting = moved.activity == Activity::Dormant;
+    let others: Vec<&str> = before
+        .iter()
+        .map(|item| item.execution_id.as_str())
+        .filter(|id| *id != execution_id)
+        .collect();
+    let to = match target {
+        ShownTarget::Position(0) => return Err("Position must be positive.".into()),
+        ShownTarget::Position(position) => (position - 1).min(others.len()),
+        ShownTarget::Beside {
+            execution_id: beside,
+            ..
+        } if beside == execution_id => {
+            return Err("An execution cannot move relative to itself.".into())
+        }
+        ShownTarget::Beside {
+            execution_id: beside,
+            after,
+        } => {
+            others
+                .iter()
+                .position(|id| *id == beside)
+                .ok_or("The execution is no longer in the queue.")?
+                + usize::from(after)
+        }
+    };
+    let from = rows
+        .iter()
+        .position(|row| row.execution_id == execution_id && !row.parked)
+        .ok_or(ABSENT)?;
+    let mut row = rows.remove(from);
+    if to < seats {
+        if !held && claim {
+            row.move_intent = facts
+                .get(execution_id)
+                .is_some_and(|fact| fact.activity != Activity::Dormant);
+        }
+    } else {
+        row.seat_place = 0;
+        row.move_intent = false;
+    }
+    // A seated waiter cannot show among the working seats. Judge its slot as
+    // if it worked, so it shows at the drop when it wakes rather than taking
+    // the first stored rank merely to head the waiting seats now.
+    let woken;
+    let judged = if held && waiting && to < working {
+        let mut awake = facts.clone();
+        if let Some(fact) = awake.get_mut(execution_id) {
+            fact.activity = Activity::Active;
+        }
+        woken = awake;
+        &woken
+    } else {
+        facts
+    };
+    // Try every stored slot and keep the one that shows the entry closest to
+    // its drop, preferring the slot next to the entry it was dropped before.
+    let unparked = rows.iter().filter(|row| !row.parked).count();
+    let anchor = others
+        .get(to)
+        .and_then(|next| rows.iter().position(|row| row.execution_id == *next))
+        .unwrap_or(unparked);
+    let place_of = |rows: &[StoredRow], facts| {
+        listed(rows, facts)
+            .iter()
+            .position(|item| item.execution_id == execution_id)
+            .expect("the moved entry stays listed")
+    };
+    let mut best: Option<((usize, usize), usize)> = None;
+    for at in 0..=unparked {
+        let mut trial = rows.clone();
+        trial.insert(at, row.clone());
+        renumber(&mut trial);
+        let score = (place_of(&trial, judged).abs_diff(to), at.abs_diff(anchor));
+        if best.is_none_or(|(best, _)| score < best) {
+            best = Some((score, at));
+        }
+    }
+    let (_, at) = best.expect("an unparked list has a slot");
+    rows.insert(at, row);
+    renumber(rows);
+    Ok(place_of(rows, facts) + 1)
+}
+
+/// Permute the actor's own unparked slots without displacing another owner's
+/// entry, trading only the seats the permutation releases. `position` is a
+/// one-based place in the shown list, as for every move: it is an own-slice
+/// move when the entry shown there is the actor's own, and the entry takes
+/// whichever own slot shows it nearest that place. Any other place returns
+/// `None` unchanged, or with `allow_fallback` takes the earliest own slot
+/// while approval is pending. Returns the shown one-based place it takes.
+fn plan_slice_move(
+    rows: &mut Vec<StoredRow>,
+    facts: &HashMap<String, ExecutionFact>,
+    cap: usize,
     actor: &super::placement::protection::Actor,
     execution_id: &str,
     position: usize,
-) -> Result<usize, String> {
+    allow_fallback: bool,
+) -> Result<Option<usize>, String> {
+    if position == 0 {
+        return Err("Position must be positive.".into());
+    }
+    let owns = |id: &str| {
+        facts.get(id).is_some_and(|fact| {
+            actor.project_id.as_ref() == Some(&fact.project_id) && actor.thread_id == fact.thread_id
+        })
+    };
     let slots: Vec<usize> = rows
         .iter()
         .enumerate()
-        .filter_map(|(index, row)| {
-            (!row.parked
-                && facts.get(&row.execution_id).is_some_and(|fact| {
-                    actor.project_id.as_ref() == Some(&fact.project_id)
-                        && actor.thread_id == fact.thread_id
-                }))
-            .then_some(index)
-        })
+        .filter_map(|(index, row)| (!row.parked && owns(&row.execution_id)).then_some(index))
         .collect();
     let from = slots
         .iter()
         .position(|index| rows[*index].execution_id == execution_id)
         .ok_or("Execution is absent or parked; unpark it before moving it.")?;
-    let to = slots
-        .iter()
-        .position(|index| *index + 1 == position)
-        .unwrap_or(0);
-    let mut owned: Vec<StoredRow> = slots.iter().map(|index| rows[*index].clone()).collect();
-    let moved = owned.remove(from);
-    owned.insert(to, moved);
-    for (index, row) in slots.iter().zip(owned) {
-        rows[*index] = row;
+    let listed = |rows: &[StoredRow]| -> Vec<String> {
+        shown(rows, facts, cap)
+            .items
+            .into_iter()
+            .filter(|item| !item.parked)
+            .map(|item| item.execution_id)
+            .collect()
+    };
+    let own_place = listed(rows).get(position - 1).is_some_and(|id| owns(id));
+    if !own_place && !allow_fallback {
+        return Ok(None);
     }
-    renumber(rows);
-    Ok(slots[to] + 1)
+    let before = decide(rows, facts, cap);
+    let permuted = |to: usize| {
+        let mut trial = rows.clone();
+        let mut owned: Vec<StoredRow> = slots.iter().map(|index| rows[*index].clone()).collect();
+        let moved = owned.remove(from);
+        owned.insert(to, moved);
+        for (index, row) in slots.iter().zip(owned) {
+            trial[*index] = row;
+        }
+        renumber(&mut trial);
+        trade_slice_seats(&mut trial, facts, &before, cap);
+        trial
+    };
+    let place_of = |rows: &[StoredRow]| {
+        listed(rows)
+            .iter()
+            .position(|id| id == execution_id)
+            .expect("the moved entry stays listed")
+    };
+    // Among slots that show it equally near, take the stored slot nearest the
+    // number: a waiter that cannot show above working seats then shows at the
+    // place once it works again.
+    let to = if own_place {
+        (0..slots.len())
+            .min_by_key(|to| {
+                (
+                    place_of(&permuted(*to)).abs_diff(position - 1),
+                    slots[*to].abs_diff(position - 1),
+                )
+            })
+            .expect("the moved entry owns a slot")
+    } else {
+        0
+    };
+    *rows = permuted(to);
+    Ok(Some(place_of(rows) + 1))
+}
+
+/// An owner can trade the seats its permutation released, not claim a
+/// foreign seat. Newly funded entries enter the same selection as incumbents.
+fn trade_slice_seats(
+    rows: &mut [StoredRow],
+    facts: &HashMap<String, ExecutionFact>,
+    before: &QueueState,
+    cap: usize,
+) {
+    let mut freed = 0;
+    let mut entrants = Vec::new();
+    for (index, row) in rows
+        .iter_mut()
+        .filter(|row| !row.parked && facts.contains_key(&row.execution_id))
+        .enumerate()
+    {
+        let Some(prior) = before.item(&row.execution_id).and_then(|item| item.rank) else {
+            continue;
+        };
+        if row.rank as usize == prior {
+            continue;
+        }
+        row.move_intent = false;
+        if index >= cap && row.rank as usize > prior && row.seat_place > 0 {
+            row.seat_place = 0;
+            freed += 1;
+        } else if index < cap && (row.rank as usize) < prior && row.seat_place == 0 {
+            entrants.push(row);
+        }
+    }
+    for row in entrants.into_iter().take(freed) {
+        // The following decision assigns its actual display place.
+        row.seat_place = 1;
+    }
 }
 
 /// Park or unpark one row. Unparking returns it to the end of the list.
@@ -460,7 +743,7 @@ pub fn cap(orch: &Orchestrator) -> usize {
 // ---------------------------------------------------------------------------
 
 const STORED_ROWS_SQL: &str =
-    "SELECT execution_id, issue_id, rank, parked_at IS NOT NULL, project_id, owner_key, membership_id, demand, support, endorsed_by FROM run_queue ORDER BY rank, execution_id";
+    "SELECT execution_id, issue_id, rank, parked_at IS NOT NULL, project_id, owner_key, membership_id, demand, support, endorsed_by, seat_place, move_intent, admitted_at, external_wait, observed_group FROM run_queue ORDER BY rank, execution_id";
 
 /// The live executions on this runner (`?1`) in one database that `$source`
 /// names: each one's issue, its thread, and whether it is runnable now. A held
@@ -566,6 +849,11 @@ async fn stored_state_conn(
             issue_id: row.text(1)?,
             rank: row.i64(2)?,
             parked: row.i64(3)? != 0,
+            seat_place: row.i64(10)?,
+            move_intent: row.i64(11)? != 0,
+            admitted_at: row.opt_i64(12)?,
+            external_wait: row.opt_text(13)?,
+            observed_group: row.opt_text(14)?,
             demand: u32::try_from(row.i64(7)?).unwrap_or(0),
             support: row.text(8)?.parse().unwrap_or_default(),
             endorsed_by: serde_json::from_str(&row.text(9)?).unwrap_or_default(),
@@ -585,6 +873,225 @@ pub async fn stored_rows(db: &LocalDb) -> DbResult<Vec<StoredRow>> {
     Ok(stored_state(db).await?.0)
 }
 
+#[derive(Clone)]
+struct DecisionStamp {
+    runner_id: String,
+    cause: &'static str,
+    state: QueueState,
+    /// The execution an explicit move named. Its own seat loss is the
+    /// mover's choice, not a displacement by someone else.
+    moved: Option<String>,
+}
+
+impl StoredMembership {
+    fn thread(&self) -> Option<(String, String)> {
+        serde_json::from_str::<super::placement::projection::Owner>(&self.owner_key)
+            .ok()
+            .and_then(|owner| owner.thread_id)
+            .map(|thread| (self.project_id.clone(), thread))
+    }
+}
+
+/// Seated entries waiting on someone, per (project, thread).
+fn seated_waiters_by_thread(
+    rows: &[StoredRow],
+    memberships: &HashMap<String, StoredMembership>,
+) -> HashMap<(String, String), i64> {
+    let mut counts = HashMap::new();
+    for row in rows
+        .iter()
+        .filter(|row| row.seat_place > 0 && row.external_wait.is_some())
+    {
+        if let Some(key) = memberships
+            .get(&row.execution_id)
+            .and_then(StoredMembership::thread)
+        {
+            *counts.entry(key).or_default() += 1;
+        }
+    }
+    counts
+}
+
+async fn record_queue_decision_conn(
+    conn: &TrackedConnection,
+    previous: (Vec<StoredRow>, HashMap<String, StoredMembership>),
+    stamp: &DecisionStamp,
+    facts: &HashMap<String, ExecutionFact>,
+    now: i64,
+) -> DbResult<()> {
+    let (mut before, old_memberships) = previous;
+    for row in before.iter_mut().filter(|row| row.seat_place < 0) {
+        if let Some(fact) = facts.get(&row.execution_id) {
+            row.external_wait = fact.external_wait.map(str::to_owned);
+            row.observed_group = Some(
+                match (fact.activity, fact.external_wait) {
+                    (Activity::Dormant, Some(_)) => "external",
+                    (Activity::Dormant, None) => "idle",
+                    _ => "machine",
+                }
+                .into(),
+            );
+        }
+    }
+    bootstrap(&mut before, facts, stamp.state.global_cap);
+    let (after, memberships) = stored_state_conn(conn).await?;
+    let old: HashMap<_, _> = before
+        .iter()
+        .map(|row| (row.execution_id.as_str(), row))
+        .collect();
+    let new: HashMap<_, _> = after
+        .iter()
+        .map(|row| (row.execution_id.as_str(), row))
+        .collect();
+    let external_total = |rows: &[StoredRow]| {
+        rows.iter()
+            .filter(|row| row.seat_place > 0 && row.external_wait.is_some())
+            .count() as i64
+    };
+    let old_count = external_total(&before);
+    let new_count = external_total(&after);
+    let mut wakes = Vec::new();
+    for row in &after {
+        if let Some(prior) = old.get(row.execution_id.as_str()) {
+            if prior.seat_place == 0
+                && prior.external_wait.is_some()
+                && row.observed_group.as_deref() == Some("machine")
+                && row.external_wait.is_none()
+                && !row.parked
+            {
+                wakes.push(row);
+            }
+        }
+    }
+    // `update_seats` renumbers seats by activity on every pass, so a seat
+    // number moving is no decision. Only who holds a seat, how many seated
+    // waiters each thread has, a wake, or the cap is journaled.
+    let seated = |rows: &[StoredRow]| -> HashSet<String> {
+        rows.iter()
+            .filter(|row| row.seat_place > 0)
+            .map(|row| row.execution_id.clone())
+            .collect()
+    };
+    let seating_changed = seated(&before) != seated(&after);
+    let old_pressure = seated_waiters_by_thread(&before, &old_memberships);
+    let new_pressure = seated_waiters_by_thread(&after, &memberships);
+    let mut last = conn
+        .query(
+            "SELECT cap FROM queue_decisions ORDER BY seq DESC LIMIT 1",
+            (),
+        )
+        .await?;
+    let last_cap = last.next().await?.map(|row| row.i64(0)).transpose()?;
+    drop(last);
+    let cap = stamp.state.global_cap as i64;
+    if seating_changed || old_pressure != new_pressure || !wakes.is_empty() || last_cap != Some(cap)
+    {
+        let cause = match last_cap {
+            Some(previous) if stamp.cause == "settle" && previous > cap => "cap_cut",
+            Some(previous) if stamp.cause == "settle" && previous < cap => "cap_raise",
+            _ => stamp.cause,
+        };
+        let mut inserted = conn.query(
+            "INSERT INTO queue_decisions(runner_id,observed_at,cause,cap,prior_seated_external,seated_external)
+             VALUES(?1,?2,?3,?4,?5,?6) RETURNING seq",
+            params![stamp.runner_id.as_str(), now, cause, cap, old_count, new_count],
+        ).await?;
+        let seq = inserted
+            .next()
+            .await?
+            .ok_or_else(|| {
+                crate::storage::DbError::internal("queue decision did not return its sequence")
+            })?
+            .i64(0)?;
+        drop(inserted);
+        // The first decision records every known thread, zeros included;
+        // after it, a thread gets a row only when its count changes, so its
+        // latest row is always its current pressure.
+        let threads: HashSet<(String, String)> = old_memberships
+            .values()
+            .chain(memberships.values())
+            .filter_map(StoredMembership::thread)
+            .chain(old_pressure.keys().cloned())
+            .chain(new_pressure.keys().cloned())
+            .collect();
+        for (project, thread) in threads {
+            let key = (project, thread);
+            let count = new_pressure.get(&key).copied().unwrap_or(0);
+            if last_cap.is_some() && old_pressure.get(&key).copied().unwrap_or(0) == count {
+                continue;
+            }
+            let (project, thread) = key;
+            conn.execute(
+                "INSERT INTO queue_thread_pressure(seq,runner_id,project_id,thread_id,seated_external,observed_at)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![seq, stamp.runner_id.as_str(), project, thread, count, now],
+            ).await?;
+        }
+        for row in before.iter().filter(|row| row.seat_place > 0) {
+            if new
+                .get(row.execution_id.as_str())
+                .is_some_and(|next| next.seat_place > 0)
+            {
+                continue;
+            }
+            let Some(member) = old_memberships.get(&row.execution_id) else {
+                continue;
+            };
+            if member.membership_id.is_empty() {
+                continue;
+            }
+            let next = new.get(row.execution_id.as_str());
+            let place = stamp
+                .state
+                .item(&row.execution_id)
+                .and_then(QueueItem::in_line)
+                .map(|n| n as i64);
+            let loss_cause = if stamp.cause == "slice_move" {
+                "own_slice_trade"
+            } else if stamp.moved.as_deref() == Some(row.execution_id.as_str()) {
+                "self_demotion"
+            } else {
+                "seat_displacement"
+            };
+            conn.execute(
+                "INSERT INTO queue_seat_losses(loss_decision_id,runner_id,project_id,execution_id,
+                    membership_id,seat_epoch,prior_place,effective_place,old_group,new_group,cause)
+                 VALUES(?1,?2,?3,?4,?5,COALESCE((SELECT seat_epoch FROM run_queue WHERE execution_id=?4),0),?6,?7,?8,?9,?10)",
+                params![seq, stamp.runner_id.as_str(), member.project_id.as_str(), row.execution_id.as_str(),
+                    member.membership_id.as_str(), row.seat_place, place,
+                    row.observed_group.as_deref().unwrap_or("unknown"),
+                    next.and_then(|row| row.observed_group.as_deref()), loss_cause],
+            ).await?;
+        }
+        for row in wakes {
+            if let Some(member) = memberships.get(&row.execution_id) {
+                conn.execute(
+                    "INSERT INTO queue_unseated_wakes(runner_id,project_id,membership_id,wait_cycle,ready_at,seated_at)
+                     VALUES(?1,?2,?3,?4,?5,CASE WHEN ?6>0 THEN ?5 END)",
+                    params![stamp.runner_id.as_str(), member.project_id.as_str(), member.membership_id.as_str(),
+                        seq, now, row.seat_place],
+                ).await?;
+            }
+        }
+    }
+    for (id, member) in old_memberships {
+        let next = new.get(id.as_str());
+        let seated = next.is_some_and(|row| row.seat_place > 0);
+        let abandoned = next.is_none_or(|row| row.parked || row.external_wait.is_some());
+        if seated || abandoned {
+            conn.execute(
+                "UPDATE queue_unseated_wakes
+                 SET seated_at=CASE WHEN ?3 THEN ?2 END, closed_at=CASE WHEN NOT ?3 THEN ?2 END
+                 WHERE membership_id=?1 AND seated_at IS NULL AND closed_at IS NULL",
+                params![member.membership_id.as_str(), now, i64::from(seated)],
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn write_rows(
     db: &LocalDb,
     rows: Vec<StoredRow>,
@@ -592,6 +1099,7 @@ async fn write_rows(
     inherited: HashMap<String, String>,
     facts: HashMap<String, ExecutionFact>,
     demand: super::placement::demand::Effects,
+    stamp: Option<DecisionStamp>,
     now: i64,
 ) -> DbResult<()> {
     db.write(move |conn| {
@@ -602,8 +1110,13 @@ async fn write_rows(
             facts.clone(),
             demand.clone(),
         );
+        let stamp = stamp.clone();
         Box::pin(async move {
+            let previous = stored_state_conn(conn).await?;
             write_rows_conn(conn, &rows, &dropped, &inherited, &facts, now).await?;
+            if let Some(stamp) = stamp {
+                record_queue_decision_conn(conn, previous, &stamp, &facts, now).await?;
+            }
             super::placement::demand::record_conn(conn, &demand, now).await?;
             Ok(())
         })
@@ -655,14 +1168,21 @@ pub(super) async fn write_rows_conn(
         // A fact change bumps the version like a move: it changes the
         // entry's tier, so an in-flight placement must retry.
         conn.execute(
-            "INSERT INTO run_queue(execution_id, issue_id, rank, parked_at, added_at, demand, support, endorsed_by)
-                     VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN ?5 END, ?5, ?6, ?7, ?8)
+            "INSERT INTO run_queue(execution_id, issue_id, rank, parked_at, added_at, demand, support, endorsed_by, seat_place, move_intent, external_wait, observed_group)
+                     VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN ?5 END, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                      ON CONFLICT(execution_id) DO UPDATE SET
                        version = run_queue.version + CASE WHEN run_queue.rank<>excluded.rank OR (run_queue.parked_at IS NULL)<> (?4=0) OR run_queue.demand<>excluded.demand OR run_queue.support<>excluded.support OR run_queue.endorsed_by<>excluded.endorsed_by THEN 1 ELSE 0 END,
                        rank = excluded.rank,
                        demand = excluded.demand,
                        support = excluded.support,
                        endorsed_by = excluded.endorsed_by,
+                       seat_epoch = run_queue.seat_epoch + CASE WHEN
+                         (run_queue.seat_place>0)<>(excluded.seat_place>0)
+                         OR (run_queue.parked_at IS NULL)<>(?4=0) THEN 1 ELSE 0 END,
+                       seat_place = excluded.seat_place,
+                       move_intent = excluded.move_intent,
+                       external_wait = excluded.external_wait,
+                       observed_group = excluded.observed_group,
                        parked_at = CASE WHEN ?4 THEN COALESCE(run_queue.parked_at, ?5) END",
             params![
                 row.execution_id.as_str(),
@@ -672,7 +1192,11 @@ pub(super) async fn write_rows_conn(
                 now,
                 i64::from(row.demand),
                 if row.support == Default::default() { String::new() } else { row.support.to_string() },
-                serde_json::to_string(&row.endorsed_by).expect("thread ids serialize")
+                serde_json::to_string(&row.endorsed_by).expect("thread ids serialize"),
+                row.seat_place,
+                i64::from(row.move_intent),
+                row.external_wait.as_deref(),
+                row.observed_group.as_deref(),
             ],
         )
         .await?;
@@ -710,6 +1234,45 @@ type Located = HashMap<String, (Arc<LocalDb>, Option<String>)>;
 /// One live execution's fact and the queue state its row last recorded.
 type LiveRow = (ExecutionFact, Option<String>);
 
+async fn external_wait(
+    conn: &TrackedConnection,
+    id: &str,
+    issue_id: &str,
+) -> DbResult<Option<&'static str>> {
+    let mut rows = conn
+        .query(
+            "SELECT CASE
+               WHEN EXISTS (SELECT 1 FROM jobs j WHERE j.execution_id=?1
+                   AND (j.open_questions>0 OR j.open_permissions>0 OR EXISTS (
+                     SELECT 1 FROM agent_waits w WHERE w.job_id=j.id
+                       AND w.kind='operator_request' AND w.state='pending'))) THEN 'person'
+               WHEN EXISTS (SELECT 1 FROM jobs j JOIN provider_limit_holds h ON h.job_id=j.id
+                   WHERE j.execution_id=?1 AND h.state='active' AND h.resume_gate IS NOT NULL)
+                   THEN 'provider decision'
+               WHEN EXISTS (SELECT 1 FROM merge_requests WHERE issue_id=?2 AND status='open')
+                   THEN 'review'
+             END",
+            params![id, issue_id],
+        )
+        .await?;
+    let reason = rows
+        .next()
+        .await?
+        .map(|row| row.opt_text(0))
+        .transpose()?
+        .flatten();
+    drop(rows);
+    match reason.as_deref() {
+        Some("person") => return Ok(Some("person")),
+        Some("provider decision") => return Ok(Some("provider decision")),
+        Some("review") => return Ok(Some("review")),
+        _ => {}
+    }
+    let scope = super::approvals::ApprovalScope::Issues(vec![issue_id.to_owned()]);
+    let approvals = super::approvals::pending_approvals_conn(conn, &scope).await?;
+    Ok((!approvals.is_empty()).then_some("review"))
+}
+
 /// Read one statement's live executions into `live`. A runnable listed
 /// execution comes back from both halves; it is the same row both times.
 async fn read_live(
@@ -730,6 +1293,7 @@ async fn read_live(
                     joinable: row.i64(3)? != 0,
                     since: row.opt_i64(4)?.unwrap_or(0),
                     activity: Activity::Dormant,
+                    external_wait: None,
                 },
                 row.opt_text(5)?,
             ),
@@ -751,11 +1315,16 @@ pub async fn execution_facts(
     let mut known = HashSet::new();
     let mut located = Located::new();
     let ids: Vec<String> = stored.iter().map(|row| row.execution_id.clone()).collect();
+    let admitted: HashSet<String> = stored
+        .iter()
+        .filter(|row| row.admitted_at.is_some())
+        .map(|row| row.execution_id.clone())
+        .collect();
     for db in orch.db.all_dbs().await {
-        let (device, ids) = (device.clone(), ids.clone());
+        let (device, ids, admitted) = (device.clone(), ids.clone(), admitted.clone());
         let (live, present) = db
             .read(move |conn| {
-                let (device, ids) = (device.clone(), ids.clone());
+                let (device, ids, admitted) = (device.clone(), ids.clone(), admitted.clone());
                 Box::pin(async move {
                     let mut live = HashMap::new();
                     read_live(
@@ -790,6 +1359,21 @@ pub async fn execution_facts(
                     for (id, (fact, _)) in &mut live {
                         if let Some(activity) = doing.get(id.as_str()) {
                             fact.activity = *activity;
+                        } else if cairn_workflow::advancement::has_ready_pending_job_conn(conn, id)
+                            .await?
+                        {
+                            fact.activity = if admitted.contains(id) {
+                                Activity::Active
+                            } else {
+                                Activity::Wanting
+                            };
+                        } else if cairn_workflow::advancement::has_owed_action_conn(conn, id)
+                            .await?
+                        {
+                            fact.activity = Activity::Active;
+                        }
+                        if fact.activity == Activity::Dormant {
+                            fact.external_wait = external_wait(conn, id, &fact.issue_id).await?;
                         }
                     }
                     Ok((live, present))
@@ -891,47 +1475,60 @@ fn elapsed_ms(since: std::time::Instant) -> u64 {
 /// What one locked pass found and how long it took.
 struct Pass {
     state: QueueState,
+    new_seat: bool,
     located: Located,
     timings: SettleTimings,
 }
 
-/// Read the list, bring its membership up to date, apply `change` to it,
-/// derive demand when `derive_demand` (settle passes only), store it, and
-/// decide it. `change` returns false when its subject is not in the list,
-/// which fails the call without writing. `caller` names the pass in its DEBUG
-/// timing line.
+/// Read the list, bring its membership up to date,
+/// derive demand when `derive_demand` (settle passes only), then store the
+/// decision. A launch may contribute readiness, never a competitive claim.
+/// `caller` names the pass in its DEBUG timing line.
 async fn under_lock(
     orch: &Orchestrator,
     caller: &'static str,
     derive_demand: bool,
-    change: impl FnOnce(&mut Vec<StoredRow>) -> Result<(), String>,
+    launching: Option<&str>,
 ) -> Result<Pass, String> {
     let waited = std::time::Instant::now();
     let _guard = QUEUE_LOCK.lock().await;
     let wait_ms = elapsed_ms(waited);
     let locked = std::time::Instant::now();
     let local = orch.db.local.clone();
-    let (stored, memberships) = stored_state(&local)
+    let (mut stored, memberships) = stored_state(&local)
         .await
         .map_err(|error| format!("failed to read the run queue: {error}"))?;
     let before = stored.clone();
     let facts_started = std::time::Instant::now();
-    let (facts, known, located) = execution_facts(orch, &stored).await?;
+    let (mut facts, known, located) = execution_facts(orch, &stored).await?;
+    if let Some(fact) = launching.and_then(|id| facts.get_mut(id)) {
+        if fact.activity == Activity::Dormant {
+            fact.activity = Activity::Wanting;
+        }
+    }
     let facts_ms = elapsed_ms(facts_started);
+    let fleet_cap = cap(orch);
+    bootstrap(&mut stored, &facts, fleet_cap);
+    let incumbent_before = stored.clone();
     let Membership {
         mut rows,
         dropped,
         inherited,
         ..
     } = plan_membership(stored, &facts, &known);
-    change(&mut rows)?;
-    let fleet_cap = cap(orch);
     let mut demand = super::placement::demand::Effects::default();
     if derive_demand {
         // A failed read leaves the order and the counts as they stand; the
         // next settle derives them again.
         match super::placement::demand::derive(
-            orch, &before, &mut rows, &facts, &known, &inherited, &located, fleet_cap,
+            orch,
+            &incumbent_before,
+            &mut rows,
+            &facts,
+            &known,
+            &inherited,
+            &located,
+            fleet_cap,
         )
         .await
         {
@@ -939,6 +1536,7 @@ async fn under_lock(
             Err(error) => log::warn!("run queue could not derive demand: {error}"),
         }
     }
+    let state = update_seats(&mut rows, &facts, fleet_cap);
     let metadata_changed = rows.iter().any(|row| {
         facts.get(&row.execution_id).is_some_and(|fact| {
             memberships
@@ -946,7 +1544,20 @@ async fn under_lock(
                 .is_none_or(|membership| membership.needs_refresh(fact))
         })
     });
-    if rows != before || !dropped.is_empty() || metadata_changed || !demand.is_empty() {
+    let cap_changed = local
+        .query_opt_i64(
+            "SELECT cap FROM queue_decisions ORDER BY seq DESC LIMIT 1",
+            (),
+        )
+        .await
+        .map_err(|error| format!("failed to read the last queue cap: {error}"))?
+        != Some(fleet_cap as i64);
+    if rows != before
+        || !dropped.is_empty()
+        || metadata_changed
+        || !demand.is_empty()
+        || cap_changed
+    {
         // Inline under the lock: a caller under a deadline runs this whole
         // pass on its own task instead (`cairn_common::task::to_completion`).
         write_rows(
@@ -956,12 +1567,30 @@ async fn under_lock(
             inherited,
             facts.clone(),
             demand,
+            Some(DecisionStamp {
+                runner_id: orch.anon_device_manager.device_id(),
+                cause: caller,
+                state: state.clone(),
+                moved: None,
+            }),
             orch.services.clock.now(),
         )
         .await
         .map_err(|error| format!("failed to store the run queue: {error}"))?;
     }
-    let state = decide(&rows, &facts, fleet_cap);
+    // A prepared or pending job is not evidence of admission. Only this
+    // launch gate can establish it, after the decision commits its seat.
+    if let Some(id) = launching.filter(|id| state.runs(id)) {
+        local
+            .execute(
+                "UPDATE run_queue SET admitted_at=?2
+                 WHERE execution_id=?1 AND membership_id<>'' AND seat_place>0
+                   AND parked_at IS NULL AND admitted_at IS NULL",
+                params![id, orch.services.clock.now()],
+            )
+            .await
+            .map_err(|error| format!("failed to record first queue admission: {error}"))?;
+    }
     // Readers of the reconciled list must not observe an older waiting-state
     // projection until a later settle happens to act on this same decision.
     let records = Box::pin(record_states(&state, &located)).await;
@@ -970,8 +1599,14 @@ async fn under_lock(
         "run queue pass caller={caller} wait_ms={wait_ms} lock_ms={lock_ms} facts_ms={facts_ms} live={}",
         facts.len()
     );
+    let new_seat = state.items.iter().filter(|item| item.runs).any(|item| {
+        !incumbent_before
+            .iter()
+            .any(|row| row.execution_id == item.execution_id && row.seat_place > 0)
+    });
     Ok(Pass {
         state,
+        new_seat,
         located,
         timings: SettleTimings {
             wait_ms,
@@ -984,13 +1619,31 @@ async fn under_lock(
 }
 
 /// The list as it stands, membership brought up to date. This is also the
-/// decision a launch asks ([`crate::orchestrator::wakes::queue_job_refusal`]):
-/// the same one the settle that displaces work reads, and since it does not
-/// depend on what any execution is doing, no settle between a launch's answer
-/// and its first turn can read the seat differently. It derives no demand: it
-/// reads the order the last settle stored.
+/// decision a launch asks ([`crate::orchestrator::wakes::queue_job_refusal`])
+/// and the one settle uses. Reads do not derive demand; they use the stored
+/// priority and commit seat changes under the same lock as settle.
 pub async fn read(orch: &Orchestrator) -> Result<QueueState, String> {
-    Ok(under_lock(orch, "read", false, |_| Ok(())).await?.state)
+    Ok(under_lock(orch, "read", false, None).await?.state)
+}
+
+pub(crate) fn read_for_launch<'a>(
+    orch: &'a Orchestrator,
+    execution_id: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<QueueState, String>> + Send + 'a>> {
+    Box::pin(async move {
+        let pass = under_lock(orch, "launch", false, Some(execution_id)).await?;
+        if pass.new_seat {
+            let orch = orch.clone();
+            // The caller may still own its job's launch lock. Do not await
+            // effects that can acquire that lock while returning from the gate.
+            cairn_common::task::spawn(async move {
+                if let Err(error) = settle(&orch).await {
+                    log::warn!("Queue settle after launch admission failed: {error}");
+                }
+            });
+        }
+        Ok(pass.state)
+    })
 }
 
 /// A premise effect revalidates the seated set under the same authority as
@@ -1008,28 +1661,284 @@ pub(in crate::execution) async fn placement_boundary(
     Ok((guard, state))
 }
 
+/// The prepared launch is persisted on the runner that owns the queue.
+pub(crate) async fn publish_prepared_admission(
+    db: &LocalDb,
+    request: crate::storage::NewAdmissionRequest,
+    launch: crate::storage::PreparedOrdinaryLaunch,
+    network_wait: Option<crate::storage::HostOfflineHold>,
+) -> DbResult<()> {
+    let _queue = QUEUE_LOCK.lock().await;
+    crate::storage::enqueue_prepared_ordinary_launch(db, request, launch, network_wait)
+        .await
+        .map(|_| ())
+}
+
+/// Fence a displacement against the current queue membership and the seat
+/// epoch. Unseating again after a reseat must not authorize an old hold.
+pub(crate) async fn displacement_boundary(
+    orch: &Orchestrator,
+    execution_id: &str,
+) -> Result<(tokio::sync::MutexGuard<'static, ()>, Option<(String, bool)>), String> {
+    let guard = QUEUE_LOCK.lock().await;
+    let boundary = orch
+        .db
+        .local
+        .query_opt(
+            "SELECT membership_id,seat_epoch,parked_at IS NOT NULL
+             FROM run_queue WHERE execution_id=?1 AND membership_id<>'' AND seat_place=0",
+            params![execution_id],
+            |row| {
+                Ok((
+                    format!("{}:{}", row.text(0)?, row.i64(1)?),
+                    row.i64(2)? != 0,
+                ))
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok((guard, boundary))
+}
+
+/// The move result reports lost seats from its own locked snapshot, never
+/// from a second queue read after another mutation could have intervened.
+pub struct QueueChange {
+    pub state: QueueState,
+    pub lost_seats: Vec<QueueItem>,
+    /// Entries the change seated that held no seat before it, such as the
+    /// entry that fills a seat the moved entry gave up.
+    pub gained_seats: Vec<QueueItem>,
+    pub own_slice: bool,
+}
+
+impl std::ops::Deref for QueueChange {
+    type Target = QueueState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct VerifiedQueueStop {
+    runner_id: String,
+    project_id: String,
+    membership_id: String,
+    decision: i64,
+    cause: String,
+    waiters: i64,
+}
+
+/// Called with the queue guard from `displacement_boundary` still held. The
+/// waiter count is the losing decision's: whether the rule held is a fact of
+/// that decision, not of whatever the line looks like when the turn yields.
+pub(crate) async fn verified_stop(
+    orch: &Orchestrator,
+    execution_id: &str,
+) -> Result<Option<VerifiedQueueStop>, String> {
+    let evidence = orch
+        .db
+        .local
+        .query_opt(
+            "SELECT l.runner_id,l.project_id,l.membership_id,l.loss_decision_id,l.cause,
+                 d.seated_external
+         FROM run_queue q JOIN queue_seat_losses l
+          ON l.membership_id=q.membership_id AND l.seat_epoch=q.seat_epoch
+         JOIN queue_decisions d ON d.seq=l.loss_decision_id
+         WHERE q.execution_id=?1 AND q.seat_place=0 AND q.parked_at IS NULL
+         ORDER BY l.loss_decision_id DESC LIMIT 1",
+            params![execution_id],
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.text(1)?,
+                    row.text(2)?,
+                    row.i64(3)?,
+                    row.text(4)?,
+                    row.i64(5)?,
+                ))
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some((runner_id, project_id, membership_id, decision, cause, waiters)) = evidence else {
+        return Ok(None);
+    };
+    Ok(Some(VerifiedQueueStop {
+        runner_id,
+        project_id,
+        membership_id,
+        decision,
+        cause,
+        waiters,
+    }))
+}
+
+impl VerifiedQueueStop {
+    pub(crate) async fn record_conn(
+        &self,
+        conn: &TrackedConnection,
+        turn_id: &str,
+        now: i64,
+    ) -> DbResult<()> {
+        conn.execute(
+            "INSERT OR IGNORE INTO queue_turn_stop_outbox(turn_id,runner_id,project_id,membership_id,
+                loss_decision_id,stopped_at,cause,seated_external_at_decision) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![turn_id, self.runner_id.as_str(), self.project_id.as_str(), self.membership_id.as_str(),
+                self.decision, now, self.cause.as_str(), self.waiters],
+        ).await?;
+        Ok(())
+    }
+}
+
+const QUEUE_MEASUREMENT_RETENTION_SECONDS: i64 = 30 * 86_400;
+
+async fn prune_queue_measurements(db: &LocalDb, cutoff: i64) -> DbResult<()> {
+    db.write(move |conn| Box::pin(async move {
+        for sql in [
+            "DELETE FROM queue_coverage WHERE rowid IN
+               (SELECT rowid FROM queue_coverage WHERE observed_through<?1 LIMIT 256)",
+            "DELETE FROM queue_turn_stops WHERE turn_id IN
+               (SELECT turn_id FROM queue_turn_stops WHERE stopped_at<?1 LIMIT 256)",
+            "DELETE FROM queue_unseated_wakes WHERE rowid IN
+               (SELECT rowid FROM queue_unseated_wakes WHERE COALESCE(seated_at,closed_at)<?1 LIMIT 256)",
+            "DELETE FROM queue_thread_pressure WHERE rowid IN
+               (SELECT p.rowid FROM queue_thread_pressure p WHERE p.observed_at<?1
+                AND EXISTS (SELECT 1 FROM queue_thread_pressure n
+                 WHERE n.project_id=p.project_id AND n.thread_id=p.thread_id
+                   AND n.runner_id=p.runner_id AND n.seq>p.seq) LIMIT 256)",
+            "DELETE FROM queue_decisions WHERE seq IN
+               (SELECT d.seq FROM queue_decisions d WHERE d.observed_at<?1
+                 AND NOT EXISTS (SELECT 1 FROM queue_unseated_wakes w WHERE w.wait_cycle=d.seq)
+                 AND NOT EXISTS (SELECT 1 FROM queue_thread_pressure p WHERE p.seq=d.seq)
+                 AND NOT EXISTS (SELECT 1 FROM queue_seat_losses l JOIN run_queue q
+                 ON q.membership_id=l.membership_id AND q.seat_epoch=l.seat_epoch
+                 WHERE l.loss_decision_id=d.seq) LIMIT 256)",
+        ] {
+            conn.execute(sql, params![cutoff]).await?;
+        }
+        Ok(())
+    })).await
+}
+
+/// Extend this runner's current coverage interval to `now`, or start a new
+/// one when the last observation is older than the sweeper's own stall
+/// threshold. The gate sweep settles at least every minute, so a longer gap
+/// is a stalled, sleeping or stopped runner: an outage, not an observed zero.
+async fn observe_coverage(db: &LocalDb, runner: String, now: i64) -> DbResult<()> {
+    let tolerance = super::gates::pulse::STALL_AFTER_S;
+    db.write(move |conn| {
+        let runner = runner.clone();
+        Box::pin(async move {
+            let advanced = conn.execute(
+                "UPDATE queue_coverage SET observed_through=?2
+                 WHERE runner_id=?1 AND started_at=(SELECT MAX(started_at) FROM queue_coverage WHERE runner_id=?1)
+                   AND observed_through BETWEEN ?2-?3 AND ?2",
+                params![runner.as_str(), now, tolerance],
+            ).await?;
+            if advanced == 0 {
+                conn.execute(
+                    "INSERT OR IGNORE INTO queue_coverage(runner_id,started_at,observed_through) VALUES(?1,?2,?2)",
+                    params![runner.as_str(), now],
+                ).await?;
+            }
+            Ok(())
+        })
+    }).await
+}
+
+/// Publish stop evidence and witness coverage. Coverage follows only this
+/// runner's liveness: an entry no open database knows can be neither seated
+/// nor stopped here, so it does not interrupt the witness.
+async fn publish_queue_stops(orch: &Orchestrator) -> DbResult<()> {
+    let runner = orch.anon_device_manager.device_id();
+    let now = orch.services.clock.now();
+    for db in orch.db.all_dbs().await {
+        let rows = db.query_all(
+            "SELECT turn_id,project_id,membership_id,loss_decision_id,stopped_at,cause,seated_external_at_decision
+             FROM queue_turn_stop_outbox WHERE runner_id=?1 AND published_at IS NULL ORDER BY stopped_at LIMIT 256",
+            params![runner.as_str()],
+            |r| Ok((r.text(0)?, r.text(1)?, r.text(2)?, r.i64(3)?, r.i64(4)?, r.text(5)?, r.i64(6)?)),
+        ).await?;
+        for (turn, project, member, decision, stopped, cause, waiters) in rows {
+            orch.db.local.execute(
+                "INSERT OR IGNORE INTO queue_turn_stops(turn_id,runner_id,project_id,membership_id,
+                   loss_decision_id,stopped_at,cause,seated_external_at_decision)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![turn.as_str(), runner.as_str(), project, member, decision, stopped, cause, waiters],
+            ).await?;
+            db.execute("UPDATE queue_turn_stop_outbox SET published_at=?2 WHERE turn_id=?1 AND published_at IS NULL",
+                params![turn.as_str(), now],
+            ).await?;
+        }
+        db.execute(
+            "DELETE FROM queue_turn_stop_outbox WHERE turn_id IN (
+                 SELECT turn_id FROM queue_turn_stop_outbox WHERE runner_id=?1 AND published_at<?2 LIMIT 256)",
+            params![runner.as_str(), now - QUEUE_MEASUREMENT_RETENTION_SECONDS],
+        ).await?;
+    }
+    prune_queue_measurements(&orch.db.local, now - QUEUE_MEASUREMENT_RETENTION_SECONDS).await?;
+    observe_coverage(&orch.db.local, runner, now).await
+}
+
 /// Apply an authenticated explicit queue act and its protection under queue authority.
 pub async fn apply_override(
     orch: &Orchestrator,
     actor: super::placement::protection::Actor,
     mutation: super::placement::protection::Mutation,
 ) -> Result<QueueState, String> {
-    apply_override_scoped(orch, actor, mutation, None)
+    Ok(apply_override_with_delta(orch, actor, mutation, None)
+        .await?
+        .state)
+}
+
+pub async fn apply_override_with_delta(
+    orch: &Orchestrator,
+    actor: super::placement::protection::Actor,
+    mutation: super::placement::protection::Mutation,
+    target: Option<(&str, bool)>,
+) -> Result<QueueChange, String> {
+    apply_override_scoped(orch, actor, mutation, None, target, true)
         .await?
         .ok_or_else(|| "Queue override was not applied.".into())
 }
 
+/// Move an entry to `position` as a rank change that claims no occupied seat:
+/// what a thread's move allowed by a turn, session or standing queue grant
+/// earns. Only the operator's own move or his approval of the exact act may
+/// claim. A seated entry moved below the line still gives its seat up.
+pub async fn apply_move_without_claim(
+    orch: &Orchestrator,
+    actor: super::placement::protection::Actor,
+    execution_id: String,
+    position: usize,
+) -> Result<QueueChange, String> {
+    apply_override_scoped(
+        orch,
+        actor,
+        super::placement::protection::Mutation::Move {
+            execution_id,
+            position,
+        },
+        None,
+        None,
+        false,
+    )
+    .await?
+    .ok_or_else(|| "Queue move was not applied.".into())
+}
+
 /// Reorder only the authenticated owner's unparked slots. Foreign entries keep
-/// their absolute positions. Without fallback, a cross-owner target returns
-/// `None` without writing. With fallback, the entry takes the first own slot;
-/// its returned rank differs from the target that still needs approval.
+/// their absolute positions. `position` is a shown place; when the entry shown
+/// there is not the owner's, it returns `None` without writing, or with
+/// fallback the entry takes the first own slot while approval is pending.
 pub async fn move_within_slice(
     orch: &Orchestrator,
     actor: super::placement::protection::Actor,
     execution_id: String,
     position: usize,
     allow_fallback: bool,
-) -> Result<Option<QueueState>, String> {
+) -> Result<Option<QueueChange>, String> {
     if actor.project_id.is_none() || actor.thread_id.is_none() {
         return Err("An own-slice move requires a project and thread.".into());
     }
@@ -1041,6 +1950,8 @@ pub async fn move_within_slice(
             position,
         },
         Some(allow_fallback),
+        None,
+        true,
     )
     .await
 }
@@ -1050,13 +1961,17 @@ async fn apply_override_scoped(
     actor: super::placement::protection::Actor,
     mut mutation: super::placement::protection::Mutation,
     own_slice: Option<bool>,
-) -> Result<Option<QueueState>, String> {
+    target: Option<(&str, bool)>,
+    claim: bool,
+) -> Result<Option<QueueChange>, String> {
     use super::placement::protection;
     let guard = QUEUE_LOCK.lock().await;
-    let stored = stored_rows(&orch.db.local)
+    let mut stored = stored_rows(&orch.db.local)
         .await
         .map_err(|e| e.to_string())?;
     let (facts, known, located) = execution_facts(orch, &stored).await?;
+    let fleet_cap = cap(orch);
+    bootstrap(&mut stored, &facts, fleet_cap);
     protection::validate(&actor, &mutation, &facts)?;
     let Membership {
         mut rows,
@@ -1103,7 +2018,19 @@ async fn apply_override_scoped(
             }
         }
     }
-    let before = decide(&rows, &facts, cap(orch));
+    if target.is_some() && !matches!(mutation, protection::Mutation::Move { .. }) {
+        return Err("A queue target applies only to a move.".into());
+    }
+    let before = decide(&rows, &facts, fleet_cap);
+    let lost_seats = before
+        .items
+        .iter()
+        .filter(|item| {
+            rows.iter()
+                .any(|row| row.execution_id == item.execution_id && row.seat_place > 0)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     if let Some(allow_fallback) = own_slice {
         let protection::Mutation::Move {
             execution_id,
@@ -1112,16 +2039,68 @@ async fn apply_override_scoped(
         else {
             return Err("Only a move can reorder an own slice.".into());
         };
-        let actual = plan_slice_move(&mut rows, &facts, &actor, execution_id, *position)?;
-        if !allow_fallback && actual != *position {
+        let Some(actual) = plan_slice_move(
+            &mut rows,
+            &facts,
+            fleet_cap,
+            &actor,
+            execution_id,
+            *position,
+            allow_fallback,
+        )?
+        else {
             return Ok(None);
-        }
+        };
         *position = actual;
+    } else if let protection::Mutation::Move {
+        execution_id,
+        position,
+    } = &mut mutation
+    {
+        let shown_target = match target {
+            Some((beside, after)) => ShownTarget::Beside {
+                execution_id: beside,
+                after,
+            },
+            None => ShownTarget::Position(*position),
+        };
+        *position = plan_shown_move(
+            &mut rows,
+            &facts,
+            fleet_cap,
+            execution_id,
+            shown_target,
+            claim,
+        )?;
     } else {
         protection::apply(&mut rows, &mutation)?;
     }
-    let state = decide(&rows, &facts, cap(orch));
+    if let protection::Mutation::Unpin { execution_ids, .. } = &mutation {
+        for row in rows
+            .iter_mut()
+            .filter(|row| execution_ids.contains(&row.execution_id))
+        {
+            row.move_intent = false;
+        }
+    }
+    let state = update_seats(&mut rows, &facts, fleet_cap);
     let after = state.clone();
+    let before_state = before.clone();
+    let stamp = DecisionStamp {
+        runner_id: orch.anon_device_manager.device_id(),
+        cause: if own_slice.is_some() {
+            "slice_move"
+        } else {
+            mutation.operation()
+        },
+        state: state.clone(),
+        moved: match &mutation {
+            protection::Mutation::Move { execution_id, .. } if own_slice.is_none() => {
+                Some(execution_id.clone())
+            }
+            _ => None,
+        },
+    };
     let now = orch.services.clock.now();
     orch.db
         .local
@@ -1136,8 +2115,11 @@ async fn apply_override_scoped(
             );
             let facts = facts.clone();
             let inherited = inherited.clone();
+            let stamp = stamp.clone();
             Box::pin(async move {
+                let previous = stored_state_conn(conn).await?;
                 write_rows_conn(conn, &rows, &dropped, &inherited, &facts, now).await?;
+                record_queue_decision_conn(conn, previous, &stamp, &facts, now).await?;
                 protection::record_conn(conn, &actor, &mutation, &before, &after, &facts, now).await
             })
         })
@@ -1145,7 +2127,25 @@ async fn apply_override_scoped(
         .map_err(|e| e.to_string())?;
     drop(guard);
     act(orch, &state, &located).await;
-    Ok(Some(state))
+    let gained_seats: Vec<QueueItem> = state
+        .items
+        .iter()
+        .filter(|item| item.runs && !before_state.runs(&item.execution_id))
+        .cloned()
+        .collect();
+    if !gained_seats.is_empty() {
+        super::jobs::promote_private_queue_after_reseat(orch);
+    }
+    let lost_seats = lost_seats
+        .into_iter()
+        .filter(|item| !state.runs(&item.execution_id))
+        .collect();
+    Ok(Some(QueueChange {
+        state,
+        lost_seats,
+        gained_seats,
+        own_slice: own_slice.is_some(),
+    }))
 }
 
 pub async fn move_to(
@@ -1200,13 +2200,20 @@ pub async fn settle_timed(orch: &Orchestrator) -> Result<(QueueState, SettleTimi
         state,
         located,
         mut timings,
-    } = under_lock(orch, "settle", true, |_| Ok(())).await?;
+        new_seat,
+    } = under_lock(orch, "settle", true, None).await?;
     let acted = std::time::Instant::now();
     let acts = act(orch, &state, &located).await;
+    if new_seat {
+        super::jobs::promote_private_queue_after_reseat(orch);
+    }
     timings.act_ms = elapsed_ms(acted);
     timings.act_resumes = acts.resumes;
     timings.act_resume_ms = acts.resume_ms;
     timings.act_displacements = acts.displacements;
+    if let Err(error) = publish_queue_stops(orch).await {
+        log::warn!("Could not publish queue stop evidence: {error}");
+    }
     Ok((state, timings))
 }
 
@@ -1264,6 +2271,10 @@ async fn act(orch: &Orchestrator, state: &QueueState, located: &Located) -> Acts
 #[cfg(test)]
 #[path = "queue_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "queue_bootstrap_tests.rs"]
+mod bootstrap_tests;
 
 /// Immutable inputs for a proposal; only apply_placement may commit it.
 #[derive(Debug, Clone)]
@@ -1437,7 +2448,7 @@ async fn placement_snapshot_locked(
                 support: row.support.clone(),
             },
             known: fact.is_some(),
-            seated: state.runs(&row.execution_id),
+            seated: row.seat_place > 0 || (row.seat_place < 0 && state.runs(&row.execution_id)),
             parked: row.parked,
             pinned: *pinned,
             text_version,
@@ -1799,6 +2810,7 @@ pub mod testing {
             joinable,
             since,
             activity: Activity::Wanting,
+            external_wait: None,
         }
     }
 
@@ -1826,10 +2838,8 @@ pub mod testing {
             .collect()
     }
 
-    /// The rule the queue derived on every read until cairn/7675 stored its
-    /// facts, kept here, in tests only, as the oracle every stored value is
-    /// checked against. Production has no copy: `cairn_db::stored_status::jobs`
-    /// is the one definition.
+    /// Derive queue activity from the source rows, independently of the stored
+    /// projections. Production reads activity through `cairn_db::stored_status::jobs`.
     pub const ORACLE_ACTIVITY_SQL: &str = "CASE WHEN EXISTS (
             SELECT 1 FROM jobs aj LEFT JOIN turns ht ON ht.id = aj.current_turn_id
              WHERE aj.execution_id = e.id AND aj.status IN ('running', 'pending') AND (
@@ -1844,7 +2854,12 @@ pub mod testing {
                                           NOT IN ('operator_request'))))
                 OR EXISTS (SELECT 1 FROM provider_limit_holds ah WHERE ah.job_id = aj.id
                              AND ah.state = 'active' AND ah.boundary_source <> 'queue'
-                             AND ah.retry_not_before IS NOT NULL AND ah.resume_gate IS NULL)))
+                             AND ah.resume_gate IS NULL)
+                OR EXISTS (SELECT 1 FROM provider_limit_holds rh WHERE rh.job_id = aj.id
+                             AND rh.turn_id = aj.current_turn_id AND rh.state = 'resolved'
+                             AND rh.kind = 'resume' AND rh.boundary_source IN ('supply_reset', 'recheck')
+                             AND NOT EXISTS (SELECT 1 FROM provider_limit_holds h
+                                              WHERE h.job_id = aj.id AND h.state = 'active'))))
           OR EXISTS (
             SELECT 1 FROM jobs cj
              WHERE cj.execution_id = e.id AND (

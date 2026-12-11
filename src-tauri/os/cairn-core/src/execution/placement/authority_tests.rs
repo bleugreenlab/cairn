@@ -124,13 +124,38 @@ fn reversed(ids: &[String]) -> Vec<String> {
     ids.iter().rev().cloned().collect()
 }
 
-async fn position(db: &LocalDb, id: &str) -> usize {
-    listed(db)
+/// Protect `id` where the list shows it: an operator's move before the entry
+/// shown after it, or after the one shown before it when it is last. A move
+/// names a shown place, so a stored rank would not pin it in place.
+async fn pin_in_place(orch: &Orchestrator, id: &str) {
+    let shown: Vec<String> = queue::read(orch)
         .await
-        .iter()
-        .position(|x| x == id)
-        .expect("listed")
-        + 1
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|item| !item.parked)
+        .map(|item| item.execution_id)
+        .collect();
+    let at = shown.iter().position(|x| x == id).expect("listed");
+    let beside = match shown.get(at + 1) {
+        Some(next) => (next.as_str(), false),
+        None => (shown[at - 1].as_str(), true),
+    };
+    queue::apply_override_with_delta(
+        orch,
+        super::protection::Actor {
+            provenance: serde_json::json!({"source":"runner"}),
+            project_id: None,
+            thread_id: None,
+        },
+        super::protection::Mutation::Move {
+            execution_id: id.into(),
+            position: at + 1,
+        },
+        Some(beside),
+    )
+    .await
+    .unwrap();
 }
 
 /// Interleaved owners with a seat, an unknown row, a pin, a parked entry and
@@ -172,8 +197,7 @@ async fn placement_permutes_only_the_owners_movable_positions() {
         file(&db, n, id, project).await;
     }
     queue::read(&orch).await.unwrap();
-    let at = position(&db, "pin").await;
-    queue::move_to(&orch, "pin", at).await.unwrap();
+    pin_in_place(&orch, "pin").await;
     queue::set_parked(&orch, "parked", true).await.unwrap();
 
     let before = listed(&db).await;
@@ -263,8 +287,7 @@ async fn placement_permutes_only_the_owners_movable_positions() {
         [a.key(), b.key()]
     );
     for id in ["a1", "a2", "a3", "new"] {
-        let at = position(&db, id).await;
-        queue::move_to(&orch, id, at).await.unwrap();
+        pin_in_place(&orch, id).await;
     }
     // p now has only a seat, pins, a parked row and an unknown identity.
     // None warrants even a direction read; q is returned once, not per row.
@@ -482,8 +505,7 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     })
     .await;
     stale_after(&orch, &lease, &a, "a manual move", || async {
-        let at = position(&db, "a3").await;
-        queue::move_to(&orch, "a3", at).await.unwrap();
+        pin_in_place(&orch, "a3").await;
     })
     .await;
 
@@ -807,6 +829,11 @@ async fn membership_and_its_obligation_commit_together_and_expired_leases_are_re
             issue_id: format!("i-{id}"),
             rank: at as i64 + 1,
             parked: false,
+            seat_place: -1,
+            move_intent: false,
+            admitted_at: None,
+            external_wait: None,
+            observed_group: None,
             demand: 0,
             support: Default::default(),
             endorsed_by: Vec::new(),
@@ -824,6 +851,7 @@ async fn membership_and_its_obligation_commit_together_and_expired_leases_are_re
                     joinable: true,
                     since: row.rank,
                     activity: Activity::Dormant,
+                    external_wait: None,
                 },
             )
         })
@@ -1008,8 +1036,8 @@ async fn upgraded_rows_and_reruns_take_identity_without_ranking_work() {
     // A pinned entry reparented to another project keeps its membership; its
     // identity and its pin follow the new owner.
     let a1 = membership(&db, "a1").await;
-    queue::move_to(&orch, "a1", 3).await.unwrap();
-    queue::move_to(&orch, "a2", 2).await.unwrap();
+    pin_in_place(&orch, "a1").await;
+    pin_in_place(&orch, "a2").await;
     db.execute_script(
         "UPDATE issues SET project_id='q' WHERE id='i-a1';
          UPDATE executions SET project_id='q' WHERE id='a1';",
@@ -1485,8 +1513,7 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
     // The forecast half of the same filing reply, through all three outcomes.
     super::filing::assert_forecast_roundtrip(&orch, "new", "p").await;
 
-    let at = position(&db, "a1").await;
-    queue::move_to(&orch, "a1", at).await.unwrap();
+    pin_in_place(&orch, "a1").await;
     let open_rescores = || {
         db.query_all(
             "SELECT id FROM queue_placement_jobs WHERE kind='rescore' AND state IN ('pending','leased')",
