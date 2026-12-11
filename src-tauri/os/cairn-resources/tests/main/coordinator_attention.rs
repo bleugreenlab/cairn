@@ -8,8 +8,7 @@ use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::LocalDb;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tempfile::TempDir;
 
 #[tokio::test(flavor = "current_thread")]
@@ -138,11 +137,7 @@ async fn write_as(orch: &Orchestrator, run_id: &str, changes: serde_json::Value)
         origin: None,
         callback_id: None,
     };
-    let cursors = Mutex::new(HashMap::new());
-    dispatch_tool(orch, &request, &cursors)
-        .await
-        .into_inner()
-        .content
+    dispatch_tool(orch, &request).await.into_inner().content
 }
 
 /// Report 302 (arb/37): a thread started planbuild on an issue that hung from

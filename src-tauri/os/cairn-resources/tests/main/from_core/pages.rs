@@ -737,7 +737,6 @@ async fn a_page_read_carries_a_body_past_the_agent_budget_whole() {
             }),
             ..request()
         },
-        &std::sync::Mutex::new(std::collections::HashMap::new()),
     )
     .await;
     let agent: cairn_common::read::ReadBatchEnvelope = serde_json::from_str(&agent).unwrap();

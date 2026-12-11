@@ -1056,9 +1056,8 @@ async fn a_dispatched_write_keeps_its_entry_identity_through_a_cut_report() {
         &mut request.payload,
         cairn_common::protocol::MODEL_FACING_ORIGIN,
     );
-    let cursors = std::sync::Mutex::new(HashMap::new());
     let (delivered, ()) = tokio::join!(
-        cairn_core::internal::dispatch::dispatch_tool(&repo.orch, &request, &cursors),
+        cairn_core::internal::dispatch::dispatch_tool(&repo.orch, &request),
         async {
             gate.entered().await;
             record_write_call(&repo.orch.db.local, "toolu_cut_late", &payload).await;

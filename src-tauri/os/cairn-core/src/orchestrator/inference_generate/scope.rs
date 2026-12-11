@@ -1720,7 +1720,6 @@ mod tests {
     #[tokio::test]
     async fn the_dispatcher_refuses_a_scoped_call_before_any_handler() {
         let orch = scoped_orchestrator().await;
-        let cursors = std::sync::Mutex::new(std::collections::HashMap::new());
 
         for (run, payload) in [
             ("r-agent", file_edit()),
@@ -1738,7 +1737,7 @@ mod tests {
             };
             let call = request(run, tool, payload);
             let expected = refuse_in(&orch.db, &call).await.expect("scoped");
-            let output = crate::dispatch::dispatch_tool(&orch, &call, &cursors)
+            let output = crate::dispatch::dispatch_tool(&orch, &call)
                 .await
                 .into_inner();
             assert_eq!(output.content, expected, "{run} {tool}");
@@ -1758,7 +1757,6 @@ mod tests {
         use crate::mcp::run_bearer::{bind_request_to_pool_thread, POOLED_CODEX_RUN_SENTINEL};
 
         let orch = scoped_orchestrator().await;
-        let cursors = std::sync::Mutex::new(std::collections::HashMap::new());
         let (server, _stream, _requests) =
             crate::backends::codex::pool::testing::recording_server(&orch.codex_pool);
         let _agent = server.register_call("thread-agent", "r-agent");
@@ -1796,7 +1794,7 @@ mod tests {
             let expected = refuse_in(&orch.db, &request(run, "write", payload))
                 .await
                 .expect("scoped");
-            let output = crate::dispatch::dispatch_tool(&orch, &call, &cursors)
+            let output = crate::dispatch::dispatch_tool(&orch, &call)
                 .await
                 .into_inner();
             assert_eq!(output.content, expected, "{thread}");
@@ -1825,7 +1823,7 @@ mod tests {
         let expected = refuse_in(&orch.db, &request("r-agent", "write", file_edit()))
             .await
             .expect("scoped");
-        let output = crate::dispatch::dispatch_tool(&orch, &stale, &cursors)
+        let output = crate::dispatch::dispatch_tool(&orch, &stale)
             .await
             .into_inner();
         assert_eq!(output.content, expected);
@@ -1844,7 +1842,6 @@ mod tests {
         use cairn_common::wire_vocabulary::ResidentRelayId;
 
         let orch = scoped_orchestrator().await;
-        let cursors = std::sync::Mutex::new(std::collections::HashMap::new());
         // A relay opened on machine-b's link 7 for one process of `run`'s job,
         // whose start was answered at generation 4.
         let open = |run: &str, job: &str| {
@@ -1903,7 +1900,7 @@ mod tests {
             let expected = refuse_in(&orch.db, &request(run, "write", payload))
                 .await
                 .expect("scoped");
-            let output = crate::dispatch::dispatch_tool(&orch, &call, &cursors)
+            let output = crate::dispatch::dispatch_tool(&orch, &call)
                 .await
                 .into_inner();
             assert_eq!(output.content, expected, "{run}");

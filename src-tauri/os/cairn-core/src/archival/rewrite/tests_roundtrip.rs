@@ -395,8 +395,7 @@ async fn live_read_batch_round_trips_through_archival() {
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::SearchIndex;
     use cairn_common::read::ReadBatchEnvelope;
-    use std::collections::HashMap as Map;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     // A real repo at one clean commit; the live worktree is a fresh clone
     // checked out at that commit, so every live file read resolves to the
@@ -443,10 +442,8 @@ async fn live_read_batch_round_trips_through_archival() {
         crate::resource_support::testing::port(),
     )
     .build();
-    let cursors = Mutex::new(Map::new());
     let live_text = |paths: serde_json::Value| {
         let orch = &orch;
-        let cursors = &cursors;
         let clone = clone.clone();
         async move {
             let request = McpCallbackRequest {
@@ -465,7 +462,7 @@ async fn live_read_batch_round_trips_through_archival() {
                 origin: None,
                 callback_id: None,
             };
-            let raw = handle_read_batch(orch, &request, cursors).await;
+            let raw = handle_read_batch(orch, &request).await;
             serde_json::from_str::<ReadBatchEnvelope>(&raw)
                 .unwrap()
                 .text

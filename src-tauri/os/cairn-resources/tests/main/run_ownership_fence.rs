@@ -16,7 +16,6 @@
 
 use crate::common;
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use cairn_core::internal::agent_process::process::RunHandle;
@@ -117,11 +116,7 @@ fn commenting_write(run_id: &str) -> McpCallbackRequest {
 }
 
 async fn dispatch(orch: &Orchestrator, request: &McpCallbackRequest) -> String {
-    let cursors = Mutex::new(HashMap::new());
-    dispatch_tool(orch, request, &cursors)
-        .await
-        .into_inner()
-        .content
+    dispatch_tool(orch, request).await.into_inner().content
 }
 
 async fn comment_count(db: &LocalDb) -> i64 {

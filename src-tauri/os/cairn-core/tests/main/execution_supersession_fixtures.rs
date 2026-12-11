@@ -10,8 +10,7 @@ use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::LocalDb;
 use cairn_db::turso::params;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub const COMMENT: &str = "a comment only an unfenced write could have made";
 
@@ -132,9 +131,5 @@ pub fn commenting_write(run_id: &str) -> McpCallbackRequest {
 }
 
 pub async fn dispatch(orch: &Orchestrator, request: &McpCallbackRequest) -> String {
-    let cursors = Mutex::new(HashMap::new());
-    dispatch_tool(orch, request, &cursors)
-        .await
-        .into_inner()
-        .content
+    dispatch_tool(orch, request).await.into_inner().content
 }

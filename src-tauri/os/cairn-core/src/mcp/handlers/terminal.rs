@@ -3,8 +3,8 @@
 //! Long-lived terminal resources are managed separately from synchronous `run`
 //! batches, but share the same process/sandbox primitives where behavior overlaps.
 
-use super::run::MAX_BUFFER_SIZE;
 use super::terminal_ref::TerminalOwner;
+use crate::services::OutputRing;
 use crate::services::{ensure_submitted_line, LeaseTerminalBinding, PtySession};
 use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_common::executor_protocol::{
@@ -18,7 +18,6 @@ use cairn_common::ids;
 use cairn_db::turso::params;
 use cairn_uri::CairnResource;
 use serde::Serialize;
-use std::collections::VecDeque;
 use std::sync::{atomic::Ordering, Arc, Mutex};
 use std::time::SystemTime;
 use uuid::Uuid;
@@ -539,8 +538,8 @@ pub(crate) fn announce_in_terminal_on(
 pub(crate) fn transcript_session_for_test(
     orch: &Orchestrator,
     session_id: &str,
-) -> Arc<Mutex<VecDeque<u8>>> {
-    let output_buffer = Arc::new(Mutex::new(VecDeque::new()));
+) -> Arc<Mutex<OutputRing>> {
+    let output_buffer = Arc::new(Mutex::new(OutputRing::default()));
     let session = Arc::new(Mutex::new(PtySession {
         master: None,
         writer: None,
@@ -3248,7 +3247,7 @@ async fn mark_terminal_exited_and_load_context(
 
 /// Capture the last ~2000 chars of a terminal's buffer for the retained
 /// `output_tail` and the wake message.
-fn capture_output_tail(buffer: &Arc<Mutex<VecDeque<u8>>>) -> Option<String> {
+fn capture_output_tail(buffer: &Arc<Mutex<OutputRing>>) -> Option<String> {
     let bytes: Vec<u8> = buffer
         .lock()
         .map(|b| b.iter().copied().collect())
@@ -3488,7 +3487,7 @@ fn finalize_terminal_session(
     orch: &Orchestrator,
     session_id: &str,
     exit_code: Option<i32>,
-    buffer: &Arc<Mutex<VecDeque<u8>>>,
+    buffer: &Arc<Mutex<OutputRing>>,
     command: &str,
     job_id: Option<String>,
     process_ref: &str,
@@ -3799,7 +3798,7 @@ pub(crate) async fn settle_lost_terminal(
             );
             buffer
         }
-        None => Arc::new(Mutex::new(VecDeque::new())),
+        None => Arc::new(Mutex::new(OutputRing::default())),
     };
     if let Some(holder) = residency_holder {
         if let Ok(mut handlers) = orch.pty_state.lifetime_handlers.lock() {
@@ -4060,7 +4059,7 @@ fn ensure_lifetime_subscription(orch: &Orchestrator) {
 /// running while this runner was away.
 struct TerminalSessionParts {
     session: Arc<Mutex<PtySession>>,
-    output_buffer: Arc<Mutex<VecDeque<u8>>>,
+    output_buffer: Arc<Mutex<OutputRing>>,
     last_output_at: Arc<Mutex<SystemTime>>,
     output_watchers: Arc<Mutex<Vec<crate::services::TerminalOutputWatcher>>>,
     terminal_log: Arc<Mutex<Option<crate::terminal_output::TerminalLog>>>,
@@ -4076,7 +4075,7 @@ impl TerminalSessionParts {
         process_generation: u64,
         output_id: Option<&str>,
     ) -> Self {
-        let output_buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let output_buffer = Arc::new(Mutex::new(OutputRing::default()));
         let last_output_at = Arc::new(Mutex::new(SystemTime::now()));
         let output_watchers = Arc::new(Mutex::new(Vec::new()));
         let terminal_log = Arc::new(Mutex::new(
@@ -4794,7 +4793,7 @@ fn emit_terminal_data(
     emitter: &dyn crate::services::EventEmitter,
     session_id: &str,
     data: &str,
-    buffer: &Arc<Mutex<VecDeque<u8>>>,
+    buffer: &Arc<Mutex<OutputRing>>,
     log: &Arc<Mutex<Option<crate::terminal_output::TerminalLog>>>,
 ) {
     let _ = emitter.emit(
@@ -4806,10 +4805,7 @@ fn emit_terminal_data(
         .unwrap_or_default(),
     );
     if let Ok(mut buf_guard) = buffer.lock() {
-        buf_guard.extend(data.as_bytes());
-        while buf_guard.len() > MAX_BUFFER_SIZE {
-            buf_guard.pop_front();
-        }
+        buf_guard.push(data.as_bytes());
     }
     // Tee the same bytes the ring buffer received to the retained capture, so a
     // post-exit read shows exactly what a live read displayed — including
@@ -5066,7 +5062,7 @@ fn send_terminal_exit_context(
     session_id: &str,
     _terminal_session_id: &str,
     exit_code: i32,
-    buffer: &Arc<Mutex<VecDeque<u8>>>,
+    buffer: &Arc<Mutex<OutputRing>>,
     command: &str,
 ) {
     // Get recent output from buffer
@@ -7885,8 +7881,9 @@ mod terminal_finalize_tests {
         let orch = test_orchestrator(db);
         block_on(seed(&orch.db.local));
 
-        let buffer: Arc<Mutex<VecDeque<u8>>> =
-            Arc::new(Mutex::new(b"all done\n".iter().copied().collect()));
+        let mut ring = OutputRing::default();
+        ring.push(b"all done\n");
+        let buffer = Arc::new(Mutex::new(ring));
         let uri = node_uri();
         finalize_terminal_session(
             &orch,
@@ -8845,11 +8842,10 @@ mod terminal_finalize_tests {
     #[test]
     fn emit_terminal_data_tees_into_the_log() {
         use crate::services::testing::CapturingEmitter;
-        use std::collections::VecDeque;
 
         let output_id = crate::terminal_output::mint_output_id();
         let emitter = CapturingEmitter::new();
-        let buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let buffer = Arc::new(Mutex::new(OutputRing::default()));
         let log = Arc::new(Mutex::new(Some(crate::terminal_output::TerminalLog::open(
             &output_id,
         ))));
@@ -9855,7 +9851,7 @@ mod terminal_finalize_tests {
                 &late_orch,
                 &late_session,
                 Some(100),
-                &Arc::new(Mutex::new(VecDeque::new())),
+                &Arc::new(Mutex::new(OutputRing::default())),
                 "cargo test",
                 Some("j".into()),
                 "headless-green",
@@ -9977,8 +9973,7 @@ mod terminal_finalize_tests {
             origin: None,
             callback_id: None,
         };
-        let cursors = Mutex::new(std::collections::HashMap::new());
-        let raw = super::super::resources::handle_read_resource(orch, &request, &cursors).await;
+        let raw = super::super::resources::handle_read_resource(orch, &request).await;
         serde_json::from_str(&raw).unwrap()
     }
 

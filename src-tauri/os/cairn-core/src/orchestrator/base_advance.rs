@@ -6734,7 +6734,7 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<cairn_common::executor_protocol::ExecutorMessage>,
         u64,
         cairn_common::executor_protocol::PersistentCellState,
-        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
+        std::sync::Arc<std::sync::Mutex<crate::services::OutputRing>>,
     ) {
         use super::preparation::tests::JOB;
         h.db.execute(
@@ -6776,7 +6776,7 @@ mod tests {
         (executor, generation, cell, transcript)
     }
 
-    fn transcript_text(transcript: &std::sync::Mutex<std::collections::VecDeque<u8>>) -> String {
+    fn transcript_text(transcript: &std::sync::Mutex<crate::services::OutputRing>) -> String {
         let bytes: Vec<u8> = transcript.lock().unwrap().iter().copied().collect();
         String::from_utf8_lossy(&bytes).into_owned()
     }

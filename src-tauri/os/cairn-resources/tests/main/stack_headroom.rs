@@ -17,8 +17,7 @@
 
 use crate::common;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use cairn_core::internal::dispatch::dispatch_tool;
 use cairn_core::internal::mcp::types::McpCallbackRequest;
@@ -56,11 +55,7 @@ async fn dispatch(orch: &Orchestrator, tool: &str, payload: Value) -> String {
         origin: None,
         callback_id: None,
     };
-    let cursors = Mutex::new(HashMap::new());
-    dispatch_tool(orch, &request, &cursors)
-        .await
-        .into_inner()
-        .content
+    dispatch_tool(orch, &request).await.into_inner().content
 }
 
 #[test]

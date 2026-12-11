@@ -59,7 +59,7 @@ fn read_request(path: &str) -> McpCallbackRequest {
 async fn a_model_write_carrying_a_registered_secret_is_refused_before_any_side_effect() {
     const SECRET: &str = "inbound-JqR7t2Vm9Xa4Zc";
     let _guard = register("crossing-inbound", SECRET);
-    let (_temp, orch, cursors) = fixture().await;
+    let (_temp, orch) = fixture().await;
 
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("leak.txt");
@@ -68,7 +68,7 @@ async fn a_model_write_carrying_a_registered_secret_is_refused_before_any_side_e
         &format!("export TOKEN={SECRET}\n"),
     );
 
-    let output = dispatch_tool(&orch, &request, &cursors).await.into_inner();
+    let output = dispatch_tool(&orch, &request).await.into_inner();
 
     assert!(
         output.content.contains("was refused"),
@@ -97,7 +97,7 @@ async fn a_model_write_carrying_a_registered_secret_is_refused_before_any_side_e
 async fn reading_a_file_that_contains_a_registered_secret_returns_it_redacted() {
     const SECRET: &str = "onread-Cv4Gm8Pk2Zx6Ly";
     let _guard = register("crossing-read", SECRET);
-    let (_temp, orch, cursors) = fixture().await;
+    let (_temp, orch) = fixture().await;
 
     // The file predates the registration and was authored outside the model, so
     // it is left alone on disk; only what the model *observes* is sanitized.
@@ -106,13 +106,9 @@ async fn reading_a_file_that_contains_a_registered_secret_returns_it_redacted() 
     let on_disk = format!("TOKEN={SECRET}\nSHA=f7d6a7a84a958f847a91f491cdb9908192b9a338\n");
     std::fs::write(&path, &on_disk).unwrap();
 
-    let output = dispatch_tool(
-        &orch,
-        &read_request(&format!("file:{}", path.display())),
-        &cursors,
-    )
-    .await
-    .into_inner();
+    let output = dispatch_tool(&orch, &read_request(&format!("file:{}", path.display())))
+        .await
+        .into_inner();
 
     assert!(
         !output.content.contains(SECRET),

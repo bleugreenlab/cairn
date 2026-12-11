@@ -1018,10 +1018,9 @@ pub(super) async fn try_serve_batch(
         include_bodies: true,
         fence_ask: FenceAsk::Decline,
     };
-    let cursors = read::ReadCursorState::default();
     let composed = tokio::time::timeout(
         deadline,
-        read::compose_read(orch, request, &cursors, &targets, options),
+        read::compose_read(orch, request, &targets, options),
     )
     .await;
     let envelope = match composed {

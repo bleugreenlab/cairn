@@ -508,7 +508,6 @@ struct TestMcpRelay {
     orch: Orchestrator,
     executor_id: &'static str,
     generation: Arc<AtomicU64>,
-    read_cursors: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 /// Revokes a batch's callback context on the executor side when the batch ends.
@@ -558,7 +557,6 @@ impl TestMcpRelay {
             orch: orch.clone(),
             executor_id,
             generation,
-            read_cursors: Arc::default(),
         };
         let router = Router::new()
             .route("/api/mcp", post(relay_test_callback))
@@ -753,9 +751,7 @@ async fn answer_resident(
         content,
         reminders,
         refusal,
-    } = dispatch_tool(&relay.orch, &request, &relay.read_cursors)
-        .await
-        .into_inner();
+    } = dispatch_tool(&relay.orch, &request).await.into_inner();
     Json(McpCallbackResponse {
         result: content,
         artifact_uri: None,
@@ -809,9 +805,7 @@ async fn answer_batch(
         content,
         reminders,
         refusal,
-    } = dispatch_tool(&relay.orch, &request, &relay.read_cursors)
-        .await
-        .into_inner();
+    } = dispatch_tool(&relay.orch, &request).await.into_inner();
     Json(McpCallbackResponse {
         result: content,
         artifact_uri: None,

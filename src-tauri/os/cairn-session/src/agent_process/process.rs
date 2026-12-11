@@ -323,15 +323,10 @@ pub struct RunHandle {
     pub credential_feed: Option<FeedRegistration>,
     /// Set when a turn-ending artifact/tool should trigger a boundary interrupt.
     pub terminal_tool_called: Arc<AtomicBool>,
-    /// cairn:// resources this run has read.
-    /// Lazily seeded once from prior events, then appended on each read.
-    pub consumed_uris: Arc<Mutex<HashSet<String>>>,
     /// Shared only with snapshots of the current turn. Retired snapshots keep
     /// their disposition after a successor installs its own cell.
     turn_accounting_only: Arc<AtomicBool>,
     turn_forward: Arc<Mutex<ProviderOwnerLink>>,
-    /// Whether `consumed_uris` has been seeded from prior events yet.
-    pub consumed_seeded: Arc<AtomicBool>,
     /// The session position vector used at the last recommendation. The
     /// reserved for semantic surfacing; only changes when the live position moves;
     /// a run of reads with an unchanged position recommends only on the first.
@@ -361,8 +356,7 @@ pub struct RunHandle {
     /// artifact blocks (which derive from the artifact's schema, not the static
     /// contract) never collapse into one another.
     ///
-    /// Deliberately NOT event-seeded (unlike `consumed_uris`): an empty set
-    /// after a cold host restart correctly re-shows blocks into the freshly
+    /// Deliberately NOT event-seeded: an empty set after a cold host restart correctly re-shows blocks into the freshly
     /// re-dispatched context. Compaction keeps the live process (and this set)
     /// up, which is exactly why the pointer must stay reachable one read away.
     seen_affordances: Arc<Mutex<HashSet<u64>>>,
@@ -435,10 +429,8 @@ impl RunHandle {
             account_id: None,
             credential_feed: None,
             terminal_tool_called: Arc::new(AtomicBool::new(false)),
-            consumed_uris: Arc::new(Mutex::new(HashSet::new())),
             turn_accounting_only: Arc::new(AtomicBool::new(false)),
             turn_forward: Arc::new(Mutex::new(ProviderOwnerLink::default())),
-            consumed_seeded: Arc::new(AtomicBool::new(false)),
             last_recommend_pos: Arc::new(Mutex::new(None)),
             turn_poll_counts: Arc::new(Mutex::new(TurnPollCounts::default())),
             callback_arrivals: Some(HashMap::new()),
@@ -1900,25 +1892,6 @@ impl AgentProcessState {
         result
     }
 
-    /// Record that a run read a cairn:// resource (adds to the consumed-set).
-    pub fn note_read(&self, run_id: &str, uri: &str) {
-        if let Ok(processes) = self.processes.lock() {
-            if let Some(process) = processes.get(run_id) {
-                if let Ok(mut consumed) = process.consumed_uris.lock() {
-                    consumed.insert(uri.to_string());
-                }
-            }
-        }
-    }
-
-    /// Snapshot the consumed-set for a run, if the run exists.
-    pub fn consumed_uris(&self, run_id: &str) -> Option<HashSet<String>> {
-        let processes = self.processes.lock().ok()?;
-        let process = processes.get(run_id)?;
-        let consumed = process.consumed_uris.lock().ok()?;
-        Some(consumed.clone())
-    }
-
     /// Record which affordance-block content hashes have already been shown this
     /// session and return the subset of `hashes` that were *already* present
     /// (those collapse to a pointer). Newly-seen hashes are inserted, so a later
@@ -1964,33 +1937,6 @@ impl AgentProcessState {
         for hash in hashes {
             seen.remove(hash);
         }
-    }
-
-    /// Bulk-add URIs to a run's consumed-set (used for one-time event seeding).
-    pub fn extend_consumed(&self, run_id: &str, uris: impl IntoIterator<Item = String>) {
-        if let Ok(processes) = self.processes.lock() {
-            if let Some(process) = processes.get(run_id) {
-                if let Ok(mut consumed) = process.consumed_uris.lock() {
-                    consumed.extend(uris);
-                }
-            }
-        }
-    }
-
-    /// Atomically claim the one-time consumed-set seed for a run. Returns `true`
-    /// to exactly one caller (the first), which then seeds from prior events;
-    /// subsequent calls return `false`. Returns `false` if the run is unknown.
-    pub fn claim_consumed_seed(&self, run_id: &str) -> bool {
-        let Ok(processes) = self.processes.lock() else {
-            return false;
-        };
-        let Some(process) = processes.get(run_id) else {
-            return false;
-        };
-        process
-            .consumed_seeded
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
     }
 
     /// Whether the live position has moved since the last recommendation. On a
@@ -2950,14 +2896,6 @@ mod tests {
         assert_eq!(state.mark_affordances_seen("run-2", &[10]), HashSet::new());
         // Unknown run: nothing seen, nothing recorded.
         assert_eq!(state.mark_affordances_seen("ghost", &[10]), HashSet::new());
-    }
-
-    #[test]
-    fn test_claim_consumed_seed_once() {
-        let state = state_with_run("run-1");
-        assert!(state.claim_consumed_seed("run-1"));
-        assert!(!state.claim_consumed_seed("run-1"));
-        assert!(!state.claim_consumed_seed("ghost"));
     }
 
     #[test]

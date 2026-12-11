@@ -4,8 +4,7 @@
 use crate::common;
 use crate::question_late_answer_resume_fixtures::*;
 use cairn_core::internal::dispatch::dispatch_tool;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// The asking job's own `?wait` read hands it the answer, so its boundary does
 /// not repeat it. Another job's reader takes nothing: the asker is still untold.
@@ -38,9 +37,8 @@ async fn a_wait_read_by_the_asking_job_takes_the_boundary_delivery() {
     answer_q1(&orch, "Option A")
         .await
         .expect("the answer applies");
-    let cursors = Mutex::new(HashMap::new());
 
-    let foreign = dispatch_tool(&orch, &model_call(Some("run-other"), &[WAIT]), &cursors)
+    let foreign = dispatch_tool(&orch, &model_call(Some("run-other"), &[WAIT]))
         .await
         .into_inner();
     assert!(
@@ -54,7 +52,7 @@ async fn a_wait_read_by_the_asking_job_takes_the_boundary_delivery() {
         "and leaves the asker's delivery"
     );
 
-    let own = dispatch_tool(&orch, &model_call(Some("run-1"), &[WAIT]), &cursors)
+    let own = dispatch_tool(&orch, &model_call(Some("run-1"), &[WAIT]))
         .await
         .into_inner();
     assert!(

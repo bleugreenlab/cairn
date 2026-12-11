@@ -19,8 +19,7 @@ use cairn_core::messages::queued::Delivery;
 use cairn_core::models::question::{PromptAnswers, QuestionAnswer};
 use cairn_core::turns::queries::ResolutionProvenance;
 use cairn_db::turso::params;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// How the asking turn stands when the answer arrives.
 pub struct Asked {
@@ -148,8 +147,7 @@ pub fn model_call(run_id: Option<&str>, paths: &[&str]) -> McpCallbackRequest {
 
 /// How many of this tool boundary's reminders carry q-1's answer.
 pub async fn answers_at_boundary(orch: &Orchestrator) -> usize {
-    let cursors = Mutex::new(HashMap::new());
-    let output = dispatch_tool(orch, &model_call(Some("run-1"), &[]), &cursors)
+    let output = dispatch_tool(orch, &model_call(Some("run-1"), &[]))
         .await
         .into_inner();
     output

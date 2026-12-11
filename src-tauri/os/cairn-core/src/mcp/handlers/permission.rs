@@ -3978,13 +3978,7 @@ async fn re_dispatch_output(
         // allow we re-run the batch (idempotent reads) so the approved target now
         // resolves alongside the rest.
         "read_batch" => {
-            let read_cursors = std::sync::Mutex::new(std::collections::HashMap::new());
-            Box::pin(crate::mcp::handlers::read::handle_read_batch(
-                orch,
-                request,
-                &read_cursors,
-            ))
-            .await
+            Box::pin(crate::mcp::handlers::read::handle_read_batch(orch, request)).await
         }
         // `write` is the current verb; `change` is the legacy name a crossing
         // suspended before the rename may still carry.

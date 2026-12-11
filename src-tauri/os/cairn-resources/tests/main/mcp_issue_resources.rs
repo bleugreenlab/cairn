@@ -285,7 +285,6 @@ async fn a_char_offset_continuation_advances_through_a_markdown_artifact_line() 
         .await
         .unwrap();
 
-    let cursors = std::sync::Mutex::new(std::collections::HashMap::new());
     let mut target = "cairn://p/mcp/1/1/builder/artifact".to_string();
     let mut resumed_at = 0usize;
     let mut pages = 0;
@@ -299,7 +298,7 @@ async fn a_char_offset_continuation_advances_through_a_markdown_artifact_line() 
             payload,
             ..Default::default()
         };
-        let content = dispatch_tool(&fixture.orch, &request, &cursors)
+        let content = dispatch_tool(&fixture.orch, &request)
             .await
             .into_inner()
             .content;

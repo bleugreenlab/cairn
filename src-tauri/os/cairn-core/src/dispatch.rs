@@ -941,11 +941,10 @@ pub fn observe_callback_arrival(
 pub async fn dispatch_tool(
     orch: &crate::orchestrator::Orchestrator,
     request: &crate::mcp::types::McpCallbackRequest,
-    read_cursors: &std::sync::Mutex<std::collections::HashMap<String, usize>>,
 ) -> ObservedSafe<DispatchOutput> {
     // A task-local scope holds its child by value; keep the served call out
     // of both this poll frame and the scope's frame in unoptimized builds.
-    let future = off_frame(|| serve_tool(orch, request, read_cursors));
+    let future = off_frame(|| serve_tool(orch, request));
     let output = if crate::mcp::handlers::write::is_change_tool_name(&request.tool) {
         crate::mcp::handlers::write::replay::scope_delivery(future).await
     } else {
@@ -971,7 +970,6 @@ pub async fn dispatch_tool(
 async fn serve_tool(
     orch: &crate::orchestrator::Orchestrator,
     request: &crate::mcp::types::McpCallbackRequest,
-    read_cursors: &std::sync::Mutex<std::collections::HashMap<String, usize>>,
 ) -> ObservedSafe<DispatchOutput> {
     // An enrolled outside agent is judged first, before anything reads a run
     // or a thread it may have claimed: a refusal here costs no side effects
@@ -1105,16 +1103,13 @@ async fn serve_tool(
     let (content, reminders) = match &final_delivery {
         Some(slot) => {
             let content = FINAL_DELIVERY
-                .scope(
-                    std::sync::Arc::clone(slot),
-                    execute_tool(orch, &checked, read_cursors),
-                )
+                .scope(std::sync::Arc::clone(slot), execute_tool(orch, &checked))
                 .await;
             slot.claim(orch, final_structure_bytes(&request.tool, &content))
                 .await;
             (content, slot.take_reminders().await)
         }
-        None => (execute_tool(orch, &checked, read_cursors).await, Vec::new()),
+        None => (execute_tool(orch, &checked).await, Vec::new()),
     };
 
     // Final-response crossing. One construction point for every branch above, so
@@ -1723,7 +1718,6 @@ async fn load_run_ownership(
 async fn execute_tool(
     orch: &crate::orchestrator::Orchestrator,
     checked: &CheckedInvocation<'_, crate::mcp::types::McpCallbackRequest>,
-    read_cursors: &std::sync::Mutex<std::collections::HashMap<String, usize>>,
 ) -> String {
     let request = checked.request();
     match request.tool.as_str() {
@@ -1751,8 +1745,7 @@ async fn execute_tool(
         }
         "read" => off_frame(|| crate::mcp::handlers::read::handle_read_file(orch, request)).await,
         "read_batch" => {
-            off_frame(|| crate::mcp::handlers::read::handle_read_batch(orch, request, read_cursors))
-                .await
+            off_frame(|| crate::mcp::handlers::read::handle_read_batch(orch, request)).await
         }
 
         // Host process introspection for `cairn://dev/pid`, which relays this to
@@ -1777,10 +1770,7 @@ async fn execute_tool(
 
         // Resource tools
         "read_resource" => {
-            off_frame(|| {
-                crate::mcp::handlers::resources::handle_read_resource(orch, request, read_cursors)
-            })
-            .await
+            off_frame(|| crate::mcp::handlers::resources::handle_read_resource(orch, request)).await
         }
         "read_issue_resource" => {
             off_frame(|| {
@@ -2907,8 +2897,7 @@ mod tests {
         let mut request = terminal_read_request("run-1", serde_json::json!(["cairn:~/todos"]));
         request.tool_use_id = Some("exec-9".into());
 
-        let cursors = std::sync::Mutex::new(std::collections::HashMap::new());
-        let _ = dispatch_tool(&orch, &request, &cursors).await;
+        let _ = dispatch_tool(&orch, &request).await;
 
         let events = witness.events.lock().unwrap().clone();
         assert_eq!(events.len(), 2, "{events:?}");
@@ -3139,8 +3128,7 @@ mod job_process_tests {
         orch: &crate::orchestrator::Orchestrator,
         request: &McpCallbackRequest,
     ) -> DispatchOutput {
-        let cursors = std::sync::Mutex::new(std::collections::HashMap::new());
-        dispatch_tool(orch, request, &cursors).await.into_inner()
+        dispatch_tool(orch, request).await.into_inner()
     }
 
     async fn resolved_run(

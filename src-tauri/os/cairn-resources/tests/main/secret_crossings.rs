@@ -15,7 +15,7 @@ use cairn_core::internal::dispatch::dispatch_tool;
 async fn credential_shaped_content_that_is_not_registered_reaches_the_handler() {
     const SECRET: &str = "unrelated-Bn9Fj3Xq7Mc5Ht";
     let _guard = register("crossing-control", SECRET);
-    let (_temp, orch, cursors) = fixture().await;
+    let (_temp, orch) = fixture().await;
     // A write resolves its run's job and home before it applies anything, so
     // this run needs a real one: a job with no branch of its own, whose
     // commit posture refuses below.
@@ -38,7 +38,7 @@ async fn credential_shaped_content_that_is_not_registered_reaches_the_handler() 
     let content = "api_key: ${LINEAR_KEY}\nAuthorization: Bearer abcdefghijklmnop\n";
     let request = write_request(&format!("file:{}", target.display()), content);
 
-    let output = dispatch_tool(&orch, &request, &cursors).await.into_inner();
+    let output = dispatch_tool(&orch, &request).await.into_inner();
     assert!(
         !output.content.contains("was refused"),
         "structural shapes must never reject an authored write: {}",

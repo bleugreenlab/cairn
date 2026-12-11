@@ -6,9 +6,6 @@
 //! layer, append shared
 //! affordances once after truncation, and return a [`ReadBatchEnvelope`].
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-
 use cairn_common::query::{encode_query_params, split_target_query, QueryParam};
 use cairn_common::read::{NaturalUnit, ReadBatchEnvelope, ReadSegment, SegmentKind, SegmentMeta};
 use cairn_uri::{parse_uri, CairnResource};
@@ -18,8 +15,6 @@ use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 
 use super::{error_segment, view, FenceAsk, Produced};
-
-pub type ReadCursorState = Mutex<HashMap<String, usize>>;
 
 #[derive(Debug, Deserialize)]
 struct ReadBatchPayload {
@@ -32,12 +27,8 @@ struct ReadBatchPayload {
 
 /// Handle a `read_batch` callback: classify, produce, and assemble under
 /// [`read_budget_for`].
-pub async fn handle_read_batch(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    read_cursors: &ReadCursorState,
-) -> String {
-    read_batch(orch, request, read_cursors, read_budget_for(orch, request)).await
+pub async fn handle_read_batch(orch: &Orchestrator, request: &McpCallbackRequest) -> String {
+    read_batch(orch, request, read_budget_for(orch, request)).await
 }
 
 /// The budget a `read_batch` callback composes under. The read budget is the
@@ -71,7 +62,6 @@ pub fn read_budget_for(orch: &Orchestrator, request: &McpCallbackRequest) -> vie
 pub async fn read_batch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-    read_cursors: &ReadCursorState,
     budget: view::ReadBudget,
 ) -> String {
     let payload: ReadBatchPayload = match crate::mcp::handlers::parse_payload(request) {
@@ -87,7 +77,7 @@ pub async fn read_batch(
         include_bodies: payload.include_bodies,
         fence_ask: FenceAsk::Ask,
     };
-    match compose_read(orch, request, read_cursors, &payload.paths, options).await {
+    match compose_read(orch, request, &payload.paths, options).await {
         Composed::Envelope(envelope) => serde_json::to_string(&envelope)
             .unwrap_or_else(|error| format!("Failed to serialize read batch: {error}")),
         Composed::Suspended(message)
@@ -127,7 +117,6 @@ pub enum Composed {
 pub async fn compose_read(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-    read_cursors: &ReadCursorState,
     paths: &[String],
     options: ReadOptions,
 ) -> Composed {
@@ -139,7 +128,7 @@ pub async fn compose_read(
         // Each target's production time goes on the callback's answered log
         // line, in input order, named by family.
         let started = std::time::Instant::now();
-        let produced = produce_segment(orch, request, read_cursors, path, options.fence_ask).await;
+        let produced = produce_segment(orch, request, path, options.fence_ask).await;
         crate::mcp::answer_timeline::record_phase(target_family(path), started.elapsed());
         match produced {
             Produced::Segment(segment) => segments.push(segment),
@@ -289,7 +278,7 @@ pub async fn compose_read(
         }
         for (index, target) in rereads {
             let Produced::Segment(mut smaller) =
-                produce_segment(orch, request, read_cursors, &target, options.fence_ask).await
+                produce_segment(orch, request, &target, options.fence_ask).await
             else {
                 return Composed::Envelope(envelope);
             };
@@ -363,7 +352,6 @@ pub(crate) fn is_run_less_readable(target: &str) -> bool {
 async fn produce_segment(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-    read_cursors: &ReadCursorState,
     target: &str,
     fence_ask: FenceAsk,
 ) -> Produced {
@@ -425,7 +413,7 @@ async fn produce_segment(
     }
     let target = normalized.as_str();
     if is_cairn_resource_target(target) {
-        let mut segment = produce_resource_segment(orch, request, read_cursors, target).await;
+        let mut segment = produce_resource_segment(orch, request, target).await;
         if crate::resource_support::home::is_home_relative_target(requested_target) {
             let identity = requested_target
                 .split('?')
@@ -894,7 +882,6 @@ async fn produce_web_segment(
 async fn produce_resource_segment(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-    read_cursors: &ReadCursorState,
     target: &str,
 ) -> ReadSegment {
     let absolute = if crate::resource_support::home::is_home_relative_target(target) {
@@ -912,9 +899,9 @@ async fn produce_resource_segment(
     let Some((canonical, adjustment)) =
         crate::threads::aliases::canonical_target(&orch.db, &absolute).await
     else {
-        return produce_resource_segment_at(orch, request, read_cursors, target).await;
+        return produce_resource_segment_at(orch, request, target).await;
     };
-    let mut segment = produce_resource_segment_at(orch, request, read_cursors, &canonical).await;
+    let mut segment = produce_resource_segment_at(orch, request, &canonical).await;
     segment.meta.adjustments.insert(0, adjustment.to_string());
     segment
 }
@@ -922,7 +909,6 @@ async fn produce_resource_segment(
 async fn produce_resource_segment_at(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-    read_cursors: &ReadCursorState,
     target: &str,
 ) -> ReadSegment {
     // Resolve a deictic (`cairn:~` / `cairn:@`) target before classifying it:
@@ -963,8 +949,7 @@ async fn produce_resource_segment_at(
         })
         .map(|note| note.to_string());
     if terminal_resource {
-        let mut segment =
-            produce_terminal_segment(orch, request, read_cursors, target, &resolved_target).await;
+        let mut segment = produce_terminal_segment(orch, request, target, &resolved_target).await;
         segment.meta.adjustments.extend(window_note);
         return segment;
     }
@@ -1136,7 +1121,6 @@ async fn produce_resource_segment_at(
 async fn produce_terminal_segment(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-    read_cursors: &ReadCursorState,
     target: &str,
     resolved_target: &str,
 ) -> ReadSegment {
@@ -1164,12 +1148,7 @@ async fn produce_terminal_segment(
         origin: None,
         callback_id: request.callback_id.clone(),
     };
-    let raw = crate::mcp::handlers::resources::handle_read_resource(
-        orch,
-        &resource_request,
-        read_cursors,
-    )
-    .await;
+    let raw = crate::mcp::handlers::resources::handle_read_resource(orch, &resource_request).await;
 
     // The handler returns a structured result: surface its errors as error
     // segments, otherwise window/grep the `output` text.
@@ -1367,8 +1346,7 @@ pub mod testing {
             origin: None,
             callback_id: None,
         };
-        let cursors = Mutex::new(HashMap::new());
-        let result = handle_read_batch(orch, &request, &cursors).await;
+        let result = handle_read_batch(orch, &request).await;
         let envelope: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
         envelope.text
     }
@@ -1461,8 +1439,7 @@ pub mod testing {
             origin: None,
             callback_id: None,
         };
-        let cursors = Mutex::new(HashMap::new());
-        let result = handle_read_batch(orch, &request, &cursors).await;
+        let result = handle_read_batch(orch, &request).await;
         serde_json::from_str(&result).unwrap()
     }
 }
@@ -1682,8 +1659,7 @@ mod tests {
             origin: None,
             callback_id: None,
         };
-        let cursors = Mutex::new(HashMap::new());
-        let result = handle_read_batch(&orch, &request, &cursors).await;
+        let result = handle_read_batch(&orch, &request).await;
         let envelope: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
 
         // Both targets are represented, in order.
@@ -1726,8 +1702,7 @@ mod tests {
             origin: None,
             callback_id: None,
         };
-        let cursors = Mutex::new(HashMap::new());
-        let structured_raw = handle_read_batch(&orch, &structured_request, &cursors).await;
+        let structured_raw = handle_read_batch(&orch, &structured_request).await;
         let structured: ReadBatchEnvelope = serde_json::from_str(&structured_raw).unwrap();
         let bodies = structured.bodies.as_ref().expect("opt-in bodies");
 
@@ -1752,7 +1727,7 @@ mod tests {
             })),
             ..structured_request
         };
-        let plain_raw = handle_read_batch(&orch, &plain_request, &cursors).await;
+        let plain_raw = handle_read_batch(&orch, &plain_request).await;
         let plain_json: serde_json::Value = serde_json::from_str(&plain_raw).unwrap();
         assert!(plain_json.get("bodies").is_none());
         let plain: ReadBatchEnvelope = serde_json::from_str(&plain_raw).unwrap();
@@ -1825,7 +1800,6 @@ mod tests {
         // in the target they come from.
         let huge: String = (0..30_000).map(|i| format!("{i:09} ")).collect();
         std::fs::write(worktree.path().join("huge.rs"), &huge).unwrap();
-        let cursors = Mutex::new(HashMap::new());
         let read = |origin: Option<&str>, run_id: Option<&str>| {
             let mut payload =
                 serde_json::json!({"paths": ["file:huge.rs"], "include_bodies": true});
@@ -1851,7 +1825,7 @@ mod tests {
                 "{run_id}"
             );
             let request = read(Some(MODEL_FACING_ORIGIN), Some(run_id));
-            let raw = handle_read_batch(&orch, &request, &cursors).await;
+            let raw = handle_read_batch(&orch, &request).await;
             let envelope: ReadBatchEnvelope = serde_json::from_str(&raw).unwrap();
             assert!(envelope.segments[0].truncated, "{run_id}");
             assert!(
@@ -1890,7 +1864,7 @@ mod tests {
         );
 
         for origin in [Some("cli"), None] {
-            let raw = handle_read_batch(&orch, &read(origin, None), &cursors).await;
+            let raw = handle_read_batch(&orch, &read(origin, None)).await;
             let envelope: ReadBatchEnvelope = serde_json::from_str(&raw).unwrap();
             assert!(!envelope.segments[0].truncated, "{origin:?}");
             assert!(
@@ -2002,8 +1976,7 @@ mod tests {
             origin: None,
             callback_id: None,
         };
-        let cursors = Mutex::new(HashMap::new());
-        serde_json::from_str(&handle_read_batch(orch, &request, &cursors).await).unwrap()
+        serde_json::from_str(&handle_read_batch(orch, &request).await).unwrap()
     }
     #[tokio::test]
     async fn glob_header_counts_matched_files_not_rendered_lines() {
@@ -2077,8 +2050,7 @@ mod tests {
             origin: None,
             callback_id: None,
         };
-        let cursors = Mutex::new(HashMap::new());
-        let result = handle_read_batch(&orch, &request, &cursors).await;
+        let result = handle_read_batch(&orch, &request).await;
         let envelope: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
         let text = envelope.text;
         assert!(!text.contains("[error]"), "{text}");
@@ -2099,7 +2071,7 @@ mod tests {
             ]}),
             ..request
         };
-        let result = handle_read_batch(&orch, &request, &cursors).await;
+        let result = handle_read_batch(&orch, &request).await;
         let envelope: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
         assert_eq!(
             envelope.segments[0].grep_shown,
@@ -2135,7 +2107,7 @@ mod tests {
                 }),
                 ..request.clone()
             };
-            let result = handle_read_batch(&orch, &request, &cursors).await;
+            let result = handle_read_batch(&orch, &request).await;
             let envelope: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
             assert!(!envelope.text.contains("[error]"), "{}", envelope.text);
             let bodies = envelope.bodies.unwrap();
@@ -2159,7 +2131,7 @@ mod tests {
             ]}),
             ..request
         };
-        let result = handle_read_batch(&orch, &request, &cursors).await;
+        let result = handle_read_batch(&orch, &request).await;
         let envelope: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
         assert_eq!(envelope.segments[0].kind, SegmentKind::Error);
         assert_ne!(envelope.segments[1].kind, SegmentKind::Error);
@@ -2203,7 +2175,6 @@ mod tests {
 
         let orch = orch_in(home.path().to_path_buf()).await;
         seed_home_run_at(&orch, &repo.display().to_string()).await;
-        let cursors = Mutex::new(HashMap::new());
         let read = |paths: Vec<&str>| McpCallbackRequest {
             cwd: tempfile::tempdir().unwrap().keep().display().to_string(),
             run_id: Some("run-rb".to_string()),
@@ -2231,7 +2202,7 @@ mod tests {
                 "the other revision",
             ),
         ] {
-            let raw = handle_read_batch(&orch, &read(vec![bare, explicit]), &cursors).await;
+            let raw = handle_read_batch(&orch, &read(vec![bare, explicit])).await;
             let envelope: ReadBatchEnvelope = serde_json::from_str(&raw).unwrap();
             assert!(!envelope.text.contains("[error]"), "{}", envelope.text);
             let bodies = envelope.bodies.as_ref().unwrap();
@@ -2253,7 +2224,7 @@ mod tests {
 
         // A path missing only its leading directory, which exactly one file
         // ends in, reads that file and names both changes.
-        let raw = handle_read_batch(&orch, &read(vec!["deep/x.rs"]), &cursors).await;
+        let raw = handle_read_batch(&orch, &read(vec!["deep/x.rs"])).await;
         let envelope: ReadBatchEnvelope = serde_json::from_str(&raw).unwrap();
         assert!(envelope.text.contains("fn needle"), "{}", envelope.text);
         assert_eq!(
@@ -2273,7 +2244,6 @@ mod tests {
                 "nowhere?glob=**/*.rs",
                 "/etc/hosts",
             ]),
-            &cursors,
         )
         .await;
         let envelope: ReadBatchEnvelope = serde_json::from_str(&raw).unwrap();
@@ -2495,22 +2465,20 @@ omega-24')",
             include_bodies: false,
             fence_ask: FenceAsk::Ask,
         };
-        let cursors = Mutex::new(HashMap::new());
         let paths = [
             "file:a.txt".to_string(),
             "https://example.com".to_string(),
             "ftp://x".to_string(),
         ];
-        let (composed, timeline) = crate::mcp::answer_timeline::scope(compose_read(
-            &orch, &request, &cursors, &paths, options,
-        ))
-        .await;
+        let (composed, timeline) =
+            crate::mcp::answer_timeline::scope(compose_read(&orch, &request, &paths, options))
+                .await;
         assert!(matches!(composed, Composed::Envelope(_)));
         let names: Vec<&str> = timeline.phases.iter().map(|(name, _)| *name).collect();
         assert_eq!(names, ["file", "web", "other"]);
 
         // Outside an answer scope, recording is a no-op.
-        let unscoped = compose_read(&orch, &request, &cursors, &paths, options).await;
+        let unscoped = compose_read(&orch, &request, &paths, options).await;
         assert!(matches!(unscoped, Composed::Envelope(_)));
     }
 
@@ -2540,8 +2508,7 @@ omega-24')",
             include_bodies: true,
             fence_ask: FenceAsk::Ask,
         };
-        let cursors = Mutex::new(HashMap::new());
-        match compose_read(orch, &request, &cursors, &[target.to_string()], options).await {
+        match compose_read(orch, &request, &[target.to_string()], options).await {
             Composed::Envelope(envelope) => (
                 envelope.segments[0].kind,
                 envelope.bodies.expect("bodies requested")[0].clone(),

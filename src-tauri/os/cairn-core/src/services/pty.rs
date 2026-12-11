@@ -148,8 +148,10 @@ pub struct PtySession {
     /// Executor-hosted terminal authority. When present, input, resize, and stop
     /// route through the residency instead of local process handles.
     pub lease: Option<LeaseTerminalBinding>,
-    /// Output buffer for late attachment (agent terminals only)
-    pub output_buffer: Option<Arc<Mutex<VecDeque<u8>>>>,
+    /// Live output and the `?new=true` read cursor (agent terminals only).
+    /// The cursor lives here so it is claimed under the buffer's own lock and
+    /// goes away with the session.
+    pub output_buffer: Option<Arc<Mutex<OutputRing>>>,
     /// Whether this session was spawned by an agent (vs user)
     #[allow(dead_code)]
     pub is_agent_spawned: bool,
@@ -488,13 +490,80 @@ impl PtyPair for RealPtyPair {
     }
 }
 
-/// Manage a bounded output buffer.
+/// A terminal's live output: the last `capacity` bytes it wrote, a count of
+/// every byte it has ever written, and how far the `?new=true` read cursor has
+/// got in that count.
 ///
-/// This is pure logic extracted from the PTY reader for testability.
-pub fn update_output_buffer(buffer: &mut VecDeque<u8>, new_data: &[u8], max_size: usize) {
-    buffer.extend(new_data);
-    while buffer.len() > max_size {
-        buffer.pop_front();
+/// Positions are in the lifetime count, never in the ring, because the ring's
+/// contents slide once it is full: an index into them stops meaning anything
+/// after the first wrap.
+#[derive(Debug)]
+pub struct OutputRing {
+    bytes: VecDeque<u8>,
+    capacity: usize,
+    written: u64,
+    read_cursor: u64,
+}
+
+/// What one `?new=true` read claims from an [`OutputRing`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOutput {
+    /// Where the claimed bytes start in [`OutputRing::to_vec`].
+    pub offset: usize,
+    /// Bytes written after the previous claim that the ring overwrote before
+    /// this one.
+    pub dropped: u64,
+}
+
+impl Default for OutputRing {
+    fn default() -> Self {
+        Self::with_capacity(MAX_BUFFER_SIZE)
+    }
+}
+
+impl OutputRing {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            bytes: VecDeque::new(),
+            capacity,
+            written: 0,
+            read_cursor: 0,
+        }
+    }
+
+    pub fn push(&mut self, data: &[u8]) {
+        self.written += data.len() as u64;
+        let kept = &data[data.len().saturating_sub(self.capacity)..];
+        let overflow = (self.bytes.len() + kept.len()).saturating_sub(self.capacity);
+        self.bytes.drain(..overflow);
+        self.bytes.extend(kept);
+    }
+
+    pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, u8> {
+        self.bytes.iter()
+    }
+
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.bytes.iter().copied().collect()
+    }
+
+    /// Every byte ever pushed, including those the ring no longer holds.
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+
+    /// Claim everything written since the previous claim and move the cursor
+    /// to the end. A cursor the ring has overtaken is clamped to the oldest
+    /// byte still held, and the bytes lost between the two are counted.
+    pub fn claim_new(&mut self) -> NewOutput {
+        let start = self.written - self.bytes.len() as u64;
+        let from = self.read_cursor.max(start);
+        let claim = NewOutput {
+            offset: (from - start) as usize,
+            dropped: start.saturating_sub(self.read_cursor),
+        };
+        self.read_cursor = self.written;
+        claim
     }
 }
 
@@ -506,7 +575,7 @@ pub fn read_pty_loop<R: Read, FData, FExit>(
     mut reader: R,
     mut on_data: FData,
     mut on_exit: FExit,
-    mut buffer: Option<&mut VecDeque<u8>>,
+    mut buffer: Option<&mut OutputRing>,
 ) where
     FData: FnMut(&str),
     FExit: FnMut(Option<i32>),
@@ -526,7 +595,7 @@ pub fn read_pty_loop<R: Read, FData, FExit>(
 
                 // Buffer output if buffer provided
                 if let Some(ref mut output_buffer) = buffer.as_deref_mut() {
-                    update_output_buffer(output_buffer, &buf[..n], MAX_BUFFER_SIZE);
+                    output_buffer.push(&buf[..n]);
                 }
             }
             Err(_) => {
@@ -615,31 +684,58 @@ mod tests {
     }
 
     // =========================================================================
-    // update_output_buffer tests
+    // OutputRing tests
     // =========================================================================
 
     #[test]
-    fn update_output_buffer_exactly_at_limit() {
-        let mut buffer = VecDeque::new();
-        update_output_buffer(&mut buffer, b"12345", 5);
-        assert_eq!(buffer.len(), 5);
-
-        // Adding one more should evict oldest
-        update_output_buffer(&mut buffer, b"A", 5);
-        assert_eq!(buffer.len(), 5);
-        let result: Vec<u8> = buffer.iter().copied().collect();
-        assert_eq!(result, b"2345A");
+    fn output_ring_keeps_the_last_capacity_bytes_and_counts_them_all() {
+        let mut ring = OutputRing::with_capacity(5);
+        ring.push(b"12345");
+        ring.push(b"A");
+        assert_eq!(ring.to_vec(), b"2345A");
+        ring.push(b"1234567890");
+        assert_eq!(ring.to_vec(), b"67890");
+        assert_eq!(ring.written(), 16);
     }
 
+    /// A cursor the ring has overtaken is clamped to the oldest byte still
+    /// held, and the claim counts what was lost in between.
     #[test]
-    fn update_output_buffer_data_larger_than_max() {
-        let mut buffer = VecDeque::new();
-        update_output_buffer(&mut buffer, b"1234567890", 5);
-
-        // Buffer should be trimmed to last 5 bytes
-        assert_eq!(buffer.len(), 5);
-        let result: Vec<u8> = buffer.iter().copied().collect();
-        assert_eq!(result, b"67890");
+    fn output_ring_claims_from_the_cursor_and_clamps_a_cursor_behind_it() {
+        let mut ring = OutputRing::with_capacity(5);
+        ring.push(b"abc");
+        assert_eq!(
+            ring.claim_new(),
+            NewOutput {
+                offset: 0,
+                dropped: 0
+            }
+        );
+        ring.push(b"de");
+        assert_eq!(
+            ring.claim_new(),
+            NewOutput {
+                offset: 3,
+                dropped: 0
+            }
+        );
+        assert_eq!(
+            ring.claim_new(),
+            NewOutput {
+                offset: 5,
+                dropped: 0
+            }
+        );
+        // Cursor at 5; seven more bytes leave the ring holding 7..12.
+        ring.push(b"fghijkl");
+        assert_eq!(
+            ring.claim_new(),
+            NewOutput {
+                offset: 0,
+                dropped: 2
+            }
+        );
+        assert_eq!(ring.to_vec(), b"hijkl");
     }
 
     // =========================================================================
@@ -692,12 +788,11 @@ mod tests {
     #[test]
     fn read_pty_loop_buffers_output() {
         let input = Cursor::new(b"data to buffer");
-        let mut buffer = VecDeque::new();
+        let mut buffer = OutputRing::default();
 
         read_pty_loop(input, |_| {}, |_| {}, Some(&mut buffer));
 
-        let result: Vec<u8> = buffer.iter().copied().collect();
-        assert_eq!(result, b"data to buffer");
+        assert_eq!(buffer.to_vec(), b"data to buffer");
     }
 
     #[test]

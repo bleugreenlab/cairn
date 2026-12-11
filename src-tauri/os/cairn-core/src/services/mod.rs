@@ -46,8 +46,8 @@ pub use process::{
     SpawnConfig,
 };
 pub use pty::{
-    ensure_submitted_line, get_default_shell, read_pty_loop, scan_for_phrase, update_output_buffer,
-    CommandState, LeaseTerminalBinding, PhraseScan, PortableTerminalChild, PtyComponents,
+    ensure_submitted_line, get_default_shell, read_pty_loop, scan_for_phrase, CommandState,
+    LeaseTerminalBinding, NewOutput, OutputRing, PhraseScan, PortableTerminalChild, PtyComponents,
     PtyFactory, PtyPair, PtyResult, PtySession, PtyState, RealPtyFactory, RemoteTerminalChild,
     TerminalChild, TerminalOutputWatcher, MAX_BUFFER_SIZE, PHRASE_EXCERPT_MAX,
 };

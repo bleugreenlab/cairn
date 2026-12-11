@@ -3,8 +3,6 @@
 //! Provides the read_resource handler for terminal output.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Mutex;
 
 use crate::mcp::types::McpCallbackRequest;
 
@@ -13,10 +11,6 @@ use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_common::query::split_target_query;
 use cairn_db::turso::params;
 use cairn_uri::CairnResource;
-
-/// Type alias for read cursor state: session_id -> bytes_read
-/// Uses per-terminal cursor so reads "consume" output regardless of which run is reading.
-pub(crate) type ReadCursorState = Mutex<HashMap<String, usize>>;
 
 /// Terminal read result for read_resource response.
 ///
@@ -133,7 +127,6 @@ pub struct ReadResourcePayload {
 pub(crate) async fn handle_read_resource(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-    read_cursors: &ReadCursorState,
 ) -> String {
     let payload: ReadResourcePayload = match super::parse_payload(request) {
         Ok(payload) => payload,
@@ -200,7 +193,6 @@ pub(crate) async fn handle_read_resource(
 
     let (output, new_bytes, total_bytes, idle_secs) = get_buffer_content(
         orch,
-        read_cursors,
         &info.session_id,
         &info.status,
         consume,
@@ -836,11 +828,12 @@ async fn append_inline_annotations(_orch: &Orchestrator, _output: &mut String, _
 /// Returns (output, new_bytes, total_bytes, idle_secs). Idempotent reads
 /// (`consume == false`) return the whole buffer and leave the cursor untouched;
 /// incremental reads (`consume == true`) return bytes since the cursor and
-/// advance it.
+/// advance it. The cursor is the terminal's own (see `OutputRing`), shared by
+/// every reader and gone with the session; a read whose cursor the ring
+/// overtook leads with a line counting the bytes it lost.
 #[allow(clippy::too_many_arguments)]
 fn get_buffer_content(
     orch: &Orchestrator,
-    read_cursors: &ReadCursorState,
     session_id: &str,
     status: &str,
     consume: bool,
@@ -852,17 +845,23 @@ fn get_buffer_content(
         let session_arc = sessions.get(session_id)?;
         let session = session_arc.lock().ok()?;
         let buffer = session.output_buffer.as_ref()?;
-        let bytes: Vec<u8> = buffer.lock().ok()?.iter().copied().collect();
+        // Snapshot and claim under one acquisition, so two concurrent
+        // `?new=true` reads of one terminal claim disjoint ranges.
+        let (bytes, claim) = {
+            let mut ring = buffer.lock().ok()?;
+            let claim = consume.then(|| ring.claim_new());
+            (ring.to_vec(), claim)
+        };
         let idle = session
             .last_output_at
             .as_ref()
             .and_then(|ts| ts.lock().ok().map(|t| *t))
             .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
             .map(|d| d.as_secs() as i64);
-        Some((bytes, idle))
+        Some((bytes, claim, idle))
     })();
 
-    let (bytes, idle) = match snapshot {
+    let (bytes, claim, idle) = match snapshot {
         Some(value) => value,
         None => {
             // No live PTY session. For an exited terminal, serve the full
@@ -888,20 +887,11 @@ fn get_buffer_content(
         }
     };
 
-    // Read and advance the cursor under one acquisition, so two concurrent
-    // `?new=true` reads of one terminal claim disjoint ranges and a read with
-    // an older snapshot cannot move the cursor backward.
-    let start = {
-        let mut cursors = read_cursors.lock().unwrap_or_else(|e| e.into_inner());
-        let prior = cursors.get(session_id).copied().unwrap_or(0);
-        let (start, next) = claim_range(prior, bytes.len(), consume);
-        if consume {
-            cursors.insert(session_id.to_string(), next);
-        }
-        start
-    };
-
-    let (output, new_bytes, total_bytes) = render_buffer_slice(&bytes, start);
+    let (start, dropped) = claim.map_or((0, 0), |claim| (claim.offset, claim.dropped));
+    let (mut output, new_bytes, total_bytes) = render_buffer_slice(&bytes, start);
+    if dropped > 0 {
+        output = format!("{}\n{output}", dropped_output_note(dropped));
+    }
 
     let idle_secs = if total_bytes == 0 { None } else { idle };
     (output, new_bytes, total_bytes, idle_secs)
@@ -918,17 +908,14 @@ fn read_terminal_log(path: &std::path::Path) -> Option<String> {
     Some(strip_ansi_sequences(&String::from_utf8_lossy(&raw)))
 }
 
-/// The range one read of a `total`-byte snapshot claims, given the cursor
-/// `prior`: `(start, next_cursor)`. A non-consuming read takes the whole
-/// snapshot and leaves the cursor alone. A consuming read takes from the
-/// cursor to the end, and the cursor only moves forward, so a read whose
-/// snapshot predates the cursor claims nothing.
-fn claim_range(prior: usize, total: usize, consume: bool) -> (usize, usize) {
-    if consume {
-        (prior.min(total), prior.max(total))
-    } else {
-        (0, prior)
-    }
+/// The line a `?new=true` read leads with when the live buffer overwrote
+/// output before the read reached it.
+fn dropped_output_note(dropped: u64) -> String {
+    format!(
+        "[{dropped} bytes of output were overwritten before this read: the live buffer holds \
+         the last {} bytes, and more than that arrived since the previous ?new=true read]",
+        crate::services::MAX_BUFFER_SIZE
+    )
 }
 
 /// Render `bytes[start..]`. Returns (output, new_bytes, total_bytes).
@@ -1120,8 +1107,6 @@ fn strip_ansi_sequences(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use std::sync::Mutex as StdMutex;
 
     #[test]
     fn parse_accepts_universal_grammar_and_terminal_params() {
@@ -1165,62 +1150,115 @@ mod tests {
         parse_terminal_uri("cairn://p/cairn/1/1/builder/task/Explore/terminal").unwrap_err();
     }
 
-    #[test]
-    fn render_buffer_slice_is_idempotent_until_consumed() {
-        let bytes = b"hello\nworld\n";
-        // Idempotent: full buffer, cursor untouched, repeatable.
-        let (start1, cur1) = claim_range(0, bytes.len(), false);
-        let (out1, new1, total1) = render_buffer_slice(bytes, start1);
-        let (start2, cur2) = claim_range(cur1, bytes.len(), false);
-        let (out2, _new2, _total2) = render_buffer_slice(bytes, start2);
-        assert_eq!(out1, out2);
-        assert_eq!(cur1, 0);
-        assert_eq!(cur2, 0);
-        assert_eq!(new1, bytes.len());
-        assert_eq!(total1, bytes.len());
-        assert!(out1.contains("hello") && out1.contains("world"));
-
-        // Consume: first read returns all and advances; second returns nothing new.
-        let (start, next) = claim_range(0, bytes.len(), true);
-        let (_o, n_first, total) = render_buffer_slice(bytes, start);
-        assert_eq!(n_first, bytes.len());
-        assert_eq!(next, total);
-        let (start2, next2) = claim_range(next, bytes.len(), true);
-        let (o2, n_second, _t) = render_buffer_slice(bytes, start2);
-        assert_eq!(n_second, 0);
-        assert_eq!(next2, total);
-        assert_eq!(o2, "(no new output)");
+    /// A plain read is repeatable and leaves the cursor alone; `?new=true`
+    /// takes everything once, then reports nothing new.
+    #[tokio::test]
+    async fn plain_reads_are_idempotent_and_new_reads_consume() {
+        let orch = seeded_orch().await;
+        crate::mcp::handlers::terminal::transcript_session_for_test(&orch, "s-idem");
+        crate::mcp::handlers::terminal::announce_in_terminal(&orch, "s-idem", "hello\nworld\n");
+        let read = |consume| get_buffer_content(&orch, "s-idem", "running", consume, None, None);
+        let (plain, ..) = read(false);
+        assert_eq!(plain, "hello\nworld");
+        assert_eq!(read(false).0, plain);
+        let (first, new_bytes, total, _) = read(true);
+        assert_eq!((first.as_str(), new_bytes, total), ("hello\nworld", 12, 12));
+        assert_eq!(read(true).0, "(no new output)");
+        assert_eq!(read(false).0, plain);
     }
 
-    /// Two consuming reads of one terminal with snapshots of 100 and 120 bytes
-    /// claim disjoint ranges in either order, and the cursor ends at 120.
-    #[test]
-    fn concurrent_consuming_claims_are_disjoint_and_monotonic() {
-        for order in [[100, 120], [120, 100]] {
-            let mut cursor = 0;
-            let mut claimed = Vec::new();
-            for total in order {
-                let (start, next) = claim_range(cursor, total, true);
-                claimed.push(start..total.max(start));
-                cursor = next;
-            }
-            assert_eq!(cursor, 120, "{order:?}");
-            let [first, second] = [claimed[0].clone(), claimed[1].clone()];
-            assert!(
-                first.end <= second.start || second.is_empty(),
-                "{order:?}: {first:?} overlaps {second:?}"
-            );
-            let delivered: usize = claimed.iter().map(|range| range.len()).sum();
-            assert_eq!(delivered, 120, "{order:?}: every byte exactly once");
+    /// A piece of terminal output `len` bytes long, made of newline-ended lines
+    /// that each name the piece, so a read that returns the wrong range says
+    /// which piece it came from.
+    fn output_piece(piece: usize, len: usize) -> String {
+        let mut text = String::new();
+        let mut line = 0;
+        while text.len() < len {
+            let mut row = format!("piece-{piece}-line-{line}-");
+            row.extend(std::iter::repeat_n('x', 99 - row.len()));
+            row.push('\n');
+            text.push_str(&row);
+            line += 1;
         }
-        // A non-consuming read leaves the cursor where it was.
-        assert_eq!(claim_range(80, 120, false), (0, 80));
+        text.truncate(len - 1);
+        text.push('\n');
+        text
+    }
+
+    /// Following a terminal with `?new=true` past the 64 KB ring: every read
+    /// returns exactly the bytes written since the previous one, however much
+    /// the terminal wrote before it.
+    #[tokio::test]
+    async fn incremental_reads_keep_following_past_the_ring() {
+        let orch = seeded_orch().await;
+        crate::mcp::handlers::terminal::transcript_session_for_test(&orch, "s-follow");
+        for piece in 0..12 {
+            let text = output_piece(piece, 10_000);
+            assert!(crate::mcp::handlers::terminal::announce_in_terminal(
+                &orch, "s-follow", &text
+            ));
+            let (output, new_bytes, ..) =
+                get_buffer_content(&orch, "s-follow", "running", true, None, None);
+            assert_eq!(new_bytes, text.len(), "piece {piece}: {output:.200}");
+            assert_eq!(output, text.trim_end(), "piece {piece}");
+        }
+    }
+
+    /// More than a ring's worth arriving between two `?new=true` reads: the
+    /// read returns the surviving tail under one line counting what was lost,
+    /// and following resumes normally after it.
+    #[tokio::test]
+    async fn a_read_the_ring_overtook_returns_the_tail_and_counts_the_loss() {
+        let orch = seeded_orch().await;
+        crate::mcp::handlers::terminal::transcript_session_for_test(&orch, "s-clamp");
+        let announce = |text: &str| {
+            assert!(crate::mcp::handlers::terminal::announce_in_terminal(
+                &orch, "s-clamp", text
+            ));
+        };
+        let read = || get_buffer_content(&orch, "s-clamp", "running", true, None, None);
+
+        announce(&output_piece(0, 30_000));
+        read();
+        let burst = output_piece(1, 100_000);
+        announce(&burst);
+        let (output, new_bytes, ..) = read();
+        let lost = burst.len() - crate::services::MAX_BUFFER_SIZE;
+        let (note, tail) = output.split_once('\n').unwrap();
+        assert_eq!(note, dropped_output_note(lost as u64));
+        assert_eq!(tail, burst[lost..].trim_end());
+        assert_eq!(new_bytes, crate::services::MAX_BUFFER_SIZE);
+
+        assert_eq!(read().0, "(no new output)");
+        announce("after the burst\n");
+        assert_eq!(read().0, "after the burst");
+    }
+
+    /// The cursor belongs to the terminal's session, so a terminal that ends
+    /// takes its cursor with it: the next session under the same id starts
+    /// reading from its own first byte.
+    #[tokio::test]
+    async fn a_cursor_goes_away_with_its_terminal() {
+        let orch = seeded_orch().await;
+        let terminal = crate::mcp::handlers::terminal::transcript_session_for_test;
+        terminal(&orch, "s-gone");
+        crate::mcp::handlers::terminal::announce_in_terminal(
+            &orch,
+            "s-gone",
+            &output_piece(0, 1_000),
+        );
+        get_buffer_content(&orch, "s-gone", "running", true, None, None);
+
+        orch.pty_state.sessions.lock().unwrap().remove("s-gone");
+        terminal(&orch, "s-gone");
+        crate::mcp::handlers::terminal::announce_in_terminal(&orch, "s-gone", "restarted\n");
+        let (output, ..) = get_buffer_content(&orch, "s-gone", "running", true, None, None);
+        assert_eq!(output, "restarted");
     }
 
     #[tokio::test]
     async fn post_exit_read_prefers_full_log_over_tail() {
         let orch = seeded_orch().await;
-        let cursors = StdMutex::new(HashMap::new());
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("dev.log");
         // More than the 64KB ring window, with a marker only the full log holds.
@@ -1230,7 +1268,6 @@ mod tests {
 
         let (output, new_bytes, total_bytes, _idle) = get_buffer_content(
             &orch,
-            &cursors,
             "no-such-session",
             "exited",
             false,
@@ -1249,13 +1286,11 @@ mod tests {
     #[tokio::test]
     async fn post_exit_read_falls_back_to_tail_when_log_missing() {
         let orch = seeded_orch().await;
-        let cursors = StdMutex::new(HashMap::new());
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("never-written.log");
 
         let (output, ..) = get_buffer_content(
             &orch,
-            &cursors,
             "no-such-session",
             "exited",
             false,
@@ -1315,8 +1350,7 @@ mod tests {
             origin: None,
             callback_id: None,
         };
-        let cursors = StdMutex::new(HashMap::new());
-        let raw = handle_read_resource(orch, &request, &cursors).await;
+        let raw = handle_read_resource(orch, &request).await;
         serde_json::from_str(&raw).unwrap()
     }
 

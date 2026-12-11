@@ -13,7 +13,6 @@ use cairn_core::internal::security::{
     registry, Crossing, ObservedSafe, SecretCategory, SecretGuard, SecretId, SecretMaterial,
 };
 use cairn_session::agent_process::stream::TranscriptJson;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 pub fn register(id: &str, value: &str) -> SecretGuard<'static> {
@@ -35,16 +34,12 @@ pub fn register_run(orch: &Orchestrator, run_id: &str) {
     processes.register(run_id.to_string(), handle);
 }
 
-pub async fn fixture() -> (
-    tempfile::TempDir,
-    Orchestrator,
-    Mutex<HashMap<String, usize>>,
-) {
+pub async fn fixture() -> (tempfile::TempDir, Orchestrator) {
     let (temp, orch) = common::test_orchestrator().await;
     common::seed_bare_run(&orch, "run-1").await;
     register_run(&orch, "run-1");
     orch.process_state.begin_turn("run-1", "turn-1");
-    (temp, orch, Mutex::new(HashMap::new()))
+    (temp, orch)
 }
 
 pub fn write_request(target: &str, content: &str) -> McpCallbackRequest {

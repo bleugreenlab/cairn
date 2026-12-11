@@ -17,7 +17,6 @@ use cairn_core::messages::delivery::nudge_job_for_urgency;
 use cairn_core::messages::queued::Delivery;
 use cairn_core::turns::queries::ResolutionProvenance;
 use cairn_db::turso::params;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 const BLOCKING: Asked = Asked {
     turn_state: "yielded",
@@ -573,8 +572,7 @@ async fn an_answer_to_an_open_turn_reaches_its_next_tool_boundary_once() {
         "a replay queues nothing more"
     );
 
-    let cursors = Mutex::new(HashMap::new());
-    let output = dispatch_tool(&orch, &model_call(Some("run-1"), &[]), &cursors)
+    let output = dispatch_tool(&orch, &model_call(Some("run-1"), &[]))
         .await
         .into_inner();
     let carried: Vec<_> = output
@@ -999,15 +997,11 @@ async fn assert_answer_author_delivery(operator: bool, resume: bool) {
         let envelope: serde_json::Value = serde_json::from_str(delivered.trim()).unwrap();
         envelope["message"]["content"].as_str().unwrap().to_string()
     } else {
-        dispatch_tool(
-            &orch,
-            &model_call(Some("run-1"), &[]),
-            &Mutex::new(HashMap::new()),
-        )
-        .await
-        .into_inner()
-        .reminders
-        .join("\n\n")
+        dispatch_tool(&orch, &model_call(Some("run-1"), &[]))
+            .await
+            .into_inner()
+            .reminders
+            .join("\n\n")
     };
     let author = if operator {
         "The operator"

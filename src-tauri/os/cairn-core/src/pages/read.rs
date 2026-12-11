@@ -69,9 +69,6 @@
 //! The marker travels with the request through every dispatch, including one
 //! a spawned task performs, which a task-local would not survive.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-
 use cairn_common::query::{encode_query_params, split_target_query, QueryParam};
 use cairn_common::read::{ReadBatchEnvelope, SegmentKind};
 use cairn_uri::{canonical_project, parse_uri, CairnResource};
@@ -654,11 +651,9 @@ pub async fn dispatch_as_owner(
         origin: None,
         callback_id: None,
     };
-    let cursors = Mutex::new(HashMap::new());
     crate::mcp::handlers::read::read_batch(
         orch,
         &request,
-        &cursors,
         crate::storage::render::ReadBudget::Whole,
     )
     .await

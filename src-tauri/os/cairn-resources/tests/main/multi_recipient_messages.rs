@@ -5,8 +5,6 @@
 //! so a send takes the queue path and spawns no process.
 
 use crate::common;
-use std::collections::HashMap;
-use std::sync::Mutex;
 
 use cairn_core::internal::dispatch::dispatch_tool;
 use cairn_core::internal::mcp::handlers::issue_resources::handle_read_issue_resource;
@@ -197,7 +195,7 @@ async fn mute_sender_for(orch: &Orchestrator, job: &str) {
 }
 
 async fn drained(orch: &Orchestrator, run: &str) -> String {
-    dispatch_tool(orch, &boundary(run), &Mutex::new(HashMap::new()))
+    dispatch_tool(orch, &boundary(run))
         .await
         .reminders
         .join("\n")

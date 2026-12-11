@@ -228,8 +228,7 @@ async fn a_stop_interrupts_and_ends_the_live_processes_of_a_task_and_its_sub_tas
         origin: None,
         callback_id: None,
     };
-    let cursors = std::sync::Mutex::new(std::collections::HashMap::new());
-    let answer = cairn_core::dispatch::dispatch_tool(&orch, &late, &cursors).await;
+    let answer = cairn_core::dispatch::dispatch_tool(&orch, &late).await;
     assert!(
         answer.refusal.is_some(),
         "a call from the stopped task's process is refused: {}",

@@ -1010,8 +1010,7 @@ async fn same_table_rows_from_two_threads_print_one_affordance_block() {
         payload,
         ..Default::default()
     };
-    let cursors = std::sync::Mutex::new(std::collections::HashMap::new());
-    let content = dispatch_tool(&fixture.orch, &request, &cursors)
+    let content = dispatch_tool(&fixture.orch, &request)
         .await
         .into_inner()
         .content;

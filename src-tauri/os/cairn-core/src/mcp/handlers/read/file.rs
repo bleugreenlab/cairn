@@ -1367,13 +1367,7 @@ pub async fn handle_read_file(orch: &Orchestrator, request: &McpCallbackRequest)
         };
         return match &resource {
             CairnResource::NodeTerminal { .. } | CairnResource::ProjectTerminal { .. } => {
-                let read_cursors = std::sync::Mutex::new(std::collections::HashMap::new());
-                crate::mcp::handlers::resources::handle_read_resource(
-                    orch,
-                    &resource_request,
-                    &read_cursors,
-                )
-                .await
+                crate::mcp::handlers::resources::handle_read_resource(orch, &resource_request).await
             }
             _ => {
                 crate::mcp::handlers::issue_resources::handle_read_issue_resource(

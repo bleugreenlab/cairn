@@ -11,8 +11,6 @@ use crate::dispatch::DispatchOutput;
 use crate::orchestrator::Orchestrator;
 use crate::storage::run_db_blocking;
 use serde_json::Value;
-use std::collections::HashMap;
-use std::sync::Mutex;
 
 /// The outcome of classifying a model-emitted tool call: either a verb and
 /// payload ready to dispatch, or a tool-result error to hand back to the model.
@@ -151,10 +149,10 @@ pub(super) fn execute_tool_call(
     // the envelope to its text on this edge; image blocks cannot ride a
     // chat-completions tool result.
     let collapse_envelope = request.tool == "read_batch" || request.tool == "run";
-    let read_cursors = Mutex::new(HashMap::new());
-    let observed = run_db_blocking(|| async move {
-        Ok(crate::dispatch::dispatch_tool(orch, &request, &read_cursors).await)
-    })?;
+    let observed =
+        run_db_blocking(
+            || async move { Ok(crate::dispatch::dispatch_tool(orch, &request).await) },
+        )?;
     // Unwrapping the final-response guard here is safe because everything below
     // only *narrows* the already-sanitized value: `collapse_envelope_text` picks
     // the text out of an envelope and drops the images. Nothing unsanitized is

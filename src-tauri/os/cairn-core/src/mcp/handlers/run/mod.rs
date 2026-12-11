@@ -39,7 +39,7 @@ pub(crate) use machine_route::{
     machine_os, serves as machine_service_serves,
     takes_named_call as machine_service_takes_named_call,
 };
-pub(crate) use process::{record_cache_checkpoint, MAX_BUFFER_SIZE};
+pub(crate) use process::record_cache_checkpoint;
 pub(crate) use redact::redact_command;
 pub(crate) use sandbox_policy::{
     is_declared_check, resident_sandbox_policy, resolve_resident_run_confinement, DeclaredChecks,

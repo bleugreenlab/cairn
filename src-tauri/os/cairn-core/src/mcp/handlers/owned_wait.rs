@@ -2438,9 +2438,7 @@ mod tests {
                 payload: serde_json::json!({"uri":uri}),
                 ..Default::default()
             };
-            let cursors = std::sync::Mutex::new(std::collections::HashMap::new());
-            let read =
-                super::super::resources::handle_read_resource(&orch, &request, &cursors).await;
+            let read = super::super::resources::handle_read_resource(&orch, &request).await;
             let read: serde_json::Value = serde_json::from_str(&read).unwrap();
             assert_eq!(read["status"], "running", "{read}");
             assert!(
@@ -2504,8 +2502,7 @@ mod tests {
             assert_eq!(result["exitCode"], 7);
             assert_eq!(result["terminal"], uri);
 
-            let read =
-                super::super::resources::handle_read_resource(&orch, &request, &cursors).await;
+            let read = super::super::resources::handle_read_resource(&orch, &request).await;
             let read: serde_json::Value = serde_json::from_str(&read).unwrap();
             assert_eq!(read["status"], "exited", "{read}");
             assert_eq!(read["exit_code"], 7, "{read}");

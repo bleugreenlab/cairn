@@ -1356,8 +1356,7 @@ mod resident_callback_tests {
         orch: &Orchestrator,
         request: &crate::mcp::types::McpCallbackRequest,
     ) -> crate::dispatch::DispatchOutput {
-        let cursors = std::sync::Mutex::new(std::collections::HashMap::new());
-        crate::dispatch::dispatch_tool(orch, request, &cursors)
+        crate::dispatch::dispatch_tool(orch, request)
             .await
             .into_inner()
     }

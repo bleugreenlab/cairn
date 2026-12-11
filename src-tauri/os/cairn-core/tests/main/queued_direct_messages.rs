@@ -4,8 +4,6 @@ use cairn_core::internal::dispatch::dispatch_tool;
 use cairn_core::internal::mcp::handlers::messages::append_direct_message;
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
-use std::collections::HashMap;
-use std::sync::Mutex;
 /// A program's call under an agent's run (`@cairn/sdk` from a procedure, a
 /// `run` item's inline code, a service, the CLI) carries the same run id but
 /// hands its result to a program, not the model. Claiming at its boundary
@@ -20,7 +18,6 @@ async fn only_a_model_facing_call_claims_the_runs_queued_steer() {
     let db = orch.db.local.clone();
     insert_dm_recipient(&db, "proj", "running").await;
     common::enqueue_steer(&db, "qm-steer", "look at the parser").await;
-    let cursors = Mutex::new(HashMap::new());
 
     let read = |origin: Option<&str>| {
         let mut request = callback_request("bogus_tool", Some("run-1"));
@@ -31,9 +28,7 @@ async fn only_a_model_facing_call_claims_the_runs_queued_steer() {
     };
 
     for (label, origin) in [("unstamped (SDK)", None), ("cli", Some("cli"))] {
-        let output = dispatch_tool(&orch, &read(origin), &cursors)
-            .await
-            .into_inner();
+        let output = dispatch_tool(&orch, &read(origin)).await.into_inner();
         assert!(
             output.reminders.is_empty(),
             "{label}: a program's call must not deliver: {:?}",
@@ -48,7 +43,6 @@ async fn only_a_model_facing_call_claims_the_runs_queued_steer() {
     let output = dispatch_tool(
         &orch,
         &read(Some(cairn_common::protocol::MODEL_FACING_ORIGIN)),
-        &cursors,
     )
     .await
     .into_inner();

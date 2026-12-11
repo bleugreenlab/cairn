@@ -25,9 +25,6 @@
 //! from the door, never from the input. `cairn://db` is read-only at every URI
 //! (tenet #183) and is refused before anything is dispatched.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-
 use cairn_common::protocol::{RowWriteInstrument, RowWriteOrigin};
 use cairn_uri::{canonical_project, parse_uri, CairnResource};
 use serde_json::{json, Value};
@@ -140,8 +137,7 @@ pub async fn read_db(
         payload: json!({ "paths": targets, "include_bodies": true }),
         ..Default::default()
     };
-    let cursors = Mutex::new(HashMap::new());
-    let output = crate::dispatch::dispatch_tool(orch, &request, &cursors)
+    let output = crate::dispatch::dispatch_tool(orch, &request)
         .await
         .into_inner();
     Ok(json!({ "result": output.content, "reminders": [] }))

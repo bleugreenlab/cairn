@@ -10,8 +10,6 @@ use cairn_core::internal::mcp::handlers::write::handle_write;
 use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::messages::db as msg_db;
-use std::collections::HashMap;
-use std::sync::Mutex;
 
 /// A direct from the planner to the job whose latest run is `recipient`.
 async fn insert_pending_direct(orch: &Orchestrator, recipient: &str, content: &str) -> String {
@@ -67,7 +65,6 @@ fn model_request(tool: &str, run_id: Option<&str>) -> McpCallbackRequest {
 async fn a_machine_credential_message_reaches_its_recipient_as_unverified() {
     let (_temp, orch) = common::test_orchestrator().await;
     insert_dm_recipient(&orch.db.local, "proj", "running").await;
-    let cursors = Mutex::new(HashMap::new());
 
     let mut send = callback_request("write", None);
     send.payload = serde_json::json!({
@@ -78,7 +75,7 @@ async fn a_machine_credential_message_reaches_its_recipient_as_unverified() {
         }]
     });
     cairn_core::internal::mcp::run_bearer::hold_to_machine_credential(&mut send).unwrap();
-    dispatch_tool(&orch, &send, &cursors).await;
+    dispatch_tool(&orch, &send).await;
 
     let stored = orch
         .db
@@ -91,7 +88,7 @@ async fn a_machine_credential_message_reaches_its_recipient_as_unverified() {
         .unwrap();
     assert_eq!(stored.as_deref(), Some("unverified local process"));
 
-    let delivered = dispatch_tool(&orch, &model_request("bogus_tool", Some("run-1")), &cursors)
+    let delivered = dispatch_tool(&orch, &model_request("bogus_tool", Some("run-1")))
         .await
         .reminders
         .join("\n");
@@ -129,8 +126,7 @@ async fn dispatch_tool_augments_result_with_queued_direct_messages() {
 
     let mut request = model_request("read_batch", Some("run-1"));
     request.payload["paths"] = serde_json::json!(["cairn://help"]);
-    let cursors = Mutex::new(HashMap::new());
-    let result = dispatch_tool(&orch, &request, &cursors).await;
+    let result = dispatch_tool(&orch, &request).await;
 
     assert!(
         !result.content.contains("<system-reminder>"),
@@ -168,7 +164,7 @@ async fn dispatch_tool_augments_result_with_queued_direct_messages() {
 
     // The push is stamped delivered by its carrying event — a second dispatch
     // does not re-deliver it.
-    let again = dispatch_tool(&orch, &request, &cursors).await;
+    let again = dispatch_tool(&orch, &request).await;
     assert!(
         !again.reminders.iter().any(|r| r.contains("hello mid-turn")),
         "delivered direct must not re-surface: {:?}",

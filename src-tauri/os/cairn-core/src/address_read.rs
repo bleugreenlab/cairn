@@ -14,9 +14,6 @@
 //! web page, or a string that names nothing is refused before dispatch, so the
 //! door cannot become a general file or network reader.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-
 use cairn_common::read::{ReadBatchEnvelope, SegmentKind};
 use cairn_uri::{delegate_thread_descendant, parse_uri};
 use serde::Serialize;
@@ -78,8 +75,7 @@ pub async fn read_address(orch: &Orchestrator, uri: &str) -> Result<AddressRead,
         payload: json!({ "paths": [target], "include_bodies": true }),
         ..Default::default()
     };
-    let cursors = Mutex::new(HashMap::new());
-    let output = crate::dispatch::dispatch_tool(orch, &request, &cursors)
+    let output = crate::dispatch::dispatch_tool(orch, &request)
         .await
         .into_inner();
     let envelope: ReadBatchEnvelope = serde_json::from_str(&output.content).map_err(|error| {
