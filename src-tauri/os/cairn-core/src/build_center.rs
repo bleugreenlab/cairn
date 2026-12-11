@@ -12,7 +12,7 @@
 //! ledger record, not a live view.
 
 use crate::storage::LocalDb;
-use cairn_db::storage::rebuilds::RebuildRecord;
+use cairn_db::storage::rebuilds::{RebuildRecord, RebuildStall};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -52,6 +52,9 @@ pub struct RebuildView {
     /// When the actor reported its outcome.
     pub ended_at: Option<String>,
     pub phases: Vec<RebuildPhaseView>,
+    /// Set while the runner sees the acting build stuck where it normally
+    /// takes seconds, such as behind a macOS permission prompt.
+    pub stall: Option<RebuildStall>,
 }
 
 fn view(row: RebuildRecord) -> RebuildView {
@@ -91,6 +94,7 @@ fn view(row: RebuildRecord) -> RebuildView {
                 outcome: phase.outcome,
             })
             .collect(),
+        stall: row.stall,
     }
 }
 

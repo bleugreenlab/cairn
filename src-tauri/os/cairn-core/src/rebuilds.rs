@@ -10,11 +10,9 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
-#[cfg(target_os = "macos")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use cairn_db::storage::rebuilds::{self as ledger, IngestionFault};
+use cairn_db::storage::rebuilds::{self as ledger, IngestionFault, RebuildRecord, RebuildStall};
 use serde_json::Value;
 
 use crate::storage::LocalDb;
@@ -27,8 +25,20 @@ const DIRECTORY_MODE: u32 = 0o700;
 const JOURNAL_MODE: u32 = 0o600;
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 1024 * 1024;
-/// The private copy of bun the actor runs from, staged at `<root>/<id>/bun`.
+/// The private copy of bun every rebuild's actor runs from, staged once at
+/// `<root>/runtime/bun` by [`stage_actor_runtime`]. The path is stable on
+/// purpose: macOS records a permission for a standalone executable (such as
+/// access to a removable build volume) by its path, so a copy at a new path
+/// per rebuild asked the operator again every time, and an unanswered prompt
+/// held the actor in its first open on that volume.
 pub(crate) const ACTOR_RUNTIME: &str = "bun";
+const ACTOR_RUNTIME_DIR: &str = "runtime";
+/// How long a live actor may sit in a phase that normally takes seconds, with
+/// no journal event, before the runner names it stalled.
+pub(crate) const STALL_AFTER_SECONDS: i64 = 5 * 60;
+/// Phases that take milliseconds to seconds when nothing is wrong. Anything
+/// longer in one of them is a wait the actor cannot report itself.
+const QUICK_PHASES: &[&str] = &["free-space", "tree-lock", "preflight", "dependencies"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActorState {
@@ -57,6 +67,9 @@ pub struct ActorJob {
     pub state: ActorState,
     pub pid: Option<u32>,
     pub program: Option<String>,
+    /// The definition's argv, as launchd prints it. Every rebuild runs the same
+    /// program, so the per-rebuild script among these names the attempt.
+    pub arguments: Vec<String>,
     /// launchd's own record of how the last process ended, verbatim: its exit
     /// code, terminating signal or exit reason lines, joined.
     pub last_exit: Option<String>,
@@ -68,6 +81,7 @@ impl From<ActorState> for ActorJob {
             state,
             pid: None,
             program: None,
+            arguments: vec![],
             last_exit: None,
         }
     }
@@ -421,12 +435,6 @@ fn scan(root: &Path, uid: u32) -> Result<Vec<JournalRead>, IngestionFault> {
             Ok(bytes) => parse_journal(&bytes, id),
             Err(error) => (vec![], vec![error]),
         };
-        if entries
-            .iter()
-            .any(|(_, _, event)| event["type"] == "outcome")
-        {
-            release_actor_runtime(&directory, id);
-        }
         journals.push(JournalRead {
             id: id.into(),
             entries,
@@ -436,52 +444,231 @@ fn scan(root: &Path, uid: u32) -> Result<Vec<JournalRead>, IngestionFault> {
     Ok(journals)
 }
 
-/// Remove a finished rebuild's staged bun copy (~85 MiB). Once its journal
-/// holds an outcome the actor needs it no longer; everything else in `<id>/`
-/// (spec, script, build and actor logs) is the ledger's evidence and stays.
-/// The actor may still be exiting when its outcome lands, which is safe: an
-/// unlinked executable stays mapped until its process ends.
-///
-/// Reached through the checked root descriptor with no-follow opens, like every
-/// read here, and only a regular file is unlinked. Best-effort: a failure
-/// leaves the copy for the next pass.
-fn release_actor_runtime(directory: &File, id: &str) {
-    let (Ok(id_name), Ok(runtime)) = (CString::new(id), CString::new(ACTOR_RUNTIME)) else {
-        return;
+/// Where every rebuild's actor runs bun from: `<root>/runtime/bun`.
+pub(crate) fn actor_runtime_path(root: &Path) -> PathBuf {
+    root.join(ACTOR_RUNTIME_DIR).join(ACTOR_RUNTIME)
+}
+
+fn describe(fault: IngestionFault) -> String {
+    format!("{}: {}", fault.name, fault.detail)
+}
+
+/// Open (creating it 0700 if absent) the directory `name` inside the checked
+/// `parent`, refusing a symlink or anything not a directory the runner owns.
+fn child_directory(parent: &File, name: &str, uid: u32) -> Result<File, String> {
+    let c_name = CString::new(name).map_err(|_| format!("{name:?} is not a file name"))?;
+    let open = || {
+        // SAFETY: the parent descriptor is live and the name NUL-terminated.
+        unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        }
     };
-    // SAFETY: the root descriptor is checked and `id` is a validated basename.
-    let fd = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            id_name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
+    let mut fd = open();
+    if fd < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
+        // SAFETY: as above.
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), c_name.as_ptr(), 0o700) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(format!("could not create {name}: {error}"));
+            }
+        }
+        fd = open();
+    }
     if fd < 0 {
-        // No staged directory: a runner refusal, or a journal written by hand.
-        return;
+        let error = std::io::Error::last_os_error();
+        return Err(format!(
+            "{name} is not a directory the runner can open without following a link: {error}"
+        ));
     }
     // SAFETY: successful openat returned an owned descriptor.
-    let staged = unsafe { File::from_raw_fd(fd) };
+    let directory = unsafe { File::from_raw_fd(fd) };
+    check_metadata(&directory, uid, true, name).map_err(describe)?;
+    Ok(directory)
+}
+
+/// Whether `staged` holds exactly the bytes of `bundled`.
+fn same_bytes(staged: &mut File, bundled: &mut File) -> std::io::Result<bool> {
+    if staged.metadata()?.len() != bundled.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut left, mut right) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let read = staged.read(&mut left)?;
+        if read == 0 {
+            // Equal lengths: both ends reached together, unless `bundled` grew.
+            return Ok(bundled.read(&mut right[..1])? == 0);
+        }
+        bundled.read_exact(&mut right[..read])?;
+        if left[..read] != right[..read] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Make `<root>/runtime/bun` hold exactly the bytes of `bundled`, mode 0700,
+/// and return its path. Identical bytes leave the file untouched, so its inode
+/// and mtime, and with them the operator's macOS grants, carry over. Differing
+/// bytes go to a sibling that is renamed over the old file, so an actor still
+/// running keeps the inode it mapped.
+///
+/// Everything is reached through the checked root descriptor with no-follow
+/// opens, and only a regular file is ever replaced: a symlink, directory or
+/// other special file at the runtime path refuses the staging.
+pub(crate) fn stage_actor_runtime(root: &Path, bundled: &Path) -> Result<PathBuf, String> {
+    let path = actor_runtime_path(root);
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let root_directory = open_directory(root, uid)
+        .map_err(describe)?
+        .ok_or_else(|| format!("{} does not exist", root.display()))?;
+    let directory = child_directory(&root_directory, ACTOR_RUNTIME_DIR, uid)?;
+    let name = CString::new(ACTOR_RUNTIME).expect("a constant file name");
+    let mut source = File::open(bundled)
+        .map_err(|error| format!("could not read {}: {error}", bundled.display()))?;
     // SAFETY: an all-zero `stat` is a valid out-parameter for fstatat.
     let mut status: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: both descriptors and the NUL-terminated name are live.
+    // SAFETY: the descriptor and the NUL-terminated name are live.
     let found = unsafe {
         libc::fstatat(
-            staged.as_raw_fd(),
-            runtime.as_ptr(),
+            directory.as_raw_fd(),
+            name.as_ptr(),
             &mut status,
             libc::AT_SYMLINK_NOFOLLOW,
         )
     } == 0;
-    if !found || status.st_mode & libc::S_IFMT != libc::S_IFREG {
-        return;
+    if found {
+        if status.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(format!(
+                "{} is not a regular file; the actor runtime is never written through it",
+                path.display()
+            ));
+        }
+        // SAFETY: as above; NONBLOCK keeps a FIFO swapped in since the stat
+        // from hanging the open, and NOFOLLOW refuses a swapped-in link.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: successful openat returned an owned descriptor.
+            let mut staged = unsafe { File::from_raw_fd(fd) };
+            let metadata = staged.metadata().map_err(|error| error.to_string())?;
+            if metadata.is_file()
+                && metadata.mode() & 0o7777 == 0o700
+                && same_bytes(&mut staged, &mut source).map_err(|error| error.to_string())?
+            {
+                return Ok(path);
+            }
+        }
+        use std::io::Seek;
+        source
+            .rewind()
+            .map_err(|error| format!("could not reread {}: {error}", bundled.display()))?;
     }
-    // SAFETY: as above; flag 0 unlinks a file, never a directory.
-    if unsafe { libc::unlinkat(staged.as_raw_fd(), runtime.as_ptr(), 0) } != 0 {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(rebuild = id, %error, "could not remove a finished rebuild's bun copy");
+    let temporary = format!(
+        ".{ACTOR_RUNTIME}.{}.{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    );
+    let temporary = CString::new(temporary).expect("a generated file name");
+    // SAFETY: as above; EXCL with NOFOLLOW creates a new file or fails.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            temporary.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o700 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "could not stage bun beside {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
     }
+    // SAFETY: successful openat returned an owned descriptor.
+    let mut staged = unsafe { File::from_raw_fd(fd) };
+    let written = std::io::copy(&mut source, &mut staged)
+        .and_then(|_| {
+            use std::os::unix::fs::PermissionsExt;
+            staged.set_permissions(std::fs::Permissions::from_mode(0o700))
+        })
+        .and_then(|()| staged.sync_all())
+        // SAFETY: both names are NUL-terminated and the descriptor is live;
+        // rename replaces a file (or link) at `name`, never writing through it.
+        .and_then(|()| {
+            match unsafe {
+                libc::renameat(
+                    directory.as_raw_fd(),
+                    temporary.as_ptr(),
+                    directory.as_raw_fd(),
+                    name.as_ptr(),
+                )
+            } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    if let Err(error) = written {
+        // SAFETY: as above; flag 0 unlinks a file only.
+        unsafe {
+            libc::unlinkat(directory.as_raw_fd(), temporary.as_ptr(), 0);
+        }
+        return Err(format!(
+            "could not stage bun at {}: {error}",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// What the runner observes about a rebuild's progress now. A live actor whose
+/// open phase is one of [`QUICK_PHASES`] and whose journal has been silent for
+/// [`STALL_AFTER_SECONDS`] is stalled; the actor cannot say so itself, since a
+/// blocked synchronous call (macOS holding an open behind a permission prompt)
+/// stops its timers too. A `tree-lock` that has named the build holding the
+/// tree is waiting by design. Unreadable liveness keeps the last observation;
+/// a gone actor or an outcome clears it.
+pub(crate) fn observe_stall(
+    row: &RebuildRecord,
+    actor: ActorState,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<RebuildStall> {
+    if row.outcome.is_some() || actor.actor_gone() {
+        return None;
+    }
+    if actor == ActorState::Unknown {
+        return row.stall.clone();
+    }
+    let phase = row
+        .phases
+        .last()
+        .filter(|phase| phase.ended.is_none() && QUICK_PHASES.contains(&phase.name.as_str()))?;
+    if phase.name == "tree-lock" && row.facts.get("releaseTreeHeldBy").is_some() {
+        return None;
+    }
+    let since = row.events.last()?["at"].as_str()?;
+    let last = chrono::DateTime::parse_from_rfc3339(since).ok()?;
+    if (now - last.with_timezone(&chrono::Utc)).num_seconds() < STALL_AFTER_SECONDS {
+        return None;
+    }
+    Some(RebuildStall {
+        phase: phase.name.clone(),
+        since: since.to_string(),
+        reason: format!(
+            "the rebuild has been in {} since {since} with no progress for over {} minutes, where this phase normally takes seconds; macOS may be showing a permission prompt on this Mac (such as \"bun would like to access files on a removable volume\"), and the rebuild continues once it is answered",
+            phase.name,
+            STALL_AFTER_SECONDS / 60
+        ),
+    })
 }
 
 /// One boot/live pass. The injected liveness observation is deliberately
@@ -533,6 +720,15 @@ where
         .map_err(|e| e.to_string())?;
         applied += report.applied;
         log_faults(&journal.id, &report.new_faults);
+        let stall = observe_stall(&report.row, actor, chrono::Utc::now());
+        if stall != report.row.stall {
+            if let Some(stall) = &stall {
+                tracing::warn!(rebuild = %journal.id, phase = %stall.phase, since = %stall.since, "rebuild actor stalled");
+            }
+            ledger::record_stall(db, &journal.id, stall)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
     }
     // A deleted/unreadable journal must not silently vanish from the ledger.
     let mut offset = 0;
@@ -598,19 +794,26 @@ fn job_state(code: Option<i32>, stdout: &str, stderr: &str) -> ActorJob {
 fn parse_print(stdout: &str) -> ActorJob {
     let mut depth = 0usize;
     let mut fields = std::collections::HashMap::new();
+    let mut arguments = Vec::new();
+    let mut in_arguments = false;
     for line in stdout.lines() {
         let line = line.trim();
         if line == "}" {
             depth = depth.saturating_sub(1);
+            in_arguments = false;
             continue;
         }
         if depth == 1 {
             if let Some((key, value)) = line.split_once(" = ") {
                 fields.entry(key).or_insert(value);
             }
+        } else if in_arguments && !line.is_empty() {
+            arguments.push(line.to_string());
+            continue;
         }
         if line.ends_with('{') {
             depth += 1;
+            in_arguments = depth == 2 && line == "arguments = {";
         }
     }
     let number = |key: &str| fields.get(key).and_then(|value| value.parse::<u32>().ok());
@@ -644,6 +847,7 @@ fn parse_print(stdout: &str) -> ActorJob {
         state,
         pid,
         program: fields.get("program").map(|program| program.to_string()),
+        arguments,
         last_exit: (!exits.is_empty()).then(|| exits.join("; ")),
     }
 }

@@ -42,22 +42,46 @@ impl FakeLaunchd {
     fn set(&self, state: ActorState) {
         *self.job.lock().unwrap() = state.into();
     }
-    /// An exited definition whose program is `program`, as launchctl prints it.
-    fn exited(&self, program: &Path) {
-        self.ended(program, "last exit code = 0");
+    /// An exited definition that ran `script` as its actor, as launchctl prints it.
+    fn exited(&self, script: &Path) {
+        self.ended(script, "last exit code = 0");
     }
     /// A definition whose process the kernel killed: no exit code is printed.
-    fn killed(&self, program: &Path) {
+    fn killed(&self, script: &Path) {
         self.ended(
-            program,
+            script,
             "last exit reason = JETSAM_REASON_MEMORY_PERPROCESSLIMIT",
         );
     }
-    fn ended(&self, program: &Path, last_exit: &str) {
+    /// A staged actor script runs under the shared runtime beside its rebuild
+    /// directory, and only the script argument says which attempt it was. Any
+    /// other path is a foreign definition's own program.
+    fn ended(&self, launched: &Path, last_exit: &str) {
+        let (program, arguments) =
+            if launched.file_name() == Some(std::ffi::OsStr::new(ACTOR_SCRIPT)) {
+                let runtime = launched
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(crate::rebuilds::actor_runtime_path)
+                    .unwrap()
+                    .display()
+                    .to_string();
+                let arguments = vec![
+                    runtime.clone(),
+                    launched.display().to_string(),
+                    "--actor".into(),
+                    launched.with_file_name("spec.json").display().to_string(),
+                ];
+                (runtime, arguments)
+            } else {
+                let program = launched.display().to_string();
+                (program.clone(), vec![program])
+            };
         *self.job.lock().unwrap() = ActorJob {
             state: ActorState::Exited,
             pid: None,
-            program: Some(program.display().to_string()),
+            program: Some(program),
+            arguments,
             last_exit: Some(last_exit.into()),
         };
     }
@@ -455,6 +479,21 @@ async fn an_accepted_request_launches_the_actor_once_from_its_claimed_attempt() 
         fs::read_to_string(f.host().launch_agents.join(format!("{ACTOR_LABEL}.plist"))).unwrap();
     assert!(plist.contains(&format!("<string>{ACTOR_LABEL}</string>")));
     assert!(plist.contains("--actor"));
+    // Every rebuild runs the one stable bun; the attempt's own directory holds
+    // its script and evidence, and no copy of bun.
+    let runtime = crate::rebuilds::actor_runtime_path(&f.host().rebuilds);
+    assert!(plist.contains(&format!("<string>{}</string>", runtime.display())));
+    assert_eq!(fs::read_to_string(&runtime).unwrap(), "bun");
+    assert!(plist.contains(&format!(
+        "<string>{}</string>",
+        staged_script(&f, &id).display()
+    )));
+    assert!(!f
+        .host()
+        .rebuilds
+        .join(&id)
+        .join(crate::rebuilds::ACTOR_RUNTIME)
+        .exists());
     assert!(!plist.contains("CAIRN_MCP_SECRET") && !plist.contains("CAIRN_RUN_ID"));
     let mode = fs::metadata(f.journal(&id)).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
@@ -486,12 +525,9 @@ async fn the_launch_refuses_while_the_label_is_loaded_by_anyone() {
     }
 }
 
-/// The staged runtime a launched attempt's definition runs.
-fn staged_runtime(f: &Fixture, id: &str) -> PathBuf {
-    f.host()
-        .rebuilds
-        .join(id)
-        .join(crate::rebuilds::ACTOR_RUNTIME)
+/// The staged actor script a launched attempt's definition runs.
+fn staged_script(f: &Fixture, id: &str) -> PathBuf {
+    f.host().rebuilds.join(id).join(ACTOR_SCRIPT)
 }
 
 #[tokio::test]
@@ -504,7 +540,7 @@ async fn an_exited_actor_settles_its_attempt_and_is_booted_out() {
         json!({"type":"outcome","outcome":"done","summary":"installed"}),
     );
     // launchd keeps a finished one-shot loaded and not running.
-    f.launchd.exited(&staged_runtime(&f, &id));
+    f.launchd.exited(&staged_script(&f, &id));
     assert_eq!(f.consumer.reconcile(&f.orch).await.unwrap(), 1);
     assert_eq!(get(&f.orch, &request.id).await.state, RequestState::Done);
     assert_eq!(f.launchd.bootouts(), 1);
@@ -532,7 +568,7 @@ async fn a_bootout_the_reconciler_could_not_finish_is_tried_once() {
         &id,
         json!({"type":"outcome","outcome":"failed","summary":"build failed"}),
     );
-    f.launchd.exited(&staged_runtime(&f, &id));
+    f.launchd.exited(&staged_script(&f, &id));
     f.launchd.answer_bootout(Bootout::Fails(
         "Boot-out failed: 5: Input/output error".into(),
     ));
@@ -563,7 +599,7 @@ async fn the_fence_boots_out_a_definition_no_request_launched_and_launches() {
         stale,
         json!({"type":"outcome","outcome":"done","summary":"installed"}),
     );
-    f.launchd.exited(&staged_runtime(&f, stale));
+    f.launchd.exited(&staged_script(&f, stale));
     // The reconciler never adopts or unloads a definition it did not launch.
     f.consumer.reconcile(&f.orch).await.unwrap();
     assert_eq!(f.launchd.bootouts(), 0);
@@ -580,7 +616,12 @@ async fn the_fence_boots_out_a_definition_no_request_launched_and_launches() {
     assert!(unload.removed);
     assert_eq!(
         unload.program.as_deref(),
-        Some(staged_runtime(&f, stale).display().to_string().as_str())
+        Some(
+            crate::rebuilds::actor_runtime_path(&f.host().rebuilds)
+                .display()
+                .to_string()
+                .as_str()
+        )
     );
 
     // The new actor's own outcome is its report, naming what was removed.
@@ -612,7 +653,7 @@ async fn the_fence_settles_an_exited_launched_actor_before_booting_it_out() {
         &earlier_id,
         json!({"type":"outcome","outcome":"failed","summary":"build failed"}),
     );
-    f.launchd.exited(&staged_runtime(&f, &earlier_id));
+    f.launchd.exited(&staged_script(&f, &earlier_id));
     // A later attempt's fence reaches the label before any reconciler pass.
     let attempt = earlier.attempts.last().unwrap();
     let next = "req-next";
@@ -769,7 +810,7 @@ async fn an_actor_that_exits_without_an_outcome_fails_naming_its_phase() {
     f.consumer.reconcile(&f.orch).await.unwrap();
     assert_eq!(get(&f.orch, &request.id).await.state, RequestState::Acting);
     // Not running is death evidence, exactly as absent is.
-    f.launchd.exited(&staged_runtime(&f, &id));
+    f.launchd.exited(&staged_script(&f, &id));
     f.consumer.reconcile(&f.orch).await.unwrap();
     let after = get(&f.orch, &request.id).await;
     assert_eq!(after.state, RequestState::Open);
@@ -785,7 +826,7 @@ async fn a_killed_actor_settles_as_failed_and_is_booted_out() {
         json!({"type":"phase","name":"build","state":"started"}),
     );
     // Jetsam or SIGKILL leaves no exit code, only launchd's reason for the end.
-    f.launchd.killed(&staged_runtime(&f, &id));
+    f.launchd.killed(&staged_script(&f, &id));
     f.consumer.reconcile(&f.orch).await.unwrap();
     assert_eq!(get(&f.orch, &request.id).await.state, RequestState::Open);
     let row = ledger::get(&f.orch.db.local, &id).await.unwrap().unwrap();
@@ -1337,6 +1378,7 @@ fn running_actor(pid: u32) -> ActorJob {
         state: ActorState::Running,
         pid: Some(pid),
         program: None,
+        arguments: vec![],
         last_exit: None,
     }
 }
@@ -1610,7 +1652,7 @@ async fn the_reconciler_follows_every_phase_and_only_cargo_phases_are_release_bu
     assert_general(&adopter.last_adoption(), "rollback");
 
     // The actor exits with rollback still open.
-    f.launchd.exited(&staged_runtime(&f, &id));
+    f.launchd.exited(&staged_script(&f, &id));
     f.consumer.reconcile(&f.orch).await.unwrap();
     assert_eq!(
         adopter.told().last().unwrap(),

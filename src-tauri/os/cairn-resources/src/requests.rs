@@ -301,7 +301,25 @@ fn single_line(text: &str, limit: usize) -> String {
         .collect()
 }
 
-fn render_summary(request: &OperatorRequest, now: i64) -> String {
+/// What the runner observes stalling an acting rebuild request's build, read
+/// from the rebuild ledger: the request itself has no progress of its own.
+async fn rebuild_stall(orch: &Orchestrator, request: &OperatorRequest) -> Option<String> {
+    if request.kind != RequestKind::Rebuild {
+        return None;
+    }
+    let attempt = request
+        .attempts
+        .iter()
+        .rev()
+        .find(|attempt| attempt.claim_id.is_some() && attempt.outcome.is_none())?;
+    cairn_db::storage::rebuilds::stall_for_attempt(&orch.db.local, &attempt.acceptance.attempt_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|stall| stall.reason)
+}
+
+fn render_summary(request: &OperatorRequest, now: i64, stall: Option<&str>) -> String {
     use cairn_common::requests::RequestState;
     let origins = request
         .requesters
@@ -317,7 +335,10 @@ fn render_summary(request: &OperatorRequest, now: i64) -> String {
             .clone()
             .unwrap_or_else(|| "consumer unavailable".into()),
         RequestState::Open => "waiting on operator".into(),
-        RequestState::Accepted | RequestState::Acting => "waiting on consumer".into(),
+        RequestState::Accepted | RequestState::Acting => match stall {
+            Some(stall) => format!("stalled: {stall}"),
+            None => "waiting on consumer".into(),
+        },
         _ => request
             .attempts
             .iter()
@@ -417,7 +438,11 @@ pub(super) async fn list_page(
     let mut unit_ends = Vec::with_capacity(shown);
     let now = chrono::Utc::now().timestamp();
     for request in requests {
-        body.push_str(&format!("{}\n", render_summary(&request, now)));
+        let stall = rebuild_stall(orch, &request).await;
+        body.push_str(&format!(
+            "{}\n",
+            render_summary(&request, now, stall.as_deref())
+        ));
         unit_ends.push(cairn_core::internal::resource_support::paging::record_end(
             &body,
         ));
@@ -511,19 +536,18 @@ pub(super) async fn read_request(
         return Ok(render_run_output(&request));
     }
     let received = cairn_uri::CairnResource::Request { id: id.to_string() }.to_uri();
-    Ok(with_legacy_line(
-        &resolved,
-        &received,
-        &request.uri,
-        match execution {
-            Some(execution) => format!(
-                "{}\n{}",
-                render_execution(&execution),
-                render_request(&request)
-            ),
-            None => render_request(&request),
-        },
-    ))
+    let mut body = match execution {
+        Some(execution) => format!(
+            "{}\n{}",
+            render_execution(&execution),
+            render_request(&request)
+        ),
+        None => render_request(&request),
+    };
+    if let Some(stall) = rebuild_stall(orch, &request).await {
+        body = format!("### The rebuild is stalled\n\n{stall}.\n\n{body}");
+    }
+    Ok(with_legacy_line(&resolved, &received, &request.uri, body))
 }
 
 fn render_execution(execution: &serde_json::Value) -> String {
@@ -608,7 +632,7 @@ mod tests {
         }
         let body = requests
             .iter()
-            .map(|request| format!("{}\n", render_summary(request, 61)))
+            .map(|request| format!("{}\n", render_summary(request, 61, None)))
             .collect::<String>();
         assert_eq!(body.lines().count(), 4);
         assert!(
@@ -647,9 +671,15 @@ mod tests {
             operator_requests::fenced_command::decode_act(request.target.as_deref()).unwrap();
         act.command = format!("{}\nignored", "é".repeat(120));
         request.target = Some(operator_requests::fenced_command::encode_act(&act).unwrap());
-        let summary = render_summary(&request, 61);
+        let summary = render_summary(&request, 61, None);
         assert!(summary.ends_with(&"é".repeat(120)));
         assert_eq!(summary.lines().count(), 1);
+        request.state = cairn_common::requests::RequestState::Acting;
+        let stalled = render_summary(&request, 61, Some("the rebuild has been in free-space"));
+        assert!(
+            stalled.contains("| stalled: the rebuild has been in free-space |"),
+            "{stalled}"
+        );
     }
 
     #[tokio::test]

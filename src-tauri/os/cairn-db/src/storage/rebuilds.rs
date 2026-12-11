@@ -66,6 +66,22 @@ pub struct RebuildRecord {
     /// Exited definitions of the actor label the runner booted out under this row.
     #[serde(default)]
     pub actor_unloads: Vec<ActorUnload>,
+    /// Set while the runner sees the live actor stuck in a phase that normally
+    /// takes seconds; cleared once the journal moves or the actor is gone.
+    #[serde(default)]
+    pub stall: Option<RebuildStall>,
+}
+
+/// The runner's observation that a live actor has made no journal progress in
+/// a phase that normally takes seconds. Written by the runner's ingestion pass,
+/// never by the actor: an actor blocked in a synchronous call cannot report
+/// itself. It names a likely cause and never stops the actor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RebuildStall {
+    pub phase: String,
+    /// The `at` of the journal's last event: the actor's last sign of progress.
+    pub since: String,
+    pub reason: String,
 }
 
 /// The runner's `launchctl bootout` of an exited actor label: what launchd
@@ -79,8 +95,8 @@ pub struct ActorUnload {
     pub program: Option<String>,
     /// launchd's last-exit lines for the definition, verbatim.
     pub last_exit: Option<String>,
-    /// The rebuild whose staged runtime the definition ran, when it names one
-    /// Cairn launched; `None` for a definition no request launched.
+    /// The rebuild whose staged actor script the definition ran, when it names
+    /// one Cairn launched; `None` for a definition no request launched.
     pub owner: Option<String>,
     pub removed: bool,
     /// launchctl's answer when the bootout failed or left the label loaded.
@@ -159,6 +175,7 @@ impl RebuildRecord {
             launch: None,
             consumer_report: None,
             actor_unloads: vec![],
+            stall: None,
         }
     }
 
@@ -539,6 +556,44 @@ pub async fn record_actor_unload(db: &LocalDb, id: &str, unload: ActorUnload) ->
         })
     })
     .await
+}
+
+/// Record what the runner now observes about a stall. Writes only a change, so
+/// a steady poll leaves the row untouched; returns whether it wrote.
+pub async fn record_stall(db: &LocalDb, id: &str, stall: Option<RebuildStall>) -> DbResult<bool> {
+    let id = id.to_string();
+    db.write(move |conn| {
+        let id = id.clone();
+        let stall = stall.clone();
+        Box::pin(async move {
+            let Some(mut ledger) = load(conn, &id).await? else {
+                return Ok(false);
+            };
+            if ledger.row.stall == stall {
+                return Ok(false);
+            }
+            ledger.row.stall = stall;
+            save(conn, &id, &ledger).await?;
+            Ok(true)
+        })
+    })
+    .await
+}
+
+/// The stall the runner observes on the rebuild a request attempt launched,
+/// while that rebuild is still acting.
+pub async fn stall_for_attempt(db: &LocalDb, attempt_id: &str) -> DbResult<Option<RebuildStall>> {
+    let rows = db
+        .query_all(
+            format!("SELECT {COLUMNS} FROM rebuilds WHERE attempt_id=?1"),
+            (attempt_id.to_string(),),
+            |row| Ok(decode(row)?.row),
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| row.status == "acting")
+        .find_map(|row| row.stall))
 }
 
 /// The request primitive holds this exact receipt; the consumer is finished.

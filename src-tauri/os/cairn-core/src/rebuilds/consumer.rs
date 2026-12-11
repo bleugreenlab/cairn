@@ -47,6 +47,9 @@ use crate::orchestrator::Orchestrator;
 use crate::storage::RowExt;
 
 pub(crate) const ACTOR_LABEL: &str = "computer.cairn.rebuild";
+/// The actor script, staged per attempt at `<rebuilds>/<id>/rebuild.js`. The
+/// runtime is shared, so this argument is what names a definition's attempt.
+const ACTOR_SCRIPT: &str = "rebuild.js";
 const KIND: &str = "rebuild";
 const ACTOR: &str = "devops.rebuild";
 /// Main's Linux full Rust suite compiles workspace libraries and test targets
@@ -1149,20 +1152,21 @@ impl RebuildConsumer {
         }
     }
 
-    /// The ledger row of the launched attempt whose staged runtime the
-    /// definition runs. A definition naming no such row (a hand-run rebuild,
-    /// a stale staging directory) is never adopted as any attempt's outcome.
+    /// The ledger row of the launched attempt whose staged actor script
+    /// (`<rebuilds>/<id>/rebuild.js`) the definition runs. A definition naming
+    /// no such row (a hand-run rebuild, a stale staging directory) is never
+    /// adopted as any attempt's outcome.
     async fn launched_owner(
         &self,
         orch: &Orchestrator,
         job: &ActorJob,
     ) -> Result<Option<RebuildRecord>, String> {
-        let Some(program) = job.program.as_deref().map(Path::new) else {
-            return Ok(None);
-        };
-        let Some(dir) = program
-            .parent()
-            .filter(|_| program.file_name() == Some(std::ffi::OsStr::new(super::ACTOR_RUNTIME)))
+        let Some(dir) = job
+            .arguments
+            .iter()
+            .map(Path::new)
+            .find(|argument| argument.file_name() == Some(std::ffi::OsStr::new(ACTOR_SCRIPT)))
+            .and_then(Path::parent)
             .filter(|dir| dir.parent() == Some(self.host.rebuilds.as_path()))
         else {
             return Ok(None);
@@ -1265,11 +1269,9 @@ impl RebuildConsumer {
         })?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
             .map_err(|error| error.to_string())?;
-        let staged_bun = dir.join(super::ACTOR_RUNTIME);
-        let staged_script = dir.join("rebuild.js");
-        fs::copy(bun, &staged_bun).map_err(|error| format!("could not stage bun: {error}"))?;
-        fs::set_permissions(&staged_bun, fs::Permissions::from_mode(0o700))
-            .map_err(|error| error.to_string())?;
+        // One bun for every rebuild, so the operator's macOS grants to it last.
+        let staged_bun = super::stage_actor_runtime(root, bun)?;
+        let staged_script = dir.join(ACTOR_SCRIPT);
         fs::copy(script, &staged_script)
             .map_err(|error| format!("could not stage the actor: {error}"))?;
         let env_file = source.checkout.join(".env");

@@ -59,7 +59,8 @@ fn render_record(row: &RebuildRecord) -> String {
     let mut out = format!("## {}\n\n", build_rebuild_uri(&row.id));
     out.push_str("### State and reported outcome\n\n");
     out.push_str(&quoted_json(&serde_json::json!({
-        "status": row.status, "outcome": row.outcome, "summary": row.summary
+        "status": row.status, "outcome": row.outcome, "summary": row.summary,
+        "stalled": row.stall.as_ref().map(|stall| &stall.reason),
     })));
     out.push_str("\n### Ingestion faults\n\n");
     if row.faults.is_empty() {
@@ -100,6 +101,7 @@ pub(super) async fn list_page(
         ));
         body.push_str(&quoted_json(&serde_json::json!({
             "status": row.status, "outcome": row.outcome, "summary": row.summary,
+            "stalled": row.stall.as_ref().map(|stall| &stall.reason),
             "ingestion_faults": row.faults
         })));
         unit_ends.push(cairn_core::internal::resource_support::paging::record_end(
