@@ -129,6 +129,16 @@ pub struct Project {
     pub hidden: bool,
     /// Whether this project represents the Cairn workspace config root.
     pub is_workspace: bool,
+    /// `owner/repo` this project's repository was forked from, when Cairn
+    /// recorded one.
+    #[serde(default)]
+    pub upstream_full_name: Option<String>,
+    /// Upstream's default branch as last observed.
+    #[serde(default)]
+    pub upstream_default_branch: Option<String>,
+    /// Whether Cairn follows the recorded upstream.
+    #[serde(default)]
+    pub upstream_tracking: bool,
     /// Checks `.cairn/config.yaml` declares that this build cannot run, keyed by
     /// check name. They are absent from `checks`, never planned, and kept in the
     /// file by every settings save.

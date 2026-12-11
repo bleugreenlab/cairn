@@ -1253,6 +1253,10 @@ pub(crate) async fn poll_once(orch: &Orchestrator) {
             }
         };
     for (db, project) in projects {
+        // Its own task and its own in-flight mark: a slow upstream never
+        // delays origin's check below.
+        crate::orchestrator::upstream_sync::spawn_settle(orch, &db, &project);
+        crate::orchestrator::upstream_sync::spawn_check(orch, &db, &project);
         if !orch.base_branch_sync.begin_poll(&project.id) {
             continue;
         }

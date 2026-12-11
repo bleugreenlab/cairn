@@ -854,7 +854,7 @@ fn projects_select(_db: &LocalDb, tail: &str) -> String {
                 default_branch, next_issue_number, created_at, updated_at,
                 ci_commands, setup_commands, terminal_commands, config,
                 hidden, is_workspace, human_base_merge_policy, config_source,
-                upstream_full_name, upstream_default_branch
+                upstream_full_name, upstream_default_branch, upstream_tracking
          FROM projects {tail}"
     )
 }
@@ -1176,6 +1176,40 @@ pub async fn set_hidden_db(db: &LocalDb, id: &str, hidden: bool) -> Result<(), C
     Ok(())
 }
 
+/// Turn following the recorded upstream on or off. Only
+/// [`crate::orchestrator::upstream_sync::set_tracking`] calls this, because
+/// turning tracking off also forgets the store's copy of upstream.
+pub async fn set_upstream_tracking_db(
+    db: &LocalDb,
+    id: &str,
+    tracking: bool,
+) -> Result<(), CairnError> {
+    db.execute(
+        "UPDATE projects SET upstream_tracking = ?1 WHERE id = ?2",
+        (i64::from(tracking), id.to_string()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Record that upstream's default branch is now `branch`. Written only by the
+/// upstream poll, from upstream's own `HEAD`, and only while `previous` is
+/// still the recorded value.
+pub async fn set_upstream_default_branch_db(
+    db: &LocalDb,
+    id: &str,
+    previous: &str,
+    branch: &str,
+) -> Result<(), CairnError> {
+    db.execute(
+        "UPDATE projects SET upstream_default_branch = ?1
+         WHERE id = ?2 AND upstream_default_branch = ?3",
+        (branch.to_string(), id.to_string(), previous.to_string()),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Returns whether endorsements were released; the caller settles after commit.
 pub async fn delete_db(db: &LocalDb, id: &str, device_id: &str) -> Result<bool, CairnError> {
     let project_key = db
@@ -1220,6 +1254,7 @@ fn db_project_from_row(row: &cairn_db::turso::Row) -> Result<DbProject, DbError>
         config_source: row.text(18)?,
         upstream_full_name: row.opt_text(19)?,
         upstream_default_branch: row.opt_text(20)?,
+        upstream_tracking: row.i64(21)? != 0,
     })
 }
 

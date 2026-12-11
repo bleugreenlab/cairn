@@ -405,6 +405,26 @@ pub(super) async fn apply_project_patch(
         }
         ops.push("hidden");
     }
+    if let Some(tracking) = payload_bool_value(payload, "upstreamTracking")? {
+        let recorded = cairn_core::projects::crud::get_db(&db, &id)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some_and(|project| project.upstream_full_name.is_some());
+        if !recorded {
+            return Err(format!(
+                "project {project_key} records no upstream repository, so there is nothing to track"
+            ));
+        }
+        if !dry_run {
+            cairn_core::internal::orchestrator::upstream_sync::set_tracking(orch, &id, tracking)
+                .await?;
+        }
+        ops.push(if tracking {
+            "track upstream"
+        } else {
+            "stop tracking upstream"
+        });
+    }
     if let Some(remote_url) = opt_trimmed(payload, &["remoteUrl", "remote_url"]) {
         let branch = default_branch.clone().unwrap_or_else(|| "main".to_string());
         if !dry_run {
@@ -447,7 +467,9 @@ pub(super) async fn apply_project_patch(
 
     if ops.is_empty() {
         return Err(
-            "payload must set at least one of: name, hidden, remoteUrl, refStorePrune".to_string(),
+            "payload must set at least one of: name, hidden, upstreamTracking, remoteUrl, \
+             refStorePrune"
+                .to_string(),
         );
     }
     if !dry_run {

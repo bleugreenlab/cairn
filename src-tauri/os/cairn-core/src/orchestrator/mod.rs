@@ -35,6 +35,7 @@ pub mod complete;
 pub mod embed;
 pub(crate) mod stranded_checkout;
 pub(crate) mod unlanded_default;
+pub mod upstream_sync;
 pub use decide::DecisionDiagnostic;
 pub mod docs;
 pub(crate) mod generation_cache;
@@ -907,6 +908,7 @@ impl OrchestratorBuilder {
             branch_reservations: Arc::default(),
             check_request_preparations: Arc::default(),
             base_branch_sync: Arc::default(),
+            upstream_sync: Arc::default(),
             build_service_children: Arc::new(Mutex::new(HashMap::new())),
             build_service_reconcile: Arc::new(Mutex::new(())),
             build_service_runtime: Arc::new(Mutex::new(HashMap::new())),
@@ -2007,6 +2009,9 @@ pub struct Orchestrator {
     /// single-flight sync toward each, and the per-repository fetch locks.
     /// See `orchestrator::base_branch_sync`.
     pub(crate) base_branch_sync: Arc<crate::orchestrator::base_branch_sync::BaseBranchSyncRegistry>,
+    /// What this process knows about each fork's upstream. See
+    /// `orchestrator::upstream_sync`.
+    pub(crate) upstream_sync: Arc<crate::orchestrator::upstream_sync::UpstreamSyncRegistry>,
 
     /// Launcher handles for supervised Managed Build Service daemons, keyed by
     /// service name. The default sccache daemon runs in the FOREGROUND as Cairn's

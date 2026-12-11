@@ -44,6 +44,22 @@ struct OperationPhase {
 }
 
 pub(crate) const JJ_DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The remote a fork's upstream is reached through. Read-only: no general
+/// import brings its refs into the store (see `import_holding_tracking_refs`),
+/// and only [`crate::jj::import_remote_bookmark`] imports one of its branches.
+pub const READ_ONLY_REMOTE: &str = "upstream";
+
+/// Passed to the two `jj` commands that import every ref the checkout holds
+/// (`jj git init` of a store and the general `jj git import`), outranking any
+/// repository or user config. A tracked `main@upstream` would merge upstream's
+/// tip into the store's own `main`; the in-process import drops the same
+/// remote's matcher (`prepare_git_import_preserving_bookmarks`). jj 0.42 no
+/// longer reads `git.auto-local-bookmark`.
+/// The matcher names only the empty bookmark name, which no ref can carry; an
+/// empty expression is a config syntax error that would fail every command.
+pub(crate) const UPSTREAM_NEVER_AUTO_TRACKS: &str =
+    "remotes.upstream.auto-track-bookmarks='exact:\"\"'";
 pub(crate) use cairn_platform::process::{
     bounded_command_output, NETWORK_TIMEOUT as JJ_NETWORK_TIMEOUT,
 };
@@ -799,6 +815,8 @@ pub fn ensure_store_initialized(
         jj.run(
             cwd,
             &[
+                "--config",
+                UPSTREAM_NEVER_AUTO_TRACKS,
                 "git",
                 "init",
                 "--git-repo",
@@ -807,6 +825,15 @@ pub fn ensure_store_initialized(
             ],
             "jj git init --git-repo",
         )?;
+        // `jj git init` imports every ref the checkout holds, the operator's
+        // own fetches of a fork's upstream included, and cannot leave a remote
+        // out; none of them is the store's until the upstream poll imports one.
+        // A failure here is repaired by the poll's per-pass settle.
+        #[cfg(any(test, feature = "test-utils"))]
+        if FAIL_NEXT_INIT_FORGET.with(|fail| fail.replace(false)) {
+            return Err("injected forget failure after jj git init".to_string());
+        }
+        super::export::forget_remote_bookmarks(jj, store_dir, READ_ONLY_REMOTE, None)?;
     }
     Ok(())
 }
@@ -1066,6 +1093,16 @@ pub(super) fn publish_scoped_import_candidate(
     .map(|_| ())
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+thread_local! {
+    /// Make the next general import on this thread fail right after `jj git
+    /// import` published.
+    pub static FAIL_NEXT_RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Make the next store creation on this thread fail right after `jj git
+    /// init`, before it forgets the read-only remote's bookmarks.
+    pub static FAIL_NEXT_INIT_FORGET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn import_holding_tracking_refs(
     jj: &JjEnv,
     store_dir: &Path,
@@ -1097,12 +1134,39 @@ fn import_holding_tracking_refs(
             jj.check_operation_budget("scoped git import")?;
             return publish_scoped_import_candidate(jj, store_dir, config, source, deadline);
         }
+        // `jj git import` cannot leave a remote out, and the backing checkout
+        // is the operator's: their own `git fetch upstream` writes
+        // `refs/remotes/upstream/*` there at any moment. So the read-only
+        // remote's state is taken before the import and put back after it,
+        // inside this same import, and the pin stops the import from tracking
+        // anything of it meanwhile.
+        //
+        // Which bookmarks it may keep is recorded on disk first, and cleared
+        // only once the restore succeeded: a restore that fails after the
+        // import was published is completed by the next general import,
+        // against that record, never against a snapshot that already holds
+        // what the failed one let in.
+        let upstream = super::export::snapshot_remote(store_dir, READ_ONLY_REMOTE)?;
+        let allowed = super::export::pending_remote_names(store_dir, READ_ONLY_REMOTE)
+            .unwrap_or_else(|| upstream.names());
+        super::export::write_pending_remote_names(store_dir, READ_ONLY_REMOTE, &allowed)?;
         jj.run(
             store_dir,
-            &["git", "import", "--ignore-working-copy"],
+            &[
+                "--config",
+                UPSTREAM_NEVER_AUTO_TRACKS,
+                "git",
+                "import",
+                "--ignore-working-copy",
+            ],
             "jj git import",
-        )
-        .map(|_| ())
+        )?;
+        #[cfg(any(test, feature = "test-utils"))]
+        if FAIL_NEXT_RESTORE.with(|fail| fail.replace(false)) {
+            return Err("injected restore failure after jj git import".to_string());
+        }
+        super::export::restore_remote(store_dir, READ_ONLY_REMOTE, &upstream, &allowed)?;
+        super::export::clear_pending_remote_names(store_dir, READ_ONLY_REMOTE)
     };
     let checkout = is_jj_dir(store_dir)
         .then(|| super::export::resolve_backing_checkout(store_dir))
@@ -1298,35 +1362,6 @@ pub(crate) fn git_is_ancestor(
     .is_ok_and(|output| output.status.success())
 }
 
-/// Fetch one branch into the backing Git remote-tracking ref without opening or
-/// mutating jj. Stale-publication recovery calls this outside the per-store lock,
-/// then imports the fetched ref under the lock before changing the graph.
-pub fn fetch_remote_branch_via_git(
-    store_dir: &Path,
-    remote: &str,
-    branch: &str,
-) -> Result<(), String> {
-    let checkout = super::export::resolve_backing_checkout(store_dir).ok_or_else(|| {
-        format!(
-            "git fetch {remote} branch `{branch}`: no backing checkout resolved for {}",
-            store_dir.display()
-        )
-    })?;
-    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-    let output = cairn_platform::env::git()
-        .args(["fetch", remote, &refspec])
-        .current_dir(checkout)
-        .output()
-        .map_err(|error| format!("git fetch {remote} branch `{branch}`: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git fetch {remote} branch `{branch}`: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(())
-}
-
 /// Where a fetch of origin's copy of a store-owned branch waits until the store
 /// has judged it. Under `refs/cairn/`, which compaction already treats as a pin,
 /// so the observed commit's objects survive the judgement. Its lifecycle is one
@@ -1396,47 +1431,99 @@ pub fn fetch_origin_observation(store_dir: &Path, branch: &str) -> Result<Option
     Ok(Some(commit))
 }
 
-/// Fetch one branch of a remote into the shared store, advancing its
-/// remote-tracking bookmark (`<branch>@<remote>`) to the remote's current tip.
-/// Used to bring an externally-advanced target branch into the store, so a
-/// source can be rebased onto `<branch>@origin` before a fold.
+/// How long a fetch that outlived its deadline may take to prove its process
+/// group is gone before the call returns anyway.
+const FETCH_REAP_GRACE: Duration = Duration::from_secs(5);
+
+/// Fetch `branch` of a remote other than origin into its plain Git
+/// remote-tracking ref, `refs/remotes/<remote>/<branch>`, and answer the commit
+/// it names, or `Ok(None)` when the remote has no such branch. A leftover
+/// tracking ref is then left alone: the backing checkout is the operator's, and
+/// the store forgets the bookmark on its own side
+/// ([`crate::jj::forget_remote_bookmarks`]).
 ///
-/// Only the named branch. `jj git fetch` writes the store's view of every
-/// branch it fetches directly, with no import in between to guard it, and it
-/// abandons commits the remote no longer advertises. A whole-remote fetch that
-/// received an advertisement lagging one of this store's own pushes would walk
-/// that agent branch backwards and hide its newest commits.
+/// Git only: no jj operation is recorded, so callers run it outside the store
+/// lock, inside the repository's fetch lock, and then import the ref under the
+/// store lock with [`crate::jj::import_remote_bookmark`]. `jj git fetch` would
+/// be an operation-log mutation and so would need the store lock across network
+/// I/O.
 ///
-/// For the same reason no fetch of this store passes `--prune`, and nothing
-/// runs `git remote prune` against it. A prune deletes every tracking ref the
-/// advertisement leaves out, so a lagging one takes the tracking ref of a branch
-/// the store has just pushed, and the next import then deletes that branch's
-/// local bookmark, or conflicts it if it moved. Tracking refs of finished
-/// branches are retired by the ref-store maintenance instead, keyed on Cairn's
-/// own records of the branch and never on the remote's advertisement
-/// (`retire_remote_tracking_refs`; cairn/5235).
+/// The child is killed and reaped at `timeout`, so a hung remote never holds the
+/// fetch lock past it.
+///
+/// Refuses origin. Origin's copy of a branch the store owns must never be
+/// written to its tracking ref directly, because every import reads that ref
+/// and merges any move of it into the local bookmark; origin is fetched by
+/// [`fetch_origin_observation`] instead.
+///
+/// Only the named branch, and never `--prune`: a prune deletes every tracking
+/// ref the advertisement leaves out, and an advertisement lagging one of this
+/// store's own pushes would then delete or conflict that branch on the next
+/// import. Tracking refs of finished branches are retired by the ref-store
+/// maintenance instead (`retire_remote_tracking_refs`; cairn/5235).
 pub fn fetch_remote_branch(
-    jj: &JjEnv,
     store_dir: &Path,
     remote: &str,
     branch: &str,
-) -> Result<(), String> {
-    let pattern = format!("exact:{branch:?}");
-    jj.run_with_timeout(
-        store_dir,
-        &[
-            "git",
-            "fetch",
-            "--remote",
-            remote,
-            "--branch",
-            &pattern,
-            "--ignore-working-copy",
-        ],
-        "jj git fetch",
-        JJ_NETWORK_TIMEOUT,
+    timeout: Duration,
+) -> Result<Option<String>, String> {
+    if remote == "origin" {
+        return Err(
+            "fetch_remote_branch refuses origin: fetch origin's copy of a branch with \
+             fetch_origin_observation, which never writes refs/remotes/origin/"
+                .to_string(),
+        );
+    }
+    let checkout = super::export::resolve_backing_checkout(store_dir).ok_or_else(|| {
+        format!(
+            "git fetch {remote} branch `{branch}`: no backing checkout resolved for {}",
+            store_dir.display()
+        )
+    })?;
+    let tracking = format!("refs/remotes/{remote}/{branch}");
+    let valid = cairn_platform::env::git()
+        .args(["check-ref-format", &tracking])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !valid || remote.is_empty() || remote.starts_with('-') || branch.starts_with('-') {
+        return Err(format!("refusing to fetch invalid ref `{tracking}`"));
+    }
+    let refspec = format!("+refs/heads/{branch}:{tracking}");
+    // An empty `--refmap` keeps git to exactly this refspec, with no
+    // "opportunistic" update of the remote's configured fetch mapping.
+    let output = cairn_platform::process::bounded_command_output_reaped(
+        cairn_platform::env::git()
+            .args(["fetch", "--no-tags", "--refmap=", remote, &refspec])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "true")
+            .current_dir(&checkout),
+        timeout,
+        &format!("git fetch {remote}"),
+        &|| Instant::now() + FETCH_REAP_GRACE,
     )
-    .map(|_| ())
+    .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("couldn't find remote ref") {
+            return Ok(None);
+        }
+        return Err(format!(
+            "git fetch {remote} branch `{branch}`: {}",
+            stderr.trim()
+        ));
+    }
+    let resolved = cairn_platform::env::git()
+        .args(["rev-parse", "--verify", "--quiet", &tracking])
+        .current_dir(&checkout)
+        .output()
+        .map_err(|error| format!("read {tracking}: {error}"))?;
+    let commit = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
+    if !resolved.status.success() || commit.is_empty() {
+        return Err(format!(
+            "git fetch {remote} branch `{branch}` succeeded but {tracking} does not resolve"
+        ));
+    }
+    Ok(Some(commit))
 }
 
 /// Wrap a repo-relative path as a jj fileset string literal so paths containing

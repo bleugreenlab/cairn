@@ -4553,6 +4553,242 @@ fn mint_unpublished_branch(jj: &JjEnv, store: &Path, workspaces: &Path, branch: 
     workspace
 }
 
+/// Fetch origin's `branch` straight into `refs/remotes/origin/<branch>`, where
+/// imports read it. Production never does this for a store-owned branch (see
+/// `fetch_origin_observation`); these tests model the residue of the code that
+/// once did.
+fn fetch_origin_into_tracking_ref(store: &Path, branch: &str) {
+    let checkout = super::export::resolve_backing_checkout(store).unwrap();
+    git(
+        &checkout,
+        &[
+            "fetch",
+            "-q",
+            "origin",
+            &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
+        ],
+    );
+}
+
+/// A fork's upstream enters the store as an untracked `main@upstream` and never
+/// moves the store's own `main`, even when repository config asks jj to
+/// auto-track upstream's bookmarks and a general import runs afterwards.
+/// Origin's tracking refs are untouched, agent work stays mutable, and a branch
+/// upstream deletes is forgotten.
+#[test]
+#[serial_test::serial(jj)]
+fn a_forks_upstream_is_imported_untracked_and_never_moves_the_forks_main() {
+    let Some((_home, project, origin, _workspaces, jj, store, branch, _workspace)) =
+        stale_publication_fixture()
+    else {
+        return;
+    };
+    let upstream_root = TempDir::new().unwrap();
+    let upstream = upstream_root.path().join("upstream.git");
+    git(
+        upstream_root.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            &origin.path().to_string_lossy(),
+            &upstream.to_string_lossy(),
+        ],
+    );
+    git(
+        project.path(),
+        &["remote", "add", "upstream", &upstream.to_string_lossy()],
+    );
+    let upstream_tip = advance_origin_outside(&upstream, "main", "upstream.rs");
+    // The managed config is a layer below every command's own `--config`.
+    let config = jj
+        .shell_env()
+        .into_iter()
+        .find_map(|(key, value)| (key == "JJ_CONFIG").then_some(value))
+        .unwrap();
+    let mut body = std::fs::read_to_string(&config).unwrap();
+    body.push_str("\n[remotes.upstream]\nauto-track-bookmarks = \"glob:*\"\n");
+    std::fs::write(&config, body).unwrap();
+    let main_before = bookmark_commit(&jj, &store, "main").unwrap();
+    let origin_refs = git_stdout(project.path(), &["for-each-ref", "refs/remotes/origin"]);
+
+    let refused = fetch_remote_branch(&store, "origin", "main", Duration::from_secs(60));
+    assert!(refused.unwrap_err().contains("fetch_origin_observation"));
+    let fetched = fetch_remote_branch(&store, "upstream", "main", Duration::from_secs(60)).unwrap();
+    assert_eq!(fetched.as_deref(), Some(upstream_tip.as_str()));
+    // jj applies auto-tracking only when a remote bookmark first appears, so
+    // the general import must be the first to see the ref for this to bite.
+    import_git(&jj, &store).unwrap();
+    let imported = import_remote_bookmark(&jj, &store, "upstream", "main").unwrap();
+    assert_eq!(imported.as_deref(), Some(upstream_tip.as_str()));
+
+    let untracked = "untracked_remote_bookmarks(exact:\"main\", remote=exact:\"upstream\")";
+    assert_eq!(
+        revset_commit(&jj, &store, untracked),
+        Some(upstream_tip.clone())
+    );
+    assert_eq!(bookmark_commit(&jj, &store, "main").unwrap(), main_before);
+    assert_eq!(
+        git_stdout(project.path(), &["for-each-ref", "refs/remotes/origin"]),
+        origin_refs
+    );
+    assert_eq!(
+        revset_commit(&jj, &store, &format!("{branch:?} & immutable()")),
+        None,
+        "agent work cut from the fork's main stays rewritable"
+    );
+    jj.run(
+        &store,
+        &[
+            "describe",
+            "-r",
+            &branch,
+            "-m",
+            "rewritten after the upstream import",
+            "--ignore-working-copy",
+        ],
+        "rewrite agent work after the upstream import",
+    )
+    .unwrap();
+
+    // Publishing the fork's named `main` sends the fork's commit and nothing
+    // of upstream's.
+    let origin_before = git_stdout(origin.path(), &["for-each-ref", "--format=%(refname)"]);
+    track_bookmark(&jj, &store, "main").unwrap();
+    push_bookmark_to_origin(&jj, &store, "main");
+    assert_eq!(
+        git_stdout(origin.path(), &["for-each-ref", "--format=%(refname)"]),
+        origin_before
+    );
+    assert_eq!(
+        git_stdout(origin.path(), &["rev-parse", "refs/heads/main"]),
+        main_before
+    );
+
+    // Upstream deletes the branch: the fetch says so and leaves the
+    // checkout's ref, which is the operator's, and the store forgets its own
+    // bookmark; no general import brings it back.
+    git(&upstream, &["update-ref", "-d", "refs/heads/main"]);
+    assert_eq!(
+        fetch_remote_branch(&store, "upstream", "main", Duration::from_secs(60)).unwrap(),
+        None
+    );
+    forget_remote_bookmarks(&jj, &store, "upstream", Some("main")).unwrap();
+    import_git(&jj, &store).unwrap();
+    assert_eq!(
+        git_stdout(project.path(), &["rev-parse", "refs/remotes/upstream/main"]),
+        upstream_tip
+    );
+    assert_eq!(
+        revset_commit(
+            &jj,
+            &store,
+            "remote_bookmarks(exact:\"main\", remote=exact:\"upstream\")"
+        ),
+        None
+    );
+}
+
+/// A general import whose restore fails after `jj git import` was published
+/// leaves the stray upstream bookmark only until the next general import,
+/// which restores against the set recorded before the failed one, not against
+/// a snapshot already holding the stray.
+#[test]
+#[serial_test::serial(jj)]
+fn a_failed_restore_is_completed_by_the_next_general_import() {
+    let Some((_home, project, origin, _workspaces, jj, store, _branch, _workspace)) =
+        stale_publication_fixture()
+    else {
+        return;
+    };
+    let upstream_root = TempDir::new().unwrap();
+    let upstream = upstream_root.path().join("upstream.git");
+    git(
+        upstream_root.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            &origin.path().to_string_lossy(),
+            &upstream.to_string_lossy(),
+        ],
+    );
+    git(
+        project.path(),
+        &["remote", "add", "upstream", &upstream.to_string_lossy()],
+    );
+    advance_origin_outside(&upstream, "main", "upstream.rs");
+    fetch_remote_branch(&store, "upstream", "main", Duration::from_secs(60)).unwrap();
+    import_remote_bookmark(&jj, &store, "upstream", "main").unwrap();
+    let upstream_bookmarks = |jj: &JjEnv| {
+        jj.run(
+            &store,
+            &[
+                "bookmark",
+                "list",
+                "--all-remotes",
+                "--ignore-working-copy",
+                "-T",
+                "if(remote == \"upstream\", name ++ \"\\n\")",
+            ],
+            "list upstream bookmarks",
+        )
+        .unwrap()
+    };
+
+    // The operator fetches a branch Cairn does not follow; the import that
+    // sees it fails right after publishing.
+    let clone = upstream_root.path().join("c");
+    git(
+        upstream_root.path(),
+        &[
+            "clone",
+            "-q",
+            &upstream.to_string_lossy(),
+            &clone.to_string_lossy(),
+        ],
+    );
+    git(&clone, &["push", "-q", "origin", "HEAD:refs/heads/feature"]);
+    git(project.path(), &["fetch", "-q", "upstream"]);
+    FAIL_NEXT_RESTORE.with(|fail| fail.set(true));
+    assert!(import_git(&jj, &store).is_err());
+    assert!(
+        upstream_bookmarks(&jj).contains("feature"),
+        "the failed half"
+    );
+
+    import_git(&jj, &store).unwrap();
+    let after = upstream_bookmarks(&jj);
+    assert!(!after.contains("feature"), "{after}");
+    assert!(after.contains("main"), "{after}");
+    import_git(&jj, &store).unwrap();
+    assert_eq!(upstream_bookmarks(&jj), after, "and it stays settled");
+}
+
+/// A remote that never answers is killed at the fetch's deadline.
+#[test]
+#[serial_test::serial(jj)]
+fn a_hung_upstream_fetch_ends_at_its_deadline() {
+    let Some((_home, project, _origin, _workspaces, _jj, store, _branch, _workspace)) =
+        stale_publication_fixture()
+    else {
+        return;
+    };
+    git(project.path(), &["config", "protocol.ext.allow", "always"]);
+    git(
+        project.path(),
+        &["remote", "add", "upstream", "ext::sh -c 'sleep 60'"],
+    );
+    let started = std::time::Instant::now();
+    let error =
+        fetch_remote_branch(&store, "upstream", "main", Duration::from_secs(2)).unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "returned after {:?}: {error}",
+        started.elapsed()
+    );
+}
+
 /// Reproduce the residue of cairn/4810: a lock-holding caller snapshots the op
 /// log, a first push of `branch` lands unlocked, the caller rolls back with the
 /// old WHOLE-STORE `jj op restore` (forgetting the push), and a later recovery
@@ -4572,7 +4808,7 @@ fn push_then_forget_then_reimport(jj: &JjEnv, store: &Path, branch: &str) {
         "export after whole-store rollback",
     )
     .unwrap();
-    fetch_remote_branch_via_git(store, "origin", branch).unwrap();
+    fetch_origin_into_tracking_ref(store, branch);
     import_git(jj, store).unwrap();
 }
 
@@ -4614,7 +4850,7 @@ fn an_untracked_remote_with_foreign_history_is_refused_and_left_untracked() {
             &format!("{foreign}:refs/heads/{branch}"),
         ],
     );
-    fetch_remote_branch_via_git(&store, "origin", &branch).unwrap();
+    fetch_origin_into_tracking_ref(&store, &branch);
     import_git(&jj, &store).unwrap();
     assert_eq!(origin_tracking(&jj, &store, &branch), Some(false));
     assert!(
@@ -5361,7 +5597,7 @@ fn a_foreign_commit_imported_into_the_tracking_ref_is_never_superseded() {
     let outside = advance_origin_outside(origin.path(), &branch, "outside.rs");
     // Stale-publication recovery fetches where imports read, so the tracked
     // `<branch>@origin` then names the outside commit itself.
-    fetch_remote_branch_via_git(&store, "origin", &branch).unwrap();
+    fetch_origin_into_tracking_ref(&store, &branch);
     import_git(&jj, &store).unwrap();
     assert_eq!(
         revset_commit(

@@ -1158,10 +1158,11 @@ async fn ensure_base_branch_on_origin(
     vcs: &PrVcs,
     base_branch: &str,
 ) -> Result<(), String> {
+    refuse_upstream_base(base_branch)?;
     let (probe, base) = (vcs.clone(), base_branch.to_string());
     let needed = tokio::task::spawn_blocking(move || base_needs_publication(&probe, &base))
         .await
-        .map_err(|error| format!("pull request base check failed: {error}"))?;
+        .map_err(|error| format!("pull request base check failed: {error}"))??;
     if !needed {
         return Ok(());
     }
@@ -1192,12 +1193,27 @@ async fn ensure_base_branch_on_origin(
     .await
 }
 
+/// A fork's upstream is read-only: its branches are never published to origin,
+/// whichever spelling names them (`upstream/<branch>` in Git, `<branch>@upstream`
+/// in jj).
+fn refuse_upstream_base(base_branch: &str) -> Result<(), String> {
+    if base_branch.starts_with("upstream/") || base_branch.ends_with("@upstream") {
+        return Err(format!(
+            "refusing to publish `{base_branch}` to origin: it names the fork's upstream, \
+             which Cairn only reads"
+        ));
+    }
+    Ok(())
+}
+
 /// Whether `base_branch` must be pushed for a pull request to target it: not
-/// `HEAD`, not a remote ref, and not origin's own default branch.
-fn base_needs_publication(vcs: &PrVcs, base_branch: &str) -> bool {
+/// `HEAD`, not a remote ref, and not origin's own default branch. An upstream
+/// branch is refused, never published.
+fn base_needs_publication(vcs: &PrVcs, base_branch: &str) -> Result<bool, String> {
+    refuse_upstream_base(base_branch)?;
     let gh_cwd = vcs.gh_cwd.as_path();
     if base_branch == "HEAD" || base_branch.starts_with("origin/") {
-        return false;
+        return Ok(false);
     }
 
     let default_branch = crate::env::git()
@@ -1216,7 +1232,7 @@ fn base_needs_publication(vcs: &PrVcs, base_branch: &str) -> bool {
         })
         .filter(|branch| !branch.is_empty())
         .unwrap_or_else(|| "main".to_string());
-    base_branch != default_branch
+    Ok(base_branch != default_branch)
 }
 
 /// A recipe's close-issue action must not discard work it may still need to
@@ -2255,6 +2271,16 @@ mod tests {
     use crate::services::{testing::MockGitClient, GitOutput, RealGitClient};
 
     use std::process::Command as StdCommand;
+
+    #[test]
+    fn an_upstream_base_is_never_published() {
+        for base in ["upstream/main", "main@upstream"] {
+            let refused = refuse_upstream_base(base).unwrap_err();
+            assert!(refused.contains("only reads"), "{refused}");
+        }
+        refuse_upstream_base("main").unwrap();
+        refuse_upstream_base("agent/upstream-sync").unwrap();
+    }
 
     async fn test_db() -> LocalDb {
         let temp = tempfile::tempdir().unwrap();

@@ -372,6 +372,9 @@ pub fn squash_branch_onto(
 /// already tracked; errors when there is no such remote bookmark, e.g. a
 /// no-remote project. Tracking merges the remote target into the local bookmark,
 /// so callers track only a remote the local bookmark equals or descends from.
+///
+/// Origin only, by construction: a fork's `upstream` must never be tracked, or
+/// its tip would merge into the store's own bookmark of the same name.
 pub fn track_bookmark(jj: &JjEnv, store: &Path, branch: &str) -> Result<(), String> {
     jj.run(
         store,
@@ -399,7 +402,7 @@ pub fn track_bookmark(jj: &JjEnv, store: &Path, branch: &str) -> Result<(), Stri
 /// matches, tracking is exactly the state a push of our own would have recorded.
 /// A remote whose history is not an ancestor of the local branch is left
 /// untracked: tracking it would fold a foreign target into the local bookmark.
-/// The caller holds the per-store lock.
+/// The caller holds the per-store lock. Origin only, like [`track_bookmark`].
 pub fn track_own_remote_of_same_lineage(
     jj: &JjEnv,
     store: &Path,

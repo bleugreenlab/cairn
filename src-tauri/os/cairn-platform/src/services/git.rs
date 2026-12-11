@@ -85,6 +85,18 @@ pub trait GitClient: Send + Sync {
         branches: &[String],
     ) -> Result<std::collections::HashMap<String, String>, String>;
 
+    /// Ask a read-only remote (a fork's `upstream`) where its default branch
+    /// and `branch` point, in one round-trip: `git ls-remote --symref <remote>
+    /// HEAD refs/heads/<branch>`. The child is killed at `timeout`, and git may
+    /// never prompt for a credential.
+    fn ls_remote_symref(
+        &self,
+        repo: &Path,
+        remote: &str,
+        branch: &str,
+        timeout: std::time::Duration,
+    ) -> Result<RemoteHeads, String>;
+
     /// Clone a remote repository into the target directory.
     fn clone(&self, remote_url: &str, target_dir: &Path) -> Result<(), String>;
 
@@ -161,6 +173,52 @@ fn parse_ls_remote_tips(
                 .then(|| (branch.to_string(), sha.trim().to_string()))
         })
         .collect()
+}
+
+/// What one `ls-remote --symref` of a remote reported.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteHeads {
+    /// The branch the remote's `HEAD` names, when it advertised one.
+    pub head_branch: Option<String>,
+    /// The commit `HEAD` names.
+    pub head_tip: Option<String>,
+    /// The commit the asked-for branch names; `None` when the remote has no
+    /// such branch.
+    pub branch_tip: Option<String>,
+}
+
+/// Parse `git ls-remote --symref <remote> HEAD refs/heads/<branch>`.
+fn parse_ls_remote_symref(stdout: &str, branch: &str) -> RemoteHeads {
+    let mut heads = RemoteHeads::default();
+    let wanted = format!("refs/heads/{branch}");
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("ref: ") {
+            let Some((target, name)) = rest.split_once('\t') else {
+                continue;
+            };
+            if name.trim() == "HEAD" {
+                heads.head_branch = target
+                    .trim()
+                    .strip_prefix("refs/heads/")
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string);
+            }
+            continue;
+        }
+        let Some((sha, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let sha = sha.trim();
+        if sha.is_empty() {
+            continue;
+        }
+        match name.trim() {
+            "HEAD" => heads.head_tip = Some(sha.to_string()),
+            name if name == wanted => heads.branch_tip = Some(sha.to_string()),
+            _ => {}
+        }
+    }
+    heads
 }
 
 /// Production git client using the git CLI.
@@ -546,6 +604,37 @@ impl GitClient for RealGitClient {
         ))
     }
 
+    fn ls_remote_symref(
+        &self,
+        repo: &Path,
+        remote: &str,
+        branch: &str,
+        timeout: std::time::Duration,
+    ) -> Result<RemoteHeads, String> {
+        let refname = format!("refs/heads/{branch}");
+        let output = crate::process::bounded_command_output_reaped(
+            self.git_command()
+                .args(["ls-remote", "--symref", remote, "HEAD", &refname])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "true")
+                .current_dir(repo),
+            timeout,
+            &format!("git ls-remote {remote}"),
+            &|| std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(format!(
+                "git ls-remote {remote} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(parse_ls_remote_symref(
+            &String::from_utf8_lossy(&output.stdout),
+            branch,
+        ))
+    }
+
     fn set_remote(&self, repo: &Path, name: &str, url: &str) -> Result<(), String> {
         let set_output = self.run_git_strs(repo, &["remote", "set-url", name, url])?;
         if set_output.success {
@@ -760,6 +849,21 @@ mod tests {
             !git.remote_branch_exists(&local, "main").unwrap(),
             "ls-remote must not write a remote-tracking ref"
         );
+    }
+
+    #[test]
+    fn symref_answer_names_the_default_and_the_asked_branch() {
+        let stdout = "ref: refs/heads/trunk\tHEAD\naaa\tHEAD\nbbb\trefs/heads/main\n";
+        assert_eq!(
+            parse_ls_remote_symref(stdout, "main"),
+            RemoteHeads {
+                head_branch: Some("trunk".into()),
+                head_tip: Some("aaa".into()),
+                branch_tip: Some("bbb".into()),
+            }
+        );
+        // A server that omits HEAD, and a branch it does not have.
+        assert_eq!(parse_ls_remote_symref("", "main"), RemoteHeads::default());
     }
 
     #[test]

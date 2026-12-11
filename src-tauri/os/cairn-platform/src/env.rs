@@ -384,6 +384,22 @@ if [ "$1" = "workspace" ] && [ "$2" = "update-stale" ]; then
   echo "cairn: intercepted 'jj workspace update-stale' and changed nothing. Cairn refreshes workspaces itself, serialized against store operations; a hand-run refresh can race a rebase and drop sealed commits. If you are diagnosing a stale workspace, run the real jj directly: \"${{CAIRN_JJ_BIN:-{jj_abs}}}\" workspace update-stale" 1>&2
   exit 0
 fi
+# The first two words past jj's global options name the command.
+cairn_cmd=""
+cairn_sub=""
+cairn_skip=""
+for cairn_arg in "$@"; do
+  if [ -n "$cairn_skip" ]; then cairn_skip=""; continue; fi
+  case "$cairn_arg" in
+    --config|--config-file|-R|--repository|--at-op|--at-operation|--color) cairn_skip=1; continue ;;
+    -*) continue ;;
+  esac
+  if [ -z "$cairn_cmd" ]; then cairn_cmd="$cairn_arg"; else cairn_sub="$cairn_arg"; break; fi
+done
+if [ -n "$CAIRN_CALLBACK_URL" ] && [ "$cairn_cmd" = "git" ] && {{ [ "$cairn_sub" = "import" ] || [ "$cairn_sub" = "fetch" ]; }}; then
+  echo "cairn: refused 'jj git $cairn_sub' and changed nothing. In an agent shell it would import every ref of the project's checkout into the shared store, including a fork's upstream, which Cairn keeps out of the store unless it follows it. Cairn imports and fetches the store itself; read another revision with ?branch= or fetch through Cairn's own tools." 1>&2
+  exit 1
+fi
 exec "${{CAIRN_JJ_BIN:-{jj_abs}}}" "$@"
 "#
     )
@@ -395,7 +411,7 @@ exec "${{CAIRN_JJ_BIN:-{jj_abs}}}" "$@"
 #[cfg(any(windows, test))]
 fn jj_shim_script_windows(jj_abs: &str) -> String {
     format!(
-        "@echo off\r\nrem {CAIRN_SHIM_MARKER} (jj)\r\nif \"%~1\"==\"workspace\" if \"%~2\"==\"update-stale\" goto __cairn_stale\r\nif defined CAIRN_JJ_BIN goto __cairn_envbin\r\n\"{jj_abs}\" %*\r\nexit /b %ERRORLEVEL%\r\n:__cairn_envbin\r\n\"%CAIRN_JJ_BIN%\" %*\r\nexit /b %ERRORLEVEL%\r\n:__cairn_stale\r\necho cairn: intercepted 'jj workspace update-stale' and changed nothing. Cairn refreshes workspaces itself; to diagnose a stale workspace run the real jj at \"{jj_abs}\" directly. 1>&2\r\nexit /b 0\r\n"
+        "@echo off\r\nrem {CAIRN_SHIM_MARKER} (jj)\r\nif \"%~1\"==\"workspace\" if \"%~2\"==\"update-stale\" goto __cairn_stale\r\nsetlocal\r\nset \"__cairn_cmd=\"\r\nset \"__cairn_sub=\"\r\n:__cairn_scan\r\nif \"%~1\"==\"\" goto __cairn_scanned\r\nif \"%~1\"==\"--config\" goto __cairn_skip2\r\nif \"%~1\"==\"--config-file\" goto __cairn_skip2\r\nif \"%~1\"==\"-R\" goto __cairn_skip2\r\nif \"%~1\"==\"--repository\" goto __cairn_skip2\r\nif \"%~1\"==\"--at-op\" goto __cairn_skip2\r\nif \"%~1\"==\"--at-operation\" goto __cairn_skip2\r\nif \"%~1\"==\"--color\" goto __cairn_skip2\r\nset \"__cairn_arg=%~1\"\r\nif \"%__cairn_arg:~0,1%\"==\"-\" goto __cairn_skip1\r\nif defined __cairn_cmd goto __cairn_second\r\nset \"__cairn_cmd=%~1\"\r\ngoto __cairn_skip1\r\n:__cairn_second\r\nset \"__cairn_sub=%~1\"\r\ngoto __cairn_scanned\r\n:__cairn_skip2\r\nshift\r\n:__cairn_skip1\r\nshift\r\ngoto __cairn_scan\r\n:__cairn_scanned\r\nif defined CAIRN_CALLBACK_URL if \"%__cairn_cmd%\"==\"git\" if \"%__cairn_sub%\"==\"import\" goto __cairn_refuse\r\nif defined CAIRN_CALLBACK_URL if \"%__cairn_cmd%\"==\"git\" if \"%__cairn_sub%\"==\"fetch\" goto __cairn_refuse\r\nendlocal\r\nif defined CAIRN_JJ_BIN goto __cairn_envbin\r\n\"{jj_abs}\" %*\r\nexit /b %ERRORLEVEL%\r\n:__cairn_envbin\r\n\"%CAIRN_JJ_BIN%\" %*\r\nexit /b %ERRORLEVEL%\r\n:__cairn_stale\r\necho cairn: intercepted 'jj workspace update-stale' and changed nothing. Cairn refreshes workspaces itself; to diagnose a stale workspace run the real jj at \"{jj_abs}\" directly. 1>&2\r\nexit /b 0\r\n:__cairn_refuse\r\necho cairn: refused 'jj git %__cairn_sub%' and changed nothing. In an agent shell it would import every ref of the project's checkout into the shared store, including a fork's upstream, which Cairn keeps out of the store unless it follows it. Cairn imports and fetches the store itself. 1>&2\r\nexit /b 1\r\n"
     )
 }
 
@@ -948,6 +964,33 @@ mod tests {
         assert_eq!(executable_candidates(explicit, true).count(), 1);
     }
 
+    /// The Windows shim scans past the same global options, keeps its scan
+    /// variables local, and refuses with exit 1.
+    #[test]
+    fn jj_shim_script_windows_refuses_past_global_options() {
+        let script = jj_shim_script_windows("C:\\cairn\\jj.exe");
+        for option in [
+            "--config",
+            "--config-file",
+            "-R",
+            "--repository",
+            "--at-op",
+            "--at-operation",
+            "--color",
+        ] {
+            assert!(
+                script.contains(&format!("if \"%~1\"==\"{option}\" goto __cairn_skip2")),
+                "{option}"
+            );
+        }
+        assert!(script.contains("if \"%__cairn_arg:~0,1%\"==\"-\" goto __cairn_skip1"));
+        assert!(script.contains("setlocal\r\n"));
+        assert!(script.contains(
+            "if defined CAIRN_CALLBACK_URL if \"%__cairn_cmd%\"==\"git\" if \"%__cairn_sub%\"==\"fetch\" goto __cairn_refuse"
+        ));
+        assert!(script.ends_with("exit /b 1\r\n"));
+    }
+
     #[test]
     fn jj_shim_script_windows_narrates_its_interception_and_forwards() {
         let script = jj_shim_script_windows("C:\\cairn\\jj.exe");
@@ -960,6 +1003,84 @@ mod tests {
         // Prefers CAIRN_JJ_BIN, else the baked absolute bundled jj.
         assert!(script.contains("\"%CAIRN_JJ_BIN%\" %*"));
         assert!(script.contains("\"C:\\cairn\\jj.exe\" %*"));
+    }
+
+    /// Through the real installed shim: in an agent shell (one carrying
+    /// `CAIRN_CALLBACK_URL`) a general `jj git import` or `jj git fetch` is
+    /// refused before the real jj runs; any other command, and the same
+    /// command in the operator's own shell, is forwarded.
+    #[test]
+    fn jj_shim_refuses_general_imports_and_fetches_in_agent_shells() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let ran = dir.path().join("ran");
+        let jj = dir.path().join("jj-real");
+        std::fs::write(
+            &jj,
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&jj, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_jj_shim_in(&bin, &jj.to_string_lossy());
+        let run = |agent: bool, args: &[&str]| {
+            let mut command = std::process::Command::new(bin.join("jj"));
+            command.args(args).env_remove("CAIRN_JJ_BIN");
+            if agent {
+                command.env("CAIRN_CALLBACK_URL", "http://127.0.0.1:1");
+            } else {
+                command.env_remove("CAIRN_CALLBACK_URL");
+            }
+            command.output().unwrap()
+        };
+        let forwarded = || std::fs::read_to_string(&ran).unwrap_or_default();
+
+        let refused_forms: &[&[&str]] = &[
+            &["git", "import"],
+            &["git", "fetch"],
+            &["--config", "x=1", "git", "import"],
+            &["--config=x=1", "git", "fetch"],
+            &["--config-file", "/tmp/c.toml", "git", "import"],
+            &["-R", "/store", "git", "fetch"],
+            &["--repository=/store", "git", "import"],
+            &["--at-op", "abc", "git", "import"],
+            &["--at-operation=abc", "git", "fetch"],
+            &[
+                "--ignore-working-copy",
+                "--no-pager",
+                "--quiet",
+                "git",
+                "import",
+            ],
+            &["--color", "never", "git", "fetch"],
+            &["--color=never", "git", "--quiet", "import"],
+        ];
+        for form in refused_forms {
+            let refused = run(true, form);
+            assert_eq!(refused.status.code(), Some(1), "{form:?}");
+            let sub = form
+                .iter()
+                .rev()
+                .find(|word| !word.starts_with('-'))
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert!(
+                stderr.contains(&format!("refused 'jj git {sub}'")),
+                "{stderr}"
+            );
+            assert!(stderr.contains("upstream"), "{stderr}");
+        }
+        assert_eq!(forwarded(), "", "the real jj never ran");
+
+        assert!(run(true, &["git", "push"]).status.success());
+        assert!(run(true, &["--config", "x=1", "log", "-r", "git"])
+            .status
+            .success());
+        assert!(run(false, &["git", "import"]).status.success());
+        assert_eq!(
+            forwarded(),
+            "git push\n--config x=1 log -r git\ngit import\n"
+        );
     }
 
     #[test]

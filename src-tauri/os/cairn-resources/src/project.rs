@@ -1935,6 +1935,47 @@ pub(super) async fn read_project_reference(
     ))
 }
 
+/// The tracking and ahead/behind lines under a settings read's `- upstream:`.
+fn render_upstream_status(
+    status: &cairn_core::internal::orchestrator::upstream_sync::UpstreamStatus,
+) -> String {
+    use cairn_core::internal::orchestrator::upstream_sync::UpstreamState;
+    if !status.tracking {
+        return "- upstream tracking: off\n".to_string();
+    }
+    let mut out = "- upstream tracking: on\n".to_string();
+    let checked = status
+        .checked_at
+        .map(|at| format!(", checked {}", at.to_rfc3339()))
+        .unwrap_or_default();
+    let line = match &status.state {
+        UpstreamState::Pending => "not checked since launch".to_string(),
+        UpstreamState::NoBranch => {
+            format!("upstream has no branch `{}`{checked}", status.branch)
+        }
+        UpstreamState::Unreachable { message, .. } => {
+            format!("could not reach `{}`: {message}", status.full_name)
+        }
+        UpstreamState::Current => match (status.ahead, status.behind) {
+            (Some(ahead), Some(behind)) => {
+                let capped = if status.capped {
+                    " (counts capped)"
+                } else {
+                    ""
+                };
+                format!(
+                    "the default branch is {ahead} ahead, {behind} behind `{}@upstream`\
+                     {capped}{checked}",
+                    status.branch
+                )
+            }
+            _ => format!("`{}@upstream` imported{checked}", status.branch),
+        },
+    };
+    out.push_str(&format!("- upstream status: {line}\n"));
+    out
+}
+
 pub(super) async fn read_project_settings(
     orch: &Orchestrator,
     project_key: &str,
@@ -2008,6 +2049,11 @@ pub(super) async fn read_project_settings(
         out.push_str(&format!(
             "- upstream: `{name}` (default branch `{branch}`)\n"
         ));
+        match cairn_core::internal::orchestrator::upstream_sync::status(orch, &project_id).await {
+            Ok(Some(status)) => out.push_str(&render_upstream_status(&status)),
+            Ok(None) => {}
+            Err(error) => out.push_str(&format!("- upstream tracking: unknown ({error})\n")),
+        }
     }
     out.push('\n');
 

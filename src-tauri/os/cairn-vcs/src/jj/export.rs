@@ -715,6 +715,394 @@ fn judge_ref_mismatch(
     Ok(mismatch)
 }
 
+/// Import exactly one remote bookmark of a remote other than origin,
+/// `<branch>@<remote>`, from its Git tracking ref, and answer the commit it now
+/// names, or `None` when the tracking ref is gone (jj then forgets the remote
+/// bookmark). The caller holds the store lock.
+///
+/// The bookmark is imported untracked and stays untracked: no matcher may
+/// auto-track it, and if the store's view nonetheless records it tracked, the
+/// same transaction untracks it and logs an error. A tracked remote bookmark
+/// would merge the remote's tip into the store's own local bookmark of the same
+/// name, which is how a fork's `main` would silently become upstream's.
+pub fn import_remote_bookmark(
+    jj: &JjEnv,
+    store: &Path,
+    remote: &str,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    use jj_lib::ref_name::{RefName, RemoteName};
+    use jj_lib::repo::Repo as _;
+    if remote == "origin" || remote == jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO.as_str() {
+        return Err(format!(
+            "import_remote_bookmark imports only a read-only remote, never `{remote}`"
+        ));
+    }
+    let ctx = format!("import {branch}@{remote}");
+    futures::executor::block_on(async {
+        jj.check_operation_budget(&ctx)?;
+        let repo = crate::load_repo_at_head(store)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut tx = repo.start_transaction();
+        // Read the ref afresh: a general import may have recorded it as seen
+        // while keeping its bookmark out of the store.
+        let tracking = format!("refs/remotes/{remote}/{branch}");
+        let recorded = tx
+            .repo()
+            .view()
+            .git_refs()
+            .keys()
+            .find(|name| name.as_str() == tracking)
+            .cloned();
+        if let Some(recorded) = recorded {
+            tx.repo_mut()
+                .set_git_ref_target(&recorded, jj_lib::op_store::RefTarget::absent());
+        }
+        let options = jj_lib::git::GitImportOptions {
+            abandon_unreachable_commits: false,
+            record_synthetic_predecessors: false,
+            remote_auto_track_bookmarks: std::collections::HashMap::new(),
+        };
+        jj_lib::git::import_some_refs(tx.repo_mut(), &options, |kind, symbol| {
+            kind == jj_lib::git::GitRefKind::Bookmark
+                && symbol.remote.as_str() == remote
+                && symbol.name.as_str() == branch
+        })
+        .await
+        .map_err(|error| format!("{ctx}: {error}"))?;
+        amend_pending_remote_names(store, remote, |names| {
+            names.insert(branch.to_string());
+        })?;
+        let symbol = RefName::new(branch).to_remote_symbol(RemoteName::new(remote));
+        if tx.repo().view().get_remote_bookmark(symbol).is_tracked() {
+            log::error!(
+                "{ctx}: the store recorded `{branch}@{remote}` as tracked; untracking it so \
+                 the remote never moves the local `{branch}`"
+            );
+            tx.repo_mut().untrack_remote_bookmark(symbol);
+        }
+        let imported = tx
+            .repo()
+            .view()
+            .get_remote_bookmark(symbol)
+            .target
+            .as_normal()
+            .map(|commit| commit.hex());
+        jj.check_operation_budget(&ctx)?;
+        if tx.repo().has_changes() {
+            tx.commit(ctx.clone())
+                .await
+                .map_err(|error| format!("{ctx}: {error}"))?;
+        }
+        Ok(imported)
+    })
+}
+
+/// Make `<branch>@<remote>` (every branch of `remote` when `branch` is `None`)
+/// absent from the store, together with jj's record of the Git ref behind it,
+/// without touching the Git ref itself: the backing checkout is the operator's,
+/// and its `refs/remotes/<remote>/*` may be refs they fetched and use. General
+/// imports leave a read-only remote out, so nothing brings it back but
+/// [`import_remote_bookmark`]. The caller holds the store lock.
+pub fn forget_remote_bookmarks(
+    jj: &JjEnv,
+    store: &Path,
+    remote: &str,
+    branch: Option<&str>,
+) -> Result<(), String> {
+    let ctx = match branch {
+        Some(branch) => format!("forget {branch}@{remote}"),
+        None => format!("forget every bookmark of {remote}"),
+    };
+    forget_remote_bookmarks_where(jj, store, remote, &ctx, |name| {
+        branch.is_none_or(|branch| branch == name)
+    })
+}
+
+/// [`forget_remote_bookmarks`] for every branch of `remote` but `keep`: the
+/// invariant a store must hold for a read-only remote is that its only
+/// bookmark is the one Cairn follows, if any.
+pub fn forget_remote_bookmarks_except(
+    jj: &JjEnv,
+    store: &Path,
+    remote: &str,
+    keep: Option<&str>,
+) -> Result<(), String> {
+    let ctx = format!(
+        "forget every bookmark of {remote} but {}",
+        keep.unwrap_or("none")
+    );
+    forget_remote_bookmarks_where(jj, store, remote, &ctx, |name| keep != Some(name))
+}
+
+fn forget_remote_bookmarks_where(
+    jj: &JjEnv,
+    store: &Path,
+    remote: &str,
+    ctx: &str,
+    names: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    use jj_lib::repo::Repo as _;
+    if remote == "origin" || remote == jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO.as_str() {
+        return Err(format!("forget_remote_bookmarks never forgets `{remote}`"));
+    }
+    let ctx = ctx.to_string();
+    futures::executor::block_on(async {
+        jj.check_operation_budget(&ctx)?;
+        let repo = crate::load_repo_at_head(store)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut tx = repo.start_transaction();
+        let symbols: Vec<_> = tx
+            .repo()
+            .view()
+            .all_remote_bookmarks()
+            .filter(|(symbol, _)| symbol.remote.as_str() == remote && names(symbol.name.as_str()))
+            .map(|(symbol, _)| symbol.to_owned())
+            .collect();
+        for symbol in &symbols {
+            tx.repo_mut()
+                .set_remote_bookmark(symbol.as_ref(), jj_lib::op_store::RemoteRef::absent());
+        }
+        amend_pending_remote_names(store, remote, |pending| {
+            pending.retain(|name| !names(name));
+        })?;
+        let prefix = format!("refs/remotes/{remote}/");
+        let git_refs: Vec<_> = tx
+            .repo()
+            .view()
+            .git_refs()
+            .keys()
+            .filter(|name| {
+                name.as_str()
+                    .strip_prefix(&prefix)
+                    .is_some_and(|name| names(name))
+            })
+            .cloned()
+            .collect();
+        for name in &git_refs {
+            tx.repo_mut()
+                .set_git_ref_target(name, jj_lib::op_store::RefTarget::absent());
+        }
+        jj.check_operation_budget(&ctx)?;
+        if tx.repo().has_changes() {
+            tx.commit(ctx.clone())
+                .await
+                .map_err(|error| format!("{ctx}: {error}"))?;
+        }
+        Ok(())
+    })
+}
+
+/// What the store records for one remote: its remote bookmarks, and jj's
+/// record of the Git refs behind them.
+pub(crate) struct RemoteSnapshot {
+    bookmarks: Vec<(
+        jj_lib::ref_name::RemoteRefSymbolBuf,
+        jj_lib::op_store::RemoteRef,
+    )>,
+    git_refs: Vec<(jj_lib::ref_name::GitRefNameBuf, jj_lib::op_store::RefTarget)>,
+}
+
+fn remote_state(view: &jj_lib::view::View, remote: &str) -> RemoteSnapshot {
+    let prefix = format!("refs/remotes/{remote}/");
+    RemoteSnapshot {
+        bookmarks: view
+            .all_remote_bookmarks()
+            .filter(|(symbol, _)| symbol.remote.as_str() == remote)
+            .map(|(symbol, target)| (symbol.to_owned(), target.clone()))
+            .collect(),
+        git_refs: view
+            .git_refs()
+            .iter()
+            .filter(|(name, _)| name.as_str().starts_with(&prefix))
+            .map(|(name, target)| (name.clone(), target.clone()))
+            .collect(),
+    }
+}
+
+impl RemoteSnapshot {
+    pub(crate) fn names(&self) -> std::collections::BTreeSet<String> {
+        self.bookmarks
+            .iter()
+            .map(|(symbol, _)| symbol.name.as_str().to_string())
+            .collect()
+    }
+}
+
+/// Where a general import records which bookmarks of a read-only remote the
+/// store may hold, from before it runs `jj git import` until its restore has
+/// succeeded. Present only after a restore failed: the next general import
+/// restores against it, rather than against a snapshot that would already
+/// include whatever the failed one let in.
+fn pending_remote_file(store: &Path, remote: &str) -> PathBuf {
+    store
+        .join(".jj")
+        .join(format!("cairn-{remote}-bookmarks-allowed"))
+}
+
+pub(crate) fn pending_remote_names(
+    store: &Path,
+    remote: &str,
+) -> Option<std::collections::BTreeSet<String>> {
+    std::fs::read_to_string(pending_remote_file(store, remote))
+        .ok()
+        .map(|body| {
+            body.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+}
+
+pub(crate) fn write_pending_remote_names(
+    store: &Path,
+    remote: &str,
+    names: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    let path = pending_remote_file(store, remote);
+    let staged = path.with_extension("tmp");
+    let body: String = names.iter().map(|name| format!("{name}\n")).collect();
+    std::fs::write(&staged, body)
+        .and_then(|()| std::fs::rename(&staged, &path))
+        .map_err(|error| format!("record {} : {error}", path.display()))
+}
+
+pub(crate) fn clear_pending_remote_names(store: &Path, remote: &str) -> Result<(), String> {
+    match std::fs::remove_file(pending_remote_file(store, remote)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("clear pending {remote} bookmarks: {error}")),
+    }
+}
+
+/// Keep a pending record (if any) in step with a deliberate change to the
+/// remote's bookmarks, so a later restore neither drops a branch Cairn now
+/// follows nor keeps one it has forgotten.
+fn amend_pending_remote_names(
+    store: &Path,
+    remote: &str,
+    amend: impl FnOnce(&mut std::collections::BTreeSet<String>),
+) -> Result<(), String> {
+    let Some(mut names) = pending_remote_names(store, remote) else {
+        return Ok(());
+    };
+    amend(&mut names);
+    write_pending_remote_names(store, remote, &names)
+}
+
+/// The branches `remote` has a bookmark for at the store's head. A read: no
+/// lock, no operation.
+pub fn remote_bookmark_names(
+    store: &Path,
+    remote: &str,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    snapshot_remote(store, remote).map(|snapshot| snapshot.names())
+}
+
+/// Take [`RemoteSnapshot`] of `remote` at the store's head.
+pub(crate) fn snapshot_remote(store: &Path, remote: &str) -> Result<RemoteSnapshot, String> {
+    use jj_lib::repo::Repo as _;
+    futures::executor::block_on(async {
+        let repo = crate::load_repo_at_head(store)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(remote_state(repo.view(), remote))
+    })
+}
+
+/// Put `remote`'s bookmarks back to `snapshot`, in one transaction recorded
+/// only when something differs. The caller holds the store lock across the
+/// snapshot, whatever ran after it, and this.
+///
+/// jj's record of a Git ref is put back only for a branch that had a bookmark
+/// in `snapshot`. For any other branch the record keeps the value just
+/// imported, so the next `jj git import` sees nothing new there and records
+/// nothing; [`import_remote_bookmark`] clears its branch's record before
+/// importing, so a branch Cairn begins to follow is still read afresh.
+///
+/// `allowed` names the bookmarks the remote may keep: those the store held
+/// before the import, or, after an earlier restore failed, the set
+/// [`pending_remote_names`] recorded then. Every other bookmark of the remote
+/// is made absent. Not bounded by the operation budget: it is the second half
+/// of an import that has already been published, and a store left with the
+/// first half alone would hold what the remote may not.
+pub(crate) fn restore_remote(
+    store: &Path,
+    remote: &str,
+    snapshot: &RemoteSnapshot,
+    allowed: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    use jj_lib::repo::Repo as _;
+    let ctx = format!("keep {remote} out of the general import");
+    futures::executor::block_on(async {
+        let repo = crate::load_repo_at_head(store)
+            .await
+            .map_err(|error| error.to_string())?;
+        let now = remote_state(repo.view(), remote);
+        let allowed_now = now
+            .bookmarks
+            .iter()
+            .filter(|(symbol, _)| allowed.contains(symbol.name.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        let allowed_before = snapshot
+            .bookmarks
+            .iter()
+            .filter(|(symbol, _)| allowed.contains(symbol.name.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        if allowed_now.len() == now.bookmarks.len() && allowed_now == allowed_before {
+            return Ok(());
+        }
+        let prefix = format!("refs/remotes/{remote}/");
+        let restored = |name: &jj_lib::ref_name::GitRefNameBuf| {
+            name.as_str().strip_prefix(&prefix).is_some_and(|branch| {
+                allowed.contains(branch)
+                    && snapshot
+                        .bookmarks
+                        .iter()
+                        .any(|(symbol, _)| symbol.name.as_str() == branch)
+            })
+        };
+        let mut tx = repo.start_transaction();
+        for (symbol, _) in &now.bookmarks {
+            let kept = allowed.contains(symbol.name.as_str())
+                && !snapshot
+                    .bookmarks
+                    .iter()
+                    .any(|(before, _)| before.name == symbol.name);
+            if !kept {
+                tx.repo_mut()
+                    .set_remote_bookmark(symbol.as_ref(), jj_lib::op_store::RemoteRef::absent());
+            }
+        }
+        for (symbol, target) in &allowed_before {
+            tx.repo_mut()
+                .set_remote_bookmark(symbol.as_ref(), target.clone());
+        }
+        for (name, _) in &now.git_refs {
+            if restored(name) {
+                tx.repo_mut()
+                    .set_git_ref_target(name, jj_lib::op_store::RefTarget::absent());
+            }
+        }
+        for (name, target) in &snapshot.git_refs {
+            if restored(name) {
+                tx.repo_mut().set_git_ref_target(name, target.clone());
+            }
+        }
+        if tx.repo().has_changes() {
+            tx.commit(ctx.clone())
+                .await
+                .map_err(|error| format!("{ctx}: {error}"))?;
+        }
+        Ok(())
+    })
+}
+
 /// The proven repair for a frozen ref, in the order that actually works.
 ///
 /// Re-running `jj git export` alone does NOT clear this state — measured on jj

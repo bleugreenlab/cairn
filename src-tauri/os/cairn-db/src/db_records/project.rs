@@ -26,6 +26,8 @@ pub struct DbProject {
     /// `owner/repo` the checkout was forked from, when it is a tracked fork.
     pub upstream_full_name: Option<String>,
     pub upstream_default_branch: Option<String>,
+    /// Whether Cairn follows the recorded upstream. Meaningless without one.
+    pub upstream_tracking: bool,
 }
 
 #[derive(Debug)]

@@ -1730,7 +1730,13 @@ pub(crate) fn prepare_git_import_preserving_bookmarks(
             .remote_settings()
             .map_err(|error| error.to_string())?;
         let mut remote_auto_track_bookmarks = HashMap::new();
-        for (name, remote) in remotes {
+        // A fork's upstream is never auto-tracked: tracking its `main` would
+        // merge upstream's tip into the store's own `main`. (Its refs are
+        // filtered out below as well; this keeps the rule in both places.)
+        for (name, remote) in remotes
+            .into_iter()
+            .filter(|(name, _)| name.as_str() != jj::READ_ONLY_REMOTE)
+        {
             if let Some(pattern) = remote.auto_track_bookmarks {
                 let expression = jj_lib::revset::parse_string_expression(
                     &mut jj_lib::revset::RevsetDiagnostics::new(),
@@ -1806,7 +1812,8 @@ pub(crate) fn prepare_git_import_preserving_bookmarks(
             },
             |kind, symbol| {
                 kind != jj_lib::git::GitRefKind::Bookmark
-                    || !preserved.contains(symbol.name.as_str())
+                    || (!preserved.contains(symbol.name.as_str())
+                        && symbol.remote.as_str() != jj::READ_ONLY_REMOTE)
             },
         )
         .await

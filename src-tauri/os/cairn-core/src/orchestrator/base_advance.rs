@@ -2132,6 +2132,9 @@ pub(crate) struct DefaultReconcileProject {
     pub(crate) id: String,
     pub(crate) repo_path: String,
     pub(crate) default_branch: String,
+    pub(crate) upstream_full_name: Option<String>,
+    pub(crate) upstream_default_branch: Option<String>,
+    pub(crate) upstream_tracking: bool,
 }
 
 /// Queue non-waking notifications for in-flight siblings whose changes overlap
@@ -5028,7 +5031,8 @@ pub(crate) async fn load_projects_for_default_reconcile(
                 Box::pin(async move {
                     let mut rows = conn
                         .query(
-                            "SELECT id, repo_path, default_branch FROM projects
+                            "SELECT id, repo_path, default_branch, upstream_full_name,
+                                upstream_default_branch, upstream_tracking FROM projects
                          WHERE repo_path IS NOT NULL AND repo_path != ''
                            AND default_branch IS NOT NULL AND default_branch != ''",
                             (),
@@ -5040,6 +5044,9 @@ pub(crate) async fn load_projects_for_default_reconcile(
                             id: row.text(0)?,
                             repo_path: row.text(1)?,
                             default_branch: row.text(2)?,
+                            upstream_full_name: row.opt_text(3)?,
+                            upstream_default_branch: row.opt_text(4)?,
+                            upstream_tracking: row.i64(5)? != 0,
                         });
                     }
                     Ok(projects)

@@ -1,0 +1,15 @@
+-- lineage: private
+-- Whether Cairn follows a fork's upstream (cairn/8586). Meaningful only when
+-- `upstream_full_name` is set. While it is 1, Cairn polls upstream's default
+-- branch, keeps it in the project store as the untracked remote bookmark
+-- `<branch>@upstream`, and reports how far the fork's default branch is ahead
+-- of it and behind it; all of that is read-only. While it is 0, Cairn runs no
+-- command against `upstream`, shows nothing about it, keeps no `@upstream`
+-- bookmark in the store, and never syncs the project with upstream. Being 1
+-- is not consent to merge upstream into the fork. Only the operator sets it,
+-- never an agent.
+--
+-- `upstream_default_branch` (0639) now means upstream's default branch as
+-- last observed, not a snapshot taken when the project was added: the poll
+-- follows a rename of upstream's default branch and rewrites the column.
+ALTER TABLE projects ADD COLUMN upstream_tracking INTEGER NOT NULL DEFAULT 1 CHECK (upstream_tracking IN (0, 1));

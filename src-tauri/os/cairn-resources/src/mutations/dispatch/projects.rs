@@ -107,7 +107,19 @@ pub(super) async fn dispatch(
                 .map_err(|error| build_failure(index, item, error))?
         }
         (CairnResource::Project { project }, ChangeMode::Patch) => {
-            apply_project_patch(orch, project, payload()?, dry_run)
+            let payload = payload()?;
+            // Following upstream decides what Cairn may later merge into the
+            // fork's default branch, so it is the operator's call. A request
+            // that carries a run is an agent's.
+            if payload.get("upstreamTracking").is_some() && request.run_id.is_some() {
+                return Err(build_failure(
+                    index,
+                    item,
+                    "Refused: only the operator turns upstream tracking on or off; ask them to \
+                     use the project's settings. Nothing changed.",
+                ));
+            }
+            apply_project_patch(orch, project, payload, dry_run)
                 .await
                 .map_err(|error| build_failure(index, item, error))?
         }
